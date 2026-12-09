@@ -24,7 +24,7 @@ These are unverified; M0 confirms or rejects each one. Each becomes an EXPERIMEN
   - M0.2 replaces the theoretical 288 GB/s with a measured figure.
 - **H2 — split each layer across both cards (tensor + expert parallel).**
   - Routed experts are only about 25% of per-token bytes; attention, SSM and hyper-connection weights are about 56% and the output head 16%. So the experts **and** the dense projections must be split (heads, SSM groups, column/row halves, output-head vocab halves).
-  - The cost is about two host-routed exchanges per layer (fp32 residual 4×2048 = 32 KB), roughly 80 per token. It pays off if one exchange stays under roughly 15–20 µs (M0.2 measures this).
+  - The cost is about two card-to-card exchanges per layer (fp32 residual 4×2048 = 32 KB), 80 per verify window; P2P is available (HARDWARE.md). Measured about 25 µs per 32 KB exchange even without peer access enabled, so about 2 ms per ~45 ms verify window (HARDWARE.md). The exchange cost doesn't rule H2 out.
 - **H3 — host overhead between window graphs.**
   - Upstream already replays each verify window as a CUDA graph (audit §7).
   - What's left is host time between graphs: commit/emit, draft, adapt, stage hand-off and the sync before the hand-off.

@@ -8,7 +8,8 @@
 //             Each thread first-touches its own slice ("local" placement as far as Linux can tell).
 //   cross     buffer first-touched by socket A threads, read by socket B threads (and vice versa).
 //   latency   random pointer chase over 1 GiB, from a core on each socket, on buffers touched on each socket.
-//   locality  a 2 GiB buffer first-touched by one thread on socket 0, then per 2 MiB region: chase latency
+//   locality  (SUPERSEDED by numa_probe.c: 2 MiB regions fit in L3, so this measures cache, not DRAM)
+//             a 2 GiB buffer first-touched by one thread on socket 0, then per 2 MiB region: chase latency
 //             from a socket-0 core vs a socket-1 core. A bimodal ratio means memory is per socket;
 //             a flat ratio near 1 means firmware interleaving.
 //   sse       per-core throughput of PMADDUBSW+PMADDWD (int8 dot) and MULPS+ADDPS (fp32), registers only.
@@ -106,8 +107,12 @@ static void** make_chase(char* buf, size_t bytes, size_t stride, unsigned seed) 
     return start;
 }
 static double chase_ns(void** p, long steps) {
+    // barriers: without them GCC sinks the (side-effect-free) chase past the second clock read
+    __asm__ volatile("" : "+r"(p) :: "memory");
     double t0 = now();
+    __asm__ volatile("" : "+r"(p) :: "memory");
     for (long i = 0; i < steps; i++) p = (void**)*p;
+    __asm__ volatile("" : "+r"(p) :: "memory");
     double t = now() - t0;
     volatile void* sink = p; (void)sink;
     return t / steps * 1e9;

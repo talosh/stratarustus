@@ -166,6 +166,47 @@ static void xgpu(size_t bytes) {
         jnum("zero_copy_flag_us", median(t) * 1e6);  // includes one kernel launch on GPU0
         CK(cudaFreeHost(hbuf)); CK(cudaFreeHost(hflag));
     }
+    // (d) P2P enabled: copy engine peer copy, and a kernel on GPU0 writing straight into GPU1 memory + a flag in
+    //     GPU1 memory that a persistent GPU1 kernel polls (no host in the loop except the launch on GPU0)
+    if (can01 && can10) {
+        CK(cudaSetDevice(0)); cudaError_t e0 = cudaDeviceEnablePeerAccess(1, 0);
+        CK(cudaSetDevice(1)); cudaError_t e1 = cudaDeviceEnablePeerAccess(0, 0);
+        jnum("peer_enable_ok", e0 == cudaSuccess && e1 == cudaSuccess);
+        if (e0 == cudaSuccess && e1 == cudaSuccess) {
+            std::vector<double> t;
+            CK(cudaSetDevice(0));
+            for (int r = 0; r < iters; r++) { double t0 = now(); CK(cudaMemcpyPeerAsync(d1, 1, d0, 0, bytes, s0)); CK(cudaStreamSynchronize(s0)); t.push_back(now() - t0); }
+            jnum("p2p_copy_us", median(t) * 1e6);
+            for (size_t big : {(size_t)1 << 20, (size_t)64 << 20}) {
+                float *a, *b; CK(cudaSetDevice(0)); CK(cudaMalloc(&a, big)); CK(cudaSetDevice(1)); CK(cudaMalloc(&b, big)); CK(cudaSetDevice(0));
+                CK(cudaMemcpyPeerAsync(b, 1, a, 0, big, s0)); CK(cudaStreamSynchronize(s0));
+                double t0 = now(); for (int r = 0; r < 20; r++) CK(cudaMemcpyPeerAsync(b, 1, a, 0, big, s0)); CK(cudaStreamSynchronize(s0));
+                char k[48]; snprintf(k, sizeof k, "p2p_bw_%zuk_gbs", big >> 10); jnum(k, 20.0 * big / (now() - t0) / 1e9);
+                CK(cudaFree(a)); CK(cudaSetDevice(1)); CK(cudaFree(b)); CK(cudaSetDevice(0));
+            }
+            // kernel-to-kernel: GPU0 writes payload + flag into GPU1 memory; GPU1 polls its own memory; GPU1 acks into GPU0 memory
+            int *f1, *ack0; float* land1;
+            CK(cudaSetDevice(1)); CK(cudaMalloc(&f1, 64)); CK(cudaMemset(f1, 0, 64)); CK(cudaMalloc(&land1, bytes));
+            CK(cudaSetDevice(0)); CK(cudaMalloc(&ack0, 64)); CK(cudaMemset(ack0, 0, 64));
+            int* hack; CK(cudaHostAlloc(&hack, 64, cudaHostAllocPortable | cudaHostAllocMapped)); *hack = 0;
+            int* dack; CK(cudaHostGetDevicePointer(&dack, hack, 0));
+            CK(cudaSetDevice(1));
+            k_poll<<<1, 256, 0, s1>>>(d1, land1, n, f1, dack, iters);   // ack goes to host-mapped memory
+            CK(cudaGetLastError());
+            t.clear();
+            CK(cudaSetDevice(0));
+            volatile int* hv = hack;
+            for (int seq = 1; seq <= iters; seq++) {
+                double t0 = now();
+                k_write_flag<<<8, 256, 0, s0>>>(land1, d0, n, f1, seq);
+                while (*hv != seq) {}
+                t.push_back(now() - t0);
+            }
+            CK(cudaStreamSynchronize(s0)); CK(cudaSetDevice(1)); CK(cudaStreamSynchronize(s1));
+            jnum("p2p_kernel_flag_us", median(t) * 1e6);   // launch on GPU0 + P2P write + GPU1 poll + mapped ack
+            CK(cudaFree(f1)); CK(cudaFree(land1)); CK(cudaSetDevice(0)); CK(cudaFree(ack0)); CK(cudaFreeHost(hack));
+        }
+    }
     jclose();
     CK(cudaSetDevice(0)); CK(cudaFree(d0)); CK(cudaStreamDestroy(s0));
     CK(cudaSetDevice(1)); CK(cudaFree(d1)); CK(cudaStreamDestroy(s1));

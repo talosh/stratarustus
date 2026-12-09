@@ -86,13 +86,22 @@ M0.3 must trace these and check that the P40 table suits a P5000 (similar SM cou
 
 - **For H3:** "add CUDA graphs" is already done upstream. What's left to measure is the host time *between* graphs: commit, draft, adapt and the stage hand-off. The `STRATA_DECODE_TIMING` run (M0.5) measures it.
 
+## 8. PLE table (Qwen4 GGUF path) [code, partial]
+
+- **Lookup.** The table comes from `--ple-gguf`. If that file is a PLE-only table, it is appended to `native_dense_gguf` (`generate.cpp:5577-5636`, `kernels::ple_gguf_table_only`). Row indices come from 3-gram hashing (`kernels/ngram.cpp:97-106`, `ngram_mixed` / `ngram_rows`): 16 heads, so 16 rows of 128 dims per token, Q8_0 at 136 B per row.
+- **Per-token traffic.** About 2.2 KB per token, scattered over 16 random pages, so decode doesn't care.
+  - Prefill: 32K tokens means about 512K random row reads. Whether those hit RAM, the page cache or the SSD decides the cost.
+  - To do: confirm the residency mode (mmap or a copy in RAM) from the engine's RSS and page-cache behaviour during a long cold prefill.
+- **Not this path:** `engine/src/ngram/ple_reader.*` is an O_DIRECT SSD reader with a row cache, built for a different, 320M-row table (another model). The Qwen4 GGUF path doesn't use it, as far as the call sites show.
+- **H8 priority is low for decode.** It is possibly relevant for cold 128K–256K prefill.
+
 ## To do
 
 - [ ] Trace the decode verify-window loop: `program/generate.cpp` → `core/verify.cpp` (7.8k lines) → kernels. Count host syncs and graph launches per window.
 - [ ] MTP: `core/mtp.cpp` (3k lines) and the draft vocab.
 - [ ] Prefill: `engine/src/prefill`; the MMQ path, chunking, the CPU share.
 - [ ] Expert cache, arena and adaptive swaps; the `expert-profile-40x256.bin` format.
-- [ ] PLE lookup path (21.8 GB table, CPU or GPU?).
+- [~] PLE lookup path: call sites traced (§8); residency still to confirm.
 - [ ] KV int8, `--kv-resident 32768` and paging beyond it; checkpoints and prefix cache.
 - [ ] `.strata` host: format, why it's single-GPU, what keeps the experts on the CPU.
 - [ ] `engine/src/tp`, `engine/src/mgpu`: who uses them.

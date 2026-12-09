@@ -11,6 +11,7 @@ mkdir -p "$OUT/inventory" "$B"
 nvcc=${NVCC:-/usr/local/cuda-12.9/bin/nvcc}
 "$nvcc" -O3 -arch=sm_61 -std=c++17 -o "$B/gpu_hw" "$HERE/gpu_hw.cu"
 gcc -O2 -march=westmere -pthread -o "$B/cpu_hw" "$HERE/cpu_hw.c"
+gcc -O2 -march=westmere -pthread -o "$B/numa_probe" "$HERE/numa_probe.c"
 busy=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk '$1>300' | wc -l)
 [ "$busy" = 0 ] || { echo "GPUs busy; aborting"; exit 3; }
 I="$OUT/inventory"
@@ -26,6 +27,9 @@ for b in $(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader); do
 done
 echo "cpu_hw ..."; "$B/cpu_hw" $QUICK > "$OUT/cpu_hw.json"
 echo "gpu_hw ..."; "$B/gpu_hw" $QUICK > "$OUT/gpu_hw.json"
+echo "numa_probe ..."
+if sudo -n true 2>/dev/null; then sudo -n "$B/numa_probe" ${QUICK:+8 500} > "$OUT/numa_probe.json"; else echo "numa_probe skipped (needs root for pagemap PFNs)"; fi
+[ "$SUSTAIN" = 0 ] && { echo "$OUT"; exit 0; }
 echo "sustain ${SUSTAIN}s ..."
 nvidia-smi --query-gpu=timestamp,index,clocks.sm,clocks.mem,temperature.gpu,power.draw,fan.speed,clocks_throttle_reasons.active,pcie.link.gen.current \
   --format=csv,noheader -l 5 > "$OUT/sustain-gpu.csv" & SMI=$!
