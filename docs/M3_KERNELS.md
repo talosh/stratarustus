@@ -56,6 +56,22 @@ Wall time is 22.30 ms/token (44.8 t/s). GPU kernel time is ≈ 21.1 ms. Only one
 
 The output head alone (Q8_0, 248k × 2048 = 0.54 GB) is ~2.7 ms of the DP4A time.
 
+### 3b. H2 per card (E041 config: `--tp`, `WM_Q8_PLANES=1`, `WM_Q6_PAD=1`, mapped exchange; nsys, per card per token)
+
+Decode is 14.6 ms/token (68.5 t/s). GPU work per card is ≈ 13.3 ms; exchanges take ≈ 0.7 ms; the rest is launch gaps.
+
+| Kernel | ms/token per card | Calls | Avg µs | Notes |
+|---|---|---|---|---|
+| q8 planes DP4A (dense halves + head half) | 4.52 + 0.34 | 271 | 19.5 / 8.5 | Biggest item. |
+| moe_gate_up_p (ff 256 shard) | 1.89 | 40 | 47.3 | |
+| gr_a + gr_b (replicated) | 2.43 | 162 | 15 | Same on both cards. |
+| f32_matvec (router 2 MB F32, replicated; shared gate; PLE) | 0.95 | 82 | 11.6 | |
+| moe_down_p | 0.95 | 40 | 23.7 | |
+| gdn_rule (16 V heads) | 0.45 | 30 | 14.9 | |
+| exchange kernels (axpy reading host, copy_k) | 0.37 + 0.27 | 160 | 4.7 / 3.4 | |
+| moe_route (replicated) | 0.34 | 40 | 8.6 | |
+| everything else | ~0.6 | | | |
+
 ## 4. Kernel facts learned (for the next pass)
 
 - **DP4A Q8_0 sits at 74% of 273 GB/s on big shapes and 40–50% on skinny ones.**
@@ -97,6 +113,17 @@ Each entry is a median across four interleaved batches of 50 CUDA-event samples 
 **E038.** With planes on, the shared expert's gate, up and SwiGLU run as one kernel (`wm_q8_planes_swiglu`). It is bitwise equal to the separate path. The kernel goes 17.4 → 12.3 µs; decode goes 48.84 → 49.06 t/s over 4/4 pairs. Run `m5-e038-20261209`.
 
 **E039 (H2).** `--tp` splits every layer over both cards (`crates/wm-engine/src/tp.rs`). Each card holds half of every projection; GatedResidual, router and PLE are replicated; two `Allreduce2` exchanges per layer. Decode is 15.89 ms/token (62.9 t/s) with planes. The per-kernel profile in §3 is for the layer split; per-card times under H2 are roughly halved, except the replicated GatedResidual/router.
+
+**E040.** The all-reduce writes and reads mapped pinned host memory from kernels, with no DMA copies: 8 µs per exchange instead of 21 µs; 63.2 → 67.9 t/s.
+
+**E041.** Q6_K blocks padded to 212 bytes: L0 gate/up −19%, down −11%. In the engine the gain is only +1%, so it stays opt-in.
+
+**Next candidates:**
+1. The replicated GatedResidual (2.4 ms on each card).
+2. The F32 router (0.95 ms; any change must keep routing exact).
+3. CUDA graphs, for the launch gaps of ~650 kernels per card.
+4. Why E041's L0 gain only partly shows up in the engine.
+5. MTP (M11) for the step beyond kernels.
 
 ## 5. How to reproduce
 

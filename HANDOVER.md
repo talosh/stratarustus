@@ -37,6 +37,12 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - Set `WM_Q8_PLANES=1` on `strata-wm generate` or GPU `ref-forward` to use E035. The flag is read once at model load. The on-disk weights and their quantisation stay the same.
 - After `cargo build --release`, run `python3 bench/m5/q8_planes.py "$MODEL_DIR" bench/runs/<fresh-run>` on the idle P5000s. It alternates layouts, records wall throughput and verifies every emitted ID stream. The short fixed prompt and 128-token generation make this a decode benchmark.
 
+## Engine switches (all read once at load)
+
+- `--gpus 0,1 --tp` (generate / ref-forward): H2, every layer over both cards (E039). Without `--tp`: layer split at `--split 21`.
+- `WM_Q8_PLANES=1`: E035 / E038. `WM_Q6_PAD=1`: E041 padded experts (H2 only). `WM_AR_MAPPED=0`: copy-based exchange instead of the default mapped one (E040).
+- Current best decode: `WM_Q8_PLANES=1 WM_Q6_PAD=1 strata-wm generate --gpus 0,1 --tp ...` ≈ 68.5 t/s (14.6 ms/token).
+
 ## Gotchas
 
 - `train-driver.service` keeps an old in-memory copy of `trainctl` until restarted. That copy once revived a removed LLM unit (2026-12-09). Not ours to edit, but it explains odd :8080 owners.

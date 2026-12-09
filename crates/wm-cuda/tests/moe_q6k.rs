@@ -90,3 +90,118 @@ fn moe_matches_reference() {
     );
     ids.copy_from(&[0i32; 8]).unwrap();
 }
+
+/// E041: padded (212-byte block) MoE kernels vs the scalar reference (full experts) and vs the unpadded kernels on
+/// the H2 card-0 shard (ff 256: gate/up rows 0..256 of every expert, down column block 0); interleaved timing.
+#[test]
+fn padded_moe_matches_and_times() {
+    let Some(dev) = gpu_tests_enabled() else {
+        return;
+    };
+    let Ok(p) = std::env::var("WM_GGUF") else {
+        eprintln!("skipped: set WM_GGUF");
+        return;
+    };
+    set_device(dev).unwrap();
+    let g = wm_core::gguf::GgufFile::open(&p).unwrap();
+    let get = |n: &str| g.tensor_data(g.tensor(n).unwrap());
+    let (dim, ne, k) = (2048usize, 256usize, 8usize);
+    let (gb, ub, db) = (get("blk.7.ffn_gate_exps.weight"), get("blk.7.ffn_up_exps.weight"), get("blk.7.ffn_down_exps.weight"));
+    // H2 card-0 shard
+    let rb_d = row_bytes(Q6_K, dim);
+    let mut gs = vec![];
+    let mut us = vec![];
+    for e in 0..ne {
+        gs.extend_from_slice(&gb[(e * 512) * rb_d..(e * 512 + 256) * rb_d]);
+        us.extend_from_slice(&ub[(e * 512) * rb_d..(e * 512 + 256) * rb_d]);
+    }
+    let rb_f = row_bytes(Q6_K, 512);
+    let mut ds = vec![];
+    for r in 0..ne * dim {
+        ds.extend_from_slice(&db[r * rb_f..r * rb_f + 210]);
+    }
+    let mut seed = 21u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    let x: Vec<f32> = (0..dim).map(|_| rnd()).collect();
+    let dx = DeviceBuffer::from_slice(&x).unwrap();
+    let ids = DeviceBuffer::from_slice(&[3i32, 40, 77, 100, 150, 180, 200, 250]).unwrap();
+    let wts = DeviceBuffer::from_slice(&[0.3f32, 0.2, 0.1, 0.1, 0.1, 0.08, 0.07, 0.05]).unwrap();
+    for (name, ff, gsrc, usrc, dsrc) in [("full ff512", 512usize, gb, ub, db), ("H2 shard ff256", 256, &gs[..], &us[..], &ds[..])] {
+        let (g0, u0, d0) = (DeviceBuffer::from_slice(gsrc).unwrap(), DeviceBuffer::from_slice(usrc).unwrap(), DeviceBuffer::from_slice(dsrc).unwrap());
+        let (g1, u1, d1) = (
+            DeviceBuffer::from_slice(&q6k_pad212(gsrc)).unwrap(),
+            DeviceBuffer::from_slice(&q6k_pad212(usrc)).unwrap(),
+            DeviceBuffer::from_slice(&q6k_pad212(dsrc)).unwrap(),
+        );
+        let mut a0 = DeviceBuffer::<f32>::new(k * ff).unwrap();
+        let mut a1 = DeviceBuffer::<f32>::new(k * ff).unwrap();
+        let mut y0 = DeviceBuffer::<f32>::new(dim).unwrap();
+        let mut y1 = DeviceBuffer::<f32>::new(dim).unwrap();
+        moe_gate_up_q6k(&g0, &u0, &ids, &dx, &mut a0, ff, dim, k).unwrap();
+        moe_down_q6k(&d0, &ids, &wts, &a0, &mut y0, ff, dim, k).unwrap();
+        moe_gate_up_q6k_p(&g1, &u1, &ids, &dx, &mut a1, ff, dim, k).unwrap();
+        moe_down_q6k_p(&d1, &ids, &wts, &a1, &mut y1, ff, dim, k).unwrap();
+        let rel = |p: &[f32], q: &[f32]| {
+            let (mut e2, mut n2) = (0f64, 0f64);
+            for (a, b) in p.iter().zip(q) {
+                e2 += (*a as f64 - *b as f64).powi(2);
+                n2 += (*b as f64).powi(2);
+            }
+            (e2 / n2).sqrt()
+        };
+        let (va0, va1, vy0, vy1) = (a0.to_vec().unwrap(), a1.to_vec().unwrap(), y0.to_vec().unwrap(), y1.to_vec().unwrap());
+        let (ra, ry) = (rel(&va1, &va0), rel(&vy1, &vy0));
+        // scalar reference for the padded result (exact f64 over dequantised rows)
+        let row = |b: &[u8], r: usize, kk: usize| {
+            let rb = row_bytes(Q6_K, kk);
+            let mut v = vec![0f32; kk];
+            dequant_row(Q6_K, &b[r * rb..(r + 1) * rb], &mut v);
+            v
+        };
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(&p, &q)| p as f64 * q as f64).sum::<f64>();
+        let idv = ids.to_vec().unwrap();
+        let wv = wts.to_vec().unwrap();
+        let mut want = vec![0f64; dim];
+        for (j, &e) in idv.iter().enumerate() {
+            let e = e as usize;
+            let a: Vec<f32> = (0..ff)
+                .map(|r| {
+                    let gv = dot(&row(gsrc, e * ff + r, dim), &x) as f32;
+                    let uv = dot(&row(usrc, e * ff + r, dim), &x) as f32;
+                    gv / (1.0 + (-gv).exp()) * uv
+                })
+                .collect();
+            for d in 0..dim {
+                want[d] += wv[j] as f64 * dot(&row(dsrc, e * dim + d, ff), &a);
+            }
+        }
+        let wf: Vec<f32> = want.iter().map(|&v| v as f32).collect();
+        let (r_ref0, r_ref1) = (rel(&vy0, &wf), rel(&vy1, &wf));
+        eprintln!("{name}: padded vs unpadded a {ra:.2e} y {ry:.2e}; vs scalar reference: unpadded {r_ref0:.2e}, padded {r_ref1:.2e}");
+        assert!(r_ref1 < 1e-5, "{name}: padded rel {r_ref1}");
+        for pair in 0..4 {
+            for padded in [pair % 2 == 1, pair % 2 == 0] {
+                let gu = time_ms(50, || {
+                    if padded {
+                        moe_gate_up_q6k_p(&g1, &u1, &ids, &dx, &mut a1, ff, dim, k)
+                    } else {
+                        moe_gate_up_q6k(&g0, &u0, &ids, &dx, &mut a0, ff, dim, k)
+                    }
+                })
+                .unwrap();
+                let dn = time_ms(50, || {
+                    if padded {
+                        moe_down_q6k_p(&d1, &ids, &wts, &a1, &mut y1, ff, dim, k)
+                    } else {
+                        moe_down_q6k(&d0, &ids, &wts, &a0, &mut y0, ff, dim, k)
+                    }
+                })
+                .unwrap();
+                eprintln!("  {name} pair={pair} padded={padded} gate_up {:.1} us down {:.1} us", gu * 1e3, dn * 1e3);
+            }
+        }
+    }
+}

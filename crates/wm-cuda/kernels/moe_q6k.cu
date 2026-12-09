@@ -137,6 +137,87 @@ __global__ void __launch_bounds__(256) moe_down_k(const uint8_t* __restrict__ do
     acc = warp_sum(acc);
     if (lane == 0) y[d] = acc;
 }
+
+// ---- padded variant (E041): blocks repacked to 212 bytes (210 + 2 pad) so every block is 4-byte aligned.
+// A half-warp owns a block: lane m = lane & 15 takes half n = m >> 3 and positions p = 4 (m & 7) .. p + 3 of every
+// quad (16 weights), with 32-bit loads of ql / qh and a float4 of x from shared memory.
+constexpr int BBP = 212;
+
+__device__ __forceinline__ float q6k_block_dot16(const uint8_t* __restrict__ blk, const float* xs, int m) {
+    const int n = m >> 3, p = 4 * (m & 7);
+    const uint32_t qlA = __ldg((const uint32_t*) (blk + 64 * n + p));
+    const uint32_t qlB = __ldg((const uint32_t*) (blk + 64 * n + 32 + p));
+    const uint32_t qh = __ldg((const uint32_t*) (blk + 128 + 32 * n + p));
+    const uint32_t sc0 = __ldg((const uint32_t*) (blk + 192 + 8 * n)), sc1 = __ldg((const uint32_t*) (blk + 196 + 8 * n));
+    const float d = __half2float(__ushort_as_half(__ldg((const uint16_t*) (blk + 208))));
+    const int hi16 = p >> 4;
+    float s = 0.f;
+#pragma unroll
+    for (int quad = 0; quad < 4; ++quad) {
+        const uint32_t ql = (quad & 1) ? qlB : qlA;
+        const float4 xv = *(const float4*) (xs + 128 * n + 32 * quad + p);
+        const float xa[4] = {xv.x, xv.y, xv.z, xv.w};
+        float part = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int lb = (ql >> (8 * i)) & 0xff, hb = (qh >> (8 * i)) & 0xff;
+            const int lo = quad >= 2 ? (lb >> 4) : (lb & 0xf);
+            const int hi = (hb >> (2 * quad)) & 3;
+            part += (float) ((lo | (hi << 4)) - 32) * xa[i];
+        }
+        const int si = 2 * quad + hi16;   // scale index within the half: bytes 0..7 of sc0 | sc1
+        const int8_t scv = (int8_t) (((si < 4 ? sc0 : sc1) >> (8 * (si & 3))) & 0xff);
+        s += (float) scv * part;
+    }
+    return d * s;
+}
+
+// grid (ff / 8, k), 256 threads: warp = row r of slot j; half-warp h takes blocks h, h + 2, ...
+template <int NB>
+__global__ void __launch_bounds__(256) moe_gate_up_p_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up, const int* __restrict__ ids,
+                                                       const float* __restrict__ x, float* __restrict__ a, int ff) {
+    __shared__ __align__(16) float xs[NB * QK];
+    for (int i = threadIdx.x; i < NB * QK; i += 256) xs[i] = x[i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5), j = blockIdx.y;
+    if (r >= ff) return;
+    const int h = lane >> 4, m = lane & 15;
+    const size_t rowb = (size_t) NB * BBP, e = (size_t) ids[j];
+    const uint8_t* g = gate + (e * ff + r) * rowb;
+    const uint8_t* u = up + (e * ff + r) * rowb;
+    float sg = 0.f, su = 0.f;
+#pragma unroll
+    for (int b = h; b < NB; b += 2) {
+        sg += q6k_block_dot16(g + b * BBP, xs + b * QK, m);
+        su += q6k_block_dot16(u + b * BBP, xs + b * QK, m);
+    }
+    sg = warp_sum(sg);
+    su = warp_sum(su);
+    if (lane == 0) a[(size_t) j * ff + r] = silu(sg) * su;
+}
+
+// grid (dim / 8), 256 threads: warp = output row d; half-warp h takes the (slot, block) pairs h, h + 2, ...
+template <int NB, int K>
+__global__ void __launch_bounds__(256) moe_down_p_k(const uint8_t* __restrict__ down, const int* __restrict__ ids, const float* __restrict__ w,
+                                                    const float* __restrict__ a, float* __restrict__ y, int dim) {
+    constexpr int ff = NB * QK;
+    __shared__ __align__(16) float as[K * ff];
+    for (int i = threadIdx.x; i < K * ff; i += 256) as[i] = a[i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, d = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (d >= dim) return;
+    const int h = lane >> 4, m = lane & 15;
+    const size_t rowb = (size_t) NB * BBP;
+    float acc = 0.f;
+#pragma unroll
+    for (int jb = h; jb < K * NB; jb += 2) {
+        const int j = jb / NB, b = jb % NB;
+        const uint8_t* row = down + ((size_t) __ldg(ids + j) * dim + d) * rowb;
+        acc += __ldg(w + j) * q6k_block_dot16(row + b * BBP, as + j * ff + b * QK, m);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[d] = acc;
+}
 }  // namespace
 
 extern "C" {
@@ -162,4 +243,21 @@ int wm_moe_down_q6k(const void* down, const int* ids, const float* w, const floa
         return 1;
     return (int) cudaGetLastError();
 }
+}
+
+// padded (212-byte block) variants, E041
+extern "C" int wm_moe_gate_up_q6k_p(const void* gate, const void* up, const int* ids, const float* x, float* a, int ff, int dim, int k, void* s) {
+    if (dim != 2048) return 1;
+    moe_gate_up_p_k<8><<<dim3((ff + 7) / 8, k), 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, ids, x, a, ff);
+    return (int) cudaGetLastError();
+}
+extern "C" int wm_moe_down_q6k_p(const void* down, const int* ids, const float* w, const float* a, float* y, int ff, int dim, int k, void* s) {
+    if (k != 8) return 1;
+    if (ff == 512)
+        moe_down_p_k<2, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
+    else if (ff == 256)
+        moe_down_p_k<1, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
+    else
+        return 1;
+    return (int) cudaGetLastError();
 }

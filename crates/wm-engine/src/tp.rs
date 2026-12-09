@@ -18,7 +18,8 @@ struct TpLayer {
     gate_exps: DeviceBuffer<u8>,
     up_exps: DeviceBuffer<u8>,
     down_exps: DeviceBuffer<u8>,
-    ff: usize, // this card's ff per expert
+    ff: usize,    // this card's ff per expert
+    padded: bool, // experts in 212-byte blocks (E041, `WM_Q6_PAD=1`)
 }
 
 pub struct TpEngine<'a> {
@@ -55,6 +56,7 @@ impl<'a> TpEngine<'a> {
         let n_exp = reference.n_expert();
         // E035: dense projections consumed by mvq may be repacked into Q8 planes (same bits out)
         let pack_q8 = std::env::var("WM_Q8_PLANES").as_deref() == Ok("1");
+        let pad_q6 = std::env::var("WM_Q6_PAD").as_deref() == Ok("1");
         let proj = |name: &str, rs: Option<&[Range<usize>]>, cs: Option<&[Range<usize>]>| -> R<DevMat> {
             let (bb, ty, k, rows) = tensor(files, name)?;
             let (v, r2, k2) = shard_bytes(bb, ty, k, rows, rs, cs);
@@ -127,7 +129,11 @@ impl<'a> TpEngine<'a> {
                         return Err(format!("{name}: H2 expects Q6_K experts"));
                     }
                     let (v, ..) = shard_bytes(bb, ty, k, rows, rs, cs);
-                    DeviceBuffer::from_slice(&v).map_err(e)
+                    if pad_q6 {
+                        DeviceBuffer::from_slice(&cu::q6k_pad212(&v)).map_err(e)
+                    } else {
+                        DeviceBuffer::from_slice(&v).map_err(e)
+                    }
                 };
                 let _ = (gb, gty, gk);
                 let gate_exps = q6("ffn_gate_exps.weight", Some(&erows), None)?;
@@ -148,6 +154,7 @@ impl<'a> TpEngine<'a> {
                     up_exps,
                     down_exps,
                     ff,
+                    padded: pad_q6,
                 };
                 let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len();
                 bytes += match &layer.mixer {
@@ -260,8 +267,13 @@ impl<'a> TpEngine<'a> {
         let k = self.reference.n_used();
         l.router.mv(&sc.x, &mut sc.logits_r)?;
         cu::moe_route(&sc.logits_r, self.reference.n_expert(), k, &mut sc.ids, &mut sc.wts).map_err(e)?;
-        cu::moe_gate_up_q6k(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
-        cu::moe_down_q6k(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+        if l.padded {
+            cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
+            cu::moe_down_q6k_p(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+        } else {
+            cu::moe_gate_up_q6k(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
+            cu::moe_down_q6k(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+        }
         l.sh_inp.mv(&sc.x, &mut sc.gl)?;
         sc.qx.set(&sc.x, D)?;
         let sff = l.sh_gate.rows();

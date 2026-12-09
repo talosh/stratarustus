@@ -87,6 +87,14 @@ mod sys {
             k: c_int,
             s: *mut c_void,
         ) -> c_int;
+        pub fn wm_moe_gate_up_q6k_p(
+            gate: *const c_void, up: *const c_void, ids: *const i32, x: *const f32, a: *mut f32,
+            ff: c_int, dim: c_int, k: c_int, s: *mut c_void,
+        ) -> c_int;
+        pub fn wm_moe_down_q6k_p(
+            down: *const c_void, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32,
+            ff: c_int, dim: c_int, k: c_int, s: *mut c_void,
+        ) -> c_int;
         pub fn wm_moe_down_q6k(
             down: *const c_void,
             ids: *const i32,
@@ -852,6 +860,51 @@ pub fn ple(w: &PleWeights, st: &mut PleDevState, key: &DeviceBuffer<f32>, value:
             eps,
             std::ptr::null_mut(),
         )
+    })
+}
+
+/// Q6_K bytes with every 210-byte block padded to 212 (4-byte aligned blocks) for the `_p` MoE kernels (E041).
+pub fn q6k_pad212(b: &[u8]) -> Vec<u8> {
+    assert!(b.len() % 210 == 0);
+    let mut out = Vec::with_capacity(b.len() / 210 * 212);
+    for blk in b.chunks_exact(210) {
+        out.extend_from_slice(blk);
+        out.extend_from_slice(&[0, 0]);
+    }
+    out
+}
+/// `moe_gate_up_q6k` on `q6k_pad212` experts.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_q6k_p(
+    gate: &DeviceBuffer<u8>,
+    up: &DeviceBuffer<u8>,
+    ids: &DeviceBuffer<i32>,
+    x: &DeviceBuffer<f32>,
+    a: &mut DeviceBuffer<f32>,
+    ff: usize,
+    dim: usize,
+    k: usize,
+) -> Result<()> {
+    assert!(x.len() >= dim && a.len() >= k * ff && ids.len() >= k);
+    ck(unsafe {
+        sys::wm_moe_gate_up_q6k_p(gate.ptr, up.ptr, ids.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, std::ptr::null_mut())
+    })
+}
+/// `moe_down_q6k` on `q6k_pad212` experts.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_q6k_p(
+    down: &DeviceBuffer<u8>,
+    ids: &DeviceBuffer<i32>,
+    w: &DeviceBuffer<f32>,
+    a: &DeviceBuffer<f32>,
+    y: &mut DeviceBuffer<f32>,
+    ff: usize,
+    dim: usize,
+    k: usize,
+) -> Result<()> {
+    assert!(y.len() >= dim && a.len() >= k * ff && ids.len() >= k && w.len() >= k);
+    ck(unsafe {
+        sys::wm_moe_down_q6k_p(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, std::ptr::null_mut())
     })
 }
 
