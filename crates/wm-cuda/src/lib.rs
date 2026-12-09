@@ -20,6 +20,11 @@ mod sys {
         pub fn cudaEventSynchronize(e: *mut c_void) -> c_int;
         pub fn cudaEventElapsedTime(ms: *mut f32, a: *mut c_void, b: *mut c_void) -> c_int;
         pub fn cudaEventDestroy(e: *mut c_void) -> c_int;
+        pub fn cudaEventCreateWithFlags(e: *mut *mut c_void, flags: u32) -> c_int;
+        pub fn cudaStreamWaitEvent(s: *mut c_void, e: *mut c_void, flags: u32) -> c_int;
+        pub fn cudaHostAlloc(p: *mut *mut c_void, n: usize, flags: u32) -> c_int;
+        pub fn cudaFreeHost(p: *mut c_void) -> c_int;
+        pub fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int, s: *mut c_void) -> c_int;
         pub fn wm_quantize_x_q8(
             x: *const f32,
             xq: *mut i8,
@@ -252,6 +257,118 @@ impl<T: Copy> DeviceBuffer<T> {
 impl<T: Copy> Drop for DeviceBuffer<T> {
     fn drop(&mut self) {
         unsafe { sys::cudaFree(self.ptr) };
+    }
+}
+
+// ---- pinned host memory, events, async copies: the host-staged card-to-card exchange (HARDWARE.md: never peer access)
+
+/// Page-locked host memory, usable from every device (cudaHostAllocPortable).
+pub struct PinnedHost<T: Copy> {
+    ptr: *mut c_void,
+    len: usize,
+    _t: std::marker::PhantomData<T>,
+}
+impl<T: Copy> PinnedHost<T> {
+    pub fn new(len: usize) -> Result<Self> {
+        let mut ptr = std::ptr::null_mut();
+        ck(unsafe { sys::cudaHostAlloc(&mut ptr, len.max(1) * std::mem::size_of::<T>(), 1) })?;
+        Ok(PinnedHost { ptr, len, _t: std::marker::PhantomData })
+    }
+    pub fn as_slice(&self) -> &[T] {
+        // SAFETY: ptr owns len elements of T for the lifetime of self; callers synchronise before reading.
+        unsafe { std::slice::from_raw_parts(self.ptr as *const T, self.len) }
+    }
+}
+impl<T: Copy> Drop for PinnedHost<T> {
+    fn drop(&mut self) {
+        unsafe { sys::cudaFreeHost(self.ptr) };
+    }
+}
+
+/// A CUDA event without timing (for ordering, possibly across devices).
+pub struct Event(*mut c_void);
+impl Event {
+    /// Created on the current device.
+    pub fn new() -> Result<Self> {
+        let mut e = std::ptr::null_mut();
+        ck(unsafe { sys::cudaEventCreateWithFlags(&mut e, 2) })?;
+        Ok(Event(e))
+    }
+    /// Record on the current device's default stream (the event must belong to the current device).
+    pub fn record(&self) -> Result<()> {
+        ck(unsafe { sys::cudaEventRecord(self.0, std::ptr::null_mut()) })
+    }
+    /// Make the current device's default stream wait for the last record (the event may be another device's).
+    pub fn wait(&self) -> Result<()> {
+        ck(unsafe { sys::cudaStreamWaitEvent(std::ptr::null_mut(), self.0, 0) })
+    }
+    pub fn synchronize(&self) -> Result<()> {
+        ck(unsafe { sys::cudaEventSynchronize(self.0) })
+    }
+}
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe { sys::cudaEventDestroy(self.0) };
+    }
+}
+
+/// Async device -> pinned host copy of `n` elements at element offset `off` of `dst`, on the default stream.
+pub fn copy_d2h_async<T: Copy>(dst: &PinnedHost<T>, off: usize, src: &DeviceBuffer<T>, n: usize) -> Result<()> {
+    assert!(off + n <= dst.len && n <= src.len);
+    let sz = std::mem::size_of::<T>();
+    ck(unsafe { sys::cudaMemcpyAsync((dst.ptr as *mut u8).add(off * sz) as *mut c_void, src.ptr, n * sz, 2, std::ptr::null_mut()) })
+}
+/// Async pinned host -> device copy of `n` elements from element offset `off` of `src`, on the default stream.
+pub fn copy_h2d_async<T: Copy>(dst: &mut DeviceBuffer<T>, src: &PinnedHost<T>, off: usize, n: usize) -> Result<()> {
+    assert!(off + n <= src.len && n <= dst.len);
+    let sz = std::mem::size_of::<T>();
+    ck(unsafe { sys::cudaMemcpyAsync(dst.ptr, (src.ptr as *const u8).add(off * sz) as *const c_void, n * sz, 1, std::ptr::null_mut()) })
+}
+
+/// Sum of two partial vectors living on two devices, left on both: `x_c = x_c + x_other` (f32 addition commutes, so
+/// both cards end with the same bits). Host-staged with cross-device event waits: the CPU never blocks. Two host
+/// slots per card suffice: card c reaches exchange i + 1's copy only after waiting for the other card's copy at i,
+/// which its stream orders after its read of exchange i - 1's slot.
+pub struct Allreduce2 {
+    devs: [i32; 2],
+    host: [PinnedHost<f32>; 2],
+    ready: [Event; 2],
+    recv: [DeviceBuffer<f32>; 2],
+    cap: usize,
+    n_calls: usize,
+}
+impl Allreduce2 {
+    pub fn new(devs: [i32; 2], cap: usize) -> Result<Self> {
+        let mk = |d: i32| -> Result<(Event, DeviceBuffer<f32>)> {
+            set_device(d)?;
+            Ok((Event::new()?, DeviceBuffer::new(cap)?))
+        };
+        let (e0, r0) = mk(devs[0])?;
+        let (e1, r1) = mk(devs[1])?;
+        Ok(Allreduce2 { devs, host: [PinnedHost::new(2 * cap)?, PinnedHost::new(2 * cap)?], ready: [e0, e1], recv: [r0, r1], cap, n_calls: 0 })
+    }
+    pub fn devices(&self) -> [i32; 2] {
+        self.devs
+    }
+    /// Enqueue; leaves the current device set to devs[1].
+    pub fn run(&mut self, x0: &mut DeviceBuffer<f32>, x1: &mut DeviceBuffer<f32>, n: usize) -> Result<()> {
+        assert!(n <= self.cap);
+        let off = (self.n_calls % 2) * self.cap;
+        self.n_calls += 1;
+        set_device(self.devs[0])?;
+        copy_d2h_async(&self.host[0], off, x0, n)?;
+        self.ready[0].record()?;
+        set_device(self.devs[1])?;
+        copy_d2h_async(&self.host[1], off, x1, n)?;
+        self.ready[1].record()?;
+        set_device(self.devs[0])?;
+        self.ready[1].wait()?;
+        copy_h2d_async(&mut self.recv[0], &self.host[1], off, n)?;
+        axpy(x0, &self.recv[0], 1.0, n)?;
+        set_device(self.devs[1])?;
+        self.ready[0].wait()?;
+        copy_h2d_async(&mut self.recv[1], &self.host[0], off, n)?;
+        axpy(x1, &self.recv[1], 1.0, n)
     }
 }
 

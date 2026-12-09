@@ -56,3 +56,34 @@ Kernel list for v0 (each with an L0 test against `wm-ref`): Q8_0 matvec (have), 
 
 - ~~Close M1: sweep 2~~ done (E022–E024, all null).
 - ~~Upstream test build and GatedResidual head-to-head~~ done: `upstream/build/gguf-tests`, `bench/upstream/build.sh`, E025.
+
+## Amendment 2 (2026-12-09): H2, every layer split over both cards
+
+**Where M3 v1 stands.** Both cards hold every weight (K = 21 layer split). Decode is 45.8 t/s (21.8 ms/token, E032). Only one card works at a time (H1). Measured kernel efficiencies are 150–200 GB/s of 273. The rest of the gap to the ~170 t/s two-card floor is the idle card.
+
+**Design.** Each layer runs on both cards at once. Each card holds half of every projection, and the hyper-connection state h is replicated bit-identically on both.
+
+| Part | Split | Notes |
+|---|---|---|
+| GatedResidual (attn, ffn, out_hc), router, PLE (layer 1) | replicated | Same inputs give the same outputs on both cards. |
+| GDN | card c: K heads 8c..8c+7, V heads 8c..8c+7 and 16+8c..16+8c+7 | V head j uses K head j % 16. Locally that becomes j % 8 with 8 K / 16 V heads, so nothing is replicated. qkv / conv / z / beta / alpha / a / dt rows by head; ssm_out by columns, giving a partial o. |
+| Attention | card c: kv head c, q heads 8c..8c+7 | attn_output by columns, giving a partial o. KV cache halves. |
+| Routed MoE | every expert's ff halved: gate/up rows 256c..256c+255, down column block c (one Q6_K block per row) | Perfectly balanced; expert-parallel would leave the max of Binomial(8, ½) ≈ 5.1 experts on one card. |
+| Shared expert | ff halved the same way | The sigmoid gate is replicated and applied to each partial. |
+| Output head | vocab halves | Logits are downloaded from both cards. |
+
+**Exchange.** There are 2 per layer: the mixer output o and the MoE output y, each a partial [2048] f32 (8 KB).
+- Each card copies its partial to pinned host memory with D2H async and records an event.
+- The other card's stream waits on that event (cross-device `cudaStreamWaitEvent`), copies it in with H2D async, then adds `own + other`.
+- f32 addition is commutative, so both cards get the same bits.
+- The CPU never blocks inside a token: it enqueues the whole forward ahead.
+- Peer access stays disabled (HARDWARE.md).
+
+**Expected.** The non-replicated ~19.5 ms halves to ~9.8. Add replicated GatedResidual ~2.3 and 80 exchanges at ~15–25 µs (≤ 2 ms). That gives ~13–14 ms/token, i.e. **~70 t/s plain greedy**, before MTP. Measure the exchange first (step a); stop if it is above ~40 µs.
+
+**Steps.**
+- a. Streams/events/pinned bindings; exchange microbenchmark.
+- b. Head counts become kernel parameters (GDN NK/NV, attention NH/NKV), with L0 tests unchanged.
+- c. Shard repacks (row sets, column block ranges) for Q8_0 / Q6_K / f32.
+- d. Engine `Placement::Tp`, checked against M3 v1 (argmax equal, taps ~1e-6 apart from summation order) and against the oracle.
+- e. Measure.
