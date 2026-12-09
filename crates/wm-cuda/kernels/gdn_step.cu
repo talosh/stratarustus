@@ -7,11 +7,11 @@
 #include <cstdint>
 
 namespace {
-constexpr int C = 8192, NK = 16, NV = 32, DK = 128, DV = 128;
+constexpr int DK = 128, DV = 128;   // head counts are runtime (a card of the H2 split holds 8 K / 16 V heads)
 
 __device__ __forceinline__ float sigm(float v) { return 1.f / (1.f + __expf(-v)); }
 
-__global__ void gdn_conv_k(const float* __restrict__ raw, const float* __restrict__ w, float* __restrict__ st, float* __restrict__ c) {
+__global__ void gdn_conv_k(const float* __restrict__ raw, const float* __restrict__ w, float* __restrict__ st, float* __restrict__ c, int C) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= C) return;
     const float4 wv = *(const float4*) (w + 4 * ch);
@@ -34,7 +34,7 @@ __device__ float block_sum128(float v, float* sh) {   // 128 threads
 
 __global__ void __launch_bounds__(128) gdn_rule_k(const float* __restrict__ c, const float* __restrict__ z, const float* __restrict__ bv,
                                                   const float* __restrict__ av, const float* __restrict__ A, const float* __restrict__ dt_bias,
-                                                  const float* __restrict__ norm, float* __restrict__ S, float* __restrict__ o, float eps) {
+                                                  const float* __restrict__ norm, float* __restrict__ S, float* __restrict__ o, float eps, int NK) {
     __shared__ float q[DK], k[DK], sh[4];
     const int j = blockIdx.x, kh = j % NK, t = threadIdx.x;
     const float qv = c[kh * DK + t], kv = c[NK * DK + kh * DK + t];
@@ -62,13 +62,16 @@ __global__ void __launch_bounds__(128) gdn_rule_k(const float* __restrict__ c, c
 }
 }  // namespace
 
-// raw [8192] = W_qkv x; conv_w [8192][4]; conv_state [3][8192] (updated); c [8192] scratch; z [4096]; b, a [32];
-// A = ssm_a (-exp(A_log)) [32]; dt_bias [32]; norm [128]; S [32][128][128] (updated); o [4096].
+// nk K heads, nv V heads (V head j uses K head j % nk); C = 128 (2 nk + nv) channels.
+// raw [C] = W_qkv x (q | k | v); conv_w [C][4]; conv_state [3][C] (updated); c [C] scratch; z [nv*128]; b, a [nv];
+// A = ssm_a (-exp(A_log)) [nv]; dt_bias [nv]; norm [128]; S [nv][128][128] (updated); o [nv*128].
 extern "C" int wm_gdn_step(const float* raw, const float* conv_w, float* conv_state, float* c, const float* z, const float* b,
                            const float* a, const float* A, const float* dt_bias, const float* norm, float* S, float* o, float eps,
-                           void* stream) {
+                           int nk, int nv, void* stream) {
     cudaStream_t s = (cudaStream_t) stream;
-    gdn_conv_k<<<C / 256, 256, 0, s>>>(raw, conv_w, conv_state, c);
-    gdn_rule_k<<<NV, 128, 0, s>>>(c, z, b, a, A, dt_bias, norm, S, o, eps);
+    const int C = DK * 2 * nk + DV * nv;
+    if (nv % nk || C % 256) return 1;
+    gdn_conv_k<<<C / 256, 256, 0, s>>>(raw, conv_w, conv_state, c, C);
+    gdn_rule_k<<<nv, 128, 0, s>>>(c, z, b, a, A, dt_bias, norm, S, o, eps, nk);
     return (int) cudaGetLastError();
 }

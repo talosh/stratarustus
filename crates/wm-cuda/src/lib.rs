@@ -124,6 +124,8 @@ mod sys {
             rope_dims: c_int,
             base: f32,
             eps: f32,
+            nh: c_int,
+            nkv: c_int,
             s: *mut c_void,
         ) -> c_int;
         pub fn wm_gdn_step(
@@ -140,6 +142,8 @@ mod sys {
             s_state: *mut f32,
             o: *mut f32,
             eps: f32,
+            nk: c_int,
+            nv: c_int,
             s: *mut c_void,
         ) -> c_int;
         pub fn wm_q6_k_matvec_f32(
@@ -430,14 +434,23 @@ pub struct AttnDevState {
     pub k: DeviceBuffer<f32>,
     pub v: DeviceBuffer<f32>,
     pub q: DeviceBuffer<f32>,
+    pub nh: usize,
+    pub nkv: usize,
 }
 pub const ATTN_MAX_CTX: usize = 2048;
 impl AttnDevState {
+    /// The whole layer: 16 q heads, 2 kv heads.
     pub fn new() -> Result<Self> {
+        Self::with_heads(16, 2)
+    }
+    /// A shard of the layer (H2: 8 q heads, 1 kv head per card).
+    pub fn with_heads(nh: usize, nkv: usize) -> Result<Self> {
         Ok(AttnDevState {
-            k: DeviceBuffer::new(ATTN_MAX_CTX * 2 * 256)?,
-            v: DeviceBuffer::new(ATTN_MAX_CTX * 2 * 256)?,
-            q: DeviceBuffer::new(16 * 256)?,
+            k: DeviceBuffer::new(ATTN_MAX_CTX * nkv * 256)?,
+            v: DeviceBuffer::new(ATTN_MAX_CTX * nkv * 256)?,
+            q: DeviceBuffer::new(nh * 256)?,
+            nh,
+            nkv,
         })
     }
 }
@@ -456,7 +469,8 @@ pub fn attn_decode(
     base: f32,
     eps: f32,
 ) -> Result<()> {
-    assert!(pos < ATTN_MAX_CTX && qg.len() >= 8192 && k.len() >= 512 && v.len() >= 512 && o.len() >= 4096);
+    let (nh, nkv) = (st.nh, st.nkv);
+    assert!(pos < ATTN_MAX_CTX && qg.len() >= nh * 512 && k.len() >= nkv * 256 && v.len() >= nkv * 256 && o.len() >= nh * 256);
     ck(unsafe {
         sys::wm_attn_decode(
             qg.as_ptr(),
@@ -472,6 +486,8 @@ pub fn attn_decode(
             rope_dims as c_int,
             base,
             eps,
+            nh as c_int,
+            nkv as c_int,
             std::ptr::null_mut(),
         )
     })
@@ -489,13 +505,23 @@ pub struct GdnDevState {
     pub conv: DeviceBuffer<f32>,
     pub s: DeviceBuffer<f32>,
     pub c: DeviceBuffer<f32>,
+    pub nk: usize,
+    pub nv: usize,
 }
 impl GdnDevState {
+    /// The whole layer: 16 K heads, 32 V heads.
     pub fn new() -> Result<Self> {
+        Self::with_heads(16, 32)
+    }
+    /// A shard (H2: 8 K, 16 V heads per card). Channels C = 128 (2 nk + nv).
+    pub fn with_heads(nk: usize, nv: usize) -> Result<Self> {
+        let c = 128 * (2 * nk + nv);
         Ok(GdnDevState {
-            conv: DeviceBuffer::from_slice(&vec![0f32; 3 * 8192])?,
-            s: DeviceBuffer::from_slice(&vec![0f32; 32 * 128 * 128])?,
-            c: DeviceBuffer::new(8192)?,
+            conv: DeviceBuffer::from_slice(&vec![0f32; 3 * c])?,
+            s: DeviceBuffer::from_slice(&vec![0f32; nv * 128 * 128])?,
+            c: DeviceBuffer::new(c)?,
+            nk,
+            nv,
         })
     }
 }
@@ -511,7 +537,9 @@ pub fn gdn_step(
     o: &mut DeviceBuffer<f32>,
     eps: f32,
 ) -> Result<()> {
-    assert!(raw.len() >= 8192 && z.len() >= 4096 && b.len() >= 32 && a.len() >= 32 && o.len() >= 4096);
+    let (nk, nv) = (st.nk, st.nv);
+    let c = 128 * (2 * nk + nv);
+    assert!(raw.len() >= c && z.len() >= nv * 128 && b.len() >= nv && a.len() >= nv && o.len() >= nv * 128 && w.conv_w.len() >= 4 * c);
     ck(unsafe {
         sys::wm_gdn_step(
             raw.as_ptr(),
@@ -527,6 +555,8 @@ pub fn gdn_step(
             st.s.as_mut_ptr(),
             o.as_mut_ptr(),
             eps,
+            nk as c_int,
+            nv as c_int,
             std::ptr::null_mut(),
         )
     })

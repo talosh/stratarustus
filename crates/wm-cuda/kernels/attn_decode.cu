@@ -6,7 +6,7 @@
 #include <cstdint>
 
 namespace {
-constexpr int NH = 16, NKV = 2, HD = 256, MAXCTX = 2048;
+constexpr int HD = 256, MAXCTX = 2048;   // head counts are runtime (a card of the H2 split holds 8 q / 1 kv head)
 
 __device__ float block_sum256(float v, float* sh) {
 #pragma unroll
@@ -33,7 +33,8 @@ __device__ float block_max256(float v, float* sh) {
 
 __global__ void __launch_bounds__(256) attn_prep_k(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin,
                                                    const float* __restrict__ qn, const float* __restrict__ kn, float* __restrict__ q,
-                                                   float* __restrict__ kc, float* __restrict__ vc, int pos, int rope_dims, float base, float eps) {
+                                                   float* __restrict__ kc, float* __restrict__ vc, int pos, int rope_dims, float base, float eps, int NH,
+                                                   int NKV) {
     __shared__ float sh[8], buf[HD];
     const int h = blockIdx.x, d = threadIdx.x;
     const bool isq = h < NH;
@@ -59,7 +60,7 @@ __global__ void __launch_bounds__(256) attn_prep_k(const float* __restrict__ qg,
 }
 
 __global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, const float* __restrict__ qg, const float* __restrict__ kc,
-                                                  const float* __restrict__ vc, float* __restrict__ o, int n_ctx) {
+                                                  const float* __restrict__ vc, float* __restrict__ o, int n_ctx, int NH, int NKV) {
     __shared__ float sh[8], qs[HD], sc[MAXCTX];
     const int h = blockIdx.x, g = h / (NH / NKV), t = threadIdx.x;
     qs[t] = q[h * HD + t];
@@ -87,13 +88,14 @@ __global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, c
 }
 }  // namespace
 
-// qg [16][512] = W_q x (q | gate per head), k, v [2][256]; q_norm, k_norm [256]; q [16][256] scratch;
-// kc, vc [max_ctx][2][256] (written at pos); o [16][256].
+// nh q heads, nkv kv heads (q head h uses kv head h / (nh / nkv)).
+// qg [nh][512] = W_q x (q | gate per head), k, v [nkv][256]; q_norm, k_norm [256]; q [nh][256] scratch;
+// kc, vc [max_ctx][nkv][256] (written at pos); o [nh][256].
 extern "C" int wm_attn_decode(const float* qg, const float* k, const float* v, const float* q_norm, const float* k_norm, float* q, float* kc,
-                              float* vc, float* o, int pos, int rope_dims, float base, float eps, void* stream) {
-    if (pos >= MAXCTX) return 1;
+                              float* vc, float* o, int pos, int rope_dims, float base, float eps, int nh, int nkv, void* stream) {
+    if (pos >= MAXCTX || nh % nkv) return 1;
     cudaStream_t s = (cudaStream_t) stream;
-    attn_prep_k<<<NH + NKV, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps);
-    attn_dec_k<<<NH, 256, 0, s>>>(q, qg, kc, vc, o, pos + 1);
+    attn_prep_k<<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv);
+    attn_dec_k<<<nh, 256, 0, s>>>(q, qg, kc, vc, o, pos + 1, nh, nkv);
     return (int) cudaGetLastError();
 }

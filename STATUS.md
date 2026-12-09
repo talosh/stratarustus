@@ -1,6 +1,6 @@
 # STATUS — 2026-12-09
 
-**Milestone:** M0 done (first target Q6, owner decision). M1 done (B2 ≈ B1). M2 (Rust workspace) in progress, M5 started, M3 started (`docs/M3_PLAN.md`): CPU reference forward `wm-ref` reproduces the oracle (E026, E027); **GPU engine v0 runs Q6 end to end, argmax 16/16 vs the oracle** (E028, 0.42 s/token, one card, experts from host). **M3 v1: two cards, all weights resident, MoE/PLE on the device, 44.9 t/s plain greedy decode** (E029–E031; upstream B2 60.4 t/s with MTP).
+**Milestone:** M0 done (first target Q6, owner decision). M1 done (B2 ≈ B1). M2 (Rust workspace) in progress, M5 started, M3 started (`docs/M3_PLAN.md`): CPU reference forward `wm-ref` reproduces the oracle (E026, E027); **GPU engine v0 runs Q6 end to end, argmax 16/16 vs the oracle** (E028, 0.42 s/token, one card, experts from host). **M3 v1: two cards, all weights resident, MoE/PLE on the device, 44.9 t/s plain greedy decode** (E029–E032, now 45.8 t/s; upstream B2 60.4 t/s with MTP). H2 (each layer split over both cards) under way: exchange primitive and head-parametrised kernels done (E033–E034), `TpEngine` built, not yet validated. Kernel inventory and per-kernel profile: `docs/M3_KERNELS.md`. **Paused for a kernel pass (owner).**
 
 ## Done
 - Repo set up: rules (AGENTS.md), spec (docs/BRIEF.md with amendments A1–A3), plan (ROADMAP.md), and the doc set.

@@ -87,3 +87,11 @@ Kernel list for v0 (each with an L0 test against `wm-ref`): Q8_0 matvec (have), 
 - c. Shard repacks (row sets, column block ranges) for Q8_0 / Q6_K / f32.
 - d. Engine `Placement::Tp`, checked against M3 v1 (argmax equal, taps ~1e-6 apart from summation order) and against the oracle.
 - e. Measure.
+
+**Progress (2026-12-09, paused at the owner's request for a kernel pass):**
+- a done (E033, 22–24 µs per exchange).
+- b done (E034).
+- c done: `shard_bytes` / `DevMat::shard`; moe_down accepts ff 256.
+- d: `crates/wm-engine/src/tp.rs` `TpEngine` builds but has **not been run or validated**, and is not wired into the CLI.
+- Next for H2: add `--tp` to ref-forward / generate; check argmax and taps vs M3 v1 and the oracle; measure.
+- The kernel facts and per-kernel profile for the kernel pass are in `docs/M3_KERNELS.md`.

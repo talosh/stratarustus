@@ -6,10 +6,14 @@
 //! v0's mode (experts copied from the host per token) stays available for one-card runs. PLE: the host gathers the
 //! token's n-gram rows (they depend only on tokens, 8 KB), the device does the rest. Every op is L0-tested against
 //! wm-ref.
+use std::ops::Range;
 use wm_core::gguf::GgufFile;
 use wm_cpu::dequant::{self, dequant_row, row_bytes};
 use wm_cuda as cu;
 use wm_cuda::DeviceBuffer;
+
+mod tp;
+pub use tp::{TpEngine, TpState};
 
 const D: usize = 2048;
 const H: usize = 8192;
@@ -32,9 +36,43 @@ fn tensor<'a>(files: &'a [GgufFile], name: &str) -> R<(&'a [u8], u32, usize, usi
     Ok((f.tensor_data(t), t.type_id, t.dims[0] as usize, t.dims[1..].iter().product::<u64>() as usize))
 }
 
+/// The GGUF bytes of a block of a [rows][k] tensor: the given row ranges, and within each row the given column ranges
+/// (element indices, multiples of the type's block). `None` = all. Returns (bytes, rows, k) of the block.
+fn shard_bytes(b: &[u8], ty: u32, k: usize, rows: usize, rsel: Option<&[Range<usize>]>, csel: Option<&[Range<usize>]>) -> (Vec<u8>, usize, usize) {
+    let (be, bb) = dequant::block_shape(ty).expect("known type");
+    let rb = row_bytes(ty, k);
+    let all_r = [0..rows];
+    let all_c = [0..k];
+    let rsel = rsel.unwrap_or(&all_r);
+    let csel = csel.unwrap_or(&all_c);
+    let k2: usize = csel.iter().map(|c| c.len()).sum();
+    let mut out = Vec::with_capacity(rsel.iter().map(|r| r.len()).sum::<usize>() * row_bytes(ty, k2));
+    let mut n_rows = 0;
+    for rr in rsel {
+        assert!(rr.end <= rows);
+        for r in rr.clone() {
+            for c in csel {
+                assert!(c.start % be == 0 && c.end % be == 0 && c.end <= k, "column range {c:?} not block aligned");
+                out.extend_from_slice(&b[r * rb + c.start / be * bb..r * rb + c.end / be * bb]);
+            }
+            n_rows += 1;
+        }
+    }
+    (out, n_rows, k2)
+}
+
 impl DevMat {
     fn upload(files: &[GgufFile], name: &str) -> R<Self> {
         let (b, ty, k, rows) = tensor(files, name)?;
+        Self::from_raw(b, ty, rows, k)
+    }
+    /// Rows `rsel` / columns `csel` of a tensor (H2 shards).
+    fn shard(files: &[GgufFile], name: &str, rsel: Option<&[Range<usize>]>, csel: Option<&[Range<usize>]>) -> R<Self> {
+        let (b, ty, k, rows) = tensor(files, name)?;
+        let (v, r2, k2) = shard_bytes(b, ty, k, rows, rsel, csel);
+        Self::from_raw(&v, ty, r2, k2)
+    }
+    fn from_raw(b: &[u8], ty: u32, rows: usize, k: usize) -> R<Self> {
         Ok(match ty {
             dequant::Q8_0 => DevMat::Q8(DeviceBuffer::from_slice(b).map_err(e)?, rows, k),
             dequant::Q6_K => DevMat::Q6K(DeviceBuffer::from_slice(b).map_err(e)?, rows, k),
@@ -47,6 +85,11 @@ impl DevMat {
                 DevMat::F32(DeviceBuffer::from_slice(&v).map_err(e)?, rows, k)
             }
         })
+    }
+    fn k(&self) -> usize {
+        match self {
+            DevMat::Q8(_, _, k) | DevMat::Q6K(_, _, k) | DevMat::F32(_, _, k) => *k,
+        }
     }
     fn rows(&self) -> usize {
         match self {
@@ -99,7 +142,10 @@ impl Qx {
 }
 
 fn dev_f32(files: &[GgufFile], name: &str) -> R<DeviceBuffer<f32>> {
-    match DevMat::upload(files, name)? {
+    into_f32(DevMat::upload(files, name)?, name)
+}
+fn into_f32(m: DevMat, name: &str) -> R<DeviceBuffer<f32>> {
+    match m {
         DevMat::F32(b, ..) => Ok(b),
         _ => Err(format!("{name}: expected a float tensor")),
     }
@@ -233,6 +279,42 @@ struct Scratch {
     logits: Option<DeviceBuffer<f32>>,
     qx: Qx,
     emb: DeviceBuffer<f32>, // PLE n-gram embedding [16 x 128]
+}
+
+impl Scratch {
+    /// On the current device. `act`: MoE activations [k][ff]; `stage`: v0 expert staging bytes; `logits`: head rows.
+    fn new(router_rows: usize, act: usize, stage: [usize; 3], logits: Option<usize>) -> R<Self> {
+        let nb = |n| DeviceBuffer::<f32>::new(n).map_err(e);
+        let sb = |n| DeviceBuffer::<u8>::new(n).map_err(e);
+        Ok(Scratch {
+            h: nb(H)?,
+            x: nb(D)?,
+            o: nb(D)?,
+            y: nb(D)?,
+            big: nb(H)?,
+            mid: nb(4096)?,
+            core: nb(4096)?,
+            k: nb(512)?,
+            v: nb(512)?,
+            g: nb(512)?,
+            u: nb(512)?,
+            a: nb(512)?,
+            logits_r: nb(router_rows)?,
+            gl: nb(1)?,
+            ids: DeviceBuffer::<i32>::new(8).map_err(e)?,
+            wts: nb(8)?,
+            act: nb(act)?,
+            stage: [sb(stage[0])?, sb(stage[1])?, sb(stage[2])?],
+            hc: cu::HcScratch::new().map_err(e)?,
+            tap: nb(D)?,
+            logits: match logits {
+                Some(n) => Some(nb(n)?),
+                None => None,
+            },
+            qx: Qx::new(4096)?,
+            emb: nb(D)?,
+        })
+    }
 }
 
 /// Where layers go. `split[i]` = (device, first layer); the last entry runs to the end and also holds the head.
@@ -404,36 +486,13 @@ impl<'a> Engine<'a> {
         let mut sc = vec![];
         for &(dev, _) in &self.placement.split {
             cu::set_device(dev).map_err(e)?;
-            let nb = |n| DeviceBuffer::<f32>::new(n).map_err(e);
             let ex = &self.layers[0];
-            let stage = |x: &Experts| DeviceBuffer::<u8>::new(if x.dev.is_some() { 1 } else { x.per_expert() }).map_err(e);
+            let stage = |x: &Experts| if x.dev.is_some() { 1 } else { x.per_expert() };
+            let logits = if dev == self.head_dev { Some(self.head.rows()) } else { None };
+            let st = [stage(&ex.gate_exps), stage(&ex.up_exps), stage(&ex.down_exps)];
             sc.push((
                 dev,
-                Scratch {
-                    h: nb(H)?,
-                    x: nb(D)?,
-                    o: nb(D)?,
-                    y: nb(D)?,
-                    big: nb(H)?,
-                    mid: nb(4096)?,
-                    core: nb(4096)?,
-                    k: nb(512)?,
-                    v: nb(512)?,
-                    g: nb(512)?,
-                    u: nb(512)?,
-                    a: nb(512)?,
-                    logits_r: nb(ex.router.rows())?,
-                    gl: nb(1)?,
-                    ids: DeviceBuffer::<i32>::new(8).map_err(e)?,
-                    wts: nb(8)?,
-                    act: nb(8 * ex.gate_exps.rows)?,
-                    stage: [stage(&ex.gate_exps)?, stage(&ex.up_exps)?, stage(&ex.down_exps)?],
-                    hc: cu::HcScratch::new().map_err(e)?,
-                    tap: nb(D)?,
-                    logits: if dev == self.head_dev { Some(nb(self.head.rows())?) } else { None },
-                    qx: Qx::new(4096)?,
-                    emb: nb(D)?,
-                },
+                Scratch::new(ex.router.rows(), 8 * ex.gate_exps.rows, st, logits)?,
             ));
         }
         Ok(EngineState { layers, ple: wm_ref::State::new(&self.reference), sc, pos: 0 })

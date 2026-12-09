@@ -1,0 +1,340 @@
+//! H2 (docs/M3_PLAN.md Amendment 2): every layer split over two cards. Each card holds half of every projection
+//! (GDN / attention heads, the ff half of every expert and of the shared expert, half the vocab). The hyper-connection
+//! state, GatedResidual, router and PLE are replicated, so h stays bit-identical on both cards. Two host-staged
+//! all-reduces per layer (mixer output, MoE output); the CPU enqueues a whole token without blocking.
+use super::*;
+use std::ops::Range;
+
+struct TpLayer {
+    ple: Option<PleBlock>,
+    attn_hc: Gr,
+    ffn_hc: Gr,
+    mixer: Mixer,
+    router: DevMat,
+    sh_inp: DevMat,
+    sh_gate: DevMat,
+    sh_up: DevMat,
+    sh_down: DevMat,
+    gate_exps: DeviceBuffer<u8>,
+    up_exps: DeviceBuffer<u8>,
+    down_exps: DeviceBuffer<u8>,
+    ff: usize, // this card's ff per expert
+}
+
+pub struct TpEngine<'a> {
+    pub reference: wm_ref::Model<'a>,
+    devs: [i32; 2],
+    layers: Vec<[TpLayer; 2]>,
+    out_hc: [Gr; 2],
+    head: [DevMat; 2],
+    rope_dims: usize,
+    rope_base: f32,
+    /// Resident bytes per card.
+    pub resident: [usize; 2],
+    /// Collect per-layer taps and routing (device-to-host copies per layer; off for speed runs).
+    pub taps: bool,
+}
+
+pub struct TpState {
+    layers: Vec<[LayerState; 2]>,
+    ple: wm_ref::State,
+    sc: Vec<Scratch>,
+    ar: cu::Allreduce2,
+    pub pos: usize,
+}
+
+fn mat_bytes(m: &DevMat) -> usize {
+    m.bytes()
+}
+
+impl<'a> TpEngine<'a> {
+    pub fn load(files: &'a [GgufFile], devs: [i32; 2]) -> R<Self> {
+        let reference = wm_ref::Model::load(files)?;
+        let meta_u = |k: &str| files.iter().find_map(|f| f.meta_u64(k)).ok_or(format!("missing {k}"));
+        let n_layer = meta_u("qwen4exp.block_count")? as usize;
+        let n_exp = reference.n_expert();
+        let mut resident = [0usize; 2];
+        let mut layers = vec![];
+        for l in 0..n_layer {
+            let b = |s: &str| format!("blk.{l}.{s}");
+            let has = |s: &str| files.iter().any(|f| f.tensor(&b(s)).is_some());
+            let mut pair = vec![];
+            for (c, &dev) in devs.iter().enumerate() {
+                cu::set_device(dev).map_err(e)?;
+                let r = |a: usize, n: usize| a..a + n;
+                let mixer = if has("ssm_out.weight") {
+                    // K heads 8c..8c+7; V heads 8c..8c+7 and 16+8c..16+8c+7 (V head j uses K head j % 16)
+                    let qkv: Vec<Range<usize>> = vec![r(1024 * c, 1024), r(2048 + 1024 * c, 1024), r(4096 + 1024 * c, 1024), r(6144 + 1024 * c, 1024)];
+                    let vrows: Vec<Range<usize>> = vec![r(1024 * c, 1024), r(2048 + 1024 * c, 1024)];
+                    let vheads: Vec<Range<usize>> = vec![r(8 * c, 8), r(16 + 8 * c, 8)];
+                    Mixer::Gdn {
+                        qkv: DevMat::shard(files, &b("attn_qkv.weight"), Some(&qkv), None)?,
+                        z: DevMat::shard(files, &b("attn_gate.weight"), Some(&vrows), None)?,
+                        beta: DevMat::shard(files, &b("ssm_beta.weight"), Some(&vheads), None)?,
+                        alpha: DevMat::shard(files, &b("ssm_alpha.weight"), Some(&vheads), None)?,
+                        w: cu::GdnWeights {
+                            conv_w: into_f32(DevMat::shard(files, &b("ssm_conv1d.weight"), Some(&qkv), None)?, "conv")?,
+                            a: into_f32(DevMat::shard(files, &b("ssm_a"), None, Some(&vheads))?, "ssm_a")?,
+                            dt_bias: into_f32(DevMat::shard(files, &b("ssm_dt.bias"), None, Some(&vheads))?, "dt")?,
+                            norm: dev_f32(files, &b("ssm_norm.weight"))?,
+                        },
+                        out: DevMat::shard(files, &b("ssm_out.weight"), None, Some(&vrows))?,
+                    }
+                } else {
+                    // q heads 8c..8c+7 ([q | gate] 512 rows each), kv head c
+                    Mixer::Attn {
+                        q: DevMat::shard(files, &b("attn_q.weight"), Some(&[r(4096 * c, 4096)]), None)?,
+                        k: DevMat::shard(files, &b("attn_k.weight"), Some(&[r(256 * c, 256)]), None)?,
+                        v: DevMat::shard(files, &b("attn_v.weight"), Some(&[r(256 * c, 256)]), None)?,
+                        q_norm: dev_f32(files, &b("attn_q_norm.weight"))?,
+                        k_norm: dev_f32(files, &b("attn_k_norm.weight"))?,
+                        out: DevMat::shard(files, &b("attn_output.weight"), None, Some(&[r(2048 * c, 2048)]))?,
+                    }
+                };
+                let ple = if reference.has_ple(l) {
+                    Some(PleBlock {
+                        w: cu::PleWeights {
+                            norm_key: dev_f32(files, &b("ple_norm_key.weight"))?,
+                            norm_query: dev_f32(files, &b("ple_norm_query.weight"))?,
+                            norm_conv: dev_f32(files, &b("ple_norm_conv.weight"))?,
+                            conv: dev_f32(files, &b("ple_conv1d.weight"))?,
+                        },
+                        key: DevMat::upload(files, &b("ple_key.weight"))?,
+                        value: DevMat::upload(files, &b("ple_value.weight"))?,
+                    })
+                } else {
+                    None
+                };
+                // routed experts: ff half c of every expert
+                let (gb, gty, gk, grows) = tensor(files, &b("ffn_gate_exps.weight"))?;
+                let ff_all = grows / n_exp;
+                let ff = ff_all / 2;
+                let erows: Vec<Range<usize>> = (0..n_exp).map(|ex| r(ex * ff_all + ff * c, ff)).collect();
+                let q6 = |name: &str, rs: Option<&[Range<usize>]>, cs: Option<&[Range<usize>]>| -> R<DeviceBuffer<u8>> {
+                    let (bb, ty, k, rows) = tensor(files, &b(name))?;
+                    if ty != dequant::Q6_K {
+                        return Err(format!("{name}: H2 expects Q6_K experts"));
+                    }
+                    let (v, ..) = shard_bytes(bb, ty, k, rows, rs, cs);
+                    DeviceBuffer::from_slice(&v).map_err(e)
+                };
+                let _ = (gb, gty, gk);
+                let gate_exps = q6("ffn_gate_exps.weight", Some(&erows), None)?;
+                let up_exps = q6("ffn_up_exps.weight", Some(&erows), None)?;
+                let down_exps = q6("ffn_down_exps.weight", None, Some(&[r(ff * c, ff)]))?;
+                let sff = tensor(files, &b("ffn_gate_shexp.weight"))?.3 / 2;
+                let layer = TpLayer {
+                    ple,
+                    attn_hc: Gr::load(files, &b("hc_attn"), true)?,
+                    ffn_hc: Gr::load(files, &b("hc_ffn"), true)?,
+                    mixer,
+                    router: DevMat::upload(files, &b("ffn_gate_inp.weight"))?,
+                    sh_inp: DevMat::upload(files, &b("ffn_gate_inp_shexp.weight"))?,
+                    sh_gate: DevMat::shard(files, &b("ffn_gate_shexp.weight"), Some(&[r(sff * c, sff)]), None)?,
+                    sh_up: DevMat::shard(files, &b("ffn_up_shexp.weight"), Some(&[r(sff * c, sff)]), None)?,
+                    sh_down: DevMat::shard(files, &b("ffn_down_shexp.weight"), None, Some(&[r(sff * c, sff)]))?,
+                    gate_exps,
+                    up_exps,
+                    down_exps,
+                    ff,
+                };
+                let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len();
+                bytes += match &layer.mixer {
+                    Mixer::Gdn { qkv, z, beta, alpha, out, .. } => mat_bytes(qkv) + mat_bytes(z) + mat_bytes(beta) + mat_bytes(alpha) + mat_bytes(out),
+                    Mixer::Attn { q, k, v, out, .. } => mat_bytes(q) + mat_bytes(k) + mat_bytes(v) + mat_bytes(out),
+                };
+                bytes += [&layer.router, &layer.sh_inp, &layer.sh_gate, &layer.sh_up, &layer.sh_down].iter().map(|m| m.bytes()).sum::<usize>();
+                if let Some(p) = &layer.ple {
+                    bytes += p.key.bytes() + p.value.bytes();
+                }
+                resident[c] += bytes;
+                pair.push(layer);
+            }
+            let p1 = pair.pop().unwrap();
+            let p0 = pair.pop().unwrap();
+            layers.push([p0, p1]);
+        }
+        let head_rows = tensor(files, "output.weight")?.3;
+        let half = head_rows / 2;
+        let mut out_hc = vec![];
+        let mut head = vec![];
+        for (c, &dev) in devs.iter().enumerate() {
+            cu::set_device(dev).map_err(e)?;
+            out_hc.push(Gr::load(files, "output_hc", false)?);
+            let rs = if c == 0 { 0..half } else { half..head_rows };
+            head.push(DevMat::shard(files, "output.weight", Some(&[rs]), None)?);
+            resident[c] += out_hc[c].bytes() + head[c].bytes();
+        }
+        let rope_base = files
+            .iter()
+            .find_map(|f| f.metadata.get("qwen4exp.rope.freq_base"))
+            .and_then(|v| v.as_f64())
+            .ok_or("missing rope.freq_base")? as f32;
+        let h1 = head.pop().unwrap();
+        let h0 = head.pop().unwrap();
+        let o1 = out_hc.pop().unwrap();
+        let o0 = out_hc.pop().unwrap();
+        Ok(TpEngine {
+            devs,
+            layers,
+            out_hc: [o0, o1],
+            head: [h0, h1],
+            rope_dims: meta_u("qwen4exp.rope.dimension_count")? as usize,
+            rope_base,
+            resident,
+            taps: true,
+            reference,
+        })
+    }
+
+    pub fn new_state(&self) -> R<TpState> {
+        let mut layers = vec![];
+        for pair in &self.layers {
+            let mut st = vec![];
+            for (c, l) in pair.iter().enumerate() {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                st.push(LayerState {
+                    mix: match l.mixer {
+                        Mixer::Gdn { .. } => MixState::Gdn(cu::GdnDevState::with_heads(8, 16).map_err(e)?),
+                        Mixer::Attn { .. } => MixState::Attn(cu::AttnDevState::with_heads(8, 1).map_err(e)?),
+                    },
+                    ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
+                });
+            }
+            let s1 = st.pop().unwrap();
+            let s0 = st.pop().unwrap();
+            layers.push([s0, s1]);
+        }
+        let mut sc = vec![];
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            let l0 = &self.layers[0][c];
+            sc.push(Scratch::new(l0.router.rows(), 8 * l0.ff, [1, 1, 1], Some(self.head[c].rows()))?);
+        }
+        let ar = cu::Allreduce2::new(self.devs, D).map_err(e)?;
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0 })
+    }
+
+    fn mixer(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, pos: usize) -> R<()> {
+        match (&l.mixer, &mut ls.mix) {
+            (Mixer::Gdn { qkv, z, beta, alpha, w, out }, MixState::Gdn(gs)) => {
+                sc.qx.set(&sc.x, D)?;
+                qkv.mvq(&sc.x, &sc.qx, &mut sc.big)?;
+                z.mvq(&sc.x, &sc.qx, &mut sc.mid)?;
+                beta.mvq(&sc.x, &sc.qx, &mut sc.k)?;
+                alpha.mvq(&sc.x, &sc.qx, &mut sc.v)?;
+                cu::gdn_step(w, gs, &sc.big, &sc.mid, &sc.k, &sc.v, &mut sc.core, EPS).map_err(e)?;
+                sc.qx.set(&sc.core, out.k())?;
+                out.mvq(&sc.core, &sc.qx, &mut sc.o)
+            }
+            (Mixer::Attn { q, k, v, q_norm, k_norm, out }, MixState::Attn(ast)) => {
+                sc.qx.set(&sc.x, D)?;
+                q.mvq(&sc.x, &sc.qx, &mut sc.big)?;
+                k.mvq(&sc.x, &sc.qx, &mut sc.k)?;
+                v.mvq(&sc.x, &sc.qx, &mut sc.v)?;
+                cu::attn_decode(&sc.big, &sc.k, &sc.v, q_norm, k_norm, ast, &mut sc.mid, pos, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+                sc.qx.set(&sc.mid, out.k())?;
+                out.mvq(&sc.mid, &sc.qx, &mut sc.o)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// This card's half of the MoE output (routed ff half + shared ff half) into sc.y.
+    fn moe(&self, l: &TpLayer, sc: &mut Scratch) -> R<()> {
+        let k = self.reference.n_used();
+        l.router.mv(&sc.x, &mut sc.logits_r)?;
+        cu::moe_route(&sc.logits_r, self.reference.n_expert(), k, &mut sc.ids, &mut sc.wts).map_err(e)?;
+        cu::moe_gate_up_q6k(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
+        cu::moe_down_q6k(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+        l.sh_inp.mv(&sc.x, &mut sc.gl)?;
+        sc.qx.set(&sc.x, D)?;
+        l.sh_gate.mvq(&sc.x, &sc.qx, &mut sc.g)?;
+        l.sh_up.mvq(&sc.x, &sc.qx, &mut sc.u)?;
+        let sff = l.sh_gate.rows();
+        cu::swiglu(&sc.g, &sc.u, &mut sc.a, sff).map_err(e)?;
+        sc.qx.set(&sc.a, sff)?;
+        l.sh_down.mvq(&sc.a, &sc.qx, &mut sc.o)?;
+        cu::gated_add(&mut sc.y, &sc.o, &sc.gl, D).map_err(e)
+    }
+
+    /// One token at `st.pos`.
+    pub fn forward(&self, st: &mut TpState, token: u32) -> R<Step> {
+        let pos = st.pos;
+        st.ple.push_token(token);
+        st.ple.pos = pos;
+        let emb = self.reference.embedding(token);
+        let mut hv: Vec<f32> = Vec::with_capacity(H);
+        for _ in 0..4 {
+            hv.extend_from_slice(&emb);
+        }
+        // synchronous uploads first, so the rest of the token enqueues without blocking
+        let ple_emb: Vec<Option<Vec<f32>>> = (0..self.layers.len()).map(|li| wm_ref::ple_embedding(&self.reference, li, &st.ple)).collect();
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            st.sc[c].h.copy_from(&hv).map_err(e)?;
+        }
+        let (mut taps, mut routing) = (vec![], vec![]);
+        for (li, pair) in self.layers.iter().enumerate() {
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                let (l, sc, ls) = (&pair[c], &mut st.sc[c], &mut st.layers[li][c]);
+                if let (Some(p), Some(ps), Some(em)) = (&l.ple, ls.ple.as_mut(), &ple_emb[li]) {
+                    sc.emb.copy_from(em).map_err(e)?; // 8 KB, layer 1 only (before any exchange of this token)
+                    p.key.mv(&sc.emb, &mut sc.big)?;
+                    p.value.mv(&sc.emb, &mut sc.o)?;
+                    cu::ple(&p.w, ps, &sc.big, &sc.o, &mut sc.h, pos, EPS).map_err(e)?;
+                }
+                TpEngine::gr(&l.attn_hc, sc)?;
+                self.mixer(l, ls, sc, pos)?;
+            }
+            {
+                let (a, b) = st.sc.split_at_mut(1);
+                st.ar.run(&mut a[0].o, &mut b[0].o, D).map_err(e)?;
+            }
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                let (l, sc) = (&pair[c], &mut st.sc[c]);
+                cu::hc_inject(&mut sc.h, &sc.o, &sc.hc.inj).map_err(e)?;
+                TpEngine::gr(&l.ffn_hc, sc)?;
+                self.moe(l, sc)?;
+            }
+            {
+                let (a, b) = st.sc.split_at_mut(1);
+                st.ar.run(&mut a[0].y, &mut b[0].y, D).map_err(e)?;
+            }
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                let sc = &mut st.sc[c];
+                cu::hc_inject(&mut sc.h, &sc.y, &sc.hc.inj).map_err(e)?;
+            }
+            if self.taps {
+                cu::set_device(self.devs[0]).map_err(e)?;
+                let sc = &mut st.sc[0];
+                cu::stream_mean(&sc.h, &mut sc.tap).map_err(e)?;
+                taps.push(sc.tap.to_vec().map_err(e)?);
+                let (ids, w) = (sc.ids.to_vec().map_err(e)?, sc.wts.to_vec().map_err(e)?);
+                routing.push(ids.iter().zip(&w).map(|(&i, &w)| (i as usize, w)).collect());
+            }
+        }
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            let sc = &mut st.sc[c];
+            TpEngine::gr(&self.out_hc[c], sc)?;
+            sc.qx.set(&sc.x, D)?;
+            let lg = sc.logits.as_mut().unwrap();
+            self.head[c].mvq(&sc.x, &sc.qx, lg)?;
+        }
+        let mut logits = vec![];
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            logits.extend(st.sc[c].logits.as_ref().unwrap().to_vec().map_err(e)?);
+        }
+        st.pos += 1;
+        Ok(Step { taps, logits, routing })
+    }
+
+    fn gr(g: &Gr, sc: &mut Scratch) -> R<()> {
+        Engine::gr(g, sc)
+    }
+}

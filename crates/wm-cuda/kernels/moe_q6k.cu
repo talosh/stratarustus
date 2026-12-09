@@ -153,8 +153,13 @@ int wm_moe_gate_up_q6k(const void* gate, const void* up, const int* ids, const f
 }
 // y [dim] = sum_j w[j] down_{ids[j]} a[j]
 int wm_moe_down_q6k(const void* down, const int* ids, const float* w, const float* a, float* y, int ff, int dim, int k, void* s) {
-    if (ff != 512 || k != 8) return 1;   // Qwen4: ff 512, top-8
-    moe_down_k<2, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
+    if (k != 8) return 1;   // Qwen4: top-8; ff 512, or 256 on one card of the H2 split
+    if (ff == 512)
+        moe_down_k<2, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
+    else if (ff == 256)
+        moe_down_k<1, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
+    else
+        return 1;
     return (int) cudaGetLastError();
 }
 }
