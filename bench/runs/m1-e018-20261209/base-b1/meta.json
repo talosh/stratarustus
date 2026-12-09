@@ -1,0 +1,23 @@
+{
+ "argv": [
+  "bench/ref/run.py",
+  "--config",
+  "bench/runs/m1-e018-20261209/configs/base.json",
+  "--suite",
+  "suite",
+  "--cases",
+  "decode512$|decode2048|code|reason|json",
+  "--reps",
+  "1",
+  "--out",
+  "bench/runs/m1-e018-20261209/base-b1"
+ ],
+ "config": "/mnt/StorageMedia/dev/stratarustus/bench/runs/m1-e018-20261209/base-b1/config.json",
+ "exe": "/mnt/StorageMedia/dev/stratarustus/upstream/build/gguf/strata",
+ "suite": "suite",
+ "reps": 1,
+ "started": 1796836998.577448,
+ "upstream": "v0.2.29-dirty",
+ "load_s": 36.0,
+ "ended": 1796837170.733071
+}

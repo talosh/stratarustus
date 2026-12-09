@@ -18,7 +18,8 @@
 - Decode anatomy (E010): the cards run one after the other; host overhead is negligible; dense small ops dominate. Q8 is about as fast as Q6 because the engine re-quantises Q8's BF16 dense weights to Q8_0 (E011). Dense prefill GEMMs: an SGEMM route is 1.1–1.7x faster at some chunk sizes, worth ~5–10% of prefill (E012).
 
 ## In progress
-- M1: `bench/m1/arms.sh` runs interleaved A/B blocks. E013 (n=6): `--spec 4 --spec-min-p 0.5` +3.4% geomean → B2 config; `--spec 4` alone −3.3%. Remaining M1 flags: layer-split K sweep, `STRATA_SPLIT_MTP_BATCH`, `--pipeline-windows 0`, the sm_61 matvec table re-tune, and finding which deterministic setting causes the drift (E014).
+- M1: flag sweeps done (E013, E016–E019). Adopted: `--spec 4 --spec-min-p 0.5` (+3.4% decode), `STRATA_SPLIT_MTP_BATCH=1` (+2.3% prefill). Rejected: CPU prefill share (no gain, so bit-exact mode is free), `--pipeline-windows 0` (−10%), layer splits other than K=21 (±1%). B2 full suite running (`bench/configs/b2-q6-2x.json`). The sm_61 table re-tune moves to M5.
+- M5 started: fused GatedResidual kernel correct, 59 µs at T=3 vs ~100 µs upstream (E020).
 - M2: Cargo workspace (`crates/wm-core`, `crates/strata-wm`). Built with `target-cpu=westmere`; `tools/check_isa.sh` finds 0 AVX instructions.
   - `strata-wm inspect-model` reads the Q6 and Q8 GGUFs in ~0.1 s (mmap); all 1021 tensors' shapes and sizes match `tools/gguf_inventory.py`.
   - `strata-wm doctor` reports CPU flags and GPUs.
