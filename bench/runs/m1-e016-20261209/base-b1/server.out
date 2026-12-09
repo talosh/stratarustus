@@ -86,3 +86,6 @@ ready: http://127.0.0.1:8091/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/m
 [strata] thinking: 488 of max 512 tokens, 76.7 tok/s, 18 s
 [strata] done: 512 tokens in 18 s (76.4 tok/s) (length, cancel=False), expert cache 99.9% hit
 [strata] the reply reached max tokens while still thinking, so it has no answer: a thinking budget (reasoning_budget_tokens, in the request or in strata-<model>.json for every request) leaves room to answer
+[strata] reading the prompt: 4,096 of 30,167 tokens, 7 s so far
+[strata] reading the prompt: 8,192 of 30,167 tokens, 11 s so far
+[strata] reading the prompt: 12,288 of 30,167 tokens, 14 s so far
