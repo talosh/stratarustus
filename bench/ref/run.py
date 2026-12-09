@@ -66,8 +66,9 @@ def corpus(kind, chars):
 
 
 def long_prompt(kind, tokens, salt):
-    # chars per token, checked against the server's prompt_n (m0-smoke: doc 8000 -> 9699 at 4.0, so ~3.3)
-    chars = int(tokens * 3.3)
+    # chars per token, checked against the server's prompt_n: docs ~3.3 (m0-smoke doc8k), engine source ~2.86
+    # (m0-baseline prefill32k: 108134 chars -> 37830 tokens). The 256K case must stay under --max-context 262144.
+    chars = int(tokens * (2.86 if kind == "code" else 3.3))
     q = ("Summarise the material above in five bullet points." if kind == "doc"
          else "Explain at a high level what the code above does, then name three functions and their roles.")
     return [{"role": "user", "content": f"[run {salt}]\n{corpus(kind, chars)}\n\n{q}"}]
@@ -85,7 +86,7 @@ SMOKE = [  # (case, messages builder, max_tokens) - greedy, used for engine-vs-e
     ("doc8k", lambda s: long_prompt("doc", 8000, s), 192),
 ]
 
-PREFILL_LENGTHS = [512, 2048, 8192, 32768, 65536, 131072, 262144]
+PREFILL_LENGTHS = [512, 2048, 8192, 32768, 65536, 131072, 258048]   # top case 252K: headroom under the 262144-token context
 SUITE = (
     # cold prefill sweep (short decode so prefill dominates)
     [(f"prefill{n//1024 or n}{'k' if n >= 1024 else ''}", (lambda n: lambda s: long_prompt("code", n, s))(n), 32)

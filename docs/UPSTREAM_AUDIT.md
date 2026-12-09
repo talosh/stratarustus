@@ -41,7 +41,7 @@ What follows for us:
 
 | Setting | Claim | Source | Plan |
 |---|---|---|---|
-| `STRATA_DENSE_F32=1` | sm_61: large dense GEMMs via `cublasSgemm` on FP32 copies; 7.6 vs 4.3 TFLOPS on a P40; bit-identical with cuBLAS 12.4.5.8 | docs/OLDER_GPUS.md §P40 | prefill A/B; run `gemm_f32_parity` first (needs `-DSTRATA_BUILD_TESTS=ON`) with our cuBLAS 12.9 |
+| `STRATA_DENSE_F32=1` | sm_61: dense prompt GEMMs via `cublasSgemm` on FP32 copies. **Only for a hard-coded shape list** (2560-column qkv/query/gate, 2560-row outputs: another model's hidden size), `prefill/gemm.cu:972-1010`. Every other shape keeps cuBLAS's FP16-operand call | docs/OLDER_GPUS.md §P40 + code | probably **no effect on Qwen4** (hidden 2048, hc 8192). Check with one A/B; the real opportunity is in §9 |
 | `--prefill-pipe R` | layer-split prompt chunking sized for the pipeline | MULTI_GPU.md | prefill A/B, R=1 |
 | `STRATA_SPLIT_OVERLAP=1` | overlapped hand-off; "no gain on NVIDIA"; off beside pipeline windows | MULTI_GPU.md | low priority |
 | `STRATA_SPLIT_MTP_BATCH=1` | the last card fills the drafter's prompt K/V in batches | MULTI_GPU.md | prefill A/B |
@@ -94,6 +94,23 @@ M0.3 must trace these and check that the P40 table suits a P5000 (similar SM cou
   - To do: confirm the residency mode (mmap or a copy in RAM) from the engine's RSS and page-cache behaviour during a long cold prefill.
 - **Not this path:** `engine/src/ngram/ple_reader.*` is an O_DIRECT SSD reader with a row cache, built for a different, 320M-row table (another model). The Qwen4 GGUF path doesn't use it, as far as the call sites show.
 - **H8 priority is low for decode.** It is possibly relevant for cold 128K–256K prefill.
+
+## 9. Dense prompt GEMMs on Pascal [code: `prefill/gemm.cu:972-1010` comment]
+
+- **Current path.** Upstream's dense prefill projections use cuBLAS with FP16 operands and FP32 sums. On sm_61, cuBLAS picks between two Maxwell kernels, `maxwell_sgemm_fp16_64x64` and `_32x128`. For most chunk sizes it picks the slow one: **4.3–4.6 TFLOPS vs 7.6**.
+- **Alternative.** `cublasSgemm` on FP32 copies (`maxwell_sgemm_128x64`) reached 8.4–9.8 TFLOPS on a P40 for T ≥ 512.
+- **For us (H5).**
+  - Measure which kernel cuBLAS 12.9 picks for Qwen4's actual dense shapes (qkv 2048→8192, ssm_out 4096→2048, hc projections 8192↔256, the output head) at our prefill chunk sizes.
+  - Measure the FP32 route against it.
+  - This is cheap to test in a microbenchmark with no engine changes (M0.2 follow-up `bench/hw/gemm_shapes.cu`).
+
+## 10. sm_61 decode kernels and the benchmarks we can reuse [code]
+
+- **Small-batch matvec.** `kernels/cuda/native_mmvq.cu:3986` has `kIlRows_61`, an interleaved-rows table "read off `mmvq_il_parity --bench --emit-table` on a Tesla P40". For each format (IQ4_XS, Q4_K, Q5_K, Q6_K, Q3_K) and column count (1-5 tokens) it chooses how many rows each warp handles. It is bitwise equal to `native_mmvq`. Example: Q6_K 12288x2560 at 4 columns, 189 → 127 µs.
+  - Q8_0 (our Q8 experts and all of Q6's dense weights) is **not** in the table.
+  - The P40 has 30 SMs and the P5000 has 20, so the table may not carry over. Re-run `mmvq_il_parity --bench --emit-table` on the P5000 (cheap, M1).
+- **Expert layout.** `STRATA_EXP_MODE` (mode 8 = fused gate+up+SwiGLU+q8_1 and a down layout, the "expert mode 8" of OLDER_GPUS.md) against the CUDA layout. They differ in summation order, so the bits differ between modes (`native_grouped_parity.cpp:622`).
+- **Reusable microbenchmarks** (built with `-DSTRATA_BUILD_TESTS=ON`): `native_expert_bench` runs grouped experts on real GGUF rows, bit-for-bit across modes. Also `q8_gemv_bench`, `b6_mmvq_bench`, `expdec_bench`, `router_chain_bench`, `tq_pascal_bench`. These are the reference numbers our M5 kernels must beat on the same shapes.
 
 ## To do
 

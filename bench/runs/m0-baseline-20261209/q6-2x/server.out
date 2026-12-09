@@ -31,3 +31,52 @@ ready: http://127.0.0.1:8091/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/m
 [strata] reading the prompt: 20,480 of 37,830 tokens, 22 s so far
 [strata] reading the prompt: 24,576 of 37,830 tokens, 26 s so far
 [strata] reading the prompt: 28,672 of 37,830 tokens, 30 s so far
+[strata] reading the prompt: 32,768 of 37,830 tokens, 34 s so far
+[strata] reading the prompt: 36,864 of 37,830 tokens, 38 s so far
+[strata] reading the prompt: 37,826 of 37,830 tokens, 39 s so far
+[strata] done: 32 tokens in 40 s (60.1 tok/s) (length, cancel=False), expert cache 99.8% hit
+[strata] the reply reached max tokens while still thinking, so it has no answer: a thinking budget (reasoning_budget_tokens, in the request or in strata-<model>.json for every request) leaves room to answer
+[strata] reading the prompt: 4,096 of 76,050 tokens, 7 s so far
+[strata] reading the prompt: 8,192 of 76,050 tokens, 11 s so far
+[strata] reading the prompt: 12,288 of 76,050 tokens, 14 s so far
+[strata] reading the prompt: 16,384 of 76,050 tokens, 18 s so far
+[strata] reading the prompt: 20,480 of 76,050 tokens, 22 s so far
+[strata] reading the prompt: 24,576 of 76,050 tokens, 26 s so far
+[strata] reading the prompt: 28,672 of 76,050 tokens, 30 s so far
+[strata] reading the prompt: 32,768 of 76,050 tokens, 34 s so far
+[strata] reading the prompt: 36,864 of 76,050 tokens, 38 s so far
+[strata] reading the prompt: 40,960 of 76,050 tokens, 42 s so far
+[strata] reading the prompt: 45,056 of 76,050 tokens, 46 s so far
+[strata] reading the prompt: 49,152 of 76,050 tokens, 50 s so far
+[strata] reading the prompt: 53,248 of 76,050 tokens, 54 s so far
+[strata] reading the prompt: 57,344 of 76,050 tokens, 59 s so far
+[strata] reading the prompt: 61,440 of 76,050 tokens, 63 s so far
+[strata] reading the prompt: 65,536 of 76,050 tokens, 67 s so far
+[strata] reading the prompt: 69,632 of 76,050 tokens, 72 s so far
+[strata] reading the prompt: 73,728 of 76,050 tokens, 76 s so far
+[strata] reading the prompt: 76,046 of 76,050 tokens, 79 s so far
+[strata] done: 32 tokens in 80 s (62.7 tok/s) (length, cancel=False), expert cache 99.9% hit
+[strata] the reply reached max tokens while still thinking, so it has no answer: a thinking budget (reasoning_budget_tokens, in the request or in strata-<model>.json for every request) leaves room to answer
+[strata] reading the prompt: 4,096 of 146,218 tokens, 7 s so far
+[strata] reading the prompt: 8,192 of 146,218 tokens, 11 s so far
+[strata] reading the prompt: 12,288 of 146,218 tokens, 15 s so far
+[strata] reading the prompt: 16,384 of 146,218 tokens, 19 s so far
+[strata] reading the prompt: 20,480 of 146,218 tokens, 22 s so far
+[strata] reading the prompt: 24,576 of 146,218 tokens, 26 s so far
+[strata] reading the prompt: 28,672 of 146,218 tokens, 30 s so far
+[strata] reading the prompt: 32,768 of 146,218 tokens, 34 s so far
+[strata] reading the prompt: 36,864 of 146,218 tokens, 38 s so far
+[strata] reading the prompt: 40,960 of 146,218 tokens, 42 s so far
+[strata] reading the prompt: 45,056 of 146,218 tokens, 46 s so far
+[strata] reading the prompt: 49,152 of 146,218 tokens, 50 s so far
+[strata] reading the prompt: 53,248 of 146,218 tokens, 55 s so far
+[strata] reading the prompt: 57,344 of 146,218 tokens, 59 s so far
+[strata] reading the prompt: 61,440 of 146,218 tokens, 63 s so far
+[strata] reading the prompt: 65,536 of 146,218 tokens, 67 s so far
+[strata] reading the prompt: 69,632 of 146,218 tokens, 72 s so far
+[strata] reading the prompt: 73,728 of 146,218 tokens, 76 s so far
+[strata] reading the prompt: 77,824 of 146,218 tokens, 81 s so far
+[strata] reading the prompt: 81,920 of 146,218 tokens, 85 s so far
+[strata] reading the prompt: 86,016 of 146,218 tokens, 90 s so far
+[strata] reading the prompt: 90,112 of 146,218 tokens, 95 s so far
+[strata] reading the prompt: 94,208 of 146,218 tokens, 99 s so far
