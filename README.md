@@ -6,7 +6,7 @@ It is derived from [Strata](https://github.com/Niko1221/Strata) (MIT, see `THIRD
 **Status:** M0 done; first target Q6 on two cards. M1 (reference-engine flags) and M2 (Rust workspace, oracle, first kernels) in progress. See `STATUS.md`.
 
 Start with `AGENTS.md` (rules), then `STATUS.md` (where things stand), then `HANDOVER.md` (how to resume).
-The plan is in `ROADMAP.md`; the spec is in `docs/BRIEF.md`. The model math is in `docs/QWEN4_MATH.md`, model files in `docs/MODELS.md`, the reference engine in `docs/UPSTREAM_AUDIT.md`.
+The plan is in `ROADMAP.md`; the spec is in `docs/BRIEF.md`. The model math is in `docs/QWEN4_MATH.md`, model files in `docs/MODELS.md`, the reference engine in `docs/UPSTREAM_AUDIT.md`, the next milestone in `docs/M3_PLAN.md`.
 
 Build: `cargo build --release` (needs CUDA 12.9 at `/usr/local/cuda-12.9` or `CUDA_HOME`); GPU tests: `WM_GPU_TESTS=1 cargo test --release -p wm-cuda`.
 

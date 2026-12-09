@@ -1,0 +1,47 @@
+# M3 plan: Rust orchestration of Q6 on two cards
+
+Status: draft, 2026-12-09. Owner decision: Q6 first (docs/M0_RECOMMENDATION.md). The ROADMAP M3 done-when is CORRECTNESS.md L1–L4 passing against the oracle at 32K context.
+
+## Principle
+
+M3 checks **orchestration**: weight placement, the layer sequence, state, KV, the two-card hand-off and sampling. Kernels are either ours (already L0-tested) or upstream's, linked unchanged. A wrong M3 result is then an orchestration bug, not a kernel bug. Speed is not an M3 goal. Every kernel is replaceable later (M5) behind the same Rust call.
+
+## Linking upstream kernels
+
+- Upstream builds static libraries (`upstream/build/gguf/libstrata_kernels.a`, `libstrata_core.a`, …). Its kernel entry points are C++ functions with argument structs (`include/strata/kernels/*.hpp`, 6.9k lines of headers), e.g. `fused_gr_read_multi(const FusedGrArgs*, int n_tok, …)`, `native_mmvq`, `native_moe`, `native_gdn`, `native_qsa*`, `ple`, `native_router`.
+- **Shim:** `crates/wm-upstream` holds one `extern "C"` C++ file per kernel family. It builds against upstream's headers and links its static libraries, and exposes a flat C ABI to Rust. Nothing in `upstream/` is edited (brief: the production install stays untouched; our clone is separate and already patched only by `tools/upstream.sh`).
+- Build: `build.rs` compiles the shim with `-mno-avx` (Westmere) and links the `.a` files from the pinned build (`UPSTREAM.lock`). If the libraries carry AVX code, `tools/check_isa.sh` will say so. Upstream's own build already runs on this host, so this is a check, not an expected blocker.
+- Risk: some kernels expect upstream's own weight repacks (S8_K, Hadamard-rotated HC weights, `STRATA_HC_Q8` variants). For those, we either call upstream's repack function at load time through the same shim, or use our kernel on the GGUF layout. Decide per kernel in the table below.
+
+## Kernel table (first pass; filled in as each lands)
+
+| Op (QWEN4_MATH.md) | M3 source | Weight layout | L0 test |
+|---|---|---|---|
+| hc GatedResidual (80/token + output) | **ours** (`hc_gated_residual.cu`, E021) | GGUF Q8_0 as is | done: synthetic + real weights |
+| dense Q8_0 matvec (qkv, z, out, shared expert, router?) | **ours** (`q8_0_matvec_dp4a.cu`, E015) | GGUF Q8_0 | done |
+| router (F32 [2048, 256], softmax top-8) | ours, simple | F32 | to write |
+| routed experts Q6_K (gate/up/down, 8 of 256) | upstream `native_moe` / `native_mmvq` | GGUF Q6_K, expert cache in VRAM | upstream parity tests |
+| GDN conv + recurrent update + gated norm | upstream `native_gdn` (then ours, M5) | F32 / Q8_0 | `q4_attn_ref.py gen --scenario gdn` |
+| QSA attention + indexer (10 layers) | upstream `native_qsa*` | Q8_0 / BF16 | `q4_attn_ref.py gen --scenario attn` |
+| PLE (layer 1; 160M × 128 table in host RAM) | upstream `ple` + host row gather | Q8_0 rows | `ple_parity` |
+| embedding, output head (Q8_0 2048 × 248320) | ours (dp4a matvec; argmax on GPU) | Q8_0 | to write |
+| sampling | greedy only in M3 | – | – |
+
+## Order of work
+
+1. **Single card, single token, no MTP, greedy, short prompt** (prompt processed token by token at T=1). The layers that don't fit on one P5000 go to the second card with a host-staged hand-off (never peer access, HARDWARE.md), at upstream's split K=21.
+2. **L1**: per-layer hidden states vs the STAP oracle dump in deterministic mode (`bench/oracle/dump.sh`, `strata-wm oracle-compare`). Tolerances are in CORRECTNESS.md.
+3. **L2**: logits and greedy tokens for 256 generated tokens on the fixed prompt set.
+4. **Prefill** at T = chunk (upstream prefill kernels through the shim), then 32K context (L3/L4).
+5. MTP comes in M11. M3 decodes one token per step.
+
+## Open questions (resolve by reading, before writing the shim)
+
+- Which of upstream's decode kernels need upstream-only repacks at load (S8_K experts? rotated HC?). Read `core/` weight load for the q4_lite geometry.
+- The expert-cache policy upstream uses for Q6 on 16 GB cards (`--expert-cache auto`). M3 may simply place all experts of a layer's stage on its card if they fit: Q6 experts are 26.4 GB in total, so they **don't** fit on 2 × 16 GB next to everything else. M3 needs a cache or host-resident experts with a per-token gather. Measure the hit rate upstream gets (E0xx) before choosing.
+- The KV layout for the 10 QSA layers (int8 KV, `--kv-resident 32768`).
+
+## Before M3 starts
+
+- Close M1: sweep 2 (E022–E024: `--prefill-pipe 1`, `STRATA_DENSE_F32`, `STRATA_SPLIT_OVERLAP`).
+- Build upstream with `-DSTRATA_BUILD_TESTS=ON` in a separate build directory and run `fused_gr_bench` (cold sets) on our shapes: an honest head-to-head for E021.
