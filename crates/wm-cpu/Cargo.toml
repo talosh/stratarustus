@@ -1,0 +1,6 @@
+[package]
+name = "wm-cpu"
+version = "0.1.0"
+description = "Westmere (SSE4.2) CPU kernels with scalar reference versions"
+edition.workspace = true
+license.workspace = true

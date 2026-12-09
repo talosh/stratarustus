@@ -1,0 +1,12 @@
+[package]
+name = "wm-cuda"
+version = "0.1.0"
+description = "sm_61 (Pascal) CUDA kernels for stratarustus, built by nvcc in build.rs, with a thin cudart FFI"
+edition.workspace = true
+license.workspace = true
+links = "wmcuda"
+
+[dependencies]
+
+[dev-dependencies]
+wm-cpu = { path = "../wm-cpu" }
