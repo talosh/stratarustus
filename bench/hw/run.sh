@@ -25,6 +25,8 @@ for b in $(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader); do
   # the upstream bridge too (link width/speed on the slot side)
   br=$(basename "$(dirname "$(readlink -f /sys/bus/pci/devices/0000:${b,,})")"); (sudo -n lspci -vv -s "$br" 2>/dev/null || lspci -vv -s "$br") > "$I/lspci-bridge-$br.txt"
 done
+# public repo: redact serials / UUIDs / part numbers from the inventory
+for f in "$I"/*.txt; do sed -i -E 's/^(\s*(Serial Number|GPU UUID|Board Part Number|Device Serial Number|Chassis Serial Number|Module ID|GPU Part Number)\s*:).*/\1 [redacted]/' "$f"; done
 echo "cpu_hw ..."; "$B/cpu_hw" $QUICK > "$OUT/cpu_hw.json"
 echo "gpu_hw ..."; "$B/gpu_hw" $QUICK > "$OUT/gpu_hw.json"
 echo "numa_probe ..."

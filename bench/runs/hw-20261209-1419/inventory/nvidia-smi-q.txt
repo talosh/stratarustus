@@ -23,18 +23,18 @@ GPU 00000000:05:00.0
     Driver Model
         Current                                        : N/A
         Pending                                        : N/A
-    Serial Number                                      : 0324918102307
-    GPU UUID                                           : GPU-2cab7f1f-1da6-3788-7d87-bf391c24714e
+    Serial Number                                      : [redacted]
+    GPU UUID                                           : [redacted]
     GPU PDI                                            : 0xf4dd8ced43e0
     Minor Number                                       : 0
     VBIOS Version                                      : 86.04.69.00.01
     MultiGPU Board                                     : No
     Board ID                                           : 0x500
-    Board Part Number                                  : 900-5G413-1700-000
-    GPU Part Number                                    : 1BB0-875-A1
+    Board Part Number                                  : [redacted]
+    GPU Part Number                                    : [redacted]
     FRU Part Number                                    : N/A
     Platform Info
-        Chassis Serial Number                          : N/A
+        Chassis Serial Number                          : [redacted]
         Slot Number                                    : N/A
         Tray Index                                     : N/A
         Host ID                                        : N/A
@@ -276,18 +276,18 @@ GPU 00000000:06:00.0
     Driver Model
         Current                                        : N/A
         Pending                                        : N/A
-    Serial Number                                      : 0325218026071
-    GPU UUID                                           : GPU-44a03707-30ed-9f6a-1656-80cb8247eb0e
+    Serial Number                                      : [redacted]
+    GPU UUID                                           : [redacted]
     GPU PDI                                            : 0xd1dbfb1c10ba
     Minor Number                                       : 1
     VBIOS Version                                      : 86.04.69.00.3F
     MultiGPU Board                                     : No
     Board ID                                           : 0x600
-    Board Part Number                                  : 900-5G413-0100-001
-    GPU Part Number                                    : 1BB0-875-A1
+    Board Part Number                                  : [redacted]
+    GPU Part Number                                    : [redacted]
     FRU Part Number                                    : N/A
     Platform Info
-        Chassis Serial Number                          : N/A
+        Chassis Serial Number                          : [redacted]
         Slot Number                                    : N/A
         Tray Index                                     : N/A
         Host ID                                        : N/A
