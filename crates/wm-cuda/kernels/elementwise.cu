@@ -69,3 +69,15 @@ int wm_stream_mean(const float* h, float* out, void* s) {
     return (int) cudaGetLastError();
 }
 }
+
+// ---- mapped all-reduce (H2): dst (pinned host memory, mapped) = src; and y += x with x in mapped host memory
+namespace {
+__global__ void copy_k(float* __restrict__ dst, const float* __restrict__ src, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+}  // namespace
+extern "C" int wm_copy_f32(float* dst, const float* src, int n, void* s) {
+    copy_k<<<(n + 255) / 256, 256, 0, (cudaStream_t) s>>>(dst, src, n);
+    return (int) cudaGetLastError();
+}

@@ -10,12 +10,20 @@ fn devs() -> Option<[i32; 2]> {
 
 #[test]
 fn allreduce2_sums_and_cost() {
+    for mapped in [false, true] {
+        run(mapped);
+    }
+}
+
+fn run(mapped: bool) {
     let Some(d) = devs() else {
         eprintln!("skipped: set WM_GPU_TESTS=1 WM_GPUS=0,1");
         return;
     };
     let n = 2048;
     let mut ar = Allreduce2::new(d, n).unwrap();
+    ar.mapped = mapped;
+    eprintln!("mapped = {mapped}");
     let mut seed = 5u64;
     let mut rnd = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

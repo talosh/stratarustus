@@ -23,6 +23,7 @@ mod sys {
         pub fn cudaEventCreateWithFlags(e: *mut *mut c_void, flags: u32) -> c_int;
         pub fn cudaStreamWaitEvent(s: *mut c_void, e: *mut c_void, flags: u32) -> c_int;
         pub fn cudaHostAlloc(p: *mut *mut c_void, n: usize, flags: u32) -> c_int;
+        pub fn wm_copy_f32(dst: *mut f32, src: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn cudaFreeHost(p: *mut c_void) -> c_int;
         pub fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int, s: *mut c_void) -> c_int;
         pub fn wm_quantize_x_q8(
@@ -283,7 +284,8 @@ pub struct PinnedHost<T: Copy> {
 impl<T: Copy> PinnedHost<T> {
     pub fn new(len: usize) -> Result<Self> {
         let mut ptr = std::ptr::null_mut();
-        ck(unsafe { sys::cudaHostAlloc(&mut ptr, len.max(1) * std::mem::size_of::<T>(), 1) })?;
+        // portable | mapped: usable by DMA from every device, and addressable from kernels (UVA: same pointer)
+        ck(unsafe { sys::cudaHostAlloc(&mut ptr, len.max(1) * std::mem::size_of::<T>(), 3) })?;
         Ok(PinnedHost { ptr, len, _t: std::marker::PhantomData })
     }
     pub fn as_slice(&self) -> &[T] {
@@ -348,6 +350,8 @@ pub struct Allreduce2 {
     recv: [DeviceBuffer<f32>; 2],
     cap: usize,
     n_calls: usize,
+    /// Kernels read and write the mapped host slots directly instead of D2H / H2D copies (`WM_AR_MAPPED=1` default).
+    pub mapped: bool,
 }
 impl Allreduce2 {
     pub fn new(devs: [i32; 2], cap: usize) -> Result<Self> {
@@ -357,16 +361,33 @@ impl Allreduce2 {
         };
         let (e0, r0) = mk(devs[0])?;
         let (e1, r1) = mk(devs[1])?;
-        Ok(Allreduce2 { devs, host: [PinnedHost::new(2 * cap)?, PinnedHost::new(2 * cap)?], ready: [e0, e1], recv: [r0, r1], cap, n_calls: 0 })
+        let mapped = std::env::var("WM_AR_MAPPED").as_deref() != Ok("0");
+        Ok(Allreduce2 { devs, host: [PinnedHost::new(2 * cap)?, PinnedHost::new(2 * cap)?], ready: [e0, e1], recv: [r0, r1], cap, n_calls: 0, mapped })
     }
     pub fn devices(&self) -> [i32; 2] {
         self.devs
     }
     /// Enqueue; leaves the current device set to devs[1].
     pub fn run(&mut self, x0: &mut DeviceBuffer<f32>, x1: &mut DeviceBuffer<f32>, n: usize) -> Result<()> {
-        assert!(n <= self.cap);
+        assert!(n <= self.cap && x0.len() >= n && x1.len() >= n);
         let off = (self.n_calls % 2) * self.cap;
         self.n_calls += 1;
+        if self.mapped {
+            // SAFETY: slots hold 2 * cap f32; off + n <= 2 * cap. Pinned mapped memory is device-addressable (UVA).
+            let slot = |h: &PinnedHost<f32>| unsafe { (h.ptr as *mut f32).add(off) };
+            set_device(self.devs[0])?;
+            ck(unsafe { sys::wm_copy_f32(slot(&self.host[0]), x0.as_ptr(), n as c_int, std::ptr::null_mut()) })?;
+            self.ready[0].record()?;
+            set_device(self.devs[1])?;
+            ck(unsafe { sys::wm_copy_f32(slot(&self.host[1]), x1.as_ptr(), n as c_int, std::ptr::null_mut()) })?;
+            self.ready[1].record()?;
+            set_device(self.devs[0])?;
+            self.ready[1].wait()?;
+            ck(unsafe { sys::wm_axpy(x0.as_mut_ptr(), slot(&self.host[1]), 1.0, n as c_int, std::ptr::null_mut()) })?;
+            set_device(self.devs[1])?;
+            self.ready[0].wait()?;
+            return ck(unsafe { sys::wm_axpy(x1.as_mut_ptr(), slot(&self.host[0]), 1.0, n as c_int, std::ptr::null_mut()) });
+        }
         set_device(self.devs[0])?;
         copy_d2h_async(&self.host[0], off, x0, n)?;
         self.ready[0].record()?;
