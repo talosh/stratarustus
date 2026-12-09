@@ -1,0 +1,115 @@
+# ROADMAP
+
+The spec is `docs/BRIEF.md`; its owner amendments A1–A3 take precedence. The current position is in `STATUS.md`.
+Milestone IDs follow brief section 22. The **order** below is changed according to expected end-to-end gain, which the brief allows.
+
+## Targets
+
+| Target | Weight files (outside Git) | Fit on 2x16 GB VRAM (measured with the upstream engine) | Role |
+|---|---|---|---|
+| Qwen4 **UD-Q6_K_XL** | `trunk40-UD-Q6_K_XL.gguf` 29.5 GB + PLE shard `…UD-Q6_K_XL-00002-of-00002.gguf` 21.8 GB | all routed experts on the GPUs | production today; decode limited by GPU bandwidth |
+| Qwen4 **UD-Q8_K_XL** | `trunk40-UD-Q8_K_XL.gguf` 38.8 GB; **Q8 shard 2 (PLE) is not on disk**: the B0 baseline used the Q6 shard 2 (M0.4: is it identical?) | 98.6% of routed mass on the GPUs | small CPU spill; exercises the hybrid path |
+| **Ultra.strata** + PLE-Q8_0 | `Qwen4-35B-A3B-Ultra.strata` 28.1 GB, `…PLE-Q8_0.gguf` 21.8 GB, `…MTP.strata` 0.4 GB | upstream `.strata` host uses one GPU only: 59% of experts on the CPU | biggest gap between what we measure and what the hardware should allow |
+
+Files live in `/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/`, with a Q6 runtime copy in `/home/agent/Strata-data-qwen4/`.
+Which target comes first is the owner's decision; it is still open (STATUS.md).
+
+## Hypotheses that drive the order
+
+These are unverified; M0 confirms or rejects each one. Each becomes an EXPERIMENTS.md entry.
+
+- **H1 — one card is idle during decode.**
+  - With the upstream layer split, a single token's forward pass runs on card 0 and then on card 1, so one card is always idle.
+  - Rough bound: Qwen4 activates about 3B parameters per token, about 2.5 GB at Q6. At about 230 GB/s practical bandwidth that caps non-speculative decode at roughly 90 t/s per pass. Q4 2x without MTP measures 47.7 t/s, well below its own bound.
+  - M0 must replace these estimates with measured bytes per token and measured bandwidth.
+- **H2 — expert parallelism.**
+  - Split each layer's routed experts between the two cards, and copy attention, the router and shared experts to both.
+  - Both cards then read weights in parallel. The cost is two small activation exchanges per layer, which go through the host because there is no P2P.
+  - It pays off if one exchange stays under roughly 15–20 µs (M0.2 measures this).
+- **H3 — host overhead per step.**
+  - CUDA graphs for whole decode and verify steps, and fewer host syncs. M0.3 counts the syncs per token.
+- **H4 — MTP verification kernels.**
+  - Verification runs 3–4 tokens per expert. DP4A kernels for M=2..4 that load the weights once and use them for every token in the batch.
+- **H5 — prefill.**
+  - Grouped expert GEMM (sort tokens by expert) with DP4A MMQ against dequantise-plus-SGEMM.
+  - Both cards busy at once: different layers or different chunks.
+- **H6 — Ultra on two cards.**
+  - Most of the Ultra gap is the single-GPU host. Cheapest test: a 2-GPU patch to the upstream C++ host (M1), before any Rust work.
+- **H7 — CPU spill (Q8 cold experts, Ultra remainder).**
+  - SSE4.2 int8 kernels (PMADDUBSW/PMADDWD) on a repacked layout.
+  - A cost-model scheduler.
+  - Socket-aware placement once socket locality is measured (the kernel sees one NUMA node).
+- **H8 — PLE table.**
+  - Explicitly populated RAM, copying only the needed rows to the GPU. This removes page-cache and mmap noise.
+
+## Milestones
+
+Every milestone ends with:
+- a Git commit;
+- STATUS.md updated;
+- EXPERIMENTS.md entries, including losses;
+- BENCHMARKS.md rows with raw data under `bench/runs/`;
+- the CORRECTNESS.md checks passing.
+
+### M0 — audit, measurements, baselines (in progress)
+
+| # | Deliverable | Done when |
+|---|---|---|
+| M0.1 | Reference build from `UPSTREAM.lock` + patches (`tools/upstream.sh build`) | both binaries build and a Q6 2x smoke run matches production output |
+| M0.2 | `bench/hw/`: machine-readable hardware suite (see list below) | `bench/hw/run.sh` writes `bench/runs/hw-<date>/*.json`; HARDWARE.md summarises it |
+| M0.3 | Upstream source audit: the actual Qwen4 paths (decode, prefill, MTP verify, layer split, expert cache, PLE, KV, CUDA graphs, sm_61 kernels) | `docs/UPSTREAM_AUDIT.md`, with file:line references and a port / keep / replace verdict per component |
+| M0.4 | Model inventory: per-tensor quant types and sizes for Q6, Q8 and Ultra; VRAM/RAM budgets; MTP compatibility; checksums | `docs/MODELS.md` + `config/models/*.toml` |
+| M0.5 | Baseline suite: harness covering brief section 20 (512…256K prefill, 128/512/2048 decode, TTFT, p50/p99 inter-token latency), interleaved repeats; llama.cpp tried if it supports Qwen4 | BENCHMARKS.md has an upstream-baseline row per target |
+| M0.6 | Recommendation to the owner: first target, ranked opportunities | owner picks the target; STATUS.md records it |
+
+M0.2 measures:
+- per-core-pair memory bandwidth and latency (to infer socket locality);
+- SSE throughput; SMT on vs off;
+- PCIe host-to-device and device-to-host, pinned and pageable, 4 KB to 256 MB, one direction and both;
+- card-to-card copies through the host, and their latency;
+- GPU bandwidth, FP32 and DP4A throughput;
+- launch and graph overhead;
+- clocks, temperature and power under sustained load.
+
+### M1 — reference fork experiments (C++, in `upstream/strata` via patches)
+- H6: Ultra `.strata` host on both cards. This is a patch in `patches/upstream/`, benchmarked against the 1x baseline.
+- Headless strip-down: done by not building the UI, installer or other backends; see the deviation note in `docs/UPSTREAM.md`.
+- Done when: Ultra 2x runs and matches 1x output (CORRECTNESS.md L3/L4), and its numbers are recorded.
+
+### M2 — Rust workspace and oracle
+- Crates:
+  - `wm-core`: model metadata, GGUF/`.strata` readers, config;
+  - `wm-cuda`: FFI to sm_61 `.cu` built by `build.rs` with nvcc 12.9 `-arch=sm_61`;
+  - `wm-cpu`: SSE4.2 kernels with scalar reference versions;
+  - `wm-bench`;
+  - the `strata-wm` CLI (`doctor`, `inspect-model`, `bench`).
+- Oracle: the reference engine dumps tensors and logits at fixed points. `strata-wm` compares against those dumps.
+- Target CPU: `-C target-cpu=westmere`. CI-style check: `objdump` finds no AVX instructions.
+- Done when: `strata-wm inspect-model` reads all three targets, and the oracle dump/compare round-trips for one layer.
+
+### M3 — Rust orchestration of the first target on two cards
+- Upstream kernels at first (linked through FFI), so the orchestration in M3 is checked separately from any new kernels.
+- Done when: CORRECTNESS.md L1–L4 pass against the oracle at 32K context.
+
+### M5 + M9 — sm_61 kernels and the decode engine (H1–H4)
+- Expert parallelism over both cards, CUDA graphs, small-M DP4A verify kernels.
+- Tuning profiles go in `config/tuning/p5000-*.toml`.
+
+### M8 — prefill engine (H5)
+
+### M11 — MTP in Rust
+- Rollback of KV, recurrent state and positions.
+- Adaptive draft width.
+- Automatic off switch when speculation doesn't pay.
+
+### M4 / M6 / M7 — Westmere CPU kernels, socket placement, hybrid scheduler (H7, H8)
+- These come after the first target runs fast on the GPUs.
+- They matter for Q8 and Ultra.
+
+### M10 / M12 — long context
+- 256K: prefix cache, checkpoints, KV budget.
+- Then the investigation beyond 256K.
+
+### M13 / M14 — Rust HTTP server, final campaign
+- An OpenAI-compatible server (brief section 18) that replaces the Python `serve/`.
+- Then the final campaign and report.

@@ -1,0 +1,43 @@
+# ARCHITECTURE
+
+**Built so far:** nothing at runtime. The repo holds the plan, the upstream reference tooling and the docs.
+Everything below is *planned*. It becomes "as built" only when it exists and passes CORRECTNESS.md.
+The upstream design is written up separately in `docs/UPSTREAM_AUDIT.md` (M0.3).
+
+## Layout (planned)
+
+```
+crates/
+  wm-core/    model metadata (GGUF + .strata readers), Qwen4 constants from the file metadata,
+              versioned TOML config, tokenizer, sampling, chat template
+  wm-cuda/    FFI to sm_61 kernels in kernels/*.cu (nvcc 12.9 -arch=sm_61, AOT, via build.rs);
+              streams, events, graphs, per-card memory pools
+  wm-cpu/     SSE4.2 kernels (std::arch, target-cpu=westmere) + scalar reference versions
+  wm-sched/   expert placement + CPU/GPU cost model, per-mode policies (prefill / decode / verify)
+  wm-engine/  Qwen4 forward: hybrid attention + recurrent state, MoE (routed + shared), PLE/n-gram,
+              MTP draft/verify with rollback, KV + prefix cache
+  wm-bench/   hardware suite + inference benchmarks, writes bench/runs/<id>/
+  strata-wm/  CLI: doctor, inspect-model, prepare-model, run, serve, bench, tune, profile
+kernels/      CUDA C++ sources
+config/       models/*.toml, tuning/p5000-*.toml, hw/*.toml (measured)
+bench/        hw/ scripts, prompts/, runs/ (results; raw/ gitignored)
+patches/upstream/, tools/, upstream/ (gitignored reference)
+```
+
+## Principles
+
+- One machine, so dispatch is static.
+- No general tensor framework and no compute graph library.
+- Memory layout is explicit; the hot paths allocate nothing.
+- GPU code is CUDA C++ behind a narrow C ABI (`extern "C"`, plain pointers plus sizes). Rust owns every allocation and every ordering between streams and events.
+- Each optimised kernel keeps a reference version next to it, which the tests compare against.
+
+## Two-card execution (central open design question, ROADMAP H1/H2)
+
+| Option | Decode | Prefill | Cost |
+|---|---|---|---|
+| Layer split (upstream today) | cards take turns; one idles | can pipeline across chunks | simple; 1 activation hop between the halves |
+| Expert parallel | both cards read experts at once | both busy | attention/router/shared copied to both cards; 2 host-routed exchanges per layer |
+| Hybrid | expert-parallel for decode/verify, layer pipeline for prefill | — | two weight placements, more VRAM |
+
+The choice waits on the M0.2 PCIe latency numbers and the M0.4 per-layer byte counts.

@@ -1,0 +1,7 @@
+# Reference upstream for stratarustus. tools/upstream.sh reads key=value lines.
+# Moving the pin is a reviewed commit: see docs/UPSTREAM.md.
+url=https://github.com/Niko1221/Strata
+tag=v0.2.29
+commit=3f72fa282604d2405e00a73c928c5076bc0c0df0
+engine_q4lite=0.1.77
+pinned=2026-12-09

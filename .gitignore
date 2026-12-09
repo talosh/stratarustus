@@ -1,0 +1,11 @@
+# reference upstream checkout and its builds (reproduce with tools/upstream.sh sync|build)
+/upstream/
+# rust
+/target/
+# never commit weights, dumps or large run artefacts
+*.gguf
+*.strata
+*.bin
+*.safetensors
+/bench/runs/**/raw/
+/bench/runs/**/*.log
