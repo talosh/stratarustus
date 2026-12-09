@@ -52,7 +52,7 @@ These apply to any agent or person working here. Read this file first, then `STA
 ## Commits
 
 - Commit at each validated step, with a short message saying what changed and how it was checked.
-- Push only when the owner asks.
+- Push to `origin` (`talosh/stratarustus`, **public**) every so often, at validated checkpoints. Never push secrets or details of host access.
 
 ## Documentation
 

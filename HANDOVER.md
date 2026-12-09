@@ -5,7 +5,7 @@ How to pick up this work cold. Read `AGENTS.md` first.
 ## Machine and access
 
 - Host `macpro`, user `agent`. The repo is at `/mnt/StorageMedia/dev/stratarustus`; origin is `git@github.com:talosh/stratarustus.git` (SSH key already authorised).
-- `sudo -n` works, but **only** use it for things the owner has approved (AGENTS.md rules 4–5).
+- Privileged commands: only for things the owner has approved (AGENTS.md rules 4–5).
 - CUDA 12.9 is at `/usr/local/cuda-12.9`. Rust 1.99 is on PATH.
 
 ## Model files (never copy them into the repo)
