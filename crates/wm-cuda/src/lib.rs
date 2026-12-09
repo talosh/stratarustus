@@ -61,6 +61,29 @@ mod sys {
             t: c_int,
             s: *mut c_void,
         ) -> c_int;
+        pub fn wm_moe_route(logits: *const f32, n_exp: c_int, k: c_int, ids: *mut i32, w: *mut f32, s: *mut c_void) -> c_int;
+        pub fn wm_moe_gate_up_q6k(
+            gate: *const c_void,
+            up: *const c_void,
+            ids: *const i32,
+            x: *const f32,
+            a: *mut f32,
+            ff: c_int,
+            dim: c_int,
+            k: c_int,
+            s: *mut c_void,
+        ) -> c_int;
+        pub fn wm_moe_down_q6k(
+            down: *const c_void,
+            ids: *const i32,
+            w: *const f32,
+            a: *const f32,
+            y: *mut f32,
+            ff: c_int,
+            dim: c_int,
+            k: c_int,
+            s: *mut c_void,
+        ) -> c_int;
         pub fn wm_f32_matvec(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, s: *mut c_void) -> c_int;
         pub fn wm_hc_inject(h: *mut f32, o: *const f32, inj: *const f32, s: *mut c_void) -> c_int;
         pub fn wm_swiglu(g: *const f32, u: *const f32, a: *mut f32, n: c_int, s: *mut c_void) -> c_int;
@@ -518,6 +541,47 @@ pub fn hc_gated_residual(
             std::ptr::null_mut(),
         ))
     }
+}
+
+// ---- routed MoE on the device (kernels/moe_q6k.cu): no host sync
+/// Softmax + top-k + renormalise: ids [k], w [k] (wm-ref::route on the device).
+pub fn moe_route(logits: &DeviceBuffer<f32>, n_exp: usize, k: usize, ids: &mut DeviceBuffer<i32>, w: &mut DeviceBuffer<f32>) -> Result<()> {
+    assert!(logits.len() >= n_exp && ids.len() >= k && w.len() >= k);
+    ck(unsafe { sys::wm_moe_route(logits.as_ptr(), n_exp as c_int, k as c_int, ids.as_mut_ptr(), w.as_mut_ptr(), std::ptr::null_mut()) })
+}
+/// a [k][ff] = silu(gate_e x) * (up_e x) for e = ids[j]; gate/up: resident Q6_K [n_exp][ff][dim].
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_q6k(
+    gate: &DeviceBuffer<u8>,
+    up: &DeviceBuffer<u8>,
+    ids: &DeviceBuffer<i32>,
+    x: &DeviceBuffer<f32>,
+    a: &mut DeviceBuffer<f32>,
+    ff: usize,
+    dim: usize,
+    k: usize,
+) -> Result<()> {
+    assert!(x.len() >= dim && a.len() >= k * ff && ids.len() >= k);
+    ck(unsafe {
+        sys::wm_moe_gate_up_q6k(gate.ptr, up.ptr, ids.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, std::ptr::null_mut())
+    })
+}
+/// y [dim] = sum_j w[j] down_{ids[j]} a[j]; down: resident Q6_K [n_exp][dim][ff].
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_q6k(
+    down: &DeviceBuffer<u8>,
+    ids: &DeviceBuffer<i32>,
+    w: &DeviceBuffer<f32>,
+    a: &DeviceBuffer<f32>,
+    y: &mut DeviceBuffer<f32>,
+    ff: usize,
+    dim: usize,
+    k: usize,
+) -> Result<()> {
+    assert!(y.len() >= dim && a.len() >= k * ff && ids.len() >= k && w.len() >= k);
+    ck(unsafe {
+        sys::wm_moe_down_q6k(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, std::ptr::null_mut())
+    })
 }
 
 // ---- small ops (kernels/elementwise.cu); all on the default stream

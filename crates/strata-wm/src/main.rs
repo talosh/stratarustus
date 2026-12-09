@@ -6,9 +6,12 @@ use wm_core::model::{Census, Qwen4Params};
 const USAGE: &str = "usage:
   strata-wm inspect-model [--json] [--tensors] [--meta] <file.gguf> [more shards...]
   strata-wm tensor-stats <file.gguf> <tensor-name>...   (F32 / F16 / BF16 tensors)
-  strata-wm ref-forward <out-dir> (--tokens 1,2,3 | --tokens-file f) [--gpu <dev>] <trunk.gguf> <ple-shard.gguf>
-      forward token by token: the CPU reference (wm-ref), or with --gpu the engine (wm-engine, M3 v0);
+  strata-wm ref-forward <out-dir> (--tokens 1,2,3 | --tokens-file f) [--gpu <dev> | --gpus 0,1 [--split 21]] [--no-taps] <trunk.gguf> <ple-shard.gguf>
+      forward token by token: the CPU reference (wm-ref), or the engine (wm-engine): --gpu = one card, experts
+      streamed from the host (v0); --gpus = experts resident, layers split at --split over two cards;
       writes taps.bin + logits.bin (oracle formats) and routing.txt
+  strata-wm generate (--tokens 1,2,3 | --tokens-file f) [--max-new 64] [--gpus 0,1 [--split 21]] <trunk.gguf> <ple-shard.gguf>
+      greedy decode on the engine (prompt fed token by token for now); prints the ids and ms per token
   strata-wm doctor
   strata-wm oracle-compare <dumpA> <dumpB> [--json]";
 
@@ -303,6 +306,9 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
     use std::io::Write;
     let mut toks: Option<String> = None;
     let mut gpu: Option<i32> = None;
+    let mut gpus: Option<Vec<i32>> = None;
+    let mut split = 21usize;
+    let mut no_taps = false;
     let mut pos = vec![];
     let mut i = 0;
     while i < args.len() {
@@ -315,6 +321,17 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
                 gpu = Some(args.get(i + 1).ok_or(USAGE)?.parse().map_err(|_| "--gpu <device>")?);
                 i += 1;
             }
+            "--gpus" => {
+                gpus = Some(
+                    args.get(i + 1).ok_or(USAGE)?.split(',').map(|d| d.parse().map_err(|_| "--gpus 0,1")).collect::<Result<_, _>>()?,
+                );
+                i += 1;
+            }
+            "--split" => {
+                split = args.get(i + 1).ok_or(USAGE)?.parse().map_err(|_| "--split <first layer of card 2>")?;
+                i += 1;
+            }
+            "--no-taps" => no_taps = true,
             "--tokens-file" => {
                 let f = args.get(i + 1).ok_or(USAGE)?;
                 toks = Some(std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?);
@@ -334,12 +351,20 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
     let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
     let m = wm_ref::Model::load(&ggufs)?;
     let mut st = wm_ref::State::new(&m);
-    let engine = match gpu {
-        Some(d) => {
-            wm_cuda::set_device(d).map_err(|e| e.to_string())?;
+    let placement = match (&gpus, gpu) {
+        (Some(g), _) if g.len() == 2 => Some(wm_engine::Placement { split: vec![(g[0], 0), (g[1], split)], resident_experts: true }),
+        (Some(g), _) if g.len() == 1 => Some(wm_engine::Placement { split: vec![(g[0], 0)], resident_experts: true }),
+        (Some(_), _) => return Err("--gpus takes one or two devices".into()),
+        (None, Some(d)) => Some(wm_engine::Placement::one_card_host_experts(d)),
+        (None, None) => None,
+    };
+    let engine = match placement {
+        Some(pl) => {
             let t0 = std::time::Instant::now();
-            let en = wm_engine::Engine::load(&ggufs)?;
-            eprintln!("GPU {d}: {:.2} GB resident, loaded in {:.1} s", en.resident_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
+            let mut en = wm_engine::Engine::load(&ggufs, pl)?;
+            en.taps = !no_taps;
+            let r: Vec<String> = en.resident.iter().map(|(d, b)| format!("GPU {d} {:.2} GiB", *b as f64 / (1u64 << 30) as f64)).collect();
+            eprintln!("engine: {:?}; resident {}; loaded in {:.1} s", en.placement, r.join(", "), t0.elapsed().as_secs_f64());
             Some(en)
         }
         None => None,
@@ -374,6 +399,10 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
         w32(&mut taps, p as i32)?;
         w32(&mut taps, t as i32)?;
         for l in 0..n_taps {
+            if s.taps.is_empty() {
+                taps.write_all(&vec![0u8; wm_ref::D * 4]).map_err(|e| e.to_string())?;
+                continue;
+            }
             for v in &s.taps[l] {
                 taps.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
             }
@@ -395,12 +424,84 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn generate(args: &[String]) -> Result<(), String> {
+    let mut toks: Option<String> = None;
+    let mut gpus = vec![0i32, 1];
+    let (mut split, mut max_new) = (21usize, 64usize);
+    let mut pos = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let v = args.get(i + 1).cloned().unwrap_or_default();
+        match args[i].as_str() {
+            "--tokens" => toks = Some(v),
+            "--tokens-file" => toks = Some(std::fs::read_to_string(&v).map_err(|e| format!("{v}: {e}"))?),
+            "--gpus" => gpus = v.split(',').map(|d| d.parse().map_err(|_| "--gpus 0,1")).collect::<Result<_, _>>()?,
+            "--split" => split = v.parse().map_err(|_| "--split")?,
+            "--max-new" => max_new = v.parse().map_err(|_| "--max-new")?,
+            a => {
+                pos.push(a.to_string());
+                i += 1;
+                continue;
+            }
+        }
+        i += 2;
+    }
+    let prompt: Vec<u32> = toks
+        .ok_or(USAGE)?
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().map_err(|e| format!("token {s}: {e}")))
+        .collect::<Result<_, _>>()?;
+    let ggufs: Vec<GgufFile> = pos.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
+    let pl = if gpus.len() == 2 {
+        wm_engine::Placement { split: vec![(gpus[0], 0), (gpus[1], split)], resident_experts: true }
+    } else {
+        wm_engine::Placement { split: vec![(gpus[0], 0)], resident_experts: true }
+    };
+    let t0 = std::time::Instant::now();
+    let mut en = wm_engine::Engine::load(&ggufs, pl)?;
+    en.taps = false;
+    eprintln!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
+    let mut st = en.new_state()?;
+    let t1 = std::time::Instant::now();
+    let mut last = vec![];
+    for &t in &prompt {
+        last = en.forward(&mut st, t)?.logits;
+    }
+    let pf = t1.elapsed().as_secs_f64();
+    let mut out = vec![];
+    let mut ms = vec![];
+    for _ in 0..max_new {
+        let next = wm_core::oracle::argmax(&last) as u32;
+        out.push(next);
+        let t = std::time::Instant::now();
+        last = en.forward(&mut st, next)?.logits;
+        ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    println!("{}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+    let mut sorted = ms.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let med = sorted[sorted.len() / 2];
+    eprintln!(
+        "prompt {} tokens in {:.2} s ({:.1} t/s, token by token); decode {} tokens: median {:.2} ms/token ({:.1} t/s), p90 {:.2} ms",
+        prompt.len(),
+        pf,
+        prompt.len() as f64 / pf,
+        max_new,
+        med,
+        1e3 / med,
+        sorted[sorted.len() * 9 / 10]
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("inspect-model") => inspect(&args[1..]),
         Some("tensor-stats") => tensor_stats(&args[1..]),
         Some("ref-forward") => ref_forward(&args[1..]),
+        Some("generate") => generate(&args[1..]),
         Some("doctor") => doctor(),
         Some("oracle-compare") => oracle_compare(&args[1..]),
         _ => Err(USAGE.into()),

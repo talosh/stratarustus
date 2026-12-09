@@ -1,0 +1,150 @@
+// Routed MoE for one token, all on the device (no host sync): route -> gate/up (+SwiGLU) -> down (+weighted sum).
+// Experts are the GGUF's Q6_K tensors, resident: gate/up [n_exp][ff][D], down [n_exp][D][ff]. f32 activations.
+//   moe_route   : softmax(logits) -> top-k (ties to the lower index) -> renormalised weights   (wm-ref::route)
+//   moe_gate_up : a[j][r] = silu(gate_e[r] . x) * (up_e[r] . x), e = ids[j]                 (warp per (j, r))
+//   moe_down    : y[d] = sum_j w[j] * (down_e[d] . a[j])                                     (warp per d)
+// Q6_K dot: per 256-block, lane l takes half n = l / 16 and the pair p = 2 (l % 16) of every quad: weights
+// 128 n + 32 quad + p + {0, 1}, read with 16-bit loads (blocks are 210 bytes, 2-byte aligned).
+#include <cuda_fp16.h>
+#include <cstdint>
+
+namespace {
+constexpr int QK = 256, BB = 210;
+
+__device__ __forceinline__ float silu(float v) { return v / (1.f + __expf(-v)); }
+
+// partial dot of one Q6_K block with x[0..256) for this lane (sum over the warp gives the block's dot)
+__device__ __forceinline__ float q6k_block_dot(const uint8_t* __restrict__ blk, const float* __restrict__ x, int lane) {
+    const int n = lane >> 4, p = 2 * (lane & 15);
+    const uint16_t qlA = __ldg((const uint16_t*) (blk + 64 * n + p));        // quads 0 (low) and 2 (high)
+    const uint16_t qlB = __ldg((const uint16_t*) (blk + 64 * n + 32 + p));   // quads 1 (low) and 3 (high)
+    const uint16_t qh = __ldg((const uint16_t*) (blk + 128 + 32 * n + p));
+    const int8_t* sc = (const int8_t*) (blk + 192 + 8 * n + (p >> 4));
+    const float d = __half2float(__ushort_as_half(__ldg((const uint16_t*) (blk + 208))));
+    float s = 0.f;
+#pragma unroll
+    for (int quad = 0; quad < 4; ++quad) {
+        const uint16_t ql = (quad & 1) ? qlB : qlA;
+        float part = 0.f;
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            const int lb = (ql >> (8 * b)) & 0xff, hb = (qh >> (8 * b)) & 0xff;
+            const int lo = quad >= 2 ? (lb >> 4) : (lb & 0xf);
+            const int hi = (hb >> (2 * quad)) & 3;
+            part += (float) ((lo | (hi << 4)) - 32) * __ldg(x + 128 * n + 32 * quad + p + b);
+        }
+        s += (float) __ldg(sc + 2 * quad) * part;
+    }
+    return d * s;
+}
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+// one CTA of 256 threads, n_exp <= 256
+__global__ void moe_route_k(const float* __restrict__ logits, int n_exp, int k, int* __restrict__ ids, float* __restrict__ w) {
+    __shared__ float p[256], rv[8];
+    __shared__ int ri[8];
+    __shared__ float tot;
+    const int t = threadIdx.x, lane = t & 31, wp = t >> 5;
+    float v = t < n_exp ? logits[t] : -INFINITY;
+    // max
+    float m = v;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) rv[wp] = m;
+    __syncthreads();
+    m = rv[0];
+    for (int i = 1; i < 8; ++i) m = fmaxf(m, rv[i]);
+    __syncthreads();
+    p[t] = t < n_exp ? __expf(v - m) : 0.f;   // softmax numerators; the common denominator cancels in the renorm
+    __syncthreads();
+    float sel = 0.f;
+    for (int j = 0; j < k; ++j) {
+        // argmax of p over the block, ties to the lower index
+        float bv = p[t];
+        int bi = t;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+        }
+        if (lane == 0) rv[wp] = bv, ri[wp] = bi;
+        __syncthreads();
+        if (t == 0) {
+            float b = rv[0];
+            int i0 = ri[0];
+            for (int i = 1; i < 8; ++i)
+                if (rv[i] > b || (rv[i] == b && ri[i] < i0)) b = rv[i], i0 = ri[i];
+            ids[j] = i0;
+            w[j] = b;
+            p[i0] = -1.f;
+            sel += b;
+        }
+        __syncthreads();
+    }
+    if (t == 0) tot = sel;
+    __syncthreads();
+    if (t < k) w[t] /= tot;
+}
+
+// grid (ff / 8, k), 256 threads: warp = row r of slot j
+__global__ void moe_gate_up_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up, const int* __restrict__ ids,
+                              const float* __restrict__ x, float* __restrict__ a, int ff, int dim) {
+    const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5), j = blockIdx.y;
+    if (r >= ff) return;
+    const int nb = dim / QK;
+    const size_t rowb = (size_t) nb * BB, e = (size_t) ids[j];
+    const uint8_t* g = gate + (e * ff + r) * rowb;
+    const uint8_t* u = up + (e * ff + r) * rowb;
+    float sg = 0.f, su = 0.f;
+    for (int b = 0; b < nb; ++b) {
+        sg += q6k_block_dot(g + b * BB, x + b * QK, lane);
+        su += q6k_block_dot(u + b * BB, x + b * QK, lane);
+    }
+    sg = warp_sum(sg);
+    su = warp_sum(su);
+    if (lane == 0) a[(size_t) j * ff + r] = silu(sg) * su;
+}
+
+// grid (dim / 8), 256 threads: warp = output row d, over all k slots
+__global__ void moe_down_k(const uint8_t* __restrict__ down, const int* __restrict__ ids, const float* __restrict__ w,
+                           const float* __restrict__ a, float* __restrict__ y, int ff, int dim, int k) {
+    const int lane = threadIdx.x & 31, d = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (d >= dim) return;
+    const int nb = ff / QK;
+    const size_t rowb = (size_t) nb * BB;
+    float acc = 0.f;
+    for (int j = 0; j < k; ++j) {
+        const uint8_t* row = down + ((size_t) ids[j] * dim + d) * rowb;
+        float s = 0.f;
+        for (int b = 0; b < nb; ++b) s += q6k_block_dot(row + b * BB, a + (size_t) j * ff + b * QK, lane);
+        acc += w[j] * s;   // lanes hold partial sums: the weighted sum distributes over the warp sum
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[d] = acc;
+}
+}  // namespace
+
+extern "C" {
+int wm_moe_route(const float* logits, int n_exp, int k, int* ids, float* w, void* s) {
+    if (n_exp > 256 || k > 8) return 1;
+    moe_route_k<<<1, 256, 0, (cudaStream_t) s>>>(logits, n_exp, k, ids, w);
+    return (int) cudaGetLastError();
+}
+// a [k][ff]
+int wm_moe_gate_up_q6k(const void* gate, const void* up, const int* ids, const float* x, float* a, int ff, int dim, int k, void* s) {
+    if (dim % QK) return 1;
+    moe_gate_up_k<<<dim3((ff + 7) / 8, k), 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, ids, x, a, ff, dim);
+    return (int) cudaGetLastError();
+}
+// y [dim] = sum_j w[j] down_{ids[j]} a[j]
+int wm_moe_down_q6k(const void* down, const int* ids, const float* w, const float* a, float* y, int ff, int dim, int k, void* s) {
+    if (ff % QK) return 1;
+    moe_down_k<<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, ff, dim, k);
+    return (int) cudaGetLastError();
+}
+}
