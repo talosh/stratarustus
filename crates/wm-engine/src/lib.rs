@@ -24,9 +24,10 @@ fn e(x: cu::CudaError) -> String {
     x.to_string()
 }
 
-/// A weight matrix [rows][k] on the device: Q8_0 and Q6_K stay in their GGUF layout, everything else becomes f32.
+/// A weight matrix [rows][k] on the device: native Q8_0 / Q6_K, opt-in planar Q8_0, or f32.
 pub enum DevMat {
     Q8(DeviceBuffer<u8>, usize, usize),
+    Q8Planes(cu::Q8Planes, usize, usize),
     Q6K(DeviceBuffer<u8>, usize, usize),
     F32(DeviceBuffer<f32>, usize, usize),
 }
@@ -88,18 +89,19 @@ impl DevMat {
     }
     fn k(&self) -> usize {
         match self {
-            DevMat::Q8(_, _, k) | DevMat::Q6K(_, _, k) | DevMat::F32(_, _, k) => *k,
+            DevMat::Q8(_, _, k) | DevMat::Q8Planes(_, _, k) | DevMat::Q6K(_, _, k) | DevMat::F32(_, _, k) => *k,
         }
     }
     fn rows(&self) -> usize {
         match self {
-            DevMat::Q8(_, r, _) | DevMat::Q6K(_, r, _) | DevMat::F32(_, r, _) => *r,
+            DevMat::Q8(_, r, _) | DevMat::Q8Planes(_, r, _) | DevMat::Q6K(_, r, _) | DevMat::F32(_, r, _) => *r,
         }
     }
     fn bytes(&self) -> usize {
         match self {
             DevMat::Q8(b, ..) | DevMat::Q6K(b, ..) => b.len(),
             DevMat::F32(b, ..) => b.len() * 4,
+            DevMat::Q8Planes(_, r, k) => r * (k / 32) * 34,
         }
     }
     /// y = W x where x is also given quantised (`quantize_x_q8` of the same x): Q8_0 weights run on DP4A
@@ -110,12 +112,14 @@ impl DevMat {
                 debug_assert!(xq.n >= *k);
                 cu::q8_0_matvec_dp4a(w, &xq.q, &xq.d, y, *r, *k, 1).map_err(e)
             }
+            DevMat::Q8Planes(w, r, k) => w.matvec(&xq.q, &xq.d, y, *r, *k).map_err(e),
             _ => self.mv(x, y),
         }
     }
     /// y = W x (one token).
     fn mv(&self, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>) -> R<()> {
         match self {
+            DevMat::Q8Planes(..) => return Err("Q8 planes require quantised activations".into()),
             DevMat::Q8(w, r, k) => cu::q8_0_matvec_f32(w, x, y, *r, *k, 1),
             DevMat::Q6K(w, r, k) => cu::q6_k_matvec_f32(w, 0, x, y, *r, *k, 1),
             DevMat::F32(w, r, k) => cu::f32_matvec(w, x, y, *r, *k),
@@ -369,6 +373,17 @@ impl<'a> Engine<'a> {
     /// Load: each layer's weights on its device. `files`: the trunk GGUF plus the PLE shard.
     pub fn load(files: &'a [GgufFile], placement: Placement) -> R<Self> {
         let reference = wm_ref::Model::load(files)?;
+        let pack_q8 = std::env::var("WM_Q8_PLANES").as_deref() == Ok("1");
+        // Only projections that use mvq accept planar weights. HC and f32-activation
+        // matvecs continue to consume their native representation.
+        let projection = |name: &str| -> R<DevMat> {
+            let (b, ty, k, rows) = tensor(files, name)?;
+            if pack_q8 && ty == dequant::Q8_0 {
+                Ok(DevMat::Q8Planes(cu::Q8Planes::from_gguf(b).map_err(e)?, rows, k))
+            } else {
+                DevMat::from_raw(b, ty, rows, k)
+            }
+        };
         let meta_u = |k: &str| files.iter().find_map(|f| f.meta_u64(k)).ok_or(format!("missing {k}"));
         let n_layer = meta_u("qwen4exp.block_count")? as usize;
         let mut layers = vec![];
@@ -380,26 +395,26 @@ impl<'a> Engine<'a> {
             let has = |s: &str| files.iter().any(|f| f.tensor(&b(s)).is_some());
             let mixer = if has("ssm_out.weight") {
                 Mixer::Gdn {
-                    qkv: DevMat::upload(files, &b("attn_qkv.weight"))?,
-                    z: DevMat::upload(files, &b("attn_gate.weight"))?,
-                    beta: DevMat::upload(files, &b("ssm_beta.weight"))?,
-                    alpha: DevMat::upload(files, &b("ssm_alpha.weight"))?,
+                    qkv: projection(&b("attn_qkv.weight"))?,
+                    z: projection(&b("attn_gate.weight"))?,
+                    beta: projection(&b("ssm_beta.weight"))?,
+                    alpha: projection(&b("ssm_alpha.weight"))?,
                     w: cu::GdnWeights {
                         conv_w: dev_f32(files, &b("ssm_conv1d.weight"))?,
                         a: dev_f32(files, &b("ssm_a"))?,
                         dt_bias: dev_f32(files, &b("ssm_dt.bias"))?,
                         norm: dev_f32(files, &b("ssm_norm.weight"))?,
                     },
-                    out: DevMat::upload(files, &b("ssm_out.weight"))?,
+                    out: projection(&b("ssm_out.weight"))?,
                 }
             } else {
                 Mixer::Attn {
-                    q: DevMat::upload(files, &b("attn_q.weight"))?,
-                    k: DevMat::upload(files, &b("attn_k.weight"))?,
-                    v: DevMat::upload(files, &b("attn_v.weight"))?,
+                    q: projection(&b("attn_q.weight"))?,
+                    k: projection(&b("attn_k.weight"))?,
+                    v: projection(&b("attn_v.weight"))?,
                     q_norm: dev_f32(files, &b("attn_q_norm.weight"))?,
                     k_norm: dev_f32(files, &b("attn_k_norm.weight"))?,
-                    out: DevMat::upload(files, &b("attn_output.weight"))?,
+                    out: projection(&b("attn_output.weight"))?,
                 }
             };
             let re = placement.resident_experts;
@@ -425,9 +440,9 @@ impl<'a> Engine<'a> {
                 mixer,
                 router: DevMat::upload(files, &b("ffn_gate_inp.weight"))?,
                 sh_inp: DevMat::upload(files, &b("ffn_gate_inp_shexp.weight"))?,
-                sh_gate: DevMat::upload(files, &b("ffn_gate_shexp.weight"))?,
-                sh_up: DevMat::upload(files, &b("ffn_up_shexp.weight"))?,
-                sh_down: DevMat::upload(files, &b("ffn_down_shexp.weight"))?,
+                sh_gate: projection(&b("ffn_gate_shexp.weight"))?,
+                sh_up: projection(&b("ffn_up_shexp.weight"))?,
+                sh_down: projection(&b("ffn_down_shexp.weight"))?,
                 gate_exps: Experts::get(files, &b("ffn_gate_exps.weight"), re)?,
                 up_exps: Experts::get(files, &b("ffn_up_exps.weight"), re)?,
                 down_exps: Experts::get(files, &b("ffn_down_exps.weight"), re)?,
@@ -450,7 +465,7 @@ impl<'a> Engine<'a> {
         let head_dev = placement.split.last().unwrap().0;
         cu::set_device(head_dev).map_err(e)?;
         let out_hc = Gr::load(files, "output_hc", false)?;
-        let head = DevMat::upload(files, "output.weight")?;
+        let head = projection("output.weight")?;
         resident.iter_mut().find(|(d, _)| *d == head_dev).unwrap().1 += out_hc.bytes() + head.bytes();
         let rope_base = files
             .iter()

@@ -1,7 +1,6 @@
 # ARCHITECTURE
 
-**Built so far:** nothing at runtime. The repo holds the plan, the upstream reference tooling and the docs.
-Everything below is *planned*. It becomes "as built" only when it exists and passes CORRECTNESS.md.
+The Rust Q6 decode engine splits layers across the two cards at K=21, with all weights resident. `wm-engine` loads the GGUF tensors and `wm-cuda` runs the sm_61 kernels. By default dense Q8_0 weights use the GGUF layout. With `WM_Q8_PLANES=1`, T=1 DP4A projections in the layer-split engine load aligned quant and scale planes of the same total size (E035). The current kernel inventory and validation coverage are in `docs/M3_KERNELS.md`. The broader workspace layout below is planned.
 The upstream design is written up separately in `docs/UPSTREAM_AUDIT.md` (M0.3).
 
 ## Layout (planned)

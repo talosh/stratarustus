@@ -1,0 +1,35 @@
+{
+  "gpu": "Quadro P5000 0",
+  "driver": "580.178.04",
+  "cuda": "12.9",
+  "arch": "sm_61",
+  "t": 1,
+  "shapes": [
+    [
+      8192,
+      2048
+    ],
+    [
+      2048,
+      4096
+    ],
+    [
+      512,
+      2048
+    ],
+    [
+      248320,
+      2048
+    ]
+  ],
+  "weight_bytes": "synthetic 0x01",
+  "xq": 1,
+  "xd": 0.01,
+  "metric": "CUDA event median, microseconds",
+  "repetitions": 50,
+  "warmup_per_sample": 1,
+  "pairs": 4,
+  "order": "AB BA AB BA",
+  "cache": "same resident matrix for 50 launches; small shapes may hit L2",
+  "test": "WM_GPU_TESTS=1 WM_GPU=0 cargo test --release -p wm-cuda --test q8_0_dp4a q8_planes_bandwidth -- --ignored --nocapture"
+}

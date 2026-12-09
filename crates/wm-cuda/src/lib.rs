@@ -42,6 +42,10 @@ mod sys {
             t: c_int,
             s: *mut c_void,
         ) -> c_int;
+        pub fn wm_q8_planes_matvec(
+            w: *const u8, xq: *const i8, xd: *const f32, y: *mut f32,
+            rows: c_int, k: c_int, stream: *mut c_void,
+        ) -> c_int;
         pub fn wm_hc_gr_a(
             h: *const f32,
             nw: *const f32,
@@ -636,6 +640,30 @@ pub fn q8_0_matvec_dp4a(
             std::ptr::null_mut(),
         )
     })
+}
+
+/// Dense T=1 DP4A weights, with contiguous quant and scale planes in one device allocation.
+pub struct Q8Planes(DeviceBuffer<u8>);
+
+impl Q8Planes {
+    pub fn from_gguf(blocks: &[u8]) -> Result<Self> {
+        assert_eq!(blocks.len() % 34, 0);
+        let mut packed = vec![0; blocks.len()];
+        let (quants, scales) = packed.split_at_mut(blocks.len() / 34 * 32);
+        for ((block, q), d) in blocks.chunks_exact(34).zip(quants.chunks_exact_mut(32)).zip(scales.chunks_exact_mut(2)) {
+            q.copy_from_slice(&block[2..]);
+            d.copy_from_slice(&block[..2]);
+        }
+        Ok(Self(DeviceBuffer::from_slice(&packed)?))
+    }
+
+    pub fn matvec(&self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize) -> Result<()> {
+        assert!(k % 32 == 0 && self.0.len() == rows * (k / 32) * 34);
+        assert!(xq.len() >= k && xd.len() >= k / 32 && y.len() >= rows);
+        ck(unsafe {
+            sys::wm_q8_planes_matvec(self.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, std::ptr::null_mut())
+        })
+    }
 }
 
 /// Scratch for the hyper-connection GatedResidual (Qwen4: D 2048, HC 4, R 256), T <= 4 tokens.

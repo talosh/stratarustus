@@ -56,6 +56,13 @@ fn dp4a_matches_reference() {
             let mut dy = DeviceBuffer::<f32>::new(t * rows).unwrap();
             q8_0_matvec_dp4a(&dw, &gq, &gd, &mut dy, rows, k, t).unwrap();
             let got = dy.to_vec().unwrap();
+            if t == 1 {
+                let packed = Q8Planes::from_gguf(&w).unwrap();
+                packed.matvec(&gq, &gd, &mut dy, rows, k).unwrap();
+                for (a, b) in got.iter().zip(dy.to_vec().unwrap()) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "Q8 planes differ at {rows}x{k}");
+                }
+            }
             let mut worst = 0f64;
             for tt in 0..t {
                 for r in 0..rows {
@@ -105,6 +112,33 @@ fn dp4a_bandwidth() {
                 ms * 1e3,
                 w.len() as f64 / ms as f64 / 1e6
             );
+        }
+    }
+}
+
+#[test]
+#[ignore = "interleaved timing on an idle GPU"]
+fn q8_planes_bandwidth() {
+    let dev = gpu_tests_enabled().expect("set WM_GPU_TESTS=1");
+    set_device(dev).unwrap();
+    for (rows, k) in [(8192, 2048), (2048, 4096), (512, 2048), (248320, 2048)] {
+        let w = vec![1u8; rows * (k / 32) * 34];
+        let native = DeviceBuffer::from_slice(&w).unwrap();
+        let packed = Q8Planes::from_gguf(&w).unwrap();
+        let xq = DeviceBuffer::from_slice(&vec![1i8; k]).unwrap();
+        let xd = DeviceBuffer::from_slice(&vec![0.01f32; k / 32]).unwrap();
+        let mut y = DeviceBuffer::new(rows).unwrap();
+        for pair in 0..4 {
+            for planes in [pair % 2 == 1, pair % 2 == 0] {
+                let ms = time_ms(50, || {
+                    if planes {
+                        packed.matvec(&xq, &xd, &mut y, rows, k)
+                    } else {
+                        q8_0_matvec_dp4a(&native, &xq, &xd, &mut y, rows, k, 1)
+                    }
+                }).unwrap();
+                eprintln!("rows={rows} k={k} pair={pair} planes={planes} us={:.3}", ms * 1e3);
+            }
         }
     }
 }

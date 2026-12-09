@@ -24,27 +24,37 @@ __global__ void quantize_x_k(const float* __restrict__ x, int8_t* __restrict__ x
     if (lane == 0) xd[b] = d;
 }
 
-template <int T>
+// Planes puts all signed quants first, then all original fp16 scales. Four lanes still
+// own each block, preserving the DP4A groupings and floating-point reduction order.
+template <int T, bool Planes = false>
 __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
                                    float* __restrict__ y, int rows, int k) {
     const int row = blockIdx.x * WARPS + threadIdx.y;
     if (row >= rows) return;
     const int lane = threadIdx.x, nb = k / QK, sub = lane & 3;
-    const uint8_t* wr = w + (size_t) row * nb * BB;
     float acc[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) acc[t] = 0.f;
     for (int b = lane >> 2; b < nb; b += 8) {
-        const uint8_t* blk = wr + (size_t) b * BB;
-        const float dw = __half2float(__ushort_as_half(__ldg((const unsigned short*) blk)));
-        const unsigned short* q16 = (const unsigned short*) (blk + 2 + 8 * sub);
-        const int w0 = (int) __ldg(q16) | ((int) __ldg(q16 + 1) << 16);
-        const int w1 = (int) __ldg(q16 + 2) | ((int) __ldg(q16 + 3) << 16);
+        const size_t block = (size_t) row * nb + b;
+        unsigned short scale;
+        int2 weights;
+        if constexpr (Planes) {
+            scale = __ldg((const unsigned short*) (w + (size_t) rows * k) + block);
+            weights = __ldg((const int2*) (w + block * QK) + sub);
+        } else {
+            const uint8_t* blk = w + block * BB;
+            scale = __ldg((const unsigned short*) blk);
+            const unsigned short* q16 = (const unsigned short*) (blk + 2 + 8 * sub);
+            weights.x = (int) __ldg(q16) | ((int) __ldg(q16 + 1) << 16);
+            weights.y = (int) __ldg(q16 + 2) | ((int) __ldg(q16 + 3) << 16);
+        }
+        const float dw = __half2float(__ushort_as_half(scale));
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const int2 xv = __ldg((const int2*) (xq + (size_t) t * k + (size_t) b * QK + 8 * sub));
-            int s = __dp4a(w0, xv.x, 0);
-            s = __dp4a(w1, xv.y, s);
+            int s = __dp4a(weights.x, xv.x, 0);
+            s = __dp4a(weights.y, xv.y, s);
             acc[t] += dw * __ldg(xd + (size_t) t * nb + b) * (float) s;
         }
     }
@@ -62,6 +72,11 @@ extern "C" int wm_quantize_x_q8(const float* x, int8_t* xq, float* xd, int n, vo
     if (n % QK != 0) return 1;
     const int nb = n / QK, per = 8;   // 8 warps per CTA
     quantize_x_k<<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb);
+    return (int) cudaGetLastError();
+}
+
+extern "C" int wm_q8_planes_matvec(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, void* stream) {
+    q8_0_matvec_dp4a_k<1, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k);
     return (int) cudaGetLastError();
 }
 

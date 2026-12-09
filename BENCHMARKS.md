@@ -127,6 +127,17 @@ load 38.0 s; peak VRAM MiB {'0': 15719, '1': 15555}; engine peak RSS 58.08 GiB; 
 | reason | 3 | 88 | 147.2 (143.5–147.6) | 91.9 (84.8–92.8) | 0.64 (0.64–0.65) | 28.2 (28.2–32.6) | 47.6 (47.5–48.2) | 768 |
 | json | 3 | 65 | 143.4 (142.6–144.9) | 102.2 (99.0–105.6) | 0.49 (0.49–0.49) | 28.5 (28.3–28.9) | 48.6 (47.9–48.8) | 768 |
 
+## Rust Q6 greedy decode on two P5000s
+
+E035 used a 12-token prompt, 128 generated tokens, T=1, split at layer 21 and four interleaved pairs. Wall time includes host argmax. Load and prompt processing are measured separately. Run `m5-e035-20261209` contains the resolved command, per-run measurements, output hashes and kernel event timings.
+
+| Dense Q8_0 layout | Wall tokens/s, median (range) | Median forward, ms | Load, s |
+|---|---:|---:|---:|
+| GGUF | 45.84 (45.43–45.87) | 21.49 | 10.10 |
+| Separate quant and scale planes | 48.87 (48.83–48.90) | 20.13 | 10.85 |
+
+The repack improved wall throughput by 6.6% on this short-context greedy case. All eight output ID streams match. A separate 202-position code sequence matched byte for byte for taps and logits.
+
 ## Planned (after M0.5)
 
 - Section-20 suite on Q6, Q8 and Ultra:

@@ -77,6 +77,21 @@ The output head alone (Q8_0, 248k × 2048 = 0.54 GB) is ~2.7 ms of the DP4A time
 - **Launch overhead:** wall minus GPU ≈ 1.2 ms/token. A CUDA graph per card (0.55 µs/node, HARDWARE.md) would remove most of it.
 - **Structural lever (H2, in progress):** both cards working on every layer. The non-replicated ~19 ms halves; replicated GatedResidual (2.4 ms) and 80 exchanges × ~23 µs (1.9 ms) are added. Expected ~13–14 ms/token (~70 t/s).
 
+## Kernel pass on the P5000
+
+**E035.** `WM_Q8_PLANES=1` repacks the dense T=1 DP4A projections at load time, placing the original signed quant bytes and fp16 scale bytes in two contiguous planes. The same four lanes own each block. The warp can load eight aligned weight bytes per lane and keeps the native reduction order. The device allocation has exactly the original byte count. A temporary host buffer holds one matrix during repacking.
+
+| Shape (rows × K) | Native, µs | Planes, µs |
+|---|---:|---:|
+| 8192 × 2048 | 87.024 | 76.800 |
+| 2048 × 4096 | 48.128 | 40.928 |
+| 512 × 2048 | 8.192 | 7.168 |
+| 248320 × 2048 | 2316.288 | 2044.400 |
+
+Each entry is a median across four interleaved batches of 50 CUDA-event samples on GPU 0. The matrix is reused within each batch. End-to-end data and correctness are in `bench/runs/m5-e035-20261209`. Reproduce with `python3 bench/m5/q8_planes.py "$MODEL_DIR" bench/runs/<fresh-run>`.
+
+**E036.** Transposing each group of 256 expert activations to place adjacent warp lanes in different shared-memory banks saved 1 µs on the layer-7 gate/up and 0 µs on down (four pairs, `bench/runs/m5-e036-20261209`). The engine keeps the E032 layout. Bank mapping follows the [CUDA 12.9 Best Practices Guide](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-c-best-practices-guide/index.html#shared-memory-and-memory-banks).
+
 ## 5. How to reproduce
 
 ```

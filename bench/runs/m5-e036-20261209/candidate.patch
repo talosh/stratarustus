@@ -1,0 +1,44 @@
+--- a/crates/wm-cuda/kernels/moe_q6k.cu
++++ b/crates/wm-cuda/kernels/moe_q6k.cu
+@@ -13,6 +13,14 @@
+
+ __device__ __forceinline__ float silu(float v) { return v / (1.f + __expf(-v)); }
+
++// In shared memory each quad is [element of pair][warp lane]. The 32 lanes
++// then read 32 consecutive floats for each of their eight multiply-adds.
++__device__ __forceinline__ int activation_index(int i) {
++    const int quad = (i >> 5) & 3, half = (i >> 7) & 1;
++    const int lane = half * 16 + ((i & 31) >> 1);
++    return (i & ~255) + quad * 64 + (i & 1) * 32 + lane;
++}
++
+ // partial dot of one Q6_K block with x[0..256) for this lane (sum over the warp gives the block's dot)
+ __device__ __forceinline__ float q6k_block_dot(const uint8_t* __restrict__ blk, const float* x, int lane) {
+     const int n = lane >> 4, p = 2 * (lane & 15);
+@@ -31,7 +39,7 @@
+             const int lb = (ql >> (8 * b)) & 0xff, hb = (qh >> (8 * b)) & 0xff;
+             const int lo = quad >= 2 ? (lb >> 4) : (lb & 0xf);
+             const int hi = (hb >> (2 * quad)) & 3;
+-            part += (float) ((lo | (hi << 4)) - 32) * x[128 * n + 32 * quad + p + b];
++            part += (float) ((lo | (hi << 4)) - 32) * x[quad * 64 + b * 32 + lane];
+         }
+         s += (float) __ldg(sc + 2 * quad) * part;
+     }
+@@ -96,7 +104,7 @@
+ __global__ void __launch_bounds__(256) moe_gate_up_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up, const int* __restrict__ ids,
+                               const float* __restrict__ x, float* __restrict__ a, int ff) {
+     __shared__ float xs[NB * QK];
+-    for (int i = threadIdx.x; i < NB * QK; i += 256) xs[i] = x[i];
++    for (int i = threadIdx.x; i < NB * QK; i += 256) xs[activation_index(i)] = x[i];
+     __syncthreads();
+     const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5), j = blockIdx.y;
+     if (r >= ff) return;
+@@ -120,7 +128,7 @@
+                            const float* __restrict__ a, float* __restrict__ y, int dim) {
+     constexpr int ff = NB * QK;
+     __shared__ float as[K * ff];
+-    for (int i = threadIdx.x; i < K * ff; i += 256) as[i] = a[i];
++    for (int i = threadIdx.x; i < K * ff; i += 256) as[activation_index(i)] = a[i];
+     __syncthreads();
+     const int lane = threadIdx.x & 31, d = blockIdx.x * 8 + (threadIdx.x >> 5);
+     if (d >= dim) return;

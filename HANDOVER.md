@@ -32,6 +32,11 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - `trainctl` runs training jobs. It evicts the LLM when it needs VRAM.
 - Benchmarks need both cards free: production off. Only do that with the owner's OK for the session (STATUS.md records whether you have it).
 
+## Rust decode kernel benchmarks
+
+- Set `WM_Q8_PLANES=1` on `strata-wm generate` or GPU `ref-forward` to use E035. The flag is read once at model load. The on-disk weights and their quantisation stay the same.
+- After `cargo build --release`, run `python3 bench/m5/q8_planes.py "$MODEL_DIR" bench/runs/<fresh-run>` on the idle P5000s. It alternates layouts, records wall throughput and verifies every emitted ID stream. The short fixed prompt and 128-token generation make this a decode benchmark.
+
 ## Gotchas
 
 - `train-driver.service` keeps an old in-memory copy of `trainctl` until restarted. That copy once revived a removed LLM unit (2026-12-09). Not ours to edit, but it explains odd :8080 owners.

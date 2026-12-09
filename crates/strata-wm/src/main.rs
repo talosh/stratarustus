@@ -471,6 +471,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     let pf = t1.elapsed().as_secs_f64();
     let mut out = vec![];
     let mut ms = vec![];
+    let decode_start = std::time::Instant::now();
     for _ in 0..max_new {
         let next = wm_core::oracle::argmax(&last) as u32;
         out.push(next);
@@ -478,10 +479,12 @@ fn generate(args: &[String]) -> Result<(), String> {
         last = en.forward(&mut st, next)?.logits;
         ms.push(t.elapsed().as_secs_f64() * 1e3);
     }
+    let decode_seconds = decode_start.elapsed().as_secs_f64();
     println!("{}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
     let mut sorted = ms.clone();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let med = sorted[sorted.len() / 2];
+    eprintln!("greedy decode wall: {decode_seconds:.6} s for {max_new} tokens (includes argmax)");
     eprintln!(
         "prompt {} tokens in {:.2} s ({:.1} t/s, token by token); decode {} tokens: median {:.2} ms/token ({:.1} t/s), p90 {:.2} ms",
         prompt.len(),

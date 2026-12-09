@@ -1,0 +1,8 @@
+{"i": 0, "arm": "before", "gate_up_us": 86.0, "down_us": 47.1, "max_rel_l2": 1.66e-07}
+{"i": 1, "arm": "candidate", "gate_up_us": 85.0, "down_us": 47.1, "max_rel_l2": 1.66e-07}
+{"i": 2, "arm": "candidate", "gate_up_us": 85.0, "down_us": 47.1, "max_rel_l2": 1.66e-07}
+{"i": 3, "arm": "before", "gate_up_us": 86.0, "down_us": 47.1, "max_rel_l2": 1.66e-07}
+{"i": 4, "arm": "before", "gate_up_us": 86.0, "down_us": 47.1, "max_rel_l2": 1.66e-07}
+{"i": 5, "arm": "candidate", "gate_up_us": 85.0, "down_us": 47.1, "max_rel_l2": 1.66e-07}
+{"i": 6, "arm": "candidate", "gate_up_us": 85.0, "down_us": 47.1, "max_rel_l2": 1.66e-07}
+{"i": 7, "arm": "before", "gate_up_us": 86.0, "down_us": 47.1, "max_rel_l2": 1.66e-07}
