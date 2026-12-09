@@ -26,10 +26,10 @@ __global__ void quantize_x_k(const float* __restrict__ x, int8_t* __restrict__ x
 
 // Planes puts all signed quants first, then all original fp16 scales. Four lanes still
 // own each block, preserving the DP4A groupings and floating-point reduction order.
-template <int T, bool Planes = false>
+template <int T, bool Planes = false, int RowsPerCTA = WARPS>
 __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
                                    float* __restrict__ y, int rows, int k) {
-    const int row = blockIdx.x * WARPS + threadIdx.y;
+    const int row = blockIdx.x * RowsPerCTA + threadIdx.y;
     if (row >= rows) return;
     const int lane = threadIdx.x, nb = k / QK, sub = lane & 3;
     float acc[T];

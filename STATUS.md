@@ -17,6 +17,8 @@
 - M0.5 done (BENCHMARKS.md B1): Q6 2x decode 58–97 t/s, Q8 2x 56–79 t/s; prefill ~930–970 t/s at 32K, 781 t/s at 252K (Q8).
 - Decode anatomy (E010): the cards run one after the other; host overhead is negligible; dense small ops dominate. Q8 is about as fast as Q6 because the engine re-quantises Q8's BF16 dense weights to Q8_0 (E011). Dense prefill GEMMs: an SGEMM route is 1.1–1.7x faster at some chunk sizes, worth ~5–10% of prefill (E012).
 
+E036's shared-activation transpose saved only 1 µs on expert gate/up. E037 found the current four-warp launch within 1% of the best on all seven real projections. See `docs/M3_KERNELS.md`.
+
 ## In progress
 - **M1 done:** every flag in the audit table measured (E013, E016–E019, E022–E024; the last three are null). Adopted: `--spec 4 --spec-min-p 0.5` (+3.4% decode), `STRATA_SPLIT_MTP_BATCH=1` (+2.3% prefill). Rejected: CPU prefill share (no gain, so bit-exact mode is free), `--pipeline-windows 0` (−10%), layer splits other than K=21 (±1%). B2 measured: ≈ B1 (decode +1.0%, prefill −0.9%, within cross-session drift). The upstream flag space is exhausted; gains must come from our kernels. The sm_61 table re-tune moves to M5.
 - M5 started: fused GatedResidual kernel, split-K, correct on real Q6 weights, 44 µs at T=3 (cold) vs upstream 83 µs default BF16 / 71 µs Q8 measured head to head (E020, E021, E025). GGUF norms store γ = 1 + w (converter folds the +1): every engine norm multiplies by the GGUF weight.

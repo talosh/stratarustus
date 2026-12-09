@@ -1,0 +1,66 @@
+{
+  "model": "trunk40-UD-Q6_K_XL.gguf",
+  "gpu": 0,
+  "arch": "sm_61",
+  "cuda": "12.9",
+  "driver": "580.178.04",
+  "threads_per_warp": 32,
+  "t": 1,
+  "layout": "E035 split Q8 planes",
+  "native_reference": "GGUF Q8_0 DP4A, 4 warps",
+  "warps": [
+    4,
+    1,
+    2,
+    8,
+    16
+  ],
+  "samples_per_geometry": 10,
+  "queued_launches_per_sample": 64,
+  "weights": "cycle through identical device copies, up to 64 slots, target working set >=16 MiB",
+  "metric": "CUDA events around one warmed 64-node graph, microseconds per matvec",
+  "tensors": [
+    {
+      "name": "blk.0.attn_qkv.weight",
+      "k": 2048,
+      "rows": 8192,
+      "offset": 26917674112
+    },
+    {
+      "name": "blk.0.attn_gate.weight",
+      "k": 2048,
+      "rows": 4096,
+      "offset": 26935499904
+    },
+    {
+      "name": "blk.0.ssm_beta.weight",
+      "k": 2048,
+      "rows": 32,
+      "offset": 17709824
+    },
+    {
+      "name": "blk.0.ssm_out.weight",
+      "k": 4096,
+      "rows": 2048,
+      "offset": 27719834752
+    },
+    {
+      "name": "blk.0.ffn_up_shexp.weight",
+      "k": 2048,
+      "rows": 512,
+      "offset": 26786208896
+    },
+    {
+      "name": "blk.0.ffn_down_shexp.weight",
+      "k": 512,
+      "rows": 2048,
+      "offset": 26783980672
+    },
+    {
+      "name": "output.weight",
+      "k": 2048,
+      "rows": 248320,
+      "offset": 28455148672
+    }
+  ]
+}

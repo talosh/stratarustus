@@ -92,6 +92,8 @@ Each entry is a median across four interleaved batches of 50 CUDA-event samples 
 
 **E036.** Transposing each group of 256 expert activations to place adjacent warp lanes in different shared-memory banks saved 1 µs on the layer-7 gate/up and 0 µs on down (four pairs, `bench/runs/m5-e036-20261209`). The engine keeps the E032 layout. Bank mapping follows the [CUDA 12.9 Best Practices Guide](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-c-best-practices-guide/index.html#shared-memory-and-memory-banks).
 
+**E037.** The packed matvec keeps four warps per CTA. A 1/2/4/8/16 sweep on seven real Q6 projections found four within 1% of the best median for every shape. `bench/hw/q8_planes_warps.cu` captures 64 launches per timing sample and rotates weight addresses. The run `m5-e037-20261209` records real tensor offsets, shapes and all 350 timings. Build with `nvcc -O3 -std=c++17 -arch=sm_61 -Xcompiler=-march=westmere,-mno-avx`, then pass the model path, tensor byte offset, rows and K. Launch configuration and coalescing are tuning priorities for GP104. [NVIDIA Pascal Tuning Guide](https://docs.nvidia.com/cuda/archive/12.9.0/pascal-tuning-guide/index.html)
+
 ## 5. How to reproduce
 
 ```
