@@ -1,0 +1,12 @@
+[package]
+name = "wm-engine"
+version = "0.1.0"
+description = "stratarustus decode engine (M3 v0: one card, experts from host, checked against wm-ref)"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wm-core = { path = "../wm-core" }
+wm-cpu = { path = "../wm-cpu" }
+wm-cuda = { path = "../wm-cuda" }
+wm-ref = { path = "../wm-ref" }

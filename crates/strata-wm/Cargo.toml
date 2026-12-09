@@ -8,4 +8,6 @@ license.workspace = true
 [dependencies]
 wm-core = { path = "../wm-core" }
 wm-ref = { path = "../wm-ref" }
+wm-engine = { path = "../wm-engine" }
+wm-cuda = { path = "../wm-cuda" }
 serde_json.workspace = true

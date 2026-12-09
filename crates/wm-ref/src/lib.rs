@@ -309,6 +309,18 @@ impl<'a> Model<'a> {
     pub fn n_layers(&self) -> usize {
         self.layers.len()
     }
+    pub fn has_ple(&self, layer: usize) -> bool {
+        self.layers[layer].ple.is_some()
+    }
+    pub fn n_expert(&self) -> usize {
+        self.n_expert
+    }
+    pub fn n_used(&self) -> usize {
+        self.n_used
+    }
+    pub fn embedding(&self, token: u32) -> Vec<f32> {
+        self.embd.row_f32(token as usize)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -327,6 +339,10 @@ pub struct State {
 }
 
 impl State {
+    /// Record the current token (for the PLE n-gram history) without running the forward.
+    pub fn push_token(&mut self, token: u32) {
+        self.tokens.push(token as i64);
+    }
     pub fn new(m: &Model) -> Self {
         State {
             mix: m
@@ -531,15 +547,7 @@ fn attn(m: &Model, mx: &Mixer, st: &mut MixState, x: &[f32], pos: usize) -> Vec<
 }
 
 fn moe(m: &Model, l: &Layer, x: &[f32]) -> (Vec<f32>, Vec<(usize, f32)>) {
-    let logits = matvec(&l.router, x);
-    let mx = logits.iter().cloned().fold(f32::MIN, f32::max);
-    let e: Vec<f64> = logits.iter().map(|&v| ((v - mx) as f64).exp()).collect();
-    let z: f64 = e.iter().sum();
-    let mut idx: Vec<usize> = (0..m.n_expert).collect();
-    idx.sort_by(|&a, &b| e[b].partial_cmp(&e[a]).unwrap().then(a.cmp(&b)));
-    let top = &idx[..m.n_used];
-    let tz: f64 = top.iter().map(|&i| e[i] / z).sum();
-    let chosen: Vec<(usize, f32)> = top.iter().map(|&i| (i, (e[i] / z / tz) as f32)).collect();
+    let chosen = route(&matvec(&l.router, x), m.n_used);
     let mut y = vec![0f64; D];
     for &(ei, w) in &chosen {
         let g = matvec(&l.gate_exps.expert(ei, m.ff), x);
@@ -630,6 +638,24 @@ fn ple(p: &Ple, st: &mut State, h: &[f32]) -> Vec<f32> {
         st.ple_conv.remove(0);
     }
     out
+}
+
+/// The PLE addition for layer `layer` at the current position, if that layer has a PLE block (for engines that keep
+/// PLE on the host). Call `State::push_token` for the current token first; `st.pos` is the token's position.
+pub fn ple_add(m: &Model, layer: usize, st: &mut State, h: &[f32]) -> Option<Vec<f32>> {
+    m.layers[layer].ple.as_ref().map(|p| ple(p, st, h))
+}
+
+/// Router: softmax over the expert logits, top-k, renormalised (QWEN4_MATH.md MoE). Ties go to the lower index.
+pub fn route(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
+    let mx = logits.iter().cloned().fold(f32::MIN, f32::max);
+    let e: Vec<f64> = logits.iter().map(|&v| ((v - mx) as f64).exp()).collect();
+    let z: f64 = e.iter().sum();
+    let mut idx: Vec<usize> = (0..logits.len()).collect();
+    idx.sort_by(|&a, &b| e[b].partial_cmp(&e[a]).unwrap().then(a.cmp(&b)));
+    let top = &idx[..k];
+    let tz: f64 = top.iter().map(|&i| e[i] / z).sum();
+    top.iter().map(|&i| (i, (e[i] / z / tz) as f32)).collect()
 }
 
 /// What one token's forward produced.

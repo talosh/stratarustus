@@ -1,6 +1,6 @@
 # STATUS — 2026-12-09
 
-**Milestone:** M0 done (first target Q6, owner decision). M1 done (B2 ≈ B1). M2 (Rust workspace) in progress, M5 started, M3 started (`docs/M3_PLAN.md`): CPU reference forward `wm-ref` reproduces the oracle (E026).
+**Milestone:** M0 done (first target Q6, owner decision). M1 done (B2 ≈ B1). M2 (Rust workspace) in progress, M5 started, M3 started (`docs/M3_PLAN.md`): CPU reference forward `wm-ref` reproduces the oracle (E026, E027); **GPU engine v0 runs Q6 end to end, argmax 16/16 vs the oracle** (E028, 0.42 s/token, one card, experts from host).
 
 ## Done
 - Repo set up: rules (AGENTS.md), spec (docs/BRIEF.md with amendments A1–A3), plan (ROADMAP.md), and the doc set.

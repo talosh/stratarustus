@@ -96,6 +96,8 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "wm-core",
+ "wm-cuda",
+ "wm-engine",
  "wm-ref",
 ]
 
@@ -134,6 +136,17 @@ version = "0.1.0"
 dependencies = [
  "wm-core",
  "wm-cpu",
+ "wm-ref",
+]
+
+[[package]]
+name = "wm-engine"
+version = "0.1.0"
+dependencies = [
+ "wm-core",
+ "wm-cpu",
+ "wm-cuda",
+ "wm-ref",
 ]
 
 [[package]]

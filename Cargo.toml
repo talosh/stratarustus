@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/wm-core", "crates/wm-cpu", "crates/wm-cuda", "crates/wm-ref", "crates/strata-wm"]
+members = ["crates/wm-core", "crates/wm-cpu", "crates/wm-cuda", "crates/wm-ref", "crates/wm-engine", "crates/strata-wm"]
 
 [workspace.package]
 edition = "2021"

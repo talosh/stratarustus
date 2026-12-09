@@ -61,6 +61,12 @@ mod sys {
             t: c_int,
             s: *mut c_void,
         ) -> c_int;
+        pub fn wm_f32_matvec(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_hc_inject(h: *mut f32, o: *const f32, inj: *const f32, s: *mut c_void) -> c_int;
+        pub fn wm_swiglu(g: *const f32, u: *const f32, a: *mut f32, n: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_axpy(y: *mut f32, x: *const f32, w: f32, n: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_gated_add(y: *mut f32, x: *const f32, gl: *const f32, n: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_stream_mean(h: *const f32, out: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_attn_decode(
             qg: *const f32,
             k: *const f32,
@@ -185,6 +191,11 @@ impl<T: Copy> DeviceBuffer<T> {
             v.set_len(self.len);
         }
         Ok(v)
+    }
+    /// Host -> device copy into the start of this buffer.
+    pub fn copy_from(&mut self, h: &[T]) -> Result<()> {
+        assert!(h.len() <= self.len);
+        ck(unsafe { sys::cudaMemcpy(self.ptr, h.as_ptr() as *const c_void, std::mem::size_of_val(h), 1) })
     }
     pub fn len(&self) -> usize {
         self.len
@@ -507,6 +518,34 @@ pub fn hc_gated_residual(
             std::ptr::null_mut(),
         ))
     }
+}
+
+// ---- small ops (kernels/elementwise.cu); all on the default stream
+pub fn f32_matvec(w: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize) -> Result<()> {
+    assert!(w.len() >= rows * k && x.len() >= k && y.len() >= rows);
+    ck(unsafe { sys::wm_f32_matvec(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, std::ptr::null_mut()) })
+}
+/// h [4][2048] += o [2048] * inj [4]
+pub fn hc_inject(h: &mut DeviceBuffer<f32>, o: &DeviceBuffer<f32>, inj: &DeviceBuffer<f32>) -> Result<()> {
+    assert!(h.len() >= 8192 && o.len() >= 2048 && inj.len() >= 4);
+    ck(unsafe { sys::wm_hc_inject(h.as_mut_ptr(), o.as_ptr(), inj.as_ptr(), std::ptr::null_mut()) })
+}
+pub fn swiglu(g: &DeviceBuffer<f32>, u: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, n: usize) -> Result<()> {
+    assert!(g.len() >= n && u.len() >= n && a.len() >= n);
+    ck(unsafe { sys::wm_swiglu(g.as_ptr(), u.as_ptr(), a.as_mut_ptr(), n as c_int, std::ptr::null_mut()) })
+}
+pub fn axpy(y: &mut DeviceBuffer<f32>, x: &DeviceBuffer<f32>, w: f32, n: usize) -> Result<()> {
+    assert!(y.len() >= n && x.len() >= n);
+    ck(unsafe { sys::wm_axpy(y.as_mut_ptr(), x.as_ptr(), w, n as c_int, std::ptr::null_mut()) })
+}
+/// y += sigmoid(gl[0]) * x
+pub fn gated_add(y: &mut DeviceBuffer<f32>, x: &DeviceBuffer<f32>, gl: &DeviceBuffer<f32>, n: usize) -> Result<()> {
+    assert!(y.len() >= n && x.len() >= n && !gl.is_empty());
+    ck(unsafe { sys::wm_gated_add(y.as_mut_ptr(), x.as_ptr(), gl.as_ptr(), n as c_int, std::ptr::null_mut()) })
+}
+pub fn stream_mean(h: &DeviceBuffer<f32>, out: &mut DeviceBuffer<f32>) -> Result<()> {
+    assert!(h.len() >= 8192 && out.len() >= 2048);
+    ck(unsafe { sys::wm_stream_mean(h.as_ptr(), out.as_mut_ptr(), std::ptr::null_mut()) })
 }
 
 pub fn gpu_tests_enabled() -> Option<i32> {

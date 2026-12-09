@@ -6,8 +6,9 @@ use wm_core::model::{Census, Qwen4Params};
 const USAGE: &str = "usage:
   strata-wm inspect-model [--json] [--tensors] [--meta] <file.gguf> [more shards...]
   strata-wm tensor-stats <file.gguf> <tensor-name>...   (F32 / F16 / BF16 tensors)
-  strata-wm ref-forward <out-dir> (--tokens 1,2,3 | --tokens-file f) <trunk.gguf> <ple-shard.gguf>
-      CPU reference forward (wm-ref), token by token; writes taps.bin + logits.bin in the oracle formats
+  strata-wm ref-forward <out-dir> (--tokens 1,2,3 | --tokens-file f) [--gpu <dev>] <trunk.gguf> <ple-shard.gguf>
+      forward token by token: the CPU reference (wm-ref), or with --gpu the engine (wm-engine, M3 v0);
+      writes taps.bin + logits.bin (oracle formats) and routing.txt
   strata-wm doctor
   strata-wm oracle-compare <dumpA> <dumpB> [--json]";
 
@@ -301,12 +302,17 @@ fn f16_to_f32(h: u16) -> f32 {
 fn ref_forward(args: &[String]) -> Result<(), String> {
     use std::io::Write;
     let mut toks: Option<String> = None;
+    let mut gpu: Option<i32> = None;
     let mut pos = vec![];
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--tokens" => {
                 toks = args.get(i + 1).cloned();
+                i += 1;
+            }
+            "--gpu" => {
+                gpu = Some(args.get(i + 1).ok_or(USAGE)?.parse().map_err(|_| "--gpu <device>")?);
                 i += 1;
             }
             "--tokens-file" => {
@@ -328,6 +334,20 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
     let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
     let m = wm_ref::Model::load(&ggufs)?;
     let mut st = wm_ref::State::new(&m);
+    let engine = match gpu {
+        Some(d) => {
+            wm_cuda::set_device(d).map_err(|e| e.to_string())?;
+            let t0 = std::time::Instant::now();
+            let en = wm_engine::Engine::load(&ggufs)?;
+            eprintln!("GPU {d}: {:.2} GB resident, loaded in {:.1} s", en.resident_bytes as f64 / 1e9, t0.elapsed().as_secs_f64());
+            Some(en)
+        }
+        None => None,
+    };
+    let mut est = match &engine {
+        Some(en) => Some(en.new_state()?),
+        None => None,
+    };
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let dir = std::path::Path::new(out);
     let n_taps = m.n_layers() - 1; // as the oracle: layers 0..n-2 (the last layer's output is the logits)
@@ -344,7 +364,13 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
     }
     for (p, &t) in tokens.iter().enumerate() {
         let t0 = std::time::Instant::now();
-        let s = wm_ref::forward(&m, &mut st, t);
+        let s = match (&engine, &mut est) {
+            (Some(en), Some(es)) => {
+                let r = en.forward(es, t)?;
+                wm_ref::Step { taps: r.taps, logits: r.logits, routing: r.routing }
+            }
+            _ => wm_ref::forward(&m, &mut st, t),
+        };
         w32(&mut taps, p as i32)?;
         w32(&mut taps, t as i32)?;
         for l in 0..n_taps {
