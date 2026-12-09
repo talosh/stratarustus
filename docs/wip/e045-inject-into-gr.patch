@@ -1,0 +1,139 @@
+diff --git a/crates/wm-cuda/kernels/hc_gated_residual.cu b/crates/wm-cuda/kernels/hc_gated_residual.cu
+index 8cffb76..9f5a972 100644
+--- a/crates/wm-cuda/kernels/hc_gated_residual.cu
++++ b/crates/wm-cuda/kernels/hc_gated_residual.cu
+@@ -40,7 +40,10 @@ __device__ __forceinline__ void load_w8(const uint8_t* blk, int sub, int& w0, in
+ template <int T>
+ __global__ void __launch_bounds__(256) gr_a(const float* __restrict__ h, const float* __restrict__ nw, const uint8_t* __restrict__ wd,
+                                             const uint8_t* __restrict__ wi, float* __restrict__ pre_p, float* __restrict__ inj_p,
+-                                            float* __restrict__ rstd, float eps) {
++                                            float* __restrict__ rstd, float eps, const float* __restrict__ io,
++                                            const float* __restrict__ ic, float* __restrict__ h_out) {
++    // E045: with io != nullptr the pending hyper-connection write is applied first, h + io[t][d] * ic[t][g] (the
++    // exact hc_inject arithmetic); CTAs of row group 0 store the result to h_out (!= h) for gr_b.
+     constexpr int NB_G = D / QK;   // 64 blocks per slice
+     __shared__ __align__(16) int8_t xq[T][D];
+     __shared__ float xd[T][NB_G];
+@@ -65,6 +68,17 @@ __global__ void __launch_bounds__(256) gr_a(const float* __restrict__ h, const f
+         const float4 a = __ldg((const float4*) (h + (size_t) t * H + off)), b = __ldg((const float4*) (h + (size_t) t * H + off + 4));
+         n[t][0] = a.x; n[t][1] = a.y; n[t][2] = a.z; n[t][3] = a.w;
+         n[t][4] = b.x; n[t][5] = b.y; n[t][6] = b.z; n[t][7] = b.w;
++        if (io != nullptr) {
++            const float c = __ldg(ic + t * HC + g);
++            const float4 oa = __ldg((const float4*) (io + (size_t) t * D + tid * 8)), ob = __ldg((const float4*) (io + (size_t) t * D + tid * 8 + 4));
++            const float o8[8] = {oa.x, oa.y, oa.z, oa.w, ob.x, ob.y, ob.z, ob.w};
++#pragma unroll
++            for (int j = 0; j < 8; ++j) n[t][j] += o8[j] * c;
++            if (rg == 0) {
++                *(float4*) (h_out + (size_t) t * H + off) = make_float4(n[t][0], n[t][1], n[t][2], n[t][3]);
++                *(float4*) (h_out + (size_t) t * H + off + 4) = make_float4(n[t][4], n[t][5], n[t][6], n[t][7]);
++            }
++        }
+         float ss = 0.f;
+ #pragma unroll
+         for (int j = 0; j < 8; ++j) ss += n[t][j] * n[t][j];
+@@ -178,15 +192,16 @@ __global__ void __launch_bounds__(256) gr_b(const float* __restrict__ h, const f
+ // pre_p [4][T][256] and inj_p [4][T][4] are partial sums (scratch); inj [T][4] (skipped if w_inj == null), rstd [T][4],
+ // x [T][2048]; all device pointers.
+ extern "C" int wm_hc_gr_a(const float* h, const float* norm_w, const void* w_down, const void* w_inj, float* pre_p, float* inj_p,
+-                          float* rstd, int t, float eps, void* stream) {
++                          float* rstd, int t, float eps, const float* io, const float* ic, float* h_out, void* stream) {
++    if (io != nullptr && (h_out == nullptr || h_out == h)) return 1;
+     const dim3 grid(R / 8 + (w_inj != nullptr ? 1 : 0), HC);
+     cudaStream_t s = (cudaStream_t) stream;
+     const uint8_t *wd = (const uint8_t*) w_down, *wi = (const uint8_t*) w_inj;
+     switch (t) {
+-        case 1: gr_a<1><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
+-        case 2: gr_a<2><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
+-        case 3: gr_a<3><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
+-        case 4: gr_a<4><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
++        case 1: gr_a<1><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps, io, ic, h_out); break;
++        case 2: gr_a<2><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps, io, ic, h_out); break;
++        case 3: gr_a<3><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps, io, ic, h_out); break;
++        case 4: gr_a<4><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps, io, ic, h_out); break;
+         default: return 1;
+     }
+     return (int) cudaGetLastError();
+diff --git a/crates/wm-cuda/src/lib.rs b/crates/wm-cuda/src/lib.rs
+index 37199dc..80d4748 100644
+--- a/crates/wm-cuda/src/lib.rs
++++ b/crates/wm-cuda/src/lib.rs
+@@ -74,6 +74,9 @@ mod sys {
+             rstd: *mut f32,
+             t: c_int,
+             eps: f32,
++            io: *const f32,
++            ic: *const f32,
++            h_out: *mut f32,
+             s: *mut c_void,
+         ) -> c_int;
+         pub fn wm_hc_gr_b(
+@@ -913,6 +916,58 @@ impl HcScratch {
+ 
+ /// GatedResidual (docs/QWEN4_MATH.md): x [t][2048] from h [t][8192]; inj [t][4] in `sc.inj` when `w_inj` is given.
+ #[allow(clippy::too_many_arguments)]
++/// E045: `hc_inject(h_in, o, sc.inj)` fused into the GatedResidual: h_out = h_in + o * inj (with the coefficients
++/// left in `sc.inj` by the previous GatedResidual), then the GatedResidual of h_out. h_in is not modified.
++#[allow(clippy::too_many_arguments)]
++pub fn hc_gated_residual_inject(
++    h_in: &DeviceBuffer<f32>,
++    o: &DeviceBuffer<f32>,
++    h_out: &mut DeviceBuffer<f32>,
++    norm_w: &DeviceBuffer<f32>,
++    w_down: &DeviceBuffer<u8>,
++    w_up: &DeviceBuffer<u8>,
++    w_inj: Option<&DeviceBuffer<u8>>,
++    sc: &mut HcScratch,
++    x: &mut DeviceBuffer<f32>,
++    t: usize,
++    eps: f32,
++) -> Result<()> {
++    assert!((1..=4).contains(&t) && h_in.len() >= t * 8192 && h_out.len() >= t * 8192 && o.len() >= t * 2048 && x.len() >= t * 2048);
++    assert!(w_down.len() >= 256 * 8192 / 32 * 34 && w_up.len() >= 8192 * 256 / 32 * 34);
++    let wi = w_inj.map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null());
++    // the coefficients are read by gr_a before gr_b overwrites sc.inj (same stream, later kernel)
++    let ic = sc.inj.as_ptr();
++    unsafe {
++        ck(sys::wm_hc_gr_a(
++            h_in.as_ptr(),
++            norm_w.as_ptr(),
++            w_down.ptr,
++            wi,
++            sc.pre.as_mut_ptr(),
++            sc.inj_p.as_mut_ptr(),
++            sc.rstd.as_mut_ptr(),
++            t as c_int,
++            eps,
++            o.as_ptr(),
++            ic,
++            h_out.as_mut_ptr(),
++            cur_stream(),
++        ))?;
++        ck(sys::wm_hc_gr_b(
++            h_out.as_ptr(),
++            norm_w.as_ptr(),
++            sc.rstd.as_ptr(),
++            sc.pre.as_ptr(),
++            if wi.is_null() { std::ptr::null() } else { sc.inj_p.as_ptr() },
++            sc.inj.as_mut_ptr(),
++            w_up.ptr,
++            x.as_mut_ptr(),
++            t as c_int,
++            cur_stream(),
++        ))
++    }
++}
++
+ pub fn hc_gated_residual(
+     h: &DeviceBuffer<f32>,
+     norm_w: &DeviceBuffer<f32>,
+@@ -942,6 +997,9 @@ pub fn hc_gated_residual(
+             sc.rstd.as_mut_ptr(),
+             t as c_int,
+             eps,
++            std::ptr::null(),
++            std::ptr::null(),
++            std::ptr::null_mut(),
+             cur_stream(),
+         ))?;
+         ck(sys::wm_hc_gr_b(

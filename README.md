@@ -7,6 +7,7 @@ It is derived from [Strata](https://github.com/Niko1221/Strata) (MIT, see `THIRD
 
 Start with `AGENTS.md` (rules), then `STATUS.md` (where things stand), then `HANDOVER.md` (how to resume).
 The plan is in `ROADMAP.md`; the spec is in `docs/BRIEF.md`. The model math is in `docs/QWEN4_MATH.md`, model files in `docs/MODELS.md`, the reference engine in `docs/UPSTREAM_AUDIT.md`, the next milestone in `docs/M3_PLAN.md`.
+- [docs/M3_IMPROVEMENTS.md](docs/M3_IMPROVEMENTS.md): consolidated log of the decode improvements, open items and a review checklist
 - [docs/M3_KERNELS.md](docs/M3_KERNELS.md): kernel inventory, tests, per-kernel profile, ideas for the next pass
 
 Build: `cargo build --release` (needs CUDA 12.9 at `/usr/local/cuda-12.9` or `CUDA_HOME`); GPU tests: `WM_GPU_TESTS=1 cargo test --release -p wm-cuda`.

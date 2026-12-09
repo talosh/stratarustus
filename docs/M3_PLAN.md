@@ -95,3 +95,5 @@ Kernel list for v0 (each with an L0 test against `wm-ref`): Q8_0 matvec (have), 
 - d: done (E039). `--tp` on ref-forward / generate; validated; 15.89 ms/token with planes.
 - e: measure where the 15.9 ms goes (plan predicted 13–14).
 - The kernel facts and per-kernel profile for the kernel pass are in `docs/M3_KERNELS.md`.
+
+**Status 2026-12-09 (parked for review):** H2 is the main path. With E040–E044 on top, decode is 69.9 t/s. See docs/M3_IMPROVEMENTS.md.
