@@ -15,6 +15,7 @@ fn deq(w: &[u8], rows: usize, k: usize) -> Vec<f32> {
 }
 
 pub struct GrWeights<'a> {
+    /// GGUF `hc_*_norm`: gamma = 1 + w_HF (the converter folds the +1), applied as a plain multiply.
     pub norm: &'a [f32],          // [H]
     pub down: &'a [u8],           // Q8_0 [R rows][H]
     pub up: &'a [u8],             // Q8_0 [H rows][R]
@@ -38,7 +39,7 @@ pub fn gated_residual_ref(w: &GrWeights, h: &[f32], t: usize) -> (Vec<f32>, Vec<
             let ms = s.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / D as f64;
             let rs = 1.0 / (ms + w.eps as f64).sqrt();
             for i in 0..D {
-                n[g * D + i] = s[i] as f64 * rs * (1.0 + w.norm[g * D + i] as f64);
+                n[g * D + i] = s[i] as f64 * rs * w.norm[g * D + i] as f64;
             }
         }
         let tv: Vec<f64> = (0..R)

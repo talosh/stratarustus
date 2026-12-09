@@ -1,10 +1,11 @@
-//! strata-wm: the stratarustus CLI (M2). Subcommands: inspect-model, doctor.
+//! strata-wm: the stratarustus CLI (M2). Subcommands: inspect-model, tensor-stats, doctor, oracle-compare.
 use std::process::ExitCode;
 use wm_core::gguf::GgufFile;
 use wm_core::model::{Census, Qwen4Params};
 
 const USAGE: &str = "usage:
   strata-wm inspect-model [--json] [--tensors] <file.gguf> [more shards...]
+  strata-wm tensor-stats <file.gguf> <tensor-name>...   (F32 / F16 / BF16 tensors)
   strata-wm doctor
   strata-wm oracle-compare <dumpA> <dumpB> [--json]";
 
@@ -251,10 +252,43 @@ fn doctor() -> Result<(), String> {
     Ok(())
 }
 
+/// Mean / min / max / first values of small float tensors, e.g. to see whether a converter folded `+1` into a norm gamma.
+fn tensor_stats(args: &[String]) -> Result<(), String> {
+    let (file, names) = args.split_first().ok_or(USAGE)?;
+    let g = GgufFile::open(file).map_err(|e| e.to_string())?;
+    for name in names {
+        let t = g.tensor(name).ok_or(format!("{name}: no such tensor"))?;
+        let b = g.tensor_data(t);
+        let v: Vec<f32> = match t.type_id {
+            0 => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            1 => b.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect(),
+            30 => b.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
+            _ => return Err(format!("{name}: type {} not supported (F32/F16/BF16 only)", t.type_name())),
+        };
+        let n = v.len().max(1) as f64;
+        let mean = v.iter().map(|&x| x as f64).sum::<f64>() / n;
+        let (mn, mx) = v.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        let head: Vec<String> = v.iter().take(4).map(|x| format!("{x:.4}")).collect();
+        println!("{name:40} {:5} {:?} mean {mean:.4} min {mn:.4} max {mx:.4} first [{}]", t.type_name(), t.dims, head.join(", "));
+    }
+    Ok(())
+}
+
+fn f16_to_f32(h: u16) -> f32 {
+    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
+    let v = match e {
+        0 => m * 2f32.powi(-24),
+        31 => if m == 0.0 { f32::INFINITY } else { f32::NAN },
+        _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15),
+    };
+    if s == 1 { -v } else { v }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("inspect-model") => inspect(&args[1..]),
+        Some("tensor-stats") => tensor_stats(&args[1..]),
         Some("doctor") => doctor(),
         Some("oracle-compare") => oracle_compare(&args[1..]),
         _ => Err(USAGE.into()),

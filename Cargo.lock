@@ -131,6 +131,7 @@ version = "0.1.0"
 name = "wm-cuda"
 version = "0.1.0"
 dependencies = [
+ "wm-core",
  "wm-cpu",
 ]
 

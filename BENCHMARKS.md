@@ -99,6 +99,34 @@ load 262.1 s; peak VRAM MiB {'0': 15721, '1': 15559}; engine peak RSS 65.3 GiB; 
 | reason | 3 | 88 | 91.9 (81.8–102.7) | 72.9 (69.2–76.5) | 1.03 (0.92–1.15) | 27.7 (27.0–31.1) | 87.9 (77.1–99.2) | 768 |
 | json | 3 | 65 | 56.4 (56.2–61.2) | 79.1 (64.6–87.8) | 1.20 (1.11–1.21) | 29.2 (26.2–33.5) | 71.8 (64.9–72.3) | 768 |
 
+## Baseline B2: best upstream configuration (M1), 2026-12-09
+
+`bench/configs/b2-q6-2x.json` = B1 plus `--spec 4 --spec-min-p 0.5` (E013) and `STRATA_SPLIT_MTP_BATCH=1` (E017). Kept: `--pipeline-windows 2` (E018), layer split auto/K=21 (E019), CPU prefill share default (E016). Same suite as B1, 3 reps, `bench/runs/m1-b2-20261209/q6-2x`.
+
+**Result: B2 ≈ B1.** Geomean of case medians against B1: decode **+1.0%**, prefill **−0.9%**. Per case the range is −7% to +6% (json +5.9%, reason +5.9%, decode512 +4.0%; decode512@32k −6.1%, prefill512 −7.3%). That is inside the drift between sessions: prefill8k was 794 t/s in B1 and 748–768 on every arm measured today. The interleaved A/B gains (+3.4% decode, +2.3% prefill) are real but small, and they don't survive a cross-session comparison. **Conclusion: upstream's flag space is worth at most a few percent on this host.** Further gains have to come from our own kernels and scheduling (M3+). B2 stays the comparison target for the Rust engine because it is the best measured config, by a little.
+
+### q6-2x (B2)
+
+load 38.0 s; peak VRAM MiB {'0': 15719, '1': 15555}; engine peak RSS 58.08 GiB; exe `/mnt/StorageMedia/dev/stratarustus/upstream/build/gguf/strata`
+
+| case | n | prompt tok | prefill t/s | decode t/s | TTFT s | window gap p50 ms | p99 ms | gen tok |
+|---|---|---|---|---|---|---|---|---|
+| prefill512 | 3 | 517 | 374.4 (299.1–375.3) | 60.7 (51.9–64.0) | 1.42 (1.42–1.78) | 32.0 (27.9–38.3) | 47.0 (46.6–67.6) | 32 |
+| prefill2k | 3 | 2014 | 542.3 (529.8–543.5) | 72.7 (63.6–80.5) | 3.75 (3.75–3.85) | 44.8 (28.2–44.8) | 48.2 (48.2–51.4) | 32 |
+| prefill8k | 3 | 8806 | 767.8 (767.2–769.1) | 70.4 (66.2–73.4) | 11.52 (11.50–11.53) | 45.8 (39.9–46.4) | 50.5 (49.6–63.4) | 32 |
+| prefill32k | 3 | 33472 | 967.2 (967.2–967.4) | 57.8 (52.5–67.4) | 34.69 (34.69–34.69) | 48.5 (48.4–50.1) | 51.1 (50.6–64.3) | 32 |
+| prefill64k | 3 | 65232 | 977.7 (977.6–980.5) | 66.7 (61.1–66.7) | 66.84 (66.68–66.86) | 48.6 (48.4–49.1) | 51.1 (51.0–66.2) | 32 |
+| prefill128k | 3 | 126698 | 919.1 (918.3–919.5) | 66.6 (66.5–71.0) | 138.08 (138.06–138.17) | 36.5 (36.1–37.4) | 53.0 (53.0–68.2) | 32 |
+| prefill252k | 3 | 251918 | 793.1 (793.0–793.1) | 63.5 (61.9–67.9) | 318.04 (318.03–318.07) | 51.1 (36.6–51.8) | 55.6 (55.3–55.6) | 32 |
+| decode128 | 3 | 70 | 21.0 (16.9–21.3) | 57.4 (57.3–57.8) | 3.38 (3.32–4.18) | 41.9 (38.8–42.5) | 47.1 (46.6–50.9) | 128 |
+| decode512 | 3 | 70 | 123.1 (118.6–131.9) | 60.4 (53.1–61.1) | 0.61 (0.57–0.63) | 34.1 (33.9–39.9) | 48.6 (47.0–48.8) | 512 |
+| decode2048 | 3 | 71 | 104.7 (104.1–107.9) | 56.7 (56.2–60.2) | 0.60 (0.58–0.61) | 39.1 (38.5–42.9) | 48.9 (48.7–50.9) | 2048 |
+| decode512@8k | 3 | 8323 | 749.2 (749.1–750.4) | 72.0 (71.1–73.8) | 11.16 (11.15–11.16) | 41.1 (38.5–41.5) | 50.0 (50.0–51.7) | 512 |
+| decode512@32k | 3 | 30169 | 958.3 (957.9–966.2) | 66.7 (65.5–70.0) | 31.57 (31.33–31.58) | 36.2 (35.1–42.4) | 52.4 (51.5–52.4) | 512 |
+| code | 3 | 58 | 90.1 (64.0–98.2) | 72.6 (69.3–78.5) | 0.68 (0.63–0.94) | 33.7 (32.2–34.0) | 49.1 (48.5–64.1) | 768 |
+| reason | 3 | 88 | 147.2 (143.5–147.6) | 91.9 (84.8–92.8) | 0.64 (0.64–0.65) | 28.2 (28.2–32.6) | 47.6 (47.5–48.2) | 768 |
+| json | 3 | 65 | 143.4 (142.6–144.9) | 102.2 (99.0–105.6) | 0.49 (0.49–0.49) | 28.5 (28.3–28.9) | 48.6 (47.9–48.8) | 768 |
+
 ## Planned (after M0.5)
 
 - Section-20 suite on Q6, Q8 and Ultra:

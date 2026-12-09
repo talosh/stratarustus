@@ -42,8 +42,8 @@ mod sys {
             nw: *const f32,
             wd: *const c_void,
             wi: *const c_void,
-            pre: *mut f32,
-            inj: *mut f32,
+            pre_p: *mut f32,
+            inj_p: *mut f32,
             rstd: *mut f32,
             t: c_int,
             eps: f32,
@@ -53,7 +53,9 @@ mod sys {
             h: *const f32,
             nw: *const f32,
             rstd: *const f32,
-            pre: *const f32,
+            pre_p: *const f32,
+            inj_p: *const f32,
+            inj: *mut f32,
             wu: *const c_void,
             x: *mut f32,
             t: c_int,
@@ -268,14 +270,17 @@ pub fn q8_0_matvec_dp4a(
 
 /// Scratch for the hyper-connection GatedResidual (Qwen4: D 2048, HC 4, R 256), T <= 4 tokens.
 pub struct HcScratch {
+    /// Split-K partials: pre [4][t][256], inj_p [4][t][4].
     pub pre: DeviceBuffer<f32>,
+    pub inj_p: DeviceBuffer<f32>,
     pub inj: DeviceBuffer<f32>,
     pub rstd: DeviceBuffer<f32>,
 }
 impl HcScratch {
     pub fn new() -> Result<Self> {
         Ok(HcScratch {
-            pre: DeviceBuffer::new(4 * 256)?,
+            pre: DeviceBuffer::new(4 * 4 * 256)?,
+            inj_p: DeviceBuffer::new(4 * 16)?,
             inj: DeviceBuffer::new(16)?,
             rstd: DeviceBuffer::new(16)?,
         })
@@ -309,7 +314,7 @@ pub fn hc_gated_residual(
             w_down.ptr,
             wi,
             sc.pre.as_mut_ptr(),
-            sc.inj.as_mut_ptr(),
+            sc.inj_p.as_mut_ptr(),
             sc.rstd.as_mut_ptr(),
             t as c_int,
             eps,
@@ -320,6 +325,8 @@ pub fn hc_gated_residual(
             norm_w.as_ptr(),
             sc.rstd.as_ptr(),
             sc.pre.as_ptr(),
+            if wi.is_null() { std::ptr::null() } else { sc.inj_p.as_ptr() },
+            sc.inj.as_mut_ptr(),
             w_up.ptr,
             x.as_mut_ptr(),
             t as c_int,
