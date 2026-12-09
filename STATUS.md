@@ -32,7 +32,7 @@
 - **`src/tp/`** is NCCL/MPI tensor parallel; **`src/mgpu/`** has a PCIe link probe, a transport choice and a topology tool. Check whether q4lite can use either. That could test H2 in C++ before any Rust work, and `mgpu/probe` may cover part of M0.2.
 
 ## Open owner decisions
-- **First target:** Q6, Q8 or Ultra. Recommendation: Q6. It fits on both cards and runs on the reference engine, so iteration is fastest.
+- **First target:** Q6, Q8 or Ultra. Recommendation: Q6 (docs/M0_RECOMMENDATION.md). Asked 2026-12-09.
 
 
 ## Blockers
