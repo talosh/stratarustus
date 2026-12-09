@@ -10,3 +10,5 @@
 /bench/runs/**/raw/
 /bench/runs/**/*.log
 /bench/hw/build/
+/bench/oracle/out/
+__pycache__/

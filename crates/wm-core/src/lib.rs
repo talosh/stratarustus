@@ -2,3 +2,4 @@
 pub mod ggml;
 pub mod gguf;
 pub mod model;
+pub mod oracle;

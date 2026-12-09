@@ -18,11 +18,12 @@
 - Decode anatomy (E010): the cards run one after the other; host overhead is negligible; dense small ops dominate. Q8 is about as fast as Q6 because the engine re-quantises Q8's BF16 dense weights to Q8_0 (E011). Dense prefill GEMMs: an SGEMM route is 1.1–1.7x faster at some chunk sizes, worth ~5–10% of prefill (E012).
 
 ## In progress
-- M1: `bench/m1/arms.sh` runs interleaved A/B blocks on the reference engine. E013 (`--spec 4 --spec-min-p 0.5`) is running.
+- M1: `bench/m1/arms.sh` runs interleaved A/B blocks on the reference engine. E013: `--spec 4 --spec-min-p 0.5` gave +6.4% geomean (n=2, noisy); needs more blocks.
 - M2: Cargo workspace (`crates/wm-core`, `crates/strata-wm`). Built with `target-cpu=westmere`; `tools/check_isa.sh` finds 0 AVX instructions.
   - `strata-wm inspect-model` reads the Q6 and Q8 GGUFs in ~0.1 s (mmap); all 1021 tensors' shapes and sizes match `tools/gguf_inventory.py`.
   - `strata-wm doctor` reports CPU flags and GPUs.
-  - Left for M2: the `.strata` reader (Ultra), `wm-cuda` FFI crate, `wm-cpu`, and the oracle dump/compare.
+  - Oracle round trip done (E014): `bench/oracle/dump.sh` + `strata-wm oracle-compare`. It is bit-identical run to run and card to card in deterministic mode.
+  - Left for M2: the `.strata` reader (Ultra; deferred, since Q6 is first), the `wm-cuda` FFI crate, `wm-cpu`, and a fixed prompt set in `bench/prompts/`.
 
 ## Next actions (M0, in order)
 2. M0.4: GGUF part **done** (docs/MODELS.md). Q8 shard 2 is identical to the Q6 shard 2, so no download is needed. Left: the Ultra.strata inventory (needs the format reader from M0.3), and checksums of the local files.

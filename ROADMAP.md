@@ -117,5 +117,7 @@ M0.2 measures:
 - Then the investigation beyond 256K.
 
 ### M13 / M14 — Rust HTTP server, final campaign
+- Tokenizer in Rust comes **with** the Rust server, not before it. Measured 2026-12-09: upstream's Python tokenizer encodes about 0.9 M tokens/s (a 252K-token prompt in ~0.3 s, against a 318 s TTFT) using ~130 MiB. The whole Python server is ~205 MiB next to a 54 GiB engine. Today a Rust tokenizer would save under 0.1% of TTFT.
+- Acceptance: byte-identical ids to `strata_tokenizer.py` on a corpus (code, prose, CJK, emoji, chat template with special tokens), via the same round-trip check as its `--check`.
 - An OpenAI-compatible server (brief section 18) that replaces the Python `serve/`.
 - Then the final campaign and report.

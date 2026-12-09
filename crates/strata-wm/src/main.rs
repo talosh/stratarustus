@@ -5,7 +5,8 @@ use wm_core::model::{Census, Qwen4Params};
 
 const USAGE: &str = "usage:
   strata-wm inspect-model [--json] [--tensors] <file.gguf> [more shards...]
-  strata-wm doctor";
+  strata-wm doctor
+  strata-wm oracle-compare <dumpA> <dumpB> [--json]";
 
 fn gb(b: u64) -> String {
     format!("{:.2} GB", b as f64 / 1e9)
@@ -98,6 +99,119 @@ fn inspect(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Compare two oracle dump directories (bench/oracle/dump.sh): per-layer tap drift and logits agreement,
+/// over the positions both runs verified (last record per position).
+fn oracle_compare(args: &[String]) -> Result<(), String> {
+    use std::path::Path;
+    use wm_core::oracle::{argmax, diff, Diff, Logits, Taps};
+    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    if pos.len() != 2 {
+        return Err(USAGE.into());
+    }
+    let (a, b) = (Path::new(pos[0]), Path::new(pos[1]));
+    let json = args.iter().any(|a| a == "--json");
+    let ta = Taps::read(&a.join("taps.bin"))?;
+    let tb = Taps::read(&b.join("taps.bin"))?;
+    if ta.layers != tb.layers || ta.n_embd != tb.n_embd {
+        return Err("the two dumps tapped different layers".into());
+    }
+    let common: Vec<i64> = ta
+        .rows
+        .keys()
+        .filter(|p| tb.rows.contains_key(p))
+        .copied()
+        .collect();
+    let mut tok_mismatch = 0;
+    let mut per_layer = vec![
+        Diff {
+            cosine: 1.0,
+            bit_identical: true,
+            ..Default::default()
+        };
+        ta.layers.len()
+    ];
+    for p in &common {
+        let (ka, ra) = &ta.rows[p];
+        let (kb, rb) = &tb.rows[p];
+        tok_mismatch += (ka != kb) as usize;
+        for (i, w) in per_layer.iter_mut().enumerate() {
+            let d = diff(ta.layer(ra, i), tb.layer(rb, i));
+            w.max_abs = w.max_abs.max(d.max_abs);
+            w.rel_l2 = w.rel_l2.max(d.rel_l2);
+            w.cosine = w.cosine.min(d.cosine);
+            w.bit_identical &= d.bit_identical;
+            w.non_finite += d.non_finite;
+        }
+    }
+    let la = Logits::read(&a.join("logits.bin"))?;
+    let lb = Logits::read(&b.join("logits.bin"))?;
+    let lpos: Vec<i64> = la
+        .rows
+        .keys()
+        .filter(|p| lb.rows.contains_key(p))
+        .copied()
+        .collect();
+    let rows: Vec<(i64, usize, usize, Diff)> = lpos
+        .iter()
+        .map(|p| {
+            (
+                *p,
+                argmax(&la.rows[p]),
+                argmax(&lb.rows[p]),
+                diff(&la.rows[p], &lb.rows[p]),
+            )
+        })
+        .collect();
+    let agree = rows.iter().filter(|x| x.1 == x.2).count();
+    let all_bits =
+        per_layer.iter().all(|d| d.bit_identical) && rows.iter().all(|r| r.3.bit_identical);
+    if json {
+        let v = serde_json::json!({
+            "tap_positions": common.len(), "tap_records": [ta.records, tb.records], "input_token_mismatch": tok_mismatch,
+            "tap_layers": ta.layers, "layers": per_layer, "logit_positions": lpos.len(),
+            "logit_windows": [la.windows, lb.windows], "argmax_agree": agree, "bit_identical": all_bits,
+            "rows": rows.iter().map(|(p, x, y, d)| serde_json::json!({"pos": p, "argmax_a": x, "argmax_b": y, "diff": d})).collect::<Vec<_>>(),
+        });
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        return Ok(());
+    }
+    println!(
+        "taps: {} common positions ({} / {} records), input tokens differ at {tok_mismatch}; worst over positions:",
+        common.len(), ta.records, tb.records
+    );
+    println!("  layer   bit-identical   max |a-b|      rel L2      cosine");
+    for (l, d) in ta.layers.iter().zip(&per_layer) {
+        println!(
+            "  {:>5}   {:>13}   {:>10.3e}   {:>9.3e}   {:.9}",
+            l, d.bit_identical, d.max_abs, d.rel_l2, d.cosine
+        );
+    }
+    println!(
+        "logits: {} common positions ({} / {} windows), argmax agrees on {agree}/{}",
+        lpos.len(),
+        la.windows,
+        lb.windows,
+        lpos.len()
+    );
+    for (p, x, y, d) in &rows {
+        println!(
+            "  pos {p:>5}: argmax {x} / {y}  max |a-b| {:.3e}  rel L2 {:.3e}  bit-identical {}",
+            d.max_abs, d.rel_l2, d.bit_identical
+        );
+    }
+    println!(
+        "verdict: {}",
+        if all_bits {
+            "BIT-IDENTICAL"
+        } else if agree == rows.len() {
+            "argmax-equal, not bit-identical"
+        } else {
+            "DIVERGED"
+        }
+    );
+    Ok(())
+}
+
 fn doctor() -> Result<(), String> {
     let cpu = std::fs::read_to_string("/proc/cpuinfo").map_err(|e| e.to_string())?;
     let flags = cpu.lines().find(|l| l.starts_with("flags")).unwrap_or("");
@@ -142,6 +256,7 @@ fn main() -> ExitCode {
     let r = match args.first().map(String::as_str) {
         Some("inspect-model") => inspect(&args[1..]),
         Some("doctor") => doctor(),
+        Some("oracle-compare") => oracle_compare(&args[1..]),
         _ => Err(USAGE.into()),
     };
     match r {

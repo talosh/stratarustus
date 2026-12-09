@@ -8,8 +8,18 @@ The default mode must never lower quality. There are three modes:
 ## Oracle
 
 - The reference engine is built by `tools/upstream.sh build` at the pin in `UPSTREAM.lock`.
-- M2 adds a dump hook (a patch) that writes tensors at fixed points (layer inputs, router logits, top-k ids, expert outputs, final logits) for a fixed token sequence.
-- Inputs are deterministic: fixed prompts (in `bench/prompts/`, to be created), greedy sampling, fixed seeds.
+- **Dump points (no patch needed).** `bench/oracle/dump.sh` runs the reference engine in generate mode, on one GPU, greedy, deterministic settings, on token ids from upstream's tokenizer (`bench/oracle/tok_ids.py`). It uses upstream's own verifier dumps:
+  - `STRATA_TAP_FILE` + `STRATA_TAP_LAYERS=0..38`: each tapped layer's output (n_embd f32) for every verified row;
+  - `STRATA_LOGITS_DUMP`: every verify window's logits;
+  - `--dump-routing`: routed expert ids and weights per layer.
+  - Generate mode's own `--dump-layers` / `--dump-logits` write nothing on the native Q6/Q8 path: it needs `--spec` and the token graph, and those dumps disable the graph.
+- **Gaps.** Taps cover decoded positions, not the prompt rows. Layer 39 (the last) can't be tapped; the final logits cover it. Router logits, expert outputs and recurrent state need a patch later (L1/L2).
+- **Compare.** `strata-wm oracle-compare <dumpA> <dumpB>` matches rows by position (the last record wins, since rolled-back windows are re-verified). Per tapped layer it reports bit-identity, max |a−b|, relative L2 and cosine (worst over positions); per logits row, argmax and the same diffs. It ends with a verdict.
+- **Measured spread (E014, Q6, 16 decoded tokens):**
+  - deterministic vs deterministic, same GPU: bit-identical;
+  - GPU 1 vs GPU 0: bit-identical;
+  - deterministic vs default fast settings: same tokens, but hidden-state drift grows to relative L2 0.06 at layer 10 and 0.25–0.29 from layer 20 on (cosine ≥ 0.957).
+- **What that means for the thresholds.** The reference engine's own fast mode is far outside the provisional L1/L2 thresholds below, while still emitting the same tokens. So L1/L2 compare against the **deterministic** oracle only, and our engine's fast mode is judged at L3/L4.
 
 ## Deterministic mode (oracle runs)
 
@@ -35,4 +45,5 @@ The thresholds are provisional. M2 fixes them by measuring the oracle against it
 
 ## Running
 
-To be written in M2, as `strata-wm check <level>`.
+- Oracle round trip: `bench/oracle/dump.sh <name> bench/configs/ref-q6-2x.json <gpu> <max-new> "<text>"`, then `strata-wm oracle-compare bench/oracle/out/<a> bench/oracle/out/<b>`. `NODET=1` dumps with default settings.
+- `strata-wm check <level>`: to be written when our engine produces its first dump.
