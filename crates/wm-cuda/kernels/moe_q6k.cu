@@ -14,7 +14,7 @@ constexpr int QK = 256, BB = 210;
 __device__ __forceinline__ float silu(float v) { return v / (1.f + __expf(-v)); }
 
 // partial dot of one Q6_K block with x[0..256) for this lane (sum over the warp gives the block's dot)
-__device__ __forceinline__ float q6k_block_dot(const uint8_t* __restrict__ blk, const float* __restrict__ x, int lane) {
+__device__ __forceinline__ float q6k_block_dot(const uint8_t* __restrict__ blk, const float* x, int lane) {
     const int n = lane >> 4, p = 2 * (lane & 15);
     const uint16_t qlA = __ldg((const uint16_t*) (blk + 64 * n + p));        // quads 0 (low) and 2 (high)
     const uint16_t qlB = __ldg((const uint16_t*) (blk + 64 * n + 32 + p));   // quads 1 (low) and 3 (high)
@@ -31,7 +31,7 @@ __device__ __forceinline__ float q6k_block_dot(const uint8_t* __restrict__ blk, 
             const int lb = (ql >> (8 * b)) & 0xff, hb = (qh >> (8 * b)) & 0xff;
             const int lo = quad >= 2 ? (lb >> 4) : (lb & 0xf);
             const int hi = (hb >> (2 * quad)) & 3;
-            part += (float) ((lo | (hi << 4)) - 32) * __ldg(x + 128 * n + 32 * quad + p + b);
+            part += (float) ((lo | (hi << 4)) - 32) * x[128 * n + 32 * quad + p + b];
         }
         s += (float) __ldg(sc + 2 * quad) * part;
     }
@@ -91,38 +91,48 @@ __global__ void moe_route_k(const float* __restrict__ logits, int n_exp, int k, 
     if (t < k) w[t] /= tot;
 }
 
-// grid (ff / 8, k), 256 threads: warp = row r of slot j
-__global__ void moe_gate_up_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up, const int* __restrict__ ids,
-                              const float* __restrict__ x, float* __restrict__ a, int ff, int dim) {
+// grid (ff / 8, k), 256 threads: warp = row r of slot j. NB = dim / 256 blocks, unrolled so all loads issue up front.
+template <int NB>
+__global__ void __launch_bounds__(256) moe_gate_up_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up, const int* __restrict__ ids,
+                              const float* __restrict__ x, float* __restrict__ a, int ff) {
+    __shared__ float xs[NB * QK];
+    for (int i = threadIdx.x; i < NB * QK; i += 256) xs[i] = x[i];
+    __syncthreads();
     const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5), j = blockIdx.y;
     if (r >= ff) return;
-    const int nb = dim / QK;
-    const size_t rowb = (size_t) nb * BB, e = (size_t) ids[j];
+    const size_t rowb = (size_t) NB * BB, e = (size_t) ids[j];
     const uint8_t* g = gate + (e * ff + r) * rowb;
     const uint8_t* u = up + (e * ff + r) * rowb;
     float sg = 0.f, su = 0.f;
-    for (int b = 0; b < nb; ++b) {
-        sg += q6k_block_dot(g + b * BB, x + b * QK, lane);
-        su += q6k_block_dot(u + b * BB, x + b * QK, lane);
+#pragma unroll 2
+    for (int b = 0; b < NB; ++b) {
+        sg += q6k_block_dot(g + b * BB, xs + b * QK, lane);
+        su += q6k_block_dot(u + b * BB, xs + b * QK, lane);
     }
     sg = warp_sum(sg);
     su = warp_sum(su);
     if (lane == 0) a[(size_t) j * ff + r] = silu(sg) * su;
 }
 
-// grid (dim / 8), 256 threads: warp = output row d, over all k slots
-__global__ void moe_down_k(const uint8_t* __restrict__ down, const int* __restrict__ ids, const float* __restrict__ w,
-                           const float* __restrict__ a, float* __restrict__ y, int ff, int dim, int k) {
+// grid (dim / 8), 256 threads: warp = output row d, over all K slots (unrolled: K * NB independent block dots)
+template <int NB, int K>
+__global__ void __launch_bounds__(256) moe_down_k(const uint8_t* __restrict__ down, const int* __restrict__ ids, const float* __restrict__ w,
+                           const float* __restrict__ a, float* __restrict__ y, int dim) {
+    constexpr int ff = NB * QK;
+    __shared__ float as[K * ff];
+    for (int i = threadIdx.x; i < K * ff; i += 256) as[i] = a[i];
+    __syncthreads();
     const int lane = threadIdx.x & 31, d = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (d >= dim) return;
-    const int nb = ff / QK;
-    const size_t rowb = (size_t) nb * BB;
+    const size_t rowb = (size_t) NB * BB;
     float acc = 0.f;
-    for (int j = 0; j < k; ++j) {
-        const uint8_t* row = down + ((size_t) ids[j] * dim + d) * rowb;
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const uint8_t* row = down + ((size_t) __ldg(ids + j) * dim + d) * rowb;
         float s = 0.f;
-        for (int b = 0; b < nb; ++b) s += q6k_block_dot(row + b * BB, a + (size_t) j * ff + b * QK, lane);
-        acc += w[j] * s;   // lanes hold partial sums: the weighted sum distributes over the warp sum
+#pragma unroll
+        for (int b = 0; b < NB; ++b) s += q6k_block_dot(row + b * BB, as + j * ff + b * QK, lane);
+        acc += __ldg(w + j) * s;   // lanes hold partial sums: the weighted sum distributes over the warp sum
     }
     acc = warp_sum(acc);
     if (lane == 0) y[d] = acc;
@@ -137,14 +147,14 @@ int wm_moe_route(const float* logits, int n_exp, int k, int* ids, float* w, void
 }
 // a [k][ff]
 int wm_moe_gate_up_q6k(const void* gate, const void* up, const int* ids, const float* x, float* a, int ff, int dim, int k, void* s) {
-    if (dim % QK) return 1;
-    moe_gate_up_k<<<dim3((ff + 7) / 8, k), 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, ids, x, a, ff, dim);
+    if (dim != 2048) return 1;   // Qwen4: D = 2048 (add instantiations for other shapes)
+    moe_gate_up_k<8><<<dim3((ff + 7) / 8, k), 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, ids, x, a, ff);
     return (int) cudaGetLastError();
 }
 // y [dim] = sum_j w[j] down_{ids[j]} a[j]
 int wm_moe_down_q6k(const void* down, const int* ids, const float* w, const float* a, float* y, int ff, int dim, int k, void* s) {
-    if (ff % QK) return 1;
-    moe_down_k<<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, ff, dim, k);
+    if (ff != 512 || k != 8) return 1;   // Qwen4: ff 512, top-8
+    moe_down_k<2, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
     return (int) cudaGetLastError();
 }
 }
