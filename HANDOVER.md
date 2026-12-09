@@ -34,6 +34,8 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 
 ## Gotchas
 
+- `train-driver.service` keeps an old in-memory copy of `trainctl` until restarted. That copy once revived a removed LLM unit (2026-12-09). Not ours to edit, but it explains odd :8080 owners.
+
 - `pkill -f <pattern>` can match your own shell command line. Use PIDs, or bracket the pattern (`[s]trata`).
 - The prebuilt upstream engines exit on this CPU (no AVX2). Use only `tools/upstream.sh build` outputs.
 - Only one NUMA node is visible, so `numactl --membind` is meaningless here (HARDWARE.md).

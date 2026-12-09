@@ -37,7 +37,7 @@ patches/upstream/, tools/, upstream/ (gitignored reference)
 | Option | Decode | Prefill | Cost |
 |---|---|---|---|
 | Layer split (upstream today) | cards take turns; one idles | can pipeline across chunks | simple; 1 activation hop between the halves |
-| Expert parallel | both cards read experts at once | both busy | attention/router/shared copied to both cards; 2 host-routed exchanges per layer |
-| Hybrid | expert-parallel for decode/verify, layer pipeline for prefill | — | two weight placements, more VRAM |
+| Split within each layer (tensor + expert parallel) | both cards read their half of every layer at once | both busy | dense projections split by heads/groups/halves, experts split by id; about 2 host-routed exchanges per layer (32 KB fp32) |
+| Hybrid | in-layer split for decode/verify, layer pipeline for prefill | — | two weight placements, more VRAM |
 
-The choice waits on the M0.2 PCIe latency numbers and the M0.4 per-layer byte counts.
+Routed experts are only about 25% of per-token bytes (docs/MODELS.md), so splitting experts alone can't parallelise decode. The choice waits on the M0.2 PCIe exchange latency.

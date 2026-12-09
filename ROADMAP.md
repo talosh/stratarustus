@@ -8,7 +8,7 @@ Milestone IDs follow brief section 22. The **order** below is changed according 
 | Target | Weight files (outside Git) | Fit on 2x16 GB VRAM (measured with the upstream engine) | Role |
 |---|---|---|---|
 | Qwen4 **UD-Q6_K_XL** | `trunk40-UD-Q6_K_XL.gguf` 29.5 GB + PLE shard `…UD-Q6_K_XL-00002-of-00002.gguf` 21.8 GB | all routed experts on the GPUs | production today; decode limited by GPU bandwidth |
-| Qwen4 **UD-Q8_K_XL** | `trunk40-UD-Q8_K_XL.gguf` 38.8 GB; **Q8 shard 2 (PLE) is not on disk**: the B0 baseline used the Q6 shard 2 (M0.4: is it identical?) | 98.6% of routed mass on the GPUs | small CPU spill; exercises the hybrid path |
+| Qwen4 **UD-Q8_K_XL** | `trunk40-UD-Q8_K_XL.gguf` 38.8 GB + the same PLE shard as Q6 (identical file, docs/MODELS.md) | 98.6% of routed mass on the GPUs | small CPU spill; exercises the hybrid path |
 | **Ultra.strata** + PLE-Q8_0 | `Qwen4-35B-A3B-Ultra.strata` 28.1 GB, `…PLE-Q8_0.gguf` 21.8 GB, `…MTP.strata` 0.4 GB | upstream `.strata` host uses one GPU only: 59% of experts on the CPU | biggest gap between what we measure and what the hardware should allow |
 
 Files live in `/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/`, with a Q6 runtime copy in `/home/agent/Strata-data-qwen4/`.
@@ -19,13 +19,12 @@ Which target comes first is the owner's decision; it is still open (STATUS.md).
 These are unverified; M0 confirms or rejects each one. Each becomes an EXPERIMENTS.md entry.
 
 - **H1 — one card is idle during decode.**
-  - With the upstream layer split, a single token's forward pass runs on card 0 and then on card 1, so one card is always idle.
-  - Rough bound: Qwen4 activates about 3B parameters per token, about 2.5 GB at Q6. At about 230 GB/s practical bandwidth that caps non-speculative decode at roughly 90 t/s per pass. Q4 2x without MTP measures 47.7 t/s, well below its own bound.
-  - M0 must replace these estimates with measured bytes per token and measured bandwidth.
-- **H2 — expert parallelism.**
-  - Split each layer's routed experts between the two cards, and copy attention, the router and shared experts to both.
-  - Both cards then read weights in parallel. The cost is two small activation exchanges per layer, which go through the host because there is no P2P.
-  - It pays off if one exchange stays under roughly 15–20 µs (M0.2 measures this).
+  - With the upstream layer split, a single token's forward pass runs on card 0 and then on card 1.
+  - Measured inventory (docs/MODELS.md): 3.39 GB per token at Q6 and 5.10 GB at Q8, which bounds non-speculative decode at about 85 and 56 t/s with one card working at a time, and about 170 and 113 t/s with both working.
+  - M0.2 replaces the theoretical 288 GB/s with a measured figure.
+- **H2 — split each layer across both cards (tensor + expert parallel).**
+  - Routed experts are only about 25% of per-token bytes; attention, SSM and hyper-connection weights are about 56% and the output head 16%. So the experts **and** the dense projections must be split (heads, SSM groups, column/row halves, output-head vocab halves).
+  - The cost is about two host-routed exchanges per layer (fp32 residual 4×2048 = 32 KB), roughly 80 per token. It pays off if one exchange stays under roughly 15–20 µs (M0.2 measures this).
 - **H3 — host overhead per step.**
   - CUDA graphs for whole decode and verify steps, and fewer host syncs. M0.3 counts the syncs per token.
 - **H4 — MTP verification kernels.**

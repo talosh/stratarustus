@@ -25,7 +25,7 @@ Each row names its run and its config. "Baseline" means the **compatibility-patc
 | Q4 1x (GPU 1) | 52 / 43.4 | 81 / 47.1 | 522 / 42.8 | 620 / 49.9 | 568 / 50.8 | 587 / 47.3 | 62 / 55.9 | **48.2** |
 | Ultra 1x (`.strata` host, GPU 1, `--spec 2`, PLE-Q8_0) | ~6 prompt, ~1.9 output (stopped by hand, partial) | | | | | | | **~1.9** |
 
-¹ Q8 ran with `--ple-gguf …UD-Q6_K_XL-00002-of-00002.gguf`, because the Q8 shard 2 is not downloaded. It is not yet checked whether the PLE tensors are the same in both shards (M0.4). Until then, the Q8 row is not a clean Q8 baseline.
+¹ Q8 ran with the Q6 shard 2 (`--ple-gguf`). That file is byte-identical to the Q8 shard 2 (same LFS sha256, docs/MODELS.md), so the row is a clean Q8 baseline.
 
 - **Prompt reading (prefill):** about 930–980 t/s at 32K for Q4–Q8 on 2 cards.
 - **For scale:** the previous model, Qwen3.8-Flash-Next q6-2x, ran at 9.9 t/s.
