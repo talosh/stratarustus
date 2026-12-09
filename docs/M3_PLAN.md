@@ -92,6 +92,6 @@ Kernel list for v0 (each with an L0 test against `wm-ref`): Q8_0 matvec (have), 
 - a done (E033, 22–24 µs per exchange).
 - b done (E034).
 - c done: `shard_bytes` / `DevMat::shard`; moe_down accepts ff 256.
-- d: `crates/wm-engine/src/tp.rs` `TpEngine` builds but has **not been run or validated**, and is not wired into the CLI.
-- Next for H2: add `--tp` to ref-forward / generate; check argmax and taps vs M3 v1 and the oracle; measure.
+- d: done (E039). `--tp` on ref-forward / generate; validated; 15.89 ms/token with planes.
+- e: measure where the 15.9 ms goes (plan predicted 13–14).
 - The kernel facts and per-kernel profile for the kernel pass are in `docs/M3_KERNELS.md`.

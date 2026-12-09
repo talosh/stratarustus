@@ -94,6 +94,10 @@ Each entry is a median across four interleaved batches of 50 CUDA-event samples 
 
 **E037.** The packed matvec keeps four warps per CTA. A 1/2/4/8/16 sweep on seven real Q6 projections found four within 1% of the best median for every shape. `bench/hw/q8_planes_warps.cu` captures 64 launches per timing sample and rotates weight addresses. The run `m5-e037-20261209` records real tensor offsets, shapes and all 350 timings. Build with `nvcc -O3 -std=c++17 -arch=sm_61 -Xcompiler=-march=westmere,-mno-avx`, then pass the model path, tensor byte offset, rows and K. Launch configuration and coalescing are tuning priorities for GP104. [NVIDIA Pascal Tuning Guide](https://docs.nvidia.com/cuda/archive/12.9.0/pascal-tuning-guide/index.html)
 
+**E038.** With planes on, the shared expert's gate, up and SwiGLU run as one kernel (`wm_q8_planes_swiglu`). It is bitwise equal to the separate path. The kernel goes 17.4 → 12.3 µs; decode goes 48.84 → 49.06 t/s over 4/4 pairs. Run `m5-e038-20261209`.
+
+**E039 (H2).** `--tp` splits every layer over both cards (`crates/wm-engine/src/tp.rs`). Each card holds half of every projection; GatedResidual, router and PLE are replicated; two `Allreduce2` exchanges per layer. Decode is 15.89 ms/token (62.9 t/s) with planes. The per-kernel profile in §3 is for the layer split; per-card times under H2 are roughly halved, except the replicated GatedResidual/router.
+
 ## 5. How to reproduce
 
 ```
@@ -104,7 +108,7 @@ WM_GPU_TESTS=1 WM_GPUS=0,1 cargo test --release -p wm-cuda --test allreduce2 -- 
 # end to end vs oracle (taps + logits), then compare
 strata-wm ref-forward <out> --gpus 0,1 --tokens-file <ref_tokens.txt> $M/trunk40-UD-Q6_K_XL.gguf $M/...-00002-of-00002.gguf
 strata-wm oracle-compare bench/oracle/out/q6-ref-a <out>
-# decode speed
+# decode speed (add --gpus 0,1 --tp for H2, WM_Q8_PLANES=1 for E035)
 strata-wm generate --tokens 760,6511,314,9338,369,11751,13,561,6511,314,9564,369 --max-new 64 <trunk> <ple-shard>
 # profile
 nsys profile -t cuda --cuda-event-trace=false -o dec <abs path>/strata-wm generate ...

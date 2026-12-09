@@ -662,3 +662,52 @@ impl<'a> Engine<'a> {
         Ok(Step { taps, logits, routing })
     }
 }
+
+/// Either engine layout behind one interface (for the CLI): layers split over cards (M3 v1) or every layer split over
+/// two cards (H2, `TpEngine`).
+pub enum AnyEngine<'a> {
+    Layers(Engine<'a>),
+    Tp(TpEngine<'a>),
+}
+pub enum AnyState {
+    Layers(EngineState),
+    Tp(TpState),
+}
+impl<'a> AnyEngine<'a> {
+    /// `tp`: H2 over `devs` (exactly two); otherwise `placement` decides.
+    pub fn load(files: &'a [GgufFile], placement: Placement, tp: Option<[i32; 2]>) -> R<Self> {
+        Ok(match tp {
+            Some(d) => AnyEngine::Tp(TpEngine::load(files, d)?),
+            None => AnyEngine::Layers(Engine::load(files, placement)?),
+        })
+    }
+    pub fn set_taps(&mut self, on: bool) {
+        match self {
+            AnyEngine::Layers(en) => en.taps = on,
+            AnyEngine::Tp(en) => en.taps = on,
+        }
+    }
+    pub fn describe(&self) -> String {
+        let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+        match self {
+            AnyEngine::Layers(en) => {
+                let r: Vec<String> = en.resident.iter().map(|(d, b)| format!("GPU {d} {:.2} GiB", gib(*b))).collect();
+                format!("{:?}; resident {}", en.placement, r.join(", "))
+            }
+            AnyEngine::Tp(en) => format!("H2 split over {:?}; resident {:.2} + {:.2} GiB", en.devices(), gib(en.resident[0]), gib(en.resident[1])),
+        }
+    }
+    pub fn new_state(&self) -> R<AnyState> {
+        Ok(match self {
+            AnyEngine::Layers(en) => AnyState::Layers(en.new_state()?),
+            AnyEngine::Tp(en) => AnyState::Tp(en.new_state()?),
+        })
+    }
+    pub fn forward(&self, st: &mut AnyState, token: u32) -> R<Step> {
+        match (self, st) {
+            (AnyEngine::Layers(en), AnyState::Layers(s)) => en.forward(s, token),
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward(s, token),
+            _ => Err("engine / state mismatch".into()),
+        }
+    }
+}

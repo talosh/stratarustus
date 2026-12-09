@@ -53,6 +53,17 @@ impl<'a> TpEngine<'a> {
         let meta_u = |k: &str| files.iter().find_map(|f| f.meta_u64(k)).ok_or(format!("missing {k}"));
         let n_layer = meta_u("qwen4exp.block_count")? as usize;
         let n_exp = reference.n_expert();
+        // E035: dense projections consumed by mvq may be repacked into Q8 planes (same bits out)
+        let pack_q8 = std::env::var("WM_Q8_PLANES").as_deref() == Ok("1");
+        let proj = |name: &str, rs: Option<&[Range<usize>]>, cs: Option<&[Range<usize>]>| -> R<DevMat> {
+            let (bb, ty, k, rows) = tensor(files, name)?;
+            let (v, r2, k2) = shard_bytes(bb, ty, k, rows, rs, cs);
+            if pack_q8 && ty == dequant::Q8_0 {
+                Ok(DevMat::Q8Planes(cu::Q8Planes::from_gguf(&v).map_err(e)?, r2, k2))
+            } else {
+                DevMat::from_raw(&v, ty, r2, k2)
+            }
+        };
         let mut resident = [0usize; 2];
         let mut layers = vec![];
         for l in 0..n_layer {
@@ -68,27 +79,27 @@ impl<'a> TpEngine<'a> {
                     let vrows: Vec<Range<usize>> = vec![r(1024 * c, 1024), r(2048 + 1024 * c, 1024)];
                     let vheads: Vec<Range<usize>> = vec![r(8 * c, 8), r(16 + 8 * c, 8)];
                     Mixer::Gdn {
-                        qkv: DevMat::shard(files, &b("attn_qkv.weight"), Some(&qkv), None)?,
-                        z: DevMat::shard(files, &b("attn_gate.weight"), Some(&vrows), None)?,
-                        beta: DevMat::shard(files, &b("ssm_beta.weight"), Some(&vheads), None)?,
-                        alpha: DevMat::shard(files, &b("ssm_alpha.weight"), Some(&vheads), None)?,
+                        qkv: proj(&b("attn_qkv.weight"), Some(&qkv), None)?,
+                        z: proj(&b("attn_gate.weight"), Some(&vrows), None)?,
+                        beta: proj(&b("ssm_beta.weight"), Some(&vheads), None)?,
+                        alpha: proj(&b("ssm_alpha.weight"), Some(&vheads), None)?,
                         w: cu::GdnWeights {
                             conv_w: into_f32(DevMat::shard(files, &b("ssm_conv1d.weight"), Some(&qkv), None)?, "conv")?,
                             a: into_f32(DevMat::shard(files, &b("ssm_a"), None, Some(&vheads))?, "ssm_a")?,
                             dt_bias: into_f32(DevMat::shard(files, &b("ssm_dt.bias"), None, Some(&vheads))?, "dt")?,
                             norm: dev_f32(files, &b("ssm_norm.weight"))?,
                         },
-                        out: DevMat::shard(files, &b("ssm_out.weight"), None, Some(&vrows))?,
+                        out: proj(&b("ssm_out.weight"), None, Some(&vrows))?,
                     }
                 } else {
                     // q heads 8c..8c+7 ([q | gate] 512 rows each), kv head c
                     Mixer::Attn {
-                        q: DevMat::shard(files, &b("attn_q.weight"), Some(&[r(4096 * c, 4096)]), None)?,
-                        k: DevMat::shard(files, &b("attn_k.weight"), Some(&[r(256 * c, 256)]), None)?,
-                        v: DevMat::shard(files, &b("attn_v.weight"), Some(&[r(256 * c, 256)]), None)?,
+                        q: proj(&b("attn_q.weight"), Some(&[r(4096 * c, 4096)]), None)?,
+                        k: proj(&b("attn_k.weight"), Some(&[r(256 * c, 256)]), None)?,
+                        v: proj(&b("attn_v.weight"), Some(&[r(256 * c, 256)]), None)?,
                         q_norm: dev_f32(files, &b("attn_q_norm.weight"))?,
                         k_norm: dev_f32(files, &b("attn_k_norm.weight"))?,
-                        out: DevMat::shard(files, &b("attn_output.weight"), None, Some(&[r(2048 * c, 2048)]))?,
+                        out: proj(&b("attn_output.weight"), None, Some(&[r(2048 * c, 2048)]))?,
                     }
                 };
                 let ple = if reference.has_ple(l) {
@@ -130,9 +141,9 @@ impl<'a> TpEngine<'a> {
                     mixer,
                     router: DevMat::upload(files, &b("ffn_gate_inp.weight"))?,
                     sh_inp: DevMat::upload(files, &b("ffn_gate_inp_shexp.weight"))?,
-                    sh_gate: DevMat::shard(files, &b("ffn_gate_shexp.weight"), Some(&[r(sff * c, sff)]), None)?,
-                    sh_up: DevMat::shard(files, &b("ffn_up_shexp.weight"), Some(&[r(sff * c, sff)]), None)?,
-                    sh_down: DevMat::shard(files, &b("ffn_down_shexp.weight"), None, Some(&[r(sff * c, sff)]))?,
+                    sh_gate: proj(&b("ffn_gate_shexp.weight"), Some(&[r(sff * c, sff)]), None)?,
+                    sh_up: proj(&b("ffn_up_shexp.weight"), Some(&[r(sff * c, sff)]), None)?,
+                    sh_down: proj(&b("ffn_down_shexp.weight"), None, Some(&[r(sff * c, sff)]))?,
                     gate_exps,
                     up_exps,
                     down_exps,
@@ -162,7 +173,7 @@ impl<'a> TpEngine<'a> {
             cu::set_device(dev).map_err(e)?;
             out_hc.push(Gr::load(files, "output_hc", false)?);
             let rs = if c == 0 { 0..half } else { half..head_rows };
-            head.push(DevMat::shard(files, "output.weight", Some(&[rs]), None)?);
+            head.push(proj("output.weight", Some(&[rs]), None)?);
             resident[c] += out_hc[c].bytes() + head[c].bytes();
         }
         let rope_base = files
@@ -185,6 +196,10 @@ impl<'a> TpEngine<'a> {
             taps: true,
             reference,
         })
+    }
+
+    pub fn devices(&self) -> [i32; 2] {
+        self.devs
     }
 
     pub fn new_state(&self) -> R<TpState> {
@@ -249,10 +264,17 @@ impl<'a> TpEngine<'a> {
         cu::moe_down_q6k(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
         l.sh_inp.mv(&sc.x, &mut sc.gl)?;
         sc.qx.set(&sc.x, D)?;
-        l.sh_gate.mvq(&sc.x, &sc.qx, &mut sc.g)?;
-        l.sh_up.mvq(&sc.x, &sc.qx, &mut sc.u)?;
         let sff = l.sh_gate.rows();
-        cu::swiglu(&sc.g, &sc.u, &mut sc.a, sff).map_err(e)?;
+        match (&l.sh_gate, &l.sh_up) {
+            (DevMat::Q8Planes(gate, rows, k), DevMat::Q8Planes(up, ur, uk)) if (rows, k) == (ur, uk) => {
+                gate.swiglu(up, &sc.qx.q, &sc.qx.d, &mut sc.a, *rows, *k).map_err(e)?; // E038
+            }
+            _ => {
+                l.sh_gate.mvq(&sc.x, &sc.qx, &mut sc.g)?;
+                l.sh_up.mvq(&sc.x, &sc.qx, &mut sc.u)?;
+                cu::swiglu(&sc.g, &sc.u, &mut sc.a, sff).map_err(e)?;
+            }
+        }
         sc.qx.set(&sc.a, sff)?;
         l.sh_down.mvq(&sc.a, &sc.qx, &mut sc.o)?;
         cu::gated_add(&mut sc.y, &sc.o, &sc.gl, D).map_err(e)
