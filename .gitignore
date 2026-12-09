@@ -9,3 +9,4 @@
 *.safetensors
 /bench/runs/**/raw/
 /bench/runs/**/*.log
+/bench/hw/build/

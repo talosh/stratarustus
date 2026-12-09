@@ -12,6 +12,7 @@
 #                              <ref> (default: newest tag), and test whether our patches still apply.
 #                              Does NOT move the pin: edit UPSTREAM.lock and commit it yourself.
 #   tools/upstream.sh diff     our local changes on top of the pin (should equal patches/upstream)
+#   tools/upstream.sh venv     Python env for the reference server (upstream/.venv; offline/reference use only)
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -119,6 +120,12 @@ cmd_update() {
     [ "$ok" = 1 ] && echo "To move the pin: set commit=/tag= in UPSTREAM.lock, run sync + build, rerun the accuracy tests and the baseline, commit."
 }
 
+cmd_venv() { # Python env for the reference server (upstream terminal/requirements.txt), in upstream/.venv
+    [ -x "$ROOT/upstream/.venv/bin/python" ] || python3 -m venv "$ROOT/upstream/.venv"
+    "$ROOT/upstream/.venv/bin/pip" -q install -r "$SRC/terminal/requirements.txt" ninja
+    echo "upstream/.venv ready: $("$ROOT/upstream/.venv/bin/python" --version)"
+}
+
 cmd_diff() { git -C "$SRC" diff "$COMMIT"; }
 
 case "${1:-}" in
@@ -127,5 +134,6 @@ case "${1:-}" in
     status) cmd_status ;;
     update) cmd_update "${2:-}" ;;
     diff)   cmd_diff ;;
+    venv)   cmd_venv ;;
     *) sed -n '2,15p' "$0"; exit 2 ;;
 esac

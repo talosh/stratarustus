@@ -1,0 +1,22 @@
+{
+ "argv": [
+  "bench/ref/run.py",
+  "--config",
+  "bench/configs/ref-q6-2x.json",
+  "--suite",
+  "smoke",
+  "--deterministic",
+  "--exe",
+  "/home/agent/strata-0229/build-q4lite-sse42/strata",
+  "--out",
+  "bench/runs/m0-smoke-20261209/prod-det-1"
+ ],
+ "config": "/mnt/StorageMedia/dev/stratarustus/bench/runs/m0-smoke-20261209/prod-det-1/config.json",
+ "exe": "/home/agent/strata-0229/build-q4lite-sse42/strata",
+ "suite": "smoke",
+ "reps": 1,
+ "started": 1796825108.1166463,
+ "upstream": "v0.2.29-dirty",
+ "load_s": 36.0,
+ "ended": 1796825184.4825025
+}

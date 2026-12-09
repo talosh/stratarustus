@@ -13,6 +13,7 @@ E0xx are pre-project findings, made with upstream builds in `/home/agent/strata-
 | E006 | 2026-12-09 | `--pipeline-windows 2` helps | with vs without, Q4 and Q5 | +12% (Q4), +10% (Q5) | keep |
 | E007 | 2026-12-09 | `STRATA_MTP_STAGE0` (drafter on GPU 0) helps | Q5 2x | 68.8 vs 69.8 | rejected (noise) |
 | E008 | 2026-12-09 | Ultra + PLE-Q8 is usable on the `.strata` host | 1x on GPU 1 | ~1.9 out, ~6 prompt t/s; 59% of experts on CPU through plain C++ | rejected as configured; the host is single-GPU → H6 |
+| E009 | 2026-12-09 | Repo build (`tools/upstream.sh build`) matches production 0.1.77 | smoke suite, Q6 2x, greedy; `--deterministic` arms repo, prod, repo (`bench/runs/m0-smoke-20261209`) | default settings: 2 of 4 replies identical, 2 diverge (expected without AVX-512). Deterministic: **4/4 byte-identical** repo = prod = repo again. Decode 61–76 t/s default, 44–57 t/s deterministic | M0.1 done; the repo build is the reference |
 
 ## Open hypotheses (from ROADMAP.md)
 

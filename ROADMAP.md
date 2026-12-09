@@ -25,15 +25,19 @@ These are unverified; M0 confirms or rejects each one. Each becomes an EXPERIMEN
 - **H2 — split each layer across both cards (tensor + expert parallel).**
   - Routed experts are only about 25% of per-token bytes; attention, SSM and hyper-connection weights are about 56% and the output head 16%. So the experts **and** the dense projections must be split (heads, SSM groups, column/row halves, output-head vocab halves).
   - The cost is about two host-routed exchanges per layer (fp32 residual 4×2048 = 32 KB), roughly 80 per token. It pays off if one exchange stays under roughly 15–20 µs (M0.2 measures this).
-- **H3 — host overhead per step.**
-  - CUDA graphs for whole decode and verify steps, and fewer host syncs. M0.3 counts the syncs per token.
+- **H3 — host overhead between window graphs.**
+  - Upstream already replays each verify window as a CUDA graph (audit §7).
+  - What's left is host time between graphs: commit/emit, draft, adapt, stage hand-off and the sync before the hand-off.
+  - Measure it with `STRATA_DECODE_TIMING=1` / `STRATA_VERIFY_PROFILE=1` before planning any work on it.
 - **H4 — MTP verification kernels.**
   - Verification runs 3–4 tokens per expert. DP4A kernels for M=2..4 that load the weights once and use them for every token in the batch.
 - **H5 — prefill.**
   - Grouped expert GEMM (sort tokens by expert) with DP4A MMQ against dequantise-plus-SGEMM.
   - Both cards busy at once: different layers or different chunks.
 - **H6 — Ultra on two cards.**
-  - Most of the Ultra gap is the single-GPU host. Cheapest test: a 2-GPU patch to the upstream C++ host (M1), before any Rust work.
+  - Most of the Ultra gap is the single-GPU `.strata` host.
+  - The audit (docs/UPSTREAM_AUDIT.md §2b) shows the host has no multi-device code at all, and Ultra uses Strata-specific codes (S1.5…S8_K, E8P).
+  - So Ultra needs native `.strata` loading plus kernels for those codes on both cards. It goes in our engine after the GGUF targets, not into an M1 patch.
 - **H7 — CPU spill (Q8 cold experts, Ultra remainder).**
   - SSE4.2 int8 kernels (PMADDUBSW/PMADDWD) on a repacked layout.
   - A cost-model scheduler.
@@ -71,9 +75,10 @@ M0.2 measures:
 - clocks, temperature and power under sustained load.
 
 ### M1 — reference fork experiments (C++, in `upstream/strata` via patches)
-- H6: Ultra `.strata` host on both cards. This is a patch in `patches/upstream/`, benchmarked against the 1x baseline.
+- Config-only experiments on the GGUF engine: the flags in docs/UPSTREAM_AUDIT.md §3 (`STRATA_DENSE_F32`, `--prefill-pipe`, `--spec`, `layer_split` K). They tighten the baseline we have to beat.
+- (H6 moved out of M1: the `.strata` host has no multi-device code, see the audit §2b.)
 - Headless strip-down: done by not building the UI, installer or other backends; see the deviation note in `docs/UPSTREAM.md`.
-- Done when: Ultra 2x runs and matches 1x output (CORRECTNESS.md L3/L4), and its numbers are recorded.
+- Done when: every flag in the audit table is measured A/B on Q6 2x and recorded in EXPERIMENTS.md. BENCHMARKS.md then gets a 'best upstream config' row (B2).
 
 ### M2 — Rust workspace and oracle
 - Crates:

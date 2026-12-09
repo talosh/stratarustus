@@ -11,6 +11,14 @@ The default mode must never lower quality. There are three modes:
 - M2 adds a dump hook (a patch) that writes tensors at fixed points (layer inputs, router logits, top-k ids, expert outputs, final logits) for a fixed token sequence.
 - Inputs are deterministic: fixed prompts (in `bench/prompts/`, to be created), greedy sampling, fixed seeds.
 
+## Deterministic mode (oracle runs)
+
+- **Settings:** `bench/ref/run.py --deterministic` adds upstream's settings for byte-reproducible output:
+  - env `STRATA_IQ_MT_MIN=1 STRATA_PREFILL_CPU_SHARE=0 STRATA_ROUTE_TAIL_SKIP=0`;
+  - args `--prompt-cache 0 --adapt-swaps 0 --pcie-frac 0` (docs/OLDER_GPUS.md, P40 section).
+- **Why:** without them, greedy replies can diverge between runs on CPUs without AVX-512. In m0-smoke, 2 of 4 replies differed between two equivalent builds.
+- **Cost:** decode slows from about 72 to about 49 t/s on Q6 2x (m0-smoke-20261209). Use this mode only for accuracy, never for speed numbers.
+
 ## Levels and thresholds
 
 The thresholds are provisional. M2 fixes them by measuring the oracle against itself across runs and against a second implementation (llama.cpp, if it supports Qwen4) to see the natural spread. Every material difference is documented here.
