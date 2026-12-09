@@ -6,6 +6,14 @@ Status: draft, 2026-12-09. Owner decision: Q6 first (docs/M0_RECOMMENDATION.md).
 
 M3 checks **orchestration**: weight placement, the layer sequence, state, KV, the two-card hand-off and sampling. Kernels are either ours (already L0-tested) or upstream's, linked unchanged. A wrong M3 result is then an orchestration bug, not a kernel bug. Speed is not an M3 goal. Every kernel is replaceable later (M5) behind the same Rust call.
 
+## Amendment 1 (2026-12-09, after E026): our kernels first, checked op by op against wm-ref
+
+The "upstream kernels first" rule existed to separate orchestration bugs from kernel bugs. `wm-ref` now gives that separation more directly: every GPU op is tested against the matching `wm-ref` function on the same inputs (L0), and every GPU layer against `wm-ref`'s layer (L1, no drift because inputs are identical). So M3 uses **our own simple kernels**, each correct first and fast later (M5). The upstream shim below stays the fallback for a kernel that turns out to be a blocker. It is no longer the default path.
+
+**M3 GPU v0, one card, experts from host.** Dense weights are ~3.1 GB (29.5 GB GGUF minus 26.4 GB of routed experts) and fit one P5000 with room for state. The 8 routed experts per layer are copied from pinned host memory per token: 8 × 2.6 MB × 40 layers ≈ 0.84 GB per token, ~140 ms at 6 GB/s. That is slow but simple, and enough for L1/L2. Step two adds the static expert cache from `expert-profile-40x256.bin` (98–100% hits upstream), which needs both cards for capacity. That gives the two-card layer split, with the host-staged hand-off.
+
+Kernel list for v0 (each with an L0 test against `wm-ref`): Q8_0 matvec (have), GatedResidual (have), Q6_K matvec for experts, F32/BF16 matvec (router, PLE), GDN conv + recurrent step + gated norm, attention decode (fp32 KV first), RoPE + q/k norms, router softmax top-8, PLE gather on host (row ids) + device math, elementwise (residual inject, SwiGLU, stream mean).
+
 ## Linking upstream kernels
 
 - Upstream builds static libraries (`upstream/build/gguf/libstrata_kernels.a`, `libstrata_core.a`, …). Its kernel entry points are C++ functions with argument structs (`include/strata/kernels/*.hpp`, 6.9k lines of headers), e.g. `fused_gr_read_multi(const FusedGrArgs*, int n_tok, …)`, `native_mmvq`, `native_moe`, `native_gdn`, `native_qsa*`, `ple`, `native_router`.

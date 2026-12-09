@@ -61,6 +61,47 @@ mod sys {
             t: c_int,
             s: *mut c_void,
         ) -> c_int;
+        pub fn wm_attn_decode(
+            qg: *const f32,
+            k: *const f32,
+            v: *const f32,
+            q_norm: *const f32,
+            k_norm: *const f32,
+            q: *mut f32,
+            kc: *mut f32,
+            vc: *mut f32,
+            o: *mut f32,
+            pos: c_int,
+            rope_dims: c_int,
+            base: f32,
+            eps: f32,
+            s: *mut c_void,
+        ) -> c_int;
+        pub fn wm_gdn_step(
+            raw: *const f32,
+            conv_w: *const f32,
+            conv_state: *mut f32,
+            c: *mut f32,
+            z: *const f32,
+            b: *const f32,
+            a: *const f32,
+            big_a: *const f32,
+            dt_bias: *const f32,
+            norm: *const f32,
+            s_state: *mut f32,
+            o: *mut f32,
+            eps: f32,
+            s: *mut c_void,
+        ) -> c_int;
+        pub fn wm_q6_k_matvec_f32(
+            w: *const c_void,
+            x: *const f32,
+            y: *mut f32,
+            rows: c_int,
+            k: c_int,
+            t: c_int,
+            s: *mut c_void,
+        ) -> c_int;
         pub fn wm_q8_0_matvec_f32(
             w: *const c_void,
             x: *const f32,
@@ -208,6 +249,139 @@ pub fn q8_0_matvec_f32(
     ck(unsafe {
         sys::wm_q8_0_matvec_f32(
             w.ptr as *const c_void,
+            x.as_ptr(),
+            y.as_mut_ptr(),
+            rows as c_int,
+            k as c_int,
+            t as c_int,
+            std::ptr::null_mut(),
+        )
+    })
+}
+
+/// Attention layer state on the device: f32 KV cache [2048][2][256] each, plus scratch.
+pub struct AttnDevState {
+    pub k: DeviceBuffer<f32>,
+    pub v: DeviceBuffer<f32>,
+    pub q: DeviceBuffer<f32>,
+}
+pub const ATTN_MAX_CTX: usize = 2048;
+impl AttnDevState {
+    pub fn new() -> Result<Self> {
+        Ok(AttnDevState {
+            k: DeviceBuffer::new(ATTN_MAX_CTX * 2 * 256)?,
+            v: DeviceBuffer::new(ATTN_MAX_CTX * 2 * 256)?,
+            q: DeviceBuffer::new(16 * 256)?,
+        })
+    }
+}
+/// Attention decode for the token at `pos` (M3 v0): o [16 x 256] from the projections; appends K/V at `pos`.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_decode(
+    qg: &DeviceBuffer<f32>,
+    k: &DeviceBuffer<f32>,
+    v: &DeviceBuffer<f32>,
+    q_norm: &DeviceBuffer<f32>,
+    k_norm: &DeviceBuffer<f32>,
+    st: &mut AttnDevState,
+    o: &mut DeviceBuffer<f32>,
+    pos: usize,
+    rope_dims: usize,
+    base: f32,
+    eps: f32,
+) -> Result<()> {
+    assert!(pos < ATTN_MAX_CTX && qg.len() >= 8192 && k.len() >= 512 && v.len() >= 512 && o.len() >= 4096);
+    ck(unsafe {
+        sys::wm_attn_decode(
+            qg.as_ptr(),
+            k.as_ptr(),
+            v.as_ptr(),
+            q_norm.as_ptr(),
+            k_norm.as_ptr(),
+            st.q.as_mut_ptr(),
+            st.k.as_mut_ptr(),
+            st.v.as_mut_ptr(),
+            o.as_mut_ptr(),
+            pos as c_int,
+            rope_dims as c_int,
+            base,
+            eps,
+            std::ptr::null_mut(),
+        )
+    })
+}
+
+/// GDN weights that stay on the device (f32).
+pub struct GdnWeights {
+    pub conv_w: DeviceBuffer<f32>,
+    pub a: DeviceBuffer<f32>,
+    pub dt_bias: DeviceBuffer<f32>,
+    pub norm: DeviceBuffer<f32>,
+}
+/// GDN per-layer state on the device.
+pub struct GdnDevState {
+    pub conv: DeviceBuffer<f32>,
+    pub s: DeviceBuffer<f32>,
+    pub c: DeviceBuffer<f32>,
+}
+impl GdnDevState {
+    pub fn new() -> Result<Self> {
+        Ok(GdnDevState {
+            conv: DeviceBuffer::from_slice(&vec![0f32; 3 * 8192])?,
+            s: DeviceBuffer::from_slice(&vec![0f32; 32 * 128 * 128])?,
+            c: DeviceBuffer::new(8192)?,
+        })
+    }
+}
+/// One GDN decode step (M3 v0): o [4096] from the projections raw [8192], z [4096], b, a [32]; updates the state.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_step(
+    w: &GdnWeights,
+    st: &mut GdnDevState,
+    raw: &DeviceBuffer<f32>,
+    z: &DeviceBuffer<f32>,
+    b: &DeviceBuffer<f32>,
+    a: &DeviceBuffer<f32>,
+    o: &mut DeviceBuffer<f32>,
+    eps: f32,
+) -> Result<()> {
+    assert!(raw.len() >= 8192 && z.len() >= 4096 && b.len() >= 32 && a.len() >= 32 && o.len() >= 4096);
+    ck(unsafe {
+        sys::wm_gdn_step(
+            raw.as_ptr(),
+            w.conv_w.as_ptr(),
+            st.conv.as_mut_ptr(),
+            st.c.as_mut_ptr(),
+            z.as_ptr(),
+            b.as_ptr(),
+            a.as_ptr(),
+            w.a.as_ptr(),
+            w.dt_bias.as_ptr(),
+            w.norm.as_ptr(),
+            st.s.as_mut_ptr(),
+            o.as_mut_ptr(),
+            eps,
+            std::ptr::null_mut(),
+        )
+    })
+}
+
+/// Q6_K matvec with f32 activations (M3 v0 expert kernel): y [t][rows] = W . x. `w_off` is a byte offset into `w`
+/// (one expert of a 3D tensor).
+pub fn q6_k_matvec_f32(
+    w: &DeviceBuffer<u8>,
+    w_off: usize,
+    x: &DeviceBuffer<f32>,
+    y: &mut DeviceBuffer<f32>,
+    rows: usize,
+    k: usize,
+    t: usize,
+) -> Result<()> {
+    assert!(k % 256 == 0 && (1..=4).contains(&t));
+    assert!(w.len() >= w_off + rows * k / 256 * 210 && x.len() >= t * k && y.len() >= t * rows);
+    ck(unsafe {
+        sys::wm_q6_k_matvec_f32(
+            (w.ptr as *const u8).add(w_off) as *const c_void,
             x.as_ptr(),
             y.as_mut_ptr(),
             rows as c_int,

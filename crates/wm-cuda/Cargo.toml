@@ -10,4 +10,5 @@ links = "wmcuda"
 
 [dev-dependencies]
 wm-core = { path = "../wm-core" }
+wm-ref = { path = "../wm-ref" }
 wm-cpu = { path = "../wm-cpu" }

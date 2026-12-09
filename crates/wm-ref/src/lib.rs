@@ -315,8 +315,8 @@ impl<'a> Model<'a> {
 // state
 
 enum MixState {
-    Gdn { conv: Vec<[f32; H]>, s: Vec<f32> }, // conv: last 3 qkv inputs (8192 = conv_dim, same as H); s: [32][128 k][128 v]
-    Attn { k: Vec<f32>, v: Vec<f32> },       // [pos][2 heads][256]
+    Gdn(GdnState),
+    Attn(KvCache),
 }
 
 pub struct State {
@@ -333,8 +333,8 @@ impl State {
                 .layers
                 .iter()
                 .map(|l| match l.mixer {
-                    Mixer::Gdn { .. } => MixState::Gdn { conv: vec![[0f32; H]; 3], s: vec![0f32; 32 * 128 * 128] },
-                    Mixer::Attn { .. } => MixState::Attn { k: vec![], v: vec![] },
+                    Mixer::Gdn { .. } => MixState::Gdn(GdnState::new()),
+                    Mixer::Attn { .. } => MixState::Attn(KvCache::default()),
                 })
                 .collect(),
             tokens: vec![],
@@ -364,15 +364,29 @@ pub fn gated_residual(g: &GatedResidual, h: &[f32]) -> (Vec<f32>, Option<Vec<f32
     (x, inj)
 }
 
-fn gdn(m: &Mixer, st: &mut MixState, x: &[f32]) -> Vec<f32> {
-    let (Mixer::Gdn { qkv, z, beta, alpha, conv, a, dt_bias, norm, out }, MixState::Gdn { conv: cs, s }) = (m, st) else {
-        unreachable!()
-    };
+/// GDN state of one layer: the last 3 qkv inputs of the conv and the delta-rule state [32 v heads][128 k][128 v].
+pub struct GdnState {
+    pub conv: Vec<Vec<f32>>,
+    pub s: Vec<f32>,
+}
+impl GdnState {
+    pub fn new() -> Self {
+        GdnState { conv: vec![vec![0f32; H]; 3], s: vec![0f32; 32 * 128 * 128] }
+    }
+}
+impl Default for GdnState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The GDN step between the input projections and the output projection (QWEN4_MATH.md): conv + SiLU, q/k l2norm,
+/// gated delta rule, gated RMSNorm. `raw` = W_qkv x [8192], `zv` [4096], `bv`, `av` [32]. Returns o [4096].
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_core(conv: &[f32], a: &[f32], dt_bias: &[f32], norm: &[f32], raw: &[f32], zv: &[f32], bv: &[f32], av: &[f32], st: &mut GdnState) -> Vec<f32> {
     let (nk, nv, dk, dv) = (16usize, 32usize, 128usize, 128usize);
-    let raw = matvec(qkv, x);
-    let zv = matvec(z, x);
-    let bv = matvec(beta, x);
-    let av = matvec(alpha, x);
+    let cs = &mut st.conv;
+    let s = &mut st.s;
     // causal depthwise conv, kernel 4: window [cs[0], cs[1], cs[2], raw], tap j weights x[t - 3 + j]
     let mut c = vec![0f32; H];
     for ch in 0..H {
@@ -381,9 +395,7 @@ fn gdn(m: &Mixer, st: &mut MixState, x: &[f32]) -> Vec<f32> {
         c[ch] = silu(v);
     }
     cs.remove(0);
-    let mut last = [0f32; H];
-    last.copy_from_slice(&raw);
-    cs.push(last);
+    cs.push(raw.to_vec());
     let (qs, rest) = c.split_at_mut(nk * dk);
     let (ks, vs) = rest.split_at_mut(nk * dk);
     let qscale = 1.0 / (dk as f32).sqrt();
@@ -428,6 +440,14 @@ fn gdn(m: &Mixer, st: &mut MixState, x: &[f32]) -> Vec<f32> {
             oj[vv] = oj[vv] * r * norm[vv] * sigmoid(zv[j * dv + vv]);
         }
     }
+    o
+}
+
+fn gdn(m: &Mixer, st: &mut MixState, x: &[f32]) -> Vec<f32> {
+    let (Mixer::Gdn { qkv, z, beta, alpha, conv, a, dt_bias, norm, out }, MixState::Gdn(gs)) = (m, st) else {
+        unreachable!()
+    };
+    let o = gdn_core(conv, a, dt_bias, norm, &matvec(qkv, x), &matvec(z, x), &matvec(beta, x), &matvec(alpha, x), gs);
     matvec(out, &o)
 }
 
@@ -443,15 +463,22 @@ fn rope(x: &mut [f32], pos: usize, dims: usize, base: f32) {
     }
 }
 
-fn attn(m: &Model, mx: &Mixer, st: &mut MixState, x: &[f32], pos: usize) -> Vec<f32> {
-    let (Mixer::Attn { q, k, v, q_norm, k_norm, out }, MixState::Attn { k: kc, v: vc }) = (mx, st) else {
-        unreachable!()
-    };
+/// KV cache of one attention layer: [pos][2 kv heads][256] for K (normed, roped) and V.
+#[derive(Default)]
+pub struct KvCache {
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+}
+
+/// Attention for one token between the projections and attn_output (QWEN4_MATH.md): `qg` = W_q x [16 x (q 256 | gate 256)],
+/// `kk`, `vv` = W_k x, W_v x [2 x 256]. q/k RMSNorm (gamma folded), partial RoPE (first `rope_dims`), append to the cache,
+/// causal softmax attention (no QSA indexer: exact below 2048 tokens), times sigmoid(gate). Returns [4096].
+#[allow(clippy::too_many_arguments)]
+pub fn attn_core(q_norm: &[f32], k_norm: &[f32], qg: &[f32], kk: &[f32], vv: &[f32], pos: usize, rope_dims: usize, rope_base: f32, kv: &mut KvCache) -> Vec<f32> {
     let (nh, nkv, hd) = (16usize, 2usize, 256usize);
     assert!(pos < 2048, "wm-ref attention has no QSA indexer: exact only up to 2048 tokens");
-    let qg = matvec(q, x);
-    let mut kk = matvec(k, x);
-    let vv = matvec(v, x);
+    assert_eq!(kv.k.len(), pos * nkv * hd, "KV cache length must equal pos");
+    let mut kk = kk.to_vec();
     let mut qs = vec![0f32; nh * hd];
     let mut gate = vec![0f32; nh * hd];
     for h in 0..nh {
@@ -459,15 +486,16 @@ fn attn(m: &Model, mx: &Mixer, st: &mut MixState, x: &[f32], pos: usize) -> Vec<
         gate[h * hd..(h + 1) * hd].copy_from_slice(&qg[h * 2 * hd + hd..(h + 1) * 2 * hd]);
         let n = rms_grouped(&qs[h * hd..(h + 1) * hd], q_norm, hd);
         qs[h * hd..(h + 1) * hd].copy_from_slice(&n);
-        rope(&mut qs[h * hd..(h + 1) * hd], pos, m.rope_dims, m.rope_base);
+        rope(&mut qs[h * hd..(h + 1) * hd], pos, rope_dims, rope_base);
     }
     for h in 0..nkv {
         let n = rms_grouped(&kk[h * hd..(h + 1) * hd], k_norm, hd);
         kk[h * hd..(h + 1) * hd].copy_from_slice(&n);
-        rope(&mut kk[h * hd..(h + 1) * hd], pos, m.rope_dims, m.rope_base);
+        rope(&mut kk[h * hd..(h + 1) * hd], pos, rope_dims, rope_base);
     }
+    let (kc, vc) = (&mut kv.k, &mut kv.v);
     kc.extend_from_slice(&kk);
-    vc.extend_from_slice(&vv);
+    vc.extend_from_slice(vv);
     let n_ctx = pos + 1;
     let scale = 1.0 / (hd as f64).sqrt();
     let mut o = vec![0f32; nh * hd];
@@ -491,6 +519,14 @@ fn attn(m: &Model, mx: &Mixer, st: &mut MixState, x: &[f32], pos: usize) -> Vec<
             o[h * hd + d] = (acc / z) as f32 * sigmoid(gate[h * hd + d]);
         }
     }
+    o
+}
+
+fn attn(m: &Model, mx: &Mixer, st: &mut MixState, x: &[f32], pos: usize) -> Vec<f32> {
+    let (Mixer::Attn { q, k, v, q_norm, k_norm, out }, MixState::Attn(kv)) = (mx, st) else {
+        unreachable!()
+    };
+    let o = attn_core(q_norm, k_norm, &matvec(q, x), &matvec(k, x), &matvec(v, x), pos, m.rope_dims, m.rope_base, kv);
     matvec(out, &o)
 }
 
