@@ -21,6 +21,7 @@ assert seq[:len(p)] == p, "the oracle's tapped input tokens disagree with the pr
 print(','.join(map(str, seq)))
 PY
 echo "$(tr ',' '\n' < $O/seq.txt | wc -l) tokens"
+mkdir -p "$O-wmref"
 ./target/release/strata-wm ref-forward "$O-wmref" --tokens-file "$O/seq.txt" $M/trunk40-UD-Q6_K_XL.gguf \
     $M/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf 2> "$O-wmref/../$NAME-wmref.log" || { tail "$O-wmref/../$NAME-wmref.log"; exit 1; }
 ./target/release/strata-wm oracle-compare "$O" "$O-wmref"

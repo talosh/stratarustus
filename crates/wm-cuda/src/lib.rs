@@ -84,6 +84,21 @@ mod sys {
             k: c_int,
             s: *mut c_void,
         ) -> c_int;
+        pub fn wm_ple(
+            key: *const f32,
+            value: *const f32,
+            gk: *const f32,
+            gq: *const f32,
+            gc: *const f32,
+            conv_w: *const f32,
+            gv: *mut f32,
+            gvn: *mut f32,
+            ring: *mut f32,
+            h: *mut f32,
+            pos: c_int,
+            eps: f32,
+            s: *mut c_void,
+        ) -> c_int;
         pub fn wm_f32_matvec(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, s: *mut c_void) -> c_int;
         pub fn wm_hc_inject(h: *mut f32, o: *const f32, inj: *const f32, s: *mut c_void) -> c_int;
         pub fn wm_swiglu(g: *const f32, u: *const f32, a: *mut f32, n: c_int, s: *mut c_void) -> c_int;
@@ -581,6 +596,47 @@ pub fn moe_down_q6k(
     assert!(y.len() >= dim && a.len() >= k * ff && ids.len() >= k && w.len() >= k);
     ck(unsafe {
         sys::wm_moe_down_q6k(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, std::ptr::null_mut())
+    })
+}
+
+// ---- PLE (kernels/ple.cu)
+/// PLE weights on the device (norm gammas folded, conv f32 [8192][4]).
+pub struct PleWeights {
+    pub norm_key: DeviceBuffer<f32>,
+    pub norm_query: DeviceBuffer<f32>,
+    pub norm_conv: DeviceBuffer<f32>,
+    pub conv: DeviceBuffer<f32>,
+}
+/// PLE state: the conv ring [9][8192] (zeros at start) and scratch.
+pub struct PleDevState {
+    pub ring: DeviceBuffer<f32>,
+    pub gv: DeviceBuffer<f32>,
+    pub gvn: DeviceBuffer<f32>,
+}
+impl PleDevState {
+    pub fn new() -> Result<Self> {
+        Ok(PleDevState { ring: DeviceBuffer::from_slice(&vec![0f32; 9 * 8192])?, gv: DeviceBuffer::new(8192)?, gvn: DeviceBuffer::new(8192)? })
+    }
+}
+/// h [8192] += PLE(h) for the token at `pos`, given key = W_k emb [8192] and value = W_v emb [2048].
+pub fn ple(w: &PleWeights, st: &mut PleDevState, key: &DeviceBuffer<f32>, value: &DeviceBuffer<f32>, h: &mut DeviceBuffer<f32>, pos: usize, eps: f32) -> Result<()> {
+    assert!(key.len() >= 8192 && value.len() >= 2048 && h.len() >= 8192);
+    ck(unsafe {
+        sys::wm_ple(
+            key.as_ptr(),
+            value.as_ptr(),
+            w.norm_key.as_ptr(),
+            w.norm_query.as_ptr(),
+            w.norm_conv.as_ptr(),
+            w.conv.as_ptr(),
+            st.gv.as_mut_ptr(),
+            st.gvn.as_mut_ptr(),
+            st.ring.as_mut_ptr(),
+            h.as_mut_ptr(),
+            pos as c_int,
+            eps,
+            std::ptr::null_mut(),
+        )
     })
 }
 

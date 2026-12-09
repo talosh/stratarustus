@@ -646,6 +646,18 @@ pub fn ple_add(m: &Model, layer: usize, st: &mut State, h: &[f32]) -> Option<Vec
     m.layers[layer].ple.as_ref().map(|p| ple(p, st, h))
 }
 
+/// The token's concatenated PLE n-gram embedding [16 x 128] for layer `layer` at `st.pos` (the table rows), so an
+/// engine can run the rest of the PLE block on the device. Call `State::push_token` first.
+pub fn ple_embedding(m: &Model, layer: usize, st: &State) -> Option<Vec<f32>> {
+    let p = m.layers[layer].ple.as_ref()?;
+    let ids = ple_ids(p, &st.tokens, st.pos);
+    let mut emb = Vec::with_capacity(ids.len() * p.table.k);
+    for &r in &ids {
+        emb.extend(p.table.row_f32(r));
+    }
+    Some(emb)
+}
+
 /// Router: softmax over the expert logits, top-k, renormalised (QWEN4_MATH.md MoE). Ties go to the lower index.
 pub fn route(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
     let mx = logits.iter().cloned().fold(f32::MIN, f32::max);

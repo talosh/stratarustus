@@ -3,8 +3,9 @@
 //! M3 v1: layers are split over devices (default: two P5000s at upstream's K = 21); every weight of a layer lives on
 //! its card, routed experts included (Q6: 13.9 + 13.1 GiB, measured), so no weight crosses PCIe while decoding. The
 //! hyper-connection state (32 KB) is handed to the next card through the host (never peer access, HARDWARE.md).
-//! v0's mode (experts copied from the host per token) stays available for one-card runs. PLE runs on the host
-//! (wm-ref), one layer. Every op is L0-tested against wm-ref.
+//! v0's mode (experts copied from the host per token) stays available for one-card runs. PLE: the host gathers the
+//! token's n-gram rows (they depend only on tokens, 8 KB), the device does the rest. Every op is L0-tested against
+//! wm-ref.
 use wm_core::gguf::GgufFile;
 use wm_cpu::dequant::{self, dequant_row, row_bytes};
 use wm_cuda as cu;
@@ -176,8 +177,15 @@ impl<'a> Experts<'a> {
     }
 }
 
+struct PleBlock {
+    w: cu::PleWeights,
+    key: DevMat,
+    value: DevMat,
+}
+
 struct Layer<'a> {
     dev: i32,
+    ple: Option<PleBlock>,
     attn_hc: Gr,
     ffn_hc: Gr,
     mixer: Mixer,
@@ -191,9 +199,13 @@ struct Layer<'a> {
     down_exps: Experts<'a>,
 }
 
-enum LayerState {
+enum MixState {
     Gdn(cu::GdnDevState),
     Attn(cu::AttnDevState),
+}
+struct LayerState {
+    mix: MixState,
+    ple: Option<cu::PleDevState>,
 }
 
 /// Scratch buffers for one token, one set per device.
@@ -220,6 +232,7 @@ struct Scratch {
     tap: DeviceBuffer<f32>,
     logits: Option<DeviceBuffer<f32>>,
     qx: Qx,
+    emb: DeviceBuffer<f32>, // PLE n-gram embedding [16 x 128]
 }
 
 /// Where layers go. `split[i]` = (device, first layer); the last entry runs to the end and also holds the head.
@@ -308,8 +321,23 @@ impl<'a> Engine<'a> {
                 }
             };
             let re = placement.resident_experts;
+            let ple = if reference.has_ple(l) {
+                Some(PleBlock {
+                    w: cu::PleWeights {
+                        norm_key: dev_f32(files, &b("ple_norm_key.weight"))?,
+                        norm_query: dev_f32(files, &b("ple_norm_query.weight"))?,
+                        norm_conv: dev_f32(files, &b("ple_norm_conv.weight"))?,
+                        conv: dev_f32(files, &b("ple_conv1d.weight"))?,
+                    },
+                    key: DevMat::upload(files, &b("ple_key.weight"))?,
+                    value: DevMat::upload(files, &b("ple_value.weight"))?,
+                })
+            } else {
+                None
+            };
             let layer = Layer {
                 dev,
+                ple,
                 attn_hc: Gr::load(files, &b("hc_attn"), true)?,
                 ffn_hc: Gr::load(files, &b("hc_ffn"), true)?,
                 mixer,
@@ -323,6 +351,9 @@ impl<'a> Engine<'a> {
                 down_exps: Experts::get(files, &b("ffn_down_exps.weight"), re)?,
             };
             let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes();
+            if let Some(p) = &layer.ple {
+                bytes += p.key.bytes() + p.value.bytes() + 4 * (3 * H + 4 * H);
+            }
             bytes += match &layer.mixer {
                 Mixer::Gdn { qkv, z, beta, alpha, out, .. } => qkv.bytes() + z.bytes() + beta.bytes() + alpha.bytes() + out.bytes(),
                 Mixer::Attn { q, k, v, out, .. } => q.bytes() + k.bytes() + v.bytes() + out.bytes(),
@@ -362,9 +393,12 @@ impl<'a> Engine<'a> {
         let mut layers = vec![];
         for l in &self.layers {
             cu::set_device(l.dev).map_err(e)?;
-            layers.push(match l.mixer {
-                Mixer::Gdn { .. } => LayerState::Gdn(cu::GdnDevState::new().map_err(e)?),
-                Mixer::Attn { .. } => LayerState::Attn(cu::AttnDevState::new().map_err(e)?),
+            layers.push(LayerState {
+                mix: match l.mixer {
+                    Mixer::Gdn { .. } => MixState::Gdn(cu::GdnDevState::new().map_err(e)?),
+                    Mixer::Attn { .. } => MixState::Attn(cu::AttnDevState::new().map_err(e)?),
+                },
+                ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
             });
         }
         let mut sc = vec![];
@@ -398,6 +432,7 @@ impl<'a> Engine<'a> {
                     tap: nb(D)?,
                     logits: if dev == self.head_dev { Some(nb(self.head.rows())?) } else { None },
                     qx: Qx::new(4096)?,
+                    emb: nb(D)?,
                 },
             ));
         }
@@ -464,6 +499,15 @@ impl<'a> Engine<'a> {
         for _ in 0..4 {
             hv.extend_from_slice(&emb);
         }
+        // PLE row gathers depend only on the tokens: upload them before any kernel runs (no mid-token sync)
+        for (li, l) in self.layers.iter().enumerate() {
+            if l.ple.is_some() {
+                let emb = wm_ref::ple_embedding(&self.reference, li, &st.ple).unwrap();
+                cu::set_device(l.dev).map_err(e)?;
+                let si = st.sc.iter().position(|(d, _)| *d == l.dev).unwrap();
+                st.sc[si].1.emb.copy_from(&emb).map_err(e)?;
+            }
+        }
         let mut cur_dev = -1;
         let mut taps = vec![];
         let mut routing = vec![];
@@ -481,15 +525,14 @@ impl<'a> Engine<'a> {
             }
             let si = st.sc.iter().position(|(d, _)| *d == l.dev).unwrap();
             let sc = &mut st.sc[si].1;
-            if self.reference.has_ple(li) {
-                let h = sc.h.to_vec().map_err(e)?;
-                let add = wm_ref::ple_add(&self.reference, li, &mut st.ple, &h).unwrap();
-                let nh: Vec<f32> = h.iter().zip(&add).map(|(x, y)| x + y).collect();
-                sc.h.copy_from(&nh).map_err(e)?;
+            if let (Some(p), Some(ps)) = (&l.ple, st.layers[li].ple.as_mut()) {
+                p.key.mv(&sc.emb, &mut sc.big)?;
+                p.value.mv(&sc.emb, &mut sc.o)?;
+                cu::ple(&p.w, ps, &sc.big, &sc.o, &mut sc.h, pos, EPS).map_err(e)?;
             }
             Self::gr(&l.attn_hc, sc)?;
-            match (&l.mixer, &mut st.layers[li]) {
-                (Mixer::Gdn { qkv, z, beta, alpha, w, out }, LayerState::Gdn(gs)) => {
+            match (&l.mixer, &mut st.layers[li].mix) {
+                (Mixer::Gdn { qkv, z, beta, alpha, w, out }, MixState::Gdn(gs)) => {
                     sc.qx.set(&sc.x, D)?;
                     qkv.mvq(&sc.x, &sc.qx, &mut sc.big)?;
                     z.mvq(&sc.x, &sc.qx, &mut sc.mid)?;
@@ -499,7 +542,7 @@ impl<'a> Engine<'a> {
                     sc.qx.set(&sc.core, 4096)?;
                     out.mvq(&sc.core, &sc.qx, &mut sc.o)?;
                 }
-                (Mixer::Attn { q, k, v, q_norm, k_norm, out }, LayerState::Attn(ast)) => {
+                (Mixer::Attn { q, k, v, q_norm, k_norm, out }, MixState::Attn(ast)) => {
                     sc.qx.set(&sc.x, D)?;
                     q.mvq(&sc.x, &sc.qx, &mut sc.big)?;
                     k.mvq(&sc.x, &sc.qx, &mut sc.k)?;
