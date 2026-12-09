@@ -1,0 +1,47 @@
+{
+  "command": [
+    "generate",
+    "--gpus",
+    "0,1",
+    "--split",
+    "21",
+    "--tokens",
+    "760,6511,314,9338,369,11751,13,561,6511,314,9564,369",
+    "--max-new",
+    "128",
+    "trunk40-UD-Q6_K_XL.gguf",
+    "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+  ],
+  "arms": [
+    {
+      "binary": "bench/runs/m5-e038-20261209/raw/strata-wm-c88c054",
+      "binary_sha256": "f4c23955ece751713ee67da05eefa6b4ea264603437518acefe96a347703ca28",
+      "WM_Q8_PLANES": 1
+    },
+    {
+      "binary": "target/release/strata-wm",
+      "binary_sha256": "16196e342a9adeaaf9773e741a35072e80bab9c0e52fd77f1112f2f509d09d98",
+      "WM_Q8_PLANES": 1
+    }
+  ],
+  "model_bytes": [
+    29535837312,
+    21760487616
+  ],
+  "device": "2x Quadro P5000",
+  "cuda_arch": "sm_61",
+  "host_cpu_target": "westmere",
+  "sampling": "greedy, T=1, no MTP",
+  "context_capacity": 2048,
+  "arm_order": [
+    0,
+    1,
+    1,
+    0,
+    0,
+    1,
+    1,
+    0
+  ],
+  "metric": "128 tokens / wall seconds including host argmax"
+}

@@ -142,3 +142,55 @@ fn q8_planes_bandwidth() {
         }
     }
 }
+
+#[test]
+fn planar_shared_expert_matches_separate() {
+    let Some(dev) = gpu_tests_enabled() else { return };
+    let Ok(model) = std::env::var("WM_GGUF") else { return };
+    set_device(dev).unwrap();
+    let model = wm_core::gguf::GgufFile::open(model).unwrap();
+    let rows = 512;
+    let k = 2048;
+    let weights = |name| {
+        let t = model.tensor(name).unwrap();
+        assert_eq!(t.dims, [k as u64, rows as u64]);
+        assert_eq!(t.type_id, wm_cpu::dequant::Q8_0);
+        Q8Planes::from_gguf(model.tensor_data(t)).unwrap()
+    };
+    let gate = weights("blk.0.ffn_gate_shexp.weight");
+    let up = weights("blk.0.ffn_up_shexp.weight");
+    let mut g = DeviceBuffer::new(rows).unwrap();
+    let mut u = DeviceBuffer::new(rows).unwrap();
+    let mut a = DeviceBuffer::new(rows).unwrap();
+    let mut seed = 13;
+    for amplitude in [0., 0.25, 1., 100.] {
+        let x: Vec<_> = (0..k).map(|_| amplitude * lcg(&mut seed)).collect();
+        let (q, d) = quant_x(&x);
+        let q = DeviceBuffer::from_slice(&q).unwrap();
+        let d = DeviceBuffer::from_slice(&d).unwrap();
+        gate.matvec(&q, &d, &mut g, rows, k).unwrap();
+        up.matvec(&q, &d, &mut u, rows, k).unwrap();
+        swiglu(&g, &u, &mut a, rows).unwrap();
+        let expected = a.to_vec().unwrap();
+        gate.swiglu(&up, &q, &d, &mut a, rows, k).unwrap();
+        for (r, (v, w)) in a.to_vec().unwrap().iter().zip(expected).enumerate() {
+            assert_eq!(v.to_bits(), w.to_bits(), "amplitude {amplitude}, row {r}");
+        }
+        if amplitude == 1. {
+            for pair in 0..4 {
+                for fused in [pair % 2 == 1, pair % 2 == 0] {
+                    let ms = time_ms(50, || {
+                        if fused {
+                            gate.swiglu(&up, &q, &d, &mut a, rows, k)
+                        } else {
+                            gate.matvec(&q, &d, &mut g, rows, k)?;
+                            up.matvec(&q, &d, &mut u, rows, k)?;
+                            swiglu(&g, &u, &mut a, rows)
+                        }
+                    }).unwrap();
+                    eprintln!("pair={pair} fused={fused} us={:.3}", ms * 1000.);
+                }
+            }
+        }
+    }
+}

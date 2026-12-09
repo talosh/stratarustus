@@ -26,13 +26,15 @@ __global__ void quantize_x_k(const float* __restrict__ x, int8_t* __restrict__ x
 
 // Planes puts all signed quants first, then all original fp16 scales. Four lanes still
 // own each block, preserving the DP4A groupings and floating-point reduction order.
-template <int T, bool Planes = false, int RowsPerCTA = WARPS>
+template <int T, bool Planes = false, int RowsPerCTA = WARPS, bool SwiGLU = false>
 __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
-                                   float* __restrict__ y, int rows, int k) {
+                                   float* __restrict__ y, int rows, int k, const uint8_t* __restrict__ gate = nullptr) {
+    static_assert(!SwiGLU || (T == 1 && Planes));
     const int row = blockIdx.x * RowsPerCTA + threadIdx.y;
     if (row >= rows) return;
     const int lane = threadIdx.x, nb = k / QK, sub = lane & 3;
     float acc[T];
+    float gate_acc = 0.f;
 #pragma unroll
     for (int t = 0; t < T; ++t) acc[t] = 0.f;
     for (int b = lane >> 2; b < nb; b += 8) {
@@ -55,7 +57,14 @@ __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* 
             const int2 xv = __ldg((const int2*) (xq + (size_t) t * k + (size_t) b * QK + 8 * sub));
             int s = __dp4a(weights.x, xv.x, 0);
             s = __dp4a(weights.y, xv.y, s);
-            acc[t] += dw * __ldg(xd + (size_t) t * nb + b) * (float) s;
+            const float dx = __ldg(xd + (size_t) t * nb + b);
+            acc[t] += dw * dx * (float) s;
+            if constexpr (SwiGLU) {
+                const int2 g = __ldg((const int2*) (gate + block * QK) + sub);
+                const unsigned short scale_g = __ldg((const unsigned short*) (gate + (size_t) rows * k) + block);
+                const float dg = __half2float(__ushort_as_half(scale_g));
+                gate_acc += dg * dx * (float) __dp4a(g.y, xv.y, __dp4a(g.x, xv.x, 0));
+            }
         }
     }
 #pragma unroll
@@ -63,7 +72,13 @@ __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* 
         float v = acc[t];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-        if (lane == 0) y[(size_t) t * rows + row] = v;
+        if constexpr (SwiGLU) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) gate_acc += __shfl_xor_sync(0xffffffffu, gate_acc, o);
+            if (lane == 0) y[row] = gate_acc * (1.f / (1.f + __expf(-gate_acc))) * v;
+        } else if (lane == 0) {
+            y[(size_t) t * rows + row] = v;
+        }
     }
 }
 }  // namespace
@@ -77,6 +92,11 @@ extern "C" int wm_quantize_x_q8(const float* x, int8_t* xq, float* xd, int n, vo
 
 extern "C" int wm_q8_planes_matvec(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, void* stream) {
     q8_0_matvec_dp4a_k<1, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k);
+    return (int) cudaGetLastError();
+}
+
+extern "C" int wm_q8_planes_swiglu(const uint8_t* gate, const uint8_t* up, const int8_t* xq, const float* xd, float* a, int rows, int k, void* stream) {
+    q8_0_matvec_dp4a_k<1, true, WARPS, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate);
     return (int) cudaGetLastError();
 }
 

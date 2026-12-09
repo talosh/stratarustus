@@ -554,10 +554,17 @@ impl<'a> Engine<'a> {
     fn shared_expert(&self, l: &Layer, sc: &mut Scratch) -> R<()> {
         l.sh_inp.mv(&sc.x, &mut sc.gl)?;
         sc.qx.set(&sc.x, D)?;
-        l.sh_gate.mvq(&sc.x, &sc.qx, &mut sc.g)?;
-        l.sh_up.mvq(&sc.x, &sc.qx, &mut sc.u)?;
         let sff = l.sh_gate.rows();
-        cu::swiglu(&sc.g, &sc.u, &mut sc.a, sff).map_err(e)?;
+        match (&l.sh_gate, &l.sh_up) {
+            (DevMat::Q8Planes(gate, rows, k), DevMat::Q8Planes(up, ur, uk)) if (rows, k) == (ur, uk) => {
+                gate.swiglu(up, &sc.qx.q, &sc.qx.d, &mut sc.a, *rows, *k).map_err(e)?;
+            }
+            _ => {
+                l.sh_gate.mvq(&sc.x, &sc.qx, &mut sc.g)?;
+                l.sh_up.mvq(&sc.x, &sc.qx, &mut sc.u)?;
+                cu::swiglu(&sc.g, &sc.u, &mut sc.a, sff).map_err(e)?;
+            }
+        }
         sc.qx.set(&sc.a, sff)?;
         l.sh_down.mvq(&sc.a, &sc.qx, &mut sc.o)?;
         cu::gated_add(&mut sc.y, &sc.o, &sc.gl, D).map_err(e)

@@ -46,6 +46,10 @@ mod sys {
             w: *const u8, xq: *const i8, xd: *const f32, y: *mut f32,
             rows: c_int, k: c_int, stream: *mut c_void,
         ) -> c_int;
+        pub fn wm_q8_planes_swiglu(
+            gate: *const u8, up: *const u8, xq: *const i8, xd: *const f32, a: *mut f32,
+            rows: c_int, k: c_int, stream: *mut c_void,
+        ) -> c_int;
         pub fn wm_hc_gr_a(
             h: *const f32,
             nw: *const f32,
@@ -657,11 +661,26 @@ impl Q8Planes {
         Ok(Self(DeviceBuffer::from_slice(&packed)?))
     }
 
-    pub fn matvec(&self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize) -> Result<()> {
+    fn check_shape(&self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &DeviceBuffer<f32>, rows: usize, k: usize) {
+        assert!((1..=i32::MAX as usize - 3).contains(&rows) && (1..=i32::MAX as usize).contains(&k));
         assert!(k % 32 == 0 && self.0.len() == rows * (k / 32) * 34);
         assert!(xq.len() >= k && xd.len() >= k / 32 && y.len() >= rows);
+    }
+
+    pub fn matvec(&self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize) -> Result<()> {
+        self.check_shape(xq, xd, y, rows, k);
         ck(unsafe {
             sys::wm_q8_planes_matvec(self.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, std::ptr::null_mut())
+        })
+    }
+
+    /// silu(gate * x) * (up * x), with the same reductions as two T=1 matvecs.
+    pub fn swiglu(&self, up: &Self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, rows: usize, k: usize) -> Result<()> {
+        self.check_shape(xq, xd, a, rows, k);
+        assert_eq!(self.0.len(), up.0.len());
+        ck(unsafe {
+            sys::wm_q8_planes_swiglu(self.0.as_ptr(), up.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), a.as_mut_ptr(),
+                                     rows as c_int, k as c_int, std::ptr::null_mut())
         })
     }
 }

@@ -1,0 +1,8 @@
+planar_shared_expert_matches_separate (crates/wm-cuda/tests/q8_0_dp4a.rs), GPU 0, real blk.0 shared expert 512x2048, CUDA events, median of 50
+bitwise equal to separate gate+up matvec + swiglu at amplitudes 0, 0.25, 1, 100 (all 512 rows)
+pair=0 fused=false us=17.408 | fused=true us=12.288
+pair=1 fused=true  us=12.288 | fused=false us=17.408
+pair=2 fused=false us=17.408 | fused=true us=12.288
+pair=3 fused=true  us=12.288 | fused=false us=17.408
+(an earlier run of the same test, raw/kernel.txt: identical except pair=1 fused 13.152)
+teacher-forced ref_tokens (27 positions): baseline c88c054 vs fused, WM_Q8_PLANES=1, both cards: BIT-IDENTICAL taps and logits; fused vs q6-ref-a argmax 16/16
