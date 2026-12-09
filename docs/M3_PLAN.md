@@ -38,10 +38,11 @@ M3 checks **orchestration**: weight placement, the layer sequence, state, KV, th
 ## Open questions (resolve by reading, before writing the shim)
 
 - Which of upstream's decode kernels need upstream-only repacks at load (S8_K experts? rotated HC?). Read `core/` weight load for the q4_lite geometry.
-- The expert-cache policy upstream uses for Q6 on 16 GB cards (`--expert-cache auto`). M3 may simply place all experts of a layer's stage on its card if they fit: Q6 experts are 26.4 GB in total, so they **don't** fit on 2 × 16 GB next to everything else. M3 needs a cache or host-resident experts with a per-token gather. Measure the hit rate upstream gets (E0xx) before choosing.
+- **Expert placement: answered from B2's engine log.** Upstream fills a static VRAM expert cache from `expert-profile-40x256.bin`: 5230 of the 10240 experts (51%), 12.57 GiB. It reports a **98.0–100.0% hit rate** on every B2 case, including 252K prefill and code/json decode. M3 does the same: load the profile, place the top experts per card for its layer range, and fall back to host-resident experts for the 0–2% of misses. The miss path is CPU (M4/M7) or a host-to-device gather; upstream's policy is to be read in `core/` before choosing. A dynamic cache is not needed for Q6.
+- **Load-time repacks** (`STRATA_Q6_PACKED`, `STRATA_Q8_SM60`, `STRATA_HC_Q8`, `STRATA_KV_ROT` Hadamard) are opt-in env switches, and `core/nv_defaults.cpp` does not enable them for Pascal. The default path reads the GGUF layouts, so the shim can call upstream kernels on unmodified GGUF weights.
 - The KV layout for the 10 QSA layers (int8 KV, `--kv-resident 32768`).
 
 ## Before M3 starts
 
-- Close M1: sweep 2 (E022–E024: `--prefill-pipe 1`, `STRATA_DENSE_F32`, `STRATA_SPLIT_OVERLAP`).
+- ~~Close M1: sweep 2~~ done (E022–E024, all null).
 - Build upstream with `-DSTRATA_BUILD_TESTS=ON` in a separate build directory and run `fused_gr_bench` (cold sets) on our shapes: an honest head-to-head for E021.

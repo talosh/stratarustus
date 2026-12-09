@@ -1,0 +1,23 @@
+{
+ "argv": [
+  "bench/ref/run.py",
+  "--config",
+  "bench/runs/m1-e022-20261209/configs/densef32.json",
+  "--suite",
+  "suite",
+  "--cases",
+  "prefill2k$|prefill8k|prefill32k|decode512@8k",
+  "--reps",
+  "1",
+  "--out",
+  "bench/runs/m1-e022-20261209/densef32-b2"
+ ],
+ "config": "/mnt/StorageMedia/dev/stratarustus/bench/runs/m1-e022-20261209/densef32-b2/config.json",
+ "exe": "/mnt/StorageMedia/dev/stratarustus/upstream/build/gguf/strata",
+ "suite": "suite",
+ "reps": 1,
+ "started": 1796842833.4856737,
+ "upstream": "v0.2.29-dirty",
+ "load_s": 36.0,
+ "ended": 1796842944.7265887
+}

@@ -1,6 +1,6 @@
 # STATUS — 2026-12-09
 
-**Milestone:** M0 done (first target Q6, owner decision). M1 (reference-engine flag A/B) and M2 (Rust workspace) in progress.
+**Milestone:** M0 done (first target Q6, owner decision). M1 done (B2 ≈ B1). M2 (Rust workspace) in progress, M5 started, M3 planned (`docs/M3_PLAN.md`).
 
 ## Done
 - Repo set up: rules (AGENTS.md), spec (docs/BRIEF.md with amendments A1–A3), plan (ROADMAP.md), and the doc set.
@@ -18,7 +18,7 @@
 - Decode anatomy (E010): the cards run one after the other; host overhead is negligible; dense small ops dominate. Q8 is about as fast as Q6 because the engine re-quantises Q8's BF16 dense weights to Q8_0 (E011). Dense prefill GEMMs: an SGEMM route is 1.1–1.7x faster at some chunk sizes, worth ~5–10% of prefill (E012).
 
 ## In progress
-- M1: flag sweeps done (E013, E016–E019). Adopted: `--spec 4 --spec-min-p 0.5` (+3.4% decode), `STRATA_SPLIT_MTP_BATCH=1` (+2.3% prefill). Rejected: CPU prefill share (no gain, so bit-exact mode is free), `--pipeline-windows 0` (−10%), layer splits other than K=21 (±1%). B2 measured: ≈ B1 (decode +1.0%, prefill −0.9%, within cross-session drift). The upstream flag space is exhausted; gains must come from our kernels. The sm_61 table re-tune moves to M5.
+- **M1 done:** every flag in the audit table measured (E013, E016–E019, E022–E024; the last three are null). Adopted: `--spec 4 --spec-min-p 0.5` (+3.4% decode), `STRATA_SPLIT_MTP_BATCH=1` (+2.3% prefill). Rejected: CPU prefill share (no gain, so bit-exact mode is free), `--pipeline-windows 0` (−10%), layer splits other than K=21 (±1%). B2 measured: ≈ B1 (decode +1.0%, prefill −0.9%, within cross-session drift). The upstream flag space is exhausted; gains must come from our kernels. The sm_61 table re-tune moves to M5.
 - M5 started: fused GatedResidual kernel, split-K, correct on real Q6 weights, 46 µs at T=3 vs ~100 µs upstream (E020, E021). GGUF norms store γ = 1 + w (converter folds the +1): every engine norm multiplies by the GGUF weight.
 - M3 prep: `docs/QWEN4_MATH.md` has the GDN decode spec (V heads tiled; `ssm_a` = −exp(A_log); output gate is sigmoid). Upstream `tests/q4lite/q4_attn_ref.py` is our L0 oracle for GDN and QSA. New `strata-wm tensor-stats`.
 - M2: Cargo workspace (`crates/wm-core`, `crates/strata-wm`). Built with `target-cpu=westmere`; `tools/check_isa.sh` finds 0 AVX instructions.
