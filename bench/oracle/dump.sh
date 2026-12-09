@@ -28,6 +28,7 @@ echo "tokens: $(tr ',' '\n' < $O/tokens.txt | wc -l)"
 # deterministic settings (CORRECTNESS.md)
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 [ -n "${NODET:-}" ] || export STRATA_IQ_MT_MIN=1 STRATA_PREFILL_CPU_SHARE=0 STRATA_ROUTE_TAIL_SKIP=0   # NODET=1: default (fast) settings
+for v in ${DET_DROP:-}; do unset "$v"; done   # DET_DROP="VAR ...": leave these at their defaults (bisection)
 # the native q4lite path ignores --dump-layers/--dump-logits (needs --spec and the token graph): use the verifier's taps
 export STRATA_TAP_FILE=$PWD/$O/taps.bin STRATA_TAP_LAYERS=${TAP_LAYERS:-$(seq -s, 0 38)} STRATA_LOGITS_DUMP=$PWD/$O/logits.bin
 CUDA_VISIBLE_DEVICES=$GPU "$EXE" "${ARGS[@]}" --tokens-file $O/tokens.txt --max-new $NEW --greedy --prefill 512 \

@@ -19,6 +19,7 @@ The default mode must never lower quality. There are three modes:
   - deterministic vs deterministic, same GPU: bit-identical;
   - GPU 1 vs GPU 0: bit-identical;
   - deterministic vs default fast settings: same tokens, but hidden-state drift grows to relative L2 0.06 at layer 10 and 0.25–0.29 from layer 20 on (cosine ≥ 0.957).
+  - The drift comes entirely from `STRATA_PREFILL_CPU_SHARE` (prompt experts computed on the CPU with different numerics). The other two settings change nothing on this prompt. With the CPU share off, the GPU path is bit-reproducible.
 - **What that means for the thresholds.** The reference engine's own fast mode is far outside the provisional L1/L2 thresholds below, while still emitting the same tokens. So L1/L2 compare against the **deterministic** oracle only, and our engine's fast mode is judged at L3/L4.
 
 ## Deterministic mode (oracle runs)
