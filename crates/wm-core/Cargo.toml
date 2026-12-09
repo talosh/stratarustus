@@ -1,0 +1,10 @@
+[package]
+name = "wm-core"
+version = "0.1.0"
+description = "Model metadata and weight-file readers (GGUF; .strata later) for stratarustus"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memmap2.workspace = true
+serde.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "strata-wm"
+version = "0.1.0"
+description = "stratarustus CLI: doctor, inspect-model, bench"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wm-core = { path = "../wm-core" }
+serde_json.workspace = true

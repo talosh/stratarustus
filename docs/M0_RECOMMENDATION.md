@@ -38,4 +38,4 @@ Evidence: HARDWARE.md, BENCHMARKS.md B1, EXPERIMENTS.md E009–E012, docs/UPSTRE
 - Q8 follows with the same code: it differs only in the expert format (Q8_0) and needs a slightly smaller expert cache. Whether to keep its dense weights in BF16 is a later quality/speed choice.
 - Ultra is a separate project: a new `.strata` format loader, S-codec kernels and a CPU spill path. Revisit after Q6/Q8 decode works.
 
-Decision needed: **first target** (Q6 recommended).
+**Owner decision (2026-12-09): Q6 first.**

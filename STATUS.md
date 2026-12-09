@@ -1,6 +1,6 @@
 # STATUS — 2026-12-09
 
-**Milestone:** M0 (audit, measurements, baselines). M0.1, M0.2 and M0.5 done; M0.3 and M0.4 partly done; M0.6 next.
+**Milestone:** M0 done (first target Q6, owner decision). M1 (reference-engine flag A/B) and M2 (Rust workspace) in progress.
 
 ## Done
 - Repo set up: rules (AGENTS.md), spec (docs/BRIEF.md with amendments A1–A3), plan (ROADMAP.md), and the doc set.
@@ -18,7 +18,11 @@
 - Decode anatomy (E010): the cards run one after the other; host overhead is negligible; dense small ops dominate. Q8 is about as fast as Q6 because the engine re-quantises Q8's BF16 dense weights to Q8_0 (E011). Dense prefill GEMMs: an SGEMM route is 1.1–1.7x faster at some chunk sizes, worth ~5–10% of prefill (E012).
 
 ## In progress
-- M0.6: recommendation to the owner (first target, ranked opportunities).
+- M1: `bench/m1/arms.sh` runs interleaved A/B blocks on the reference engine. E013 (`--spec 4 --spec-min-p 0.5`) is running.
+- M2: Cargo workspace (`crates/wm-core`, `crates/strata-wm`). Built with `target-cpu=westmere`; `tools/check_isa.sh` finds 0 AVX instructions.
+  - `strata-wm inspect-model` reads the Q6 and Q8 GGUFs in ~0.1 s (mmap); all 1021 tensors' shapes and sizes match `tools/gguf_inventory.py`.
+  - `strata-wm doctor` reports CPU flags and GPUs.
+  - Left for M2: the `.strata` reader (Ultra), `wm-cuda` FFI crate, `wm-cpu`, and the oracle dump/compare.
 
 ## Next actions (M0, in order)
 2. M0.4: GGUF part **done** (docs/MODELS.md). Q8 shard 2 is identical to the Q6 shard 2, so no download is needed. Left: the Ultra.strata inventory (needs the format reader from M0.3), and checksums of the local files.
@@ -32,7 +36,7 @@
 - **`src/tp/`** is NCCL/MPI tensor parallel; **`src/mgpu/`** has a PCIe link probe, a transport choice and a topology tool. Check whether q4lite can use either. That could test H2 in C++ before any Rust work, and `mgpu/probe` may cover part of M0.2.
 
 ## Open owner decisions
-- **First target:** Q6, Q8 or Ultra. Recommendation: Q6 (docs/M0_RECOMMENDATION.md). Asked 2026-12-09.
+- ~~First target~~ **Decided 2026-12-09 by the owner: Q6 (UD-Q6_K_XL) on two cards first**, then Q8 on the same code, Ultra later (docs/M0_RECOMMENDATION.md).
 
 
 ## Blockers

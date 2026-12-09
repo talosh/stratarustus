@@ -1,0 +1,3 @@
+# Westmere (X5680): SSE4.2, no AVX. Every binary must run on it (AGENTS.md); tools/check_isa.sh verifies with objdump.
+[build]
+rustflags = ["-C", "target-cpu=westmere"]
