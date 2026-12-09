@@ -7,4 +7,5 @@ license.workspace = true
 
 [dependencies]
 wm-core = { path = "../wm-core" }
+wm-ref = { path = "../wm-ref" }
 serde_json.workspace = true

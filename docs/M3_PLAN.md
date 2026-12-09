@@ -29,6 +29,8 @@ M3 checks **orchestration**: weight placement, the layer sequence, state, KV, th
 
 ## Order of work
 
+0. **Done (E026): CPU reference forward** (`crates/wm-ref`, `strata-wm ref-forward`). Written only from QWEN4_MATH.md; argmax-equal with the oracle on every position. Every GPU path is checked against it layer by layer, without the drift that makes oracle-only comparisons hard to read: same inputs per layer, so differences are local.
+
 1. **Single card, single token, no MTP, greedy, short prompt** (prompt processed token by token at T=1). The layers that don't fit on one P5000 go to the second card with a host-staged hand-off (never peer access, HARDWARE.md), at upstream's split K=21.
 2. **L1**: per-layer hidden states vs the STAP oracle dump in deterministic mode (`bench/oracle/dump.sh`, `strata-wm oracle-compare`). Tolerances are in CORRECTNESS.md.
 3. **L2**: logits and greedy tokens for 256 generated tokens on the fixed prompt set.

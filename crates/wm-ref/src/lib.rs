@@ -1,0 +1,689 @@
+//! wm-ref: a plain CPU reference forward pass of Qwen4 (`qwen4exp`) on the GGUF, one token at a time.
+//!
+//! Purpose (docs/M3_PLAN.md): check our reading of the model (docs/QWEN4_MATH.md) end to end against the reference
+//! engine's oracle dumps before any GPU orchestration. Then it is the L1 reference for every engine path. It is
+//! written for clarity, not speed: f32 activations, f64 dot products, weights dequantised row by row (scalar
+//! `wm_cpu::dequant`), row-parallel matvecs on std threads.
+//!
+//! Limits: QSA attention without the indexer, which is exact while a query sees ≤ 2048 + 3 tokens (the indexer then
+//! selects every visible token, QWEN4_MATH.md). Text positions only (M-RoPE reduces to plain partial RoPE).
+use std::thread;
+use wm_core::gguf::{GgufFile, Value};
+use wm_cpu::dequant::{dequant_row, row_bytes};
+
+pub const D: usize = 2048;
+pub const HC: usize = 4;
+pub const H: usize = HC * D;
+const EPS: f32 = 1e-6;
+
+// ---------------------------------------------------------------------------------------------------------------
+// tensors and matvec
+
+/// A 2D view [rows][k] of a GGUF tensor (or one expert of a 3D one).
+#[derive(Clone, Copy)]
+pub struct Mat<'a> {
+    pub data: &'a [u8],
+    pub ty: u32,
+    pub k: usize,
+    pub rows: usize,
+}
+
+impl<'a> Mat<'a> {
+    fn row(&self, r: usize) -> &'a [u8] {
+        let rb = row_bytes(self.ty, self.k);
+        &self.data[r * rb..(r + 1) * rb]
+    }
+    /// Expert e of a 3D tensor [k, rows, n_exp] stored as `self` with rows = rows * n_exp.
+    fn expert(&self, e: usize, rows: usize) -> Mat<'a> {
+        let rb = row_bytes(self.ty, self.k);
+        Mat { data: &self.data[e * rows * rb..(e + 1) * rows * rb], ty: self.ty, k: self.k, rows }
+    }
+    /// Row r dequantised.
+    pub fn row_f32(&self, r: usize) -> Vec<f32> {
+        let mut v = vec![0f32; self.k];
+        dequant_row(self.ty, self.row(r), &mut v);
+        v
+    }
+}
+
+fn threads() -> usize {
+    std::env::var("WM_REF_THREADS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| thread::available_parallelism().map(|n| n.get()).unwrap_or(4))
+}
+
+/// y = W x, f64 accumulation per row.
+pub fn matvec(w: &Mat, x: &[f32]) -> Vec<f32> {
+    assert_eq!(x.len(), w.k);
+    let mut y = vec![0f32; w.rows];
+    let work = w.rows * w.k;
+    let nt = if work < (1 << 20) { 1 } else { threads().min(w.rows) };
+    let chunk = w.rows.div_ceil(nt);
+    thread::scope(|s| {
+        for (ci, out) in y.chunks_mut(chunk).enumerate() {
+            s.spawn(move || {
+                let mut buf = vec![0f32; w.k];
+                for (i, o) in out.iter_mut().enumerate() {
+                    dequant_row(w.ty, w.row(ci * chunk + i), &mut buf);
+                    *o = buf.iter().zip(x).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() as f32;
+                }
+            });
+        }
+    });
+    y
+}
+
+fn sigmoid(v: f32) -> f32 {
+    1.0 / (1.0 + (-v).exp())
+}
+fn silu(v: f32) -> f32 {
+    v * sigmoid(v)
+}
+fn softplus(v: f32) -> f32 {
+    if v > 20.0 { v } else { v.exp().ln_1p() }
+}
+
+/// RMS-normalise `x` in groups of `g`, times gamma (GGUF norms store gamma = 1 + w, QWEN4_MATH.md).
+fn rms_grouped(x: &[f32], gamma: &[f32], g: usize) -> Vec<f32> {
+    let mut out = vec![0f32; x.len()];
+    for (gi, (xs, os)) in x.chunks(g).zip(out.chunks_mut(g)).enumerate() {
+        let ms = xs.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / g as f64;
+        let r = (1.0 / (ms + EPS as f64).sqrt()) as f32;
+        for i in 0..g {
+            os[i] = xs[i] * r * gamma[(gi * g + i) % gamma.len()];
+        }
+    }
+    out
+}
+
+fn l2norm(x: &mut [f32]) {
+    let s = x.iter().map(|&v| v as f64 * v as f64).sum::<f64>();
+    let r = (1.0 / (s + 1e-6).sqrt()) as f32;
+    x.iter_mut().for_each(|v| *v *= r);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// weights
+
+pub struct GatedResidual<'a> {
+    pub norm: Vec<f32>,
+    pub down: Mat<'a>,
+    pub up: Mat<'a>,
+    pub inject: Option<Mat<'a>>,
+}
+
+enum Mixer<'a> {
+    Gdn {
+        qkv: Mat<'a>,
+        z: Mat<'a>,
+        beta: Mat<'a>,
+        alpha: Mat<'a>,
+        conv: Vec<f32>, // [8192][4]
+        a: Vec<f32>,    // -exp(A_log), [32]
+        dt_bias: Vec<f32>,
+        norm: Vec<f32>, // [128], plain w * x̂ (not folded)
+        out: Mat<'a>,
+    },
+    Attn {
+        q: Mat<'a>, // 16 heads x [q 256 | gate 256]
+        k: Mat<'a>,
+        v: Mat<'a>,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+        out: Mat<'a>,
+    },
+}
+
+struct Ple<'a> {
+    key: Mat<'a>,
+    value: Mat<'a>,
+    norm_key: Vec<f32>,
+    norm_query: Vec<f32>,
+    norm_conv: Vec<f32>,
+    conv: Vec<f32>, // [8192][4], dilation = ngram_size
+    table: Mat<'a>, // per_layer_token_embd: [n_rows][128] Q8_0
+    multipliers: Vec<i64>,
+    head_sizes: Vec<i64>,
+    head_offsets: Vec<i64>,
+    heads_per_ngram: usize,
+    ngram: usize,
+    eos: i64,
+}
+
+struct Layer<'a> {
+    attn_hc: GatedResidual<'a>,
+    ffn_hc: GatedResidual<'a>,
+    mixer: Mixer<'a>,
+    router: Mat<'a>,
+    gate_exps: Mat<'a>,
+    up_exps: Mat<'a>,
+    down_exps: Mat<'a>,
+    shexp_gate_inp: Vec<f32>,
+    shexp_gate: Mat<'a>,
+    shexp_up: Mat<'a>,
+    shexp_down: Mat<'a>,
+    ple: Option<Ple<'a>>,
+}
+
+pub struct Model<'a> {
+    layers: Vec<Layer<'a>>,
+    embd: Mat<'a>,
+    out_hc: GatedResidual<'a>,
+    head: Mat<'a>,
+    n_expert: usize,
+    n_used: usize,
+    ff: usize,
+    rope_dims: usize,
+    rope_base: f32,
+    pub n_vocab: usize,
+}
+
+fn find<'a>(files: &'a [GgufFile], name: &str) -> Result<(&'a GgufFile, &'a wm_core::gguf::TensorInfo), String> {
+    files
+        .iter()
+        .find_map(|f| f.tensor(name).map(|t| (f, t)))
+        .ok_or_else(|| format!("missing tensor {name}"))
+}
+fn mat<'a>(files: &'a [GgufFile], name: &str) -> Result<Mat<'a>, String> {
+    let (f, t) = find(files, name)?;
+    let k = t.dims[0] as usize;
+    let rows = t.dims[1..].iter().product::<u64>() as usize;
+    Ok(Mat { data: f.tensor_data(t), ty: t.type_id, k, rows })
+}
+fn vecf<'a>(files: &'a [GgufFile], name: &str) -> Result<Vec<f32>, String> {
+    let m = mat(files, name)?;
+    let n = m.k * m.rows;
+    let mut v = vec![0f32; n];
+    dequant_row(m.ty, m.data, &mut v);
+    Ok(v)
+}
+fn meta<'a>(files: &'a [GgufFile], k: &str) -> Result<&'a Value, String> {
+    files.iter().find_map(|f| f.metadata.get(k)).ok_or_else(|| format!("missing metadata {k}"))
+}
+fn meta_u(files: &[GgufFile], k: &str) -> Result<usize, String> {
+    meta(files, k)?.as_u64().map(|v| v as usize).ok_or_else(|| format!("{k}: not an integer"))
+}
+fn meta_ints(files: &[GgufFile], k: &str) -> Result<Vec<i64>, String> {
+    match meta(files, k)? {
+        Value::Array(a) => a.iter().map(|v| v.as_u64().map(|x| x as i64).ok_or_else(|| format!("{k}: not ints"))).collect(),
+        _ => Err(format!("{k}: not an array")),
+    }
+}
+
+fn gr<'a>(files: &'a [GgufFile], p: &str, inject: bool) -> Result<GatedResidual<'a>, String> {
+    Ok(GatedResidual {
+        norm: vecf(files, &format!("{p}_norm.weight"))?,
+        down: mat(files, &format!("{p}_down.weight"))?,
+        up: mat(files, &format!("{p}_up.weight"))?,
+        inject: if inject { Some(mat(files, &format!("{p}_inject.weight"))?) } else { None },
+    })
+}
+
+impl<'a> Model<'a> {
+    /// `files`: the trunk GGUF plus the PLE shard (any order).
+    pub fn load(files: &'a [GgufFile]) -> Result<Self, String> {
+        let n_layer = meta_u(files, "qwen4exp.block_count")?;
+        let recurrent = match meta(files, "qwen4exp.attention.recurrent_layers")? {
+            Value::Array(a) => a.iter().map(|v| matches!(v, Value::Bool(true))).collect::<Vec<_>>(),
+            _ => return Err("recurrent_layers".into()),
+        };
+        let ple_layers = meta_ints(files, "qwen4exp.ple.layers")?;
+        let mut layers = vec![];
+        for l in 0..n_layer {
+            let b = |s: &str| format!("blk.{l}.{s}");
+            let mixer = if recurrent[l] {
+                Mixer::Gdn {
+                    qkv: mat(files, &b("attn_qkv.weight"))?,
+                    z: mat(files, &b("attn_gate.weight"))?,
+                    beta: mat(files, &b("ssm_beta.weight"))?,
+                    alpha: mat(files, &b("ssm_alpha.weight"))?,
+                    conv: vecf(files, &b("ssm_conv1d.weight"))?,
+                    a: vecf(files, &b("ssm_a"))?,
+                    dt_bias: vecf(files, &b("ssm_dt.bias"))?,
+                    norm: vecf(files, &b("ssm_norm.weight"))?,
+                    out: mat(files, &b("ssm_out.weight"))?,
+                }
+            } else {
+                Mixer::Attn {
+                    q: mat(files, &b("attn_q.weight"))?,
+                    k: mat(files, &b("attn_k.weight"))?,
+                    v: mat(files, &b("attn_v.weight"))?,
+                    q_norm: vecf(files, &b("attn_q_norm.weight"))?,
+                    k_norm: vecf(files, &b("attn_k_norm.weight"))?,
+                    out: mat(files, &b("attn_output.weight"))?,
+                }
+            };
+            let ple = if ple_layers.contains(&(l as i64)) {
+                Some(Ple {
+                    key: mat(files, &b("ple_key.weight"))?,
+                    value: mat(files, &b("ple_value.weight"))?,
+                    norm_key: vecf(files, &b("ple_norm_key.weight"))?,
+                    norm_query: vecf(files, &b("ple_norm_query.weight"))?,
+                    norm_conv: vecf(files, &b("ple_norm_conv.weight"))?,
+                    conv: vecf(files, &b("ple_conv1d.weight"))?,
+                    table: mat(files, "per_layer_token_embd.weight")?,
+                    multipliers: meta_ints(files, "qwen4exp.ple.layer_multipliers")?,
+                    head_sizes: meta_ints(files, "qwen4exp.ple.head_vocab_sizes")?,
+                    head_offsets: meta_ints(files, "qwen4exp.ple.head_offsets")?,
+                    heads_per_ngram: meta_u(files, "qwen4exp.ple.heads_per_ngram")?,
+                    ngram: meta_u(files, "qwen4exp.ple.ngram_size")?,
+                    eos: meta_u(files, "qwen4exp.ple.eos_token_id")? as i64,
+                })
+            } else {
+                None
+            };
+            layers.push(Layer {
+                attn_hc: gr(files, &b("hc_attn"), true)?,
+                ffn_hc: gr(files, &b("hc_ffn"), true)?,
+                mixer,
+                router: mat(files, &b("ffn_gate_inp.weight"))?,
+                gate_exps: mat(files, &b("ffn_gate_exps.weight"))?,
+                up_exps: mat(files, &b("ffn_up_exps.weight"))?,
+                down_exps: mat(files, &b("ffn_down_exps.weight"))?,
+                shexp_gate_inp: vecf(files, &b("ffn_gate_inp_shexp.weight"))?,
+                shexp_gate: mat(files, &b("ffn_gate_shexp.weight"))?,
+                shexp_up: mat(files, &b("ffn_up_shexp.weight"))?,
+                shexp_down: mat(files, &b("ffn_down_shexp.weight"))?,
+                ple,
+            });
+        }
+        let head = mat(files, "output.weight")?;
+        Ok(Model {
+            layers,
+            embd: mat(files, "token_embd.weight")?,
+            out_hc: gr(files, "output_hc", false)?,
+            n_vocab: head.rows,
+            head,
+            n_expert: meta_u(files, "qwen4exp.expert_count")?,
+            n_used: meta_u(files, "qwen4exp.expert_used_count")?,
+            ff: meta_u(files, "qwen4exp.expert_feed_forward_length")?,
+            rope_dims: meta_u(files, "qwen4exp.rope.dimension_count")?,
+            rope_base: match meta(files, "qwen4exp.rope.freq_base")? {
+                Value::F32(v) => *v,
+                v => v.as_f64().ok_or("rope.freq_base")? as f32,
+            },
+        })
+    }
+
+    pub fn n_layers(&self) -> usize {
+        self.layers.len()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// state
+
+enum MixState {
+    Gdn { conv: Vec<[f32; H]>, s: Vec<f32> }, // conv: last 3 qkv inputs (8192 = conv_dim, same as H); s: [32][128 k][128 v]
+    Attn { k: Vec<f32>, v: Vec<f32> },       // [pos][2 heads][256]
+}
+
+pub struct State {
+    mix: Vec<MixState>,
+    tokens: Vec<i64>,
+    ple_conv: Vec<Vec<f32>>, // last (kernel - 1) * dilation inputs of the PLE conv
+    pub pos: usize,
+}
+
+impl State {
+    pub fn new(m: &Model) -> Self {
+        State {
+            mix: m
+                .layers
+                .iter()
+                .map(|l| match l.mixer {
+                    Mixer::Gdn { .. } => MixState::Gdn { conv: vec![[0f32; H]; 3], s: vec![0f32; 32 * 128 * 128] },
+                    Mixer::Attn { .. } => MixState::Attn { k: vec![], v: vec![] },
+                })
+                .collect(),
+            tokens: vec![],
+            ple_conv: vec![],
+            pos: 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// blocks
+
+/// GatedResidual (QWEN4_MATH.md): (x [D], inj [HC] if the block has an inject projection).
+pub fn gated_residual(g: &GatedResidual, h: &[f32]) -> (Vec<f32>, Option<Vec<f32>>) {
+    let n = rms_grouped(h, &g.norm, D);
+    let t: Vec<f32> = matvec(&g.down, &n).iter().map(|&v| silu(v / HC as f32)).collect();
+    let gate: Vec<f32> = matvec(&g.up, &t).iter().map(|&v| sigmoid(v)).collect();
+    let mut x = vec![0f32; D];
+    for d in 0..D {
+        let mut acc = 0f64;
+        for s in 0..HC {
+            acc += gate[s * D + d] as f64 * n[s * D + d] as f64;
+        }
+        x[d] = (acc / HC as f64) as f32;
+    }
+    let inj = g.inject.as_ref().map(|w| matvec(w, &n).iter().map(|&v| 2.0 * sigmoid(v / HC as f32)).collect());
+    (x, inj)
+}
+
+fn gdn(m: &Mixer, st: &mut MixState, x: &[f32]) -> Vec<f32> {
+    let (Mixer::Gdn { qkv, z, beta, alpha, conv, a, dt_bias, norm, out }, MixState::Gdn { conv: cs, s }) = (m, st) else {
+        unreachable!()
+    };
+    let (nk, nv, dk, dv) = (16usize, 32usize, 128usize, 128usize);
+    let raw = matvec(qkv, x);
+    let zv = matvec(z, x);
+    let bv = matvec(beta, x);
+    let av = matvec(alpha, x);
+    // causal depthwise conv, kernel 4: window [cs[0], cs[1], cs[2], raw], tap j weights x[t - 3 + j]
+    let mut c = vec![0f32; H];
+    for ch in 0..H {
+        let w = &conv[ch * 4..ch * 4 + 4];
+        let v = w[0] * cs[0][ch] + w[1] * cs[1][ch] + w[2] * cs[2][ch] + w[3] * raw[ch];
+        c[ch] = silu(v);
+    }
+    cs.remove(0);
+    let mut last = [0f32; H];
+    last.copy_from_slice(&raw);
+    cs.push(last);
+    let (qs, rest) = c.split_at_mut(nk * dk);
+    let (ks, vs) = rest.split_at_mut(nk * dk);
+    let qscale = 1.0 / (dk as f32).sqrt();
+    for hq in 0..nk {
+        l2norm(&mut qs[hq * dk..(hq + 1) * dk]);
+        qs[hq * dk..(hq + 1) * dk].iter_mut().for_each(|v| *v *= qscale);
+        l2norm(&mut ks[hq * dk..(hq + 1) * dk]);
+    }
+    let mut o = vec![0f32; nv * dv];
+    for j in 0..nv {
+        let kh = j % nk; // V heads are tiled on the GGUF (QWEN4_MATH.md GDN head mapping)
+        let (q, k, v) = (&qs[kh * dk..(kh + 1) * dk], &ks[kh * dk..(kh + 1) * dk], &vs[j * dv..(j + 1) * dv]);
+        let b = sigmoid(bv[j]);
+        let g = a[j] * softplus(av[j] + dt_bias[j]);
+        let decay = g.exp();
+        let sj = &mut s[j * dk * dv..(j + 1) * dk * dv];
+        sj.iter_mut().for_each(|e| *e *= decay);
+        let mut kv = vec![0f64; dv];
+        for kk in 0..dk {
+            for vv in 0..dv {
+                kv[vv] += sj[kk * dv + vv] as f64 * k[kk] as f64;
+            }
+        }
+        let delta: Vec<f32> = (0..dv).map(|vv| (v[vv] - kv[vv] as f32) * b).collect();
+        for kk in 0..dk {
+            for vv in 0..dv {
+                sj[kk * dv + vv] += k[kk] * delta[vv];
+            }
+        }
+        let oj = &mut o[j * dv..(j + 1) * dv];
+        for vv in 0..dv {
+            let mut acc = 0f64;
+            for kk in 0..dk {
+                acc += sj[kk * dv + vv] as f64 * q[kk] as f64;
+            }
+            oj[vv] = acc as f32;
+        }
+        // gated RMSNorm: w * x̂ * sigmoid(z) (output_gate_type sigmoid, QWEN4_MATH.md)
+        let ms = oj.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / dv as f64;
+        let r = (1.0 / (ms + EPS as f64).sqrt()) as f32;
+        for vv in 0..dv {
+            oj[vv] = oj[vv] * r * norm[vv] * sigmoid(zv[j * dv + vv]);
+        }
+    }
+    matvec(out, &o)
+}
+
+fn rope(x: &mut [f32], pos: usize, dims: usize, base: f32) {
+    let half = dims / 2;
+    for i in 0..half {
+        let freq = (base as f64).powf(-2.0 * i as f64 / dims as f64);
+        let ang = pos as f64 * freq;
+        let (s, c) = (ang.sin() as f32, ang.cos() as f32);
+        let (a, b) = (x[i], x[i + half]);
+        x[i] = a * c - b * s;
+        x[i + half] = b * c + a * s;
+    }
+}
+
+fn attn(m: &Model, mx: &Mixer, st: &mut MixState, x: &[f32], pos: usize) -> Vec<f32> {
+    let (Mixer::Attn { q, k, v, q_norm, k_norm, out }, MixState::Attn { k: kc, v: vc }) = (mx, st) else {
+        unreachable!()
+    };
+    let (nh, nkv, hd) = (16usize, 2usize, 256usize);
+    assert!(pos < 2048, "wm-ref attention has no QSA indexer: exact only up to 2048 tokens");
+    let qg = matvec(q, x);
+    let mut kk = matvec(k, x);
+    let vv = matvec(v, x);
+    let mut qs = vec![0f32; nh * hd];
+    let mut gate = vec![0f32; nh * hd];
+    for h in 0..nh {
+        qs[h * hd..(h + 1) * hd].copy_from_slice(&qg[h * 2 * hd..h * 2 * hd + hd]);
+        gate[h * hd..(h + 1) * hd].copy_from_slice(&qg[h * 2 * hd + hd..(h + 1) * 2 * hd]);
+        let n = rms_grouped(&qs[h * hd..(h + 1) * hd], q_norm, hd);
+        qs[h * hd..(h + 1) * hd].copy_from_slice(&n);
+        rope(&mut qs[h * hd..(h + 1) * hd], pos, m.rope_dims, m.rope_base);
+    }
+    for h in 0..nkv {
+        let n = rms_grouped(&kk[h * hd..(h + 1) * hd], k_norm, hd);
+        kk[h * hd..(h + 1) * hd].copy_from_slice(&n);
+        rope(&mut kk[h * hd..(h + 1) * hd], pos, m.rope_dims, m.rope_base);
+    }
+    kc.extend_from_slice(&kk);
+    vc.extend_from_slice(&vv);
+    let n_ctx = pos + 1;
+    let scale = 1.0 / (hd as f64).sqrt();
+    let mut o = vec![0f32; nh * hd];
+    for h in 0..nh {
+        let g = h / (nh / nkv);
+        let qh = &qs[h * hd..(h + 1) * hd];
+        let sc: Vec<f64> = (0..n_ctx)
+            .map(|p| {
+                let kp = &kc[(p * nkv + g) * hd..(p * nkv + g + 1) * hd];
+                qh.iter().zip(kp).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() * scale
+            })
+            .collect();
+        let mx = sc.iter().cloned().fold(f64::MIN, f64::max);
+        let e: Vec<f64> = sc.iter().map(|&s| (s - mx).exp()).collect();
+        let z: f64 = e.iter().sum();
+        for d in 0..hd {
+            let mut acc = 0f64;
+            for p in 0..n_ctx {
+                acc += e[p] * vc[(p * nkv + g) * hd + d] as f64;
+            }
+            o[h * hd + d] = (acc / z) as f32 * sigmoid(gate[h * hd + d]);
+        }
+    }
+    matvec(out, &o)
+}
+
+fn moe(m: &Model, l: &Layer, x: &[f32]) -> (Vec<f32>, Vec<(usize, f32)>) {
+    let logits = matvec(&l.router, x);
+    let mx = logits.iter().cloned().fold(f32::MIN, f32::max);
+    let e: Vec<f64> = logits.iter().map(|&v| ((v - mx) as f64).exp()).collect();
+    let z: f64 = e.iter().sum();
+    let mut idx: Vec<usize> = (0..m.n_expert).collect();
+    idx.sort_by(|&a, &b| e[b].partial_cmp(&e[a]).unwrap().then(a.cmp(&b)));
+    let top = &idx[..m.n_used];
+    let tz: f64 = top.iter().map(|&i| e[i] / z).sum();
+    let chosen: Vec<(usize, f32)> = top.iter().map(|&i| (i, (e[i] / z / tz) as f32)).collect();
+    let mut y = vec![0f64; D];
+    for &(ei, w) in &chosen {
+        let g = matvec(&l.gate_exps.expert(ei, m.ff), x);
+        let u = matvec(&l.up_exps.expert(ei, m.ff), x);
+        let a: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
+        let d = matvec(&l.down_exps.expert(ei, D), &a);
+        for i in 0..D {
+            y[i] += w as f64 * d[i] as f64;
+        }
+    }
+    let sg = sigmoid(l.shexp_gate_inp.iter().zip(x).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() as f32);
+    let g = matvec(&l.shexp_gate, x);
+    let u = matvec(&l.shexp_up, x);
+    let a: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
+    let d = matvec(&l.shexp_down, &a);
+    (y.iter().zip(&d).map(|(&r, &s)| r as f32 + sg * s).collect(), chosen)
+}
+
+/// The PLE n-gram ids of the token at `p` (QWEN4_MATH.md, HF `Qwen4ExpTextNGramEmbedding`): table rows, head order.
+fn ple_ids(p: &Ple, tokens: &[i64], pos: usize) -> Vec<usize> {
+    // shift k: the token k back in the same EOS-delimited segment, else EOS
+    let shifted = |k: usize| -> i64 {
+        if pos < k {
+            return p.eos;
+        }
+        if (pos - k..pos).any(|i| tokens[i] == p.eos) {
+            return p.eos;
+        }
+        tokens[pos - k]
+    };
+    let mut ids = vec![];
+    for n in 2..=p.ngram {
+        let mut mixed = shifted(0).wrapping_mul(p.multipliers[0]);
+        for k in 1..n {
+            mixed ^= shifted(k).wrapping_mul(p.multipliers[k]);
+        }
+        for hh in 0..p.heads_per_ngram {
+            let h = (n - 2) * p.heads_per_ngram + hh;
+            ids.push((mixed.rem_euclid(p.head_sizes[h]) + p.head_offsets[h]) as usize);
+        }
+    }
+    ids
+}
+
+fn ple(p: &Ple, st: &mut State, h: &[f32]) -> Vec<f32> {
+    let pos = st.pos;
+    let ids = ple_ids(p, &st.tokens, pos);
+    let dh = p.table.k;
+    let mut emb = Vec::with_capacity(ids.len() * dh);
+    for &r in &ids {
+        emb.extend(p.table.row_f32(r));
+    }
+    let key = rms_grouped(&matvec(&p.key, &emb), &p.norm_key, D);
+    let value = matvec(&p.value, &emb);
+    let query = rms_grouped(h, &p.norm_query, D);
+    let mut gv = vec![0f32; H];
+    for s in 0..HC {
+        let dot = key[s * D..(s + 1) * D].iter().zip(&query[s * D..(s + 1) * D]).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>()
+            / (D as f64).sqrt();
+        let g = (dot.abs().max(1e-6).sqrt() * dot.signum()) as f32;
+        let sg = sigmoid(g);
+        for d in 0..D {
+            gv[s * D + d] = sg * value[d];
+        }
+    }
+    let gvn = rms_grouped(&gv, &p.norm_conv, D);
+    // depthwise causal conv, kernel 4, dilation = ngram: tap j weights x[t - (3 - j) * dil]; state = last 9 inputs
+    let (kern, dil) = (4usize, p.ngram);
+    let need = (kern - 1) * dil;
+    let mut out = gv.clone();
+    for ch in 0..H {
+        let mut acc = 0f32;
+        for j in 0..kern {
+            let back = (kern - 1 - j) * dil;
+            let xv = if back == 0 {
+                gvn[ch]
+            } else if back <= st.ple_conv.len() {
+                st.ple_conv[st.ple_conv.len() - back][ch]
+            } else {
+                0.0
+            };
+            acc += p.conv[ch * kern + j] * xv;
+        }
+        out[ch] += silu(acc);
+    }
+    st.ple_conv.push(gvn);
+    if st.ple_conv.len() > need {
+        st.ple_conv.remove(0);
+    }
+    out
+}
+
+/// What one token's forward produced.
+pub struct Step {
+    /// Per layer: the mean of the 4 streams after the layer (the oracle's tap point).
+    pub taps: Vec<Vec<f32>>,
+    pub logits: Vec<f32>,
+    /// Per layer: the chosen experts and their weights.
+    pub routing: Vec<Vec<(usize, f32)>>,
+}
+
+/// Run one token at position `st.pos` and advance the state.
+pub fn forward(m: &Model, st: &mut State, token: u32) -> Step {
+    st.tokens.push(token as i64);
+    let e = m.embd.row_f32(token as usize);
+    let mut h = vec![0f32; H];
+    for s in 0..HC {
+        h[s * D..(s + 1) * D].copy_from_slice(&e);
+    }
+    let mut taps = vec![];
+    let mut routing = vec![];
+    for (li, l) in m.layers.iter().enumerate() {
+        if let Some(p) = &l.ple {
+            let add = ple(p, st, &h);
+            h.iter_mut().zip(&add).for_each(|(a, b)| *a += b);
+        }
+        let (x, inj) = gated_residual(&l.attn_hc, &h);
+        let o = match l.mixer {
+            Mixer::Gdn { .. } => gdn(&l.mixer, &mut st.mix[li], &x),
+            Mixer::Attn { .. } => attn(m, &l.mixer, &mut st.mix[li], &x, st.pos),
+        };
+        let inj = inj.unwrap();
+        for s in 0..HC {
+            for d in 0..D {
+                h[s * D + d] += o[d] * inj[s];
+            }
+        }
+        let (x, inj) = gated_residual(&l.ffn_hc, &h);
+        let (o, chosen) = moe(m, l, &x);
+        let inj = inj.unwrap();
+        for s in 0..HC {
+            for d in 0..D {
+                h[s * D + d] += o[d] * inj[s];
+            }
+        }
+        taps.push((0..D).map(|d| (0..HC).map(|s| h[s * D + d]).sum::<f32>() / HC as f32).collect());
+        routing.push(chosen);
+    }
+    let (x, _) = gated_residual(&m.out_hc, &h);
+    let logits = matvec(&m.head, &x);
+    st.pos += 1;
+    Step { taps, logits, routing }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rope_rotates_pairs() {
+        let mut x = vec![1.0f32, 0.0, 0.0, 0.0];
+        rope(&mut x, 0, 4, 1e4);
+        assert_eq!(x, vec![1.0, 0.0, 0.0, 0.0]);
+        let mut x = vec![1.0f32, 0.0, 0.0, 0.0];
+        rope(&mut x, 1, 4, 1e4); // i = 0: angle 1 rad on (x[0], x[2])
+        assert!((x[0] - 1f32.cos()).abs() < 1e-6 && (x[2] - 1f32.sin()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ple_shift_respects_eos_segments() {
+        let p = Ple {
+            key: Mat { data: &[], ty: 0, k: 0, rows: 0 },
+            value: Mat { data: &[], ty: 0, k: 0, rows: 0 },
+            norm_key: vec![],
+            norm_query: vec![],
+            norm_conv: vec![],
+            conv: vec![],
+            table: Mat { data: &[], ty: 0, k: 0, rows: 0 },
+            multipliers: vec![3, 5, 7],
+            head_sizes: vec![1_000_003; 2],
+            head_offsets: vec![0, 1_000_003],
+            heads_per_ngram: 1,
+            ngram: 3,
+            eos: 9,
+        };
+        // tokens: 1 2 9 4 -> at pos 3 the 2-gram is (4, eos) since the previous token is EOS; at pos 1 (2, 1)
+        let t = vec![1i64, 2, 9, 4];
+        assert_eq!(ple_ids(&p, &t, 3)[0] as i64, ((4 * 3) ^ (9 * 5)) % 1_000_003);
+        assert_eq!(ple_ids(&p, &t, 1)[0] as i64, ((2 * 3) ^ (1 * 5)) % 1_000_003);
+        // 3-gram at pos 2 (the EOS itself): previous two tokens 2, 1 are in its segment
+        assert_eq!(ple_ids(&p, &t, 2)[1] as i64 - 1_000_003, ((9 * 3) ^ (2 * 5) ^ (1 * 7)) % 1_000_003);
+    }
+}

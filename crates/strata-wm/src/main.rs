@@ -4,8 +4,10 @@ use wm_core::gguf::GgufFile;
 use wm_core::model::{Census, Qwen4Params};
 
 const USAGE: &str = "usage:
-  strata-wm inspect-model [--json] [--tensors] <file.gguf> [more shards...]
+  strata-wm inspect-model [--json] [--tensors] [--meta] <file.gguf> [more shards...]
   strata-wm tensor-stats <file.gguf> <tensor-name>...   (F32 / F16 / BF16 tensors)
+  strata-wm ref-forward <out-dir> (--tokens 1,2,3 | --tokens-file f) <trunk.gguf> <ple-shard.gguf>
+      CPU reference forward (wm-ref), token by token; writes taps.bin + logits.bin in the oracle formats
   strata-wm doctor
   strata-wm oracle-compare <dumpA> <dumpB> [--json]";
 
@@ -16,6 +18,7 @@ fn gb(b: u64) -> String {
 fn inspect(args: &[String]) -> Result<(), String> {
     let json = args.iter().any(|a| a == "--json");
     let list = args.iter().any(|a| a == "--tensors");
+    let meta = args.iter().any(|a| a == "--meta");
     let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     if files.is_empty() {
         return Err(USAGE.into());
@@ -25,6 +28,17 @@ fn inspect(args: &[String]) -> Result<(), String> {
     let mut out_files = vec![];
     for p in files {
         let g = GgufFile::open(p).map_err(|e| format!("{p}: {e}"))?;
+        if meta {
+            for (k, v) in &g.metadata {
+                if k.starts_with("tokenizer.ggml.") && matches!(v, wm_core::gguf::Value::Array(a) if a.len() > 16) {
+                    continue;
+                }
+                let s = serde_json::to_string(v).unwrap_or_default();
+                let s = if s.len() > 200 { format!("{}... ({} chars)", &s[..200], s.len()) } else { s };
+                println!("{k} = {s}");
+            }
+            continue;
+        }
         if params.is_none()
             && g.meta_u64(&format!(
                 "{}.block_count",
@@ -284,11 +298,83 @@ fn f16_to_f32(h: u16) -> f32 {
     if s == 1 { -v } else { v }
 }
 
+fn ref_forward(args: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    let mut toks: Option<String> = None;
+    let mut pos = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tokens" => {
+                toks = args.get(i + 1).cloned();
+                i += 1;
+            }
+            "--tokens-file" => {
+                let f = args.get(i + 1).ok_or(USAGE)?;
+                toks = Some(std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?);
+                i += 1;
+            }
+            a => pos.push(a.to_string()),
+        }
+        i += 1;
+    }
+    let tokens: Vec<u32> = toks
+        .ok_or(USAGE)?
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().map_err(|e| format!("token {s}: {e}")))
+        .collect::<Result<_, _>>()?;
+    let (out, files) = pos.split_first().ok_or(USAGE)?;
+    let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
+    let m = wm_ref::Model::load(&ggufs)?;
+    let mut st = wm_ref::State::new(&m);
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let dir = std::path::Path::new(out);
+    let n_taps = m.n_layers() - 1; // as the oracle: layers 0..n-2 (the last layer's output is the logits)
+    let mut taps = std::io::BufWriter::new(std::fs::File::create(dir.join("taps.bin")).map_err(|e| e.to_string())?);
+    let mut logits = std::io::BufWriter::new(std::fs::File::create(dir.join("logits.bin")).map_err(|e| e.to_string())?);
+    let mut routing = std::io::BufWriter::new(std::fs::File::create(dir.join("routing.txt")).map_err(|e| e.to_string())?);
+    let w32 = |w: &mut dyn Write, v: i32| w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string());
+    w32(&mut taps, 0x50415453)?;
+    w32(&mut taps, 1)?;
+    w32(&mut taps, wm_ref::D as i32)?;
+    w32(&mut taps, n_taps as i32)?;
+    for l in 0..n_taps {
+        w32(&mut taps, l as i32)?;
+    }
+    for (p, &t) in tokens.iter().enumerate() {
+        let t0 = std::time::Instant::now();
+        let s = wm_ref::forward(&m, &mut st, t);
+        w32(&mut taps, p as i32)?;
+        w32(&mut taps, t as i32)?;
+        for l in 0..n_taps {
+            for v in &s.taps[l] {
+                taps.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+            }
+        }
+        for v in [0x53474F4C, 1, m.n_vocab as i32, p as i32] {
+            w32(&mut logits, v)?;
+        }
+        logits.write_all(&(p as i64).to_le_bytes()).map_err(|e| e.to_string())?;
+        for v in &s.logits {
+            logits.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        for (l, r) in s.routing.iter().enumerate() {
+            let e: Vec<String> = r.iter().map(|(e, w)| format!("{e}:{w:.4}")).collect();
+            writeln!(routing, "{p} {l} {}", e.join(" ")).map_err(|e| e.to_string())?;
+        }
+        let am = wm_core::oracle::argmax(&s.logits);
+        eprintln!("pos {p:4} token {t:7} -> argmax {am:7}  {:.2} s", t0.elapsed().as_secs_f64());
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("inspect-model") => inspect(&args[1..]),
         Some("tensor-stats") => tensor_stats(&args[1..]),
+        Some("ref-forward") => ref_forward(&args[1..]),
         Some("doctor") => doctor(),
         Some("oracle-compare") => oracle_compare(&args[1..]),
         _ => Err(USAGE.into()),

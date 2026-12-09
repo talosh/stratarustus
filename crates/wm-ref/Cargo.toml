@@ -1,0 +1,10 @@
+[package]
+name = "wm-ref"
+version = "0.1.0"
+description = "Plain CPU reference forward pass of Qwen4 on the GGUF (L1 reference, docs/M3_PLAN.md)"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wm-core = { path = "../wm-core" }
+wm-cpu = { path = "../wm-cpu" }
