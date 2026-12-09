@@ -120,6 +120,49 @@ fn gated_residual_bandwidth() {
     }
 }
 
+/// As gated_residual_bandwidth, but rotating over 16 weight sets (72 MB, 36x the 2 MB L2): every call reads cold
+/// weights, as one layer's GatedResidual does inside a decode step. Same method as upstream's fused_gr_bench cold sets.
+#[test]
+fn gated_residual_bandwidth_cold() {
+    let Some(dev) = gpu_tests_enabled() else {
+        return;
+    };
+    set_device(dev).unwrap();
+    const SETS: usize = 16;
+    let mut seed = 9u64;
+    let sets: Vec<_> = (0..SETS)
+        .map(|_| {
+            let c = case(&mut seed);
+            (
+                DeviceBuffer::from_slice(&c.norm).unwrap(),
+                DeviceBuffer::from_slice(&c.down).unwrap(),
+                DeviceBuffer::from_slice(&c.up).unwrap(),
+                DeviceBuffer::from_slice(&c.inj).unwrap(),
+                (c.down.len() + c.up.len() + c.inj.len()) as f64,
+            )
+        })
+        .collect();
+    let mut sc = HcScratch::new().unwrap();
+    for t in 1..=4 {
+        let dh = DeviceBuffer::from_slice(&vec![0.5f32; t * hc::H]).unwrap();
+        let mut dx = DeviceBuffer::<f32>::new(t * hc::D).unwrap();
+        let mut k = 0usize;
+        let ms = time_ms(64, || {
+            let (dn, dd, du, di, _) = &sets[k % SETS];
+            k += 1;
+            hc_gated_residual(&dh, dn, dd, du, Some(di), &mut sc, &mut dx, t, 1e-6)
+        })
+        .unwrap();
+        let bytes = sets[0].4;
+        eprintln!(
+            "hc GatedResidual cold T={t}: {:6.1} us for {:.2} MB of weights = {:4.0} GB/s",
+            ms * 1e3,
+            bytes / 1e6,
+            bytes / ms as f64 / 1e6
+        );
+    }
+}
+
 /// L0 on real weights: blk.<L>.hc_attn_* and output_hc_* (no inject) from the GGUF in WM_GGUF, against the reference.
 /// Catches layout and convention errors that synthetic weights share with the reference (e.g. the folded +1 gamma).
 #[test]

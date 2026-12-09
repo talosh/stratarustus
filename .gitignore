@@ -12,3 +12,4 @@
 /bench/hw/build/
 /bench/oracle/out/
 __pycache__/
+/bench/upstream/bin/

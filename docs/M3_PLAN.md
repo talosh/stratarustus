@@ -45,4 +45,4 @@ M3 checks **orchestration**: weight placement, the layer sequence, state, KV, th
 ## Before M3 starts
 
 - ~~Close M1: sweep 2~~ done (E022–E024, all null).
-- Build upstream with `-DSTRATA_BUILD_TESTS=ON` in a separate build directory and run `fused_gr_bench` (cold sets) on our shapes: an honest head-to-head for E021.
+- ~~Upstream test build and GatedResidual head-to-head~~ done: `upstream/build/gguf-tests`, `bench/upstream/build.sh`, E025.
