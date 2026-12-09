@@ -30,7 +30,76 @@ Each row names its run and its config. "Baseline" means the **compatibility-patc
 - **Prompt reading (prefill):** about 930–980 t/s at 32K for Q4–Q8 on 2 cards.
 - **For scale:** the previous model, Qwen3.8-Flash-Next q6-2x, ran at 9.9 t/s.
 
-## Planned (M0.5)
+## Baseline B1 — reference engine, section-20 suite, 2026-12-09
+
+- **Engine.** Repo build of upstream v0.2.29 (`tools/upstream.sh build`), production arguments (`bench/configs/ref-q6-2x.json`, `ref-q8-2x.json`): `--layer-split auto` (K=21), `--spec 3`, `--pipeline-windows 2`, `--kv int8`, prefill chunk 4096.
+- **Method.** `bench/ref/m0-baseline.sh`. 3 repeats per case, in sequence (case order repeated). Default (non-deterministic) settings. One server per arm, warm after the first case. Raw data in `bench/runs/m0-baseline-20261209/`.
+- **Q6 256K case.** In the main run it asked for more than the 262,144-token context and got HTTP 400 (3 failures). It was rerun at 252K with the corrected length.
+- **Columns.** Median (min–max). "Window gap" is the time between streamed chunks; each chunk is one verify window of 1–4 tokens, so it is not a per-token latency. Prompt lengths differ slightly between arms: the chars-per-token ratio for code prompts was corrected between the Q6 and Q8 runs.
+- **Ultra** is not in B1: it runs on the single-GPU `.strata` host (E008, ~2 t/s), so a full suite isn't useful yet.
+
+Summary:
+| | Q6 2x | Q8 2x |
+|---|---|---|
+| decode512 (short prompt) | 58.1 t/s | 56.0 t/s |
+| decode512 at 32K context | 71.0 t/s | 66.1 t/s |
+| code / reason / json (768 tok) | 75.7 / 86.8 / 96.5 t/s | 62.4 / 72.9 / 79.1 t/s |
+| prefill 32K | 966 t/s | 930 t/s |
+| prefill 128K | 894 t/s | 902 t/s |
+| prefill 252K | 794 t/s, TTFT 318 s (2 reps, `q6-2x-252k`) | 781 t/s, TTFT 323 s |
+| TTFT, 70-token prompt | 0.6 s | 0.7 s |
+| load (cold) | 50 s | 262 s |
+| peak VRAM per card | 15.7 / 15.5 GiB | 15.7 / 15.6 GiB |
+| engine peak RSS | 55.3 GiB | 65.3 GiB |
+
+Analysis: EXPERIMENTS.md E010 (decode anatomy) and E011 (Q8 vs Q6).
+
+### q6-2x
+
+load 50.0 s; peak VRAM MiB {'0': 15695, '1': 15535}; engine peak RSS 55.32 GiB; exe `upstream/build/gguf/strata`
+
+| case | n | prompt tok | prefill t/s | decode t/s | TTFT s | window gap p50 ms | p99 ms | gen tok |
+|---|---|---|---|---|---|---|---|---|
+| prefill512 | 3 | 606 | 403.7 (371.9–404.8) | 64.9 (63.3–70.4) | 1.54 (1.54–1.68) | 37.8 (37.7–44.8) | 40.2 (40.2–56.6) | 32 |
+| prefill2k | 3 | 2354 | 542.1 (533.6–546.1) | 62.2 (51.6–64.9) | 4.39 (4.35–4.46) | 39.7 (38.9–41.0) | 41.8 (41.5–57.1) | 32 |
+| prefill8k | 3 | 10212 | 793.7 (790.6–793.9) | 68.2 (67.5–69.1) | 12.93 (12.92–12.97) | 39.8 (39.5–40.8) | 42.0 (42.0–56.1) | 32 |
+| prefill32k | 3 | 37830 | 965.6 (963.5–968.3) | 59.2 (57.9–60.1) | 39.27 (39.20–39.36) | 41.2 (41.0–41.5) | 56.8 (43.6–57.8) | 32 |
+| prefill64k | 3 | 76050 | 961.2 (960.4–961.5) | 63.7 (62.7–67.8) | 79.29 (79.24–79.33) | 42.0 (41.7–42.8) | 58.0 (44.0–58.1) | 32 |
+| prefill128k | 3 | 146218 | 893.8 (893.5–893.8) | 60.7 (60.5–64.2) | 163.90 (163.84–163.92) | 42.5 (42.5–43.1) | 59.7 (44.9–60.0) | 32 |
+| prefill256k | 0 (3 failed) | – | – | – | – | – | – | – |
+| prefill252k (rerun, `q6-2x-252k`) | 2 | 251923 | 793.6 (789.6–797.5) | 56.8 (51.2–62.3) | 317.93 (316.43–319.42) | 46.7 (44.8–48.5) | 56.7 (48.6–64.9) | 32 |
+| decode128 | 3 | 70 | 30.5 (21.5–32.8) | 57.8 (56.7–58.3) | 2.34 (2.17–3.30) | 38.5 (38.3–39.7) | 40.6 (40.4–41.9) | 128 |
+| decode512 | 3 | 70 | 120.9 (114.8–130.4) | 58.1 (57.6–58.1) | 0.62 (0.57–0.65) | 38.2 (38.2–38.9) | 41.1 (40.6–42.4) | 512 |
+| decode2048 | 3 | 71 | 99.1 (98.4–104.8) | 54.6 (54.4–57.6) | 0.63 (0.59–0.64) | 38.6 (38.5–38.8) | 41.5 (41.4–43.4) | 2048 |
+| decode512@8k | 3 | 8323 | 734.4 (733.4–737.7) | 72.2 (71.6–73.0) | 11.39 (11.34–11.41) | 38.9 (38.6–39.4) | 43.1 (42.4–43.7) | 512 |
+| decode512@32k | 3 | 30169 | 952.7 (952.0–956.8) | 71.0 (67.6–71.7) | 31.76 (31.64–31.78) | 40.1 (40.0–40.3) | 43.5 (43.4–43.6) | 512 |
+| code | 3 | 58 | 84.3 (75.1–90.8) | 75.7 (67.2–77.0) | 0.73 (0.68–0.82) | 37.1 (37.0–37.7) | 49.7 (41.3–50.1) | 768 |
+| reason | 3 | 88 | 142.5 (115.8–143.6) | 86.8 (86.4–88.0) | 0.66 (0.65–0.80) | 23.9 (23.7–24.0) | 40.7 (40.5–42.8) | 768 |
+| json | 3 | 65 | 137.0 (125.7–138.3) | 96.5 (72.6–102.4) | 0.51 (0.51–0.56) | 24.0 (23.6–38.0) | 41.5 (40.9–41.9) | 768 |
+
+### q8-2x
+
+load 262.1 s; peak VRAM MiB {'0': 15721, '1': 15559}; engine peak RSS 65.3 GiB; exe `upstream/build/gguf/strata`
+
+| case | n | prompt tok | prefill t/s | decode t/s | TTFT s | window gap p50 ms | p99 ms | gen tok |
+|---|---|---|---|---|---|---|---|---|
+| prefill512 | 3 | 517 | 300.4 (195.9–300.5) | 43.7 (20.5–43.9) | 1.77 (1.77–2.73) | 53.7 (50.1–98.2) | 73.4 (71.7–154.6) | 32 |
+| prefill2k | 3 | 2014 | 500.8 (451.9–502.6) | 56.5 (38.3–59.5) | 4.07 (4.05–4.52) | 37.5 (35.3–55.1) | 52.9 (48.3–73.8) | 32 |
+| prefill8k | 3 | 8806 | 705.0 (701.3–710.3) | 59.0 (58.6–69.6) | 12.54 (12.46–12.62) | 28.3 (25.9–35.5) | 60.5 (44.3–72.9) | 32 |
+| prefill32k | 3 | 33472 | 929.9 (927.2–930.6) | 48.9 (47.8–53.2) | 36.10 (36.06–36.19) | 41.0 (40.8–42.8) | 66.2 (65.6–78.7) | 32 |
+| prefill64k | 3 | 65232 | 953.2 (950.2–957.2) | 60.5 (57.5–64.4) | 68.58 (68.28–68.78) | 39.2 (29.6–41.9) | 49.7 (46.0–54.6) | 32 |
+| prefill128k | 3 | 126698 | 902.2 (900.7–903.6) | 68.4 (68.4–68.6) | 140.72 (140.42–140.88) | 28.6 (27.8–29.0) | 45.9 (45.7–46.8) | 32 |
+| prefill252k | 3 | 251918 | 780.7 (780.3–781.1) | 61.8 (56.6–64.5) | 323.08 (322.90–323.27) | 39.8 (33.8–40.4) | 48.0 (47.8–51.8) | 32 |
+| decode128 | 3 | 70 | 19.0 (18.3–19.0) | 48.6 (48.3–50.7) | 3.74 (3.73–3.87) | 42.1 (38.6–45.0) | 55.8 (52.3–67.9) | 128 |
+| decode512 | 3 | 70 | 106.1 (89.9–108.5) | 56.0 (54.5–56.4) | 0.71 (0.69–0.82) | 37.0 (37.0–37.2) | 52.1 (51.7–54.6) | 512 |
+| decode2048 | 3 | 71 | 83.0 (70.5–83.7) | 58.7 (56.9–59.7) | 0.72 (0.71–0.88) | 34.8 (34.7–36.6) | 49.6 (48.4–51.7) | 2048 |
+| decode512@8k | 3 | 8323 | 701.9 (701.2–705.4) | 67.8 (65.1–71.5) | 11.92 (11.86–11.94) | 29.9 (29.7–32.6) | 56.0 (54.9–63.5) | 512 |
+| decode512@32k | 3 | 30169 | 921.0 (918.5–921.1) | 66.1 (63.4–67.6) | 32.85 (32.85–32.96) | 30.7 (28.3–32.0) | 47.3 (46.9–55.0) | 512 |
+| code | 3 | 58 | 54.3 (51.0–58.4) | 62.4 (61.5–69.1) | 1.12 (1.05–1.19) | 33.7 (30.8–33.7) | 59.6 (52.7–68.1) | 768 |
+| reason | 3 | 88 | 91.9 (81.8–102.7) | 72.9 (69.2–76.5) | 1.03 (0.92–1.15) | 27.7 (27.0–31.1) | 87.9 (77.1–99.2) | 768 |
+| json | 3 | 65 | 56.4 (56.2–61.2) | 79.1 (64.6–87.8) | 1.20 (1.11–1.21) | 29.2 (26.2–33.5) | 71.8 (64.9–72.3) | 768 |
+
+## Planned (after M0.5)
 
 - Section-20 suite on Q6, Q8 and Ultra:
   - cold prefill at 512 / 2K / 8K / 32K / 64K / 128K / 256K;

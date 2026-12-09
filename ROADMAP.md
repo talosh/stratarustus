@@ -16,7 +16,9 @@ Which target comes first is the owner's decision; it is still open (STATUS.md).
 
 ## Hypotheses that drive the order
 
-These are unverified; M0 confirms or rejects each one. Each becomes an EXPERIMENTS.md entry.
+M0 confirms or rejects each one. Each becomes an EXPERIMENTS.md entry.
+
+**M0 status:** H1 confirmed (E010); H3 rejected (E010: host ~1 ms of a 37 ms window); H2 viable over host-staged exchange (HARDWARE.md). E010 puts the reference engine at ~2x above the one-card bandwidth floor and ~4x above the two-card floor per verify window.
 
 - **H1 — one card is idle during decode.**
   - With the upstream layer split, a single token's forward pass runs on card 0 and then on card 1.
@@ -24,8 +26,8 @@ These are unverified; M0 confirms or rejects each one. Each becomes an EXPERIMEN
   - M0.2 replaces the theoretical 288 GB/s with a measured figure.
 - **H2 — split each layer across both cards (tensor + expert parallel).**
   - Routed experts are only about 25% of per-token bytes; attention, SSM and hyper-connection weights are about 56% and the output head 16%. So the experts **and** the dense projections must be split (heads, SSM groups, column/row halves, output-head vocab halves).
-  - The cost is about two card-to-card exchanges per layer (fp32 residual 4×2048 = 32 KB), 80 per verify window; P2P is available (HARDWARE.md). Measured about 25 µs per 32 KB exchange even without peer access enabled, so about 2 ms per ~45 ms verify window (HARDWARE.md). The exchange cost doesn't rule H2 out.
-- **H3 — host overhead between window graphs.**
+  - The cost is about two card-to-card exchanges per layer (fp32 residual 4×2048 = 32 KB), 80 per verify window; P2P with peer access enabled is pathologically slow (HARDWARE.md), so exchanges go through pinned host memory. Measured about 25 µs per 32 KB exchange even without peer access enabled, so about 2 ms per ~45 ms verify window (HARDWARE.md). The exchange cost doesn't rule H2 out.
+- **H3 — host overhead between window graphs.** *Rejected by E010: ~1 ms of host time per 37 ms window.*
   - Upstream already replays each verify window as a CUDA graph (audit §7).
   - What's left is host time between graphs: commit/emit, draft, adapt, stage hand-off and the sync before the hand-off.
   - Measure it with `STRATA_DECODE_TIMING=1` / `STRATA_VERIFY_PROFILE=1` before planning any work on it.

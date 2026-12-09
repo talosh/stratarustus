@@ -1,0 +1,155 @@
+loading the model (the first start takes a minute or two) ...
+[strata] layer split across GPUs [0, 1] (auto)
+[strata] Drafting: MTP (DFlash2 is for Qwen3.8-Flash-Next only)
+[strata] conversation cache: 31744 MiB of this PC's 126 GiB of RAM (the engine alone stops at 8192 MiB); the engine still keeps its RAM floor free. `--conversation-cache-mib N` in the run config's args sets it, 0 turns it off
+[strata] starting the engine: reading the model's weights ...
+[strata] still starting (20 s) - please wait ...
+[strata] still starting (40 s) - please wait ...
+[strata] still starting (60 s) - please wait ...
+[strata] still starting (80 s) - please wait ...
+[strata] loading the experts into RAM (about 30 GB) and locking part of them for the GPU.
+         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.
+         Please wait and don't close this window; the server says when it is ready.
+[strata] still starting (107 s) - please wait ...
+[strata] still starting (127 s) - please wait ...
+[strata] still starting (147 s) - please wait ...
+[strata] still starting (167 s) - please wait ...
+[strata] still starting (187 s) - please wait ...
+[strata] experts loaded: 24.61 GiB at 0.27 GiB/s (197 s so far)
+[strata] filling the GPU's expert cache (5230 experts, 12.57 GiB of VRAM) ...
+[strata] almost ready ...
+[strata] thinking level: high (effort "high" in the config; a request, or the Chat settings shared with other apps, can set its own)
+ready: http://127.0.0.1:8091/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 262144 tokens, API key required)
+       open http://127.0.0.1:8091/ in a browser to chat; close this window to stop the model
+[strata] reading the prompt: 4,096 of 251,923 tokens, 6 s so far
+[strata] reading the prompt: 8,192 of 251,923 tokens, 10 s so far
+[strata] reading the prompt: 12,288 of 251,923 tokens, 14 s so far
+[strata] reading the prompt: 16,384 of 251,923 tokens, 18 s so far
+[strata] reading the prompt: 20,480 of 251,923 tokens, 21 s so far
+[strata] reading the prompt: 24,576 of 251,923 tokens, 25 s so far
+[strata] reading the prompt: 28,672 of 251,923 tokens, 29 s so far
+[strata] reading the prompt: 32,768 of 251,923 tokens, 33 s so far
+[strata] reading the prompt: 36,864 of 251,923 tokens, 37 s so far
+[strata] reading the prompt: 40,960 of 251,923 tokens, 41 s so far
+[strata] reading the prompt: 45,056 of 251,923 tokens, 45 s so far
+[strata] reading the prompt: 49,152 of 251,923 tokens, 49 s so far
+[strata] reading the prompt: 53,248 of 251,923 tokens, 53 s so far
+[strata] reading the prompt: 57,344 of 251,923 tokens, 58 s so far
+[strata] reading the prompt: 61,440 of 251,923 tokens, 62 s so far
+[strata] reading the prompt: 65,536 of 251,923 tokens, 66 s so far
+[strata] reading the prompt: 69,632 of 251,923 tokens, 71 s so far
+[strata] reading the prompt: 73,728 of 251,923 tokens, 75 s so far
+[strata] reading the prompt: 77,824 of 251,923 tokens, 79 s so far
+[strata] reading the prompt: 81,920 of 251,923 tokens, 84 s so far
+[strata] reading the prompt: 86,016 of 251,923 tokens, 89 s so far
+[strata] reading the prompt: 90,112 of 251,923 tokens, 93 s so far
+[strata] reading the prompt: 94,208 of 251,923 tokens, 98 s so far
+[strata] reading the prompt: 98,304 of 251,923 tokens, 103 s so far
+[strata] reading the prompt: 102,400 of 251,923 tokens, 107 s so far
+[strata] reading the prompt: 106,496 of 251,923 tokens, 112 s so far
+[strata] reading the prompt: 110,592 of 251,923 tokens, 117 s so far
+[strata] reading the prompt: 114,688 of 251,923 tokens, 122 s so far
+[strata] reading the prompt: 118,784 of 251,923 tokens, 127 s so far
+[strata] reading the prompt: 122,880 of 251,923 tokens, 132 s so far
+[strata] reading the prompt: 126,976 of 251,923 tokens, 137 s so far
+[strata] reading the prompt: 131,072 of 251,923 tokens, 142 s so far
+[strata] reading the prompt: 135,168 of 251,923 tokens, 147 s so far
+[strata] reading the prompt: 139,264 of 251,923 tokens, 152 s so far
+[strata] reading the prompt: 143,360 of 251,923 tokens, 158 s so far
+[strata] reading the prompt: 147,456 of 251,923 tokens, 163 s so far
+[strata] reading the prompt: 151,552 of 251,923 tokens, 168 s so far
+[strata] reading the prompt: 155,648 of 251,923 tokens, 174 s so far
+[strata] reading the prompt: 159,744 of 251,923 tokens, 179 s so far
+[strata] reading the prompt: 163,840 of 251,923 tokens, 185 s so far
+[strata] reading the prompt: 167,936 of 251,923 tokens, 190 s so far
+[strata] reading the prompt: 172,032 of 251,923 tokens, 196 s so far
+[strata] reading the prompt: 176,128 of 251,923 tokens, 201 s so far
+[strata] reading the prompt: 180,224 of 251,923 tokens, 207 s so far
+[strata] reading the prompt: 184,320 of 251,923 tokens, 213 s so far
+[strata] reading the prompt: 188,416 of 251,923 tokens, 219 s so far
+[strata] reading the prompt: 192,512 of 251,923 tokens, 225 s so far
+[strata] reading the prompt: 196,608 of 251,923 tokens, 230 s so far
+[strata] reading the prompt: 200,704 of 251,923 tokens, 236 s so far
+[strata] reading the prompt: 204,800 of 251,923 tokens, 242 s so far
+[strata] reading the prompt: 208,896 of 251,923 tokens, 248 s so far
+[strata] reading the prompt: 212,992 of 251,923 tokens, 255 s so far
+[strata] reading the prompt: 217,088 of 251,923 tokens, 261 s so far
+[strata] reading the prompt: 221,184 of 251,923 tokens, 267 s so far
+[strata] reading the prompt: 225,280 of 251,923 tokens, 273 s so far
+[strata] reading the prompt: 229,376 of 251,923 tokens, 280 s so far
+[strata] reading the prompt: 233,472 of 251,923 tokens, 286 s so far
+[strata] reading the prompt: 237,568 of 251,923 tokens, 292 s so far
+[strata] reading the prompt: 241,664 of 251,923 tokens, 299 s so far
+[strata] reading the prompt: 245,760 of 251,923 tokens, 305 s so far
+[strata] reading the prompt: 249,856 of 251,923 tokens, 312 s so far
+[strata] reading the prompt: 251,919 of 251,923 tokens, 315 s so far
+[strata] thinking: 22 of max 32 tokens, 53.6 tok/s, 316 s
+[strata] done: 32 tokens in 317 s (51.2 tok/s) (length, cancel=False), expert cache 97.8% hit
+[strata] the reply reached max tokens while still thinking, so it has no answer: a thinking budget (reasoning_budget_tokens, in the request or in strata-<model>.json for every request) leaves room to answer
+[strata] reading the prompt: 4,096 of 251,923 tokens, 9 s so far
+[strata] reading the prompt: 8,192 of 251,923 tokens, 13 s so far
+[strata] reading the prompt: 12,288 of 251,923 tokens, 16 s so far
+[strata] reading the prompt: 16,384 of 251,923 tokens, 20 s so far
+[strata] reading the prompt: 20,480 of 251,923 tokens, 24 s so far
+[strata] reading the prompt: 24,576 of 251,923 tokens, 28 s so far
+[strata] reading the prompt: 28,672 of 251,923 tokens, 32 s so far
+[strata] reading the prompt: 32,768 of 251,923 tokens, 36 s so far
+[strata] reading the prompt: 36,864 of 251,923 tokens, 40 s so far
+[strata] reading the prompt: 40,960 of 251,923 tokens, 44 s so far
+[strata] reading the prompt: 45,056 of 251,923 tokens, 48 s so far
+[strata] reading the prompt: 49,152 of 251,923 tokens, 52 s so far
+[strata] reading the prompt: 53,248 of 251,923 tokens, 56 s so far
+[strata] reading the prompt: 57,344 of 251,923 tokens, 60 s so far
+[strata] reading the prompt: 61,440 of 251,923 tokens, 65 s so far
+[strata] reading the prompt: 65,536 of 251,923 tokens, 69 s so far
+[strata] reading the prompt: 69,632 of 251,923 tokens, 73 s so far
+[strata] reading the prompt: 73,728 of 251,923 tokens, 78 s so far
+[strata] reading the prompt: 77,824 of 251,923 tokens, 82 s so far
+[strata] reading the prompt: 81,920 of 251,923 tokens, 87 s so far
+[strata] reading the prompt: 86,016 of 251,923 tokens, 91 s so far
+[strata] reading the prompt: 90,112 of 251,923 tokens, 96 s so far
+[strata] reading the prompt: 94,208 of 251,923 tokens, 101 s so far
+[strata] reading the prompt: 98,304 of 251,923 tokens, 106 s so far
+[strata] reading the prompt: 102,400 of 251,923 tokens, 110 s so far
+[strata] reading the prompt: 106,496 of 251,923 tokens, 115 s so far
+[strata] reading the prompt: 110,592 of 251,923 tokens, 120 s so far
+[strata] reading the prompt: 114,688 of 251,923 tokens, 125 s so far
+[strata] reading the prompt: 118,784 of 251,923 tokens, 130 s so far
+[strata] reading the prompt: 122,880 of 251,923 tokens, 135 s so far
+[strata] reading the prompt: 126,976 of 251,923 tokens, 140 s so far
+[strata] reading the prompt: 131,072 of 251,923 tokens, 145 s so far
+[strata] reading the prompt: 135,168 of 251,923 tokens, 150 s so far
+[strata] reading the prompt: 139,264 of 251,923 tokens, 155 s so far
+[strata] reading the prompt: 143,360 of 251,923 tokens, 161 s so far
+[strata] reading the prompt: 147,456 of 251,923 tokens, 166 s so far
+[strata] reading the prompt: 151,552 of 251,923 tokens, 171 s so far
+[strata] reading the prompt: 155,648 of 251,923 tokens, 177 s so far
+[strata] reading the prompt: 159,744 of 251,923 tokens, 182 s so far
+[strata] reading the prompt: 163,840 of 251,923 tokens, 188 s so far
+[strata] reading the prompt: 167,936 of 251,923 tokens, 193 s so far
+[strata] reading the prompt: 172,032 of 251,923 tokens, 199 s so far
+[strata] reading the prompt: 176,128 of 251,923 tokens, 205 s so far
+[strata] reading the prompt: 180,224 of 251,923 tokens, 210 s so far
+[strata] reading the prompt: 184,320 of 251,923 tokens, 216 s so far
+[strata] reading the prompt: 188,416 of 251,923 tokens, 222 s so far
+[strata] reading the prompt: 192,512 of 251,923 tokens, 228 s so far
+[strata] reading the prompt: 196,608 of 251,923 tokens, 234 s so far
+[strata] reading the prompt: 200,704 of 251,923 tokens, 240 s so far
+[strata] reading the prompt: 204,800 of 251,923 tokens, 246 s so far
+[strata] reading the prompt: 208,896 of 251,923 tokens, 252 s so far
+[strata] reading the prompt: 212,992 of 251,923 tokens, 258 s so far
+[strata] reading the prompt: 217,088 of 251,923 tokens, 264 s so far
+[strata] reading the prompt: 221,184 of 251,923 tokens, 270 s so far
+[strata] reading the prompt: 225,280 of 251,923 tokens, 277 s so far
+[strata] reading the prompt: 229,376 of 251,923 tokens, 283 s so far
+[strata] reading the prompt: 233,472 of 251,923 tokens, 289 s so far
+[strata] reading the prompt: 237,568 of 251,923 tokens, 296 s so far
+[strata] reading the prompt: 241,664 of 251,923 tokens, 302 s so far
+[strata] reading the prompt: 245,760 of 251,923 tokens, 309 s so far
+[strata] reading the prompt: 249,856 of 251,923 tokens, 315 s so far
+[strata] reading the prompt: 251,919 of 251,923 tokens, 319 s so far
+[strata] done: 32 tokens in 320 s (62.3 tok/s) (length, cancel=False), expert cache 99.7% hit
+[strata] the reply reached max tokens while still thinking, so it has no answer: a thinking budget (reasoning_budget_tokens, in the request or in strata-<model>.json for every request) leaves room to answer
+
+[strata] stopping (Ctrl+C again to end the engine at once) ...
+[strata] stopped

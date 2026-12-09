@@ -49,4 +49,5 @@ What this means:
 - **Routed experts are only about 25% of the per-token traffic.** The dense, always-used weights dominate, so splitting only the experts between the cards can't double decode speed (ROADMAP H2 revised).
 - **MTP verification reads the dense weights once for every token in the batch.** That fits the large measured MTP gain (E004). Q8 B0 decode (61.9 t/s) is already above Q8's non-speculative one-card bound (56). Q6 (65.6) sits at 77% of its one-card bound.
 - **Q8 keeps attention and SSM in BF16.** Pascal has no BF16 arithmetic, so M0.3 must check how upstream handles it: convert at load, or per use.
+- **The reference engine serves Q8's BF16 dense tensors as Q8_0** (re-quantised at load, `core/native_dense.cpp:204`; E011). Its Q8 dense traffic is therefore about the same as Q6's; the 3.24 GB column above is the file's own precision.
 - All bounds use theoretical bandwidth. M0.2 replaces 288 GB/s with the measured figure.

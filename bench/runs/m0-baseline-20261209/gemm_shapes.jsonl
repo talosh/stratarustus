@@ -1,0 +1,65 @@
+{"shape":"attn_qkv 2048->8192","K":2048,"N":8192,"T":256,"f16op_ms":1.520,"f16op_tflops":5.65,"f32_ms":1.334,"f32_tflops":6.44}
+{"shape":"attn_qkv 2048->8192","K":2048,"N":8192,"T":512,"f16op_ms":2.913,"f16op_tflops":5.90,"f32_ms":2.509,"f32_tflops":6.85}
+{"shape":"attn_qkv 2048->8192","K":2048,"N":8192,"T":1024,"f16op_ms":7.767,"f16op_tflops":4.42,"f32_ms":4.701,"f32_tflops":7.31}
+{"shape":"attn_qkv 2048->8192","K":2048,"N":8192,"T":2048,"f16op_ms":15.674,"f16op_tflops":4.38,"f32_ms":9.392,"f32_tflops":7.32}
+{"shape":"attn_qkv 2048->8192","K":2048,"N":8192,"T":4096,"f16op_ms":22.542,"f16op_tflops":6.10,"f32_ms":19.086,"f32_tflops":7.20}
+{"shape":"attn_qkv 2048->8192","K":2048,"N":8192,"T":8192,"f16op_ms":44.865,"f16op_tflops":6.13,"f32_ms":38.708,"f32_tflops":7.10}
+{"shape":"attn_gate 2048->4096","K":2048,"N":4096,"T":256,"f16op_ms":0.772,"f16op_tflops":5.56,"f32_ms":0.731,"f32_tflops":5.87}
+{"shape":"attn_gate 2048->4096","K":2048,"N":4096,"T":512,"f16op_ms":1.505,"f16op_tflops":5.71,"f32_ms":1.327,"f32_tflops":6.47}
+{"shape":"attn_gate 2048->4096","K":2048,"N":4096,"T":1024,"f16op_ms":2.863,"f16op_tflops":6.00,"f32_ms":2.487,"f32_tflops":6.91}
+{"shape":"attn_gate 2048->4096","K":2048,"N":4096,"T":2048,"f16op_ms":6.471,"f16op_tflops":5.31,"f32_ms":4.666,"f32_tflops":7.36}
+{"shape":"attn_gate 2048->4096","K":2048,"N":4096,"T":4096,"f16op_ms":14.310,"f16op_tflops":4.80,"f32_ms":9.335,"f32_tflops":7.36}
+{"shape":"attn_gate 2048->4096","K":2048,"N":4096,"T":8192,"f16op_ms":22.479,"f16op_tflops":6.11,"f32_ms":19.019,"f32_tflops":7.23}
+{"shape":"ssm_out 4096->2048","K":4096,"N":2048,"T":256,"f16op_ms":0.694,"f16op_tflops":6.19,"f32_ms":0.784,"f32_tflops":5.48}
+{"shape":"ssm_out 4096->2048","K":4096,"N":2048,"T":512,"f16op_ms":1.271,"f16op_tflops":6.76,"f32_ms":1.460,"f32_tflops":5.88}
+{"shape":"ssm_out 4096->2048","K":4096,"N":2048,"T":1024,"f16op_ms":2.929,"f16op_tflops":5.87,"f32_ms":2.662,"f32_tflops":6.45}
+{"shape":"ssm_out 4096->2048","K":4096,"N":2048,"T":2048,"f16op_ms":5.439,"f16op_tflops":6.32,"f32_ms":4.999,"f32_tflops":6.87}
+{"shape":"ssm_out 4096->2048","K":4096,"N":2048,"T":4096,"f16op_ms":11.397,"f16op_tflops":6.03,"f32_ms":9.471,"f32_tflops":7.26}
+{"shape":"ssm_out 4096->2048","K":4096,"N":2048,"T":8192,"f16op_ms":30.589,"f16op_tflops":4.49,"f32_ms":19.607,"f32_tflops":7.01}
+{"shape":"attn_q 2048->8192","K":2048,"N":8192,"T":256,"f16op_ms":1.501,"f16op_tflops":5.72,"f32_ms":1.330,"f32_tflops":6.46}
+{"shape":"attn_q 2048->8192","K":2048,"N":8192,"T":512,"f16op_ms":2.865,"f16op_tflops":6.00,"f32_ms":2.490,"f32_tflops":6.90}
+{"shape":"attn_q 2048->8192","K":2048,"N":8192,"T":1024,"f16op_ms":7.739,"f16op_tflops":4.44,"f32_ms":4.666,"f32_tflops":7.36}
+{"shape":"attn_q 2048->8192","K":2048,"N":8192,"T":2048,"f16op_ms":15.619,"f16op_tflops":4.40,"f32_ms":9.354,"f32_tflops":7.35}
+{"shape":"attn_q 2048->8192","K":2048,"N":8192,"T":4096,"f16op_ms":22.497,"f16op_tflops":6.11,"f32_ms":19.170,"f32_tflops":7.17}
+{"shape":"attn_q 2048->8192","K":2048,"N":8192,"T":8192,"f16op_ms":44.700,"f16op_tflops":6.15,"f32_ms":38.367,"f32_tflops":7.16}
+{"shape":"attn_k/v 2048->512","K":2048,"N":512,"T":256,"f16op_ms":0.123,"f16op_tflops":4.37,"f32_ms":0.126,"f32_tflops":4.26}
+{"shape":"attn_k/v 2048->512","K":2048,"N":512,"T":512,"f16op_ms":0.250,"f16op_tflops":4.30,"f32_ms":0.188,"f32_tflops":5.70}
+{"shape":"attn_k/v 2048->512","K":2048,"N":512,"T":1024,"f16op_ms":0.401,"f16op_tflops":5.35,"f32_ms":0.344,"f32_tflops":6.24}
+{"shape":"attn_k/v 2048->512","K":2048,"N":512,"T":2048,"f16op_ms":0.640,"f16op_tflops":6.71,"f32_ms":0.722,"f32_tflops":5.95}
+{"shape":"attn_k/v 2048->512","K":2048,"N":512,"T":4096,"f16op_ms":1.439,"f16op_tflops":5.97,"f32_ms":1.304,"f32_tflops":6.59}
+{"shape":"attn_k/v 2048->512","K":2048,"N":512,"T":8192,"f16op_ms":2.742,"f16op_tflops":6.26,"f32_ms":2.358,"f32_tflops":7.29}
+{"shape":"attn_output 4096->2048","K":4096,"N":2048,"T":256,"f16op_ms":0.693,"f16op_tflops":6.20,"f32_ms":0.783,"f32_tflops":5.48}
+{"shape":"attn_output 4096->2048","K":4096,"N":2048,"T":512,"f16op_ms":1.410,"f16op_tflops":6.09,"f32_ms":1.451,"f32_tflops":5.92}
+{"shape":"attn_output 4096->2048","K":4096,"N":2048,"T":1024,"f16op_ms":2.930,"f16op_tflops":5.86,"f32_ms":2.638,"f32_tflops":6.51}
+{"shape":"attn_output 4096->2048","K":4096,"N":2048,"T":2048,"f16op_ms":5.438,"f16op_tflops":6.32,"f32_ms":4.986,"f32_tflops":6.89}
+{"shape":"attn_output 4096->2048","K":4096,"N":2048,"T":4096,"f16op_ms":11.289,"f16op_tflops":6.09,"f32_ms":9.573,"f32_tflops":7.18}
+{"shape":"attn_output 4096->2048","K":4096,"N":2048,"T":8192,"f16op_ms":30.558,"f16op_tflops":4.50,"f32_ms":19.729,"f32_tflops":6.97}
+{"shape":"hc_down 8192->256","K":8192,"N":256,"T":256,"f16op_ms":0.198,"f16op_tflops":5.41,"f32_ms":0.316,"f32_tflops":3.39}
+{"shape":"hc_down 8192->256","K":8192,"N":256,"T":512,"f16op_ms":0.338,"f16op_tflops":6.36,"f32_ms":0.488,"f32_tflops":4.40}
+{"shape":"hc_down 8192->256","K":8192,"N":256,"T":1024,"f16op_ms":0.871,"f16op_tflops":4.93,"f32_ms":0.823,"f32_tflops":5.22}
+{"shape":"hc_down 8192->256","K":8192,"N":256,"T":2048,"f16op_ms":1.423,"f16op_tflops":6.04,"f32_ms":1.675,"f32_tflops":5.13}
+{"shape":"hc_down 8192->256","K":8192,"N":256,"T":4096,"f16op_ms":2.762,"f16op_tflops":6.22,"f32_ms":3.386,"f32_tflops":5.07}
+{"shape":"hc_down 8192->256","K":8192,"N":256,"T":8192,"f16op_ms":5.785,"f16op_tflops":5.94,"f32_ms":6.337,"f32_tflops":5.42}
+{"shape":"hc_up 256->8192","K":256,"N":8192,"T":256,"f16op_ms":0.216,"f16op_tflops":4.97,"f32_ms":0.184,"f32_tflops":5.83}
+{"shape":"hc_up 256->8192","K":256,"N":8192,"T":512,"f16op_ms":0.412,"f16op_tflops":5.22,"f32_ms":0.337,"f32_tflops":6.38}
+{"shape":"hc_up 256->8192","K":256,"N":8192,"T":1024,"f16op_ms":0.882,"f16op_tflops":4.87,"f32_ms":0.658,"f32_tflops":6.52}
+{"shape":"hc_up 256->8192","K":256,"N":8192,"T":2048,"f16op_ms":1.736,"f16op_tflops":4.95,"f32_ms":1.294,"f32_tflops":6.64}
+{"shape":"hc_up 256->8192","K":256,"N":8192,"T":4096,"f16op_ms":3.094,"f16op_tflops":5.55,"f32_ms":2.561,"f32_tflops":6.71}
+{"shape":"hc_up 256->8192","K":256,"N":8192,"T":8192,"f16op_ms":6.159,"f16op_tflops":5.58,"f32_ms":5.097,"f32_tflops":6.74}
+{"shape":"shexp gate/up 2048->512","K":2048,"N":512,"T":256,"f16op_ms":0.122,"f16op_tflops":4.41,"f32_ms":0.126,"f32_tflops":4.26}
+{"shape":"shexp gate/up 2048->512","K":2048,"N":512,"T":512,"f16op_ms":0.250,"f16op_tflops":4.30,"f32_ms":0.186,"f32_tflops":5.76}
+{"shape":"shexp gate/up 2048->512","K":2048,"N":512,"T":1024,"f16op_ms":0.372,"f16op_tflops":5.78,"f32_ms":0.341,"f32_tflops":6.30}
+{"shape":"shexp gate/up 2048->512","K":2048,"N":512,"T":2048,"f16op_ms":0.712,"f16op_tflops":6.03,"f32_ms":0.717,"f32_tflops":5.99}
+{"shape":"shexp gate/up 2048->512","K":2048,"N":512,"T":4096,"f16op_ms":1.440,"f16op_tflops":5.97,"f32_ms":1.308,"f32_tflops":6.57}
+{"shape":"shexp gate/up 2048->512","K":2048,"N":512,"T":8192,"f16op_ms":2.739,"f16op_tflops":6.27,"f32_ms":2.438,"f32_tflops":7.05}
+{"shape":"shexp down 512->2048","K":512,"N":2048,"T":256,"f16op_ms":0.153,"f16op_tflops":3.52,"f32_ms":0.101,"f32_tflops":5.30}
+{"shape":"shexp down 512->2048","K":512,"N":2048,"T":512,"f16op_ms":0.202,"f16op_tflops":5.32,"f32_ms":0.191,"f32_tflops":5.61}
+{"shape":"shexp down 512->2048","K":512,"N":2048,"T":1024,"f16op_ms":0.401,"f16op_tflops":5.35,"f32_ms":0.348,"f32_tflops":6.17}
+{"shape":"shexp down 512->2048","K":512,"N":2048,"T":2048,"f16op_ms":0.759,"f16op_tflops":5.66,"f32_ms":0.629,"f32_tflops":6.83}
+{"shape":"shexp down 512->2048","K":512,"N":2048,"T":4096,"f16op_ms":1.421,"f16op_tflops":6.04,"f32_ms":1.212,"f32_tflops":7.08}
+{"shape":"shexp down 512->2048","K":512,"N":2048,"T":8192,"f16op_ms":2.879,"f16op_tflops":5.97,"f32_ms":2.400,"f32_tflops":7.16}
+{"shape":"output 2048->248320","K":2048,"N":248320,"T":256,"f16op_ms":42.279,"f16op_tflops":6.16,"f32_ms":36.341,"f32_tflops":7.17}
+{"shape":"output 2048->248320","K":2048,"N":248320,"T":512,"f16op_ms":84.304,"f16op_tflops":6.18,"f32_ms":75.016,"f32_tflops":6.94}
+{"shape":"output 2048->248320","K":2048,"N":248320,"T":1024,"f16op_ms":168.935,"f16op_tflops":6.17,"f32_ms":146.964,"f32_tflops":7.09}
+{"shape":"output 2048->248320","K":2048,"N":248320,"T":2048,"f16op_ms":336.129,"f16op_tflops":6.20,"f32_ms":297.433,"f32_tflops":7.00}
+{"shape":"output 2048->248320","K":2048,"N":248320,"T":4096,"f16op_ms":673.364,"f16op_tflops":6.19,"f32_ms":600.035,"f32_tflops":6.94}

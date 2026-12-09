@@ -1,6 +1,6 @@
 # STATUS — 2026-12-09
 
-**Milestone:** M0 (audit, measurements, baselines), just started.
+**Milestone:** M0 (audit, measurements, baselines). M0.1, M0.2 and M0.5 done; M0.3 and M0.4 partly done; M0.6 next.
 
 ## Done
 - Repo set up: rules (AGENTS.md), spec (docs/BRIEF.md with amendments A1–A3), plan (ROADMAP.md), and the doc set.
@@ -13,8 +13,12 @@
 - Audit underway (docs/UPSTREAM_AUDIT.md): the `.strata` host is single-GPU only (H6 moved out of M1); decode windows are already CUDA graphs (H3 narrowed).
 - Model inventory (docs/MODELS.md). Key finding: routed experts are only about 25% of per-token bytes; dense attention/SSM/hyper-connection weights are about 56%. ROADMAP H2 revised to split each layer, not just the experts.
 
+- M0.2 done (HARDWARE.md): 273 GB/s per card; PCIe ~6 GB/s per card; P2P unusable (use host staging, ~25 µs per 32 KiB); CPU 26 GB/s total; no per-socket memory locality found.
+- M0.5 done (BENCHMARKS.md B1): Q6 2x decode 58–97 t/s, Q8 2x 56–79 t/s; prefill ~930–970 t/s at 32K, 781 t/s at 252K (Q8).
+- Decode anatomy (E010): the cards run one after the other; host overhead is negligible; dense small ops dominate. Q8 is about as fast as Q6 because the engine re-quantises Q8's BF16 dense weights to Q8_0 (E011). Dense prefill GEMMs: an SGEMM route is 1.1–1.7x faster at some chunk sizes, worth ~5–10% of prefill (E012).
+
 ## In progress
-- M0.2: the hardware suite (`bench/hw/run.sh`) is running.
+- M0.6: recommendation to the owner (first target, ranked opportunities).
 
 ## Next actions (M0, in order)
 2. M0.4: GGUF part **done** (docs/MODELS.md). Q8 shard 2 is identical to the Q6 shard 2, so no download is needed. Left: the Ultra.strata inventory (needs the format reader from M0.3), and checksums of the local files.

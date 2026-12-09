@@ -1,0 +1,21 @@
+{
+ "argv": [
+  "bench/ref/run.py",
+  "--config",
+  "bench/configs/ref-q6-2x.json",
+  "--suite",
+  "suite",
+  "--reps",
+  "3",
+  "--out",
+  "bench/runs/m0-baseline-20261209/q6-2x"
+ ],
+ "config": "/mnt/StorageMedia/dev/stratarustus/bench/runs/m0-baseline-20261209/q6-2x/config.json",
+ "exe": "/mnt/StorageMedia/dev/stratarustus/upstream/build/gguf/strata",
+ "suite": "suite",
+ "reps": 3,
+ "started": 1796826345.920883,
+ "upstream": "v0.2.29-dirty",
+ "load_s": 50.0,
+ "ended": 1796827730.0493662
+}
