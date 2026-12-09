@@ -7,6 +7,7 @@
 // 128 n + 32 quad + p + {0, 1}, read with 16-bit loads (blocks are 210 bytes, 2-byte aligned).
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 constexpr int QK = 256, BB = 210;
@@ -218,12 +219,100 @@ __global__ void __launch_bounds__(256) moe_down_p_k(const uint8_t* __restrict__ 
     acc = warp_sum(acc);
     if (lane == 0) y[d] = acc;
 }
+
+// ---- routing inside the gate/up kernel (E044): warp 0 of every CTA computes the same top-k as moe_route_k, bit for
+// bit (same exp arguments, lowest-index ties, sequential renormalisation), so no separate routing launch is needed.
+// n_exp == 256: lane l holds logits l + 32 i.
+__device__ __forceinline__ void route_warp(const float* __restrict__ logits, int k, int* sid, float* sw) {
+    const int lane = threadIdx.x & 31;
+    float p[8], m = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        p[i] = __ldg(logits + lane + 32 * i);
+        m = fmaxf(m, p[i]);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) p[i] = __expf(p[i] - m);
+    float sel = 0.f;
+    for (int j = 0; j < k; ++j) {
+        float bv = -2.f;
+        int bi = 1 << 30;
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (p[i] > bv) bv = p[i], bi = lane + 32 * i;   // ascending index within the lane: first max wins
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            if (lane + 32 * i == bi) p[i] = -1.f;
+        if (lane == 0) {
+            sid[j] = bi;
+            sw[j] = bv;
+            sel += bv;
+        }
+    }
+    if (lane == 0)
+        for (int j = 0; j < k; ++j) sw[j] /= sel;
+}
+
+// one warp: the same routing as moe_route_k (E044)
+__global__ void __launch_bounds__(32) moe_route_warp_k(const float* __restrict__ logits, int k, int* __restrict__ ids, float* __restrict__ w) {
+    __shared__ int sid[8];
+    __shared__ float sw[8];
+    route_warp(logits, k, sid, sw);
+    __syncwarp();
+    if (threadIdx.x < k) {
+        ids[threadIdx.x] = sid[threadIdx.x];
+        w[threadIdx.x] = sw[threadIdx.x];
+    }
+}
+
+// moe_gate_up_p_k with routing from the router logits; CTA (0, 0) also writes ids / w for moe_down and the taps.
+template <int NB>
+__global__ void __launch_bounds__(256) moe_gate_up_route_p_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up,
+                                                             const float* __restrict__ logits, int k, int* __restrict__ ids_out,
+                                                             float* __restrict__ w_out, const float* __restrict__ x, float* __restrict__ a, int ff) {
+    __shared__ __align__(16) float xs[NB * QK];
+    __shared__ int sid[8];
+    __shared__ float sw[8];
+    if (threadIdx.x < 32) route_warp(logits, k, sid, sw);
+    for (int i = threadIdx.x; i < NB * QK; i += 256) xs[i] = x[i];
+    __syncthreads();
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x < k) {
+        ids_out[threadIdx.x] = sid[threadIdx.x];
+        w_out[threadIdx.x] = sw[threadIdx.x];
+    }
+    const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5), j = blockIdx.y;
+    if (r >= ff) return;
+    const int h = lane >> 4, m = lane & 15;
+    const size_t rowb = (size_t) NB * BBP, e = (size_t) sid[j];
+    const uint8_t* g = gate + (e * ff + r) * rowb;
+    const uint8_t* u = up + (e * ff + r) * rowb;
+    float sg = 0.f, su = 0.f;
+#pragma unroll
+    for (int b = h; b < NB; b += 2) {
+        sg += q6k_block_dot16(g + b * BBP, xs + b * QK, m);
+        su += q6k_block_dot16(u + b * BBP, xs + b * QK, m);
+    }
+    sg = warp_sum(sg);
+    su = warp_sum(su);
+    if (lane == 0) a[(size_t) j * ff + r] = silu(sg) * su;
+}
 }  // namespace
 
 extern "C" {
 int wm_moe_route(const float* logits, int n_exp, int k, int* ids, float* w, void* s) {
     if (n_exp > 256 || k > 8) return 1;
-    moe_route_k<<<1, 256, 0, (cudaStream_t) s>>>(logits, n_exp, k, ids, w);
+    if (n_exp == 256 && std::getenv("WM_ROUTE_BLOCK") == nullptr)
+        moe_route_warp_k<<<1, 32, 0, (cudaStream_t) s>>>(logits, k, ids, w);   // E044: one warp, same bits
+    else
+        moe_route_k<<<1, 256, 0, (cudaStream_t) s>>>(logits, n_exp, k, ids, w);
     return (int) cudaGetLastError();
 }
 // a [k][ff]
@@ -259,5 +348,14 @@ extern "C" int wm_moe_down_q6k_p(const void* down, const int* ids, const float* 
         moe_down_p_k<1, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
     else
         return 1;
+    return (int) cudaGetLastError();
+}
+
+// E044: routing fused into the padded gate/up (n_exp 256, k <= 8)
+extern "C" int wm_moe_gate_up_route_q6k_p(const void* gate, const void* up, const float* logits, int n_exp, int k, int* ids, float* w,
+                                          const float* x, float* a, int ff, int dim, void* s) {
+    if (dim != 2048 || n_exp != 256 || k > 8) return 1;
+    moe_gate_up_route_p_k<8><<<dim3((ff + 7) / 8, k), 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, logits, k, ids, w, x,
+                                                                                   a, ff);
     return (int) cudaGetLastError();
 }

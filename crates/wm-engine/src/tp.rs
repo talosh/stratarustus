@@ -61,7 +61,8 @@ impl<'a> TpEngine<'a> {
         let n_exp = reference.n_expert();
         // E035: dense projections consumed by mvq may be repacked into Q8 planes (same bits out)
         let pack_q8 = std::env::var("WM_Q8_PLANES").as_deref() == Ok("1");
-        let pad_q6 = std::env::var("WM_Q6_PAD").as_deref() == Ok("1");
+        let merge_router = std::env::var("WM_MERGE_ROUTER").as_deref() != Ok("0");
+        let pad_q6 = std::env::var("WM_Q6_PAD").as_deref() != Ok("0"); // E041, default since E044
         let proj = |name: &str, rs: Option<&[Range<usize>]>, cs: Option<&[Range<usize>]>| -> R<DevMat> {
             let (bb, ty, k, rows) = tensor(files, name)?;
             let (v, r2, k2) = shard_bytes(bb, ty, k, rows, rs, cs);
@@ -150,7 +151,18 @@ impl<'a> TpEngine<'a> {
                     attn_hc: Gr::load(files, &b("hc_attn"), true)?,
                     ffn_hc: Gr::load(files, &b("hc_ffn"), true)?,
                     mixer,
-                    router: DevMat::upload(files, &b("ffn_gate_inp.weight"))?,
+                    // E044: the shared-expert gate row appended to the router (one matvec, 257 rows)
+                    router: {
+                        let (rb, rty, rk, rrows) = tensor(files, &b("ffn_gate_inp.weight"))?;
+                        let (sb, sty, sk, srows) = tensor(files, &b("ffn_gate_inp_shexp.weight"))?;
+                        if merge_router && rty == dequant::F32 && sty == dequant::F32 && rk == sk && srows == 1 {
+                            let mut v = rb.to_vec();
+                            v.extend_from_slice(sb);
+                            DevMat::from_raw(&v, rty, rrows + 1, rk)?
+                        } else {
+                            DevMat::upload(files, &b("ffn_gate_inp.weight"))?
+                        }
+                    },
                     sh_inp: DevMat::upload(files, &b("ffn_gate_inp_shexp.weight"))?,
                     sh_gate: proj(&b("ffn_gate_shexp.weight"), Some(&[r(sff * c, sff)]), None)?,
                     sh_up: proj(&b("ffn_up_shexp.weight"), Some(&[r(sff * c, sff)]), None)?,
@@ -271,7 +283,8 @@ impl<'a> TpEngine<'a> {
     /// This card's half of the MoE output (routed ff half + shared ff half) into sc.y.
     fn moe(&self, l: &TpLayer, sc: &mut Scratch) -> R<()> {
         let k = self.reference.n_used();
-        l.router.mv(&sc.x, &mut sc.logits_r)?;
+        l.router.mv(&sc.x, &mut sc.logits_r)?; // rows: experts (+ the shared-expert gate when merged)
+        let merged = l.router.rows() == self.reference.n_expert() + 1;
         cu::moe_route(&sc.logits_r, self.reference.n_expert(), k, &mut sc.ids, &mut sc.wts).map_err(e)?;
         if l.padded {
             cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
@@ -280,7 +293,9 @@ impl<'a> TpEngine<'a> {
             cu::moe_gate_up_q6k(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
             cu::moe_down_q6k(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
         }
-        l.sh_inp.mv(&sc.x, &mut sc.gl)?;
+        if !merged {
+            l.sh_inp.mv(&sc.x, &mut sc.gl)?;
+        }
         sc.qx.set(&sc.x, D)?;
         let sff = l.sh_gate.rows();
         match (&l.sh_gate, &l.sh_up) {
@@ -295,7 +310,11 @@ impl<'a> TpEngine<'a> {
         }
         sc.qx.set(&sc.a, sff)?;
         l.sh_down.mvq(&sc.a, &sc.qx, &mut sc.o)?;
-        cu::gated_add(&mut sc.y, &sc.o, &sc.gl, D).map_err(e)
+        if merged {
+            cu::gated_add_at(&mut sc.y, &sc.o, &sc.logits_r, self.reference.n_expert(), D).map_err(e)
+        } else {
+            cu::gated_add(&mut sc.y, &sc.o, &sc.gl, D).map_err(e)
+        }
     }
 
     /// One token at `st.pos`.

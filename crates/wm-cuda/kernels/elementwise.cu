@@ -81,3 +81,7 @@ extern "C" int wm_copy_f32(float* dst, const float* src, int n, void* s) {
     copy_k<<<(n + 255) / 256, 256, 0, (cudaStream_t) s>>>(dst, src, n);
     return (int) cudaGetLastError();
 }
+
+extern "C" int wm_gated_add_at(float* y, const float* x, const float* gl, int n, void* s) {
+    return wm_gated_add(y, x, gl, n, s);
+}

@@ -205,3 +205,70 @@ fn padded_moe_matches_and_times() {
         }
     }
 }
+
+/// E044: routing fused into the padded gate/up kernel is bit-identical to moe_route + moe_gate_up_q6k_p (random
+/// logits, including exact ties), and its time vs the two launches.
+#[test]
+fn fused_route_gate_up_bit_identical() {
+    let Some(dev) = gpu_tests_enabled() else {
+        return;
+    };
+    let Ok(p) = std::env::var("WM_GGUF") else {
+        return;
+    };
+    set_device(dev).unwrap();
+    let g = wm_core::gguf::GgufFile::open(&p).unwrap();
+    let get = |n: &str| g.tensor_data(g.tensor(n).unwrap());
+    let (dim, ne, k, ff) = (2048usize, 256usize, 8usize, 512usize);
+    let gp = DeviceBuffer::from_slice(&q6k_pad212(get("blk.7.ffn_gate_exps.weight"))).unwrap();
+    let up = DeviceBuffer::from_slice(&q6k_pad212(get("blk.7.ffn_up_exps.weight"))).unwrap();
+    let mut seed = 77u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    let x: Vec<f32> = (0..dim).map(|_| rnd()).collect();
+    let dx = DeviceBuffer::from_slice(&x).unwrap();
+    for trial in 0..20 {
+        let mut logits: Vec<f32> = (0..ne).map(|_| rnd() * 4.0).collect();
+        if trial % 4 == 1 {
+            // exact ties among the top values
+            let top = logits.iter().cloned().fold(f32::MIN, f32::max);
+            for i in [3usize, 100, 200, 255] {
+                logits[i] = top;
+            }
+        }
+        let dl = DeviceBuffer::from_slice(&logits).unwrap();
+        let (mut i0, mut w0) = (DeviceBuffer::<i32>::new(k).unwrap(), DeviceBuffer::<f32>::new(k).unwrap());
+        let (mut i1, mut w1) = (DeviceBuffer::<i32>::new(k).unwrap(), DeviceBuffer::<f32>::new(k).unwrap());
+        let mut a0 = DeviceBuffer::<f32>::new(k * ff).unwrap();
+        let mut a1 = DeviceBuffer::<f32>::new(k * ff).unwrap();
+        moe_route(&dl, ne, k, &mut i0, &mut w0).unwrap();
+        moe_gate_up_q6k_p(&gp, &up, &i0, &dx, &mut a0, ff, dim, k).unwrap();
+        moe_gate_up_route_q6k_p(&gp, &up, &dl, ne, k, &mut i1, &mut w1, &dx, &mut a1, ff, dim).unwrap();
+        assert_eq!(i0.to_vec().unwrap(), i1.to_vec().unwrap(), "trial {trial}: ids");
+        let bits = |v: Vec<f32>| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(w0.to_vec().unwrap()), bits(w1.to_vec().unwrap()), "trial {trial}: weights");
+        assert_eq!(bits(a0.to_vec().unwrap()), bits(a1.to_vec().unwrap()), "trial {trial}: activations");
+    }
+    let dl = DeviceBuffer::from_slice(&(0..ne).map(|i| (i as f32 * 0.37).sin()).collect::<Vec<_>>()).unwrap();
+    let (mut i0, mut w0) = (DeviceBuffer::<i32>::new(k).unwrap(), DeviceBuffer::<f32>::new(k).unwrap());
+    let mut a0 = DeviceBuffer::<f32>::new(k * ff).unwrap();
+    let ru = 1e3 * time_ms(50, || moe_route(&dl, ne, k, &mut i0, &mut w0)).unwrap();
+    eprintln!("moe_route alone: {ru:.1} us");
+    for pair in 0..3 {
+        for fused in [pair % 2 == 1, pair % 2 == 0] {
+            let us = 1e3
+                * time_ms(50, || {
+                    if fused {
+                        moe_gate_up_route_q6k_p(&gp, &up, &dl, ne, k, &mut i0, &mut w0, &dx, &mut a0, ff, dim)
+                    } else {
+                        moe_route(&dl, ne, k, &mut i0, &mut w0)?;
+                        moe_gate_up_q6k_p(&gp, &up, &i0, &dx, &mut a0, ff, dim, k)
+                    }
+                })
+                .unwrap();
+            eprintln!("pair={pair} fused={fused} {us:.1} us");
+        }
+    }
+}

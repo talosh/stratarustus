@@ -108,6 +108,11 @@ mod sys {
             down: *const c_void, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32,
             ff: c_int, dim: c_int, k: c_int, s: *mut c_void,
         ) -> c_int;
+        pub fn wm_moe_gate_up_route_q6k_p(
+            gate: *const c_void, up: *const c_void, logits: *const f32, n_exp: c_int, k: c_int, ids: *mut i32, w: *mut f32,
+            x: *const f32, a: *mut f32, ff: c_int, dim: c_int, s: *mut c_void,
+        ) -> c_int;
+        pub fn wm_gated_add_at(y: *mut f32, x: *const f32, gl: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn wm_moe_down_q6k(
             down: *const c_void,
             ids: *const i32,
@@ -1071,6 +1076,44 @@ pub fn moe_gate_up_q6k_p(
     ck(unsafe {
         sys::wm_moe_gate_up_q6k_p(gate.ptr, up.ptr, ids.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, cur_stream())
     })
+}
+/// `moe_route` + `moe_gate_up_q6k_p` in one launch (E044, bit-identical routing). Writes ids / w for `moe_down_q6k_p`.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_route_q6k_p(
+    gate: &DeviceBuffer<u8>,
+    up: &DeviceBuffer<u8>,
+    logits: &DeviceBuffer<f32>,
+    n_exp: usize,
+    k: usize,
+    ids: &mut DeviceBuffer<i32>,
+    w: &mut DeviceBuffer<f32>,
+    x: &DeviceBuffer<f32>,
+    a: &mut DeviceBuffer<f32>,
+    ff: usize,
+    dim: usize,
+) -> Result<()> {
+    assert!(logits.len() >= n_exp && ids.len() >= k && w.len() >= k && x.len() >= dim && a.len() >= k * ff);
+    ck(unsafe {
+        sys::wm_moe_gate_up_route_q6k_p(
+            gate.ptr,
+            up.ptr,
+            logits.as_ptr(),
+            n_exp as c_int,
+            k as c_int,
+            ids.as_mut_ptr(),
+            w.as_mut_ptr(),
+            x.as_ptr(),
+            a.as_mut_ptr(),
+            ff as c_int,
+            dim as c_int,
+            cur_stream(),
+        )
+    })
+}
+/// y += sigmoid(gl[off]) * x (the shared-expert gate logit stored inside another vector, e.g. the router output).
+pub fn gated_add_at(y: &mut DeviceBuffer<f32>, x: &DeviceBuffer<f32>, gl: &DeviceBuffer<f32>, off: usize, n: usize) -> Result<()> {
+    assert!(y.len() >= n && x.len() >= n && gl.len() > off);
+    ck(unsafe { sys::wm_gated_add_at(y.as_mut_ptr(), x.as_ptr(), gl.as_ptr().add(off), n as c_int, cur_stream()) })
 }
 /// `moe_down_q6k` on `q6k_pad212` experts.
 #[allow(clippy::too_many_arguments)]
