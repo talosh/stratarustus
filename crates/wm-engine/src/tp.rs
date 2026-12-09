@@ -42,6 +42,8 @@ pub struct TpState {
     sc: Vec<Scratch>,
     ar: cu::Allreduce2,
     pub pos: usize,
+    /// Host time to enqueue the last token (up to the logits download), µs: diagnostic for launch-bound decode.
+    pub enqueue_us: f64,
 }
 
 fn mat_bytes(m: &DevMat) -> usize {
@@ -234,7 +236,8 @@ impl<'a> TpEngine<'a> {
             sc.push(Scratch::new(l0.router.rows(), 8 * l0.ff, [1, 1, 1], Some(self.head[c].rows()))?);
         }
         let ar = cu::Allreduce2::new(self.devs, D).map_err(e)?;
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0 })
+
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, enqueue_us: 0.0 })
     }
 
     fn mixer(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, pos: usize) -> R<()> {
@@ -295,6 +298,7 @@ impl<'a> TpEngine<'a> {
     /// One token at `st.pos`.
     pub fn forward(&self, st: &mut TpState, token: u32) -> R<Step> {
         let pos = st.pos;
+        let t_enq = std::time::Instant::now();
         st.ple.push_token(token);
         st.ple.pos = pos;
         let emb = self.reference.embedding(token);
@@ -359,6 +363,7 @@ impl<'a> TpEngine<'a> {
             let lg = sc.logits.as_mut().unwrap();
             self.head[c].mvq(&sc.x, &sc.qx, lg)?;
         }
+        st.enqueue_us = t_enq.elapsed().as_secs_f64() * 1e6;
         let mut logits = vec![];
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;

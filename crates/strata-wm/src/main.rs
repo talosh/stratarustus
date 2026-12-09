@@ -494,6 +494,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     let pf = t1.elapsed().as_secs_f64();
     let mut out = vec![];
     let mut ms = vec![];
+    let mut enq: Vec<f64> = vec![];
     let decode_start = std::time::Instant::now();
     for _ in 0..max_new {
         let next = wm_core::oracle::argmax(&last) as u32;
@@ -501,9 +502,16 @@ fn generate(args: &[String]) -> Result<(), String> {
         let t = std::time::Instant::now();
         last = en.forward(&mut st, next)?.logits;
         ms.push(t.elapsed().as_secs_f64() * 1e3);
+        if let Some(us) = wm_engine::AnyEngine::enqueue_us(&st) {
+            enq.push(us / 1e3);
+        }
     }
     let decode_seconds = decode_start.elapsed().as_secs_f64();
     println!("{}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+    if !enq.is_empty() {
+        enq.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!("host enqueue per token: median {:.2} ms (of the forward time below)", enq[enq.len() / 2]);
+    }
     let mut sorted = ms.clone();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let med = sorted[sorted.len() / 2];

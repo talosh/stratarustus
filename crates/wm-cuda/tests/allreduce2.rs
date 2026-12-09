@@ -102,3 +102,67 @@ fn run(mapped: bool) {
         eprintln!("8 KB all-reduce, {work} kernels between: {us:.1} us per step vs {base:.1} us without exchange -> {:.1} us per exchange", us - base);
     }
 }
+
+/// E042: device-synchronised exchange driven by one host thread per card: bit-identical to Allreduce2 + hc_inject,
+/// and its cost per round.
+#[test]
+fn xchg2_two_threads() {
+    let Some(d) = devs() else {
+        return;
+    };
+    let n = 2048;
+    let mut seed = 7u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    let xs: Vec<Vec<f32>> = (0..2).map(|_| (0..n).map(|_| rnd()).collect()).collect();
+    let h0: Vec<f32> = (0..4 * n).map(|_| rnd()).collect();
+    let inj = vec![0.5f32, -0.25, 0.125, 1.0];
+    let rounds = 30;
+    // reference: host f32 with the same operation order
+    let mut want = h0.clone();
+    for _ in 0..rounds {
+        for i in 0..n {
+            let v = xs[0][i] + xs[1][i];
+            for s in 0..4 {
+                want[s * n + i] = inj[s].mul_add(v, want[s * n + i]);
+            }
+        }
+    }
+    let x = Xchg2::new(d, n).unwrap();
+    let got: Vec<Vec<f32>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..2)
+            .map(|c| {
+                let (x, xs, h0, inj) = (&x, &xs, &h0, &inj);
+                sc.spawn(move || {
+                    set_device(d[c]).unwrap();
+                    let own = DeviceBuffer::from_slice(&xs[c]).unwrap();
+                    let mut h = DeviceBuffer::from_slice(h0).unwrap();
+                    let dinj = DeviceBuffer::from_slice(inj).unwrap();
+                    for _ in 0..rounds {
+                        x.put(c, &own).unwrap();
+                        x.inject(c, &mut h, &own, &dinj).unwrap();
+                    }
+                    let out = h.to_vec().unwrap();
+                    // cost: many rounds back to back, then the same rounds without the exchange kernels
+                    let reps = 2000;
+                    synchronize().unwrap();
+                    let t = std::time::Instant::now();
+                    for _ in 0..reps {
+                        x.put(c, &own).unwrap();
+                        x.inject(c, &mut h, &own, &dinj).unwrap();
+                    }
+                    synchronize().unwrap();
+                    let us = t.elapsed().as_secs_f64() * 1e6 / reps as f64;
+                    eprintln!("card {c}: put + wait + inject round {us:.1} us (both threads concurrently)");
+                    out
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(got[0].iter().zip(&got[1]).all(|(p, q)| p.to_bits() == q.to_bits()), "cards disagree");
+    let bad = got[0].iter().zip(&want).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+    assert_eq!(bad, 0, "{bad} values differ from the host reference");
+}

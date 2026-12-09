@@ -23,6 +23,11 @@ mod sys {
         pub fn cudaEventCreateWithFlags(e: *mut *mut c_void, flags: u32) -> c_int;
         pub fn cudaStreamWaitEvent(s: *mut c_void, e: *mut c_void, flags: u32) -> c_int;
         pub fn cudaHostAlloc(p: *mut *mut c_void, n: usize, flags: u32) -> c_int;
+        pub fn wm_xchg_put(x: *const f32, slots: *mut f32, seq: *mut u32, done: *mut u32, n: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_xchg_inject(
+            h: *mut f32, own: *const f32, other_slots: *const f32, own_seq: *const u32, other_seq: *const u32, inj: *const f32,
+            n: c_int, s: *mut c_void,
+        ) -> c_int;
         pub fn wm_copy_f32(dst: *mut f32, src: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn cudaFreeHost(p: *mut c_void) -> c_int;
         pub fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int, s: *mut c_void) -> c_int;
@@ -206,12 +211,22 @@ fn ck(e: c_int) -> Result<()> {
     }
 }
 
+/// The stream used by the wrappers on the calling thread (the legacy default stream for now).
+fn cur_stream() -> *mut c_void {
+    std::ptr::null_mut()
+}
+
 pub fn set_device(d: i32) -> Result<()> {
     ck(unsafe { sys::cudaSetDevice(d) })
 }
 pub fn synchronize() -> Result<()> {
     ck(unsafe { sys::cudaDeviceSynchronize() })
 }
+
+// SAFETY: a device allocation is just an address valid in any host thread (the CUDA runtime is thread-safe); Rust's
+// &/&mut rules still govern which thread may enqueue work that writes it.
+unsafe impl<T: Copy> Send for DeviceBuffer<T> {}
+unsafe impl<T: Copy> Sync for DeviceBuffer<T> {}
 
 /// A device allocation of `len` elements of T (plain-old-data only).
 pub struct DeviceBuffer<T: Copy> {
@@ -345,6 +360,67 @@ pub fn copy_h2d_async<T: Copy>(dst: &mut DeviceBuffer<T>, src: &PinnedHost<T>, o
     assert!(off + n <= src.len && n <= dst.len);
     let sz = std::mem::size_of::<T>();
     ck(unsafe { sys::cudaMemcpyAsync(dst.ptr, (src.ptr as *const u8).add(off * sz) as *const c_void, n * sz, 1, std::ptr::null_mut()) })
+}
+
+/// Two-card exchange synchronised on the devices (E042, kernels/xchg.cu): `put` on card c publishes its partial,
+/// `inject` on card c waits for the other card's partial and applies the hyper-connection write
+/// `h[s] += inj[s] * (own + other)`. No host events: each card may be driven by its own host thread. Bit-identical
+/// to `Allreduce2` + `hc_inject`.
+pub struct Xchg2 {
+    devs: [i32; 2],
+    slots: [PinnedHost<f32>; 2],
+    seq: [PinnedHost<u32>; 2],
+    done: [DeviceBuffer<u32>; 2], // per-card count of put blocks finished (reset by the last one)
+    n: usize,
+}
+// SAFETY: the raw pointers are device / pinned allocations owned by the struct; all mutation happens in kernels on
+// the owning card's stream, ordered by the device-side protocol above.
+unsafe impl Send for Xchg2 {}
+unsafe impl Sync for Xchg2 {}
+impl Xchg2 {
+    pub fn new(devs: [i32; 2], n: usize) -> Result<Self> {
+        let host0 = |len: usize| -> Result<PinnedHost<u32>> {
+            let h = PinnedHost::<u32>::new(len)?;
+            // SAFETY: freshly allocated, len elements, no device work uses it yet.
+            unsafe { std::ptr::write_bytes(h.ptr as *mut u32, 0, len) };
+            Ok(h)
+        };
+        let mut gets = vec![];
+        for &d in &devs {
+            set_device(d)?;
+            gets.push(DeviceBuffer::from_slice(&[0u32])?);
+        }
+        let g1 = gets.pop().unwrap();
+        let g0 = gets.pop().unwrap();
+        Ok(Xchg2 { devs, slots: [PinnedHost::new(2 * n)?, PinnedHost::new(2 * n)?], seq: [host0(1)?, host0(1)?], done: [g0, g1], n })
+    }
+    pub fn devices(&self) -> [i32; 2] {
+        self.devs
+    }
+    /// On card c (current device = devs[c]).
+    pub fn put(&self, c: usize, x: &DeviceBuffer<f32>) -> Result<()> {
+        assert!(x.len() >= self.n);
+        ck(unsafe {
+            sys::wm_xchg_put(x.as_ptr(), self.slots[c].ptr as *mut f32, self.seq[c].ptr as *mut u32, self.done[c].ptr as *mut u32, self.n as c_int, cur_stream())
+        })
+    }
+    /// On card c (current device = devs[c]): h [4][n] += inj[s] * (own + other card's last put).
+    pub fn inject(&self, c: usize, h: &mut DeviceBuffer<f32>, own: &DeviceBuffer<f32>, inj: &DeviceBuffer<f32>) -> Result<()> {
+        assert!(h.len() >= 4 * self.n && own.len() >= self.n && inj.len() >= 4);
+        let o = 1 - c;
+        ck(unsafe {
+            sys::wm_xchg_inject(
+                h.as_mut_ptr(),
+                own.as_ptr(),
+                self.slots[o].ptr as *const f32,
+                self.seq[c].ptr as *const u32,
+                self.seq[o].ptr as *const u32,
+                inj.as_ptr(),
+                self.n as c_int,
+                cur_stream(),
+            )
+        })
+    }
 }
 
 /// Sum of two partial vectors living on two devices, left on both: `x_c = x_c + x_other` (f32 addition commutes, so

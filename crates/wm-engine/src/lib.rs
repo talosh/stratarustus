@@ -703,6 +703,13 @@ impl<'a> AnyEngine<'a> {
             AnyEngine::Tp(en) => AnyState::Tp(en.new_state()?),
         })
     }
+    /// Host enqueue time of the last forward (µs), when the engine records it (H2).
+    pub fn enqueue_us(st: &AnyState) -> Option<f64> {
+        match st {
+            AnyState::Tp(s) => Some(s.enqueue_us),
+            _ => None,
+        }
+    }
     pub fn forward(&self, st: &mut AnyState, token: u32) -> R<Step> {
         match (self, st) {
             (AnyEngine::Layers(en), AnyState::Layers(s)) => en.forward(s, token),
