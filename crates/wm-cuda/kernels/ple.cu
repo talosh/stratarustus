@@ -61,7 +61,8 @@ __global__ void __launch_bounds__(256) ple_mix_k(const float* __restrict__ key, 
 }
 
 __global__ void ple_conv_k(const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w, float* __restrict__ ring,
-                           float* __restrict__ h, int pos) {
+                           float* __restrict__ h, const int* __restrict__ posp) {
+    const int pos = *posp;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= H) return;
     const float x0 = gvn[c];
@@ -77,7 +78,7 @@ __global__ void ple_conv_k(const float* __restrict__ gv, const float* __restrict
 }  // namespace
 
 extern "C" int wm_ple(const float* key, const float* value, const float* gk, const float* gq, const float* gc, const float* conv_w, float* gv,
-                      float* gvn, float* ring, float* h, int pos, float eps, void* stream) {
+                      float* gvn, float* ring, float* h, const int* pos, float eps, void* stream) {
     cudaStream_t s = (cudaStream_t) stream;
     ple_mix_k<<<HC, 256, 0, s>>>(key, value, h, gk, gq, gc, gv, gvn, eps);
     ple_conv_k<<<H / 256, 256, 0, s>>>(gv, gvn, conv_w, ring, h, pos);

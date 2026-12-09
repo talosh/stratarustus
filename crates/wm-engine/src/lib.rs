@@ -283,6 +283,7 @@ struct Scratch {
     logits: Option<DeviceBuffer<f32>>,
     qx: Qx,
     emb: DeviceBuffer<f32>, // PLE n-gram embedding [16 x 128]
+    pos: DeviceBuffer<i32>, // the token's position, for graph-safe kernels
 }
 
 impl Scratch {
@@ -317,6 +318,7 @@ impl Scratch {
             },
             qx: Qx::new(4096)?,
             emb: nb(D)?,
+            pos: DeviceBuffer::from_slice(&[0i32]).map_err(e)?,
         })
     }
 }

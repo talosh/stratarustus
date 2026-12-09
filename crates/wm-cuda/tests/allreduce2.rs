@@ -2,6 +2,10 @@
 //! exchange inside a stream of work. Needs WM_GPU_TESTS=1 and two devices (WM_GPUS=0,1).
 use wm_cuda::*;
 
+/// The two tests share each device's stream; xchg2's inject spins on the device, so running them concurrently can
+/// deadlock (a spinning kernel ahead of the other test's cross-device wait). Serialise them.
+static TWO_CARDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn devs() -> Option<[i32; 2]> {
     gpu_tests_enabled()?;
     let v: Vec<i32> = std::env::var("WM_GPUS").ok()?.split(',').filter_map(|s| s.parse().ok()).collect();
@@ -10,6 +14,7 @@ fn devs() -> Option<[i32; 2]> {
 
 #[test]
 fn allreduce2_sums_and_cost() {
+    let _g = TWO_CARDS.lock().unwrap_or_else(|e| e.into_inner());
     for mapped in [false, true] {
         run(mapped);
     }
@@ -107,6 +112,7 @@ fn run(mapped: bool) {
 /// and its cost per round.
 #[test]
 fn xchg2_two_threads() {
+    let _g = TWO_CARDS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(d) = devs() else {
         return;
     };

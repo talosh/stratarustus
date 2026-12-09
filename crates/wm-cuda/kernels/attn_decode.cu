@@ -33,8 +33,9 @@ __device__ float block_max256(float v, float* sh) {
 
 __global__ void __launch_bounds__(256) attn_prep_k(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin,
                                                    const float* __restrict__ qn, const float* __restrict__ kn, float* __restrict__ q,
-                                                   float* __restrict__ kc, float* __restrict__ vc, int pos, int rope_dims, float base, float eps, int NH,
-                                                   int NKV) {
+                                                   float* __restrict__ kc, float* __restrict__ vc, const int* __restrict__ posp, int rope_dims, float base, float eps,
+                                                   int NH, int NKV) {
+    const int pos = *posp;
     __shared__ float sh[8], buf[HD];
     const int h = blockIdx.x, d = threadIdx.x;
     const bool isq = h < NH;
@@ -60,7 +61,8 @@ __global__ void __launch_bounds__(256) attn_prep_k(const float* __restrict__ qg,
 }
 
 __global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, const float* __restrict__ qg, const float* __restrict__ kc,
-                                                  const float* __restrict__ vc, float* __restrict__ o, int n_ctx, int NH, int NKV) {
+                                                  const float* __restrict__ vc, float* __restrict__ o, const int* __restrict__ posp, int NH, int NKV) {
+    const int n_ctx = *posp + 1;
     __shared__ float sh[8], qs[HD], sc[MAXCTX];
     const int h = blockIdx.x, g = h / (NH / NKV), t = threadIdx.x;
     qs[t] = q[h * HD + t];
@@ -92,10 +94,11 @@ __global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, c
 // qg [nh][512] = W_q x (q | gate per head), k, v [nkv][256]; q_norm, k_norm [256]; q [nh][256] scratch;
 // kc, vc [max_ctx][nkv][256] (written at pos); o [nh][256].
 extern "C" int wm_attn_decode(const float* qg, const float* k, const float* v, const float* q_norm, const float* k_norm, float* q, float* kc,
-                              float* vc, float* o, int pos, int rope_dims, float base, float eps, int nh, int nkv, void* stream) {
-    if (pos >= MAXCTX || nh % nkv) return 1;
+                              float* vc, float* o, const int* pos, int rope_dims, float base, float eps, int nh, int nkv, void* stream) {
+    // pos lives in device memory (graph replay at any position); the caller checks pos < MAXCTX
+    if (nh % nkv) return 1;
     cudaStream_t s = (cudaStream_t) stream;
     attn_prep_k<<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv);
-    attn_dec_k<<<nh, 256, 0, s>>>(q, qg, kc, vc, o, pos + 1, nh, nkv);
+    attn_dec_k<<<nh, 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv);
     return (int) cudaGetLastError();
 }

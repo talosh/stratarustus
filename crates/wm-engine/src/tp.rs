@@ -42,6 +42,9 @@ pub struct TpState {
     sc: Vec<Scratch>,
     ar: cu::Allreduce2,
     pub pos: usize,
+    /// The whole-token graph (`WM_GRAPH=1`, taps off), captured on the first token.
+    graph: Option<cu::Graph>,
+    use_graph: bool,
     /// Host time to enqueue the last token (up to the logits download), µs: diagnostic for launch-bound decode.
     pub enqueue_us: f64,
 }
@@ -237,10 +240,10 @@ impl<'a> TpEngine<'a> {
         }
         let ar = cu::Allreduce2::new(self.devs, D).map_err(e)?;
 
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, enqueue_us: 0.0 })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, enqueue_us: 0.0, graph: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
     }
 
-    fn mixer(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, pos: usize) -> R<()> {
+    fn mixer(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch) -> R<()> {
         match (&l.mixer, &mut ls.mix) {
             (Mixer::Gdn { qkv, z, beta, alpha, w, out }, MixState::Gdn(gs)) => {
                 sc.qx.set(&sc.x, D)?;
@@ -257,7 +260,7 @@ impl<'a> TpEngine<'a> {
                 q.mvq(&sc.x, &sc.qx, &mut sc.big)?;
                 k.mvq(&sc.x, &sc.qx, &mut sc.k)?;
                 v.mvq(&sc.x, &sc.qx, &mut sc.v)?;
-                cu::attn_decode(&sc.big, &sc.k, &sc.v, q_norm, k_norm, ast, &mut sc.mid, pos, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+                cu::attn_decode_at(&sc.big, &sc.k, &sc.v, q_norm, k_norm, ast, &mut sc.mid, &sc.pos, self.rope_dims, self.rope_base, EPS).map_err(e)?;
                 sc.qx.set(&sc.mid, out.k())?;
                 out.mvq(&sc.mid, &sc.qx, &mut sc.o)
             }
@@ -297,8 +300,35 @@ impl<'a> TpEngine<'a> {
 
     /// One token at `st.pos`.
     pub fn forward(&self, st: &mut TpState, token: u32) -> R<Step> {
-        let pos = st.pos;
         let t_enq = std::time::Instant::now();
+        self.prepare(st, token)?;
+        let (mut taps, mut routing) = (vec![], vec![]);
+        if st.use_graph {
+            if st.graph.is_none() {
+                st.graph = Some(self.capture(st)?);
+            }
+            cu::set_device(self.devs[0]).map_err(e)?;
+            st.graph.as_ref().unwrap().launch().map_err(e)?;
+        } else {
+            self.body(st, &mut taps, &mut routing)?;
+        }
+        st.enqueue_us = t_enq.elapsed().as_secs_f64() * 1e6;
+        cu::set_device(self.devs[0]).map_err(e)?;
+        cu::stream_synchronize().map_err(e)?; // a graph launch completes when every node, on both cards, has
+        let mut logits = vec![];
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            cu::stream_synchronize().map_err(e)?;
+            logits.extend(st.sc[c].logits.as_ref().unwrap().to_vec().map_err(e)?);
+        }
+        st.pos += 1;
+        Ok(Step { taps, logits, routing })
+    }
+
+    /// Host side of a token: synchronous uploads of the embedding, the PLE rows and the position, on both cards.
+    fn prepare(&self, st: &mut TpState, token: u32) -> R<()> {
+        let pos = st.pos;
+        assert!(pos < cu::ATTN_MAX_CTX, "context limit {} (no QSA indexer yet)", cu::ATTN_MAX_CTX);
         st.ple.push_token(token);
         st.ple.pos = pos;
         let emb = self.reference.embedding(token);
@@ -306,25 +336,54 @@ impl<'a> TpEngine<'a> {
         for _ in 0..4 {
             hv.extend_from_slice(&emb);
         }
-        // synchronous uploads first, so the rest of the token enqueues without blocking
-        let ple_emb: Vec<Option<Vec<f32>>> = (0..self.layers.len()).map(|li| wm_ref::ple_embedding(&self.reference, li, &st.ple)).collect();
+        let ple_emb: Option<Vec<f32>> = (0..self.layers.len()).find_map(|li| wm_ref::ple_embedding(&self.reference, li, &st.ple));
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
-            st.sc[c].h.copy_from(&hv).map_err(e)?;
+            let sc = &mut st.sc[c];
+            sc.h.copy_from(&hv).map_err(e)?;
+            sc.pos.copy_from(&[pos as i32]).map_err(e)?;
+            if let Some(em) = &ple_emb {
+                sc.emb.copy_from(em).map_err(e)?;
+            }
         }
-        let (mut taps, mut routing) = (vec![], vec![]);
+        Ok(())
+    }
+
+    /// Capture `body` once as a two-card graph (origin: card 0's stream; card 1 forked in and joined by events).
+    fn capture(&self, st: &mut TpState) -> R<cu::Graph> {
+        cu::set_device(self.devs[0]).map_err(e)?;
+        let fork = cu::Event::new().map_err(e)?;
+        cu::set_device(self.devs[1]).map_err(e)?;
+        let join = cu::Event::new().map_err(e)?;
+        cu::set_device(self.devs[0]).map_err(e)?;
+        cu::capture_begin().map_err(e)?;
+        fork.record().map_err(e)?;
+        cu::set_device(self.devs[1]).map_err(e)?;
+        fork.wait().map_err(e)?;
+        let (mut t, mut r) = (vec![], vec![]);
+        self.body(st, &mut t, &mut r)?;
+        cu::set_device(self.devs[1]).map_err(e)?;
+        join.record().map_err(e)?;
+        cu::set_device(self.devs[0]).map_err(e)?;
+        join.wait().map_err(e)?;
+        let g = cu::capture_end().map_err(e)?;
+        eprintln!("captured the token graph");
+        Ok(g)
+    }
+
+    /// Every kernel and exchange of a token (no host copies unless taps are on).
+    fn body(&self, st: &mut TpState, taps: &mut Vec<Vec<f32>>, routing: &mut Vec<Vec<(usize, f32)>>) -> R<()> {
         for (li, pair) in self.layers.iter().enumerate() {
             for c in 0..2 {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc, ls) = (&pair[c], &mut st.sc[c], &mut st.layers[li][c]);
-                if let (Some(p), Some(ps), Some(em)) = (&l.ple, ls.ple.as_mut(), &ple_emb[li]) {
-                    sc.emb.copy_from(em).map_err(e)?; // 8 KB, layer 1 only (before any exchange of this token)
+                if let (Some(p), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
                     p.key.mv(&sc.emb, &mut sc.big)?;
                     p.value.mv(&sc.emb, &mut sc.o)?;
-                    cu::ple(&p.w, ps, &sc.big, &sc.o, &mut sc.h, pos, EPS).map_err(e)?;
+                    cu::ple_at(&p.w, ps, &sc.big, &sc.o, &mut sc.h, &sc.pos, EPS).map_err(e)?;
                 }
                 TpEngine::gr(&l.attn_hc, sc)?;
-                self.mixer(l, ls, sc, pos)?;
+                self.mixer(l, ls, sc)?;
             }
             {
                 let (a, b) = st.sc.split_at_mut(1);
@@ -363,14 +422,7 @@ impl<'a> TpEngine<'a> {
             let lg = sc.logits.as_mut().unwrap();
             self.head[c].mvq(&sc.x, &sc.qx, lg)?;
         }
-        st.enqueue_us = t_enq.elapsed().as_secs_f64() * 1e6;
-        let mut logits = vec![];
-        for c in 0..2 {
-            cu::set_device(self.devs[c]).map_err(e)?;
-            logits.extend(st.sc[c].logits.as_ref().unwrap().to_vec().map_err(e)?);
-        }
-        st.pos += 1;
-        Ok(Step { taps, logits, routing })
+        Ok(())
     }
 
     fn gr(g: &Gr, sc: &mut Scratch) -> R<()> {

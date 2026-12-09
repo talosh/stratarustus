@@ -10,6 +10,14 @@ mod sys {
     use super::*;
     extern "C" {
         pub fn cudaSetDevice(d: c_int) -> c_int;
+        pub fn cudaStreamCreate(s: *mut *mut c_void) -> c_int;
+        pub fn cudaStreamSynchronize(s: *mut c_void) -> c_int;
+        pub fn cudaStreamBeginCapture(s: *mut c_void, mode: c_int) -> c_int;
+        pub fn cudaStreamEndCapture(s: *mut c_void, g: *mut *mut c_void) -> c_int;
+        pub fn cudaGraphInstantiate(e: *mut *mut c_void, g: *mut c_void, flags: u64) -> c_int;
+        pub fn cudaGraphLaunch(e: *mut c_void, s: *mut c_void) -> c_int;
+        pub fn cudaGraphExecDestroy(e: *mut c_void) -> c_int;
+        pub fn cudaGraphDestroy(g: *mut c_void) -> c_int;
         pub fn cudaMalloc(p: *mut *mut c_void, n: usize) -> c_int;
         pub fn cudaFree(p: *mut c_void) -> c_int;
         pub fn cudaMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
@@ -122,7 +130,7 @@ mod sys {
             gvn: *mut f32,
             ring: *mut f32,
             h: *mut f32,
-            pos: c_int,
+            pos: *const i32,
             eps: f32,
             s: *mut c_void,
         ) -> c_int;
@@ -142,7 +150,7 @@ mod sys {
             kc: *mut f32,
             vc: *mut f32,
             o: *mut f32,
-            pos: c_int,
+            pos: *const i32,
             rope_dims: c_int,
             base: f32,
             eps: f32,
@@ -211,13 +219,76 @@ fn ck(e: c_int) -> Result<()> {
     }
 }
 
-/// The stream used by the wrappers on the calling thread (the legacy default stream for now).
-fn cur_stream() -> *mut c_void {
-    std::ptr::null_mut()
+thread_local! {
+    static CUR_DEV: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+static STREAMS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// The stream every wrapper launches on: one blocking stream per device (created on first use; it orders with the
+/// legacy default stream, so synchronous copies stay correct), which unlike the legacy stream can be captured into a
+/// CUDA graph. `WM_LEGACY_STREAM=1` uses the legacy default stream instead.
+pub fn cur_stream() -> *mut c_void {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LEGACY.get_or_init(|| std::env::var("WM_LEGACY_STREAM").as_deref() == Ok("1")) {
+        return std::ptr::null_mut();
+    }
+    let d = CUR_DEV.with(|c| c.get()) as usize;
+    let mut v = STREAMS.lock().unwrap();
+    if v.len() <= d {
+        v.resize(d + 1, 0);
+    }
+    if v[d] == 0 {
+        let mut st = std::ptr::null_mut();
+        // SAFETY: creates a stream on the current device (set_device has made d current on this thread).
+        unsafe { sys::cudaStreamCreate(&mut st) };
+        v[d] = st as usize;
+    }
+    v[d] as *mut c_void
 }
 
 pub fn set_device(d: i32) -> Result<()> {
-    ck(unsafe { sys::cudaSetDevice(d) })
+    ck(unsafe { sys::cudaSetDevice(d) })?;
+    CUR_DEV.with(|c| c.set(d));
+    Ok(())
+}
+/// A captured, instantiated CUDA graph (may span devices). Capture with `capture_begin` / `capture_end` on the
+/// current device's wrapper stream; launch on the same stream.
+pub struct Graph {
+    exec: *mut c_void,
+    g: *mut c_void,
+}
+// SAFETY: graph handles are process-wide CUDA objects.
+unsafe impl Send for Graph {}
+/// Start capturing the current device's wrapper stream (relaxed mode: other host threads / cudaSetDevice allowed).
+pub fn capture_begin() -> Result<()> {
+    ck(unsafe { sys::cudaStreamBeginCapture(cur_stream(), 2) })
+}
+/// End the capture started on the current device's stream and instantiate it.
+pub fn capture_end() -> Result<Graph> {
+    let mut g = std::ptr::null_mut();
+    ck(unsafe { sys::cudaStreamEndCapture(cur_stream(), &mut g) })?;
+    let mut exec = std::ptr::null_mut();
+    ck(unsafe { sys::cudaGraphInstantiate(&mut exec, g, 0) })?;
+    Ok(Graph { exec, g })
+}
+impl Graph {
+    /// Launch on the current device's wrapper stream (the capture's origin device).
+    pub fn launch(&self) -> Result<()> {
+        ck(unsafe { sys::cudaGraphLaunch(self.exec, cur_stream()) })
+    }
+}
+impl Drop for Graph {
+    fn drop(&mut self) {
+        unsafe {
+            sys::cudaGraphExecDestroy(self.exec);
+            sys::cudaGraphDestroy(self.g);
+        }
+    }
+}
+
+/// Wait for all work on the current device's wrapper stream.
+pub fn stream_synchronize() -> Result<()> {
+    ck(unsafe { sys::cudaStreamSynchronize(cur_stream()) })
 }
 pub fn synchronize() -> Result<()> {
     ck(unsafe { sys::cudaDeviceSynchronize() })
@@ -333,11 +404,11 @@ impl Event {
     }
     /// Record on the current device's default stream (the event must belong to the current device).
     pub fn record(&self) -> Result<()> {
-        ck(unsafe { sys::cudaEventRecord(self.0, std::ptr::null_mut()) })
+        ck(unsafe { sys::cudaEventRecord(self.0, cur_stream()) })
     }
     /// Make the current device's default stream wait for the last record (the event may be another device's).
     pub fn wait(&self) -> Result<()> {
-        ck(unsafe { sys::cudaStreamWaitEvent(std::ptr::null_mut(), self.0, 0) })
+        ck(unsafe { sys::cudaStreamWaitEvent(cur_stream(), self.0, 0) })
     }
     pub fn synchronize(&self) -> Result<()> {
         ck(unsafe { sys::cudaEventSynchronize(self.0) })
@@ -353,13 +424,13 @@ impl Drop for Event {
 pub fn copy_d2h_async<T: Copy>(dst: &PinnedHost<T>, off: usize, src: &DeviceBuffer<T>, n: usize) -> Result<()> {
     assert!(off + n <= dst.len && n <= src.len);
     let sz = std::mem::size_of::<T>();
-    ck(unsafe { sys::cudaMemcpyAsync((dst.ptr as *mut u8).add(off * sz) as *mut c_void, src.ptr, n * sz, 2, std::ptr::null_mut()) })
+    ck(unsafe { sys::cudaMemcpyAsync((dst.ptr as *mut u8).add(off * sz) as *mut c_void, src.ptr, n * sz, 2, cur_stream()) })
 }
 /// Async pinned host -> device copy of `n` elements from element offset `off` of `src`, on the default stream.
 pub fn copy_h2d_async<T: Copy>(dst: &mut DeviceBuffer<T>, src: &PinnedHost<T>, off: usize, n: usize) -> Result<()> {
     assert!(off + n <= src.len && n <= dst.len);
     let sz = std::mem::size_of::<T>();
-    ck(unsafe { sys::cudaMemcpyAsync(dst.ptr, (src.ptr as *const u8).add(off * sz) as *const c_void, n * sz, 1, std::ptr::null_mut()) })
+    ck(unsafe { sys::cudaMemcpyAsync(dst.ptr, (src.ptr as *const u8).add(off * sz) as *const c_void, n * sz, 1, cur_stream()) })
 }
 
 /// Two-card exchange synchronised on the devices (E042, kernels/xchg.cu): `put` on card c publishes its partial,
@@ -460,17 +531,17 @@ impl Allreduce2 {
             // SAFETY: slots hold 2 * cap f32; off + n <= 2 * cap. Pinned mapped memory is device-addressable (UVA).
             let slot = |h: &PinnedHost<f32>| unsafe { (h.ptr as *mut f32).add(off) };
             set_device(self.devs[0])?;
-            ck(unsafe { sys::wm_copy_f32(slot(&self.host[0]), x0.as_ptr(), n as c_int, std::ptr::null_mut()) })?;
+            ck(unsafe { sys::wm_copy_f32(slot(&self.host[0]), x0.as_ptr(), n as c_int, cur_stream()) })?;
             self.ready[0].record()?;
             set_device(self.devs[1])?;
-            ck(unsafe { sys::wm_copy_f32(slot(&self.host[1]), x1.as_ptr(), n as c_int, std::ptr::null_mut()) })?;
+            ck(unsafe { sys::wm_copy_f32(slot(&self.host[1]), x1.as_ptr(), n as c_int, cur_stream()) })?;
             self.ready[1].record()?;
             set_device(self.devs[0])?;
             self.ready[1].wait()?;
-            ck(unsafe { sys::wm_axpy(x0.as_mut_ptr(), slot(&self.host[1]), 1.0, n as c_int, std::ptr::null_mut()) })?;
+            ck(unsafe { sys::wm_axpy(x0.as_mut_ptr(), slot(&self.host[1]), 1.0, n as c_int, cur_stream()) })?;
             set_device(self.devs[1])?;
             self.ready[0].wait()?;
-            return ck(unsafe { sys::wm_axpy(x1.as_mut_ptr(), slot(&self.host[0]), 1.0, n as c_int, std::ptr::null_mut()) });
+            return ck(unsafe { sys::wm_axpy(x1.as_mut_ptr(), slot(&self.host[0]), 1.0, n as c_int, cur_stream()) });
         }
         set_device(self.devs[0])?;
         copy_d2h_async(&self.host[0], off, x0, n)?;
@@ -502,9 +573,9 @@ pub fn time_ms(reps: usize, mut f: impl FnMut() -> Result<()>) -> Result<f32> {
     for _ in 0..reps {
         let mut ms = 0f32;
         unsafe {
-            ck(sys::cudaEventRecord(a, std::ptr::null_mut()))?;
+            ck(sys::cudaEventRecord(a, cur_stream()))?;
             f()?;
-            ck(sys::cudaEventRecord(b, std::ptr::null_mut()))?;
+            ck(sys::cudaEventRecord(b, cur_stream()))?;
             ck(sys::cudaEventSynchronize(b))?;
             ck(sys::cudaEventElapsedTime(&mut ms, a, b))?;
         }
@@ -537,7 +608,7 @@ pub fn q8_0_matvec_f32(
             rows as c_int,
             k as c_int,
             t as c_int,
-            std::ptr::null_mut(),
+            cur_stream(),
         )
     })
 }
@@ -549,6 +620,8 @@ pub struct AttnDevState {
     pub q: DeviceBuffer<f32>,
     pub nh: usize,
     pub nkv: usize,
+    /// Position for `attn_decode` (uploaded by it); `attn_decode_at` takes a caller-owned one instead.
+    pub pos: DeviceBuffer<i32>,
 }
 pub const ATTN_MAX_CTX: usize = 2048;
 impl AttnDevState {
@@ -564,10 +637,12 @@ impl AttnDevState {
             q: DeviceBuffer::new(nh * 256)?,
             nh,
             nkv,
+            pos: DeviceBuffer::from_slice(&[0i32])?,
         })
     }
 }
 /// Attention decode for the token at `pos` (M3 v0): o [16 x 256] from the projections; appends K/V at `pos`.
+/// Attention decode for the token at `pos` (uploads `pos` into the state, then `attn_decode_at`).
 #[allow(clippy::too_many_arguments)]
 pub fn attn_decode(
     qg: &DeviceBuffer<f32>,
@@ -582,8 +657,30 @@ pub fn attn_decode(
     base: f32,
     eps: f32,
 ) -> Result<()> {
+    assert!(pos < ATTN_MAX_CTX);
+    let mut p = std::mem::replace(&mut st.pos, DeviceBuffer::new(1)?);
+    p.copy_from(&[pos as i32])?;
+    let r = attn_decode_at(qg, k, v, q_norm, k_norm, st, o, &p, rope_dims, base, eps);
+    st.pos = p;
+    r
+}
+/// Attention decode with the position in device memory (graph-safe). The caller keeps pos < ATTN_MAX_CTX.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_decode_at(
+    qg: &DeviceBuffer<f32>,
+    k: &DeviceBuffer<f32>,
+    v: &DeviceBuffer<f32>,
+    q_norm: &DeviceBuffer<f32>,
+    k_norm: &DeviceBuffer<f32>,
+    st: &mut AttnDevState,
+    o: &mut DeviceBuffer<f32>,
+    pos: &DeviceBuffer<i32>,
+    rope_dims: usize,
+    base: f32,
+    eps: f32,
+) -> Result<()> {
     let (nh, nkv) = (st.nh, st.nkv);
-    assert!(pos < ATTN_MAX_CTX && qg.len() >= nh * 512 && k.len() >= nkv * 256 && v.len() >= nkv * 256 && o.len() >= nh * 256);
+    assert!(qg.len() >= nh * 512 && k.len() >= nkv * 256 && v.len() >= nkv * 256 && o.len() >= nh * 256);
     ck(unsafe {
         sys::wm_attn_decode(
             qg.as_ptr(),
@@ -595,13 +692,13 @@ pub fn attn_decode(
             st.k.as_mut_ptr(),
             st.v.as_mut_ptr(),
             o.as_mut_ptr(),
-            pos as c_int,
+            pos.as_ptr(),
             rope_dims as c_int,
             base,
             eps,
             nh as c_int,
             nkv as c_int,
-            std::ptr::null_mut(),
+            cur_stream(),
         )
     })
 }
@@ -670,7 +767,7 @@ pub fn gdn_step(
             eps,
             nk as c_int,
             nv as c_int,
-            std::ptr::null_mut(),
+            cur_stream(),
         )
     })
 }
@@ -696,7 +793,7 @@ pub fn q6_k_matvec_f32(
             rows as c_int,
             k as c_int,
             t as c_int,
-            std::ptr::null_mut(),
+            cur_stream(),
         )
     })
 }
@@ -715,7 +812,7 @@ pub fn quantize_x_q8(
             xq.as_mut_ptr(),
             xd.as_mut_ptr(),
             n as c_int,
-            std::ptr::null_mut(),
+            cur_stream(),
         )
     })
 }
@@ -746,7 +843,7 @@ pub fn q8_0_matvec_dp4a(
             rows as c_int,
             k as c_int,
             t as c_int,
-            std::ptr::null_mut(),
+            cur_stream(),
         )
     })
 }
@@ -775,7 +872,7 @@ impl Q8Planes {
     pub fn matvec(&self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize) -> Result<()> {
         self.check_shape(xq, xd, y, rows, k);
         ck(unsafe {
-            sys::wm_q8_planes_matvec(self.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, std::ptr::null_mut())
+            sys::wm_q8_planes_matvec(self.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, cur_stream())
         })
     }
 
@@ -785,7 +882,7 @@ impl Q8Planes {
         assert_eq!(self.0.len(), up.0.len());
         ck(unsafe {
             sys::wm_q8_planes_swiglu(self.0.as_ptr(), up.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), a.as_mut_ptr(),
-                                     rows as c_int, k as c_int, std::ptr::null_mut())
+                                     rows as c_int, k as c_int, cur_stream())
         })
     }
 }
@@ -840,7 +937,7 @@ pub fn hc_gated_residual(
             sc.rstd.as_mut_ptr(),
             t as c_int,
             eps,
-            std::ptr::null_mut(),
+            cur_stream(),
         ))?;
         ck(sys::wm_hc_gr_b(
             h.as_ptr(),
@@ -852,7 +949,7 @@ pub fn hc_gated_residual(
             w_up.ptr,
             x.as_mut_ptr(),
             t as c_int,
-            std::ptr::null_mut(),
+            cur_stream(),
         ))
     }
 }
@@ -861,7 +958,7 @@ pub fn hc_gated_residual(
 /// Softmax + top-k + renormalise: ids [k], w [k] (wm-ref::route on the device).
 pub fn moe_route(logits: &DeviceBuffer<f32>, n_exp: usize, k: usize, ids: &mut DeviceBuffer<i32>, w: &mut DeviceBuffer<f32>) -> Result<()> {
     assert!(logits.len() >= n_exp && ids.len() >= k && w.len() >= k);
-    ck(unsafe { sys::wm_moe_route(logits.as_ptr(), n_exp as c_int, k as c_int, ids.as_mut_ptr(), w.as_mut_ptr(), std::ptr::null_mut()) })
+    ck(unsafe { sys::wm_moe_route(logits.as_ptr(), n_exp as c_int, k as c_int, ids.as_mut_ptr(), w.as_mut_ptr(), cur_stream()) })
 }
 /// a [k][ff] = silu(gate_e x) * (up_e x) for e = ids[j]; gate/up: resident Q6_K [n_exp][ff][dim].
 #[allow(clippy::too_many_arguments)]
@@ -877,7 +974,7 @@ pub fn moe_gate_up_q6k(
 ) -> Result<()> {
     assert!(x.len() >= dim && a.len() >= k * ff && ids.len() >= k);
     ck(unsafe {
-        sys::wm_moe_gate_up_q6k(gate.ptr, up.ptr, ids.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, std::ptr::null_mut())
+        sys::wm_moe_gate_up_q6k(gate.ptr, up.ptr, ids.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, cur_stream())
     })
 }
 /// y [dim] = sum_j w[j] down_{ids[j]} a[j]; down: resident Q6_K [n_exp][dim][ff].
@@ -894,7 +991,7 @@ pub fn moe_down_q6k(
 ) -> Result<()> {
     assert!(y.len() >= dim && a.len() >= k * ff && ids.len() >= k && w.len() >= k);
     ck(unsafe {
-        sys::wm_moe_down_q6k(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, std::ptr::null_mut())
+        sys::wm_moe_down_q6k(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, cur_stream())
     })
 }
 
@@ -911,14 +1008,23 @@ pub struct PleDevState {
     pub ring: DeviceBuffer<f32>,
     pub gv: DeviceBuffer<f32>,
     pub gvn: DeviceBuffer<f32>,
+    pub pos: DeviceBuffer<i32>,
 }
 impl PleDevState {
     pub fn new() -> Result<Self> {
-        Ok(PleDevState { ring: DeviceBuffer::from_slice(&vec![0f32; 9 * 8192])?, gv: DeviceBuffer::new(8192)?, gvn: DeviceBuffer::new(8192)? })
+        Ok(PleDevState { ring: DeviceBuffer::from_slice(&vec![0f32; 9 * 8192])?, gv: DeviceBuffer::new(8192)?, gvn: DeviceBuffer::new(8192)?, pos: DeviceBuffer::from_slice(&[0i32])? })
     }
 }
 /// h [8192] += PLE(h) for the token at `pos`, given key = W_k emb [8192] and value = W_v emb [2048].
 pub fn ple(w: &PleWeights, st: &mut PleDevState, key: &DeviceBuffer<f32>, value: &DeviceBuffer<f32>, h: &mut DeviceBuffer<f32>, pos: usize, eps: f32) -> Result<()> {
+    let mut p = std::mem::replace(&mut st.pos, DeviceBuffer::new(1)?);
+    p.copy_from(&[pos as i32])?;
+    let r = ple_at(w, st, key, value, h, &p, eps);
+    st.pos = p;
+    r
+}
+/// `ple` with the position in device memory (graph-safe).
+pub fn ple_at(w: &PleWeights, st: &mut PleDevState, key: &DeviceBuffer<f32>, value: &DeviceBuffer<f32>, h: &mut DeviceBuffer<f32>, pos: &DeviceBuffer<i32>, eps: f32) -> Result<()> {
     assert!(key.len() >= 8192 && value.len() >= 2048 && h.len() >= 8192);
     ck(unsafe {
         sys::wm_ple(
@@ -932,9 +1038,9 @@ pub fn ple(w: &PleWeights, st: &mut PleDevState, key: &DeviceBuffer<f32>, value:
             st.gvn.as_mut_ptr(),
             st.ring.as_mut_ptr(),
             h.as_mut_ptr(),
-            pos as c_int,
+            pos.as_ptr(),
             eps,
-            std::ptr::null_mut(),
+            cur_stream(),
         )
     })
 }
@@ -963,7 +1069,7 @@ pub fn moe_gate_up_q6k_p(
 ) -> Result<()> {
     assert!(x.len() >= dim && a.len() >= k * ff && ids.len() >= k);
     ck(unsafe {
-        sys::wm_moe_gate_up_q6k_p(gate.ptr, up.ptr, ids.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, std::ptr::null_mut())
+        sys::wm_moe_gate_up_q6k_p(gate.ptr, up.ptr, ids.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, cur_stream())
     })
 }
 /// `moe_down_q6k` on `q6k_pad212` experts.
@@ -980,36 +1086,36 @@ pub fn moe_down_q6k_p(
 ) -> Result<()> {
     assert!(y.len() >= dim && a.len() >= k * ff && ids.len() >= k && w.len() >= k);
     ck(unsafe {
-        sys::wm_moe_down_q6k_p(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, std::ptr::null_mut())
+        sys::wm_moe_down_q6k_p(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, cur_stream())
     })
 }
 
 // ---- small ops (kernels/elementwise.cu); all on the default stream
 pub fn f32_matvec(w: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize) -> Result<()> {
     assert!(w.len() >= rows * k && x.len() >= k && y.len() >= rows);
-    ck(unsafe { sys::wm_f32_matvec(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, std::ptr::null_mut()) })
+    ck(unsafe { sys::wm_f32_matvec(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, cur_stream()) })
 }
 /// h [4][2048] += o [2048] * inj [4]
 pub fn hc_inject(h: &mut DeviceBuffer<f32>, o: &DeviceBuffer<f32>, inj: &DeviceBuffer<f32>) -> Result<()> {
     assert!(h.len() >= 8192 && o.len() >= 2048 && inj.len() >= 4);
-    ck(unsafe { sys::wm_hc_inject(h.as_mut_ptr(), o.as_ptr(), inj.as_ptr(), std::ptr::null_mut()) })
+    ck(unsafe { sys::wm_hc_inject(h.as_mut_ptr(), o.as_ptr(), inj.as_ptr(), cur_stream()) })
 }
 pub fn swiglu(g: &DeviceBuffer<f32>, u: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, n: usize) -> Result<()> {
     assert!(g.len() >= n && u.len() >= n && a.len() >= n);
-    ck(unsafe { sys::wm_swiglu(g.as_ptr(), u.as_ptr(), a.as_mut_ptr(), n as c_int, std::ptr::null_mut()) })
+    ck(unsafe { sys::wm_swiglu(g.as_ptr(), u.as_ptr(), a.as_mut_ptr(), n as c_int, cur_stream()) })
 }
 pub fn axpy(y: &mut DeviceBuffer<f32>, x: &DeviceBuffer<f32>, w: f32, n: usize) -> Result<()> {
     assert!(y.len() >= n && x.len() >= n);
-    ck(unsafe { sys::wm_axpy(y.as_mut_ptr(), x.as_ptr(), w, n as c_int, std::ptr::null_mut()) })
+    ck(unsafe { sys::wm_axpy(y.as_mut_ptr(), x.as_ptr(), w, n as c_int, cur_stream()) })
 }
 /// y += sigmoid(gl[0]) * x
 pub fn gated_add(y: &mut DeviceBuffer<f32>, x: &DeviceBuffer<f32>, gl: &DeviceBuffer<f32>, n: usize) -> Result<()> {
     assert!(y.len() >= n && x.len() >= n && !gl.is_empty());
-    ck(unsafe { sys::wm_gated_add(y.as_mut_ptr(), x.as_ptr(), gl.as_ptr(), n as c_int, std::ptr::null_mut()) })
+    ck(unsafe { sys::wm_gated_add(y.as_mut_ptr(), x.as_ptr(), gl.as_ptr(), n as c_int, cur_stream()) })
 }
 pub fn stream_mean(h: &DeviceBuffer<f32>, out: &mut DeviceBuffer<f32>) -> Result<()> {
     assert!(h.len() >= 8192 && out.len() >= 2048);
-    ck(unsafe { sys::wm_stream_mean(h.as_ptr(), out.as_mut_ptr(), std::ptr::null_mut()) })
+    ck(unsafe { sys::wm_stream_mean(h.as_ptr(), out.as_mut_ptr(), cur_stream()) })
 }
 
 pub fn gpu_tests_enabled() -> Option<i32> {
