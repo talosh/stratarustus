@@ -20,6 +20,23 @@ mod sys {
         pub fn cudaEventSynchronize(e: *mut c_void) -> c_int;
         pub fn cudaEventElapsedTime(ms: *mut f32, a: *mut c_void, b: *mut c_void) -> c_int;
         pub fn cudaEventDestroy(e: *mut c_void) -> c_int;
+        pub fn wm_quantize_x_q8(
+            x: *const f32,
+            xq: *mut i8,
+            xd: *mut f32,
+            n: c_int,
+            s: *mut c_void,
+        ) -> c_int;
+        pub fn wm_q8_0_matvec_dp4a(
+            w: *const c_void,
+            xq: *const i8,
+            xd: *const f32,
+            y: *mut f32,
+            rows: c_int,
+            k: c_int,
+            t: c_int,
+            s: *mut c_void,
+        ) -> c_int;
         pub fn wm_q8_0_matvec_f32(
             w: *const c_void,
             x: *const f32,
@@ -168,6 +185,56 @@ pub fn q8_0_matvec_f32(
         sys::wm_q8_0_matvec_f32(
             w.ptr as *const c_void,
             x.as_ptr(),
+            y.as_mut_ptr(),
+            rows as c_int,
+            k as c_int,
+            t as c_int,
+            std::ptr::null_mut(),
+        )
+    })
+}
+
+/// Quantize f32 activations (len multiple of 32) to int8 per 32-block + f32 scales, for the DP4A kernels.
+pub fn quantize_x_q8(
+    x: &DeviceBuffer<f32>,
+    xq: &mut DeviceBuffer<i8>,
+    xd: &mut DeviceBuffer<f32>,
+    n: usize,
+) -> Result<()> {
+    assert!(n % 32 == 0 && x.len() >= n && xq.len() >= n && xd.len() >= n / 32);
+    ck(unsafe {
+        sys::wm_quantize_x_q8(
+            x.as_ptr(),
+            xq.as_mut_ptr(),
+            xd.as_mut_ptr(),
+            n as c_int,
+            std::ptr::null_mut(),
+        )
+    })
+}
+
+/// y[t][rows] = W(Q8_0) * dequant(xq[t]) with DP4A; xq/xd from `quantize_x_q8` over t*k values.
+pub fn q8_0_matvec_dp4a(
+    w: &DeviceBuffer<u8>,
+    xq: &DeviceBuffer<i8>,
+    xd: &DeviceBuffer<f32>,
+    y: &mut DeviceBuffer<f32>,
+    rows: usize,
+    k: usize,
+    t: usize,
+) -> Result<()> {
+    assert!(k % 32 == 0 && (1..=4).contains(&t));
+    assert!(
+        w.len() >= rows * k / 32 * 34
+            && xq.len() >= t * k
+            && xd.len() >= t * k / 32
+            && y.len() >= t * rows
+    );
+    ck(unsafe {
+        sys::wm_q8_0_matvec_dp4a(
+            w.ptr as *const c_void,
+            xq.as_ptr(),
+            xd.as_ptr(),
             y.as_mut_ptr(),
             rows as c_int,
             k as c_int,

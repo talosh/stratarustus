@@ -47,6 +47,7 @@ fn main() {
         .unwrap();
     assert!(st.success());
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=kernels"); // new files, not only edits
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=wmcuda");
     println!("cargo:rustc-link-search=native={cuda}/lib64");

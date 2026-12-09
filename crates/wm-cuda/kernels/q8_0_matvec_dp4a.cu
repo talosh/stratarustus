@@ -1,0 +1,80 @@
+// Q8_0 x int8-activation matvec with DP4A, T = 1..4 tokens (ROADMAP H4).
+//
+// Activations: wm_quantize_x_q8 turns x[T][k] f32 into int8 per 32-value block with an f32 scale (d = amax/127),
+// laid out xq[T][k] int8 + xd[T][k/32] f32. Weights: ggml Q8_0 rows (34-byte blocks, 2-byte aligned).
+// Work split: 4 lanes per weight block (8 weights each), so one warp covers 8 consecutive blocks = 272 contiguous
+// bytes per load step; ROWS warps per CTA, one row per warp. Each lane's 8 weights are 4 x u16 loads packed into
+// two int32 for two DP4A per token; the block's partial is scaled by d_w * d_x[t].
+#include <cuda_fp16.h>
+#include <cstdint>
+
+namespace {
+constexpr int QK = 32, BB = 34, WARPS = 4;
+
+__global__ void quantize_x_k(const float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xd, int n_blocks) {
+    // one warp per 32-value block: lane i owns value i
+    const int b = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (b >= n_blocks) return;
+    const float v = x[(size_t) b * QK + lane];
+    float a = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    const float d = a / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+    xq[(size_t) b * QK + lane] = (int8_t) __float2int_rn(v * id);
+    if (lane == 0) xd[b] = d;
+}
+
+template <int T>
+__global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                   float* __restrict__ y, int rows, int k) {
+    const int row = blockIdx.x * WARPS + threadIdx.y;
+    if (row >= rows) return;
+    const int lane = threadIdx.x, nb = k / QK, sub = lane & 3;
+    const uint8_t* wr = w + (size_t) row * nb * BB;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.f;
+    for (int b = lane >> 2; b < nb; b += 8) {
+        const uint8_t* blk = wr + (size_t) b * BB;
+        const float dw = __half2float(__ushort_as_half(__ldg((const unsigned short*) blk)));
+        const unsigned short* q16 = (const unsigned short*) (blk + 2 + 8 * sub);
+        const int w0 = (int) __ldg(q16) | ((int) __ldg(q16 + 1) << 16);
+        const int w1 = (int) __ldg(q16 + 2) | ((int) __ldg(q16 + 3) << 16);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const int2 xv = __ldg((const int2*) (xq + (size_t) t * k + (size_t) b * QK + 8 * sub));
+            int s = __dp4a(w0, xv.x, 0);
+            s = __dp4a(w1, xv.y, s);
+            acc[t] += dw * __ldg(xd + (size_t) t * nb + b) * (float) s;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float v = acc[t];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) y[(size_t) t * rows + row] = v;
+    }
+}
+}  // namespace
+
+extern "C" int wm_quantize_x_q8(const float* x, int8_t* xq, float* xd, int n, void* stream) {
+    if (n % QK != 0) return 1;
+    const int nb = n / QK, per = 8;   // 8 warps per CTA
+    quantize_x_k<<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb);
+    return (int) cudaGetLastError();
+}
+
+extern "C" int wm_q8_0_matvec_dp4a(const void* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, void* stream) {
+    if (k % QK != 0 || t < 1 || t > 4) return 1;
+    const dim3 blk(32, WARPS), grid((rows + WARPS - 1) / WARPS);
+    cudaStream_t s = (cudaStream_t) stream;
+    const uint8_t* wb = (const uint8_t*) w;
+    switch (t) {
+        case 1: q8_0_matvec_dp4a_k<1><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k); break;
+        case 2: q8_0_matvec_dp4a_k<2><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k); break;
+        case 3: q8_0_matvec_dp4a_k<3><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k); break;
+        case 4: q8_0_matvec_dp4a_k<4><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k); break;
+    }
+    return (int) cudaGetLastError();
+}

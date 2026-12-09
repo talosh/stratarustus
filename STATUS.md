@@ -18,11 +18,12 @@
 - Decode anatomy (E010): the cards run one after the other; host overhead is negligible; dense small ops dominate. Q8 is about as fast as Q6 because the engine re-quantises Q8's BF16 dense weights to Q8_0 (E011). Dense prefill GEMMs: an SGEMM route is 1.1–1.7x faster at some chunk sizes, worth ~5–10% of prefill (E012).
 
 ## In progress
-- M1: `bench/m1/arms.sh` runs interleaved A/B blocks on the reference engine. E013: `--spec 4 --spec-min-p 0.5` gave +6.4% geomean (n=2, noisy); needs more blocks.
+- M1: `bench/m1/arms.sh` runs interleaved A/B blocks. E013 (n=6): `--spec 4 --spec-min-p 0.5` +3.4% geomean → B2 config; `--spec 4` alone −3.3%. Remaining M1 flags: layer-split K sweep, `STRATA_SPLIT_MTP_BATCH`, `--pipeline-windows 0`, the sm_61 matvec table re-tune, and finding which deterministic setting causes the drift (E014).
 - M2: Cargo workspace (`crates/wm-core`, `crates/strata-wm`). Built with `target-cpu=westmere`; `tools/check_isa.sh` finds 0 AVX instructions.
   - `strata-wm inspect-model` reads the Q6 and Q8 GGUFs in ~0.1 s (mmap); all 1021 tensors' shapes and sizes match `tools/gguf_inventory.py`.
   - `strata-wm doctor` reports CPU flags and GPUs.
   - Oracle round trip done (E014): `bench/oracle/dump.sh` + `strata-wm oracle-compare`. It is bit-identical run to run and card to card in deterministic mode.
+  - `wm-cpu` (Q8_0 scalar reference) and `wm-cuda` (nvcc sm_61 build, cudart FFI). First kernels (E015): Q8_0 matvec, f32 and DP4A; DP4A ≈ upstream speed on 8192×2048 at T=3, weak on narrow outputs.
   - Left for M2: the `.strata` reader (Ultra; deferred, since Q6 is first), the `wm-cuda` FFI crate, `wm-cpu`, and a fixed prompt set in `bench/prompts/`.
 
 ## Next actions (M0, in order)

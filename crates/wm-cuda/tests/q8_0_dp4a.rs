@@ -1,0 +1,110 @@
+//! L0: DP4A Q8_0 matvec vs a scalar reference that quantizes the activations the same way. Needs WM_GPU_TESTS=1.
+use wm_cpu::q8_0;
+use wm_cuda::*;
+
+fn lcg(seed: &mut u64) -> f32 {
+    *seed = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    ((*seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+}
+
+/// Same quantization as kernels/q8_0_matvec_dp4a.cu: d = amax/127 (f32), q = round-half-even(x / d).
+fn quant_x(x: &[f32]) -> (Vec<i8>, Vec<f32>) {
+    let mut q = vec![];
+    let mut d = vec![];
+    for b in x.chunks_exact(32) {
+        let a = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let dd = a / 127.0;
+        let id = if dd != 0.0 { 1.0 / dd } else { 0.0 };
+        q.extend(b.iter().map(|v| (v * id).round_ties_even() as i8));
+        d.push(dd);
+    }
+    (q, d)
+}
+
+#[test]
+fn dp4a_matches_reference() {
+    let Some(dev) = gpu_tests_enabled() else {
+        eprintln!("skipped: set WM_GPU_TESTS=1");
+        return;
+    };
+    set_device(dev).unwrap();
+    let mut seed = 7u64;
+    for &(rows, k) in &[
+        (512usize, 2048usize),
+        (2048, 512),
+        (256, 8192),
+        (2048, 4096),
+        (37, 96),
+    ] {
+        let wf: Vec<f32> = (0..rows * k).map(|_| lcg(&mut seed)).collect();
+        let mut w = vec![];
+        for r in wf.chunks_exact(k) {
+            q8_0::quantize_row(r, &mut w);
+        }
+        let rb = k / 32 * 34;
+        for t in 1..=4 {
+            let x: Vec<f32> = (0..t * k).map(|_| lcg(&mut seed)).collect();
+            let (xq, xd) = quant_x(&x);
+            let dx = DeviceBuffer::from_slice(&x).unwrap();
+            let mut gq = DeviceBuffer::<i8>::new(t * k).unwrap();
+            let mut gd = DeviceBuffer::<f32>::new(t * k / 32).unwrap();
+            quantize_x_q8(&dx, &mut gq, &mut gd, t * k).unwrap();
+            assert_eq!(gq.to_vec().unwrap(), xq, "activation quantization differs");
+            let dw = DeviceBuffer::from_slice(&w).unwrap();
+            let mut dy = DeviceBuffer::<f32>::new(t * rows).unwrap();
+            q8_0_matvec_dp4a(&dw, &gq, &gd, &mut dy, rows, k, t).unwrap();
+            let got = dy.to_vec().unwrap();
+            let mut worst = 0f64;
+            for tt in 0..t {
+                for r in 0..rows {
+                    let wr = &w[r * rb..(r + 1) * rb];
+                    let mut s = 0f64;
+                    for b in 0..k / 32 {
+                        let blk = &wr[b * 34..(b + 1) * 34];
+                        let dw = q8_0::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+                        let isum: i32 = (0..32)
+                            .map(|i| (blk[2 + i] as i8) as i32 * xq[tt * k + b * 32 + i] as i32)
+                            .sum();
+                        s += dw * xd[tt * k / 32 + b] as f64 * isum as f64;
+                    }
+                    let g = got[tt * rows + r] as f64;
+                    worst = worst.max((g - s).abs() / (1.0 + s.abs()));
+                }
+            }
+            assert!(
+                worst < 1e-5,
+                "rows {rows} k {k} t {t}: worst rel err {worst:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dp4a_bandwidth() {
+    let Some(dev) = gpu_tests_enabled() else {
+        return;
+    };
+    set_device(dev).unwrap();
+    for &(rows, k) in &[
+        (8192usize, 2048usize),
+        (2048, 4096),
+        (512, 2048),
+        (256, 8192),
+    ] {
+        let w = vec![1u8; rows * k / 32 * 34];
+        let dw = DeviceBuffer::from_slice(&w).unwrap();
+        for t in 1..=4 {
+            let gq = DeviceBuffer::from_slice(&vec![1i8; t * k]).unwrap();
+            let gd = DeviceBuffer::from_slice(&vec![0.01f32; t * k / 32]).unwrap();
+            let mut dy = DeviceBuffer::<f32>::new(t * rows).unwrap();
+            let ms = time_ms(50, || q8_0_matvec_dp4a(&dw, &gq, &gd, &mut dy, rows, k, t)).unwrap();
+            eprintln!(
+                "q8_0 dp4a {rows:>5}x{k:<5} T={t}: {:7.1} us, {:4.0} GB/s of weights",
+                ms * 1e3,
+                w.len() as f64 / ms as f64 / 1e6
+            );
+        }
+    }
+}

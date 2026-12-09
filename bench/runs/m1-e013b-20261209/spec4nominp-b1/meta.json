@@ -1,0 +1,23 @@
+{
+ "argv": [
+  "bench/ref/run.py",
+  "--config",
+  "bench/runs/m1-e013b-20261209/configs/spec4nominp.json",
+  "--suite",
+  "suite",
+  "--cases",
+  "decode512$|decode2048|decode512@32k|code|reason|json",
+  "--reps",
+  "1",
+  "--out",
+  "bench/runs/m1-e013b-20261209/spec4nominp-b1"
+ ],
+ "config": "/mnt/StorageMedia/dev/stratarustus/bench/runs/m1-e013b-20261209/spec4nominp-b1/config.json",
+ "exe": "/mnt/StorageMedia/dev/stratarustus/upstream/build/gguf/strata",
+ "suite": "suite",
+ "reps": 1,
+ "started": 1796833091.0321298,
+ "upstream": "v0.2.29-dirty",
+ "load_s": 38.0,
+ "ended": 1796833274.6602547
+}
