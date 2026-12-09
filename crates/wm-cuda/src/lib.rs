@@ -37,6 +37,28 @@ mod sys {
             t: c_int,
             s: *mut c_void,
         ) -> c_int;
+        pub fn wm_hc_gr_a(
+            h: *const f32,
+            nw: *const f32,
+            wd: *const c_void,
+            wi: *const c_void,
+            pre: *mut f32,
+            inj: *mut f32,
+            rstd: *mut f32,
+            t: c_int,
+            eps: f32,
+            s: *mut c_void,
+        ) -> c_int;
+        pub fn wm_hc_gr_b(
+            h: *const f32,
+            nw: *const f32,
+            rstd: *const f32,
+            pre: *const f32,
+            wu: *const c_void,
+            x: *mut f32,
+            t: c_int,
+            s: *mut c_void,
+        ) -> c_int;
         pub fn wm_q8_0_matvec_f32(
             w: *const c_void,
             x: *const f32,
@@ -242,6 +264,68 @@ pub fn q8_0_matvec_dp4a(
             std::ptr::null_mut(),
         )
     })
+}
+
+/// Scratch for the hyper-connection GatedResidual (Qwen4: D 2048, HC 4, R 256), T <= 4 tokens.
+pub struct HcScratch {
+    pub pre: DeviceBuffer<f32>,
+    pub inj: DeviceBuffer<f32>,
+    pub rstd: DeviceBuffer<f32>,
+}
+impl HcScratch {
+    pub fn new() -> Result<Self> {
+        Ok(HcScratch {
+            pre: DeviceBuffer::new(4 * 256)?,
+            inj: DeviceBuffer::new(16)?,
+            rstd: DeviceBuffer::new(16)?,
+        })
+    }
+}
+
+/// GatedResidual (docs/QWEN4_MATH.md): x [t][2048] from h [t][8192]; inj [t][4] in `sc.inj` when `w_inj` is given.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_gated_residual(
+    h: &DeviceBuffer<f32>,
+    norm_w: &DeviceBuffer<f32>,
+    w_down: &DeviceBuffer<u8>,
+    w_up: &DeviceBuffer<u8>,
+    w_inj: Option<&DeviceBuffer<u8>>,
+    sc: &mut HcScratch,
+    x: &mut DeviceBuffer<f32>,
+    t: usize,
+    eps: f32,
+) -> Result<()> {
+    assert!(
+        (1..=4).contains(&t) && h.len() >= t * 8192 && norm_w.len() >= 8192 && x.len() >= t * 2048
+    );
+    assert!(w_down.len() >= 256 * 8192 / 32 * 34 && w_up.len() >= 8192 * 256 / 32 * 34);
+    let wi = w_inj
+        .map(|b| b.ptr as *const c_void)
+        .unwrap_or(std::ptr::null());
+    unsafe {
+        ck(sys::wm_hc_gr_a(
+            h.as_ptr(),
+            norm_w.as_ptr(),
+            w_down.ptr,
+            wi,
+            sc.pre.as_mut_ptr(),
+            sc.inj.as_mut_ptr(),
+            sc.rstd.as_mut_ptr(),
+            t as c_int,
+            eps,
+            std::ptr::null_mut(),
+        ))?;
+        ck(sys::wm_hc_gr_b(
+            h.as_ptr(),
+            norm_w.as_ptr(),
+            sc.rstd.as_ptr(),
+            sc.pre.as_ptr(),
+            w_up.ptr,
+            x.as_mut_ptr(),
+            t as c_int,
+            std::ptr::null_mut(),
+        ))
+    }
 }
 
 pub fn gpu_tests_enabled() -> Option<i32> {
