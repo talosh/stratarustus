@@ -342,6 +342,10 @@ impl<'a> TpEngine<'a> {
 
     /// Rows 0..t of the last window, next tokens `next[j]`, cache indices pos0 + j; one pass, or one per row
     /// with `WM_MTP_ROWS=0` (E079 revert).
+    /// A4: drafter rows from the window residual buffer (staged by the chunked prefill).
+    pub(super) fn mtp_window_rows_pub(&self, st: &mut TpState, next: &[u32], pos0: usize) -> R<()> {
+        self.mtp_window_rows(st, next, pos0, false).map(|_| ())
+    }
     fn mtp_window_rows(&self, st: &mut TpState, next: &[u32], pos0: usize, head: bool) -> R<Option<(u32, f32)>> {
         let t = next.len();
         if std::env::var("WM_MTP_ROWS").as_deref() == Ok("0") {

@@ -828,6 +828,7 @@ impl<'a> AnyEngine<'a> {
     /// `next`: the token after `tokens` (the MTP drafter, E078, fills its cache from every prefill row).
     pub fn prefill(&self, st: &mut AnyState, tokens: &[u32], next: u32) -> R<()> {
         match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) if tp::chunked_prefill_on() => en.prefill_chunks(s, tokens, next),
             (AnyEngine::Tp(en), AnyState::Tp(s)) => {
                 // E067: window rows for prefill (1..=8; default 8)
                 let w = std::env::var("WM_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).clamp(1, 8);

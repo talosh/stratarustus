@@ -287,6 +287,19 @@ __global__ void __launch_bounds__(32) moe_route_warp_k(const float* __restrict__
     }
 }
 
+// A4: routing for T rows in one launch (row = blockIdx.x; bitwise moe_route_warp_k per row)
+__global__ void __launch_bounds__(32) moe_route_rows_k(const float* __restrict__ logits, int rr, int k, int* __restrict__ ids, float* __restrict__ w) {
+    __shared__ int sid[8];
+    __shared__ float sw[8];
+    const int t = blockIdx.x;
+    route_warp(logits + (size_t) t * rr, k, sid, sw);
+    __syncwarp();
+    if (threadIdx.x < k) {
+        ids[t * 8 + threadIdx.x] = sid[threadIdx.x];
+        w[t * 8 + threadIdx.x] = sw[threadIdx.x];
+    }
+}
+
 // moe_gate_up_p_k with routing from the router logits; CTA (0, 0) also writes ids / w for moe_down and the taps.
 template <int NB>
 __global__ void __launch_bounds__(256) moe_gate_up_route_p_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up,
@@ -443,5 +456,11 @@ extern "C" int wm_moe_down_q6k_pt(const void* down, const int* ids, const float*
         moe_down_pt_k<2, 8><<<dim3(t, (dim + 7) / 8), 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
     else
         return 1;
+    return (int) cudaGetLastError();
+}
+// A4: ids / w [t][8] from router logits rows [t][rr] (n_exp = 256)
+extern "C" int wm_moe_route_rows(const float* logits, int rr, int n_exp, int k, int* ids, float* w, int t, void* s) {
+    if (n_exp != 256 || k > 8) return 1;
+    moe_route_rows_k<<<t, 32, 0, (cudaStream_t) s>>>(logits, rr, k, ids, w);
     return (int) cudaGetLastError();
 }

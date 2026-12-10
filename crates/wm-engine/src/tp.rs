@@ -6,6 +6,8 @@ use super::*;
 use std::ops::Range;
 
 mod mtp;
+mod prefill;
+pub use prefill::chunked_on as chunked_prefill_on;
 mod window;
 
 struct TpLayer {
@@ -60,6 +62,8 @@ pub struct TpState {
     use_graph: bool,
     /// Verify-window scratch (E056), created on first use.
     win: Option<window::WinState>,
+    /// A4: chunked-prefill scratch, created on first use.
+    pf: Option<prefill::PfState>,
     /// E078: the drafter's KV cache and scratch (when the engine has one).
     mtp: Option<mtp::MtpState>,
     /// Host time to enqueue the last token (up to the logits download), µs: diagnostic for launch-bound decode.
@@ -338,7 +342,7 @@ impl<'a> TpEngine<'a> {
             }
             None => None,
         };
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).

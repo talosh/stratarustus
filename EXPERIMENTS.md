@@ -99,3 +99,5 @@ E0xx are pre-project findings, made with upstream builds in `/home/agent/strata-
 ## Open hypotheses (from ROADMAP.md)
 
 H1 one card idle during decode · H2 expert parallelism · H3 graphs and fewer syncs · H4 small-M verify kernels · H5 grouped prefill · H6 Ultra on 2 cards · H7 CPU spill path · H8 PLE in RAM.
+
+| A4-1 | 2026-12-10 | Chunked prefill (WIP, default on; `WM_PREFILL=window` reverts): DP4A GEMM for the dense Q8 layers, grouped Q6_K experts, f32 GEMM for PLE / router, GatedResidual as GEMMs (`WM_PREFILL_GR=rows` reverts), row-batched route / inject / gated-add. GDN still row by row; attention in sub-batches of 8. | 2K-token prompt, chunk 256 | 202 → 386 t/s; 32 greedy ids equal to the window path. L0 kernel tests pass (`tests/prefill_kernels.rs`, relative error ≤ 2e-6). Chunk 512 runs out of VRAM on card 0. Profile: experts 35%, GatedResidual 26% before the GEMM form. | Next: faster expert GEMM, leaner scratch for bigger chunks, GDN scan kernel, KL vs wm-ref. |

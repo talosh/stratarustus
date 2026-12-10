@@ -1602,3 +1602,122 @@ pub fn expand_streams(h: &mut DeviceBuffer<f32>, e: &DeviceBuffer<f32>, rows: us
     assert!(rows >= 1 && h.len() >= rows * 8192 && e.len() >= rows * 2048);
     ck(unsafe { sys::wm_expand_streams(h.as_mut_ptr(), e.as_ptr(), rows as c_int, cur_stream()) })
 }
+
+// ---- A4 chunked prefill (kernels/prefill.cu, moe_q6k.cu)
+mod sys_pf {
+    use std::os::raw::{c_int, c_void};
+    extern "C" {
+        pub fn wm_mmq_q8p(w: *const u8, xq: *const i8, xd: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_mmq_q8p_swiglu(g: *const u8, u: *const u8, xq: *const i8, xd: *const f32, a: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_route_rows(logits: *const f32, rr: c_int, n_exp: c_int, k: c_int, ids: *mut i32, w: *mut f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_sort(ids: *const i32, t: c_int, offs: *mut i32, perm: *mut i32, s: *mut c_void) -> c_int;
+        pub fn wm_moe_gate_up_g(g: *const c_void, u: *const c_void, offs: *const i32, perm: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, max_pairs: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_down_g(d: *const c_void, offs: *const i32, perm: *const i32, a: *const f32, yp: *mut f32, ff: c_int, dim: c_int, max_pairs: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_combine(yp: *const f32, w: *const f32, y: *mut f32, t: c_int, dim: c_int, k: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_sgemm_f32(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_hc_inject_rows(h: *mut f32, o: *const f32, inj: *const f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_gated_add_rows(y: *mut f32, x: *const f32, lg: *const f32, rr: c_int, ne: c_int, t: c_int, s: *mut c_void) -> c_int;
+    }
+}
+
+impl Q8Planes {
+    /// A4: y [t][rows] = W x_t for a chunk of t rows (DP4A GEMM; same quantised operands as `matvec_t`).
+    pub fn gemm(&self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
+        assert!(k % 64 == 0 && self.0.len() == rows * (k / 32) * 34);
+        assert!(xq.len() >= t * k && xd.len() >= t * k / 32 && y.len() >= t * rows);
+        ck(unsafe { sys_pf::wm_mmq_q8p(self.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream()) })
+    }
+    /// A4: a [t][rows] = silu(gate x_t) * (up x_t).
+    pub fn gemm_swiglu(&self, up: &Q8Planes, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
+        assert!(k % 64 == 0 && self.0.len() == rows * (k / 32) * 34 && up.0.len() == self.0.len());
+        assert!(xq.len() >= t * k && xd.len() >= t * k / 32 && a.len() >= t * rows);
+        ck(unsafe {
+            sys_pf::wm_mmq_q8p_swiglu(self.0.as_ptr(), up.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), a.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream())
+        })
+    }
+}
+/// A4: routing for t rows of router logits [t][rr] (first 256 = experts): ids / w [t][8].
+pub fn moe_route_rows(logits: &DeviceBuffer<f32>, rr: usize, n_exp: usize, k: usize, ids: &mut DeviceBuffer<i32>, w: &mut DeviceBuffer<f32>, t: usize) -> Result<()> {
+    assert!(logits.len() >= t * rr && ids.len() >= t * 8 && w.len() >= t * 8);
+    ck(unsafe { sys_pf::wm_moe_route_rows(logits.as_ptr(), rr as c_int, n_exp as c_int, k as c_int, ids.as_mut_ptr(), w.as_mut_ptr(), t as c_int, cur_stream()) })
+}
+/// A4: (row, slot) pairs grouped by expert: offs [257], perm [t * 8].
+pub fn moe_sort(ids: &DeviceBuffer<i32>, t: usize, offs: &mut DeviceBuffer<i32>, perm: &mut DeviceBuffer<i32>) -> Result<()> {
+    assert!(ids.len() >= t * 8 && offs.len() >= 257 && perm.len() >= t * 8);
+    ck(unsafe { sys_pf::wm_moe_sort(ids.as_ptr(), t as c_int, offs.as_mut_ptr(), perm.as_mut_ptr(), cur_stream()) })
+}
+/// A4: a [t * 8][ff] per pair (grouped by expert).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_g(gate: &DeviceBuffer<u8>, up: &DeviceBuffer<u8>, offs: &DeviceBuffer<i32>, perm: &DeviceBuffer<i32>, x: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, ff: usize, dim: usize, t: usize) -> Result<()> {
+    assert!(x.len() >= t * dim && a.len() >= t * 8 * ff);
+    ck(unsafe {
+        sys_pf::wm_moe_gate_up_g(gate.as_ptr() as _, up.as_ptr() as _, offs.as_ptr(), perm.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, cur_stream())
+    })
+}
+/// A4: yp [t * 8][dim] per pair, then y [t][dim] = sum over slots of w * yp.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_g(down: &DeviceBuffer<u8>, offs: &DeviceBuffer<i32>, perm: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, yp: &mut DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
+    assert!(a.len() >= t * 8 * ff && yp.len() >= t * 8 * dim && y.len() >= t * dim && w.len() >= t * 8);
+    ck(unsafe { sys_pf::wm_moe_down_g(down.as_ptr() as _, offs.as_ptr(), perm.as_ptr(), a.as_ptr(), yp.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, cur_stream()) })?;
+    ck(unsafe { sys_pf::wm_moe_combine(yp.as_ptr(), w.as_ptr(), y.as_mut_ptr(), t as c_int, dim as c_int, k as c_int, cur_stream()) })
+}
+/// A4: y [t][rows] = W x_t for f32 weights.
+pub fn sgemm_f32(w: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
+    assert!(w.len() >= rows * k && x.len() >= t * k && y.len() >= t * rows);
+    ck(unsafe { sys_pf::wm_sgemm_f32(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream()) })
+}
+/// A4: h [t][4][2048] += o [t][2048] * inj [t][4] (bitwise `hc_inject` per row).
+pub fn hc_inject_rows(h: &mut DeviceBuffer<f32>, o: &DeviceBuffer<f32>, inj: &DeviceBuffer<f32>, t: usize) -> Result<()> {
+    assert!(h.len() >= t * 8192 && o.len() >= t * 2048 && inj.len() >= t * 4);
+    ck(unsafe { sys_pf::wm_hc_inject_rows(h.as_mut_ptr(), o.as_ptr(), inj.as_ptr(), t as c_int, cur_stream()) })
+}
+/// A4: y [t][2048] += sigmoid(lg[t][ne]) * x [t] (bitwise `gated_add_at` per row).
+pub fn gated_add_rows(y: &mut DeviceBuffer<f32>, x: &DeviceBuffer<f32>, lg: &DeviceBuffer<f32>, rr: usize, ne: usize, t: usize) -> Result<()> {
+    assert!(y.len() >= t * 2048 && x.len() >= t * 2048 && lg.len() >= t * rr && ne < rr);
+    ck(unsafe { sys_pf::wm_gated_add_rows(y.as_mut_ptr(), x.as_ptr(), lg.as_ptr(), rr as c_int, ne as c_int, t as c_int, cur_stream()) })
+}
+
+mod sys_gr {
+    use std::os::raw::{c_int, c_void};
+    extern "C" {
+        pub fn wm_gr_chunk(
+            h: *const f32, nw: *const f32, wd: *const u8, wu: *const u8, wi: *const u8, xq: *mut i8, xd: *mut f32, rstd: *mut f32, pre: *mut f32, tq: *mut i8, td: *mut f32,
+            gl: *mut f32, x: *mut f32, inj: *mut f32, t: c_int, eps: f32, s: *mut c_void,
+        ) -> c_int;
+    }
+}
+/// A4 scratch for `gr_chunk` (t rows).
+pub struct GrChunk {
+    pub xq: DeviceBuffer<i8>,
+    pub xd: DeviceBuffer<f32>,
+    pub rstd: DeviceBuffer<f32>,
+    pub pre: DeviceBuffer<f32>,
+    pub tq: DeviceBuffer<i8>,
+    pub td: DeviceBuffer<f32>,
+    pub gl: DeviceBuffer<f32>,
+}
+impl GrChunk {
+    pub fn new(t: usize) -> Result<Self> {
+        Ok(GrChunk {
+            xq: DeviceBuffer::new(t * 8192)?,
+            xd: DeviceBuffer::new(t * 256)?,
+            rstd: DeviceBuffer::new(t * 4)?,
+            pre: DeviceBuffer::new(t * 256)?,
+            tq: DeviceBuffer::new(t * 256)?,
+            td: DeviceBuffer::new(t * 8)?,
+            gl: DeviceBuffer::new(t * 8192)?,
+        })
+    }
+}
+/// A4: hyper-connection GatedResidual over t rows (planes-layout down / up, native inject): x [t][2048], inj [t][4].
+#[allow(clippy::too_many_arguments)]
+pub fn gr_chunk(h: &DeviceBuffer<f32>, norm_w: &DeviceBuffer<f32>, w_down: &DeviceBuffer<u8>, w_up: &DeviceBuffer<u8>, w_inj: Option<&DeviceBuffer<u8>>, s: &mut GrChunk, x: &mut DeviceBuffer<f32>, inj: &mut DeviceBuffer<f32>, t: usize, eps: f32) -> Result<()> {
+    assert!(t >= 1 && s.xq.len() >= t * 8192 && h.len() >= t * 8192 && x.len() >= t * 2048 && inj.len() >= t * 4);
+    assert!(w_down.len() == 256 * 8192 / 32 * 34 && w_up.len() == 8192 * 256 / 32 * 34);
+    ck(unsafe {
+        sys_gr::wm_gr_chunk(
+            h.as_ptr(), norm_w.as_ptr(), w_down.as_ptr(), w_up.as_ptr(), w_inj.map_or(std::ptr::null(), |w| w.as_ptr()), s.xq.as_mut_ptr(), s.xd.as_mut_ptr(),
+            s.rstd.as_mut_ptr(), s.pre.as_mut_ptr(), s.tq.as_mut_ptr(), s.td.as_mut_ptr(), s.gl.as_mut_ptr(), x.as_mut_ptr(), inj.as_mut_ptr(), t as c_int, eps, cur_stream(),
+        )
+    })
+}

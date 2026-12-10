@@ -1,0 +1,220 @@
+//! A4 L0: chunked-prefill kernels vs the decode / window kernels on the same operands.
+//! GEMMs: equal up to f32 summation order (relative error per output vs the row's scale);
+//! rows helpers: bitwise. Then cold timings of a 256-row chunk vs 8-row windows.
+//! Needs WM_GPU_TESTS=1 and WM_GGUF=<Q6 trunk> (real expert weights).
+use wm_cuda::*;
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|f| f.to_bits()).collect()
+}
+/// max |a - b| / (max |b| over the row block + tiny)
+fn rel(a: &[f32], b: &[f32], n: usize) -> f32 {
+    let mut worst = 0f32;
+    for (ra, rb) in a.chunks(n).zip(b.chunks(n)) {
+        let s = rb.iter().fold(0f32, |m, v| m.max(v.abs())) + 1e-30;
+        for (x, y) in ra.iter().zip(rb) {
+            worst = worst.max((x - y).abs() / s);
+        }
+    }
+    worst
+}
+
+#[test]
+fn prefill_kernels_match_and_time() {
+    let Some(dev) = gpu_tests_enabled() else {
+        return;
+    };
+    set_device(dev).unwrap();
+    let mut seed = 11u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    // ---- Q8 planes GEMM vs matvec_t (8-row windows)
+    for &(rows, k, t) in &[(1000usize, 2048usize, 100usize), (6176, 2048, 256), (2048, 4096, 37), (2048, 256, 256)] {
+        let mut blocks = vec![];
+        for _ in 0..rows * k / 32 {
+            // fp16 scale bits: exponent 6..9 (2^-9 .. 2^-6), random mantissa
+            let d: u16 = ((6 + (rnd().abs() * 3.99) as u16) << 10) | ((rnd().abs() * 1023.0) as u16);
+            blocks.extend_from_slice(&d.to_le_bytes());
+            for _ in 0..32 {
+                blocks.push(((rnd() * 127.0) as i8) as u8);
+            }
+        }
+        let w = Q8Planes::from_gguf(&blocks).unwrap();
+        let mut ublocks = blocks.clone();
+        for b in ublocks.chunks_mut(34) {
+            b[2..].reverse();
+        }
+        let u = Q8Planes::from_gguf(&ublocks).unwrap();
+        let x: Vec<f32> = (0..t * k).map(|_| rnd()).collect();
+        let dx = DeviceBuffer::from_slice(&x).unwrap();
+        let mut xq = DeviceBuffer::<i8>::new(t * k).unwrap();
+        let mut xd = DeviceBuffer::<f32>::new(t * k / 32).unwrap();
+        quantize_x_q8(&dx, &mut xq, &mut xd, t * k).unwrap();
+        let mut y = DeviceBuffer::<f32>::new(t * rows).unwrap();
+        let mut y8 = DeviceBuffer::<f32>::new(8 * rows).unwrap();
+        w.gemm(&xq, &xd, &mut y, rows, k, t).unwrap();
+        let yg = y.to_vec().unwrap();
+        let mut yr = vec![];
+        for c in (0..t).step_by(8) {
+            let n = (t - c).min(8);
+            w.matvec_t(&xq.slice(c * k, n * k), &xd.slice(c * k / 32, n * k / 32), &mut y8, rows, k, n).unwrap();
+            yr.extend_from_slice(&y8.to_vec().unwrap()[..n * rows]);
+        }
+        let e = rel(&yg, &yr, rows);
+        eprintln!("mmq {rows}x{k} t={t}: max rel err {e:.2e}");
+        assert!(e < 2e-6, "mmq {rows}x{k} t={t}: {e}");
+        // swiglu vs the planes swiglu per row
+        w.gemm_swiglu(&u, &xq, &xd, &mut y, rows, k, t).unwrap();
+        let ys = y.to_vec().unwrap();
+        let mut y1 = DeviceBuffer::<f32>::new(rows).unwrap();
+        let mut ws = vec![];
+        for j in 0..t {
+            w.swiglu(&u, &xq.slice(j * k, k), &xd.slice(j * k / 32, k / 32), &mut y1, rows, k).unwrap();
+            ws.extend_from_slice(&y1.to_vec().unwrap());
+        }
+        let e = rel(&ys, &ws, rows);
+        eprintln!("mmq swiglu {rows}x{k} t={t}: max rel err {e:.2e}");
+        assert!(e < 1e-5, "swiglu {e}");
+        if t == 256 {
+            let wide = time_ms(20, || w.gemm(&xq, &xd, &mut y, rows, k, t)).unwrap();
+            let win = time_ms(20, || {
+                for c in (0..t).step_by(8) {
+                    w.matvec_t(&xq.slice(c * k, 8 * k), &xd.slice(c * k / 32, 8 * k / 32), &mut y8, rows, k, 8)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            eprintln!("  {rows}x{k} T=256: gemm {wide:.3} ms vs 32 windows of 8 {win:.3} ms");
+        }
+    }
+    // ---- rows helpers: bitwise
+    let t = 64;
+    let lg: Vec<f32> = (0..t * 257).map(|_| rnd() * 4.0).collect();
+    let dlg = DeviceBuffer::from_slice(&lg).unwrap();
+    let (mut ids, mut wts) = (DeviceBuffer::<i32>::new(t * 8).unwrap(), DeviceBuffer::<f32>::new(t * 8).unwrap());
+    let (mut i1, mut w1) = (DeviceBuffer::<i32>::new(8).unwrap(), DeviceBuffer::<f32>::new(8).unwrap());
+    moe_route_rows(&dlg, 257, 256, 8, &mut ids, &mut wts, t).unwrap();
+    let (iv, wv) = (ids.to_vec().unwrap(), wts.to_vec().unwrap());
+    for j in 0..t {
+        moe_route(&dlg.slice(j * 257, 257), 256, 8, &mut i1, &mut w1).unwrap();
+        assert_eq!(i1.to_vec().unwrap(), iv[j * 8..j * 8 + 8]);
+        assert_eq!(bits(&w1.to_vec().unwrap()), bits(&wv[j * 8..j * 8 + 8]));
+    }
+    let h0: Vec<f32> = (0..t * 8192).map(|_| rnd()).collect();
+    let o: Vec<f32> = (0..t * 2048).map(|_| rnd()).collect();
+    let inj: Vec<f32> = (0..t * 4).map(|_| rnd()).collect();
+    let (mut h, do_, dinj) = (DeviceBuffer::from_slice(&h0).unwrap(), DeviceBuffer::from_slice(&o).unwrap(), DeviceBuffer::from_slice(&inj).unwrap());
+    let mut h1 = DeviceBuffer::from_slice(&h0).unwrap();
+    hc_inject_rows(&mut h, &do_, &dinj, t).unwrap();
+    for j in 0..t {
+        hc_inject(&mut h1.slice_mut(j * 8192, 8192), &do_.slice(j * 2048, 2048), &dinj.slice(j * 4, 4)).unwrap();
+    }
+    assert_eq!(bits(&h.to_vec().unwrap()), bits(&h1.to_vec().unwrap()), "hc_inject_rows");
+    let (mut ya, mut yb) = (DeviceBuffer::from_slice(&o).unwrap(), DeviceBuffer::from_slice(&o).unwrap());
+    let xv = DeviceBuffer::from_slice(&h0[..t * 2048]).unwrap();
+    gated_add_rows(&mut ya, &xv, &dlg, 257, 256, t).unwrap();
+    for j in 0..t {
+        gated_add_at(&mut yb.slice_mut(j * 2048, 2048), &xv.slice(j * 2048, 2048), &dlg.slice(j * 257, 257), 256, 2048).unwrap();
+    }
+    assert_eq!(bits(&ya.to_vec().unwrap()), bits(&yb.to_vec().unwrap()), "gated_add_rows");
+    eprintln!("rows helpers: bitwise");
+    // ---- f32 GEMM vs f32_matvec_t
+    let (rows, k, t) = (1024usize, 2048usize, 100usize);
+    let w: Vec<f32> = (0..rows * k).map(|_| rnd() * 0.05).collect();
+    let x: Vec<f32> = (0..t * k).map(|_| rnd()).collect();
+    let (dw, dx) = (DeviceBuffer::from_slice(&w).unwrap(), DeviceBuffer::from_slice(&x).unwrap());
+    let mut y = DeviceBuffer::<f32>::new(t * rows).unwrap();
+    let mut y1 = DeviceBuffer::<f32>::new(rows).unwrap();
+    sgemm_f32(&dw, &dx, &mut y, rows, k, t).unwrap();
+    let yg = y.to_vec().unwrap();
+    let mut yr = vec![];
+    for j in 0..t {
+        f32_matvec(&dw, &dx.slice(j * k, k), &mut y1, rows, k).unwrap();
+        yr.extend_from_slice(&y1.to_vec().unwrap());
+    }
+    let e = rel(&yg, &yr, rows);
+    eprintln!("sgemm {rows}x{k} t={t}: max rel err {e:.2e}");
+    assert!(e < 2e-6);
+    // ---- grouped experts on real layer-0 weights (H2 shard: ff 256)
+    let Ok(p) = std::env::var("WM_GGUF") else {
+        return;
+    };
+    let g = wm_core::gguf::GgufFile::open(&p).unwrap();
+    let (ff_all, ff, dim, kk) = (512usize, 256usize, 2048usize, 8usize);
+    let half = |name: &str| -> Vec<u8> {
+        let b = g.tensor_data(g.tensor(name).unwrap());
+        let per_row = b.len() / (256 * ff_all);
+        let mut out = vec![];
+        for e in 0..256 {
+            out.extend_from_slice(&b[(e * ff_all) * per_row..(e * ff_all + ff) * per_row]);
+        }
+        q6k_pad212(&out)
+    };
+    let gate = DeviceBuffer::from_slice(&half("blk.0.ffn_gate_exps.weight")).unwrap();
+    let up = DeviceBuffer::from_slice(&half("blk.0.ffn_up_exps.weight")).unwrap();
+    let down = {
+        let b = g.tensor_data(g.tensor("blk.0.ffn_down_exps.weight").unwrap());
+        let per_row = b.len() / (256 * dim);
+        let blk = per_row / 2;
+        let mut out = vec![];
+        for r in 0..256 * dim {
+            out.extend_from_slice(&b[r * per_row..r * per_row + blk]);
+        }
+        DeviceBuffer::from_slice(&q6k_pad212(&out)).unwrap()
+    };
+    for &t in &[37usize, 256, 512, 1024] {
+        // routing: 8 distinct experts per row, skewed towards low ids (real routing is uneven)
+        let mut ids = vec![];
+        for _ in 0..t {
+            let mut row: Vec<i32> = vec![];
+            while row.len() < 8 {
+                let e = ((rnd().abs() * rnd().abs()) * 256.0) as i32 % 256;
+                if !row.contains(&e) {
+                    row.push(e);
+                }
+            }
+            ids.extend(row);
+        }
+        let wv: Vec<f32> = (0..t * 8).map(|i| 0.05 + (i % 8) as f32 * 0.02).collect();
+        let x: Vec<f32> = (0..t * dim).map(|_| rnd()).collect();
+        let (di, dw, dx) = (DeviceBuffer::from_slice(&ids).unwrap(), DeviceBuffer::from_slice(&wv).unwrap(), DeviceBuffer::from_slice(&x).unwrap());
+        let (mut offs, mut perm) = (DeviceBuffer::<i32>::new(257).unwrap(), DeviceBuffer::<i32>::new(t * 8).unwrap());
+        let mut a = DeviceBuffer::<f32>::new(t * kk * ff).unwrap();
+        let mut yp = DeviceBuffer::<f32>::new(t * kk * dim).unwrap();
+        let mut y = DeviceBuffer::<f32>::new(t * dim).unwrap();
+        moe_sort(&di, t, &mut offs, &mut perm).unwrap();
+        moe_gate_up_g(&gate, &up, &offs, &perm, &dx, &mut a, ff, dim, t).unwrap();
+        moe_down_g(&down, &offs, &perm, &dw, &a, &mut yp, &mut y, ff, dim, kk, t).unwrap();
+        let (ag, yg) = (a.to_vec().unwrap(), y.to_vec().unwrap());
+        let (mut a1, mut y1) = (DeviceBuffer::<f32>::new(kk * ff).unwrap(), DeviceBuffer::<f32>::new(dim).unwrap());
+        let (mut ar, mut yr) = (vec![], vec![]);
+        for j in 0..t {
+            moe_gate_up_q6k_p(&gate, &up, &di.slice(j * 8, 8), &dx.slice(j * dim, dim), &mut a1, ff, dim, kk).unwrap();
+            moe_down_q6k_p(&down, &di.slice(j * 8, 8), &dw.slice(j * 8, 8), &a1, &mut y1, ff, dim, kk).unwrap();
+            ar.extend(a1.to_vec().unwrap());
+            yr.extend(y1.to_vec().unwrap());
+        }
+        let (ea, ey) = (rel(&ag, &ar, ff), rel(&yg, &yr, dim));
+        eprintln!("grouped experts t={t}: gate/up max rel err {ea:.2e}, down+combine {ey:.2e}");
+        assert!(ea < 1e-5 && ey < 1e-5, "experts {ea} {ey}");
+        if t >= 256 {
+            let gr = time_ms(10, || {
+                moe_sort(&di, t, &mut offs, &mut perm)?;
+                moe_gate_up_g(&gate, &up, &offs, &perm, &dx, &mut a, ff, dim, t)?;
+                moe_down_g(&down, &offs, &perm, &dw, &a, &mut yp, &mut y, ff, dim, kk, t)
+            })
+            .unwrap();
+            let win = time_ms(10, || {
+                for c in (0..t).step_by(8) {
+                    moe_gate_up_q6k_pt(&gate, &up, &di.slice(c * 8, 64), &dx.slice(c * dim, 8 * dim), &mut a, ff, dim, kk, 8)?;
+                    moe_down_q6k_pt(&down, &di.slice(c * 8, 64), &dw.slice(c * 8, 64), &a, &mut y, ff, dim, kk, 8)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            eprintln!("  experts T={t} (one layer shard): grouped {gr:.3} ms vs {} windows of 8 {win:.3} ms; {:.0} rows/ms grouped", t / 8, t as f32 / gr);
+        }
+    }
+}

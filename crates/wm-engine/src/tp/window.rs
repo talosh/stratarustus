@@ -26,12 +26,20 @@ pub(crate) struct WinState {
     order: [cu::Event; 2],
 }
 
+/// A4: card 0's window residual rows, writable (the chunked prefill stages its rows here for the drafter).
+pub(super) fn win_h_mut(w: &mut WinState) -> &mut DeviceBuffer<f32> {
+    &mut w.sc[0].h
+}
+
 /// Card 0's residual rows [t][8192] of the last window (the MTP drafter's input, E078).
 pub(super) fn win_h(w: &WinState) -> &DeviceBuffer<f32> {
     &w.sc[0].h
 }
 
 impl<'a> TpEngine<'a> {
+    pub(super) fn win_state_pub(&self, st: &mut TpState) -> R<()> {
+        self.win_state(st)
+    }
     fn win_state(&self, st: &mut TpState) -> R<()> {
         if st.win.is_none() {
             let mut sc = vec![];
