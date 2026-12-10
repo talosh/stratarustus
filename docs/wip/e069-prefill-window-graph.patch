@@ -1,0 +1,132 @@
+diff --git a/crates/wm-cuda/src/lib.rs b/crates/wm-cuda/src/lib.rs
+index 59f44c0..e0e3a1e 100644
+--- a/crates/wm-cuda/src/lib.rs
++++ b/crates/wm-cuda/src/lib.rs
+@@ -879,6 +879,14 @@ impl GdnDevState {
+         }
+         Ok(())
+     }
++    /// E069: make bank `i` the live state by copying it on the current stream (live pointers stay fixed, so a
++    /// captured graph keeps reading the live state).
++    pub fn commit_bank_copy(&mut self, i: usize) -> Result<()> {
++        let (cv, sv) = &self.bank[i];
++        let (nc, ns) = (self.conv.len(), self.s.len());
++        ck(unsafe { sys::wm_copy_f32(self.conv.as_mut_ptr(), cv.as_ptr(), nc as c_int, cur_stream()) })?;
++        ck(unsafe { sys::wm_copy_f32(self.s.as_mut_ptr(), sv.as_ptr(), ns as c_int, cur_stream()) })
++    }
+     /// Make bank `i` the live state (pointer swap, no copy): the state after verify-window row i.
+     pub fn commit_bank(&mut self, i: usize) {
+         let (cv, sv) = &mut self.bank[i];
+diff --git a/crates/wm-engine/src/tp/window.rs b/crates/wm-engine/src/tp/window.rs
+index 8a70b63..fb1cad4 100644
+--- a/crates/wm-engine/src/tp/window.rs
++++ b/crates/wm-engine/src/tp/window.rs
+@@ -16,6 +16,8 @@ pub(crate) struct WinState {
+     ar: cu::Allreduce2,
+     /// The pending (not yet accepted) window: start position, PLE history length, rows.
+     pending: Option<(usize, usize, usize)>,
++    /// E069: captured graph of a full (WMAX-row) head-less prefill window incl. the GDN commit copies.
++    pf_graph: Option<cu::Graph>,
+ }
+ 
+ impl<'a> TpEngine<'a> {
+@@ -35,7 +37,7 @@ impl<'a> TpEngine<'a> {
+                     }
+                 }
+             }
+-            st.win = Some(WinState { sc, ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)?, pending: None });
++            st.win = Some(WinState { sc, ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)?, pending: None, pf_graph: None });
+         }
+         Ok(())
+     }
+@@ -85,10 +87,59 @@ impl<'a> TpEngine<'a> {
+         let t = tokens.len();
+         self.win_state(st)?;
+         self.prepare_window(st, tokens)?;
++        // E069 (graph mode, full windows; WM_PF_GRAPH=0 reverts): one graph launch per window, commit by copy
++        if st.use_graph && t == WMAX && std::env::var("WM_PF_GRAPH").as_deref() != Ok("0") {
++            if st.win.as_ref().unwrap().pf_graph.is_none() {
++                let g = self.capture_prefill(st, t)?;
++                st.win.as_mut().unwrap().pf_graph = Some(g);
++            }
++            cu::set_device(self.devs[0]).map_err(e)?;
++            st.win.as_ref().unwrap().pf_graph.as_ref().unwrap().launch().map_err(e)?;
++            // the next window's synchronous uploads must not overtake this graph on either card
++            for c in 0..2 {
++                cu::set_device(self.devs[c]).map_err(e)?;
++                cu::stream_synchronize().map_err(e)?;
++            }
++            let w = st.win.as_mut().unwrap();
++            let (pos0, ple0, _) = w.pending.take().ok_or("no pending window")?;
++            st.pos = pos0 + t;
++            st.ple.truncate_tokens(ple0 + t);
++            st.ple.pos = st.pos.saturating_sub(1);
++            return Ok(());
++        }
+         self.window_body(st, t, false)?;
+         self.window_accept(st, t)
+     }
+ 
++    /// Capture body + GDN commit copies of a t-row head-less window (two cards: fork / join as the token graph).
++    fn capture_prefill(&self, st: &mut TpState, t: usize) -> R<cu::Graph> {
++        cu::set_device(self.devs[0]).map_err(e)?;
++        let fork = cu::Event::new().map_err(e)?;
++        cu::set_device(self.devs[1]).map_err(e)?;
++        let join = cu::Event::new().map_err(e)?;
++        cu::set_device(self.devs[0]).map_err(e)?;
++        cu::capture_begin().map_err(e)?;
++        fork.record().map_err(e)?;
++        cu::set_device(self.devs[1]).map_err(e)?;
++        fork.wait().map_err(e)?;
++        self.window_body(st, t, false)?;
++        for pair in st.layers.iter_mut() {
++            for (c, ls) in pair.iter_mut().enumerate() {
++                if let MixState::Gdn(g) = &mut ls.mix {
++                    cu::set_device(self.devs[c]).map_err(e)?;
++                    g.commit_bank_copy(t - 1).map_err(e)?;
++                }
++            }
++        }
++        cu::set_device(self.devs[1]).map_err(e)?;
++        join.record().map_err(e)?;
++        cu::set_device(self.devs[0]).map_err(e)?;
++        join.wait().map_err(e)?;
++        let g = cu::capture_end().map_err(e)?;
++        eprintln!("captured the prefill window graph ({t} rows)");
++        Ok(g)
++    }
++
+     /// `forward_window` leaving the window pending (`window_accept` decides how many rows stay).
+     pub fn forward_window_pending(&self, st: &mut TpState, tokens: &[u32]) -> R<Vec<Vec<f32>>> {
+         let t = tokens.len();
+@@ -161,10 +212,26 @@ impl<'a> TpEngine<'a> {
+                 cu::set_device(self.devs[c]).map_err(e)?;
+                 let (l, sc, ls) = (&pair[c], &mut w.sc[c], &mut st.layers[li][c]);
+                 if let (Some(p), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
+-                    for j in 0..t {
+-                        p.key.mv(&sc.emb.slice(j * D, D), &mut sc.big)?;
+-                        p.value.mv(&sc.emb.slice(j * D, D), &mut sc.o)?;
+-                        cu::ple_at(&p.w, ps, &sc.big, &sc.o, &mut sc.h.slice_mut(j * H, H), &sc.pos.slice(j, 1), EPS).map_err(e)?;
++                    // E068: f32 key / value projections over all rows in one launch each (per row bitwise)
++                    let (kr, vr) = (p.key.rows(), p.value.rows());
++                    let batched = t >= 2
++                        && matches!((&p.key, &p.value), (DevMat::F32(..), DevMat::F32(..)))
++                        && t * kr <= sc.big.len()
++                        && t * vr <= sc.o.len()
++                        && std::env::var("WM_PLE_T").as_deref() != Ok("0");
++                    if batched {
++                        p.key.mvq_t(&sc.emb, &sc.qx, &mut sc.big, t)?;
++                        p.value.mvq_t(&sc.emb, &sc.qx, &mut sc.o, t)?;
++                        for j in 0..t {
++                            cu::ple_at(&p.w, ps, &sc.big.slice(j * kr, kr), &sc.o.slice(j * vr, vr), &mut sc.h.slice_mut(j * H, H), &sc.pos.slice(j, 1), EPS)
++                                .map_err(e)?;
++                        }
++                    } else {
++                        for j in 0..t {
++                            p.key.mv(&sc.emb.slice(j * D, D), &mut sc.big)?;
++                            p.value.mv(&sc.emb.slice(j * D, D), &mut sc.o)?;
++                            cu::ple_at(&p.w, ps, &sc.big, &sc.o, &mut sc.h.slice_mut(j * H, H), &sc.pos.slice(j, 1), EPS).map_err(e)?;
++                        }
+                     }
+                 }
+                 Engine::gr_t(&l.attn_hc, sc, t)?;

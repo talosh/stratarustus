@@ -161,10 +161,26 @@ impl<'a> TpEngine<'a> {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc, ls) = (&pair[c], &mut w.sc[c], &mut st.layers[li][c]);
                 if let (Some(p), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
-                    for j in 0..t {
-                        p.key.mv(&sc.emb.slice(j * D, D), &mut sc.big)?;
-                        p.value.mv(&sc.emb.slice(j * D, D), &mut sc.o)?;
-                        cu::ple_at(&p.w, ps, &sc.big, &sc.o, &mut sc.h.slice_mut(j * H, H), &sc.pos.slice(j, 1), EPS).map_err(e)?;
+                    // E068: f32 key / value projections over all rows in one launch each (per row bitwise)
+                    let (kr, vr) = (p.key.rows(), p.value.rows());
+                    let batched = t >= 2
+                        && matches!((&p.key, &p.value), (DevMat::F32(..), DevMat::F32(..)))
+                        && t * kr <= sc.big.len()
+                        && t * vr <= sc.o.len()
+                        && std::env::var("WM_PLE_T").as_deref() != Ok("0");
+                    if batched {
+                        p.key.mvq_t(&sc.emb, &sc.qx, &mut sc.big, t)?;
+                        p.value.mvq_t(&sc.emb, &sc.qx, &mut sc.o, t)?;
+                        for j in 0..t {
+                            cu::ple_at(&p.w, ps, &sc.big.slice(j * kr, kr), &sc.o.slice(j * vr, vr), &mut sc.h.slice_mut(j * H, H), &sc.pos.slice(j, 1), EPS)
+                                .map_err(e)?;
+                        }
+                    } else {
+                        for j in 0..t {
+                            p.key.mv(&sc.emb.slice(j * D, D), &mut sc.big)?;
+                            p.value.mv(&sc.emb.slice(j * D, D), &mut sc.o)?;
+                            cu::ple_at(&p.w, ps, &sc.big, &sc.o, &mut sc.h.slice_mut(j * H, H), &sc.pos.slice(j, 1), EPS).map_err(e)?;
+                        }
                     }
                 }
                 Engine::gr_t(&l.attn_hc, sc, t)?;
