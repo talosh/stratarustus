@@ -2,6 +2,7 @@
 
 ## Q6 MVP checkpoint
 
+- The [Q6 dual-P5000 trial handoff](docs/mvp/Q6_P5000_TRIALS.md) records the 18/18 live API checks and 72 matching greedy IDs, the A4-4 reproduction command, and the next expert, GDN and MTP experiments. Consult the active run `a4-q6-ctx2016-20261210` before repeating A4-4.
 - The saved continuation history through `0b3a2a4` is integrated into main. It includes bounded
   256-row prefill, scratch reuse, the compatibility API launcher, and the strengthened ISA audit.
 - This session's preflight sees both P5000s idle and production off. The live compatibility API
