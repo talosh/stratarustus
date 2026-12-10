@@ -1,0 +1,13 @@
+
+running 1 test
+gdn in (packed)      6176x2048 (13.44 MB,  8 copies):  T1    28.7 us (1.00x T1, 469 GB/s)  T2    30.8 us (1.07x T1, 436 GB/s)  T3    32.2 us (1.12x T1, 418 GB/s)  T4    32.7 us (1.14x T1, 411 GB/s)  T5    34.6 us (1.21x T1, 388 GB/s)  T6    37.5 us (1.31x T1, 358 GB/s)  T7    41.0 us (1.43x T1, 328 GB/s)  T8    44.6 us (1.56x T1, 301 GB/s)
+attn in (packed)     4608x2048 (10.03 MB, 11 copies):  T1    23.1 us (1.00x T1, 434 GB/s)  T2    25.7 us (1.11x T1, 391 GB/s)  T3    26.4 us (1.14x T1, 379 GB/s)  T4    28.7 us (1.24x T1, 350 GB/s)  T5    28.6 us (1.24x T1, 350 GB/s)  T6    30.7 us (1.33x T1, 326 GB/s)  T7    34.8 us (1.50x T1, 289 GB/s)  T8    36.9 us (1.60x T1, 272 GB/s)
+mixer out            2048x2048 ( 4.46 MB, 23 copies):  T1    14.3 us (1.00x T1, 311 GB/s)  T2    16.1 us (1.12x T1, 277 GB/s)  T3    16.2 us (1.13x T1, 275 GB/s)  T4    17.0 us (1.19x T1, 262 GB/s)  T5    16.7 us (1.17x T1, 267 GB/s)  T6    18.1 us (1.26x T1, 246 GB/s)  T7    20.4 us (1.42x T1, 219 GB/s)  T8    22.3 us (1.56x T1, 200 GB/s)
+shared gate/up        256x2048 ( 0.56 MB, 24 copies):  T1     8.2 us (1.00x T1,  68 GB/s)  T2     8.2 us (1.00x T1,  68 GB/s)  T3    10.2 us (1.25x T1,  54 GB/s)  T4     9.4 us (1.14x T1,  59 GB/s)  T5     9.8 us (1.20x T1,  57 GB/s)  T6    10.2 us (1.25x T1,  54 GB/s)  T7    10.2 us (1.25x T1,  55 GB/s)  T8    10.2 us (1.25x T1,  54 GB/s)
+shared down          2048x 256 ( 0.56 MB, 24 copies):  T1     6.9 us (1.00x T1,  81 GB/s)  T2     8.2 us (1.19x T1,  68 GB/s)  T3     8.3 us (1.20x T1,  67 GB/s)  T4     8.6 us (1.25x T1,  65 GB/s)  T5     9.2 us (1.34x T1,  60 GB/s)  T6    10.0 us (1.46x T1,  56 GB/s)  T7    10.2 us (1.48x T1,  55 GB/s)  T8    10.4 us (1.51x T1,  54 GB/s)
+head half          124160x2048 (270.17 MB,  1 copies):  T1   453.2 us (1.00x T1, 596 GB/s)  T2   464.7 us (1.03x T1, 581 GB/s)  T3   471.2 us (1.04x T1, 573 GB/s)  T4   474.8 us (1.05x T1, 569 GB/s)  T5   479.2 us (1.06x T1, 564 GB/s)  T6   499.3 us (1.10x T1, 541 GB/s)  T7   557.4 us (1.23x T1, 485 GB/s)  T8   620.2 us (1.37x T1, 436 GB/s)
+per card per token (these projections only): T1 3.05 ms; one T-row window vs T serial tokens: T2 3.27 vs 6.10, T3 3.50 vs 9.15, T4 3.52 vs 12.19 ms
+test verifier_width_pricing ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.61s
+

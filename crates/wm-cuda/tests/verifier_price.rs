@@ -1,6 +1,6 @@
 //! Verifier pricing (OPTIMIZATION_TRIALS, large experiment step 1): one weight read for T = 2..4 rows vs T serial
 //! T = 1 reads, on the per-card H2 shard shapes, cold (copies rotated, > L2). Also asserts that every row of the
-//! width-T kernel is bit-identical to the T = 1 kernel. Needs WM_GPU_TESTS=1 and WM_GGUF=<Q6 trunk>.
+//! width-T kernel is bit-identical to the T = 1 kernel. Needs WM_GPU_TESTS=1 and WM_GGUF=<Q6 trunk>; WM_PRICE_TMAX=8 prices T up to 8.
 use wm_cuda::*;
 
 #[test]
@@ -37,7 +37,8 @@ fn verifier_width_pricing() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 33) as u32
     };
-    let mut total = [0f64; 5];
+    let tmax: usize = std::env::var("WM_PRICE_TMAX").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 8);
+    let mut total = [0f64; 9];
     for (name, rows, k, per_tok) in shapes {
         let bytes = rows * k / 32 * 34;
         let copies = (96usize << 20).div_ceil(bytes).clamp(1, 24);
@@ -47,13 +48,13 @@ fn verifier_width_pricing() {
                 Q8Planes::from_gguf(&pool[start..start + bytes]).unwrap()
             })
             .collect();
-        let xq: Vec<i8> = (0..4 * k).map(|_| (rnd() % 255) as i32 as i8).map(|v| v.wrapping_sub(127)).collect();
-        let xd: Vec<f32> = (0..4 * k / 32).map(|_| (rnd() % 1000) as f32 * 1e-4 + 1e-3).collect();
+        let xq: Vec<i8> = (0..8 * k).map(|_| (rnd() % 255) as i32 as i8).map(|v| v.wrapping_sub(127)).collect();
+        let xd: Vec<f32> = (0..8 * k / 32).map(|_| (rnd() % 1000) as f32 * 1e-4 + 1e-3).collect();
         let (dq, dd) = (DeviceBuffer::from_slice(&xq).unwrap(), DeviceBuffer::from_slice(&xd).unwrap());
-        let mut y = DeviceBuffer::<f32>::new(4 * rows).unwrap();
+        let mut y = DeviceBuffer::<f32>::new(8 * rows).unwrap();
         let mut y1 = DeviceBuffer::<f32>::new(rows).unwrap();
         // bit-identity: every row j of width t equals the width-1 kernel on input row j
-        for t in 1..=4 {
+        for t in 1..=tmax {
             mats[0].matvec_t(&dq, &dd, &mut y, rows, k, t).unwrap();
             let yt = y.to_vec().unwrap();
             for j in 0..t {
@@ -66,7 +67,7 @@ fn verifier_width_pricing() {
         }
         let mut line = format!("{name:18} {rows:6}x{k:4} ({:5.2} MB, {copies:2} copies):", bytes as f64 / 1e6);
         let mut t1 = 0f64;
-        for t in 1..=4 {
+        for t in 1..=tmax {
             let mut i = 0usize;
             let us = 1e3 * time_ms(4 * copies.max(25), || {
                 i += 1;

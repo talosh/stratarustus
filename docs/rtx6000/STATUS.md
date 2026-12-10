@@ -16,16 +16,20 @@ worktree on branch `rtx6000-t1`, IDs T1xx, merged into `rtx6000`). Every GPU com
 - **T004 graphed windows (default with `WM_GRAPH=1`, `WM_WIN_GRAPH=0` reverts): MTP emitted t/s 187.2 / 193.1 / 176.2 (+15%),
   bit-identical**, ids equal to the P5000 hashes. GDN bank commit is a device copy (fixed live buffers), so the single-token
   graph also survives windows now.
+- T005 (graphed drafter passes): no gain (0.0%), reverted. T006 step 1: the DP4A T-row dense kernels are bandwidth-bound at
+  T <= 4 and only mildly compute-bound at T = 8, so exact INT8 tensor cores could save at most ~2% (verify) / ~5% (prompt
+  windows); not built.
 
 ## Current best (2x RTX 6000, Q6, greedy, 512 new)
 `WM_Q8_PLANES=1 WM_GRAPH=1 strata-wm generate --gpus 0,1 --tp` (MTP default): **187.2 / 193.1 / 176.2 emitted t/s**
 (code1 / json / prose; `bench/runs/t6k-t004-*`). Plain decode 7.4 ms/token (135 t/s).
 
-## NEXT
-1. T005: graph the MTP drafter passes (about 40 launches per pass, up to 3 passes per window, each ending in a host sync).
-2. Capture all window graphs when the state is created (moves capture cost out of TTFT and short runs).
-3. Fresh profile after T004/T005: window kernels on Turing (q8p_t_smem_k, moe_*_pt, gr_*), then T2 retuning by compute capability.
-4. T4: `WM_ACT=f32` cost on sm_75 after the above; T3 tensor cores for prompt windows (T = 8).
+## NEXT (paused 2026-12-10 by the owner: GPUs handed to another session)
+1. T007: profile a graphed T = 4 window vs T = 1 per kernel to find where the extra ~6.4 ms goes (routed experts per row, GDN,
+   GatedResidual, attention, PLE); then T2 retuning of those kernels by compute capability.
+2. T006 step 2: raw IMMA capability on sm_75 (only matters if prompt windows grow beyond 8 rows).
+3. Capture all window graphs when the state is created (capture cost out of TTFT and short runs).
+4. T4: `WM_ACT=f32` cost on sm_75 after the above.
 
 ## BLOCKED
 - Nothing.
