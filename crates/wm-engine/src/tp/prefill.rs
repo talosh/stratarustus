@@ -14,15 +14,57 @@ use super::*;
 
 pub(crate) struct PfState {
     cap: usize,
-    sc: Vec<Scratch>,
+    sc: Vec<PrefillScratch>,
     ar: cu::Allreduce2,
-    yp: Vec<DeviceBuffer<f32>>,   // [cap * 8][D] per-pair expert outputs
     offs: Vec<DeviceBuffer<i32>>, // [257]
     perm: Vec<DeviceBuffer<i32>>, // [cap * 8]
     inj: Vec<DeviceBuffer<f32>>,  // [cap][4] the GatedResidual inject weights of the chunk
     gr: Vec<cu::GrChunk>,
     stage_x: Vec<f32>,
     stage_e: Vec<f32>,
+}
+
+struct PrefillScratch {
+    cap: usize,
+    h: DeviceBuffer<f32>,
+    x: DeviceBuffer<f32>,
+    o: DeviceBuffer<f32>,
+    y: DeviceBuffer<f32>,
+    // The mixer uses the leading rows for packed projections and core outputs.
+    // The MoE down projection later reuses the allocation for its per-pair outputs.
+    work: DeviceBuffer<f32>,
+    a: DeviceBuffer<f32>,
+    logits_r: DeviceBuffer<f32>,
+    ids: DeviceBuffer<i32>,
+    wts: DeviceBuffer<f32>,
+    act: DeviceBuffer<f32>,
+    hc: cu::HcScratch,
+    qx: Qx,
+    emb: DeviceBuffer<f32>,
+    pos: DeviceBuffer<i32>,
+}
+
+impl PrefillScratch {
+    fn new(layer: &TpLayer, cap: usize) -> R<Self> {
+        let rows = |n| DeviceBuffer::<f32>::new(cap * n).map_err(e);
+        Ok(Self {
+            cap,
+            h: rows(H)?,
+            x: rows(D)?,
+            o: rows(D)?,
+            y: rows(D)?,
+            work: rows(8 * D)?,
+            a: rows(layer.sh_gate.rows())?,
+            logits_r: rows(layer.router.rows())?,
+            ids: DeviceBuffer::new(cap * 8).map_err(e)?,
+            wts: rows(8)?,
+            act: rows(8 * layer.ff)?,
+            hc: cu::HcScratch::new().map_err(e)?,
+            qx: Qx::new(cap * 4096)?,
+            emb: rows(D)?,
+            pos: DeviceBuffer::new(cap).map_err(e)?,
+        })
+    }
 }
 
 fn chunk_rows() -> usize {
@@ -58,24 +100,22 @@ impl<'a> TpEngine<'a> {
             return Ok(());
         }
         st.pf = None;
-        let (mut sc, mut yp, mut offs, mut perm, mut inj, mut gr) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (mut sc, mut offs, mut perm, mut inj, mut gr) = (vec![], vec![], vec![], vec![], vec![]);
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
-            let l0 = &self.layers[0][c];
-            sc.push(Scratch::new_rows(l0.router.rows(), 8 * l0.ff, [1, 1, 1], None, cap)?);
-            yp.push(DeviceBuffer::new(cap * 8 * D).map_err(e)?);
+            sc.push(PrefillScratch::new(&self.layers[0][c], cap)?);
             offs.push(DeviceBuffer::new(257).map_err(e)?);
             perm.push(DeviceBuffer::new(cap * 8).map_err(e)?);
             inj.push(DeviceBuffer::new(cap * 4).map_err(e)?);
             gr.push(cu::GrChunk::new(cap).map_err(e)?);
         }
-        st.pf = Some(PfState { cap, sc, ar: cu::Allreduce2::new(self.devs, cap * D).map_err(e)?, yp, offs, perm, inj, gr, stage_x: vec![], stage_e: vec![] });
+        st.pf = Some(PfState { cap, sc, ar: cu::Allreduce2::new(self.devs, cap * D).map_err(e)?, offs, perm, inj, gr, stage_x: vec![], stage_e: vec![] });
         Ok(())
     }
 
     /// Feed `tokens` (consecutive prompt rows, any count) without logits; state and position advance as
     /// `prefill_window` would. `next` is the token after them (the MTP drafter's input for the last row).
-    pub fn prefill_chunks(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
+    pub(crate) fn prefill_chunks(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
         if tokens.is_empty() {
             return Ok(());
         }
@@ -132,10 +172,11 @@ impl<'a> TpEngine<'a> {
                 let (l, sc, ls) = (&pair[c], &mut p.sc[c], &mut st.layers[li][c]);
                 if let (Some(pb), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
                     let (kr, vr) = (pb.key.rows(), pb.value.rows());
-                    gemm_any(&pb.key, &sc.emb, &mut sc.qx, &mut sc.big, t, false)?;
+                    let mut key = sc.work.slice_mut(0, t * kr);
+                    gemm_any(&pb.key, &sc.emb, &mut sc.qx, &mut key, t, false)?;
                     gemm_any(&pb.value, &sc.emb, &mut sc.qx, &mut sc.o, t, false)?;
                     for j in 0..t {
-                        cu::ple_at(&pb.w, ps, &sc.big.slice(j * kr, kr), &sc.o.slice(j * vr, vr), &mut sc.h.slice_mut(j * H, H), &sc.pos.slice(j, 1), EPS).map_err(e)?;
+                        cu::ple_at(&pb.w, ps, &key.slice(j * kr, kr), &sc.o.slice(j * vr, vr), &mut sc.h.slice_mut(j * H, H), &sc.pos.slice(j, 1), EPS).map_err(e)?;
                     }
                 }
                 gr_chunk(&l.attn_hc, sc, &mut p.gr[c], &mut p.inj[c], t)?;
@@ -150,7 +191,7 @@ impl<'a> TpEngine<'a> {
                 let (l, sc) = (&pair[c], &mut p.sc[c]);
                 cu::hc_inject_rows(&mut sc.h, &sc.o, &p.inj[c], t).map_err(e)?;
                 gr_chunk(&l.ffn_hc, sc, &mut p.gr[c], &mut p.inj[c], t)?;
-                moe_chunk(l, sc, &mut p.yp[c], &mut p.offs[c], &mut p.perm[c], t, k, ne)?;
+                moe_chunk(l, sc, &mut p.offs[c], &mut p.perm[c], t, k, ne)?;
             }
             {
                 let (a, b) = p.sc.split_at_mut(1);
@@ -184,38 +225,39 @@ impl<'a> TpEngine<'a> {
         Ok(())
     }
 
-    fn mixer_chunk(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, t: usize) -> R<()> {
+    fn mixer_chunk(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut PrefillScratch, t: usize) -> R<()> {
+        let (mut big, mut core) = sc.work.split_at_mut(sc.cap * H);
         match (&l.mixer, &mut ls.mix) {
             (Mixer::GdnPacked { proj, rows, w, out }, MixState::Gdn(gs)) => {
                 let pr = proj.rows();
-                gemm_any(proj, &sc.x, &mut sc.qx, &mut sc.big, t, true)?;
+                gemm_any(proj, &sc.x, &mut sc.qx, &mut big, t, true)?;
                 let [r0, r1, r2, r3] = *rows;
                 let ok = out.k();
                 for j in 0..t {
                     let b = j * pr;
-                    let (raw, z) = (sc.big.slice(b, r0), sc.big.slice(b + r0, r1));
-                    let (bt, al) = (sc.big.slice(b + r0 + r1, r2), sc.big.slice(b + r0 + r1 + r2, r3));
-                    cu::gdn_step(w, gs, &raw, &z, &bt, &al, &mut sc.core.slice_mut(j * ok, ok), EPS).map_err(e)?;
+                    let (raw, z) = (big.slice(b, r0), big.slice(b + r0, r1));
+                    let (bt, al) = (big.slice(b + r0 + r1, r2), big.slice(b + r0 + r1 + r2, r3));
+                    cu::gdn_step(w, gs, &raw, &z, &bt, &al, &mut core.slice_mut(j * ok, ok), EPS).map_err(e)?;
                 }
-                gemm_any(out, &sc.core, &mut sc.qx, &mut sc.o, t, true)
+                gemm_any(out, &core, &mut sc.qx, &mut sc.o, t, true)
             }
             (Mixer::AttnPacked { proj, rows, q_norm, k_norm, out }, MixState::Attn(ast)) => {
                 let pr = proj.rows();
-                gemm_any(proj, &sc.x, &mut sc.qx, &mut sc.big, t, true)?;
+                gemm_any(proj, &sc.x, &mut sc.qx, &mut big, t, true)?;
                 let [r0, r1, _] = *rows;
                 let ok = out.k();
                 let mut j0 = 0;
                 while j0 < t {
                     let n = (t - j0).min(8);
                     cu::attn_decode_rows(
-                        &sc.big.slice(j0 * pr, n * pr),
+                        &big.slice(j0 * pr, n * pr),
                         r0,
                         r0 + r1,
                         pr,
                         q_norm,
                         k_norm,
                         ast,
-                        &mut sc.mid.slice_mut(j0 * ok, n * ok),
+                        &mut core.slice_mut(j0 * ok, n * ok),
                         ok,
                         &sc.pos.slice(j0, n),
                         n,
@@ -226,7 +268,7 @@ impl<'a> TpEngine<'a> {
                     .map_err(e)?;
                     j0 += n;
                 }
-                gemm_any(out, &sc.mid, &mut sc.qx, &mut sc.o, t, true)
+                gemm_any(out, &core, &mut sc.qx, &mut sc.o, t, true)
             }
             _ => Err("chunked prefill needs the packed planar mixers (WM_Q8_PLANES=1, WM_GDN_PACK / WM_ATTN_PACK on)".into()),
         }
@@ -249,7 +291,7 @@ fn gemm_any(m: &DevMat, x: &DeviceBuffer<f32>, qx: &mut Qx, y: &mut DeviceBuffer
 }
 
 /// GatedResidual over the chunk: GEMM form (planes weights; `WM_PREFILL_GR=rows` reverts to sub-batches of 8).
-fn gr_chunk(g: &Gr, sc: &mut Scratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffer<f32>, t: usize) -> R<()> {
+fn gr_chunk(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffer<f32>, t: usize) -> R<()> {
     if !g.planes || std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows") {
         return gr_rows(g, sc, inj, t);
     }
@@ -257,7 +299,7 @@ fn gr_chunk(g: &Gr, sc: &mut Scratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffe
 }
 
 /// GatedResidual over t rows in sub-batches of 8 (the window kernels); keeps each row's inject weights in `inj`.
-fn gr_rows(g: &Gr, sc: &mut Scratch, inj: &mut DeviceBuffer<f32>, t: usize) -> R<()> {
+fn gr_rows(g: &Gr, sc: &mut PrefillScratch, inj: &mut DeviceBuffer<f32>, t: usize) -> R<()> {
     let mut j0 = 0;
     while j0 < t {
         let n = (t - j0).min(8);
@@ -271,17 +313,17 @@ fn gr_rows(g: &Gr, sc: &mut Scratch, inj: &mut DeviceBuffer<f32>, t: usize) -> R
 
 /// Routed + shared experts over the chunk.
 #[allow(clippy::too_many_arguments)]
-fn moe_chunk(l: &TpLayer, sc: &mut Scratch, yp: &mut DeviceBuffer<f32>, offs: &mut DeviceBuffer<i32>, perm: &mut DeviceBuffer<i32>, t: usize, k: usize, ne: usize) -> R<()> {
+fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>, perm: &mut DeviceBuffer<i32>, t: usize, k: usize, ne: usize) -> R<()> {
     let rr = l.router.rows();
     if rr != ne + 1 || !l.padded || k != 8 || ne != 256 {
         return Err("chunked prefill needs the merged router, 256 experts top-8 and padded experts (defaults)".into());
     }
-    let (ff, sff) = (l.ff, l.sh_gate.rows());
+    let ff = l.ff;
     gemm_any(&l.router, &sc.x, &mut sc.qx, &mut sc.logits_r, t, true)?;
     cu::moe_route_rows(&sc.logits_r, rr, ne, k, &mut sc.ids, &mut sc.wts, t).map_err(e)?;
     cu::moe_sort(&sc.ids, t, offs, perm).map_err(e)?;
     cu::moe_gate_up_g(&l.gate_exps, &l.up_exps, offs, perm, &sc.x, &mut sc.act, ff, D, t).map_err(e)?;
-    cu::moe_down_g(&l.down_exps, offs, perm, &sc.wts, &sc.act, yp, &mut sc.y, ff, D, k, t).map_err(e)?;
+    cu::moe_down_g(&l.down_exps, offs, perm, &sc.wts, &sc.act, &mut sc.work, &mut sc.y, ff, D, k, t).map_err(e)?;
     match (&l.sh_gate, &l.sh_up) {
         (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) if kk % 64 == 0 => {
             sc.qx.set(&sc.x, t * D)?;
@@ -290,6 +332,5 @@ fn moe_chunk(l: &TpLayer, sc: &mut Scratch, yp: &mut DeviceBuffer<f32>, offs: &m
         _ => return Err("chunked prefill needs planar shared experts (WM_Q8_PLANES=1)".into()),
     }
     gemm_any(&l.sh_down, &sc.a, &mut sc.qx, &mut sc.o, t, true)?;
-    let _ = sff;
     cu::gated_add_rows(&mut sc.y, &sc.o, &sc.logits_r, rr, ne, t).map_err(e)
 }

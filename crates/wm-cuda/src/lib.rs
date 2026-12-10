@@ -449,6 +449,19 @@ impl<T: Copy> std::ops::DerefMut for DeviceSliceMut<'_, T> {
     }
 }
 impl<T: Copy> DeviceBuffer<T> {
+    /// Two writable views into disjoint ranges of this allocation.
+    pub fn split_at_mut(&mut self, mid: usize) -> (DeviceSliceMut<'_, T>, DeviceSliceMut<'_, T>) {
+        assert!(mid <= self.len);
+        let ptr = self.ptr.cast::<T>();
+        let view = |ptr: *mut T, len| DeviceSliceMut {
+            b: std::mem::ManuallyDrop::new(DeviceBuffer { ptr: ptr.cast(), len, _t: std::marker::PhantomData }),
+            _l: std::marker::PhantomData,
+        };
+        // SAFETY: mid is in bounds, the two ranges cannot overlap, and the
+        // views cannot outlive the exclusive borrow of the owning allocation.
+        (view(ptr, mid), view(unsafe { ptr.add(mid) }, self.len - mid))
+    }
+
     /// Elements off..off + len as a writable buffer (never freed through the view).
     pub fn slice_mut(&mut self, off: usize, len: usize) -> DeviceSliceMut<'_, T> {
         assert!(off + len <= self.len, "slice_mut {off}+{len} of {}", self.len);
