@@ -9,6 +9,7 @@
 // Replaces norm, quantise, down, act, up, mix and inject (7 dependent steps) with 2 kernels.
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 constexpr int D = 2048, HC = 4, H = HC * D, R = 256, QK = 32, BB = 34;
@@ -45,10 +46,11 @@ __device__ __forceinline__ void load_w8p(const uint8_t* w, size_t blk, size_t nb
 // Split-K by RMS group: CTA (rg, g) handles K-slice g (= group g, 2048 wide) of row group rg (8 W_down rows; rg == R / 8 is
 // the 4 W_inj rows). A slice is exactly one RMS group, so each CTA normalises only its own 2048 inputs. Partial sums go
 // to pre_p [HC][T][R] / inj_p [HC][T][HC]; gr_b adds the 4 partials (fixed order, deterministic).
-template <int T, bool P = false>
+template <int T, bool P = false, bool PRE = false>
 __global__ void __launch_bounds__(256) gr_a(const float* __restrict__ h, const float* __restrict__ nw, const uint8_t* __restrict__ wd,
                                             const uint8_t* __restrict__ wi, float* __restrict__ pre_p, float* __restrict__ inj_p,
-                                            float* __restrict__ rstd, float eps) {
+                                            float* __restrict__ rstd, float eps, const int8_t* __restrict__ xqg = nullptr,
+                                            const float* __restrict__ xdg = nullptr) {
     constexpr int NB_G = D / QK;   // 64 blocks per slice
     __shared__ __align__(16) int8_t xq[T][D];
     __shared__ float xd[T][NB_G];
@@ -70,6 +72,15 @@ __global__ void __launch_bounds__(256) gr_a(const float* __restrict__ h, const f
         if (planar) load_w8p(wd, pblk + (lane >> 2), pn, sub, w0, w1, dw);
         else load_w8(wr + (size_t) (lane >> 2) * BB, sub, w0, w1, dw);
     }
+    if constexpr (PRE) {
+        // E086: the slice's normalised, quantised rows come from gr_norm_k (computed once, not by each of 33 CTAs)
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            *(int2*) &xq[t][tid * 8] = __ldg((const int2*) (xqg + (size_t) t * H + g * D + tid * 8));
+            if ((tid & 3) == 0) xd[t][tid >> 2] = __ldg(xdg + t * NB_H + g * NB_G + (tid >> 2));
+        }
+        __syncthreads();
+    } else {
     // norm: thread owns 8 inputs: block tid / 4, part tid % 4
     const int off = g * D + tid * 8;
     const float4 nw0 = __ldg((const float4*) (nw + off)), nw1 = __ldg((const float4*) (nw + off + 4));
@@ -114,6 +125,7 @@ __global__ void __launch_bounds__(256) gr_a(const float* __restrict__ h, const f
         if ((tid & 3) == 0) xd[t][tid >> 2] = d;
     }
     __syncthreads();
+    }
     if (!active) return;
     float acc[T];
 #pragma unroll
@@ -143,13 +155,22 @@ __global__ void __launch_bounds__(256) gr_a(const float* __restrict__ h, const f
     }
 }
 
-template <int T, bool P = false>
+template <int T, bool P = false, bool PRE = false>
 __global__ void __launch_bounds__(256) gr_b(const float* __restrict__ h, const float* __restrict__ nw, const float* __restrict__ rstd,
                                             const float* __restrict__ pre_p, const float* __restrict__ inj_p, float* __restrict__ inj,
-                                            const uint8_t* __restrict__ wu, float* __restrict__ x) {
+                                            const uint8_t* __restrict__ wu, float* __restrict__ x, const int8_t* __restrict__ tqg = nullptr,
+                                            const float* __restrict__ tdg = nullptr) {
     __shared__ __align__(16) int8_t tq[T][R];
     __shared__ float td[T][NB_R];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if constexpr (PRE) {
+        // E086: silu(pre / 4) quantised once by gr_mid_k (which also wrote inj), not by each of 256 CTAs
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            tq[t][tid] = tqg[t * R + tid];
+            if (lane == 0) td[t][warp] = tdg[t * NB_R + warp];
+        }
+    } else {
     if (inj_p != nullptr && blockIdx.x == 0 && tid < T * HC) {
         const float v = inj_p[tid] + inj_p[T * HC + tid] + inj_p[2 * T * HC + tid] + inj_p[3 * T * HC + tid];
         inj[tid] = 2.f * sigmoidf_(v / (float) HC);
@@ -164,6 +185,7 @@ __global__ void __launch_bounds__(256) gr_b(const float* __restrict__ h, const f
         const float d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
         tq[t][tid] = (int8_t) __float2int_rn(v * id);
         if (lane == 0) td[t][warp] = d;
+    }
     }
     __syncthreads();
     const int col = blockIdx.x * 8 + warp, b = lane >> 2, sub = lane & 3;
@@ -191,6 +213,105 @@ __global__ void __launch_bounds__(256) gr_b(const float* __restrict__ h, const f
         for (int t = 0; t < T; ++t) x[(size_t) t * D + col] = acc[t] / (float) HC;
     }
 }
+// E086 prepasses (T >= 2): the per-row preparation gr_a / gr_b repeat in every CTA, done once. Same expressions in
+// the same order as the in-kernel code above (bit-identical results).
+template <int T>
+__global__ void __launch_bounds__(256) gr_norm_k(const float* __restrict__ h, const float* __restrict__ nw, float* __restrict__ rstd, float eps,
+                                                 int8_t* __restrict__ xqg, float* __restrict__ xdg) {
+    constexpr int NB_G = D / QK;
+    __shared__ float ssw[T][8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = blockIdx.x;
+    const int off = g * D + tid * 8;
+    const float4 nw0 = __ldg((const float4*) (nw + off)), nw1 = __ldg((const float4*) (nw + off + 4));
+    float n[T][8];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float4 a = __ldg((const float4*) (h + (size_t) t * H + off)), b = __ldg((const float4*) (h + (size_t) t * H + off + 4));
+        n[t][0] = a.x; n[t][1] = a.y; n[t][2] = a.z; n[t][3] = a.w;
+        n[t][4] = b.x; n[t][5] = b.y; n[t][6] = b.z; n[t][7] = b.w;
+        float ss = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) ss += n[t][j] * n[t][j];
+        ss = warp_sum(ss);
+        if (lane == 0) ssw[t][warp] = ss;
+    }
+    __syncthreads();
+    const float w8[8] = {nw0.x, nw0.y, nw0.z, nw0.w, nw1.x, nw1.y, nw1.z, nw1.w};
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float ss = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) ss += ssw[t][w];
+        const float r = rsqrtf(ss / (float) D + eps);
+        if (tid == 0) rstd[t * HC + g] = r;
+        float amax = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            n[t][j] *= r * w8[j];
+            amax = fmaxf(amax, fabsf(n[t][j]));
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const float d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+        int q[2];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int b0 = __float2int_rn(n[t][4 * k] * id) & 0xff, b1 = __float2int_rn(n[t][4 * k + 1] * id) & 0xff;
+            const int b2 = __float2int_rn(n[t][4 * k + 2] * id) & 0xff, b3 = __float2int_rn(n[t][4 * k + 3] * id) & 0xff;
+            q[k] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+        *(int2*) (xqg + (size_t) t * H + off) = make_int2(q[0], q[1]);
+        if ((tid & 3) == 0) xdg[t * NB_H + g * NB_G + (tid >> 2)] = d;
+    }
+}
+
+template <int T>
+__global__ void __launch_bounds__(256) gr_mid_k(const float* __restrict__ pre_p, const float* __restrict__ inj_p, float* __restrict__ inj,
+                                                int8_t* __restrict__ tqg, float* __restrict__ tdg) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (inj_p != nullptr && tid < T * HC) {
+        const float v = inj_p[tid] + inj_p[T * HC + tid] + inj_p[2 * T * HC + tid] + inj_p[3 * T * HC + tid];
+        inj[tid] = 2.f * sigmoidf_(v / (float) HC);
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float* p = pre_p + t * R + tid;
+        const float a = (__ldg(p) + __ldg(p + T * R) + __ldg(p + 2 * T * R) + __ldg(p + 3 * T * R)) / (float) HC;
+        const float v = a * sigmoidf_(a);
+        const float amax = warp_max(fabsf(v));
+        const float d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+        tqg[t * R + tid] = (int8_t) __float2int_rn(v * id);
+        if (lane == 0) tdg[t * NB_R + warp] = d;
+    }
+}
+
+bool gr_pre_on(int t) {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("WM_GR_PRE");
+        on = !(v && v[0] == '0');
+    }
+    return on && t >= 2;
+}
+// per-device prepass scratch (up to 8 rows): xq [8][H], xd [8][NB_H], tq [8][R], td [8][NB_R]
+struct GrPre {
+    int8_t* xq;
+    float* xd;
+    int8_t* tq;
+    float* td;
+};
+GrPre* gr_pre_scratch() {
+    static GrPre g[8] = {};
+    int d = 0;
+    cudaGetDevice(&d);
+    if (!g[d].xq) {
+        cudaMalloc(&g[d].xq, 8 * H);
+        cudaMalloc(&g[d].xd, sizeof(float) * 8 * NB_H);
+        cudaMalloc(&g[d].tq, 8 * R);
+        cudaMalloc(&g[d].td, sizeof(float) * 8 * NB_R);
+    }
+    return &g[d];
+}
 }  // namespace
 
 // pre_p [4][T][256] and inj_p [4][T][4] are partial sums (scratch); inj [T][4] (skipped if w_inj == null), rstd [T][4],
@@ -200,6 +321,26 @@ extern "C" int wm_hc_gr_a(const float* h, const float* norm_w, const void* w_dow
     const dim3 grid(R / 8 + (w_inj != nullptr ? 1 : 0), HC);
     cudaStream_t s = (cudaStream_t) stream;
     const uint8_t *wd = (const uint8_t*) w_down, *wi = (const uint8_t*) w_inj;
+    if (gr_pre_on(t)) {
+        GrPre* g = gr_pre_scratch();
+#define GRA(TT)                                                                                                                       \
+    gr_norm_k<TT><<<HC, 256, 0, s>>>(h, norm_w, rstd, eps, g->xq, g->xd);                                                               \
+    planes ? gr_a<TT, true, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps, g->xq, g->xd)                        \
+           : gr_a<TT, false, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps, g->xq, g->xd);                      \
+    break;
+        switch (t) {
+            case 2: GRA(2)
+            case 3: GRA(3)
+            case 4: GRA(4)
+            case 5: GRA(5)
+            case 6: GRA(6)
+            case 7: GRA(7)
+            case 8: GRA(8)
+            default: return 1;
+        }
+#undef GRA
+        return (int) cudaGetLastError();
+    }
     switch (t) {
         case 1: planes ? gr_a<1, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps) : gr_a<1><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
         case 2: planes ? gr_a<2, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps) : gr_a<2><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
@@ -218,6 +359,26 @@ extern "C" int wm_hc_gr_b(const float* h, const float* norm_w, const float* rstd
                           const void* w_up, float* x, int t, int planes, void* stream) {
     cudaStream_t s = (cudaStream_t) stream;
     const uint8_t* wu = (const uint8_t*) w_up;
+    if (gr_pre_on(t)) {
+        GrPre* g = gr_pre_scratch();
+#define GRB(TT)                                                                                                                       \
+    gr_mid_k<TT><<<1, 256, 0, s>>>(pre_p, inj_p, inj, g->tq, g->td);                                                                   \
+    planes ? gr_b<TT, true, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x, g->tq, g->td)                        \
+           : gr_b<TT, false, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x, g->tq, g->td);                      \
+    break;
+        switch (t) {
+            case 2: GRB(2)
+            case 3: GRB(3)
+            case 4: GRB(4)
+            case 5: GRB(5)
+            case 6: GRB(6)
+            case 7: GRB(7)
+            case 8: GRB(8)
+            default: return 1;
+        }
+#undef GRB
+        return (int) cudaGetLastError();
+    }
     switch (t) {
         case 1: planes ? gr_b<1, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x) : gr_b<1><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
         case 2: planes ? gr_b<2, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x) : gr_b<2><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
