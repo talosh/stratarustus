@@ -377,7 +377,7 @@ impl Server<'_> {
 
     fn fresh_state(&mut self) -> Result<(), String> {
         self.st = None; // free the old state's buffers first
-        self.st = Some(self.en.new_state()?);
+        self.st = Some(self.en.new_state_ctx(self.max_ctx)?);
         self.resident.clear();
         Ok(())
     }
@@ -606,7 +606,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             "--max-context" => {
-                max_ctx = v.parse::<usize>().map_err(|_| "--max-context")?.min(wm_cuda::ATTN_MAX_CTX);
+                max_ctx = v.parse::<usize>().map_err(|_| "--max-context")?;
                 i += 2;
             }
             "--chunk" => {

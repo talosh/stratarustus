@@ -766,6 +766,14 @@ impl<'a> AnyEngine<'a> {
             AnyEngine::Tp(en) => AnyState::Tp(en.new_state()?),
         })
     }
+    /// A3: a state holding `cap` tokens (H2; the layer-split engine holds ATTN_MAX_CTX).
+    pub fn new_state_ctx(&self, cap: usize) -> R<AnyState> {
+        Ok(match self {
+            AnyEngine::Layers(en) if cap <= wm_cuda::ATTN_MAX_CTX => AnyState::Layers(en.new_state()?),
+            AnyEngine::Layers(_) => return Err(format!("context {cap} needs --tp (the layer-split engine holds {})", wm_cuda::ATTN_MAX_CTX)),
+            AnyEngine::Tp(en) => AnyState::Tp(en.new_state_ctx(cap)?),
+        })
+    }
     /// Host enqueue time of the last forward (µs), when the engine records it (H2).
     pub fn enqueue_us(st: &AnyState) -> Option<f64> {
         match st {

@@ -20,6 +20,8 @@ pub(crate) struct PfState {
     perm: Vec<DeviceBuffer<i32>>, // [cap * 8]
     inj: Vec<DeviceBuffer<f32>>,  // [cap][4] the GatedResidual inject weights of the chunk
     gr: Vec<cu::GrChunk>,
+    /// A3: QSA selection scratch for sub-batches of 8 rows (capacity past ATTN_MAX_CTX)
+    qsa: Vec<Option<cu::QsaScratch>>,
     stage_x: Vec<f32>,
     stage_e: Vec<f32>,
 }
@@ -100,7 +102,7 @@ impl<'a> TpEngine<'a> {
             return Ok(());
         }
         st.pf = None;
-        let (mut sc, mut offs, mut perm, mut inj, mut gr) = (vec![], vec![], vec![], vec![], vec![]);
+        let (mut sc, mut offs, mut perm, mut inj, mut gr, mut qsa) = (vec![], vec![], vec![], vec![], vec![], vec![]);
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
             sc.push(PrefillScratch::new(&self.layers[0][c], cap)?);
@@ -108,8 +110,9 @@ impl<'a> TpEngine<'a> {
             perm.push(DeviceBuffer::new(cap * 8).map_err(e)?);
             inj.push(DeviceBuffer::new(cap * 4).map_err(e)?);
             gr.push(cu::GrChunk::new(cap).map_err(e)?);
+            qsa.push(if st.cap > cu::ATTN_MAX_CTX { Some(cu::QsaScratch::new(st.cap, 8, 8).map_err(e)?) } else { None });
         }
-        st.pf = Some(PfState { cap, sc, ar: cu::Allreduce2::new(self.devs, cap * D).map_err(e)?, offs, perm, inj, gr, stage_x: vec![], stage_e: vec![] });
+        st.pf = Some(PfState { cap, sc, ar: cu::Allreduce2::new(self.devs, cap * D).map_err(e)?, offs, perm, inj, gr, qsa, stage_x: vec![], stage_e: vec![] });
         Ok(())
     }
 
@@ -119,8 +122,8 @@ impl<'a> TpEngine<'a> {
         if tokens.is_empty() {
             return Ok(());
         }
-        if tokens.len() > cu::ATTN_MAX_CTX - st.pos {
-            return Err(format!("context limit {}", cu::ATTN_MAX_CTX));
+        if tokens.len() > st.cap.saturating_sub(st.pos) {
+            return Err(format!("context limit {}", st.cap));
         }
         let cap = chunk_rows().min(tokens.len());
         self.pf_state(st, cap)?;
@@ -180,7 +183,7 @@ impl<'a> TpEngine<'a> {
                     }
                 }
                 gr_chunk(&l.attn_hc, sc, &mut p.gr[c], &mut p.inj[c], t)?;
-                self.mixer_chunk(l, ls, sc, t)?;
+                self.mixer_chunk(l, ls, sc, p.qsa[c].as_mut(), t)?;
             }
             {
                 let (a, b) = p.sc.split_at_mut(1);
@@ -225,7 +228,7 @@ impl<'a> TpEngine<'a> {
         Ok(())
     }
 
-    fn mixer_chunk(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut PrefillScratch, t: usize) -> R<()> {
+    fn mixer_chunk(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut PrefillScratch, mut qsa: Option<&mut cu::QsaScratch>, t: usize) -> R<()> {
         let (mut big, mut core) = sc.work.split_at_mut(sc.cap * H);
         match (&l.mixer, &mut ls.mix) {
             (Mixer::GdnPacked { proj, rows, w, out }, MixState::Gdn(gs)) => {
@@ -266,6 +269,9 @@ impl<'a> TpEngine<'a> {
                         EPS,
                     )
                     .map_err(e)?;
+                    if let Some(qs) = qsa.as_deref_mut() {
+                        self.qsa_attn(l, &mut ls.qsa, ast, qs, &sc.x.slice(j0 * D, n * D), &sc.pos.slice(j0, n), &big.slice(j0 * pr, n * pr), pr, &mut core.slice_mut(j0 * ok, n * ok), ok, n)?;
+                    }
                     j0 += n;
                 }
                 gemm_any(out, &core, &mut sc.qx, &mut sc.o, t, true)

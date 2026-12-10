@@ -381,7 +381,7 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
         if !tp || !matches!(gpus.as_deref(), Some([_, _])) {
             return Err("--prefill-prefixes needs --gpus a,b --tp".into());
         }
-        let max_prefix = tokens.len().min(wm_cuda::ATTN_MAX_CTX);
+        let max_prefix = tokens.len().min(std::env::var("WM_MAX_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(wm_cuda::ATTN_MAX_CTX));
         if prefixes.iter().any(|&n| n == 0 || n > max_prefix) {
             return Err(format!("prefix lengths must be between 1 and {max_prefix}"));
         }
@@ -458,6 +458,9 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
             }
             _ => wm_ref::forward(&m, &mut st, t),
         };
+        if no_taps && s.taps.is_empty() {
+            // engine-only teacher-forced logits: no zero tap rows
+        } else {
         w32(&mut taps, p as i32)?;
         w32(&mut taps, t as i32)?;
         for l in 0..n_taps {
@@ -468,6 +471,7 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
             for v in &s.taps[l] {
                 taps.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
             }
+        }
         }
         if p >= logits_from {
             write_logit_row(&mut logits, p, &s.logits).map_err(|e| e.to_string())?;
@@ -527,7 +531,8 @@ fn generate(args: &[String]) -> Result<(), String> {
     if prompt.is_empty() {
         return Err("generate needs at least one prompt token".into());
     }
-    let capacity = wm_cuda::ATTN_MAX_CTX;
+    // A3: WM_MAX_CTX raises the capacity (H2; QSA indexer past ATTN_MAX_CTX)
+    let capacity = std::env::var("WM_MAX_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(wm_cuda::ATTN_MAX_CTX);
     if prompt.len() > capacity || max_new > capacity.saturating_sub(prompt.len()) {
         return Err(format!(
             "context limit {capacity}: {} prompt tokens and {max_new} requested output tokens",

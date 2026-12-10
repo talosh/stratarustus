@@ -19,6 +19,11 @@ import torch
 from torch import nn
 
 torch.set_grad_enabled(False)
+# WM_REF_DEVICE=cuda: each decoder layer's weights go to the GPU (f32) just before it runs and are dropped after;
+# activations live on the GPU. Same f32 arithmetic as on the CPU (TF32 off).
+DEV = torch.device(os.environ.get('WM_REF_DEVICE', 'cpu'))
+torch.backends.cuda.matmul.allow_tf32 = False
+torch.backends.cudnn.allow_tf32 = False
 
 
 class Ckpt:
@@ -60,13 +65,13 @@ class ShardedEmbedding(nn.Module):
         self.weight = shards[0]  # for .device in the caller
 
     def forward(self, ids):
-        flat = ids.reshape(-1)
+        flat = ids.reshape(-1).cpu()
         out = torch.empty(flat.shape[0], self.shards[0].shape[1], dtype=torch.float32)
         s, r = flat // self.n, flat % self.n
         for si in torch.unique(s).tolist():
             m = s == si
             out[m] = self.shards[si][r[m]].float()
-        return out.reshape(*ids.shape, -1)
+        return out.reshape(*ids.shape, -1).to(DEV)
 
 
 def main():
@@ -117,7 +122,7 @@ def main():
             lazy.setdefault(li, []).append((owner, pn, t))
             setp(owner, pn, t)
         else:
-            setp(owner, pn, t.float().clone())
+            setp(owner, pn, t.float().clone().to(DEV))
     # PLE n-gram table: sharded lookup on the mmap
     for li, layer in enumerate(model.model.layers):
         if layer.ple is not None:
@@ -129,13 +134,18 @@ def main():
             for b in ('layer_multipliers', 'ngram_heads_offsets', 'ngram_heads_vocab_sizes'):
                 v = ck.get(f'model.language_model.layers.{li}.ple.ple_embedding.{b}').clone()
                 assert torch.equal(v, getattr(pe, b)), b
+    # buffers made at init (rotary inv_freq, PLE offsets, ...) to the device
+    for mname, mod in model.named_modules():
+        for bn, b in list(mod._buffers.items()):
+            if b is not None and b.device.type != 'meta':
+                mod._buffers[bn] = b.to(DEV)
     missing = [n for n, p in model.named_parameters() if p.device.type == 'meta']
     assert not missing, missing[:5]
 
     def pre(li):
         def f(mod, a, kw):
             for owner, pn, t in lazy[li]:
-                setp(owner, pn, t.float())
+                setp(owner, pn, t.to(DEV).float())
         return f
 
     def post(li):
@@ -152,7 +162,7 @@ def main():
 
         def tap(li):
             def f(mod, a, kw, o):
-                taps[li] = o[0].reshape(T, 4, -1).mean(1).float().numpy().copy()
+                taps[li] = o[0].reshape(T, 4, -1).mean(1).float().cpu().numpy().copy()
             return f
         layer.register_forward_hook(tap(li), with_kwargs=True)
     sels = {}
@@ -160,12 +170,12 @@ def main():
         if layer.layer_type != 'linear_attention':
             def hk(li):
                 def f(mod, a, kw, o):
-                    sels[li] = o[0].numpy().copy()  # [T, 2048 + 3] token indices, -1 padded
+                    sels[li] = o[0].cpu().numpy().copy()  # [T, 2048 + 3] token indices, -1 padded
                 return f
             layer.self_attn.indexer.register_forward_hook(hk(li), with_kwargs=True)
 
     t0 = time.time()
-    x = torch.tensor([ids], dtype=torch.long)
+    x = torch.tensor([ids], dtype=torch.long, device=DEV)
     hs = model.model(input_ids=x, use_cache=False).last_hidden_state  # after the final hyper-connection mixer
     print(f'forward {time.time() - t0:.0f} s', flush=True)
     D = cfg.hidden_size
@@ -179,7 +189,7 @@ def main():
     W = model.lm_head.weight
     with open(os.path.join(out, 'logits.bin'), 'wb') as f:
         for p0 in range(lfrom, T, 64):
-            lg = (hs[0, p0:p0 + 64].float() @ W.T).numpy()
+            lg = (hs[0, p0:p0 + 64].float() @ W.T).cpu().numpy()
             for k in range(lg.shape[0]):
                 f.write(struct.pack('<4i', 0x53474F4C, 1, lg.shape[1], p0 + k) + struct.pack('<q', p0 + k))
                 f.write(lg[k].astype('<f4').tobytes())

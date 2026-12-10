@@ -221,6 +221,11 @@ impl<'a> TpEngine<'a> {
     fn mtp_rows_on(&self, st: &mut TpState, src: Src, tokens: &[u32], pos0: usize, head: bool, side: bool) -> R<Option<(u32, f32)>> {
         assert!(!(side && head));
         let m = self.mtp.as_ref().ok_or("no MTP drafter (WM_MTP)")?;
+        // A3: the drafter's cache holds ATTN_MAX_CTX positions; rows past it are not drafted from (no-op)
+        if pos0 >= cu::ATTN_MAX_CTX {
+            return Ok(None);
+        }
+        let tokens = &tokens[..tokens.len().min(cu::ATTN_MAX_CTX - pos0)];
         let t = tokens.len();
         assert!((1..=ROWS).contains(&t) && pos0 + t <= cu::ATTN_MAX_CTX);
         cu::set_device(self.devs[0]).map_err(e)?;

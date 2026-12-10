@@ -444,20 +444,36 @@ impl<'a> TpEngine<'a> {
     /// q|gate rows at `qkv` + j * `in_stride`). No-op when the state has no QSA caches (capacity <= ATTN_MAX_CTX).
     #[allow(clippy::too_many_arguments)]
     fn qsa_rows(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, t: usize, qkv: *const DeviceBuffer<f32>, in_stride: usize, o_stride: usize, _r: usize) -> R<()> {
-        let (Some(w), Some(cache), MixState::Attn(ast)) = (&l.qsa, &mut ls.qsa, &mut ls.mix) else {
+        let Some(qs) = sc.qsa.as_mut() else {
             return Ok(());
-        };
-        let qs = sc.qsa.as_mut().ok_or("QSA scratch missing")?;
-        cu::qsa_keys(w, cache, &sc.x, D, &sc.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
-        cu::qsa_select(w, cache, qs, &sc.x, D, &sc.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
-        let (qn, kn) = match &l.mixer {
-            Mixer::AttnPacked { q_norm, k_norm, .. } | Mixer::Attn { q_norm, k_norm, .. } => (q_norm, k_norm),
-            _ => unreachable!(),
         };
         // SAFETY: `qkv` points at a scratch buffer (sc.big) that is not written by the calls below.
         let qkv = unsafe { &*qkv };
         let o_stride = if o_stride == 0 { 8 * 256 } else { o_stride };
-        cu::attn_sel_rows(qkv, 0, 0, in_stride, qn, kn, ast, qs, &mut sc.mid, o_stride, &sc.pos, t, self.rope_dims, self.rope_base, EPS, false, true).map_err(e)
+        let MixState::Attn(ast) = &mut ls.mix else {
+            return Ok(());
+        };
+        self.qsa_attn(l, &mut ls.qsa, ast, qs, &sc.x, &sc.pos, qkv, in_stride, &mut sc.mid, o_stride, t)
+    }
+
+    /// A3: QSA keys, selection and sparse attention of t consecutive rows (x [t][D], positions `pos`, q|gate rows of
+    /// `qkv` at stride `in_stride`; K/V already written by the dense prep) into `o` (stride `o_stride`). Rows that see
+    /// at most ATTN_MAX_CTX tokens keep the dense result. No-op without QSA caches.
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_attn(
+        &self, l: &TpLayer, cache: &mut Option<cu::QsaCache>, ast: &mut cu::AttnDevState, qs: &mut cu::QsaScratch, x: &DeviceBuffer<f32>, pos: &DeviceBuffer<i32>, qkv: &DeviceBuffer<f32>, in_stride: usize,
+        o: &mut DeviceBuffer<f32>, o_stride: usize, t: usize,
+    ) -> R<()> {
+        let (Some(w), Some(cache)) = (&l.qsa, cache.as_mut()) else {
+            return Ok(());
+        };
+        cu::qsa_keys(w, cache, x, D, pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+        cu::qsa_select(w, cache, qs, x, D, pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+        let (qn, kn) = match &l.mixer {
+            Mixer::AttnPacked { q_norm, k_norm, .. } | Mixer::Attn { q_norm, k_norm, .. } => (q_norm, k_norm),
+            _ => unreachable!(),
+        };
+        cu::attn_sel_rows(qkv, 0, 0, in_stride, qn, kn, ast, qs, o, o_stride, pos, t, self.rope_dims, self.rope_base, EPS, false, true).map_err(e)
     }
 
     /// This card's half of the MoE output (routed ff half + shared ff half) into sc.y.
