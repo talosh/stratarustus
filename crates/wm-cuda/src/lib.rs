@@ -539,6 +539,13 @@ pub fn copy_h2d_async<T: Copy>(dst: &mut DeviceBuffer<T>, src: &PinnedHost<T>, o
     ck(unsafe { sys::cudaMemcpyAsync(dst.ptr, (src.ptr as *const u8).add(off * sz) as *const c_void, n * sz, 1, cur_stream()) })
 }
 
+/// Async device -> device copy of `src` (whole buffer) into `dst`, on the default stream (capturable).
+pub fn copy_d2d_async<T: Copy>(dst: &mut DeviceBuffer<T>, src: &DeviceBuffer<T>) -> Result<()> {
+    assert!(src.len <= dst.len);
+    let sz = std::mem::size_of::<T>();
+    ck(unsafe { sys::cudaMemcpyAsync(dst.ptr, src.ptr, src.len * sz, 3, cur_stream()) })
+}
+
 /// Two-card exchange synchronised on the devices (E042, kernels/xchg.cu): `put` on card c publishes its partial,
 /// `inject` on card c waits for the other card's partial and applies the hyper-connection write
 /// `h[s] += inj[s] * (own + other)`. No host events: each card may be driven by its own host thread. Bit-identical
@@ -964,6 +971,13 @@ impl GdnDevState {
             self.bank.push((DeviceBuffer::new(self.conv.len())?, DeviceBuffer::new(self.s.len())?));
         }
         Ok(())
+    }
+    /// T004: make bank `i`'s values the live state by device copies (the live buffers keep their addresses, so
+    /// captured graphs stay valid). Same bits as `commit_bank`; bank `i` keeps its copy, rewritten before any read.
+    pub fn commit_bank_copy(&mut self, i: usize) -> Result<()> {
+        let (cv, sv) = &self.bank[i];
+        copy_d2d_async(&mut self.conv, cv)?;
+        copy_d2d_async(&mut self.s, sv)
     }
     /// Make bank `i` the live state (pointer swap, no copy): the state after verify-window row i.
     pub fn commit_bank(&mut self, i: usize) {

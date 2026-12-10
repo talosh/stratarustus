@@ -19,6 +19,11 @@ pub(crate) struct WinState {
     /// E084: double-buffered pinned staging (token embeddings | PLE rows, positions) and per-card "copies done" events
     stage: [(cu::PinnedHost<f32>, cu::PinnedHost<i32>, [cu::Event; 2], bool); 2],
     next_stage: usize,
+    /// T004 (`WM_GRAPH=1`, `WM_WIN_GRAPH=0` reverts): captured window bodies per (rows, head) and bank commits per keep.
+    graphs: Vec<((usize, bool), cu::Graph)>,
+    commits: Vec<(usize, cu::Graph)>,
+    /// One event per card (created on it): orders the other card's stream around a graph launched on card 0.
+    order: [cu::Event; 2],
 }
 
 /// Card 0's residual rows [t][8192] of the last window (the MTP drafter's input, E078).
@@ -56,7 +61,23 @@ impl<'a> TpEngine<'a> {
             }
             let s1 = stage.pop().unwrap();
             let s0 = stage.pop().unwrap();
-            st.win = Some(WinState { sc, ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)?, pending: None, stage: [s0, s1], next_stage: 0 });
+            let mut order = vec![];
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                order.push(cu::Event::new().map_err(e)?);
+            }
+            let o1 = order.pop().unwrap();
+            let o0 = order.pop().unwrap();
+            st.win = Some(WinState {
+                sc,
+                ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)?,
+                pending: None,
+                stage: [s0, s1],
+                next_stage: 0,
+                graphs: vec![],
+                commits: vec![],
+                order: [o0, o1],
+            });
         }
         Ok(())
     }
@@ -154,7 +175,7 @@ impl<'a> TpEngine<'a> {
         let t = tokens.len();
         self.win_state(st)?;
         self.prepare_window(st, tokens)?;
-        self.window_body(st, t, false)?;
+        self.run_window_body(st, t, false)?;
         self.window_accept(st, t)
     }
 
@@ -163,7 +184,7 @@ impl<'a> TpEngine<'a> {
         let t = tokens.len();
         self.win_state(st)?;
         self.prepare_window(st, tokens)?;
-        self.window_body(st, t, true)?;
+        self.run_window_body(st, t, true)?;
         let w = st.win.as_mut().unwrap();
         let mut rows = vec![vec![]; t];
         for c in 0..2 {
@@ -185,17 +206,29 @@ impl<'a> TpEngine<'a> {
         let w = st.win.as_mut().ok_or("no window")?;
         let (pos0, ple0, t) = w.pending.take().ok_or("no pending window")?;
         assert!((1..=t).contains(&keep));
-        for pair in st.layers.iter_mut() {
-            for ls in pair.iter_mut() {
-                if let MixState::Gdn(g) = &mut ls.mix {
-                    g.commit_bank(keep - 1);
+        if self.win_graphed(st) {
+            // T004: copy bank keep - 1 into the fixed live buffers (one captured graph per keep): every captured
+            // graph, the single-token ones included, keeps valid pointers
+            let w = st.win.as_mut().unwrap();
+            let g = match w.commits.iter().position(|(k, _)| *k == keep) {
+                Some(i) => w.commits.swap_remove(i).1,
+                None => self.capture_two_card(st, |en, st| en.commit_copies(st, keep - 1))?,
+            };
+            self.launch_two_card(st, &g)?;
+            st.win.as_mut().unwrap().commits.push((keep, g));
+        } else {
+            for pair in st.layers.iter_mut() {
+                for ls in pair.iter_mut() {
+                    if let MixState::Gdn(g) = &mut ls.mix {
+                        g.commit_bank(keep - 1);
+                    }
                 }
             }
+            // commit_bank swaps the live GDN state buffers: graphs captured before hold the old pointers (E080 found
+            // this when a single-token graph step followed decode windows); drop them, the next token re-captures
+            st.graph = None;
+            st.graph_nohead = None;
         }
-        // commit_bank swaps the live GDN state buffers: graphs captured before hold the old pointers (E080 found
-        // this when a single-token graph step followed decode windows); drop them, the next token re-captures
-        st.graph = None;
-        st.graph_nohead = None;
         st.pos = pos0 + keep;
         st.ple.truncate_tokens(ple0 + keep);
         st.ple.pos = st.pos.saturating_sub(1);
@@ -208,7 +241,7 @@ impl<'a> TpEngine<'a> {
         let t = tokens.len();
         self.win_state(st)?;
         self.prepare_window(st, tokens)?;
-        self.window_body(st, t, true)?;
+        self.run_window_body(st, t, true)?;
         let w = st.win.as_mut().unwrap();
         let mut am = vec![];
         for c in 0..2 {
@@ -223,6 +256,73 @@ impl<'a> TpEngine<'a> {
                 cu::argmax_combine(&[(r(0), 0), (r(1), n0)]) as u32
             })
             .collect())
+    }
+
+    /// T004: windows as captured graphs when single tokens are (`WM_GRAPH=1`); `WM_WIN_GRAPH=0` reverts.
+    fn win_graphed(&self, st: &TpState) -> bool {
+        st.use_graph && std::env::var("WM_WIN_GRAPH").as_deref() != Ok("0")
+    }
+
+    /// `window_body`, replayed from a graph captured on first use per (t, head) when `win_graphed`.
+    fn run_window_body(&self, st: &mut TpState, t: usize, head: bool) -> R<()> {
+        if !self.win_graphed(st) {
+            return self.window_body(st, t, head);
+        }
+        let w = st.win.as_mut().unwrap();
+        let g = match w.graphs.iter().position(|(k, _)| *k == (t, head)) {
+            Some(i) => w.graphs.swap_remove(i).1,
+            None => self.capture_two_card(st, |en, st| en.window_body(st, t, head))?,
+        };
+        self.launch_two_card(st, &g)?;
+        st.win.as_mut().unwrap().graphs.push(((t, head), g));
+        Ok(())
+    }
+
+    /// Bank `i` -> live state on every GDN layer and both cards (device copies).
+    fn commit_copies(&self, st: &mut TpState, i: usize) -> R<()> {
+        for pair in st.layers.iter_mut() {
+            for (c, ls) in pair.iter_mut().enumerate() {
+                if let MixState::Gdn(g) = &mut ls.mix {
+                    cu::set_device(self.devs[c]).map_err(e)?;
+                    g.commit_bank_copy(i).map_err(e)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Capture `f` as a two-card graph (origin card 0's stream; card 1 forked in and joined by events), as `capture`.
+    fn capture_two_card(&self, st: &mut TpState, f: impl FnOnce(&Self, &mut TpState) -> R<()>) -> R<cu::Graph> {
+        cu::set_device(self.devs[0]).map_err(e)?;
+        let fork = cu::Event::new().map_err(e)?;
+        cu::set_device(self.devs[1]).map_err(e)?;
+        let join = cu::Event::new().map_err(e)?;
+        cu::set_device(self.devs[0]).map_err(e)?;
+        cu::capture_begin().map_err(e)?;
+        fork.record().map_err(e)?;
+        cu::set_device(self.devs[1]).map_err(e)?;
+        fork.wait().map_err(e)?;
+        f(self, st)?;
+        cu::set_device(self.devs[1]).map_err(e)?;
+        join.record().map_err(e)?;
+        cu::set_device(self.devs[0]).map_err(e)?;
+        join.wait().map_err(e)?;
+        cu::capture_end().map_err(e)
+    }
+
+    /// Launch a two-card graph on card 0's stream, ordered after card 1's earlier work (the window staging copies)
+    /// and before card 1's later work. Leaves card 0 current.
+    fn launch_two_card(&self, st: &mut TpState, g: &cu::Graph) -> R<()> {
+        let w = st.win.as_ref().unwrap();
+        cu::set_device(self.devs[1]).map_err(e)?;
+        w.order[1].record().map_err(e)?;
+        cu::set_device(self.devs[0]).map_err(e)?;
+        w.order[1].wait().map_err(e)?;
+        g.launch().map_err(e)?;
+        w.order[0].record().map_err(e)?;
+        cu::set_device(self.devs[1]).map_err(e)?;
+        w.order[0].wait().map_err(e)?;
+        cu::set_device(self.devs[0]).map_err(e)
     }
 
     fn window_body(&self, st: &mut TpState, t: usize, head: bool) -> R<()> {

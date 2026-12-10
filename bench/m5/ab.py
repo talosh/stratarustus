@@ -29,6 +29,16 @@ def parse_arm(s):
     return dict(name=name, env=env, binary=binary or "target/release/strata-wm")
 
 
+def cubin_archs(binary):
+    """sm_xx targets embedded in the binary (cuobjdump), e.g. "sm_61" or "sm_61,sm_75"."""
+    cuobjdump = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda-12.9")) / "bin" / "cuobjdump"
+    try:
+        out = subprocess.check_output([str(cuobjdump), "--list-elf", binary], text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return ",".join(sorted(set(re.findall(r"sm_\d+", out)))) or "unknown"
+
+
 def q(v, f):
     v = sorted(v)
     return v[min(len(v) - 1, int(f * len(v)))]
@@ -63,7 +73,8 @@ config = dict(command=cmd + MODELS, common_env=common, order=order, pairs=args.p
               git_head=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
               git_dirty=bool(subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], text=True).strip()),
               model_bytes=[(args.model_dir / m).stat().st_size for m in MODELS],
-              device="2x Quadro P5000", cuda_arch="sm_61", host_cpu_target="westmere",
+              device=subprocess.check_output(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True).strip().replace("\n", " + "),
+              cuda_arch=cubin_archs(arms[0]["binary"]), host_cpu_target="westmere",
               sampling="greedy, T=1, no MTP", context_capacity=2048,
               metrics="steady forward = median of decode forwards 2..N; first_forward = prompt token 0 (graph capture in graph mode); "
                       "emitted t/s = max_new / decode wall incl. host argmax")
