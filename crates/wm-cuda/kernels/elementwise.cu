@@ -1,3 +1,4 @@
+#include <cstdlib>
 // Small ops for the M3 v0 decode loop (docs/QWEN4_MATH.md). f32 throughout.
 #include <cstdint>
 
@@ -15,6 +16,29 @@ __global__ void f32_matvec_k(const float* __restrict__ w, const float* __restric
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
     if (threadIdx.x == 0) y[row] = s;
+}
+// E059: T rows (x [T][k], y [T][rows]); per row the same fma chain as f32_matvec_k (i = lane, lane + 32, ...),
+// unrolled so that loads are issued ahead: bit-identical, fewer stalls.
+template <int T>
+__global__ void f32_matvec_t_k(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int k) {
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= rows) return;
+    const float* wr = w + (size_t) row * k;
+    float s[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) s[t] = 0.f;
+#pragma unroll 8
+    for (int i = threadIdx.x; i < k; i += 32) {
+        const float wv = __ldg(wr + i);
+#pragma unroll
+        for (int t = 0; t < T; ++t) s[t] += wv * __ldg(x + (size_t) t * k + i);
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s[t] += __shfl_xor_sync(0xffffffffu, s[t], o);
+        if (threadIdx.x == 0) y[(size_t) t * rows + row] = s[t];
+    }
 }
 // h [4][D] += o [D] * inj [4]
 __global__ void hc_inject_k(float* __restrict__ h, const float* __restrict__ o, const float* __restrict__ inj) {
@@ -44,7 +68,20 @@ __global__ void stream_mean_k(const float* __restrict__ h, float* __restrict__ o
 }  // namespace
 
 extern "C" {
+int wm_f32_matvec_t(const float* w, const float* x, float* y, int rows, int k, int t, void* st) {
+    const dim3 g((rows + 3) / 4), b(32, 4);
+    cudaStream_t s = (cudaStream_t) st;
+    switch (t) {
+        case 1: f32_matvec_t_k<1><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 2: f32_matvec_t_k<2><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 3: f32_matvec_t_k<3><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 4: f32_matvec_t_k<4><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        default: return 1;
+    }
+    return (int) cudaGetLastError();
+}
 int wm_f32_matvec(const float* w, const float* x, float* y, int rows, int k, void* s) {
+    // E059: T = 1 stays on the original kernel (the unrolled template measured slower at T = 1); same bits
     f32_matvec_k<<<(rows + 3) / 4, dim3(32, 4), 0, (cudaStream_t) s>>>(w, x, y, rows, k);
     return (int) cudaGetLastError();
 }

@@ -121,6 +121,15 @@ mod sys {
             x: *const f32, a: *mut f32, ff: c_int, dim: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn wm_argmax_shard(x: *const f32, n: c_int, out: *mut f32, s: *mut c_void) -> c_int;
+        pub fn wm_moe_gate_up_q6k_pt(
+            gate: *const c_void, up: *const c_void, ids: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int,
+            s: *mut c_void,
+        ) -> c_int;
+        pub fn wm_moe_down_q6k_pt(
+            down: *const c_void, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int,
+            s: *mut c_void,
+        ) -> c_int;
+        pub fn wm_f32_matvec_t(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_gated_add_at(y: *mut f32, x: *const f32, gl: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn wm_moe_down_q6k(
             down: *const c_void,
@@ -1318,6 +1327,24 @@ pub fn argmax_combine(shards: &[([f32; 3], usize)]) -> usize {
         }
     }
     best.map_or(0, |b| b.1)
+}
+/// E059: `moe_gate_up_q6k_p` for t token rows (ids [t][k], x [t][dim], a [t][k][ff]); each expert's weights are
+/// read once for all rows that selected it; bit-identical per (row, slot).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_q6k_pt(gate: &DeviceBuffer<u8>, up: &DeviceBuffer<u8>, ids: &DeviceBuffer<i32>, x: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
+    assert!(ids.len() >= t * k && x.len() >= t * dim && a.len() >= t * k * ff);
+    ck(unsafe { sys::wm_moe_gate_up_q6k_pt(gate.ptr, up.ptr, ids.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream()) })
+}
+/// E059: `moe_down_q6k_p` for t token rows (y [t][dim]); bit-identical per row.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_q6k_pt(down: &DeviceBuffer<u8>, ids: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
+    assert!(ids.len() >= t * k && w.len() >= t * k && a.len() >= t * k * ff && y.len() >= t * dim);
+    ck(unsafe { sys::wm_moe_down_q6k_pt(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream()) })
+}
+/// E059: f32 matvec over t rows (x [t][k], y [t][rows]); per row bit-identical to `f32_matvec`.
+pub fn f32_matvec_t(w: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
+    assert!(w.len() >= rows * k && x.len() >= t * k && y.len() >= t * rows && (1..=4).contains(&t));
+    ck(unsafe { sys::wm_f32_matvec_t(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream()) })
 }
 /// y += sigmoid(gl[off]) * x (the shared-expert gate logit stored inside another vector, e.g. the router output).
 pub fn gated_add_at(y: &mut DeviceBuffer<f32>, x: &DeviceBuffer<f32>, gl: &DeviceBuffer<f32>, off: usize, n: usize) -> Result<()> {

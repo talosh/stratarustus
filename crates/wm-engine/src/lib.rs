@@ -122,6 +122,8 @@ impl DevMat {
         match self {
             DevMat::Q8(w, ..) => cu::q8_0_matvec_dp4a(w, &xq.q, &xq.d, y, r, k, t).map_err(e),
             DevMat::Q8Planes(w, ..) => w.matvec_t(&xq.q, &xq.d, y, r, k, t).map_err(e),
+            // E059: the T-row f32 kernel pays off from T = 2 (T = 1 keeps the original kernel)
+            DevMat::F32(w, ..) if t >= 2 && std::env::var("WM_WIN_GROUPED").as_deref() != Ok("0") => cu::f32_matvec_t(w, x, y, r, k, t).map_err(e),
             _ => {
                 for j in 0..t {
                     self.mv(&x.slice(j * k, k), &mut y.slice_mut(j * r, r))?;

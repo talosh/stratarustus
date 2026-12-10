@@ -304,6 +304,61 @@ __global__ void __launch_bounds__(256) moe_gate_up_route_p_k(const uint8_t* __re
     su = warp_sum(su);
     if (lane == 0) a[(size_t) j * ff + r] = silu(sg) * su;
 }
+
+// ---- E059: verify windows. T <= 4 token rows, ids / w [T][8] (row-major), x [T][2048], a [T][8][ff], y [T][dim].
+// The single-row kernels' bodies and per-CTA footprint, with the (token row, slot) index as the fastest grid
+// dimension: CTAs that read the same expert rows run next to each other, so L2 serves the repeats (no staging of
+// several rows in shared memory, which cut occupancy in a first version). Bit-identical per (row, slot) by construction.
+template <int NB>
+__global__ void __launch_bounds__(256) moe_gate_up_pt_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up,
+                                                        const int* __restrict__ ids, const float* __restrict__ x, float* __restrict__ a, int ff, int k) {
+    __shared__ __align__(16) float xs[NB * QK];
+    const int j = blockIdx.x, t = j / k;   // slot j of token row t
+    const float* xr = x + (size_t) t * NB * QK;
+    for (int i = threadIdx.x; i < NB * QK; i += 256) xs[i] = xr[i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, r = blockIdx.y * 8 + (threadIdx.x >> 5);
+    if (r >= ff) return;
+    const int h = lane >> 4, m = lane & 15;
+    const size_t rowb = (size_t) NB * BBP, e = (size_t) ids[j];
+    const uint8_t* g = gate + (e * ff + r) * rowb;
+    const uint8_t* u = up + (e * ff + r) * rowb;
+    float sg = 0.f, su = 0.f;
+#pragma unroll
+    for (int b = h; b < NB; b += 2) {
+        sg += q6k_block_dot16(g + b * BBP, xs + b * QK, m);
+        su += q6k_block_dot16(u + b * BBP, xs + b * QK, m);
+    }
+    sg = warp_sum(sg);
+    su = warp_sum(su);
+    if (lane == 0) a[(size_t) j * ff + r] = silu(sg) * su;
+}
+template <int NB, int K>
+__global__ void __launch_bounds__(256) moe_down_pt_k(const uint8_t* __restrict__ down, const int* __restrict__ ids, const float* __restrict__ w,
+                                                     const float* __restrict__ a, float* __restrict__ y, int dim) {
+    constexpr int ff = NB * QK;
+    __shared__ __align__(16) float as[K * ff];
+    const int t = blockIdx.x;   // token row
+    ids += t * K;
+    w += t * K;
+    a += (size_t) t * K * ff;
+    y += (size_t) t * dim;
+    for (int i = threadIdx.x; i < K * ff; i += 256) as[i] = a[i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, d = blockIdx.y * 8 + (threadIdx.x >> 5);
+    if (d >= dim) return;
+    const int h = lane >> 4, m = lane & 15;
+    const size_t rowb = (size_t) NB * BBP;
+    float acc = 0.f;
+#pragma unroll
+    for (int jb = h; jb < K * NB; jb += 2) {
+        const int j = jb / NB, b = jb % NB;
+        const uint8_t* row = down + ((size_t) __ldg(ids + j) * dim + d) * rowb;
+        acc += __ldg(w + j) * q6k_block_dot16(row + b * BBP, as + j * ff + b * QK, m);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[d] = acc;
+}
 }  // namespace
 
 extern "C" {
@@ -357,5 +412,22 @@ extern "C" int wm_moe_gate_up_route_q6k_p(const void* gate, const void* up, cons
     if (dim != 2048 || n_exp != 256 || k > 8) return 1;
     moe_gate_up_route_p_k<8><<<dim3((ff + 7) / 8, k), 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, logits, k, ids, w, x,
                                                                                    a, ff);
+    return (int) cudaGetLastError();
+}
+
+// E059: T-row (verify window) variants; ids / w with row stride 8 = k.
+extern "C" int wm_moe_gate_up_q6k_pt(const void* gate, const void* up, const int* ids, const float* x, float* a, int ff, int dim, int k, int t, void* s) {
+    if (dim != 2048 || k != 8 || t < 1 || t > 4) return 1;
+    moe_gate_up_pt_k<8><<<dim3(t * k, (ff + 7) / 8), 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, ids, x, a, ff, k);
+    return (int) cudaGetLastError();
+}
+extern "C" int wm_moe_down_q6k_pt(const void* down, const int* ids, const float* w, const float* a, float* y, int ff, int dim, int k, int t, void* s) {
+    if (k != 8 || t < 1 || t > 4) return 1;
+    if (ff == 256)
+        moe_down_pt_k<1, 8><<<dim3(t, (dim + 7) / 8), 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
+    else if (ff == 512)
+        moe_down_pt_k<2, 8><<<dim3(t, (dim + 7) / 8), 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
+    else
+        return 1;
     return (int) cudaGetLastError();
 }
