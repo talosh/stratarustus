@@ -37,6 +37,26 @@ fn window_kernels_match_and_time() {
             assert_eq!(bits(&y1.to_vec().unwrap()), bits(&yt[j * rows..(j + 1) * rows]), "f32 t={t} row {j}");
         }
     }
+    // E062: register-batched T = 1 variants, bitwise vs the original, then cold timing
+    for v in 1..=2 {
+        f32_matvec_v(&ws[1], &dx, &mut y1, rows, k, 0).unwrap();
+        let a = bits(&y1.to_vec().unwrap());
+        f32_matvec_v(&ws[1], &dx, &mut y1, rows, k, v).unwrap();
+        assert_eq!(a, bits(&y1.to_vec().unwrap()), "f32 variant {v}");
+    }
+    let mut line = String::from("router T1 variants (cold):");
+    for round in 0..2 {
+        for v in [0, 1, 2, 0] {
+            let mut i = 0;
+            let us = 1e3 * time_ms(400, || {
+                i += 1;
+                f32_matvec_v(&ws[i % 40], &dx, &mut y1, rows, k, v)
+            })
+            .unwrap();
+            line += &format!(" r{round}v{v} {us:.1}");
+        }
+    }
+    eprintln!("{line} us");
     let mut line = String::from("router 257x2048 f32 (cold):");
     for t in 1..=4 {
         let mut i = 0;

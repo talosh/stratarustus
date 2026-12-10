@@ -1,0 +1,293 @@
+diff --git a/crates/wm-cuda/kernels/moe_q6k.cu b/crates/wm-cuda/kernels/moe_q6k.cu
+index e4fa8d8..41597c6 100644
+--- a/crates/wm-cuda/kernels/moe_q6k.cu
++++ b/crates/wm-cuda/kernels/moe_q6k.cu
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ // Routed MoE for one token, all on the device (no host sync): route -> gate/up (+SwiGLU) -> down (+weighted sum).
+ // Experts are the GGUF's Q6_K tensors, resident: gate/up [n_exp][ff][D], down [n_exp][D][ff]. f32 activations.
+ //   moe_route   : softmax(logits) -> top-k (ties to the lower index) -> renormalised weights   (wm-ref::route)
+@@ -220,6 +222,75 @@ __global__ void __launch_bounds__(256) moe_down_p_k(const uint8_t* __restrict__
+     if (lane == 0) y[d] = acc;
+ }
+ 
++// ---- E064: L2 prefetch of a warp's weight bytes, issued before the activation staging barrier (no data change).
++__device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];" ::"l"(p)); }
++__device__ __forceinline__ void pf_range(const uint8_t* p, int bytes, int lane0, int nl) {
++    // lanes lane0 .. lane0 + nl - 1 each prefetch 128-byte lines p + 128 i
++    const int lane = (threadIdx.x & 31) - lane0;
++    if (lane < 0 || lane >= nl) return;
++    for (int o = lane * 128; o < bytes; o += nl * 128) pf_l2(p + o);
++}
++template <int NB>
++__global__ void __launch_bounds__(256) moe_gate_up_pf_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up, const int* __restrict__ ids,
++                                                       const float* __restrict__ x, float* __restrict__ a, int ff) {
++    __shared__ __align__(16) float xs[NB * QK];
++    {   // E064
++        const int r = blockIdx.x * 8 + (threadIdx.x >> 5);
++        if (r < ff) {
++            const size_t rowb = (size_t) NB * BBP, e = (size_t) __ldg(ids + blockIdx.y);
++            pf_range(gate + (e * ff + r) * rowb, (int) rowb, 0, 16);
++            pf_range(up + (e * ff + r) * rowb, (int) rowb, 16, 16);
++        }
++    }
++    for (int i = threadIdx.x; i < NB * QK; i += 256) xs[i] = x[i];
++    __syncthreads();
++    const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5), j = blockIdx.y;
++    if (r >= ff) return;
++    const int h = lane >> 4, m = lane & 15;
++    const size_t rowb = (size_t) NB * BBP, e = (size_t) ids[j];
++    const uint8_t* g = gate + (e * ff + r) * rowb;
++    const uint8_t* u = up + (e * ff + r) * rowb;
++    float sg = 0.f, su = 0.f;
++#pragma unroll
++    for (int b = h; b < NB; b += 2) {
++        sg += q6k_block_dot16(g + b * BBP, xs + b * QK, m);
++        su += q6k_block_dot16(u + b * BBP, xs + b * QK, m);
++    }
++    sg = warp_sum(sg);
++    su = warp_sum(su);
++    if (lane == 0) a[(size_t) j * ff + r] = silu(sg) * su;
++}
++
++template <int NB, int K>
++__global__ void __launch_bounds__(256) moe_down_pf_k(const uint8_t* __restrict__ down, const int* __restrict__ ids, const float* __restrict__ w,
++                                                    const float* __restrict__ a, float* __restrict__ y, int dim) {
++    constexpr int ff = NB * QK;
++    __shared__ __align__(16) float as[K * ff];
++    {   // E064: lanes 4j .. 4j + 3 prefetch slot j's row d
++        const int d = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
++        if (d < dim && lane < 4 * K) {
++            const int j = lane >> 2;
++            const uint8_t* row = down + ((size_t) __ldg(ids + j) * dim + d) * (NB * BBP);
++            for (int o = (lane & 3) * 128; o < NB * BBP; o += 512) pf_l2(row + o);
++        }
++    }
++    for (int i = threadIdx.x; i < K * ff; i += 256) as[i] = a[i];
++    __syncthreads();
++    const int lane = threadIdx.x & 31, d = blockIdx.x * 8 + (threadIdx.x >> 5);
++    if (d >= dim) return;
++    const int h = lane >> 4, m = lane & 15;
++    const size_t rowb = (size_t) NB * BBP;
++    float acc = 0.f;
++#pragma unroll
++    for (int jb = h; jb < K * NB; jb += 2) {
++        const int j = jb / NB, b = jb % NB;
++        const uint8_t* row = down + ((size_t) __ldg(ids + j) * dim + d) * rowb;
++        acc += __ldg(w + j) * q6k_block_dot16(row + b * BBP, as + j * ff + b * QK, m);
++    }
++    acc = warp_sum(acc);
++    if (lane == 0) y[d] = acc;
++}
++
+ // ---- routing inside the gate/up kernel (E044): warp 0 of every CTA computes the same top-k as moe_route_k, bit for
+ // bit (same exp arguments, lowest-index ties, sequential renormalisation), so no separate routing launch is needed.
+ // n_exp == 256: lane l holds logits l + 32 i.
+@@ -305,6 +376,66 @@ __global__ void __launch_bounds__(256) moe_gate_up_route_p_k(const uint8_t* __re
+     if (lane == 0) a[(size_t) j * ff + r] = silu(sg) * su;
+ }
+ 
++// ---- E063: RW rows per warp (CTA = 8 warps x RW rows). Each row keeps the single-row kernels' per-lane order and
++// reduction (bit-identical); the activation staging is shared by RW x more rows and each lane has RW x the loads in flight.
++template <int NB, int RW>
++__global__ void __launch_bounds__(256) moe_gate_up_pr_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up, const int* __restrict__ ids,
++                                                        const float* __restrict__ x, float* __restrict__ a, int ff) {
++    __shared__ __align__(16) float xs[NB * QK];
++    for (int i = threadIdx.x; i < NB * QK; i += 256) xs[i] = x[i];
++    __syncthreads();
++    const int lane = threadIdx.x & 31, r0 = blockIdx.x * 8 * RW + (threadIdx.x >> 5), j = blockIdx.y;
++    const int h = lane >> 4, m = lane & 15;
++    const size_t rowb = (size_t) NB * BBP, e = (size_t) ids[j];
++    float sg[RW], su[RW];
++#pragma unroll
++    for (int i = 0; i < RW; ++i) sg[i] = su[i] = 0.f;
++#pragma unroll
++    for (int b = h; b < NB; b += 2) {
++#pragma unroll
++        for (int i = 0; i < RW; ++i) {
++            const int r = min(r0 + 8 * i, ff - 1);
++            sg[i] += q6k_block_dot16(gate + (e * ff + r) * rowb + b * BBP, xs + b * QK, m);
++            su[i] += q6k_block_dot16(up + (e * ff + r) * rowb + b * BBP, xs + b * QK, m);
++        }
++    }
++#pragma unroll
++    for (int i = 0; i < RW; ++i) {
++        const float vg = warp_sum(sg[i]), vu = warp_sum(su[i]);
++        if (lane == 0 && r0 + 8 * i < ff) a[(size_t) j * ff + r0 + 8 * i] = silu(vg) * vu;
++    }
++}
++template <int NB, int K, int RW>
++__global__ void __launch_bounds__(256) moe_down_pr_k(const uint8_t* __restrict__ down, const int* __restrict__ ids, const float* __restrict__ w,
++                                                     const float* __restrict__ a, float* __restrict__ y, int dim) {
++    constexpr int ff = NB * QK;
++    __shared__ __align__(16) float as[K * ff];
++    for (int i = threadIdx.x; i < K * ff; i += 256) as[i] = a[i];
++    __syncthreads();
++    const int lane = threadIdx.x & 31, d0 = blockIdx.x * 8 * RW + (threadIdx.x >> 5);
++    const int h = lane >> 4, m = lane & 15;
++    const size_t rowb = (size_t) NB * BBP;
++    float acc[RW];
++#pragma unroll
++    for (int i = 0; i < RW; ++i) acc[i] = 0.f;
++#pragma unroll
++    for (int jb = h; jb < K * NB; jb += 2) {
++        const int j = jb / NB, b = jb % NB;
++        const size_t e = (size_t) __ldg(ids + j);
++        const float wj = __ldg(w + j);
++#pragma unroll
++        for (int i = 0; i < RW; ++i) {
++            const int d = min(d0 + 8 * i, dim - 1);
++            acc[i] += wj * q6k_block_dot16(down + (e * dim + d) * rowb + b * BBP, as + j * ff + b * QK, m);
++        }
++    }
++#pragma unroll
++    for (int i = 0; i < RW; ++i) {
++        const float v = warp_sum(acc[i]);
++        if (lane == 0 && d0 + 8 * i < dim) y[d0 + 8 * i] = v;
++    }
++}
++
+ // ---- E059: verify windows. T <= 4 token rows, ids / w [T][8] (row-major), x [T][2048], a [T][8][ff], y [T][dim].
+ // The single-row kernels' bodies and per-CTA footprint, with the (token row, slot) index as the fastest grid
+ // dimension: CTAs that read the same expert rows run next to each other, so L2 serves the repeats (no staging of
+@@ -389,18 +520,43 @@ int wm_moe_down_q6k(const void* down, const int* ids, const float* w, const floa
+ }
+ }
+ 
++// E063: rows per warp for the padded expert kernels (1 = original). WM_MOE_RW=gu,dn sets them at load; tests use wm_moe_set_rw.
++static int env_rw(int which) {
++    const char* e = std::getenv("WM_MOE_RW");
++    if (!e) return 1;
++    int gu = 1, dn = 1;
++    std::sscanf(e, "%d,%d", &gu, &dn);
++    return which == 0 ? gu : dn;
++}
++static int g_moe_rw_gu = env_rw(0), g_moe_rw_dn = env_rw(1);
++extern "C" void wm_moe_set_rw(int gu, int dn) { g_moe_rw_gu = gu; g_moe_rw_dn = dn; }
+ // padded (212-byte block) variants, E041
+ extern "C" int wm_moe_gate_up_q6k_p(const void* gate, const void* up, const int* ids, const float* x, float* a, int ff, int dim, int k, void* s) {
+     if (dim != 2048) return 1;
+-    moe_gate_up_p_k<8><<<dim3((ff + 7) / 8, k), 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, ids, x, a, ff);
++    const uint8_t *gp = (const uint8_t*) gate, *upp = (const uint8_t*) up;
++    cudaStream_t st = (cudaStream_t) s;
++    switch (g_moe_rw_gu) {   // E063
++        case 2: moe_gate_up_pr_k<8, 2><<<dim3((ff + 15) / 16, k), 256, 0, st>>>(gp, upp, ids, x, a, ff); break;
++        case 4: moe_gate_up_pr_k<8, 4><<<dim3((ff + 31) / 32, k), 256, 0, st>>>(gp, upp, ids, x, a, ff); break;
++        case 9: moe_gate_up_pf_k<8><<<dim3((ff + 7) / 8, k), 256, 0, st>>>(gp, upp, ids, x, a, ff); break;   // E064
++        default: moe_gate_up_p_k<8><<<dim3((ff + 7) / 8, k), 256, 0, st>>>(gp, upp, ids, x, a, ff);
++    }
+     return (int) cudaGetLastError();
+ }
+ extern "C" int wm_moe_down_q6k_p(const void* down, const int* ids, const float* w, const float* a, float* y, int ff, int dim, int k, void* s) {
+     if (k != 8) return 1;
+-    if (ff == 512)
+-        moe_down_p_k<2, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
++    const uint8_t* dp = (const uint8_t*) down;
++    cudaStream_t st = (cudaStream_t) s;
++    if (ff == 256 && g_moe_rw_dn == 9)   // E064
++        moe_down_pf_k<1, 8><<<(dim + 7) / 8, 256, 0, st>>>(dp, ids, w, a, y, dim);
++    else if (ff == 256 && g_moe_rw_dn == 2)   // E063
++        moe_down_pr_k<1, 8, 2><<<(dim + 15) / 16, 256, 0, st>>>(dp, ids, w, a, y, dim);
++    else if (ff == 256 && g_moe_rw_dn == 4)
++        moe_down_pr_k<1, 8, 4><<<(dim + 31) / 32, 256, 0, st>>>(dp, ids, w, a, y, dim);
++    else if (ff == 512)
++        moe_down_p_k<2, 8><<<(dim + 7) / 8, 256, 0, st>>>(dp, ids, w, a, y, dim);
+     else if (ff == 256)
+-        moe_down_p_k<1, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
++        moe_down_p_k<1, 8><<<(dim + 7) / 8, 256, 0, st>>>(dp, ids, w, a, y, dim);
+     else
+         return 1;
+     return (int) cudaGetLastError();
+diff --git a/crates/wm-cuda/src/lib.rs b/crates/wm-cuda/src/lib.rs
+index 01d6b8d..d0085a9 100644
+--- a/crates/wm-cuda/src/lib.rs
++++ b/crates/wm-cuda/src/lib.rs
+@@ -130,6 +130,7 @@ mod sys {
+             s: *mut c_void,
+         ) -> c_int;
+         pub fn wm_f32_matvec_t(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
++        pub fn wm_moe_set_rw(gu: c_int, dn: c_int);
+         pub fn wm_f32_matvec_v(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, v: c_int, s: *mut c_void) -> c_int;
+         pub fn wm_add_inject(h: *mut f32, o: *const f32, r: *const f32, inj: *const f32, s: *mut c_void) -> c_int;
+         pub fn wm_gated_add_at(y: *mut f32, x: *const f32, gl: *const f32, n: c_int, s: *mut c_void) -> c_int;
+@@ -1381,6 +1382,10 @@ pub fn moe_down_q6k_pt(down: &DeviceBuffer<u8>, ids: &DeviceBuffer<i32>, w: &Dev
+     assert!(ids.len() >= t * k && w.len() >= t * k && a.len() >= t * k * ff && y.len() >= t * dim);
+     ck(unsafe { sys::wm_moe_down_q6k_pt(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream()) })
+ }
++/// E063: rows per warp of the padded expert kernels (gate/up, down; 1, 2 or 4; 1 = original). Process-wide.
++pub fn moe_set_rw(gu: i32, dn: i32) {
++    unsafe { sys::wm_moe_set_rw(gu, dn) }
++}
+ /// E062 test hook: f32 matvec kernel variant v (0 original, 1 / 2 register-batched k = 2048 with 4 / 2 rows per CTA).
+ pub fn f32_matvec_v(w: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, v: i32) -> Result<()> {
+     assert!(w.len() >= rows * k && x.len() >= k && y.len() >= rows);
+diff --git a/crates/wm-cuda/tests/window_kernels.rs b/crates/wm-cuda/tests/window_kernels.rs
+index 756b4fa..4615f5b 100644
+--- a/crates/wm-cuda/tests/window_kernels.rs
++++ b/crates/wm-cuda/tests/window_kernels.rs
+@@ -37,6 +37,26 @@ fn window_kernels_match_and_time() {
+             assert_eq!(bits(&y1.to_vec().unwrap()), bits(&yt[j * rows..(j + 1) * rows]), "f32 t={t} row {j}");
+         }
+     }
++    // E062: register-batched T = 1 variants, bitwise vs the original, then cold timing
++    for v in 1..=2 {
++        f32_matvec_v(&ws[1], &dx, &mut y1, rows, k, 0).unwrap();
++        let a = bits(&y1.to_vec().unwrap());
++        f32_matvec_v(&ws[1], &dx, &mut y1, rows, k, v).unwrap();
++        assert_eq!(a, bits(&y1.to_vec().unwrap()), "f32 variant {v}");
++    }
++    let mut line = String::from("router T1 variants (cold):");
++    for round in 0..2 {
++        for v in [0, 1, 2, 0] {
++            let mut i = 0;
++            let us = 1e3 * time_ms(400, || {
++                i += 1;
++                f32_matvec_v(&ws[i % 40], &dx, &mut y1, rows, k, v)
++            })
++            .unwrap();
++            line += &format!(" r{round}v{v} {us:.1}");
++        }
++    }
++    eprintln!("{line} us");
+     let mut line = String::from("router 257x2048 f32 (cold):");
+     for t in 1..=4 {
+         let mut i = 0;
+@@ -115,6 +135,37 @@ fn window_kernels_match_and_time() {
+         }
+     }
+     eprintln!("grouped experts: {checked} (window, row) pairs bitwise equal");
++    // ---- E063: rows per warp (single token): bitwise vs RW 1, then interleaved cold timing
++    let singles: Vec<DeviceBuffer<i32>> = routes.iter().map(|r| DeviceBuffer::from_slice(r).unwrap()).collect();
++    let run = |rw: (i32, i32), di: &DeviceBuffer<i32>, a1: &mut DeviceBuffer<f32>, y1: &mut DeviceBuffer<f32>| -> Result<()> {
++        moe_set_rw(rw.0, rw.1);
++        moe_gate_up_q6k_p(&gate, &up, di, &dxs, a1, ff, dim, kk)?;
++        moe_down_q6k_p(&down, di, &dw, a1, y1, ff, dim, kk)
++    };
++    for di in singles.iter().step_by(5).take(12) {
++        run((1, 1), di, &mut a1, &mut y1).unwrap();
++        let (ra, ry) = (bits(&a1.to_vec().unwrap()), bits(&y1.to_vec().unwrap()));
++        for rw in [(2, 2), (4, 4), (9, 9)] {
++            run(rw, di, &mut a1, &mut y1).unwrap();
++            assert_eq!(ra, bits(&a1.to_vec().unwrap()), "gate/up rw {rw:?}");
++            assert_eq!(ry, bits(&y1.to_vec().unwrap()), "down rw {rw:?}");
++        }
++    }
++    let n = singles.len();
++    let mut line = String::from("E063 experts T1 (gate/up+down, cold, trace ids):");
++    for round in 0..3 {
++        for rw in [(1, 1), (9, 9), (9, 1), (1, 9), (1, 1)] {
++            let mut i = 0;
++            let us = 1e3 * time_ms(n.min(200), || {
++                i += 1;
++                run(rw, &singles[i % n], &mut a1, &mut y1)
++            })
++            .unwrap();
++            line += &format!(" r{round}:{}{} {us:.1}", rw.0, rw.1);
++        }
++    }
++    moe_set_rw(1, 1);
++    eprintln!("{line} us");
+     // timing on trace windows (weights of one layer: 2 x 33 MB gate/up + 33 MB down, larger than L2)
+     let mut line = String::from("experts (layer 0, trace windows):");
+     for t in 1..=4 {
