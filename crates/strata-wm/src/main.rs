@@ -486,6 +486,17 @@ fn generate(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    // E083: MTP speculation is the default (L5 suite passed, E082) when <model dir>/mtp-rt exists, with --tp, window
+    // prefill and no logits dump. Any explicit WM_SPEC / WM_MTP wins; WM_SPEC=off gives plain greedy decoding.
+    let envs = |k: &str| std::env::var(k).unwrap_or_default();
+    if tp && logits_out.is_none() && std::env::var_os("WM_SPEC").is_none() && std::env::var_os("WM_MTP").is_none() && envs("WM_PROMPT_SKIP_HEAD") != "0" && envs("WM_WIN_PREFILL") != "0" {
+        let dir = pos.first().and_then(|p| std::path::Path::new(p).parent()).map(|d| d.join("mtp-rt"));
+        if let Some(dir) = dir.filter(|d| d.join("dense.txt").exists() && d.join("experts.bin").exists()) {
+            std::env::set_var("WM_MTP", &dir);
+            std::env::set_var("WM_SPEC", "mtp");
+            eprintln!("mtp: speculative decoding on by default ({}); WM_SPEC=off disables", dir.display());
+        }
+    }
     let mut en = wm_engine::AnyEngine::load(&ggufs, pl, tp_devs)?;
     en.set_taps(false);
     eprintln!("engine: {}; loaded in {:.1} s", en.describe(), t0.elapsed().as_secs_f64());
@@ -551,6 +562,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     let (mtp_min1, mtp_min) = (envf("WM_MTP_MIN1", 0.0), envf("WM_MTP_MIN", 0.5));
     let mut mtp_log = std::env::var("WM_MTP_LOG").ok().map(|f| std::fs::File::create(f).map(std::io::BufWriter::new)).transpose().map_err(|e| e.to_string())?;
     let mut singles = 0usize;
+    let mut draft_s = 0f64; // E083: wall time spent in the drafter
     let mut spec_stats = (0usize, 0usize, 0usize); // windows, rows, accepted drafts
     if spec && max_new > 0 {
         let nmin: usize = std::env::var("WM_SPEC_NGRAM").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
@@ -622,7 +634,9 @@ fn generate(args: &[String]) -> Result<(), String> {
             }
             cur = p[a];
             if mtp && out.len() < max_new {
+                let td = std::time::Instant::now();
                 next_drafts = en.mtp_drafts(&mut st, &win, a + 1, cur, mtp_depth, mtp_min)?;
+                draft_s += td.elapsed().as_secs_f64();
             }
         }
         out.truncate(max_new);
@@ -652,7 +666,8 @@ fn generate(args: &[String]) -> Result<(), String> {
     if spec {
         let (w, r, a) = spec_stats;
         eprintln!(
-            "speculative ({spec_mode}): {singles} single steps, {w} windows, {r} rows, {a} drafts accepted of {}; {:.2} tokens per window",
+            "speculative ({spec_mode}): drafter {:.3} s; {singles} single steps, {w} windows, {r} rows, {a} drafts accepted of {}; {:.2} tokens per window",
+            draft_s,
             r - w,
             (w + a) as f64 / w.max(1) as f64
         );
