@@ -173,6 +173,22 @@ The repack improved wall throughput by 6.6% on this short-context greedy case. A
 
 Short prompts read at ~100–120 t/s, and a 1.25K prompt at 199 t/s (6.3 s TTFT). Prompt reading is A4's.
 
+## Q6 MVP prefill (A4-4)
+
+[A4-4 run config](bench/runs/a4-q6-ctx2016-20261210/config.json) records four interleaved
+pairs with identical Q6 weights, 2,016 input IDs, 32 greedy outputs, 2,048 context,
+planar dense weights, CUDA graphs, and MTP depth 3 at a 0.5 gate. TTFT starts after
+model load. Peak MiB are device-wide samples at 100 ms intervals.
+
+| Prefill path | Median TTFT | Prompt tokens/s | Sampled peak MiB, GPU 0 / 1 |
+|---|---:|---:|---:|
+| Windows | 9.98 s | 201.9 | 16,217 / 15,231 |
+| 256-row chunks | 5.14 s | 392.3 | 16,221 / 15,235 |
+
+TTFT fell 48.5% by median, with all four pairs faster and all eight ID streams
+identical. Paired TTFT changes and sample timing ranges are in the
+[summary](bench/runs/a4-q6-ctx2016-20261210/summary.json).
+
 ## Planned (after M0.5)
 
 - Section-20 suite on Q6, Q8 and Ultra:
