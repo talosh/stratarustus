@@ -810,15 +810,32 @@ impl<'a> AnyEngine<'a> {
             _ => Err("verify windows need --tp".into()),
         }
     }
+    /// E078: whether the engine has the MTP drafter (`WM_MTP`, H2 only).
+    pub fn has_mtp(&self) -> bool {
+        matches!(self, AnyEngine::Tp(en) if en.has_mtp())
+    }
+    /// E078: MTP drafts for the next window (see `TpEngine::mtp_drafts`).
+    pub fn mtp_drafts(&self, st: &mut AnyState, toks: &[u32], keep: usize, next: u32, depth: usize) -> R<Vec<u32>> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.mtp_drafts(s, toks, keep, next, depth),
+            _ => Err("the MTP drafter needs --tp".into()),
+        }
+    }
     /// E066: feed `tokens` without logits; H2 runs them as windows of up to `WM_PREFILL_T` (default 8) rows, bitwise
     /// equal to `advance` per token.
-    pub fn prefill(&self, st: &mut AnyState, tokens: &[u32]) -> R<()> {
+    /// `next`: the token after `tokens` (the MTP drafter, E078, fills its cache from every prefill row).
+    pub fn prefill(&self, st: &mut AnyState, tokens: &[u32], next: u32) -> R<()> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => {
                 // E067: window rows for prefill (1..=8; default 8)
                 let w = std::env::var("WM_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).clamp(1, 8);
+                let mut off = 0;
                 for c in tokens.chunks(w) {
                     en.prefill_window(s, c)?;
+                    off += c.len();
+                    if en.has_mtp() {
+                        en.mtp_prefill_rows(s, c, tokens.get(off).copied().unwrap_or(next))?;
+                    }
                 }
                 Ok(())
             }

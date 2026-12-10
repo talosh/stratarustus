@@ -18,6 +18,11 @@ pub(crate) struct WinState {
     pending: Option<(usize, usize, usize)>,
 }
 
+/// Card 0's residual rows [t][8192] of the last window (the MTP drafter's input, E078).
+pub(super) fn win_h(w: &WinState) -> &DeviceBuffer<f32> {
+    &w.sc[0].h
+}
+
 impl<'a> TpEngine<'a> {
     fn win_state(&self, st: &mut TpState) -> R<()> {
         if st.win.is_none() {

@@ -66,6 +66,15 @@ impl MtpWeights {
             rope_shift: 0,
         })
     }
+    /// A dense tensor: (ggml type, rows, cols, bytes).
+    pub fn tensor(&self, name: &str) -> Result<(u32, usize, usize, &[u8]), String> {
+        let &(ty, rows, cols, off, bytes) = self.meta.get(name).ok_or(format!("mtp: no tensor {name}"))?;
+        Ok((ty, rows, cols, &self.dense[off..off + bytes]))
+    }
+    /// The expert blobs: (bytes, blob bytes, n_expert, n_ff).
+    pub fn experts(&self) -> (&[u8], usize, usize, usize) {
+        (&self.experts, self.blob, self.n_expert, self.ff)
+    }
     fn mat(&self, name: &str) -> Mat<'_> {
         let &(ty, rows, cols, off, bytes) = self.meta.get(name).unwrap_or_else(|| panic!("mtp: no tensor {name}"));
         Mat { data: &self.dense[off..off + bytes], ty, k: cols, rows }

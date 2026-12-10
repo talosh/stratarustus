@@ -5,6 +5,7 @@
 use super::*;
 use std::ops::Range;
 
+mod mtp;
 mod window;
 
 struct TpLayer {
@@ -42,6 +43,8 @@ pub struct TpEngine<'a> {
     pub ar_direct: bool,
     /// E061 (default; `WM_ADD_INJECT=0` reverts): exchange add fused with the hyper-connection inject.
     pub add_inject: bool,
+    /// E078 (opt-in, `WM_MTP=<mtp-rt dir>`): the MTP drafter on card 0.
+    mtp: Option<mtp::Mtp>,
 }
 
 pub struct TpState {
@@ -57,6 +60,8 @@ pub struct TpState {
     use_graph: bool,
     /// Verify-window scratch (E056), created on first use.
     win: Option<window::WinState>,
+    /// E078: the drafter's KV cache and scratch (when the engine has one).
+    mtp: Option<mtp::MtpState>,
     /// Host time to enqueue the last token (up to the logits download), µs: diagnostic for launch-bound decode.
     pub enqueue_us: f64,
 }
@@ -288,6 +293,10 @@ impl<'a> TpEngine<'a> {
             ar_direct: std::env::var("WM_AR_DIRECT").as_deref() == Ok("1")
                 && std::env::var("WM_AR_MAPPED").as_deref() != Ok("0")
                 && std::env::var("WM_Q8_PLANES").as_deref() == Ok("1"),
+            mtp: match std::env::var("WM_MTP") {
+                Ok(dir) if !dir.is_empty() => Some(mtp::Mtp::load(files, &dir, devs[0], &reference)?),
+                _ => None,
+            },
             reference,
         })
     }
@@ -322,7 +331,14 @@ impl<'a> TpEngine<'a> {
         }
         let ar = cu::Allreduce2::new(self.devs, D).map_err(e)?;
 
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        let mtp = match &self.mtp {
+            Some(m) => {
+                cu::set_device(self.devs[0]).map_err(e)?;
+                Some(mtp::MtpState::new(m)?)
+            }
+            None => None,
+        };
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).

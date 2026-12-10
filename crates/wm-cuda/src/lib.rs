@@ -37,6 +37,10 @@ mod sys {
             n: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn wm_copy_f32(dst: *mut f32, src: *const f32, n: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_mtp_rms_norm(x: *const f32, w: *const f32, y: *mut f32, n: c_int, eps: f32, s: *mut c_void) -> c_int;
+        pub fn wm_mtp_bcast_add(r: *mut f32, h2: *const f32, e: *const f32, s: *mut c_void) -> c_int;
+        pub fn wm_mtp_gate_up_q8(ex: *const c_void, blob: usize, ids: *const i32, xq: *const i8, xd: *const f32, a: *mut f32, ff: c_int, k: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_mtp_down_q8(ex: *const c_void, blob: usize, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, k: c_int, s: *mut c_void) -> c_int;
         pub fn cudaFreeHost(p: *mut c_void) -> c_int;
         pub fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int, s: *mut c_void) -> c_int;
         pub fn wm_quantize_x_q8(
@@ -1512,4 +1516,33 @@ pub fn gpu_tests_enabled() -> Option<i32> {
     } else {
         None
     }
+}
+
+// ---- E078: GPU MTP drafter (kernels/mtp.cu)
+/// dst[..n] = src[..n] on the current stream.
+pub fn copy_f32(dst: &mut DeviceBuffer<f32>, src: &DeviceBuffer<f32>, n: usize) -> Result<()> {
+    assert!(dst.len() >= n && src.len() >= n);
+    ck(unsafe { sys::wm_copy_f32(dst.as_mut_ptr(), src.as_ptr(), n as c_int, cur_stream()) })
+}
+/// y = x * rsqrt(mean(x^2) + eps) * w over n values.
+pub fn mtp_rms_norm(x: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, n: usize, eps: f32) -> Result<()> {
+    assert!(x.len() >= n && w.len() >= n && y.len() >= n);
+    ck(unsafe { sys::wm_mtp_rms_norm(x.as_ptr(), w.as_ptr(), y.as_mut_ptr(), n as c_int, eps, cur_stream()) })
+}
+/// r [4][2048] = h2 [4][2048] + e [2048].
+pub fn mtp_bcast_add(r: &mut DeviceBuffer<f32>, h2: &DeviceBuffer<f32>, e: &DeviceBuffer<f32>) -> Result<()> {
+    assert!(r.len() >= 8192 && h2.len() >= 8192 && e.len() >= 2048);
+    ck(unsafe { sys::wm_mtp_bcast_add(r.as_mut_ptr(), h2.as_ptr(), e.as_ptr(), cur_stream()) })
+}
+/// a [k][ff] = silu(gate_e x) * up_e x for e = ids[j]; experts: native Q8_0 blobs of `blob` bytes (gate, up, down).
+#[allow(clippy::too_many_arguments)]
+pub fn mtp_gate_up_q8(ex: &DeviceBuffer<u8>, blob: usize, ids: &DeviceBuffer<i32>, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, ff: usize, k: usize) -> Result<()> {
+    assert!(ids.len() >= k && xq.len() >= 2048 && xd.len() >= 64 && a.len() >= k * ff && ex.len() % blob == 0);
+    ck(unsafe { sys::wm_mtp_gate_up_q8(ex.as_ptr() as *const c_void, blob, ids.as_ptr(), xq.as_ptr(), xd.as_ptr(), a.as_mut_ptr(), ff as c_int, k as c_int, cur_stream()) })
+}
+/// y [2048] = sum_j w[j] * down_{ids[j]} a[j].
+#[allow(clippy::too_many_arguments)]
+pub fn mtp_down_q8(ex: &DeviceBuffer<u8>, blob: usize, ids: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, k: usize) -> Result<()> {
+    assert!(ids.len() >= k && w.len() >= k && a.len() >= k * ff && y.len() >= 2048);
+    ck(unsafe { sys::wm_mtp_down_q8(ex.as_ptr() as *const c_void, blob, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, k as c_int, cur_stream()) })
 }

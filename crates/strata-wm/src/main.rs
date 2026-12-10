@@ -502,7 +502,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     let win_prefill = skip_head && std::env::var("WM_WIN_PREFILL").as_deref() != Ok("0") && prompt.len() > 1;
     if win_prefill {
         let tt = std::time::Instant::now();
-        en.prefill(&mut st, &prompt[..prompt.len() - 1])?;
+        en.prefill(&mut st, &prompt[..prompt.len() - 1], prompt[prompt.len() - 1])?;
         let per = tt.elapsed().as_secs_f64() * 1e3 / (prompt.len() - 1) as f64;
         prompt_ms.extend(std::iter::repeat_n(per, prompt.len() - 1));
     }
@@ -535,7 +535,15 @@ fn generate(args: &[String]) -> Result<(), String> {
     let decode_start = std::time::Instant::now();
     // E058: speculative greedy decoding with verify windows and a prompt-lookup drafter (WM_SPEC=lookup, --tp).
     // Exact: a draft is kept only if it equals the window's own greedy choice at that row.
-    let spec = std::env::var("WM_SPEC").as_deref() == Ok("lookup");
+    let spec_mode = std::env::var("WM_SPEC").unwrap_or_default();
+    let spec = spec_mode == "lookup" || spec_mode == "mtp";
+    if spec_mode == "mtp" && !en.has_mtp() {
+        return Err("WM_SPEC=mtp needs WM_MTP=<mtp-rt dir> and --tp".into());
+    }
+    if en.has_mtp() && prompt.len() > 1 && !win_prefill {
+        return Err("the MTP drafter needs window prefill (WM_WIN_PREFILL=1, WM_PROMPT_SKIP_HEAD=1)".into());
+    }
+    let mtp_depth: usize = std::env::var("WM_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 7);
     let mut spec_stats = (0usize, 0usize, 0usize); // windows, rows, accepted drafts
     if spec && max_new > 0 {
         let nmin: usize = std::env::var("WM_SPEC_NGRAM").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
@@ -544,9 +552,18 @@ fn generate(args: &[String]) -> Result<(), String> {
         let mut hist: Vec<u32> = prompt.clone();
         hist.push(cur);
         out.push(cur);
+        let mtp = spec_mode == "mtp";
+        // E078: the first drafts come from the last prompt position (single-token forward)
+        let mut next_drafts = if mtp { en.mtp_drafts(&mut st, &[], 0, cur, mtp_depth)? } else { vec![] };
         while out.len() < max_new {
-            let room = (max_new - out.len()).min(3);
-            let drafts = lookup_drafts(&hist, nmin, room);
+            let room = (max_new - out.len()).min(if mtp { mtp_depth } else { 3 });
+            let drafts = if mtp {
+                let mut d = std::mem::take(&mut next_drafts);
+                d.truncate(room);
+                d
+            } else {
+                lookup_drafts(&hist, nmin, room)
+            };
             let mut win = vec![cur];
             win.extend_from_slice(&drafts);
             let t = std::time::Instant::now();
@@ -565,6 +582,9 @@ fn generate(args: &[String]) -> Result<(), String> {
                 hist.push(x);
             }
             cur = p[a];
+            if mtp && out.len() < max_new {
+                next_drafts = en.mtp_drafts(&mut st, &win, a + 1, cur, mtp_depth)?;
+            }
         }
         out.truncate(max_new);
         // the loop's last emitted token is never fed (as in the plain loop, which feeds max_new tokens); keep the
@@ -593,7 +613,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     if spec {
         let (w, r, a) = spec_stats;
         eprintln!(
-            "speculative (lookup): {w} windows, {r} rows, {a} drafts accepted of {}; {:.2} tokens per window",
+            "speculative ({spec_mode}): {w} windows, {r} rows, {a} drafts accepted of {}; {:.2} tokens per window",
             r - w,
             (w + a) as f64 / w.max(1) as f64
         );
