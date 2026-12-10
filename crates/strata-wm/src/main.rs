@@ -1,4 +1,5 @@
 //! strata-wm: the stratarustus CLI (M2). Subcommands: inspect-model, tensor-stats, doctor, oracle-compare.
+mod serve;
 use std::process::ExitCode;
 use wm_core::gguf::GgufFile;
 use wm_core::model::{Census, Qwen4Params};
@@ -12,6 +13,8 @@ const USAGE: &str = "usage:
       writes taps.bin + logits.bin (oracle formats) and routing.txt
   strata-wm generate (--tokens 1,2,3 | --tokens-file f) [--max-new 64] [--gpus 0,1 [--split 21 | --tp]] <trunk.gguf> <ple-shard.gguf>
       greedy decode on the engine (prompt fed token by token for now); prints the ids and ms per token
+  strata-wm --serve [--gpus 0,1] [--max-context N] [--model-name S] <trunk.gguf> <ple-shard.gguf>
+      Strata engine line protocol on stdin/stdout (upstream terminal/serve/server.py drives it)
   strata-wm doctor
   strata-wm oracle-compare <dumpA> <dumpB> [--json]";
 
@@ -980,6 +983,7 @@ fn main() -> ExitCode {
         Some("window-test") => window_test(&args[1..]),
         Some("mtp-accept") => mtp_accept(&args[1..]),
         Some("generate") => generate(&args[1..]),
+        Some("--serve") | Some("serve") => serve::serve(&args[1..]),
         Some("doctor") => doctor(),
         Some("oracle-compare") => oracle_compare(&args[1..]),
         _ => Err(USAGE.into()),

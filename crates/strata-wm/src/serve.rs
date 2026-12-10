@@ -1,0 +1,640 @@
+//! `strata-wm --serve`: the Strata engine line protocol (upstream `terminal/serve/server.py`, StrataEngine; the same
+//! protocol as upstream's `q4lite/q4_serve.hpp`). The tokenizer, chat template, tool-call parsing and HTTP APIs stay in
+//! the Python server: ids in, ids out.
+//!
+//!   stdout, at start:    INFO engine=strata-wm-serve-0 ... then READY <max_context> stop
+//!   stdin, per request:  GEN <max_new> [temperature=F top_p=F top_k=N min_p=F seed=N penalty_repeat=F penalty_freq=F
+//!                        penalty_present=F penalty_last_n=N pen_from=N] id,id,...
+//!   stdout, per request: [RESUME n] PP <done> <total> <ms> <tok/s> (per prefill chunk), T <id> (per token), STAT ...,
+//!                        DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel> <accepted> <drafted> <reused> 0 0
+//!   stdin, any time:     STOP (ends the running request: DONE ... cancel), QUIT or EOF (exit)
+//!   errors:              ERR <text> (bad request: the engine stays up)
+//!
+//! Only protocol lines go to stdout; everything else goes to stderr.
+//!
+//! Decoding: greedy without penalties runs the device argmax path with MTP verify windows (bitwise the `generate`
+//! path). Sampling (or penalties) downloads the logits and samples on the host with upstream's rules (top-k <= 64,
+//! temperature, min-p, top-p); with MTP it verifies the drafter's greedy drafts by speculative sampling, which is exact
+//! for a point-mass draft: draft d is kept with probability p(d), otherwise the token is drawn from p without d.
+//!
+//! Prefix reuse: the state stays between requests. A prompt that extends the tokens fed so far continues from there
+//! (RESUME n); anything else starts a fresh state (the recurrent state cannot be rewound).
+use std::collections::VecDeque;
+use std::io::{BufRead, Write};
+use std::sync::mpsc;
+use std::time::Instant;
+use wm_core::gguf::GgufFile;
+use wm_engine::{AnyEngine, AnyState};
+
+const EOS: [u32; 2] = [248046, 248044]; // <|im_end|>, <|endoftext|> (generation_config.json)
+const VOCAB: usize = 248320;
+
+#[derive(Clone, Debug)]
+struct Req {
+    max_new: usize,
+    temperature: f32,
+    top_p: f32,
+    top_k: usize,
+    min_p: f32,
+    seed: u64,
+    pen_repeat: f32,
+    pen_freq: f32,
+    pen_present: f32,
+    pen_last_n: i64,
+    pen_from: i64,
+    prefill_only: bool,
+    ids: Vec<u32>,
+}
+
+impl Req {
+    fn has_penalty(&self) -> bool {
+        self.pen_repeat != 1.0 || self.pen_freq != 0.0 || self.pen_present != 0.0
+    }
+    fn greedy(&self) -> bool {
+        self.temperature <= 0.0
+    }
+}
+
+fn parse_gen(line: &str) -> Result<Req, String> {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    if w.len() < 3 || w[0] != "GEN" {
+        return Err("expected: GEN <max_new> [key=value ...] <ids>".into());
+    }
+    let mut r = Req {
+        max_new: w[1].parse().map_err(|_| "bad max_new")?,
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 64,
+        min_p: 0.0,
+        seed: 0,
+        pen_repeat: 1.0,
+        pen_freq: 0.0,
+        pen_present: 0.0,
+        pen_last_n: 64,
+        pen_from: -1,
+        prefill_only: false,
+        ids: vec![],
+    };
+    for kv in &w[2..w.len() - 1] {
+        let (k, v) = kv.split_once('=').ok_or(format!("bad key {kv}"))?;
+        let f = || v.parse::<f64>().map_err(|_| format!("bad value {kv}"));
+        match k {
+            "temperature" => r.temperature = f()? as f32,
+            "top_p" => r.top_p = f()? as f32,
+            "top_k" => {
+                let t = f()? as i64;
+                r.top_k = if t <= 0 || t > 64 { 64 } else { t as usize };
+            }
+            "min_p" => r.min_p = f()? as f32,
+            "seed" => r.seed = v.parse().map_err(|_| format!("bad value {kv}"))?,
+            "penalty_repeat" => r.pen_repeat = f()? as f32,
+            "penalty_freq" => r.pen_freq = f()? as f32,
+            "penalty_present" => r.pen_present = f()? as f32,
+            "penalty_last_n" => r.pen_last_n = f()? as i64,
+            "pen_from" => r.pen_from = f()? as i64,
+            "prefill" => r.prefill_only = f()? != 0.0,
+            "image" => return Err("image: this engine has no picture reader".into()),
+            // not ours: the template is Python-side; tuning keys of other engines
+            "thinking" | "pcie_frac" | "spec_min_p" | "prefill_pipe" | "loop_passes" | "loop_cd_omega" | "loop_cd_thinking" => {}
+            _ => return Err(format!("unsupported key {k}")),
+        }
+    }
+    for s in w[w.len() - 1].split(',').filter(|s| !s.is_empty()) {
+        let t: u32 = s.parse().map_err(|_| "bad token id list")?;
+        if t as usize >= VOCAB {
+            return Err(format!("token id {t} out of range"));
+        }
+        r.ids.push(t);
+    }
+    if r.ids.is_empty() {
+        return Err("empty prompt".into());
+    }
+    Ok(r)
+}
+
+/// splitmix64: the request's random stream (seed 0: from the clock)
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+    fn uniform(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// llama-style penalties over the window of the sequence so far (upstream `apply_penalties`)
+fn apply_penalties(lg: &mut [f32], q: &Req, seq: &[u32]) {
+    if !q.has_penalty() || q.pen_last_n == 0 {
+        return;
+    }
+    let n = seq.len() as i64;
+    let mut lo = if q.pen_last_n < 0 { 0 } else { (n - q.pen_last_n).max(0) };
+    if q.pen_from >= 0 {
+        lo = lo.max(q.pen_from.min(n));
+    }
+    let mut c: Vec<u32> = seq[lo as usize..].to_vec();
+    c.sort_unstable();
+    let mut a = 0;
+    while a < c.len() {
+        let mut b = a;
+        while b < c.len() && c[b] == c[a] {
+            b += 1;
+        }
+        let x = &mut lg[c[a] as usize];
+        if q.pen_repeat != 1.0 {
+            *x = if *x > 0.0 { *x / q.pen_repeat } else { *x * q.pen_repeat };
+        }
+        *x -= q.pen_freq * (b - a) as f32 + q.pen_present;
+        a = b;
+    }
+}
+
+/// The request's distribution over the next token (upstream `pick`): greedy = the first maximum with probability 1;
+/// sampling = the top-k (<= 64, by logit, ties by index), softmax(/T), the min-p and top-p cuts (the crossing token is
+/// kept), renormalised. Returns (token, probability), most likely first.
+fn dist(lg_in: &[f32], q: &Req, seq: &[u32]) -> Vec<(u32, f64)> {
+    let mut owned;
+    let lg: &[f32] = if q.has_penalty() {
+        owned = lg_in.to_vec();
+        apply_penalties(&mut owned, q, seq);
+        &owned
+    } else {
+        lg_in
+    };
+    if q.greedy() {
+        let mut best = 0;
+        for i in 1..lg.len() {
+            if lg[i] > lg[best] {
+                best = i;
+            }
+        }
+        return vec![(best as u32, 1.0)];
+    }
+    let k = q.top_k.clamp(1, 64);
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
+    for (i, &x) in lg.iter().enumerate() {
+        if top.len() == k && !(x > top[k - 1].0) {
+            continue;
+        }
+        let mut p = if top.len() < k {
+            top.push((x, i as u32));
+            top.len() - 1
+        } else {
+            k - 1
+        };
+        while p > 0 && top[p - 1].0 < x {
+            top[p] = top[p - 1];
+            p -= 1;
+        }
+        top[p] = (x, i as u32);
+    }
+    let v0 = top[0].0 as f64;
+    let pr: Vec<f64> = top.iter().map(|t| ((t.0 as f64 - v0) / q.temperature as f64).exp()).collect();
+    let z: f64 = pr.iter().sum();
+    let mut cut = pr.len();
+    if q.min_p > 0.0 {
+        let mut c2 = 1;
+        while c2 < pr.len() && pr[c2] >= q.min_p as f64 {
+            c2 += 1;
+        }
+        cut = cut.min(c2);
+    }
+    if q.top_p < 1.0 {
+        let mut acc = 0.0;
+        for i in 0..cut {
+            acc += pr[i] / z;
+            if acc >= q.top_p as f64 {
+                cut = i + 1;
+                break;
+            }
+        }
+    }
+    let zc: f64 = pr[..cut].iter().sum();
+    (0..cut).map(|i| (top[i].1, pr[i] / zc)).collect()
+}
+
+fn draw(d: &[(u32, f64)], rng: &mut Rng, without: Option<u32>) -> u32 {
+    let z: f64 = d.iter().filter(|x| Some(x.0) != without).map(|x| x.1).sum();
+    let mut r = rng.uniform() * z;
+    let mut last = d[0].0;
+    for &(t, p) in d {
+        if Some(t) == without {
+            continue;
+        }
+        last = t;
+        r -= p;
+        if r <= 0.0 {
+            return t;
+        }
+    }
+    last
+}
+
+enum Ctl {
+    Line(String),
+    Eof,
+}
+
+struct Out(std::io::Stdout);
+impl Out {
+    fn line(&mut self, s: &str) {
+        let mut o = self.0.lock();
+        let _ = writeln!(o, "{s}");
+        let _ = o.flush();
+    }
+    fn lines(&mut self, v: &[String]) {
+        let mut o = self.0.lock();
+        for s in v {
+            let _ = writeln!(o, "{s}");
+        }
+        let _ = o.flush();
+    }
+}
+
+struct Server<'a> {
+    en: AnyEngine<'a>,
+    st: Option<AnyState>,
+    resident: Vec<u32>, // tokens fed into `st`
+    max_ctx: usize,
+    chunk: usize,
+    mtp: bool,
+    depth: usize,
+    chain_min: f32,
+    rx: mpsc::Receiver<Ctl>,
+    pending: VecDeque<String>,
+    quit: bool,
+    out: Out,
+}
+
+impl Server<'_> {
+    /// Non-blocking look at stdin during a request: true when the request should stop.
+    fn poll_stop(&mut self) -> bool {
+        let mut stop = false;
+        while let Ok(c) = self.rx.try_recv() {
+            match c {
+                Ctl::Line(l) if l.trim() == "STOP" => stop = true,
+                Ctl::Line(l) if l.trim() == "QUIT" => {
+                    self.quit = true;
+                    stop = true;
+                }
+                Ctl::Line(l) => self.pending.push_back(l),
+                Ctl::Eof => {
+                    self.quit = true;
+                    stop = true;
+                }
+            }
+        }
+        stop
+    }
+
+    fn fresh_state(&mut self) -> Result<(), String> {
+        self.st = None; // free the old state's buffers first
+        self.st = Some(self.en.new_state()?);
+        self.resident.clear();
+        Ok(())
+    }
+
+    fn run(&mut self, q: Req) -> Result<(), String> {
+        let t_req = Instant::now();
+        let n = q.ids.len();
+        if n + 1 > self.max_ctx {
+            self.out.line(&format!("ERR context: the prompt has {n} tokens, the context holds {}", self.max_ctx));
+            return Ok(());
+        }
+        // prefix reuse: continue when the prompt extends what the state holds
+        let reuse = !self.resident.is_empty() && n > self.resident.len() && q.ids[..self.resident.len()] == self.resident[..];
+        if !reuse || self.st.is_none() {
+            self.fresh_state()?;
+        }
+        let start = self.resident.len();
+        if start > 0 {
+            self.out.line(&format!("RESUME {start}"));
+        }
+        // prefill: everything but the last prompt token, in chunks (PP lines, STOP between chunks)
+        let mut st = self.st.take().unwrap();
+        let mut fed = start;
+        let mut cancelled = false;
+        while fed + 1 < n {
+            let end = (fed + self.chunk).min(n - 1);
+            self.en.prefill(&mut st, &q.ids[fed..end], q.ids[end])?;
+            self.resident.extend_from_slice(&q.ids[fed..end]);
+            fed = end;
+            let ms = t_req.elapsed().as_secs_f64() * 1e3;
+            self.out.line(&format!("PP {fed} {n} {ms:.0} {:.1}", (fed - start) as f64 / (ms / 1e3).max(1e-9)));
+            if self.poll_stop() {
+                cancelled = true;
+                break;
+            }
+        }
+        if cancelled || q.prefill_only || q.max_new == 0 {
+            let ms = t_req.elapsed().as_secs_f64() * 1e3;
+            self.st = Some(st);
+            let fin = if cancelled { "cancel" } else { "length" };
+            self.out.line(&format!("DONE 0 {n} {ms:.1} 0.0 {fin} 0 0 {start} 0 0"));
+            return Ok(());
+        }
+        let max_new = q.max_new.min(self.max_ctx - n);
+        let fast = q.greedy() && !q.has_penalty();
+        let mut rng = Rng(if q.seed != 0 { q.seed } else { t_req.elapsed().as_nanos() as u64 ^ std::process::id() as u64 ^ 0x5eed });
+        let mut seq: Vec<u32> = q.ids.clone(); // prompt + emitted (penalty window)
+        // the last prompt token: the first emitted token
+        let last = q.ids[n - 1];
+        let first = if fast {
+            self.en.forward_greedy(&mut st, last)?
+        } else {
+            let lg = self.en.forward(&mut st, last)?.logits;
+            let d = dist(&lg, &q, &seq);
+            draw(&d, &mut rng, None)
+        };
+        self.resident.push(last);
+        let prompt_ms = t_req.elapsed().as_secs_f64() * 1e3;
+        let t_dec = Instant::now();
+        let mut made = 0usize;
+        let mut finish = "length";
+        let (mut accepted, mut drafted) = (0usize, 0usize);
+        let mut cur = first;
+        let emit = |s: &mut Self, toks: &[u32], made: &mut usize, seq: &mut Vec<u32>| -> bool {
+            // true when the request ends at an EOS among `toks` (written up to and including it)
+            let mut lines = Vec::with_capacity(toks.len());
+            let mut eos = false;
+            for &t in toks {
+                lines.push(format!("T {t}"));
+                *made += 1;
+                seq.push(t);
+                if EOS.contains(&t) {
+                    eos = true;
+                    break;
+                }
+            }
+            s.out.lines(&lines);
+            eos
+        };
+        if emit(self, &[cur], &mut made, &mut seq) {
+            finish = "stop";
+        }
+        let mut next_drafts: Vec<(u32, f32)> = vec![];
+        if finish != "stop" && made < max_new && self.mtp {
+            next_drafts = self.en.mtp_drafts(&mut st, &[], 0, cur, self.depth, self.chain_min)?;
+        }
+        while finish != "stop" && made < max_new {
+            if self.poll_stop() {
+                finish = "cancel";
+                break;
+            }
+            let room = max_new - made; // tokens still allowed; a window of d drafts emits up to d + 1
+            let mut drafts: Vec<u32> = std::mem::take(&mut next_drafts).into_iter().map(|x| x.0).collect();
+            drafts.truncate(room.saturating_sub(1).min(self.depth));
+            if drafts.is_empty() {
+                // single token
+                let nx = if fast {
+                    self.en.forward_greedy(&mut st, cur)?
+                } else {
+                    let lg = self.en.forward(&mut st, cur)?.logits;
+                    draw(&dist(&lg, &q, &seq), &mut rng, None)
+                };
+                self.resident.push(cur);
+                cur = nx;
+                if emit(self, &[nx], &mut made, &mut seq) {
+                    finish = "stop";
+                    break;
+                }
+                if self.mtp && made < max_new {
+                    next_drafts = self.en.mtp_drafts(&mut st, &[], 0, cur, self.depth, self.chain_min)?;
+                }
+                continue;
+            }
+            let mut win = vec![cur];
+            win.extend_from_slice(&drafts);
+            // emitted tokens of this window: accepted drafts, then the correction / bonus token
+            let mut toks: Vec<u32> = Vec::with_capacity(win.len());
+            if fast {
+                let p = self.en.forward_window_greedy(&mut st, &win)?;
+                let mut a = 0;
+                while a < drafts.len() && drafts[a] == p[a] {
+                    a += 1;
+                }
+                toks.extend_from_slice(&p[..=a]);
+            } else {
+                let rows = self.en.forward_window_pending(&mut st, &win)?;
+                let mut s2 = seq.clone();
+                for (i, row) in rows.iter().enumerate() {
+                    let d = dist(row, &q, &s2);
+                    if i < drafts.len() {
+                        let pd = d.iter().find(|x| x.0 == drafts[i]).map_or(0.0, |x| x.1);
+                        if rng.uniform() < pd {
+                            toks.push(drafts[i]);
+                            s2.push(drafts[i]);
+                            continue;
+                        }
+                        toks.push(draw(&d, &mut rng, Some(drafts[i])));
+                        break;
+                    }
+                    toks.push(draw(&d, &mut rng, None));
+                }
+            }
+            // an EOS ends the window there: keep only the rows that produced the emitted tokens
+            let cut = toks.iter().position(|t| EOS.contains(t)).map_or(toks.len(), |j| j + 1);
+            toks.truncate(cut);
+            let keep = toks.len(); // row j predicts toks[j]; rows 0..keep are fed
+            self.en.window_accept(&mut st, keep)?;
+            self.resident.extend_from_slice(&win[..keep]);
+            accepted += keep - 1;
+            drafted += drafts.len();
+            cur = *toks.last().unwrap();
+            if emit(self, &toks, &mut made, &mut seq) {
+                finish = "stop";
+                break;
+            }
+            if self.mtp && made < max_new {
+                next_drafts = self.en.mtp_drafts(&mut st, &win, keep, cur, self.depth, self.chain_min)?;
+            }
+        }
+        self.st = Some(st);
+        let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
+        self.out.line(&format!(
+            "STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps={:.2} prefill_tps={:.1}",
+            if made > 1 { (made - 1) as f64 / (dec_ms / 1e3).max(1e-9) } else { 0.0 },
+            (n - start) as f64 / (prompt_ms / 1e3).max(1e-9)
+        ));
+        self.out.line(&format!("DONE {made} {n} {prompt_ms:.1} {dec_ms:.1} {finish} {accepted} {drafted} {start} 0 0"));
+        Ok(())
+    }
+}
+
+pub fn serve(args: &[String]) -> Result<(), String> {
+    let mut gpus = vec![0i32, 1];
+    let mut files = vec![];
+    let mut model_name = String::from("qwen4-35b-a3b");
+    let mut max_ctx = wm_cuda::ATTN_MAX_CTX;
+    let mut chunk = 256usize;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let v = args.get(i + 1).cloned().unwrap_or_default();
+        match a {
+            "--gpus" => {
+                gpus = v.split(',').map(|d| d.parse().map_err(|_| "--gpus 0,1")).collect::<Result<_, _>>()?;
+                i += 2;
+            }
+            "--model-name" => {
+                model_name = v;
+                i += 2;
+            }
+            "--max-context" => {
+                max_ctx = v.parse::<usize>().map_err(|_| "--max-context")?.min(wm_cuda::ATTN_MAX_CTX);
+                i += 2;
+            }
+            "--chunk" => {
+                chunk = v.parse::<usize>().map_err(|_| "--chunk")?.max(8) / 8 * 8;
+                i += 2;
+            }
+            _ if a.starts_with("--") => {
+                // a flag the Python server adds for other engines: ignore it (and its value)
+                eprintln!("[strata-wm] ignoring {a}");
+                i += if args.get(i + 1).is_some_and(|n| !n.starts_with("--") && !n.ends_with(".gguf")) { 2 } else { 1 };
+            }
+            _ => {
+                files.push(a.to_string());
+                i += 1;
+            }
+        }
+    }
+    if files.len() != 2 || gpus.len() != 2 {
+        return Err("usage: strata-wm --serve [--gpus 0,1] [--max-context N] [--model-name S] <trunk.gguf> <ple-shard.gguf>".into());
+    }
+    // MTP by default when <model dir>/mtp-rt exists (as `generate`); WM_SPEC=off disables
+    if std::env::var("WM_SPEC").as_deref() != Ok("off") && std::env::var_os("WM_MTP").is_none() {
+        if let Some(d) = std::path::Path::new(&files[0]).parent().map(|d| d.join("mtp-rt")) {
+            if d.join("dense.txt").exists() && d.join("experts.bin").exists() {
+                std::env::set_var("WM_MTP", &d);
+            }
+        }
+    }
+    let t0 = Instant::now();
+    let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
+    let pl = wm_engine::Placement { split: vec![(gpus[0], 0), (gpus[1], 21)], resident_experts: true };
+    let mut en = AnyEngine::load(&ggufs, pl, Some([gpus[0], gpus[1]]))?;
+    en.set_taps(false);
+    let mtp = en.has_mtp() && std::env::var("WM_SPEC").as_deref() != Ok("off");
+    eprintln!("[strata-wm] engine: {}; loaded in {:.1} s; mtp {mtp}", en.describe(), t0.elapsed().as_secs_f64());
+    let envf = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
+    let depth: usize = std::env::var("WM_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 7);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for l in stdin.lock().lines() {
+            match l {
+                Ok(l) => {
+                    if tx.send(Ctl::Line(l)).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(Ctl::Eof);
+    });
+    let mut s = Server {
+        en,
+        st: None,
+        resident: vec![],
+        max_ctx,
+        chunk,
+        mtp,
+        depth,
+        chain_min: envf("WM_MTP_MIN", 0.5),
+        rx,
+        pending: VecDeque::new(),
+        quit: false,
+        out: Out(std::io::stdout()),
+    };
+    s.fresh_state()?;
+    s.out.line(&format!(
+        "INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model={model_name} layers=40 vocab={VOCAB} chunk={chunk} session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec={} images=0 loop=0",
+        if mtp { "mtp" } else { "off" }
+    ));
+    s.out.line(&format!("READY {max_ctx} stop"));
+    while !s.quit {
+        let line = match s.pending.pop_front() {
+            Some(l) => l,
+            None => match s.rx.recv() {
+                Ok(Ctl::Line(l)) => l,
+                Ok(Ctl::Eof) | Err(_) => break,
+            },
+        };
+        let l = line.trim();
+        match l {
+            "" | "STOP" => continue,
+            "QUIT" => break,
+            _ if l.starts_with("GEN ") => match parse_gen(l) {
+                Ok(q) => {
+                    if let Err(e) = s.run(q) {
+                        s.out.line(&format!("ERR forward: {e}"));
+                        return Err(e);
+                    }
+                }
+                Err(e) => s.out.line(&format!("ERR {e}")),
+            },
+            _ => s.out.line(&format!("ERR unknown command {}", l.split_whitespace().next().unwrap_or(""))),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(t: f32, k: usize, p: f32, m: f32) -> Req {
+        let mut r = parse_gen("GEN 4 1,2").unwrap();
+        r.temperature = t;
+        r.top_k = k;
+        r.top_p = p;
+        r.min_p = m;
+        r
+    }
+
+    #[test]
+    fn parse() {
+        let r = parse_gen("GEN 16 temperature=0.6 top_p=0.95 top_k=20 seed=7 thinking=1 5,6,7").unwrap();
+        assert_eq!((r.max_new, r.top_k, r.seed, r.ids.clone()), (16, 20, 7, vec![5, 6, 7]));
+        assert!(parse_gen("GEN 1 bogus=1 5").is_err());
+        assert!(parse_gen("GEN x 5").is_err());
+    }
+
+    #[test]
+    fn dist_cuts() {
+        let lg = [0.0f32, 3.0, 1.0, 2.0, 3.0];
+        assert_eq!(dist(&lg, &req(0.0, 64, 1.0, 0.0), &[]), vec![(1, 1.0)]);
+        let d = dist(&lg, &req(1.0, 2, 1.0, 0.0), &[]);
+        assert_eq!(d.iter().map(|x| x.0).collect::<Vec<_>>(), vec![1, 4]); // ties by index
+        assert!((d[0].1 - 0.5).abs() < 1e-12);
+        let d = dist(&lg, &req(1.0, 64, 0.3, 0.0), &[]); // p(1) = 1 / (2 + e^-1 + e^-2 + e^-3) = 0.39 crosses 0.3
+        assert_eq!(d.len(), 1);
+        let s: f64 = dist(&lg, &req(0.7, 64, 1.0, 0.0), &[]).iter().map(|x| x.1).sum();
+        assert!((s - 1.0).abs() < 1e-12);
+    }
+
+    /// Speculative sampling with a point-mass draft reproduces the target distribution.
+    #[test]
+    fn spec_exact() {
+        let d = vec![(0u32, 0.5), (1, 0.3), (2, 0.2)];
+        let mut rng = Rng(42);
+        let mut c = [0usize; 3];
+        let n = 200_000;
+        for _ in 0..n {
+            let draft = 1u32;
+            let pd = 0.3;
+            let t = if rng.uniform() < pd { draft } else { draw(&d, &mut rng, Some(draft)) };
+            c[t as usize] += 1;
+        }
+        for (i, &(_, p)) in d.iter().enumerate() {
+            assert!((c[i] as f64 / n as f64 - p).abs() < 0.005, "{c:?}");
+        }
+    }
+}

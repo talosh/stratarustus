@@ -13,6 +13,14 @@
 namespace {
 constexpr int QK = 32, BB = 34, WARPS = 4;
 
+// E091: extra int8 residual passes of the activations (WM_ACT=x2|x3): plane p has the layout of pass 1 (q [T][k],
+// d [T][k/32]); x = d1 q1 + d2 q2 (+ d3 q3).
+struct MP {
+    const int8_t* q[2];
+    const float* d[2];
+};
+
+
 __global__ void quantize_x_k(const float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xd, int n_blocks) {
     // one warp per 32-value block: lane i owns value i
     const int b = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
@@ -24,6 +32,28 @@ __global__ void quantize_x_k(const float* __restrict__ x, int8_t* __restrict__ x
     const float d = a / 127.f, id = d != 0.f ? 1.f / d : 0.f;
     xq[(size_t) b * QK + lane] = (int8_t) __float2int_rn(v * id);
     if (lane == 0) xd[b] = d;
+}
+
+// E091: pass 1 exactly as quantize_x_k, then NP - 1 residual passes, each with its own scale
+template <int NP>
+__global__ void quantize_x_mp_k(const float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xd, int n_blocks, MP mp) {
+    const int b = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (b >= n_blocks) return;
+    const float v = x[(size_t) b * QK + lane];
+    float r = v;
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+        float a = fabsf(r);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+        const float d = a / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+        const int q = __float2int_rn(r * id);
+        int8_t* qo = p == 0 ? xq : (int8_t*) mp.q[p - 1];
+        float* dout = p == 0 ? xd : (float*) mp.d[p - 1];
+        qo[(size_t) b * QK + lane] = (int8_t) q;
+        if (lane == 0) dout[b] = d;
+        r = r - (float) q * d;
+    }
 }
 
 // Planes puts all signed quants first, then all original fp16 scales. Four lanes still
@@ -42,10 +72,10 @@ __device__ __forceinline__ float dot8_f32(int2 wv, const float* __restrict__ xp)
     return fmaf((float) (int8_t) (wv.y >> 24), c.w, p);
 }
 
-template <int T, bool Planes = false, int RowsPerCTA = WARPS, bool SwiGLU = false, bool F = false>
+template <int T, bool Planes = false, int RowsPerCTA = WARPS, bool SwiGLU = false, bool F = false, int NP = 1>
 __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
                                    float* __restrict__ y, int rows, int k, const uint8_t* __restrict__ gate = nullptr,
-                                   float* __restrict__ y2 = nullptr, const float* __restrict__ xf = nullptr) {
+                                   float* __restrict__ y2 = nullptr, const float* __restrict__ xf = nullptr, MP mp = MP{}) {
     static_assert(!SwiGLU || (T == 1 && Planes));
     const int row = blockIdx.x * RowsPerCTA + threadIdx.y;
     if (row >= rows) return;
@@ -85,12 +115,32 @@ __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* 
             int s = __dp4a(weights.x, xv.x, 0);
             s = __dp4a(weights.y, xv.y, s);
             const float dx = __ldg(xd + (size_t) t * nb + b);
-            acc[t] += dw * dx * (float) s;
+            if constexpr (NP == 1) {
+                acc[t] += dw * dx * (float) s;
+            } else {
+                float part = dx * (float) s;
+#pragma unroll
+                for (int p = 0; p < NP - 1; ++p) {
+                    const int2 xp = __ldg((const int2*) (mp.q[p] + (size_t) t * k + (size_t) b * QK + 8 * sub));
+                    part += __ldg(mp.d[p] + (size_t) t * nb + b) * (float) __dp4a(weights.y, xp.y, __dp4a(weights.x, xp.x, 0));
+                }
+                acc[t] += dw * part;
+            }
             if constexpr (SwiGLU) {
                 const int2 g = __ldg((const int2*) (gate + block * QK) + sub);
                 const unsigned short scale_g = __ldg((const unsigned short*) (gate + (size_t) rows * k) + block);
                 const float dg = __half2float(__ushort_as_half(scale_g));
-                gate_acc += dg * dx * (float) __dp4a(g.y, xv.y, __dp4a(g.x, xv.x, 0));
+                if constexpr (NP == 1) {
+                    gate_acc += dg * dx * (float) __dp4a(g.y, xv.y, __dp4a(g.x, xv.x, 0));
+                } else {
+                    float part = dx * (float) __dp4a(g.y, xv.y, __dp4a(g.x, xv.x, 0));
+#pragma unroll
+                    for (int p = 0; p < NP - 1; ++p) {
+                        const int2 xp = __ldg((const int2*) (mp.q[p] + (size_t) t * k + (size_t) b * QK + 8 * sub));
+                        part += __ldg(mp.d[p] + (size_t) t * nb + b) * (float) __dp4a(g.y, xp.y, __dp4a(g.x, xp.x, 0));
+                    }
+                    gate_acc += dg * part;
+                }
             }
         }
     }
@@ -113,16 +163,21 @@ __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* 
 // E085: planar T-row matvec with the activations staged in shared memory once per persistent CTA (T >= 2). The
 // T-row kernel above issues T x-loads + T scale loads per 8 weight bytes (load-instruction bound at T = 4: the
 // head takes 1.57 ms at T = 4 vs 1.02 ms at T = 1). Same per-row arithmetic and reduction order: bit-identical.
-template <int T>
+template <int T, int NP = 1>
 __global__ void __launch_bounds__(256) q8p_t_smem_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
-                                                   float* __restrict__ y, int rows, int k) {
+                                                   float* __restrict__ y, int rows, int k, MP mp = MP{}) {
     extern __shared__ int4 smem4[];
     int8_t* xs = (int8_t*) smem4;
     const int nb = k / QK;
-    float* ds = (float*) (xs + (size_t) T * k);
+    float* ds = (float*) (xs + (size_t) NP * T * k);   // E091: NP quant planes, then NP scale planes
     const int tid = threadIdx.y * 32 + threadIdx.x, nth = blockDim.x * blockDim.y;
     for (int i = tid; i < T * k / 16; i += nth) smem4[i] = __ldg((const int4*) xq + i);
     for (int i = tid; i < T * nb; i += nth) ds[i] = __ldg(xd + i);
+#pragma unroll
+    for (int p = 0; p < NP - 1; ++p) {
+        for (int i = tid; i < T * k / 16; i += nth) smem4[(size_t) (p + 1) * T * k / 16 + i] = __ldg((const int4*) mp.q[p] + i);
+        for (int i = tid; i < T * nb; i += nth) ds[(size_t) (p + 1) * T * nb + i] = __ldg(mp.d[p] + i);
+    }
     __syncthreads();
     const int lane = threadIdx.x, sub = lane & 3;
     for (int row = blockIdx.x * blockDim.y + threadIdx.y; row < rows; row += gridDim.x * blockDim.y) {
@@ -140,7 +195,17 @@ __global__ void __launch_bounds__(256) q8p_t_smem_k(const uint8_t* __restrict__ 
                 int s = __dp4a(weights.x, xv.x, 0);
                 s = __dp4a(weights.y, xv.y, s);
                 const float dx = ds[t * nb + b];
-                acc[t] += dw * dx * (float) s;
+                if constexpr (NP == 1) {
+                    acc[t] += dw * dx * (float) s;
+                } else {
+                    float part = dx * (float) s;
+#pragma unroll
+                    for (int p = 1; p < NP; ++p) {
+                        const int2 xp = *(const int2*) (xs + (size_t) p * T * k + (size_t) t * k + (size_t) b * QK + 8 * sub);
+                        part += ds[(size_t) p * T * nb + t * nb + b] * (float) __dp4a(weights.y, xp.y, __dp4a(weights.x, xp.x, 0));
+                    }
+                    acc[t] += dw * part;
+                }
             }
         }
 #pragma unroll
@@ -159,6 +224,9 @@ struct QxF {
     const int8_t* q;
     size_t cap;
     float* f;
+    int8_t* qp[2];   // E091 residual planes
+    float* dp[2];
+    const float* d0;   // the pass-1 scale buffer (registered with it)
 };
 QxF g_qxf[512];
 int g_nqxf = 0;
@@ -169,6 +237,27 @@ bool act_f32() {
         on = v && strcmp(v, "f32") == 0;
     }
     return on;
+}
+int act_passes() {
+    static int n = -1;
+    if (n < 0) {
+        const char* v = getenv("WM_ACT");
+        n = v && strcmp(v, "x2") == 0 ? 2 : v && strcmp(v, "x3") == 0 ? 3 : 1;
+    }
+    return n;
+}
+// the residual planes for the pass-1 pointers q (int8) at any offset into a registered buffer
+MP qx_mp(const int8_t* q) {
+    MP m{};
+    for (int i = 0; i < g_nqxf; ++i)
+        if (q >= g_qxf[i].q && q < g_qxf[i].q + g_qxf[i].cap) {
+            const size_t off = q - g_qxf[i].q;
+            for (int p = 0; p < 2; ++p) {
+                m.q[p] = g_qxf[i].qp[p] ? g_qxf[i].qp[p] + off : nullptr;
+                m.d[p] = g_qxf[i].dp[p] ? g_qxf[i].dp[p] + off / QK : nullptr;
+            }
+        }
+    return m;
 }
 const float* qx_f32(const int8_t* q) {
     for (int i = 0; i < g_nqxf; ++i)
@@ -197,13 +286,16 @@ int sm_count() {
 }  // namespace
 
 extern "C" int wm_qx_register(const int8_t* q, size_t cap) {
-    if (!act_f32()) return 0;
-    if (qx_f32(q) != nullptr) return 0;
+    const int np = act_passes();
+    if (!act_f32() && np == 1) return 0;
+    for (int i = 0; i < g_nqxf; ++i)
+        if (g_qxf[i].q == q) return 0;
     if (g_nqxf >= 512) return 1;
-    float* f = nullptr;
-    const int e = (int) cudaMalloc(&f, cap * sizeof(float));
-    if (e) return e;
-    g_qxf[g_nqxf++] = {q, cap, f};
+    QxF e{q, cap, nullptr, {nullptr, nullptr}, {nullptr, nullptr}, nullptr};
+    if (act_f32() && cudaMalloc(&e.f, cap * sizeof(float))) return 2;
+    for (int p = 0; p < np - 1; ++p)
+        if (cudaMalloc(&e.qp[p], cap) || cudaMalloc(&e.dp[p], (cap / QK + 1) * sizeof(float))) return 2;
+    g_qxf[g_nqxf++] = e;
     return 0;
 }
 extern "C" int wm_act_f32() { return act_f32(); }
@@ -215,6 +307,14 @@ extern "C" int wm_quantize_x_q8(const float* x, int8_t* xq, float* xd, int n, vo
         if (f == nullptr) return 2;   // a Qx buffer that was not registered
         cudaMemcpyAsync(f, x, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
     }
+    if (act_passes() > 1) {
+        const MP m = qx_mp(xq);
+        if (m.q[0] == nullptr) return 2;
+        const int nb = n / QK, per = 8;
+        if (act_passes() == 2) quantize_x_mp_k<2><<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb, m);
+        else quantize_x_mp_k<3><<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb, m);
+        return (int) cudaGetLastError();
+    }
     const int nb = n / QK, per = 8;   // 8 warps per CTA
     quantize_x_k<<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb);
     return (int) cudaGetLastError();
@@ -225,7 +325,9 @@ extern "C" int wm_q8_planes_matvec(const uint8_t* w, const int8_t* xq, const flo
         q8_0_matvec_dp4a_k<1, true, WARPS, false, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, qx_f32(xq));
         return (int) cudaGetLastError();
     }
-    q8_0_matvec_dp4a_k<1, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k);
+    if (act_passes() == 2) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, qx_mp(xq));
+    else if (act_passes() == 3) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, qx_mp(xq));
+    else q8_0_matvec_dp4a_k<1, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k);
     return (int) cudaGetLastError();
 }
 
@@ -234,7 +336,9 @@ extern "C" int wm_q8_planes_swiglu(const uint8_t* gate, const uint8_t* up, const
         q8_0_matvec_dp4a_k<1, true, WARPS, true, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, qx_f32(xq));
         return (int) cudaGetLastError();
     }
-    q8_0_matvec_dp4a_k<1, true, WARPS, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate);
+    if (act_passes() == 2) q8_0_matvec_dp4a_k<1, true, WARPS, true, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, nullptr, qx_mp(xq));
+    else if (act_passes() == 3) q8_0_matvec_dp4a_k<1, true, WARPS, true, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, nullptr, qx_mp(xq));
+    else q8_0_matvec_dp4a_k<1, true, WARPS, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate);
     return (int) cudaGetLastError();
 }
 
@@ -253,6 +357,17 @@ extern "C" int wm_q8_0_matvec_dp4a(const void* w, const int8_t* xq, const float*
         }
         return (int) cudaGetLastError();
     }
+    if (act_passes() > 1) {
+        const MP m = qx_mp(xq);
+#define QN(TT, NP) q8_0_matvec_dp4a_k<TT, false, WARPS, false, false, NP><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k, nullptr, nullptr, nullptr, m)
+        if (act_passes() == 2) {
+            switch (t) { case 1: QN(1, 2); break; case 2: QN(2, 2); break; case 3: QN(3, 2); break; case 4: QN(4, 2); break; }
+        } else {
+            switch (t) { case 1: QN(1, 3); break; case 2: QN(2, 3); break; case 3: QN(3, 3); break; case 4: QN(4, 3); break; }
+        }
+#undef QN
+        return (int) cudaGetLastError();
+    }
     switch (t) {
         case 1: q8_0_matvec_dp4a_k<1><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k); break;
         case 2: q8_0_matvec_dp4a_k<2><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k); break;
@@ -268,7 +383,9 @@ extern "C" int wm_q8_planes_matvec2(const uint8_t* w, const int8_t* xq, const fl
         q8_0_matvec_dp4a_k<1, true, WARPS, false, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, qx_f32(xq));
         return (int) cudaGetLastError();
     }
-    q8_0_matvec_dp4a_k<1, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2);
+    if (act_passes() == 2) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, nullptr, qx_mp(xq));
+    else if (act_passes() == 3) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, nullptr, qx_mp(xq));
+    else q8_0_matvec_dp4a_k<1, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2);
     return (int) cudaGetLastError();
 }
 
@@ -292,6 +409,26 @@ extern "C" int wm_q8_planes_matvec_t(const uint8_t* w, const int8_t* xq, const f
             default: return 1;
         }
 #undef QF
+        return (int) cudaGetLastError();
+    }
+    if (act_passes() > 1) {
+        const int np = act_passes();
+        const MP m = qx_mp(xq);
+        const size_t sm = (size_t) np * ((size_t) t * k + (size_t) t * (k / QK) * 4);
+        if (t >= 2 && q8t_smem_on() && sm <= 48 * 1024 && k % 16 == 0) {
+            const dim3 b2(32, 8);
+            const int g2 = min((rows + 7) / 8, sm_count() * 8);
+#define QS(TT) (np == 2 ? (q8p_t_smem_k<TT, 2><<<g2, b2, sm, s>>>(w, xq, xd, y, rows, k, m), 0) : (q8p_t_smem_k<TT, 3><<<g2, b2, sm, s>>>(w, xq, xd, y, rows, k, m), 0))
+            switch (t) { case 2: QS(2); break; case 3: QS(3); break; case 4: QS(4); break; case 5: QS(5); break;
+                         case 6: QS(6); break; case 7: QS(7); break; case 8: QS(8); break; default: return 1; }
+#undef QS
+            return (int) cudaGetLastError();
+        }
+#define QG(TT) (np == 2 ? (q8_0_matvec_dp4a_k<TT, true, WARPS, false, false, 2><<<grid, blk, 0, s>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, m), 0) \
+                        : (q8_0_matvec_dp4a_k<TT, true, WARPS, false, false, 3><<<grid, blk, 0, s>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, m), 0))
+        switch (t) { case 1: QG(1); break; case 2: QG(2); break; case 3: QG(3); break; case 4: QG(4); break; case 5: QG(5); break;
+                     case 6: QG(6); break; case 7: QG(7); break; case 8: QG(8); break; default: return 1; }
+#undef QG
         return (int) cudaGetLastError();
     }
     const size_t smem = (size_t) t * k + (size_t) t * (k / QK) * 4;
