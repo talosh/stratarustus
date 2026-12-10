@@ -696,7 +696,13 @@ impl<'a> AnyEngine<'a> {
                 let r: Vec<String> = en.resident.iter().map(|(d, b)| format!("GPU {d} {:.2} GiB", gib(*b))).collect();
                 format!("{:?}; resident {}", en.placement, r.join(", "))
             }
-            AnyEngine::Tp(en) => format!("H2 split over {:?}; resident {:.2} + {:.2} GiB", en.devices(), gib(en.resident[0]), gib(en.resident[1])),
+            AnyEngine::Tp(en) => format!(
+                "H2 split over {:?}; resident {:.2} + {:.2} GiB; settings {}",
+                en.devices(),
+                gib(en.resident[0]),
+                gib(en.resident[1]),
+                en.settings()
+            ),
         }
     }
     pub fn new_state(&self) -> R<AnyState> {

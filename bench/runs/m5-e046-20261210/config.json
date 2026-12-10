@@ -1,0 +1,59 @@
+{
+  "command": [
+    "generate",
+    "--gpus",
+    "0,1",
+    "--tp",
+    "--tokens",
+    "760,6511,314,9338,369,11751,13,561,6511,314,9564,369",
+    "--max-new",
+    "128",
+    "trunk40-UD-Q6_K_XL.gguf",
+    "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+  ],
+  "common_env": {
+    "WM_Q8_PLANES": "1",
+    "WM_GRAPH": "1"
+  },
+  "order": [
+    0,
+    1,
+    1,
+    0,
+    0,
+    1,
+    1,
+    0
+  ],
+  "pairs": 4,
+  "arms": [
+    {
+      "name": "base",
+      "env": {},
+      "binary": "target/release/strata-wm",
+      "binary_sha256": "3f7383da81414ebb273d413ecab54b95acd1143aba91c85bbd9e4660f2c83a99"
+    },
+    {
+      "name": "base2",
+      "env": {},
+      "binary": "target/release/strata-wm",
+      "binary_sha256": "3f7383da81414ebb273d413ecab54b95acd1143aba91c85bbd9e4660f2c83a99"
+    }
+  ],
+  "git_head": "d00f0d8c957912959e782b5e1e6120950f3b19b7",
+  "git_dirty": true,
+  "model_bytes": [
+    29535837312,
+    21760487616
+  ],
+  "device": "2x Quadro P5000",
+  "cuda_arch": "sm_61",
+  "host_cpu_target": "westmere",
+  "sampling": "greedy, T=1, no MTP",
+  "context_capacity": 2048,
+  "metrics": "steady forward = median of decode forwards 2..N (first one reported separately: graph capture); emitted t/s = max_new / decode wall incl. host argmax",
+  "engine_settings": {
+    "base": "H2 split over [0, 1]; resident 13.87 + 13.87 GiB; settings planes=true q6_pad=true router_merged=true route_kernel=warp exchange=mapped graph=true streams=per-device",
+    "base2": "H2 split over [0, 1]; resident 13.87 + 13.87 GiB; settings planes=true q6_pad=true router_merged=true route_kernel=warp exchange=mapped graph=true streams=per-device"
+  }
+}

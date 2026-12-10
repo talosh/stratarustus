@@ -318,6 +318,22 @@ impl<'a> TpEngine<'a> {
     }
 
     /// One token at `st.pos`.
+    /// The resolved engine switches, for run records (OPTIMIZATION_TRIALS: record padding, router, exchange, graph).
+    pub fn settings(&self) -> String {
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
+        let l = &self.layers[0][0];
+        format!(
+            "planes={} q6_pad={} router_merged={} route_kernel={} exchange={} graph={} streams={}",
+            env("WM_Q8_PLANES") == "1",
+            l.padded,
+            l.router.rows() == self.reference.n_expert() + 1,
+            if env("WM_ROUTE_BLOCK").is_empty() { "warp" } else { "block" },
+            if env("WM_AR_MAPPED") == "0" { "copy" } else { "mapped" },
+            env("WM_GRAPH") == "1" && !self.taps,
+            if env("WM_LEGACY_STREAM") == "1" { "legacy" } else { "per-device" },
+        )
+    }
+
     pub fn forward(&self, st: &mut TpState, token: u32) -> R<Step> {
         let t_enq = std::time::Instant::now();
         self.prepare(st, token)?;

@@ -438,6 +438,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     let mut gpus = vec![0i32, 1];
     let (mut split, mut max_new) = (21usize, 64usize);
     let mut tp = false;
+    let mut timings_out: Option<String> = None;
     let mut pos = vec![];
     let mut i = 0;
     while i < args.len() {
@@ -448,6 +449,7 @@ fn generate(args: &[String]) -> Result<(), String> {
             "--gpus" => gpus = v.split(',').map(|d| d.parse().map_err(|_| "--gpus 0,1")).collect::<Result<_, _>>()?,
             "--split" => split = v.parse().map_err(|_| "--split")?,
             "--max-new" => max_new = v.parse().map_err(|_| "--max-new")?,
+            "--timings-out" => timings_out = Some(v),
             "--tp" => {
                 tp = true;
                 i += 1;
@@ -488,16 +490,26 @@ fn generate(args: &[String]) -> Result<(), String> {
     let mut st = en.new_state()?;
     let t1 = std::time::Instant::now();
     let mut last = vec![];
+    let mut prompt_ms = vec![];
     for &t in &prompt {
+        let tt = std::time::Instant::now();
         last = en.forward(&mut st, t)?.logits;
+        prompt_ms.push(tt.elapsed().as_secs_f64() * 1e3);
     }
     let pf = t1.elapsed().as_secs_f64();
     let mut out = vec![];
     let mut ms = vec![];
+    let mut argmax_ms = vec![];
     let mut enq: Vec<f64> = vec![];
+    let mut ttft_ms = 0.0;
     let decode_start = std::time::Instant::now();
     for _ in 0..max_new {
+        let ta = std::time::Instant::now();
         let next = wm_core::oracle::argmax(&last) as u32;
+        argmax_ms.push(ta.elapsed().as_secs_f64() * 1e3);
+        if out.is_empty() {
+            ttft_ms = t1.elapsed().as_secs_f64() * 1e3; // prompt fed + first token chosen
+        }
         out.push(next);
         let t = std::time::Instant::now();
         last = en.forward(&mut st, next)?.logits;
@@ -507,6 +519,15 @@ fn generate(args: &[String]) -> Result<(), String> {
         }
     }
     let decode_seconds = decode_start.elapsed().as_secs_f64();
+    if let Some(p) = &timings_out {
+        let j = serde_json::json!({
+            "engine": en.describe(), "prompt_tokens": prompt.len(), "max_new": max_new,
+            "prompt_forward_ms": prompt_ms, "ttft_ms": ttft_ms,
+            "decode_forward_ms": ms, "argmax_ms": argmax_ms, "enqueue_ms": enq,
+            "decode_wall_s": decode_seconds, "ids": out,
+        });
+        std::fs::write(p, serde_json::to_string(&j).unwrap()).map_err(|e| format!("{p}: {e}"))?;
+    }
     println!("{}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
     if !enq.is_empty() {
         enq.sort_by(|a, b| a.partial_cmp(b).unwrap());
