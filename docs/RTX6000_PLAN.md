@@ -42,6 +42,10 @@ the RTX 6000 work.
   FP16, x = x_hi + x_lo (two FP16 parts, ~22 mantissa bits, per-block scaling for range), two HMMA with fp32 accumulate;
   measure KL vs wm-ref (target: the f32 mode's 1e-12 class or a stated small cost). FP16-only activations are lossy
   (E088: KL 7.4e-4) and stay opt-in.
+- **T1b Fast GPU reference.** With Q8 resident, the engine in `WM_ACT=f32` mode (E089: equals wm-ref to f32 rounding,
+  KL 4e-13) is the fast reference for Q6 / Q8 files: long sequences in minutes instead of CPU hours. Cross-check it
+  against wm-ref on a short sequence whenever the engine changes. R0 (the BF16 checkpoint, ~70 GB trunk, does not fit
+  48 GB) stays on wm-ref (CPU) reading from the NVMe.
 - **T4 Exact mode cost on Turing** (E089 on sm_75) and long-context / KV budget with 48 GB (feeds the context phase).
 
 ## Collaboration protocol
@@ -63,7 +67,8 @@ the RTX 6000 work.
   `nvidia-smi` and `llama-ctl status` before GPU work and leave other users' sessions and services alone; the repo is
   public: no host names, IPs, user names or paths outside the repo in commits; no weights or large artefacts in Git.
 - **Data on the RTX 6000 host:** `/nvme/stratarustus-data/models/qwen4-35b-a3b/` (Q6 + Q8 trunks, PLE shard, `mtp-rt`),
-  `/nvme/stratarustus-data/oracle/` (wm-ref and upstream dumps for `l2-code1`). Repo clone: `/nvme/stratarustus`.
+  `/nvme/stratarustus-data/oracle/` (wm-ref and upstream dumps for `l2-code1`), `/nvme/stratarustus-data/models/Qwen4-35B-A3B-bf16/`
+(official BF16 safetensors, pinned revision; the R0 GGUF is built from it with `bench/ref/hf_bf16_gguf.py`). Repo clone: `/nvme/stratarustus`.
 
 ## Common quality suite (both machines)
 
