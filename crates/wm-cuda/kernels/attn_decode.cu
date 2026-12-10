@@ -73,7 +73,7 @@ __global__ void __launch_bounds__(256) attn_score8_k(const float* __restrict__ q
                                                      const int* __restrict__ posp, int NH, int NKV) {
     const int row = blockIdx.y, g = blockIdx.z, t = threadIdx.x;
     const int n_ctx = posp[row] + 1, p0 = blockIdx.x * 32;
-    if (p0 >= n_ctx) return;
+    if (p0 >= n_ctx || n_ctx > MAXCTX) return;  // A3: rows past MAXCTX take the sparse path
     __shared__ float kt[32][HD + 1], qs[8][HD + 1];
     for (int i = t; i < 8 * HD; i += 256) qs[i / HD][i % HD] = q[((size_t) row * NH + g * 8 + i / HD) * HD + i % HD];
     for (int i = t; i < 32 * HD; i += 256) {
@@ -96,6 +96,7 @@ __global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, c
     qg += (size_t) row * in_stride;
     o += (size_t) row * o_stride;
     const int n_ctx = posp[row] + 1;
+    if (n_ctx > MAXCTX) return;  // A3: rows past MAXCTX take the sparse path (attn_sel_*)
     __shared__ float sh[8], qs[HD], sc[MAXCTX];
     const int h = blockIdx.x, g = h / (NH / NKV), t = threadIdx.x;
     qs[t] = q[h * HD + t];
@@ -129,7 +130,106 @@ __global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, c
     const float gate = qg[h * 2 * HD + HD + t];
     o[h * HD + t] = acc / z / (1.f + __expf(-gate));
 }
+// ---- A3: attention over an index list (the QSA selection), split-K ----
+constexpr int NSEL = 2051, SEL_STRIDE = 2052, SPLIT = 256, NSPLIT = (NSEL + SPLIT - 1) / SPLIT;
+// listed positions of a row: all n_ctx while n_ctx <= NSEL, else 512 groups + the open tail
+__device__ __forceinline__ int n_sel(int n_ctx) { return n_ctx <= NSEL ? n_ctx : 2048 + n_ctx % 4; }
+
+// grid (ceil(NSEL / 32), t, nkv): scores of the 8 q heads of kv head g over 32 listed positions (as attn_score8_k)
+__global__ void __launch_bounds__(256) attn_sel_score_k(const float* __restrict__ q, const float* __restrict__ kc, const int* __restrict__ sel,
+                                                        float* __restrict__ scs, const int* __restrict__ posp, int NH, int NKV, int dense_skip) {
+    const int row = blockIdx.y, g = blockIdx.z, t = threadIdx.x;
+    const int n_ctx = posp[row] + 1, j0 = blockIdx.x * 32;
+    if (dense_skip && n_ctx <= MAXCTX) return;
+    const int ns = n_sel(n_ctx);
+    if (j0 >= ns) return;
+    const int* sl = sel + (size_t) row * NSEL;
+    __shared__ float kt[32][HD + 1], qs[8][HD + 1];
+    for (int i = t; i < 8 * HD; i += 256) qs[i / HD][i % HD] = q[((size_t) row * NH + g * 8 + i / HD) * HD + i % HD];
+    for (int i = t; i < 32 * HD; i += 256) {
+        const int jj = j0 + i / HD;
+        kt[i / HD][i % HD] = jj < ns ? kc[((size_t) sl[jj] * NKV + g) * HD + i % HD] : 0.f;
+    }
+    __syncthreads();
+    const int h = t & 7, jl = t >> 3, jj = j0 + jl;
+    if (jj >= ns) return;
+    const float scale = rsqrtf((float) HD);
+    float s = 0.f;
+    for (int d = 0; d < HD; ++d) s += qs[h][d] * kt[jl][d];
+    scs[((size_t) row * NH + g * 8 + h) * SEL_STRIDE + jj] = s * scale;
+}
+// grid (nh, t, NSPLIT), 256 threads (d): partial softmax-weighted V over one split of 256 listed positions
+// part [t][nh][NSPLIT][2 + HD] = (max, sum of exp, acc[HD])
+__global__ void __launch_bounds__(256) attn_sel_pv_k(const float* __restrict__ scs, const float* __restrict__ vc, const int* __restrict__ sel,
+                                                     float* __restrict__ part, const int* __restrict__ posp, int NH, int NKV, int dense_skip) {
+    const int h = blockIdx.x, row = blockIdx.y, sp = blockIdx.z, t = threadIdx.x;
+    const int n_ctx = posp[row] + 1;
+    if (dense_skip && n_ctx <= MAXCTX) return;
+    const int ns = n_sel(n_ctx), j0 = sp * SPLIT;
+    if (j0 >= ns) return;
+    const int j1 = min(ns, j0 + SPLIT), g = h / (NH / NKV);
+    float* pp = part + (((size_t) row * NH + h) * NSPLIT + sp) * (2 + HD);
+    __shared__ float e[SPLIT], sh[8];
+    __shared__ int ps[SPLIT];
+    const float* sc = scs + ((size_t) row * NH + h) * SEL_STRIDE;
+    const int jj = j0 + t;
+    float m = -INFINITY;
+    if (jj < j1) {
+        e[t] = sc[jj];
+        ps[t] = sel[(size_t) row * NSEL + jj];
+        m = e[t];
+    }
+    m = block_max256(m, sh);
+    float z = 0.f;
+    if (jj < j1) {
+        e[t] = expf(e[t] - m);
+        z = e[t];
+    }
+    z = block_sum256(z, sh);  // also a barrier for e / ps
+    float acc = 0.f;
+    for (int i = 0; i < j1 - j0; ++i) acc += e[i] * vc[((size_t) ps[i] * NKV + g) * HD + t];
+    pp[2 + t] = acc;
+    if (t == 0) {
+        pp[0] = m;
+        pp[1] = z;
+    }
+}
+// grid (nh, t), 256 threads: combine the splits (fixed order), times sigmoid(gate)
+__global__ void __launch_bounds__(256) attn_sel_combine_k(const float* __restrict__ part, const float* __restrict__ qg, float* __restrict__ o,
+                                                          const int* __restrict__ posp, int NH, int in_stride, int o_stride, int dense_skip) {
+    const int h = blockIdx.x, row = blockIdx.y, t = threadIdx.x;
+    const int n_ctx = posp[row] + 1;
+    if (dense_skip && n_ctx <= MAXCTX) return;
+    const int nsp = (n_sel(n_ctx) + SPLIT - 1) / SPLIT;
+    const float* pp = part + ((size_t) row * NH + h) * NSPLIT * (2 + HD);
+    float M = -INFINITY;
+    for (int s = 0; s < nsp; ++s) M = fmaxf(M, pp[s * (2 + HD)]);
+    float Z = 0.f, acc = 0.f;
+    for (int s = 0; s < nsp; ++s) {
+        const float f = expf(pp[s * (2 + HD)] - M);
+        Z += pp[s * (2 + HD) + 1] * f;
+        acc += pp[s * (2 + HD) + 2 + t] * f;
+    }
+    const float gate = qg[(size_t) row * in_stride + h * 2 * HD + HD + t];
+    o[(size_t) row * o_stride + h * HD + t] = acc / Z / (1.f + expf(-gate));
+}
 }  // namespace
+
+// A3: attention over the QSA selection for t rows. prep = 1: run attn_prep_k first (q/k norm, RoPE, K/V written at pos);
+// prep = 0: the caller already ran it (wm_attn_decode / _rows in the same stream). dense_skip = 1: rows that see
+// <= 2048 tokens are left to the dense kernels (decode, bitwise unchanged); 0: every row from its list.
+// sel [t][2051] (-1 padded); scs [t][nh][2052] and part [t][nh][9][258] scratch; requires nh == 8 * nkv.
+extern "C" int wm_attn_sel_rows(const float* qg, const float* k, const float* v, const float* q_norm, const float* k_norm, float* q, float* kc,
+                                float* vc, const int* sel, float* scs, float* part, float* o, const int* pos, int rope_dims, float base, float eps,
+                                int nh, int nkv, int t, int in_stride, int o_stride, int prep, int dense_skip, void* stream) {
+    if (nh != 8 * nkv || t < 1) return 1;
+    cudaStream_t s = (cudaStream_t) stream;
+    if (prep) attn_prep_k<<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride);
+    attn_sel_score_k<<<dim3((NSEL + 31) / 32, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip);
+    attn_sel_pv_k<<<dim3(nh, t, NSPLIT), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip);
+    attn_sel_combine_k<<<dim3(nh, t), 256, 0, s>>>(part, qg, o, pos, nh, in_stride, o_stride, dense_skip);
+    return (int) cudaGetLastError();
+}
 
 // E071 score scratch [8 rows][NH <= 16][MAXCTX], one per device (allocated by wm_attn_set_score8, outside capture)
 // E087: two slots per device (main stream, side stream), selected by wm_attn_scratch_slot

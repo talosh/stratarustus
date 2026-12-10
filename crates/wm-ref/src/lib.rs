@@ -605,6 +605,17 @@ pub fn indexer_select(w: &Indexer, qv: &[f32], kv_raw: &[f32], pos: usize, rope_
     if n_ctx <= QSA_DENSE_MAX {
         return None;
     }
+    let scores = indexer_scores(w, qv, pos, rope_dims, rope_base, &c.idx_comp[..complete * hd]);
+    let groups = top_groups(&scores, QSA_BUDGET / g);
+    let mut sel: Vec<usize> = groups.iter().flat_map(|&j| (j * g)..(j * g + g)).collect();
+    sel.extend(complete * g..n_ctx);
+    Some(sel)
+}
+
+/// Indexer scores of the query at `pos` over the compressed keys `comp` [groups][128]: q per head RMSNorm + RoPE at
+/// `pos`, then sum_h relu(q_h . k_g) / sqrt(128), f64.
+pub fn indexer_scores(w: &Indexer, qv: &[f32], pos: usize, rope_dims: usize, rope_base: f32, comp: &[f32]) -> Vec<f64> {
+    let hd = QSA_HD;
     let mut q = vec![0f32; QSA_HEADS * hd];
     for h in 0..QSA_HEADS {
         let mut n = rms_grouped(&qv[h * hd..(h + 1) * hd], &w.q_norm, hd);
@@ -612,19 +623,14 @@ pub fn indexer_select(w: &Indexer, qv: &[f32], kv_raw: &[f32], pos: usize, rope_
         q[h * hd..(h + 1) * hd].copy_from_slice(&n);
     }
     let scale = 1.0 / (hd as f64).sqrt();
-    let scores: Vec<f64> = (0..complete)
-        .map(|j| {
-            let kj = &c.idx_comp[j * hd..(j + 1) * hd];
+    comp.chunks(hd)
+        .map(|kj| {
             (0..QSA_HEADS)
                 .map(|h| q[h * hd..(h + 1) * hd].iter().zip(kj).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>().max(0.0))
                 .sum::<f64>()
                 * scale
         })
-        .collect();
-    let groups = top_groups(&scores, QSA_BUDGET / g);
-    let mut sel: Vec<usize> = groups.iter().flat_map(|&j| (j * g)..(j * g + g)).collect();
-    sel.extend(complete * g..n_ctx);
-    Some(sel)
+        .collect()
 }
 
 /// The `k` highest scores (ties to the lower index), returned in ascending index order.
