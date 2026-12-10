@@ -40,6 +40,8 @@ pub struct TpEngine<'a> {
     pub gpu_argmax: bool,
     /// E051 (`WM_AR_DIRECT=1`): mixer output projections write straight into the mapped exchange slot.
     pub ar_direct: bool,
+    /// E061 (default; `WM_ADD_INJECT=0` reverts): exchange add fused with the hyper-connection inject.
+    pub add_inject: bool,
 }
 
 pub struct TpState {
@@ -275,6 +277,7 @@ impl<'a> TpEngine<'a> {
             resident,
             taps: true,
             gpu_argmax: std::env::var("WM_GPU_ARGMAX").as_deref() != Ok("0"),
+            add_inject: std::env::var("WM_ADD_INJECT").as_deref() != Ok("0"),
             // E051: needs mapped exchanges and planar output projections
             ar_direct: std::env::var("WM_AR_DIRECT").as_deref() == Ok("1")
                 && std::env::var("WM_AR_MAPPED").as_deref() != Ok("0")
@@ -411,7 +414,7 @@ impl<'a> TpEngine<'a> {
         let env = |k: &str| std::env::var(k).unwrap_or_default();
         let l = &self.layers[0][0];
         format!(
-            "planes={} q6_pad={} router_merged={} route_kernel={} exchange={} graph={} streams={} gdn_packed={} attn_packed={} gr_planes={} gpu_argmax={} ar_direct={}",
+            "planes={} q6_pad={} router_merged={} route_kernel={} exchange={} graph={} streams={} gdn_packed={} attn_packed={} gr_planes={} gpu_argmax={} ar_direct={} add_inject={}",
             env("WM_Q8_PLANES") == "1",
             l.padded,
             l.router.rows() == self.reference.n_expert() + 1,
@@ -424,6 +427,7 @@ impl<'a> TpEngine<'a> {
             l.attn_hc.planes,
             self.gpu_argmax,
             self.ar_direct,
+            self.add_inject,
         )
     }
 
@@ -567,29 +571,43 @@ impl<'a> TpEngine<'a> {
                 let slot = if self.ar_direct { Some(st.ar.next_slot(c, D)) } else { None };
                 self.mixer(l, ls, sc, slot)?;
             }
+            // E061: exchange + inject fused (WM_ADD_INJECT=0 reverts); taps read o / y afterwards only via h
+            let fuse = self.add_inject && !self.ar_direct;
             {
                 let (a, b) = st.sc.split_at_mut(1);
-                if self.ar_direct {
-                    st.ar.run_staged(&mut a[0].o, &mut b[0].o, D).map_err(e)?;
+                let (sa, sb) = (&mut a[0], &mut b[0]);
+                if fuse {
+                    st.ar.run_inject(&mut sa.o, &mut sb.o, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj).map_err(e)?;
+                } else if self.ar_direct {
+                    st.ar.run_staged(&mut sa.o, &mut sb.o, D).map_err(e)?;
                 } else {
-                    st.ar.run(&mut a[0].o, &mut b[0].o, D).map_err(e)?;
+                    st.ar.run(&mut sa.o, &mut sb.o, D).map_err(e)?;
                 }
             }
             for c in 0..2 {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc) = (&pair[c], &mut st.sc[c]);
-                cu::hc_inject(&mut sc.h, &sc.o, &sc.hc.inj).map_err(e)?;
+                if !fuse {
+                    cu::hc_inject(&mut sc.h, &sc.o, &sc.hc.inj).map_err(e)?;
+                }
                 TpEngine::gr(&l.ffn_hc, sc)?;
                 self.moe(l, sc)?;
             }
             {
                 let (a, b) = st.sc.split_at_mut(1);
-                st.ar.run(&mut a[0].y, &mut b[0].y, D).map_err(e)?;
+                let (sa, sb) = (&mut a[0], &mut b[0]);
+                if fuse {
+                    st.ar.run_inject(&mut sa.y, &mut sb.y, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj).map_err(e)?;
+                } else {
+                    st.ar.run(&mut sa.y, &mut sb.y, D).map_err(e)?;
+                }
             }
-            for c in 0..2 {
-                cu::set_device(self.devs[c]).map_err(e)?;
-                let sc = &mut st.sc[c];
-                cu::hc_inject(&mut sc.h, &sc.y, &sc.hc.inj).map_err(e)?;
+            if !fuse {
+                for c in 0..2 {
+                    cu::set_device(self.devs[c]).map_err(e)?;
+                    let sc = &mut st.sc[c];
+                    cu::hc_inject(&mut sc.h, &sc.y, &sc.hc.inj).map_err(e)?;
+                }
             }
             if self.taps {
                 cu::set_device(self.devs[0]).map_err(e)?;

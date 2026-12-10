@@ -17,6 +17,30 @@ __global__ void f32_matvec_k(const float* __restrict__ w, const float* __restric
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
     if (threadIdx.x == 0) y[row] = s;
 }
+// E062: k = 2048 fixed; each lane batches 16 weight and 16 input loads into registers, then runs the same fma chain
+// (i = lane, lane + 32, ... ascending) and the same xor reduction as f32_matvec_k: bit-identical, more loads in flight.
+template <int RPB>
+__global__ void __launch_bounds__(32 * RPB) f32_matvec_2048_k(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows) {
+    const int row = blockIdx.x * RPB + threadIdx.y;
+    if (row >= rows) return;
+    const float* wr = w + (size_t) row * 2048 + threadIdx.x;
+    const float* xr = x + threadIdx.x;
+    float s = 0.f;
+#pragma unroll
+    for (int j0 = 0; j0 < 64; j0 += 16) {
+        float wv[16], xv[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            wv[j] = __ldg(wr + (j0 + j) * 32);
+            xv[j] = __ldg(xr + (j0 + j) * 32);
+        }
+#pragma unroll
+        for (int j = 0; j < 16; ++j) s += wv[j] * xv[j];
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (threadIdx.x == 0) y[row] = s;
+}
 // E059: T rows (x [T][k], y [T][rows]); per row the same fma chain as f32_matvec_k (i = lane, lane + 32, ...),
 // unrolled so that loads are issued ahead: bit-identical, fewer stalls.
 template <int T>
@@ -39,6 +63,15 @@ __global__ void f32_matvec_t_k(const float* __restrict__ w, const float* __restr
         for (int o = 16; o > 0; o >>= 1) s[t] += __shfl_xor_sync(0xffffffffu, s[t], o);
         if (threadIdx.x == 0) y[(size_t) t * rows + row] = s[t];
     }
+}
+// E061: exchange receive fused with the hyper-connection inject: h [4][D] += (o [D] + r [D]) * inj [4], where r is the
+// peer's partial (read once per d, from mapped host memory). Same operations as axpy (o + 1 * r) then hc_inject.
+__global__ void add_inject_k(float* __restrict__ h, const float* __restrict__ o, const float* r, const float* __restrict__ inj) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    const float v = o[d] + r[d];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) h[s * D + d] += v * inj[s];
 }
 // h [4][D] += o [D] * inj [4]
 __global__ void hc_inject_k(float* __restrict__ h, const float* __restrict__ o, const float* __restrict__ inj) {
@@ -68,6 +101,10 @@ __global__ void stream_mean_k(const float* __restrict__ h, float* __restrict__ o
 }  // namespace
 
 extern "C" {
+int wm_add_inject(float* h, const float* o, const float* r, const float* inj, void* s) {
+    add_inject_k<<<D / 256, 256, 0, (cudaStream_t) s>>>(h, o, r, inj);
+    return (int) cudaGetLastError();
+}
 int wm_f32_matvec_t(const float* w, const float* x, float* y, int rows, int k, int t, void* st) {
     const dim3 g((rows + 3) / 4), b(32, 4);
     cudaStream_t s = (cudaStream_t) st;
@@ -80,8 +117,21 @@ int wm_f32_matvec_t(const float* w, const float* x, float* y, int rows, int k, i
     }
     return (int) cudaGetLastError();
 }
+int wm_f32_matvec_v(const float* w, const float* x, float* y, int rows, int k, int v, void* s);
 int wm_f32_matvec(const float* w, const float* x, float* y, int rows, int k, void* s) {
     // E059: T = 1 stays on the original kernel (the unrolled template measured slower at T = 1); same bits
+    static const int v2 = [] { const char* e = std::getenv("WM_F32_V2"); return e ? std::atoi(e) : 0; }();
+    return wm_f32_matvec_v(w, x, y, rows, k, v2, s);
+}
+int wm_f32_matvec_v(const float* w, const float* x, float* y, int rows, int k, int v, void* s) {
+    if (k == 2048 && v == 1) {
+        f32_matvec_2048_k<4><<<(rows + 3) / 4, dim3(32, 4), 0, (cudaStream_t) s>>>(w, x, y, rows);
+        return (int) cudaGetLastError();
+    }
+    if (k == 2048 && v == 2) {
+        f32_matvec_2048_k<2><<<(rows + 1) / 2, dim3(32, 2), 0, (cudaStream_t) s>>>(w, x, y, rows);
+        return (int) cudaGetLastError();
+    }
     f32_matvec_k<<<(rows + 3) / 4, dim3(32, 4), 0, (cudaStream_t) s>>>(w, x, y, rows, k);
     return (int) cudaGetLastError();
 }

@@ -130,6 +130,8 @@ mod sys {
             s: *mut c_void,
         ) -> c_int;
         pub fn wm_f32_matvec_t(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_f32_matvec_v(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, v: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_add_inject(h: *mut f32, o: *const f32, r: *const f32, inj: *const f32, s: *mut c_void) -> c_int;
         pub fn wm_gated_add_at(y: *mut f32, x: *const f32, gl: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn wm_moe_down_q6k(
             down: *const c_void,
@@ -616,6 +618,44 @@ impl Allreduce2 {
         set_device(self.devs[1])?;
         self.ready[0].wait()?;
         ck(unsafe { sys::wm_axpy(x1.as_mut_ptr(), slot(&self.host[0]), 1.0, n as c_int, cur_stream()) })
+    }
+    /// E061: the all-reduce of the two partials o0 / o1 (2048 each) fused with the hyper-connection inject on both
+    /// cards: h_c [4][2048] += (o_c + o_peer) * inj_c [4]. o_c is left unreduced (callers only inject it). Same
+    /// operations, in the same order, as `run` followed by `hc_inject` (bit-identical); copy mode falls back to them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_inject(
+        &mut self,
+        o0: &mut DeviceBuffer<f32>,
+        o1: &mut DeviceBuffer<f32>,
+        h0: &mut DeviceBuffer<f32>,
+        h1: &mut DeviceBuffer<f32>,
+        inj0: &DeviceBuffer<f32>,
+        inj1: &DeviceBuffer<f32>,
+    ) -> Result<()> {
+        const N: usize = 2048;
+        assert!(o0.len() >= N && o1.len() >= N && h0.len() >= 4 * N && h1.len() >= 4 * N && inj0.len() >= 4 && inj1.len() >= 4);
+        if !self.mapped {
+            self.run(o0, o1, N)?;
+            set_device(self.devs[0])?;
+            hc_inject(h0, o0, inj0)?;
+            set_device(self.devs[1])?;
+            return hc_inject(h1, o1, inj1);
+        }
+        let off = (self.n_calls % 2) * self.cap;
+        self.n_calls += 1;
+        let slot = |h: &PinnedHost<f32>| unsafe { (h.ptr as *mut f32).add(off) };
+        set_device(self.devs[0])?;
+        ck(unsafe { sys::wm_copy_f32(slot(&self.host[0]), o0.as_ptr(), N as c_int, cur_stream()) })?;
+        self.ready[0].record()?;
+        set_device(self.devs[1])?;
+        ck(unsafe { sys::wm_copy_f32(slot(&self.host[1]), o1.as_ptr(), N as c_int, cur_stream()) })?;
+        self.ready[1].record()?;
+        set_device(self.devs[0])?;
+        self.ready[1].wait()?;
+        ck(unsafe { sys::wm_add_inject(h0.as_mut_ptr(), o0.as_ptr(), slot(&self.host[1]), inj0.as_ptr(), cur_stream()) })?;
+        set_device(self.devs[1])?;
+        self.ready[0].wait()?;
+        ck(unsafe { sys::wm_add_inject(h1.as_mut_ptr(), o1.as_ptr(), slot(&self.host[0]), inj1.as_ptr(), cur_stream()) })
     }
     /// Enqueue; leaves the current device set to devs[1].
     pub fn run(&mut self, x0: &mut DeviceBuffer<f32>, x1: &mut DeviceBuffer<f32>, n: usize) -> Result<()> {
@@ -1340,6 +1380,11 @@ pub fn moe_gate_up_q6k_pt(gate: &DeviceBuffer<u8>, up: &DeviceBuffer<u8>, ids: &
 pub fn moe_down_q6k_pt(down: &DeviceBuffer<u8>, ids: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
     assert!(ids.len() >= t * k && w.len() >= t * k && a.len() >= t * k * ff && y.len() >= t * dim);
     ck(unsafe { sys::wm_moe_down_q6k_pt(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream()) })
+}
+/// E062 test hook: f32 matvec kernel variant v (0 original, 1 / 2 register-batched k = 2048 with 4 / 2 rows per CTA).
+pub fn f32_matvec_v(w: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, v: i32) -> Result<()> {
+    assert!(w.len() >= rows * k && x.len() >= k && y.len() >= rows);
+    ck(unsafe { sys::wm_f32_matvec_v(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, v, cur_stream()) })
 }
 /// E059: f32 matvec over t rows (x [t][k], y [t][rows]); per row bit-identical to `f32_matvec`.
 pub fn f32_matvec_t(w: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
