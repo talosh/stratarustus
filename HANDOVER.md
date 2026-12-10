@@ -2,6 +2,10 @@
 
 How to pick up this work cold. Read `AGENTS.md` first.
 
+## Native Rust API
+
+On `production-rust-api`, see [the upstream audit and smoke command](docs/mvp/RUST_API.md). Build `strata-api` independently from CUDA with `cargo build --locked --release --manifest-path crates/strata-api/Cargo.toml --target-dir target`. The mock HTTP smoke test uses a duplex connection without sockets or CUDA. The Python A2 baseline is on `mvp-api`.
+
 ## Machine and access
 
 - Host `macpro`, user `agent`. The repo is at `/mnt/StorageMedia/dev/stratarustus`; origin is `git@github.com:talosh/stratarustus.git` (SSH key already authorised).

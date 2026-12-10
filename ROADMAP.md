@@ -93,6 +93,10 @@ M0.2 measures:
 - Target CPU: `-C target-cpu=westmere`. CI-style check: `objdump` finds no AVX instructions.
 - Done when: `strata-wm inspect-model` reads all three targets, and the oracle dump/compare round-trips for one layer.
 
+### Native Rust HTTP service (in progress)
+
+The [Rust API cutover gates](docs/mvp/RUST_API.md) cover Qwen4 prompt parity, production client dialects and staged runtime validation. Python A2 provides the compatibility baseline.
+
 ### M3 — Rust orchestration of the first target on two cards
 - Upstream kernels at first (linked through FFI), so the orchestration in M3 is checked separately from any new kernels.
 - Done when: CORRECTNESS.md L1–L4 pass against the oracle at 32K context.

@@ -99,3 +99,5 @@ E0xx are pre-project findings, made with upstream builds in `/home/agent/strata-
 ## Open hypotheses (from ROADMAP.md)
 
 H1 one card idle during decode · H2 expert parallelism · H3 graphs and fewer syncs · H4 small-M verify kernels · H5 grouped prefill · H6 Ultra on 2 cards · H7 CPU spill path · H8 PLE in RAM.
+
+| API001 | 2026-12-10 | A standalone Rust frontend can drive one engine over the existing line protocol without losing request boundaries. | Build on the Westmere target and run the HTTP smoke test in `crates/strata-api/src/smoke.rs` against a mock child. Check health, auth, model discovery, token JSON and SSE, overflow, busy, STOP/drain and child failure. | In-memory HTTP/1.1 smoke passed. Live TCP was blocked by the sandbox. Axum linked 298 AVX-class instructions through memchr. The standalone Hyper build has 0 by objdump. | Keep the Hyper path. Check the actual TCP listener and GPU engine in staging. |
