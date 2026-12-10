@@ -72,7 +72,7 @@ def read(path):
     order = sorted(tensors, key=lambda x: x["offset"])
     for a, b in zip(order, order[1:] + [None]):
         a["bytes"] = (b["offset"] if b else size - data) - a["offset"]
-    return {"file": path, "gguf_version": ver, "size": size, "tensor_count": nt,
+    return {"file": path, "gguf_version": ver, "size": size, "data_offset": data, "tensor_count": nt,
             "meta": {k: v for k, v in meta.items() if not (isinstance(v, str) and v.startswith("<"))},
             "tensors": tensors}
 
