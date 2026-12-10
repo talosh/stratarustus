@@ -17,11 +17,13 @@ __device__ __forceinline__ float bf_hi(uint32_t u) { return __uint_as_float(u & 
 
 // y[slot(j) * y_stride + r] = sum_k W[r][k] * x[j * x_stride + k], K % 256 == 0, rows j in blocks of 8.
 // slot(j) = pos[j] % RING when `ring`, else j. `sparse_only`: skip rows that see <= NSEL tokens.
-__global__ void __launch_bounds__(256) bf16_mv_k(const uint16_t* __restrict__ W, const float* __restrict__ x, int x_stride, float* __restrict__ y,
+// W is BF16 [R][K], or f32 when `wf32` (the MTP drafter's indexer, Q8_0 widened at load).
+__global__ void __launch_bounds__(256) bf16_mv_k(const void* __restrict__ W, int wf32, const float* __restrict__ x, int x_stride, float* __restrict__ y,
                                                  int y_stride, int R, int K, const int* __restrict__ pos, int t, int ring, int sparse_only) {
     const int r = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (r >= R) return;
-    const uint16_t* w = W + (size_t) r * K;
+    const uint16_t* w = (const uint16_t*) W + (size_t) r * K;
+    const float* wfp = (const float*) W + (size_t) r * K;
     for (int j0 = 0; j0 < t; j0 += 8) {
         const int nj = min(8, t - j0);
         bool live[8];
@@ -35,8 +37,15 @@ __global__ void __launch_bounds__(256) bf16_mv_k(const uint16_t* __restrict__ W,
         }
         if (!any) continue;
         for (int k = lane * 8; k < K; k += 256) {
-            const uint4 u = *reinterpret_cast<const uint4*>(w + k);
-            const float wf[8] = {bf_lo(u.x), bf_hi(u.x), bf_lo(u.y), bf_hi(u.y), bf_lo(u.z), bf_hi(u.z), bf_lo(u.w), bf_hi(u.w)};
+            float wf[8];
+            if (wf32) {
+                const float4 a = *reinterpret_cast<const float4*>(wfp + k), b = *reinterpret_cast<const float4*>(wfp + k + 4);
+                wf[0] = a.x, wf[1] = a.y, wf[2] = a.z, wf[3] = a.w, wf[4] = b.x, wf[5] = b.y, wf[6] = b.z, wf[7] = b.w;
+            } else {
+                const uint4 u = *reinterpret_cast<const uint4*>(w + k);
+                wf[0] = bf_lo(u.x), wf[1] = bf_hi(u.x), wf[2] = bf_lo(u.y), wf[3] = bf_hi(u.y);
+                wf[4] = bf_lo(u.z), wf[5] = bf_hi(u.z), wf[6] = bf_lo(u.w), wf[7] = bf_hi(u.w);
+            }
 #pragma unroll
             for (int jj = 0; jj < 8; ++jj) {
                 if (!live[jj]) continue;
@@ -255,22 +264,22 @@ __global__ void __launch_bounds__(1024) qsa_topk_k(const float* __restrict__ gs,
 
 // Raw indexer keys of t rows into the ring (slot pos % 1024), then compressed keys of completed groups.
 // wk [128][2048] bf16; x rows at x + j * x_stride; raw [1024][128]; comp [max_ctx / 4][128].
-extern "C" int wm_qsa_keys(const uint16_t* wk, const float* kn, const float* x, int x_stride, float* raw, float* comp, const int* pos, int t,
+extern "C" int wm_qsa_keys(const void* wk, int wf32, const float* kn, const float* x, int x_stride, float* raw, float* comp, const int* pos, int t,
                            int rope_dims, float base, float eps, void* stream) {
     if (t < 1 || t + GRP - 1 > RING || x_stride % 4) return 1;
     cudaStream_t s = (cudaStream_t) stream;
-    bf16_mv_k<<<IHD * 32 / 256, 256, 0, s>>>(wk, x, x_stride, raw, IHD, IHD, 2048, pos, t, 1, 0);
+    bf16_mv_k<<<IHD * 32 / 256, 256, 0, s>>>(wk, wf32, x, x_stride, raw, IHD, IHD, 2048, pos, t, 1, 0);
     qsa_compress_k<<<t, IHD, 0, s>>>(raw, comp, kn, pos, rope_dims, base, eps);
     return (int) cudaGetLastError();
 }
 
 // Selection for t rows (after wm_qsa_keys of the same rows). wq [512][2048] bf16; qbuf [t][512] scratch;
 // gs [t][gs_stride >= max_ctx / 4] scratch; sel [t][2051] out. Rows that see <= 2051 tokens get 0..pos.
-extern "C" int wm_qsa_select(const uint16_t* wq, const float* qn, const float* x, int x_stride, const float* comp, float* qbuf, float* gs,
+extern "C" int wm_qsa_select(const void* wq, int wf32, const float* qn, const float* x, int x_stride, const float* comp, float* qbuf, float* gs,
                              int gs_stride, int* sel, const int* pos, int t, int rope_dims, float base, float eps, int sms, void* stream) {
     if (t < 1 || x_stride % 4) return 1;
     cudaStream_t s = (cudaStream_t) stream;
-    bf16_mv_k<<<IH * IHD * 32 / 256, 256, 0, s>>>(wq, x, x_stride, qbuf, IH * IHD, IH * IHD, 2048, pos, t, 0, 1);
+    bf16_mv_k<<<IH * IHD * 32 / 256, 256, 0, s>>>(wq, wf32, x, x_stride, qbuf, IH * IHD, IH * IHD, 2048, pos, t, 0, 1);
     qsa_qprep_k<<<dim3(IH, t), IHD, 0, s>>>(qbuf, qn, pos, rope_dims, base, eps);
     int gx = (gs_stride + 31) / 32;
     if (gx > 2 * sms) gx = 2 * sms;

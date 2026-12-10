@@ -23,6 +23,8 @@ struct TpLayer {
     down_exps: DeviceBuffer<u8>,
     ff: usize,    // this card's ff per expert
     padded: bool, // experts in 212-byte blocks (E041, `WM_Q6_PAD=1`)
+    /// A3: the QSA indexer of an attention layer (replicated on both cards; BF16 as in the GGUF)
+    qsa: Option<cu::QsaWeights>,
 }
 
 pub struct TpEngine<'a> {
@@ -53,6 +55,8 @@ pub struct TpState {
     sc: Vec<Scratch>,
     ar: cu::Allreduce2,
     pub pos: usize,
+    /// A3: KV capacity in tokens (`new_state_ctx`); the QSA indexer runs when it exceeds ATTN_MAX_CTX.
+    pub cap: usize,
     /// The whole-token graph (`WM_GRAPH=1`, taps off), captured on the first token.
     graph: Option<cu::Graph>,
     /// The same token without the final GatedResidual and vocabulary head (prompt positions whose logits are unused).
@@ -64,6 +68,26 @@ pub struct TpState {
     mtp: Option<mtp::MtpState>,
     /// Host time to enqueue the last token (up to the logits download), µs: diagnostic for launch-bound decode.
     pub enqueue_us: f64,
+}
+
+/// A3: the indexer weights of attention layer `l` (BF16 projections as in the GGUF).
+fn qsa_weights(files: &[GgufFile], l: usize) -> R<cu::QsaWeights> {
+    let b = |s: &str| format!("blk.{l}.indexer.{s}");
+    let u16s = |n: &str| -> R<Vec<u16>> {
+        let (bb, ty, _, _) = tensor(files, &b(n))?;
+        if ty != dequant::BF16 {
+            return Err(format!("{}: indexer projections must be BF16 (type {ty})", b(n)));
+        }
+        Ok(bb.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+    };
+    cu::QsaWeights::bf16(&u16s("q_proj.weight")?, &u16s("k_proj.weight")?, &dev_f32_host(files, &b("q_norm.weight"))?, &dev_f32_host(files, &b("k_norm.weight"))?).map_err(e)
+}
+fn dev_f32_host(files: &[GgufFile], name: &str) -> R<Vec<f32>> {
+    let (bb, ty, _, _) = tensor(files, name)?;
+    if ty != dequant::F32 {
+        return Err(format!("{name}: expected F32"));
+    }
+    Ok(bb.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
 fn mat_bytes(m: &DevMat) -> usize {
@@ -234,6 +258,7 @@ impl<'a> TpEngine<'a> {
                     down_exps,
                     ff,
                     padded: pad_q6,
+                    qsa: if has("indexer.q_proj.weight") { Some(qsa_weights(files, l)?) } else { None },
                 };
                 let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len();
                 bytes += match &layer.mixer {
@@ -245,6 +270,7 @@ impl<'a> TpEngine<'a> {
                 if let Some(p) = &layer.ple {
                     bytes += p.key.bytes() + p.value.bytes();
                 }
+                bytes += layer.qsa.as_ref().map_or(0, |q| q.bytes());
                 resident[c] += bytes;
                 pair.push(layer);
             }
@@ -305,7 +331,17 @@ impl<'a> TpEngine<'a> {
         self.devs
     }
 
+    /// A state with the default capacity: `WM_MAX_CTX` or ATTN_MAX_CTX (2048).
     pub fn new_state(&self) -> R<TpState> {
+        let cap = std::env::var("WM_MAX_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(cu::ATTN_MAX_CTX);
+        self.new_state_ctx(cap)
+    }
+
+    /// A3: a state holding up to `cap` tokens (rounded up to a multiple of 4). Past ATTN_MAX_CTX the QSA indexer runs
+    /// on every token (key caches) and selects the attended tokens once a query sees more than 2048 + 3.
+    pub fn new_state_ctx(&self, cap: usize) -> R<TpState> {
+        let cap = cap.max(1).div_ceil(4) * 4;
+        let qsa_on = cap > cu::ATTN_MAX_CTX;
         let mut layers = vec![];
         for pair in &self.layers {
             let mut st = vec![];
@@ -314,9 +350,10 @@ impl<'a> TpEngine<'a> {
                 st.push(LayerState {
                     mix: match l.mixer {
                         Mixer::Gdn { .. } | Mixer::GdnPacked { .. } => MixState::Gdn(cu::GdnDevState::with_heads(8, 16).map_err(e)?),
-                        Mixer::Attn { .. } | Mixer::AttnPacked { .. } => MixState::Attn(cu::AttnDevState::with_heads(8, 1).map_err(e)?),
+                        Mixer::Attn { .. } | Mixer::AttnPacked { .. } => MixState::Attn(cu::AttnDevState::with_heads_ctx(8, 1, cap).map_err(e)?),
                     },
                     ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
+                    qsa: if qsa_on && l.qsa.is_some() { Some(cu::QsaCache::new(cap).map_err(e)?) } else { None },
                 });
             }
             let s1 = st.pop().unwrap();
@@ -327,7 +364,11 @@ impl<'a> TpEngine<'a> {
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
             let l0 = &self.layers[0][c];
-            sc.push(Scratch::new(l0.router.rows(), 8 * l0.ff, [1, 1, 1], Some(self.head[c].rows()))?);
+            let mut s = Scratch::new(l0.router.rows(), 8 * l0.ff, [1, 1, 1], Some(self.head[c].rows()))?;
+            if qsa_on {
+                s.qsa = Some(cu::QsaScratch::new(cap, 1, 8).map_err(e)?);
+            }
+            sc.push(s);
         }
         let ar = cu::Allreduce2::new(self.devs, D).map_err(e)?;
 
@@ -338,7 +379,7 @@ impl<'a> TpEngine<'a> {
             }
             None => None,
         };
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).
@@ -377,6 +418,7 @@ impl<'a> TpEngine<'a> {
                 let [r0, r1, r2] = *rows;
                 let (qg, kk, vv) = (sc.big.slice(0, r0), sc.big.slice(r0, r1), sc.big.slice(r0 + r1, r2));
                 cu::attn_decode_at(&qg, &kk, &vv, q_norm, k_norm, ast, &mut sc.mid, &sc.pos, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+                self.qsa_rows(l, ls, sc, 1, &sc.big as *const _, 0, 0, 0)?;
                 sc.qx.set(&sc.mid, out.k())?;
                 outp(out, &sc.mid, &sc.qx, &mut sc.o)
             }
@@ -386,11 +428,33 @@ impl<'a> TpEngine<'a> {
                 k.mvq(&sc.x, &sc.qx, &mut sc.k)?;
                 v.mvq(&sc.x, &sc.qx, &mut sc.v)?;
                 cu::attn_decode_at(&sc.big, &sc.k, &sc.v, q_norm, k_norm, ast, &mut sc.mid, &sc.pos, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+                self.qsa_rows(l, ls, sc, 1, &sc.big as *const _, 0, 0, 0)?;
                 sc.qx.set(&sc.mid, out.k())?;
                 outp(out, &sc.mid, &sc.qx, &mut sc.o)
             }
             _ => unreachable!(),
         }
+    }
+
+    /// A3, after the dense attention of t rows (which skips rows past ATTN_MAX_CTX): the QSA indexer keys of the rows,
+    /// the selection, and the sparse attention of the rows past ATTN_MAX_CTX into sc.mid (row stride `o_stride`, the
+    /// q|gate rows at `qkv` + j * `in_stride`). No-op when the state has no QSA caches (capacity <= ATTN_MAX_CTX).
+    #[allow(clippy::too_many_arguments)]
+    fn qsa_rows(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, t: usize, qkv: *const DeviceBuffer<f32>, in_stride: usize, o_stride: usize, _r: usize) -> R<()> {
+        let (Some(w), Some(cache), MixState::Attn(ast)) = (&l.qsa, &mut ls.qsa, &mut ls.mix) else {
+            return Ok(());
+        };
+        let qs = sc.qsa.as_mut().ok_or("QSA scratch missing")?;
+        cu::qsa_keys(w, cache, &sc.x, D, &sc.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+        cu::qsa_select(w, cache, qs, &sc.x, D, &sc.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+        let (qn, kn) = match &l.mixer {
+            Mixer::AttnPacked { q_norm, k_norm, .. } | Mixer::Attn { q_norm, k_norm, .. } => (q_norm, k_norm),
+            _ => unreachable!(),
+        };
+        // SAFETY: `qkv` points at a scratch buffer (sc.big) that is not written by the calls below.
+        let qkv = unsafe { &*qkv };
+        let o_stride = if o_stride == 0 { 8 * 256 } else { o_stride };
+        cu::attn_sel_rows(qkv, 0, 0, in_stride, qn, kn, ast, qs, &mut sc.mid, o_stride, &sc.pos, t, self.rope_dims, self.rope_base, EPS, false, true).map_err(e)
     }
 
     /// This card's half of the MoE output (routed ff half + shared ff half) into sc.y.
@@ -543,7 +607,7 @@ impl<'a> TpEngine<'a> {
     /// Host side of a token: synchronous uploads of the embedding, the PLE rows and the position, on both cards.
     fn prepare(&self, st: &mut TpState, token: u32) -> R<()> {
         let pos = st.pos;
-        assert!(pos < cu::ATTN_MAX_CTX, "context limit {} (no QSA indexer yet)", cu::ATTN_MAX_CTX);
+        assert!(pos < st.cap, "context limit {} (state capacity)", st.cap);
         st.ple.push_token(token);
         st.ple.pos = pos;
         let emb = self.reference.embedding(token);

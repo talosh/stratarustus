@@ -42,9 +42,9 @@ mod sys {
         pub fn wm_attn_scratch_slot(slot: c_int);
         pub fn cudaDeviceGetAttribute(v: *mut c_int, attr: c_int, dev: c_int) -> c_int;
         pub fn cudaGetDevice(d: *mut c_int) -> c_int;
-        pub fn wm_qsa_keys(wk: *const u16, kn: *const f32, x: *const f32, x_stride: c_int, raw: *mut f32, comp: *mut f32, pos: *const i32, t: c_int, rope_dims: c_int, base: f32, eps: f32, s: *mut c_void) -> c_int;
+        pub fn wm_qsa_keys(wk: *const c_void, wf32: c_int, kn: *const f32, x: *const f32, x_stride: c_int, raw: *mut f32, comp: *mut f32, pos: *const i32, t: c_int, rope_dims: c_int, base: f32, eps: f32, s: *mut c_void) -> c_int;
         pub fn wm_qsa_select(
-            wq: *const u16, qn: *const f32, x: *const f32, x_stride: c_int, comp: *const f32, qbuf: *mut f32, gs: *mut f32, gs_stride: c_int, sel: *mut i32,
+            wq: *const c_void, wf32: c_int, qn: *const f32, x: *const f32, x_stride: c_int, comp: *const f32, qbuf: *mut f32, gs: *mut f32, gs_stride: c_int, sel: *mut i32,
             pos: *const i32, t: c_int, rope_dims: c_int, base: f32, eps: f32, sms: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn wm_attn_sel_rows(
@@ -847,16 +847,28 @@ pub const QSA_RING: usize = 1024;
 const QSA_SEL_STRIDE: usize = 2052;
 const QSA_NSPLIT: usize = 9;
 
-/// Indexer weights of one attention layer: BF16 as in the GGUF (f32 accumulation in the kernels).
+/// Indexer weights of one attention layer: q [512][2048], k [128][2048] as BF16 (the GGUF's type) or f32 (the MTP
+/// drafter's Q8_0, widened at load); f32 accumulation in the kernels.
 pub struct QsaWeights {
-    pub q: DeviceBuffer<u16>, // [512][2048]
-    pub k: DeviceBuffer<u16>, // [128][2048]
+    q: DeviceBuffer<u8>,
+    k: DeviceBuffer<u8>,
+    f32w: bool,
     pub q_norm: DeviceBuffer<f32>,
     pub k_norm: DeviceBuffer<f32>,
 }
 impl QsaWeights {
+    pub fn bf16(q: &[u16], k: &[u16], q_norm: &[f32], k_norm: &[f32]) -> Result<Self> {
+        assert!(q.len() == 512 * 2048 && k.len() == 128 * 2048 && q_norm.len() == 128 && k_norm.len() == 128);
+        let by = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        Ok(QsaWeights { q: DeviceBuffer::from_slice(&by(q))?, k: DeviceBuffer::from_slice(&by(k))?, f32w: false, q_norm: DeviceBuffer::from_slice(q_norm)?, k_norm: DeviceBuffer::from_slice(k_norm)? })
+    }
+    pub fn f32(q: &[f32], k: &[f32], q_norm: &[f32], k_norm: &[f32]) -> Result<Self> {
+        assert!(q.len() == 512 * 2048 && k.len() == 128 * 2048 && q_norm.len() == 128 && k_norm.len() == 128);
+        let by = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        Ok(QsaWeights { q: DeviceBuffer::from_slice(&by(q))?, k: DeviceBuffer::from_slice(&by(k))?, f32w: true, q_norm: DeviceBuffer::from_slice(q_norm)?, k_norm: DeviceBuffer::from_slice(k_norm)? })
+    }
     pub fn bytes(&self) -> usize {
-        2 * (self.q.len() + self.k.len()) + 4 * (self.q_norm.len() + self.k_norm.len())
+        self.q.len() + self.k.len() + 4 * (self.q_norm.len() + self.k_norm.len())
     }
 }
 /// Indexer key caches of one attention layer on one card.
@@ -912,7 +924,7 @@ impl QsaScratch {
 pub fn qsa_keys(w: &QsaWeights, c: &mut QsaCache, x: &DeviceBuffer<f32>, x_stride: usize, pos: &DeviceBuffer<i32>, t: usize, rope_dims: usize, base: f32, eps: f32) -> Result<()> {
     assert!(t >= 1 && t + QSA_GROUP - 1 <= QSA_RING && pos.len() >= t && x.len() >= (t - 1) * x_stride + 2048);
     ck(unsafe {
-        sys::wm_qsa_keys(w.k.as_ptr(), w.k_norm.as_ptr(), x.as_ptr(), x_stride as c_int, c.raw.as_mut_ptr(), c.comp.as_mut_ptr(), pos.as_ptr(), t as c_int, rope_dims as c_int, base, eps, cur_stream())
+        sys::wm_qsa_keys(w.k.as_ptr() as *const c_void, w.f32w as c_int, w.k_norm.as_ptr(), x.as_ptr(), x_stride as c_int, c.raw.as_mut_ptr(), c.comp.as_mut_ptr(), pos.as_ptr(), t as c_int, rope_dims as c_int, base, eps, cur_stream())
     })
 }
 /// The selection of t rows into `sc.sel` (after `qsa_keys` of the same rows): see docs/mvp/CTX_STATUS.md.
@@ -922,7 +934,7 @@ pub fn qsa_select(w: &QsaWeights, c: &QsaCache, sc: &mut QsaScratch, x: &DeviceB
     assert!(c.comp.len() / QSA_HD <= sc.gs_stride, "scratch smaller than the cache capacity");
     ck(unsafe {
         sys::wm_qsa_select(
-            w.q.as_ptr(), w.q_norm.as_ptr(), x.as_ptr(), x_stride as c_int, c.comp.as_ptr(), sc.qbuf.as_mut_ptr(), sc.gs.as_mut_ptr(), sc.gs_stride as c_int,
+            w.q.as_ptr() as *const c_void, w.f32w as c_int, w.q_norm.as_ptr(), x.as_ptr(), x_stride as c_int, c.comp.as_ptr(), sc.qbuf.as_mut_ptr(), sc.gs.as_mut_ptr(), sc.gs_stride as c_int,
             sc.sel.as_mut_ptr(), pos.as_ptr(), t as c_int, rope_dims as c_int, base, eps, sc.sms, cur_stream(),
         )
     })

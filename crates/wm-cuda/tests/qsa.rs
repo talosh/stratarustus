@@ -44,11 +44,12 @@ fn qsa_matches_reference() {
         q_norm: iqn.clone(),
         k_norm: ikn.clone(),
     };
-    let qw = QsaWeights {
-        q: DeviceBuffer::from_slice(&wq_u).unwrap(),
-        k: DeviceBuffer::from_slice(&wk_u).unwrap(),
-        q_norm: DeviceBuffer::from_slice(&iqn).unwrap(),
-        k_norm: DeviceBuffer::from_slice(&ikn).unwrap(),
+    // WM_QSA_F32W=1: the f32-weight variant (MTP drafter) on the same values (BF16 widened exactly)
+    let qw = if std::env::var("WM_QSA_F32W").as_deref() == Ok("1") {
+        let w = |u: &[u16]| -> Vec<f32> { u.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect() };
+        QsaWeights::f32(&w(&wq_u), &w(&wk_u), &iqn, &ikn).unwrap()
+    } else {
+        QsaWeights::bf16(&wq_u, &wk_u, &iqn, &ikn).unwrap()
     };
     let qn: Vec<f32> = (0..256).map(|_| 1.0 + 0.3 * rnd(&mut seed)).collect();
     let kn: Vec<f32> = (0..256).map(|_| 1.0 + 0.3 * rnd(&mut seed)).collect();
