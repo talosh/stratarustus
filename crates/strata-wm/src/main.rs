@@ -543,7 +543,14 @@ fn generate(args: &[String]) -> Result<(), String> {
     if en.has_mtp() && prompt.len() > 1 && !win_prefill {
         return Err("the MTP drafter needs window prefill (WM_WIN_PREFILL=1, WM_PROMPT_SKIP_HEAD=1)".into());
     }
-    let mtp_depth: usize = std::env::var("WM_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, 7);
+    let mtp_depth: usize = std::env::var("WM_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 7);
+    // E080: confidence gates (drafter top probability): first draft below WM_MTP_MIN1 -> plain single-token step;
+    // the chain ends once the product of draft probabilities falls below WM_MTP_MIN. WM_MTP_LOG=<file>: per draft "j prob accepted reached".
+    let envf = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
+    // E080 sweep on the L4 prompts: depth 3 with the chain cut at 0.5 is best; first-draft gating did not pay
+    let (mtp_min1, mtp_min) = (envf("WM_MTP_MIN1", 0.0), envf("WM_MTP_MIN", 0.5));
+    let mut mtp_log = std::env::var("WM_MTP_LOG").ok().map(|f| std::fs::File::create(f).map(std::io::BufWriter::new)).transpose().map_err(|e| e.to_string())?;
+    let mut singles = 0usize;
     let mut spec_stats = (0usize, 0usize, 0usize); // windows, rows, accepted drafts
     if spec && max_new > 0 {
         let nmin: usize = std::env::var("WM_SPEC_NGRAM").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
@@ -554,16 +561,42 @@ fn generate(args: &[String]) -> Result<(), String> {
         out.push(cur);
         let mtp = spec_mode == "mtp";
         // E078: the first drafts come from the last prompt position (single-token forward)
-        let mut next_drafts = if mtp { en.mtp_drafts(&mut st, &[], 0, cur, mtp_depth)? } else { vec![] };
+        let mut next_drafts = if mtp { en.mtp_drafts(&mut st, &[], 0, cur, mtp_depth, mtp_min)? } else { vec![] };
         while out.len() < max_new {
             let room = (max_new - out.len()).min(if mtp { mtp_depth } else { 3 });
+            let mut probs = vec![];
             let drafts = if mtp {
                 let mut d = std::mem::take(&mut next_drafts);
                 d.truncate(room);
-                d
+                let mut cum = 1f32;
+                let keep = d
+                    .iter()
+                    .enumerate()
+                    .take_while(|(j, x)| {
+                        cum *= x.1;
+                        cum >= if *j == 0 { mtp_min1 } else { mtp_min }
+                    })
+                    .count();
+                d.truncate(keep);
+                probs = d.iter().map(|x| x.1).collect();
+                d.into_iter().map(|x| x.0).collect()
             } else {
                 lookup_drafts(&hist, nmin, room)
             };
+            if mtp && drafts.is_empty() {
+                // E080: unsure drafter: plain single-token step (graph), then draft from it
+                let t = std::time::Instant::now();
+                let nx = en.forward_greedy(&mut st, cur)?;
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+                singles += 1;
+                out.push(nx);
+                hist.push(nx);
+                cur = nx;
+                if out.len() < max_new {
+                    next_drafts = en.mtp_drafts(&mut st, &[], 0, cur, mtp_depth, mtp_min)?;
+                }
+                continue;
+            }
             let mut win = vec![cur];
             win.extend_from_slice(&drafts);
             let t = std::time::Instant::now();
@@ -577,13 +610,19 @@ fn generate(args: &[String]) -> Result<(), String> {
             spec_stats.0 += 1;
             spec_stats.1 += win.len();
             spec_stats.2 += a;
+            if let Some(f) = mtp_log.as_mut() {
+                use std::io::Write;
+                for (j, pr) in probs.iter().enumerate() {
+                    writeln!(f, "{j} {pr} {} {}", (j < a) as u8, (j <= a) as u8).map_err(|e| e.to_string())?;
+                }
+            }
             for &x in &p[..=a] {
                 out.push(x);
                 hist.push(x);
             }
             cur = p[a];
             if mtp && out.len() < max_new {
-                next_drafts = en.mtp_drafts(&mut st, &win, a + 1, cur, mtp_depth)?;
+                next_drafts = en.mtp_drafts(&mut st, &win, a + 1, cur, mtp_depth, mtp_min)?;
             }
         }
         out.truncate(max_new);
@@ -613,7 +652,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     if spec {
         let (w, r, a) = spec_stats;
         eprintln!(
-            "speculative ({spec_mode}): {w} windows, {r} rows, {a} drafts accepted of {}; {:.2} tokens per window",
+            "speculative ({spec_mode}): {singles} single steps, {w} windows, {r} rows, {a} drafts accepted of {}; {:.2} tokens per window",
             r - w,
             (w + a) as f64 / w.max(1) as f64
         );

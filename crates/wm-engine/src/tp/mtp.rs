@@ -197,7 +197,7 @@ impl<'a> TpEngine<'a> {
     /// except for causal attention among them, as in verify windows). Row j reads the residual of `src` row j
     /// and the next token `tokens[j]`. `head`: return the draft from the last row. Ends with a stream sync (the
     /// next host uploads reuse the inputs).
-    pub(crate) fn mtp_rows(&self, st: &mut TpState, src: Src, tokens: &[u32], pos0: usize, head: bool) -> R<Option<u32>> {
+    pub(crate) fn mtp_rows(&self, st: &mut TpState, src: Src, tokens: &[u32], pos0: usize, head: bool) -> R<Option<(u32, f32)>> {
         let m = self.mtp.as_ref().ok_or("no MTP drafter (WM_MTP)")?;
         let t = tokens.len();
         assert!((1..=ROWS).contains(&t) && pos0 + t <= cu::ATTN_MAX_CTX);
@@ -271,18 +271,19 @@ impl<'a> TpEngine<'a> {
             let lg = s.logits.as_mut().unwrap();
             m.head.mvq(&s.x, &s.qx, lg)?;
             cu::argmax_shard(lg, m.head.rows(), &mut s.am).map_err(e)?;
+            cu::mtp_top_prob(lg, m.head.rows(), &mut s.am).map_err(e)?;
         }
         cu::stream_synchronize().map_err(e)?;
         if !head {
             return Ok(None);
         }
         let v = s.am.to_vec().map_err(e)?;
-        Ok(Some(m.dvocab[cu::argmax_combine(&[([v[0], v[1], v[2]], 0)])]))
+        Ok(Some((m.dvocab[cu::argmax_combine(&[([v[0], v[1], v[2]], 0)])], v[3])))
     }
 
     /// Rows 0..t of the last window, next tokens `next[j]`, cache indices pos0 + j; one pass, or one per row
     /// with `WM_MTP_ROWS=0` (E079 revert).
-    fn mtp_window_rows(&self, st: &mut TpState, next: &[u32], pos0: usize, head: bool) -> R<Option<u32>> {
+    fn mtp_window_rows(&self, st: &mut TpState, next: &[u32], pos0: usize, head: bool) -> R<Option<(u32, f32)>> {
         let t = next.len();
         if std::env::var("WM_MTP_ROWS").as_deref() == Ok("0") {
             let mut d = None;
@@ -304,8 +305,9 @@ impl<'a> TpEngine<'a> {
 
     /// Drafts for the next window, after the trunk accepted `keep` rows of a window starting with `toks` (or, with
     /// `keep == 0`, after a single-token forward) and chose `next`. Up to `depth` chained drafts (fewer near the
-    /// context limit).
-    pub fn mtp_drafts(&self, st: &mut TpState, toks: &[u32], keep: usize, next: u32, depth: usize) -> R<Vec<u32>> {
+    /// context limit), each with the drafter's top probability; E080: chaining stops once the product of the
+    /// probabilities (the chance that every draft so far is accepted) falls below `min_p`.
+    pub fn mtp_drafts(&self, st: &mut TpState, toks: &[u32], keep: usize, next: u32, depth: usize, min_p: f32) -> R<Vec<(u32, f32)>> {
         let mut d = vec![];
         let last = st.pos - 1;
         if last + 1 >= cu::ATTN_MAX_CTX {
@@ -318,8 +320,8 @@ impl<'a> TpEngine<'a> {
             self.mtp_window_rows(st, &nt, st.pos - keep, true)?
         };
         d.push(first.unwrap());
-        while d.len() < depth && last + d.len() + 1 < cu::ATTN_MAX_CTX {
-            let p = self.mtp_rows(st, Src::Chain, &[*d.last().unwrap()], last + d.len(), true)?;
+        while d.len() < depth && d.iter().map(|x| x.1).product::<f32>() >= min_p && last + d.len() + 1 < cu::ATTN_MAX_CTX {
+            let p = self.mtp_rows(st, Src::Chain, &[d.last().unwrap().0], last + d.len(), true)?;
             d.push(p.unwrap());
         }
         Ok(d)

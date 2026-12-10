@@ -37,6 +37,7 @@ mod sys {
             n: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn wm_copy_f32(dst: *mut f32, src: *const f32, n: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_mtp_top_prob(x: *const f32, n: c_int, out: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_mtp_rms_norm(x: *const f32, w: *const f32, y: *mut f32, n: c_int, rows: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn wm_mtp_bcast_add(r: *mut f32, h2: *const f32, e: *const f32, rows: c_int, s: *mut c_void) -> c_int;
         pub fn wm_mtp_gate_up_q8(ex: *const c_void, blob: usize, ids: *const i32, xq: *const i8, xd: *const f32, a: *mut f32, ff: c_int, k: c_int, rows: c_int, s: *mut c_void) -> c_int;
@@ -1546,4 +1547,9 @@ pub fn mtp_gate_up_q8(ex: &DeviceBuffer<u8>, blob: usize, ids: &DeviceBuffer<i32
 pub fn mtp_down_q8(ex: &DeviceBuffer<u8>, blob: usize, ids: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, k: usize, rows: usize) -> Result<()> {
     assert!(k <= 8 && rows >= 1 && ids.len() >= (rows - 1) * 8 + k && w.len() >= (rows - 1) * 8 + k && a.len() >= rows * k * ff && y.len() >= rows * 2048);
     ck(unsafe { sys::wm_mtp_down_q8(ex.as_ptr() as *const c_void, blob, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, k as c_int, rows as c_int, cur_stream()) })
+}
+/// E080: out[3] = the softmax probability of the maximum out[0] (after `argmax_shard` into the same `out`).
+pub fn mtp_top_prob(x: &DeviceBuffer<f32>, n: usize, out: &mut DeviceBuffer<f32>) -> Result<()> {
+    assert!(x.len() >= n && out.len() >= 4);
+    ck(unsafe { sys::wm_mtp_top_prob(x.as_ptr(), n as c_int, out.as_mut_ptr(), cur_stream()) })
 }

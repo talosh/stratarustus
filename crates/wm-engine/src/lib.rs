@@ -815,9 +815,9 @@ impl<'a> AnyEngine<'a> {
         matches!(self, AnyEngine::Tp(en) if en.has_mtp())
     }
     /// E078: MTP drafts for the next window (see `TpEngine::mtp_drafts`).
-    pub fn mtp_drafts(&self, st: &mut AnyState, toks: &[u32], keep: usize, next: u32, depth: usize) -> R<Vec<u32>> {
+    pub fn mtp_drafts(&self, st: &mut AnyState, toks: &[u32], keep: usize, next: u32, depth: usize, min_p: f32) -> R<Vec<(u32, f32)>> {
         match (self, st) {
-            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.mtp_drafts(s, toks, keep, next, depth),
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.mtp_drafts(s, toks, keep, next, depth, min_p),
             _ => Err("the MTP drafter needs --tp".into()),
         }
     }

@@ -128,6 +128,10 @@ impl<'a> TpEngine<'a> {
                 }
             }
         }
+        // commit_bank swaps the live GDN state buffers: graphs captured before hold the old pointers (E080 found
+        // this when a single-token graph step followed decode windows); drop them, the next token re-captures
+        st.graph = None;
+        st.graph_nohead = None;
         st.pos = pos0 + keep;
         st.ple.truncate_tokens(ple0 + keep);
         st.ple.pos = st.pos.saturating_sub(1);

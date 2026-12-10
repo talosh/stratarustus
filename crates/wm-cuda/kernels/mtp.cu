@@ -118,6 +118,20 @@ __global__ void __launch_bounds__(256) down_q8_k(const uint8_t* __restrict__ ex,
     acc = warp_sum_m(acc);
     if (lane == 0) y[d] = acc;
 }
+// E080: out[3] = 1 / sum_i exp(x_i - out[0]) = the top probability (out[0] = max from argmax_shard)
+__global__ void __launch_bounds__(1024) top_prob_k(const float* __restrict__ x, int n, float* __restrict__ out) {
+    __shared__ float sh[32];
+    const float mx = out[0];
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += 1024) s += __expf(x[i] - mx);
+    s = warp_sum_m(s);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        s = warp_sum_m(sh[threadIdx.x]);
+        if (threadIdx.x == 0) out[3] = 1.f / s;
+    }
+}
 }  // namespace
 
 extern "C" int wm_mtp_rms_norm(const float* x, const float* w, float* y, int n, int rows, float eps, void* s) {
@@ -135,5 +149,9 @@ extern "C" int wm_mtp_gate_up_q8(const void* ex, size_t blob, const int* ids, co
 extern "C" int wm_mtp_down_q8(const void* ex, size_t blob, const int* ids, const float* w, const float* a, float* y, int ff, int k, int rows, void* s) {
     if (ff % 32) return 1;
     down_q8_k<<<dim3(2048 / 8, rows), 256, 0, (cudaStream_t) s>>>((const uint8_t*) ex, blob, ids, w, a, y, ff, k);
+    return (int) cudaGetLastError();
+}
+extern "C" int wm_mtp_top_prob(const float* x, int n, float* out, void* s) {
+    top_prob_k<<<1, 1024, 0, (cudaStream_t) s>>>(x, n, out);
     return (int) cudaGetLastError();
 }
