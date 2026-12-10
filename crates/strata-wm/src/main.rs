@@ -7,7 +7,7 @@ use wm_core::model::{Census, Qwen4Params};
 const USAGE: &str = "usage:
   strata-wm inspect-model [--json] [--tensors] [--meta] <file.gguf> [more shards...]
   strata-wm tensor-stats <file.gguf> <tensor-name>...   (F32 / F16 / BF16 tensors)
-  strata-wm ref-forward <out-dir> (--tokens 1,2,3 | --tokens-file f) [--gpu <dev> | --gpus 0,1 [--split 21 | --tp]] [--no-taps] <trunk.gguf> <ple-shard.gguf>
+  strata-wm ref-forward <out-dir> (--tokens 1,2,3 | --tokens-file f) [--gpu <dev> | --gpus 0,1 [--split 21 | --tp]] [--no-taps] [--logits-from <pos>] <trunk.gguf> <ple-shard.gguf>
       forward token by token: the CPU reference (wm-ref), or the engine (wm-engine): --gpu = one card, experts
       streamed from the host (v0); --gpus = experts resident, layers split at --split over two cards;
       writes taps.bin + logits.bin (oracle formats) and routing.txt
@@ -313,6 +313,7 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
     let mut split = 21usize;
     let mut no_taps = false;
     let mut tp = false;
+    let mut logits_from = 0usize;
     let mut pos = vec![];
     let mut i = 0;
     while i < args.len() {
@@ -337,6 +338,10 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
             }
             "--no-taps" => no_taps = true,
             "--tp" => tp = true,
+            "--logits-from" => {
+                logits_from = args.get(i + 1).ok_or(USAGE)?.parse().map_err(|_| "--logits-from <position>")?;
+                i += 1;
+            }
             "--tokens-file" => {
                 let f = args.get(i + 1).ok_or(USAGE)?;
                 toks = Some(std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?);
@@ -391,6 +396,8 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
     let mut taps = std::io::BufWriter::new(std::fs::File::create(dir.join("taps.bin")).map_err(|e| e.to_string())?);
     let mut logits = std::io::BufWriter::new(std::fs::File::create(dir.join("logits.bin")).map_err(|e| e.to_string())?);
     let mut routing = std::io::BufWriter::new(std::fs::File::create(dir.join("routing.txt")).map_err(|e| e.to_string())?);
+    // QSA indexer selections past the dense limit: "<pos> <layer> <first token of each selected group>..."
+    let mut selw = std::io::BufWriter::new(std::fs::File::create(dir.join("selections.txt")).map_err(|e| e.to_string())?);
     let w32 = |w: &mut dyn Write, v: i32| w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string());
     w32(&mut taps, 0x50415453)?;
     w32(&mut taps, 1)?;
@@ -404,7 +411,7 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
         let s = match (&engine, &mut est) {
             (Some(en), Some(es)) => {
                 let r = en.forward(es, t)?;
-                wm_ref::Step { taps: r.taps, logits: r.logits, routing: r.routing }
+                wm_ref::Step { taps: r.taps, logits: r.logits, routing: r.routing, selections: vec![] }
             }
             _ => wm_ref::forward(&m, &mut st, t),
         };
@@ -419,12 +426,18 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
                 taps.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
             }
         }
-        for v in [0x53474F4C, 1, m.n_vocab as i32, p as i32] {
-            w32(&mut logits, v)?;
+        if p >= logits_from {
+            for v in [0x53474F4C, 1, m.n_vocab as i32, p as i32] {
+                w32(&mut logits, v)?;
+            }
+            logits.write_all(&(p as i64).to_le_bytes()).map_err(|e| e.to_string())?;
+            for v in &s.logits {
+                logits.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+            }
         }
-        logits.write_all(&(p as i64).to_le_bytes()).map_err(|e| e.to_string())?;
-        for v in &s.logits {
-            logits.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+        for (l, sel) in &s.selections {
+            let g: Vec<String> = sel.iter().filter(|&&t| t % wm_ref::QSA_GROUP == 0 && t + wm_ref::QSA_GROUP <= p + 1).map(|t| t.to_string()).collect();
+            writeln!(selw, "{p} {l} {}", g.join(" ")).map_err(|e| e.to_string())?;
         }
         for (l, r) in s.routing.iter().enumerate() {
             let e: Vec<String> = r.iter().map(|(e, w)| format!("{e}:{w:.4}")).collect();
@@ -789,7 +802,7 @@ fn mtp_accept(args: &[String]) -> Result<(), String> {
         in_sub += inv.contains(&want) as usize;
         if depth >= 2 && sub == want && p + 3 < ids.len() {
             // chained step on a scratch copy of the cache
-            let mut kv2 = wm_ref::KvCache { k: kv.k.clone(), v: kv.v.clone() };
+            let mut kv2 = kv.clone();
             let (_, lg2) = wm_ref::mtp::mtp_step(&m, &w, &mut kv2, &r, sub, p + 1);
             n2 += 1;
             ok2 += (sub_argmax(&lg2) == ids[p + 3]) as usize;
