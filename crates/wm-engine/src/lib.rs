@@ -166,14 +166,28 @@ struct Gr {
     down: DeviceBuffer<u8>,
     up: DeviceBuffer<u8>,
     inject: Option<DeviceBuffer<u8>>,
+    /// down / up in the planes layout (E048, `WM_GR_PLANES=1`); inject stays native
+    planes: bool,
 }
 impl Gr {
     fn load(files: &[GgufFile], p: &str, inject: bool) -> R<Self> {
+        let planes = std::env::var("WM_GR_PLANES").as_deref() == Ok("1");
+        let q8p = |n: &str| -> R<DeviceBuffer<u8>> {
+            if !planes {
+                return q8(files, n);
+            }
+            let (b, ty, _, _) = tensor(files, n)?;
+            if ty != dequant::Q8_0 {
+                return Err(format!("{n}: expected Q8_0"));
+            }
+            DeviceBuffer::from_slice(&cu::q8_planes_pack(b)).map_err(e)
+        };
         Ok(Gr {
             norm: dev_f32(files, &format!("{p}_norm.weight"))?,
-            down: q8(files, &format!("{p}_down.weight"))?,
-            up: q8(files, &format!("{p}_up.weight"))?,
+            down: q8p(&format!("{p}_down.weight"))?,
+            up: q8p(&format!("{p}_up.weight"))?,
             inject: if inject { Some(q8(files, &format!("{p}_inject.weight"))?) } else { None },
+            planes,
         })
     }
     fn bytes(&self) -> usize {
@@ -183,6 +197,8 @@ impl Gr {
 
 enum Mixer {
     Gdn { qkv: DevMat, z: DevMat, beta: DevMat, alpha: DevMat, w: cu::GdnWeights, out: DevMat },
+    /// H2 only (E049, `WM_GDN_PACK=1`): rows [qkv | z | beta | alpha] of one card's shard in one matrix.
+    GdnPacked { proj: DevMat, rows: [usize; 4], w: cu::GdnWeights, out: DevMat },
     Attn { q: DevMat, k: DevMat, v: DevMat, q_norm: DeviceBuffer<f32>, k_norm: DeviceBuffer<f32>, out: DevMat },
 }
 
@@ -280,6 +296,8 @@ struct Scratch {
     stage: [DeviceBuffer<u8>; 3], // v0 mode: expert staging (gate, up, down); 1 byte when experts are resident
     hc: cu::HcScratch,
     tap: DeviceBuffer<f32>,
+    /// E050: [max, index bits, isnan(x[0])] of this card's vocabulary shard
+    am: DeviceBuffer<f32>,
     logits: Option<DeviceBuffer<f32>>,
     qx: Qx,
     emb: DeviceBuffer<f32>, // PLE n-gram embedding [16 x 128]
@@ -312,6 +330,7 @@ impl Scratch {
             stage: [sb(stage[0])?, sb(stage[1])?, sb(stage[2])?],
             hc: cu::HcScratch::new().map_err(e)?,
             tap: nb(D)?,
+            am: nb(4)?,
             logits: match logits {
                 Some(n) => Some(nb(n)?),
                 None => None,
@@ -455,6 +474,7 @@ impl<'a> Engine<'a> {
             }
             bytes += match &layer.mixer {
                 Mixer::Gdn { qkv, z, beta, alpha, out, .. } => qkv.bytes() + z.bytes() + beta.bytes() + alpha.bytes() + out.bytes(),
+                Mixer::GdnPacked { .. } => unreachable!("H2 only"),
                 Mixer::Attn { q, k, v, out, .. } => q.bytes() + k.bytes() + v.bytes() + out.bytes(),
             };
             bytes += layer.router.bytes() + layer.sh_inp.bytes() + layer.sh_gate.bytes() + layer.sh_up.bytes() + layer.sh_down.bytes();
@@ -495,6 +515,7 @@ impl<'a> Engine<'a> {
             layers.push(LayerState {
                 mix: match l.mixer {
                     Mixer::Gdn { .. } => MixState::Gdn(cu::GdnDevState::new().map_err(e)?),
+                    Mixer::GdnPacked { .. } => unreachable!("H2 only"),
                     Mixer::Attn { .. } => MixState::Attn(cu::AttnDevState::new().map_err(e)?),
                 },
                 ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
@@ -516,7 +537,7 @@ impl<'a> Engine<'a> {
     }
 
     fn gr(g: &Gr, sc: &mut Scratch) -> R<()> {
-        cu::hc_gated_residual(&sc.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut sc.hc, &mut sc.x, 1, EPS).map_err(e)
+        cu::hc_gated_residual_p(&sc.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut sc.hc, &mut sc.x, 1, EPS, g.planes).map_err(e)
     }
 
     fn moe(&self, l: &Layer, sc: &mut Scratch) -> R<Vec<(usize, f32)>> {
@@ -722,6 +743,23 @@ impl<'a> AnyEngine<'a> {
         match (self, st) {
             (AnyEngine::Layers(en), AnyState::Layers(s)) => en.forward(s, token),
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward(s, token),
+            _ => Err("engine / state mismatch".into()),
+        }
+    }
+    /// Advance the state by one token without computing its logits where the engine supports it (H2, E047);
+    /// the layer-split engine computes and drops them.
+    /// One token, returning the greedy next token chosen on the device (H2 with `WM_GPU_ARGMAX=1`, E050);
+    /// otherwise the logits are downloaded and scanned on the host.
+    pub fn forward_greedy(&self, st: &mut AnyState, token: u32) -> R<u32> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) if en.gpu_argmax => en.forward_greedy(s, token),
+            (en, st) => Ok(wm_core::oracle::argmax(&en.forward(st, token)?.logits) as u32),
+        }
+    }
+    pub fn advance(&self, st: &mut AnyState, token: u32) -> R<()> {
+        match (self, st) {
+            (AnyEngine::Layers(en), AnyState::Layers(s)) => en.forward(s, token).map(|_| ()),
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_opt(s, token, false).map(|_| ()),
             _ => Err("engine / state mismatch".into()),
         }
     }

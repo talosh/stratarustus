@@ -41,6 +41,7 @@ ap.add_argument("--arm", action="append", required=True, help="NAME[:ENV=v,ENV=v
 ap.add_argument("--pairs", type=int, default=4)
 ap.add_argument("--max-new", type=int, default=128)
 ap.add_argument("--tokens", default=",".join(map(str, PROMPT)))
+ap.add_argument("--tokens-file", type=Path, help="prompt ids file (overrides --tokens)")
 ap.add_argument("--common-env", default="WM_Q8_PLANES=1,WM_GRAPH=1", help="env applied to every arm before its own")
 ap.add_argument("--allow-id-mismatch", action="store_true", help="arms may emit different ids (non-bit-identical trial)")
 args = ap.parse_args()
@@ -54,7 +55,8 @@ for p in range(args.pairs):
     order += [0, 1] if p % 2 == 0 else [1, 0]
 if len(arms) > 2:
     order = [i for p in range(args.pairs) for i in (range(len(arms)) if p % 2 == 0 else reversed(range(len(arms))))]
-cmd = ["generate", "--gpus", "0,1", "--tp", "--tokens", args.tokens, "--max-new", str(args.max_new)]
+prompt_arg = ["--tokens-file", str(args.tokens_file)] if args.tokens_file else ["--tokens", args.tokens]
+cmd = ["generate", "--gpus", "0,1", "--tp"] + prompt_arg + ["--max-new", str(args.max_new)]
 files = [str(args.model_dir / m) for m in MODELS]
 config = dict(command=cmd + MODELS, common_env=common, order=order, pairs=args.pairs,
               arms=[dict(a, binary_sha256=hashlib.sha256(Path(a["binary"]).read_bytes()).hexdigest()) for a in arms],
@@ -86,12 +88,13 @@ with (run / "results.jsonl").open("x") as out:
         h = hashlib.sha256(proc.stdout).hexdigest()
         if ids_by_arm.setdefault(arm["name"], h) != h:
             raise SystemExit(f"sample {i}: {arm['name']} ids changed between samples")
-        d = t["decode_forward_ms"]
+        d = t["decode_forward_ms"] or [float("nan")] * 2
         r = dict(sample=i, arm=arm["name"], first_forward_ms=t["prompt_forward_ms"][0], first_decode_ms=d[0], median_ms=statistics.median(d[1:]),
-                 p10_ms=q(d[1:], 0.1), p90_ms=q(d[1:], 0.9), emitted_tps=t["max_new"] / t["decode_wall_s"],
+                 p10_ms=q(d[1:], 0.1), p90_ms=q(d[1:], 0.9),
+                 emitted_tps=t["max_new"] / t["decode_wall_s"] if t["max_new"] else float("nan"),
                  ttft_ms=t["ttft_ms"], prompt_ms=sum(t["prompt_forward_ms"]),
                  enqueue_ms=statistics.median(t["enqueue_ms"]) if t["enqueue_ms"] else None,
-                 argmax_ms=statistics.median(t["argmax_ms"]), ids_sha256=h)
+                 argmax_ms=statistics.median(t["argmax_ms"]) if t["argmax_ms"] else float("nan"), ids_sha256=h)
         print(json.dumps(r), file=out, flush=True)
         print(f"{i:2} {arm['name']:>10}: median {r['median_ms']:.3f} ms  p90 {r['p90_ms']:.3f}  first {r['first_decode_ms']:.1f}  "
               f"capture {r['first_forward_ms']:.0f}  emitted {r['emitted_tps']:.2f} t/s  ttft {r['ttft_ms']:.1f} ms  ids {h[:8]}", flush=True)
@@ -104,14 +107,15 @@ summary = dict(ids=ids_by_arm, arms={})
 for arm in arms:
     rs = [r for r in results if r["arm"] == arm["name"]]
     summary["arms"][arm["name"]] = {k: statistics.median(r[k] for r in rs)
-                                    for k in ("median_ms", "p90_ms", "first_forward_ms", "first_decode_ms", "emitted_tps", "ttft_ms", "argmax_ms")}
+                                    for k in ("median_ms", "p90_ms", "first_forward_ms", "first_decode_ms", "emitted_tps", "ttft_ms", "prompt_ms", "argmax_ms")}
 if len(arms) >= 2:
     for cand in arms[1:]:
         b = [r for r in results if r["arm"] == arms[0]["name"]]
         c = [r for r in results if r["arm"] == cand["name"]]
         diffs = [y["median_ms"] - x["median_ms"] for x, y in zip(b, c)]
+        tdiffs = [y["ttft_ms"] - x["ttft_ms"] for x, y in zip(b, c)]
         wdiffs = [y["emitted_tps"] - x["emitted_tps"] for x, y in zip(b, c)]
-        summary[f"{cand['name']}_minus_{arms[0]['name']}"] = dict(median_ms_pairs=diffs, emitted_tps_pairs=wdiffs,
+        summary[f"{cand['name']}_minus_{arms[0]['name']}"] = dict(median_ms_pairs=diffs, emitted_tps_pairs=wdiffs, ttft_ms_pairs=tdiffs,
                                                                   all_pairs_faster=all(x < 0 for x in diffs))
 (run / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 print(json.dumps(summary, indent=2))

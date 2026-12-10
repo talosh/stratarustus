@@ -28,7 +28,8 @@ __global__ void quantize_x_k(const float* __restrict__ x, int8_t* __restrict__ x
 // own each block, preserving the DP4A groupings and floating-point reduction order.
 template <int T, bool Planes = false, int RowsPerCTA = WARPS, bool SwiGLU = false>
 __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
-                                   float* __restrict__ y, int rows, int k, const uint8_t* __restrict__ gate = nullptr) {
+                                   float* __restrict__ y, int rows, int k, const uint8_t* __restrict__ gate = nullptr,
+                                   float* __restrict__ y2 = nullptr) {
     static_assert(!SwiGLU || (T == 1 && Planes));
     const int row = blockIdx.x * RowsPerCTA + threadIdx.y;
     if (row >= rows) return;
@@ -78,6 +79,7 @@ __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* 
             if (lane == 0) y[row] = gate_acc * (1.f / (1.f + __expf(-gate_acc))) * v;
         } else if (lane == 0) {
             y[(size_t) t * rows + row] = v;
+            if (y2 != nullptr) y2[(size_t) t * rows + row] = v;   // E051: second copy (e.g. a mapped exchange slot)
         }
     }
 }
@@ -111,5 +113,11 @@ extern "C" int wm_q8_0_matvec_dp4a(const void* w, const int8_t* xq, const float*
         case 3: q8_0_matvec_dp4a_k<3><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k); break;
         case 4: q8_0_matvec_dp4a_k<4><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k); break;
     }
+    return (int) cudaGetLastError();
+}
+
+// E051: planar T=1 matvec writing y and an identical copy y2 (the next all-reduce slot in mapped host memory).
+extern "C" int wm_q8_planes_matvec2(const uint8_t* w, const int8_t* xq, const float* xd, float* y, float* y2, int rows, int k, void* stream) {
+    q8_0_matvec_dp4a_k<1, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2);
     return (int) cudaGetLastError();
 }

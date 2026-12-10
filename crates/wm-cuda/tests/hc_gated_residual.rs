@@ -211,3 +211,83 @@ fn gated_residual_real_weights() {
         }
     }
 }
+
+/// E048: planar W_down / W_up give the same bits as the native layout (partials, rstd, inj, x) on real weights,
+/// T = 1..4, with and without inject; then cold timing rotating through every layer's attn and ffn GatedResidual
+/// (80 distinct weight sets, 352 MB: no L2 reuse), interleaved native / planar.
+#[test]
+fn gated_residual_planes_bit_identical_and_cold_time() {
+    let Some(dev) = gpu_tests_enabled() else {
+        return;
+    };
+    let Ok(path) = std::env::var("WM_GGUF") else {
+        eprintln!("skipped: set WM_GGUF=<qwen4 trunk gguf>");
+        return;
+    };
+    set_device(dev).unwrap();
+    let g = wm_core::gguf::GgufFile::open(&path).unwrap();
+    let f32s = |b: &[u8]| -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+    let get = |n: &str| g.tensor_data(g.tensor(n).unwrap_or_else(|| panic!("missing {n}")));
+    let bits = |v: Vec<f32>| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    struct W {
+        n: DeviceBuffer<f32>,
+        d: DeviceBuffer<u8>,
+        u: DeviceBuffer<u8>,
+        dp: DeviceBuffer<u8>,
+        up: DeviceBuffer<u8>,
+        i: Option<DeviceBuffer<u8>>,
+    }
+    let mut ws = vec![];
+    let mut names: Vec<String> = (0..40).flat_map(|l| [format!("blk.{l}.hc_attn"), format!("blk.{l}.hc_ffn")]).collect();
+    names.push("output_hc".into());
+    for pre in &names {
+        let (down, up) = (get(&format!("{pre}_down.weight")), get(&format!("{pre}_up.weight")));
+        ws.push(W {
+            n: DeviceBuffer::from_slice(&f32s(get(&format!("{pre}_norm.weight")))).unwrap(),
+            d: DeviceBuffer::from_slice(down).unwrap(),
+            u: DeviceBuffer::from_slice(up).unwrap(),
+            dp: DeviceBuffer::from_slice(&q8_planes_pack(down)).unwrap(),
+            up: DeviceBuffer::from_slice(&q8_planes_pack(up)).unwrap(),
+            i: g.tensor(&format!("{pre}_inject.weight")).map(|t| DeviceBuffer::from_slice(g.tensor_data(t)).unwrap()),
+        });
+    }
+    let mut seed = 9u64;
+    let (mut s0, mut s1) = (HcScratch::new().unwrap(), HcScratch::new().unwrap());
+    for (wi, w) in ws.iter().enumerate().filter(|(i, _)| [0usize, 1, 41, 79, 80].contains(i)) {
+        for t in 1..=4 {
+            let h: Vec<f32> = (0..t * hc::H).map(|i| rng(&mut seed) * (1.0 + ((i / hc::D) % 4) as f32)).collect();
+            let dh = DeviceBuffer::from_slice(&h).unwrap();
+            let (mut x0, mut x1) = (DeviceBuffer::<f32>::new(t * hc::D).unwrap(), DeviceBuffer::<f32>::new(t * hc::D).unwrap());
+            hc_gated_residual_p(&dh, &w.n, &w.d, &w.u, w.i.as_ref(), &mut s0, &mut x0, t, 1e-6, false).unwrap();
+            hc_gated_residual_p(&dh, &w.n, &w.dp, &w.up, w.i.as_ref(), &mut s1, &mut x1, t, 1e-6, true).unwrap();
+            let what = format!("{} T={t}", names[wi]);
+            // only the regions written for t rows (scratch is sized for T = 4 and not zeroed)
+            let used = |b: &DeviceBuffer<f32>, n: usize| bits(b.to_vec().unwrap()[..n].to_vec());
+            assert_eq!(used(&s0.pre, 4 * t * 256), used(&s1.pre, 4 * t * 256), "{what}: down partials");
+            assert_eq!(used(&s0.rstd, t * 4), used(&s1.rstd, t * 4), "{what}: rstd");
+            assert_eq!(bits(x0.to_vec().unwrap()), bits(x1.to_vec().unwrap()), "{what}: x");
+            if w.i.is_some() {
+                assert_eq!(used(&s0.inj_p, 4 * t * 4), used(&s1.inj_p, 4 * t * 4), "{what}: inj partials");
+                assert_eq!(used(&s0.inj, t * 4), used(&s1.inj, t * 4), "{what}: inj");
+            }
+        }
+    }
+    eprintln!("bit-identical: 5 weight sets x T = 1..4");
+    let h: Vec<f32> = (0..hc::H).map(|i| rng(&mut seed) * (1.0 + ((i / hc::D) % 4) as f32)).collect();
+    let dh = DeviceBuffer::from_slice(&h).unwrap();
+    let mut dx = DeviceBuffer::<f32>::new(hc::D).unwrap();
+    let lw = &ws[..80];
+    for pair in 0..4 {
+        for planes in [pair % 2 == 1, pair % 2 == 0] {
+            let mut k = 0usize;
+            let ms = time_ms(80 * 5, || {
+                let w = &lw[k % 80];
+                k += 1;
+                let (d, u) = if planes { (&w.dp, &w.up) } else { (&w.d, &w.u) };
+                hc_gated_residual_p(&dh, &w.n, d, u, w.i.as_ref(), &mut s0, &mut dx, 1, 1e-6, planes)
+            })
+            .unwrap();
+            eprintln!("pair {pair} planes={planes}: {:.2} us per GatedResidual (cold, T=1)", ms * 1e3);
+        }
+    }
+}

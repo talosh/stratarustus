@@ -34,6 +34,10 @@ pub struct TpEngine<'a> {
     pub resident: [usize; 2],
     /// Collect per-layer taps and routing (device-to-host copies per layer; off for speed runs).
     pub taps: bool,
+    /// E050 (`WM_GPU_ARGMAX=1`): the head graph ends with a per-card argmax; `forward_greedy` reads 12 bytes per card.
+    pub gpu_argmax: bool,
+    /// E051 (`WM_AR_DIRECT=1`): mixer output projections write straight into the mapped exchange slot.
+    pub ar_direct: bool,
 }
 
 pub struct TpState {
@@ -44,6 +48,8 @@ pub struct TpState {
     pub pos: usize,
     /// The whole-token graph (`WM_GRAPH=1`, taps off), captured on the first token.
     graph: Option<cu::Graph>,
+    /// The same token without the final GatedResidual and vocabulary head (prompt positions whose logits are unused).
+    graph_nohead: Option<cu::Graph>,
     use_graph: bool,
     /// Host time to enqueue the last token (up to the logits download), µs: diagnostic for launch-bound decode.
     pub enqueue_us: f64,
@@ -63,6 +69,7 @@ impl<'a> TpEngine<'a> {
         let pack_q8 = std::env::var("WM_Q8_PLANES").as_deref() == Ok("1");
         let merge_router = std::env::var("WM_MERGE_ROUTER").as_deref() != Ok("0");
         let pad_q6 = std::env::var("WM_Q6_PAD").as_deref() != Ok("0"); // E041, default since E044
+        let pack_gdn = pack_q8 && std::env::var("WM_GDN_PACK").as_deref() == Ok("1"); // E049
         let proj = |name: &str, rs: Option<&[Range<usize>]>, cs: Option<&[Range<usize>]>| -> R<DevMat> {
             let (bb, ty, k, rows) = tensor(files, name)?;
             let (v, r2, k2) = shard_bytes(bb, ty, k, rows, rs, cs);
@@ -86,18 +93,39 @@ impl<'a> TpEngine<'a> {
                     let qkv: Vec<Range<usize>> = vec![r(1024 * c, 1024), r(2048 + 1024 * c, 1024), r(4096 + 1024 * c, 1024), r(6144 + 1024 * c, 1024)];
                     let vrows: Vec<Range<usize>> = vec![r(1024 * c, 1024), r(2048 + 1024 * c, 1024)];
                     let vheads: Vec<Range<usize>> = vec![r(8 * c, 8), r(16 + 8 * c, 8)];
+                    let w = cu::GdnWeights {
+                        conv_w: into_f32(DevMat::shard(files, &b("ssm_conv1d.weight"), Some(&qkv), None)?, "conv")?,
+                        a: into_f32(DevMat::shard(files, &b("ssm_a"), None, Some(&vheads))?, "ssm_a")?,
+                        dt_bias: into_f32(DevMat::shard(files, &b("ssm_dt.bias"), None, Some(&vheads))?, "dt")?,
+                        norm: dev_f32(files, &b("ssm_norm.weight"))?,
+                    };
+                    let parts = [("attn_qkv.weight", &qkv), ("attn_gate.weight", &vrows), ("ssm_beta.weight", &vheads), ("ssm_alpha.weight", &vheads)];
+                    let all_q8 = parts.iter().all(|(n, _)| tensor(files, &b(n)).map(|t| t.1 == dequant::Q8_0 && t.2 == D).unwrap_or(false));
+                    if pack_gdn && all_q8 {
+                        // E049: the four row shards stacked into one planar matrix (one launch, same per-row bits)
+                        let (mut blocks, mut rows) = (vec![], [0usize; 4]);
+                        for (i, (n, rs)) in parts.iter().enumerate() {
+                            let (bb, ty, k, nrows) = tensor(files, &b(n))?;
+                            let (v, r2, _) = shard_bytes(bb, ty, k, nrows, Some(rs), None);
+                            blocks.extend_from_slice(&v);
+                            rows[i] = r2;
+                        }
+                        let total = rows.iter().sum();
+                        Mixer::GdnPacked {
+                            proj: DevMat::Q8Planes(cu::Q8Planes::from_gguf(&blocks).map_err(e)?, total, D),
+                            rows,
+                            w,
+                            out: proj(&b("ssm_out.weight"), None, Some(&vrows))?,
+                        }
+                    } else {
                     Mixer::Gdn {
                         qkv: proj(&b("attn_qkv.weight"), Some(&qkv), None)?,
                         z: proj(&b("attn_gate.weight"), Some(&vrows), None)?,
                         beta: proj(&b("ssm_beta.weight"), Some(&vheads), None)?,
                         alpha: proj(&b("ssm_alpha.weight"), Some(&vheads), None)?,
-                        w: cu::GdnWeights {
-                            conv_w: into_f32(DevMat::shard(files, &b("ssm_conv1d.weight"), Some(&qkv), None)?, "conv")?,
-                            a: into_f32(DevMat::shard(files, &b("ssm_a"), None, Some(&vheads))?, "ssm_a")?,
-                            dt_bias: into_f32(DevMat::shard(files, &b("ssm_dt.bias"), None, Some(&vheads))?, "dt")?,
-                            norm: dev_f32(files, &b("ssm_norm.weight"))?,
-                        },
+                        w,
                         out: proj(&b("ssm_out.weight"), None, Some(&vrows))?,
+                    }
                     }
                 } else {
                     // q heads 8c..8c+7 ([q | gate] 512 rows each), kv head c
@@ -176,6 +204,7 @@ impl<'a> TpEngine<'a> {
                 let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len();
                 bytes += match &layer.mixer {
                     Mixer::Gdn { qkv, z, beta, alpha, out, .. } => mat_bytes(qkv) + mat_bytes(z) + mat_bytes(beta) + mat_bytes(alpha) + mat_bytes(out),
+                    Mixer::GdnPacked { proj, out, .. } => mat_bytes(proj) + mat_bytes(out),
                     Mixer::Attn { q, k, v, out, .. } => mat_bytes(q) + mat_bytes(k) + mat_bytes(v) + mat_bytes(out),
                 };
                 bytes += [&layer.router, &layer.sh_inp, &layer.sh_gate, &layer.sh_up, &layer.sh_down].iter().map(|m| m.bytes()).sum::<usize>();
@@ -218,6 +247,11 @@ impl<'a> TpEngine<'a> {
             rope_base,
             resident,
             taps: true,
+            gpu_argmax: std::env::var("WM_GPU_ARGMAX").as_deref() == Ok("1"),
+            // E051: needs mapped exchanges and planar output projections
+            ar_direct: std::env::var("WM_AR_DIRECT").as_deref() == Ok("1")
+                && std::env::var("WM_AR_MAPPED").as_deref() != Ok("0")
+                && std::env::var("WM_Q8_PLANES").as_deref() == Ok("1"),
             reference,
         })
     }
@@ -234,7 +268,7 @@ impl<'a> TpEngine<'a> {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 st.push(LayerState {
                     mix: match l.mixer {
-                        Mixer::Gdn { .. } => MixState::Gdn(cu::GdnDevState::with_heads(8, 16).map_err(e)?),
+                        Mixer::Gdn { .. } | Mixer::GdnPacked { .. } => MixState::Gdn(cu::GdnDevState::with_heads(8, 16).map_err(e)?),
                         Mixer::Attn { .. } => MixState::Attn(cu::AttnDevState::with_heads(8, 1).map_err(e)?),
                     },
                     ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
@@ -252,10 +286,18 @@ impl<'a> TpEngine<'a> {
         }
         let ar = cu::Allreduce2::new(self.devs, D).map_err(e)?;
 
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, enqueue_us: 0.0, graph: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, enqueue_us: 0.0, graph: None, graph_nohead: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
     }
 
-    fn mixer(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch) -> R<()> {
+    /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).
+    fn mixer(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, slot: Option<*mut f32>) -> R<()> {
+        let outp = |out: &DevMat, x: &DeviceBuffer<f32>, qx: &Qx, y: &mut DeviceBuffer<f32>| -> R<()> {
+            match (slot, out) {
+                (Some(p), DevMat::Q8Planes(w, r, k)) => w.matvec2(&qx.q, &qx.d, y, p, *r, *k).map_err(e),
+                (Some(_), _) => Err("E051 needs planar output projections".into()),
+                (None, _) => out.mvq(x, qx, y),
+            }
+        };
         match (&l.mixer, &mut ls.mix) {
             (Mixer::Gdn { qkv, z, beta, alpha, w, out }, MixState::Gdn(gs)) => {
                 sc.qx.set(&sc.x, D)?;
@@ -265,7 +307,17 @@ impl<'a> TpEngine<'a> {
                 alpha.mvq(&sc.x, &sc.qx, &mut sc.v)?;
                 cu::gdn_step(w, gs, &sc.big, &sc.mid, &sc.k, &sc.v, &mut sc.core, EPS).map_err(e)?;
                 sc.qx.set(&sc.core, out.k())?;
-                out.mvq(&sc.core, &sc.qx, &mut sc.o)
+                outp(out, &sc.core, &sc.qx, &mut sc.o)
+            }
+            (Mixer::GdnPacked { proj, rows, w, out }, MixState::Gdn(gs)) => {
+                sc.qx.set(&sc.x, D)?;
+                proj.mvq(&sc.x, &sc.qx, &mut sc.big)?;
+                let [r0, r1, r2, r3] = *rows;
+                let (raw, z) = (sc.big.slice(0, r0), sc.big.slice(r0, r1));
+                let (bt, al) = (sc.big.slice(r0 + r1, r2), sc.big.slice(r0 + r1 + r2, r3));
+                cu::gdn_step(w, gs, &raw, &z, &bt, &al, &mut sc.core, EPS).map_err(e)?;
+                sc.qx.set(&sc.core, out.k())?;
+                outp(out, &sc.core, &sc.qx, &mut sc.o)
             }
             (Mixer::Attn { q, k, v, q_norm, k_norm, out }, MixState::Attn(ast)) => {
                 sc.qx.set(&sc.x, D)?;
@@ -274,7 +326,7 @@ impl<'a> TpEngine<'a> {
                 v.mvq(&sc.x, &sc.qx, &mut sc.v)?;
                 cu::attn_decode_at(&sc.big, &sc.k, &sc.v, q_norm, k_norm, ast, &mut sc.mid, &sc.pos, self.rope_dims, self.rope_base, EPS).map_err(e)?;
                 sc.qx.set(&sc.mid, out.k())?;
-                out.mvq(&sc.mid, &sc.qx, &mut sc.o)
+                outp(out, &sc.mid, &sc.qx, &mut sc.o)
             }
             _ => unreachable!(),
         }
@@ -323,7 +375,7 @@ impl<'a> TpEngine<'a> {
         let env = |k: &str| std::env::var(k).unwrap_or_default();
         let l = &self.layers[0][0];
         format!(
-            "planes={} q6_pad={} router_merged={} route_kernel={} exchange={} graph={} streams={}",
+            "planes={} q6_pad={} router_merged={} route_kernel={} exchange={} graph={} streams={} gdn_packed={} gr_planes={} gpu_argmax={} ar_direct={}",
             env("WM_Q8_PLANES") == "1",
             l.padded,
             l.router.rows() == self.reference.n_expert() + 1,
@@ -331,21 +383,75 @@ impl<'a> TpEngine<'a> {
             if env("WM_AR_MAPPED") == "0" { "copy" } else { "mapped" },
             env("WM_GRAPH") == "1" && !self.taps,
             if env("WM_LEGACY_STREAM") == "1" { "legacy" } else { "per-device" },
+            self.layers.iter().any(|p| matches!(p[0].mixer, Mixer::GdnPacked { .. })),
+            l.attn_hc.planes,
+            self.gpu_argmax,
+            self.ar_direct,
         )
     }
 
     pub fn forward(&self, st: &mut TpState, token: u32) -> R<Step> {
+        self.forward_opt(st, token, true)
+    }
+
+    /// `head == false`: advance every layer's state (recurrent, KV, PLE, position) but skip the final GatedResidual,
+    /// the vocabulary head and the logits download; the returned logits are empty (E047).
+    /// E050: run the token and return the greedy next token from the per-card device argmax (12 bytes per card
+    /// downloaded instead of the logits). Same choice as `wm_core::oracle::argmax` on the full logits.
+    pub fn forward_greedy(&self, st: &mut TpState, token: u32) -> R<u32> {
+        assert!(self.gpu_argmax, "forward_greedy needs WM_GPU_ARGMAX=1 at load");
+        let t_enq = std::time::Instant::now();
+        self.launch(st, token, true)?;
+        st.enqueue_us = t_enq.elapsed().as_secs_f64() * 1e6;
+        let mut shards = vec![];
+        let mut off = 0;
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            cu::stream_synchronize().map_err(e)?;
+            let v = st.sc[c].am.to_vec().map_err(e)?;
+            shards.push(([v[0], v[1], v[2]], off));
+            off += self.head[c].rows();
+        }
+        st.pos += 1;
+        Ok(cu::argmax_combine(&shards) as u32)
+    }
+
+    /// prepare + graph launch (capturing on first use) or eager body, without waiting.
+    fn launch(&self, st: &mut TpState, token: u32, head: bool) -> R<()> {
+        self.prepare(st, token)?;
+        if st.use_graph {
+            if head && st.graph.is_none() {
+                st.graph = Some(self.capture(st, true)?);
+            }
+            if !head && st.graph_nohead.is_none() {
+                st.graph_nohead = Some(self.capture(st, false)?);
+            }
+            cu::set_device(self.devs[0]).map_err(e)?;
+            let g = if head { &st.graph } else { &st.graph_nohead };
+            g.as_ref().unwrap().launch().map_err(e)?;
+        } else {
+            let (mut t, mut r) = (vec![], vec![]);
+            self.body(st, &mut t, &mut r, head)?;
+        }
+        Ok(())
+    }
+
+    pub fn forward_opt(&self, st: &mut TpState, token: u32, head: bool) -> R<Step> {
         let t_enq = std::time::Instant::now();
         self.prepare(st, token)?;
         let (mut taps, mut routing) = (vec![], vec![]);
         if st.use_graph {
-            if st.graph.is_none() {
-                st.graph = Some(self.capture(st)?);
+            if head && st.graph.is_none() {
+                st.graph = Some(self.capture(st, true)?);
+            }
+            if !head && st.graph_nohead.is_none() {
+                st.graph_nohead = Some(self.capture(st, false)?);
             }
             cu::set_device(self.devs[0]).map_err(e)?;
-            st.graph.as_ref().unwrap().launch().map_err(e)?;
+            let g = if head { &st.graph } else { &st.graph_nohead };
+            g.as_ref().unwrap().launch().map_err(e)?;
         } else {
-            self.body(st, &mut taps, &mut routing)?;
+            self.body(st, &mut taps, &mut routing, head)?;
         }
         st.enqueue_us = t_enq.elapsed().as_secs_f64() * 1e6;
         cu::set_device(self.devs[0]).map_err(e)?;
@@ -354,7 +460,9 @@ impl<'a> TpEngine<'a> {
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
             cu::stream_synchronize().map_err(e)?;
-            logits.extend(st.sc[c].logits.as_ref().unwrap().to_vec().map_err(e)?);
+            if head {
+                logits.extend(st.sc[c].logits.as_ref().unwrap().to_vec().map_err(e)?);
+            }
         }
         st.pos += 1;
         Ok(Step { taps, logits, routing })
@@ -385,7 +493,7 @@ impl<'a> TpEngine<'a> {
     }
 
     /// Capture `body` once as a two-card graph (origin: card 0's stream; card 1 forked in and joined by events).
-    fn capture(&self, st: &mut TpState) -> R<cu::Graph> {
+    fn capture(&self, st: &mut TpState, head: bool) -> R<cu::Graph> {
         cu::set_device(self.devs[0]).map_err(e)?;
         let fork = cu::Event::new().map_err(e)?;
         cu::set_device(self.devs[1]).map_err(e)?;
@@ -396,18 +504,18 @@ impl<'a> TpEngine<'a> {
         cu::set_device(self.devs[1]).map_err(e)?;
         fork.wait().map_err(e)?;
         let (mut t, mut r) = (vec![], vec![]);
-        self.body(st, &mut t, &mut r)?;
+        self.body(st, &mut t, &mut r, head)?;
         cu::set_device(self.devs[1]).map_err(e)?;
         join.record().map_err(e)?;
         cu::set_device(self.devs[0]).map_err(e)?;
         join.wait().map_err(e)?;
         let g = cu::capture_end().map_err(e)?;
-        eprintln!("captured the token graph");
+        eprintln!("captured the token graph (head: {head})");
         Ok(g)
     }
 
     /// Every kernel and exchange of a token (no host copies unless taps are on).
-    fn body(&self, st: &mut TpState, taps: &mut Vec<Vec<f32>>, routing: &mut Vec<Vec<(usize, f32)>>) -> R<()> {
+    fn body(&self, st: &mut TpState, taps: &mut Vec<Vec<f32>>, routing: &mut Vec<Vec<(usize, f32)>>, head: bool) -> R<()> {
         for (li, pair) in self.layers.iter().enumerate() {
             for c in 0..2 {
                 cu::set_device(self.devs[c]).map_err(e)?;
@@ -418,11 +526,17 @@ impl<'a> TpEngine<'a> {
                     cu::ple_at(&p.w, ps, &sc.big, &sc.o, &mut sc.h, &sc.pos, EPS).map_err(e)?;
                 }
                 TpEngine::gr(&l.attn_hc, sc)?;
-                self.mixer(l, ls, sc)?;
+                // E051: the output projection also writes its partial into the next exchange slot
+                let slot = if self.ar_direct { Some(st.ar.next_slot(c, D)) } else { None };
+                self.mixer(l, ls, sc, slot)?;
             }
             {
                 let (a, b) = st.sc.split_at_mut(1);
-                st.ar.run(&mut a[0].o, &mut b[0].o, D).map_err(e)?;
+                if self.ar_direct {
+                    st.ar.run_staged(&mut a[0].o, &mut b[0].o, D).map_err(e)?;
+                } else {
+                    st.ar.run(&mut a[0].o, &mut b[0].o, D).map_err(e)?;
+                }
             }
             for c in 0..2 {
                 cu::set_device(self.devs[c]).map_err(e)?;
@@ -449,6 +563,9 @@ impl<'a> TpEngine<'a> {
                 routing.push(ids.iter().zip(&w).map(|(&i, &w)| (i as usize, w)).collect());
             }
         }
+        if !head {
+            return Ok(());
+        }
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
             let sc = &mut st.sc[c];
@@ -456,6 +573,9 @@ impl<'a> TpEngine<'a> {
             sc.qx.set(&sc.x, D)?;
             let lg = sc.logits.as_mut().unwrap();
             self.head[c].mvq(&sc.x, &sc.qx, lg)?;
+            if self.gpu_argmax {
+                cu::argmax_shard(lg, self.head[c].rows(), &mut sc.am).map_err(e)?;
+            }
         }
         Ok(())
     }

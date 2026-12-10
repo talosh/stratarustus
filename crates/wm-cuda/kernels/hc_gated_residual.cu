@@ -34,10 +34,18 @@ __device__ __forceinline__ void load_w8(const uint8_t* blk, int sub, int& w0, in
     w1 = (int) __ldg(q16 + 2) | ((int) __ldg(q16 + 3) << 16);
 }
 
+// E048: planes layout (E035): all 32-byte quant payloads first, then all fp16 scales. blk = absolute block index,
+// nblk = blocks in the whole matrix. One aligned 8-byte load instead of four 2-byte loads; same bytes, same lanes.
+__device__ __forceinline__ void load_w8p(const uint8_t* w, size_t blk, size_t nblk, int sub, int& w0, int& w1, float& dw) {
+    dw = __half2float(__ushort_as_half(__ldg((const unsigned short*) (w + nblk * QK) + blk)));
+    const int2 q = __ldg((const int2*) (w + blk * QK) + sub);
+    w0 = q.x;
+    w1 = q.y;
+}
 // Split-K by RMS group: CTA (rg, g) handles K-slice g (= group g, 2048 wide) of row group rg (8 W_down rows; rg == R / 8 is
 // the 4 W_inj rows). A slice is exactly one RMS group, so each CTA normalises only its own 2048 inputs. Partial sums go
 // to pre_p [HC][T][R] / inj_p [HC][T][HC]; gr_b adds the 4 partials (fixed order, deterministic).
-template <int T>
+template <int T, bool P = false>
 __global__ void __launch_bounds__(256) gr_a(const float* __restrict__ h, const float* __restrict__ nw, const uint8_t* __restrict__ wd,
                                             const uint8_t* __restrict__ wi, float* __restrict__ pre_p, float* __restrict__ inj_p,
                                             float* __restrict__ rstd, float eps) {
@@ -55,7 +63,13 @@ __global__ void __launch_bounds__(256) gr_a(const float* __restrict__ h, const f
     const int sub = lane & 3;
     int w0 = 0, w1 = 0;
     float dw = 0.f;
-    if (active) load_w8(wr + (size_t) (lane >> 2) * BB, sub, w0, w1, dw);
+    // planar W_down (P): absolute block of (row, slice g, b) is row * NB_H + g * NB_G + b; W_inj stays native
+    const bool planar = P && !is_inj;
+    const size_t pblk = (size_t) row * NB_H + (size_t) g * NB_G, pn = (size_t) R * NB_H;
+    if (active) {
+        if (planar) load_w8p(wd, pblk + (lane >> 2), pn, sub, w0, w1, dw);
+        else load_w8(wr + (size_t) (lane >> 2) * BB, sub, w0, w1, dw);
+    }
     // norm: thread owns 8 inputs: block tid / 4, part tid % 4
     const int off = g * D + tid * 8;
     const float4 nw0 = __ldg((const float4*) (nw + off)), nw1 = __ldg((const float4*) (nw + off + 4));
@@ -108,7 +122,10 @@ __global__ void __launch_bounds__(256) gr_a(const float* __restrict__ h, const f
     for (int b = lane >> 2; b < NB_G; b += 8) {
         int nw0_ = 0, nw1_ = 0;
         float ndw = 0.f;
-        if (b + 8 < NB_G) load_w8(wr + (size_t) (b + 8) * BB, sub, nw0_, nw1_, ndw);
+        if (b + 8 < NB_G) {
+            if (planar) load_w8p(wd, pblk + b + 8, pn, sub, nw0_, nw1_, ndw);
+            else load_w8(wr + (size_t) (b + 8) * BB, sub, nw0_, nw1_, ndw);
+        }
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const int2 xv = *(const int2*) &xq[t][b * QK + 8 * sub];
@@ -126,7 +143,7 @@ __global__ void __launch_bounds__(256) gr_a(const float* __restrict__ h, const f
     }
 }
 
-template <int T>
+template <int T, bool P = false>
 __global__ void __launch_bounds__(256) gr_b(const float* __restrict__ h, const float* __restrict__ nw, const float* __restrict__ rstd,
                                             const float* __restrict__ pre_p, const float* __restrict__ inj_p, float* __restrict__ inj,
                                             const uint8_t* __restrict__ wu, float* __restrict__ x) {
@@ -158,7 +175,8 @@ __global__ void __launch_bounds__(256) gr_b(const float* __restrict__ h, const f
         const int row = s * D + col;
         int w0, w1;
         float dw;
-        load_w8(wu + (size_t) row * NB_R * BB + (size_t) b * BB, sub, w0, w1, dw);
+        if constexpr (P) load_w8p(wu, (size_t) row * NB_R + b, (size_t) H * NB_R, sub, w0, w1, dw);
+        else load_w8(wu + (size_t) row * NB_R * BB + (size_t) b * BB, sub, w0, w1, dw);
         const float nwr = __ldg(nw + row);
 #pragma unroll
         for (int t = 0; t < T; ++t) {
@@ -178,29 +196,29 @@ __global__ void __launch_bounds__(256) gr_b(const float* __restrict__ h, const f
 // pre_p [4][T][256] and inj_p [4][T][4] are partial sums (scratch); inj [T][4] (skipped if w_inj == null), rstd [T][4],
 // x [T][2048]; all device pointers.
 extern "C" int wm_hc_gr_a(const float* h, const float* norm_w, const void* w_down, const void* w_inj, float* pre_p, float* inj_p,
-                          float* rstd, int t, float eps, void* stream) {
+                          float* rstd, int t, float eps, int planes, void* stream) {
     const dim3 grid(R / 8 + (w_inj != nullptr ? 1 : 0), HC);
     cudaStream_t s = (cudaStream_t) stream;
     const uint8_t *wd = (const uint8_t*) w_down, *wi = (const uint8_t*) w_inj;
     switch (t) {
-        case 1: gr_a<1><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
-        case 2: gr_a<2><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
-        case 3: gr_a<3><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
-        case 4: gr_a<4><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
+        case 1: planes ? gr_a<1, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps) : gr_a<1><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
+        case 2: planes ? gr_a<2, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps) : gr_a<2><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
+        case 3: planes ? gr_a<3, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps) : gr_a<3><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
+        case 4: planes ? gr_a<4, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps) : gr_a<4><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
         default: return 1;
     }
     return (int) cudaGetLastError();
 }
 
 extern "C" int wm_hc_gr_b(const float* h, const float* norm_w, const float* rstd, const float* pre_p, const float* inj_p, float* inj,
-                          const void* w_up, float* x, int t, void* stream) {
+                          const void* w_up, float* x, int t, int planes, void* stream) {
     cudaStream_t s = (cudaStream_t) stream;
     const uint8_t* wu = (const uint8_t*) w_up;
     switch (t) {
-        case 1: gr_b<1><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
-        case 2: gr_b<2><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
-        case 3: gr_b<3><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
-        case 4: gr_b<4><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
+        case 1: planes ? gr_b<1, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x) : gr_b<1><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
+        case 2: planes ? gr_b<2, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x) : gr_b<2><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
+        case 3: planes ? gr_b<3, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x) : gr_b<3><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
+        case 4: planes ? gr_b<4, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x) : gr_b<4><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
         default: return 1;
     }
     return (int) cudaGetLastError();

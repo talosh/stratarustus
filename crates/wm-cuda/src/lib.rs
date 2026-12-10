@@ -60,6 +60,9 @@ mod sys {
             w: *const u8, xq: *const i8, xd: *const f32, y: *mut f32,
             rows: c_int, k: c_int, stream: *mut c_void,
         ) -> c_int;
+        pub fn wm_q8_planes_matvec2(
+            w: *const u8, xq: *const i8, xd: *const f32, y: *mut f32, y2: *mut f32, rows: c_int, k: c_int, s: *mut c_void,
+        ) -> c_int;
         pub fn wm_q8_planes_swiglu(
             gate: *const u8, up: *const u8, xq: *const i8, xd: *const f32, a: *mut f32,
             rows: c_int, k: c_int, stream: *mut c_void,
@@ -74,6 +77,7 @@ mod sys {
             rstd: *mut f32,
             t: c_int,
             eps: f32,
+            planes: c_int,
             s: *mut c_void,
         ) -> c_int;
         pub fn wm_hc_gr_b(
@@ -86,6 +90,7 @@ mod sys {
             wu: *const c_void,
             x: *mut f32,
             t: c_int,
+            planes: c_int,
             s: *mut c_void,
         ) -> c_int;
         pub fn wm_moe_route(logits: *const f32, n_exp: c_int, k: c_int, ids: *mut i32, w: *mut f32, s: *mut c_void) -> c_int;
@@ -112,6 +117,7 @@ mod sys {
             gate: *const c_void, up: *const c_void, logits: *const f32, n_exp: c_int, k: c_int, ids: *mut i32, w: *mut f32,
             x: *const f32, a: *mut f32, ff: c_int, dim: c_int, s: *mut c_void,
         ) -> c_int;
+        pub fn wm_argmax_shard(x: *const f32, n: c_int, out: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_gated_add_at(y: *mut f32, x: *const f32, gl: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn wm_moe_down_q6k(
             down: *const c_void,
@@ -366,6 +372,26 @@ impl<T: Copy> DeviceBuffer<T> {
     }
 }
 
+/// A non-owning view of part of a `DeviceBuffer` (E049: one projection output read by several consumers).
+pub struct DeviceSlice<'a, T: Copy> {
+    b: std::mem::ManuallyDrop<DeviceBuffer<T>>,
+    _l: std::marker::PhantomData<&'a DeviceBuffer<T>>,
+}
+impl<T: Copy> std::ops::Deref for DeviceSlice<'_, T> {
+    type Target = DeviceBuffer<T>;
+    fn deref(&self) -> &DeviceBuffer<T> {
+        &self.b
+    }
+}
+impl<T: Copy> DeviceBuffer<T> {
+    /// Elements off..off + len as a read-only buffer (never freed through the view).
+    pub fn slice(&self, off: usize, len: usize) -> DeviceSlice<'_, T> {
+        assert!(off + len <= self.len, "slice {off}+{len} of {}", self.len);
+        let ptr = unsafe { (self.ptr as *mut T).add(off) } as *mut c_void;
+        DeviceSlice { b: std::mem::ManuallyDrop::new(DeviceBuffer { ptr, len, _t: std::marker::PhantomData }), _l: std::marker::PhantomData }
+    }
+}
+
 impl<T: Copy> Drop for DeviceBuffer<T> {
     fn drop(&mut self) {
         unsafe { sys::cudaFree(self.ptr) };
@@ -526,6 +552,31 @@ impl Allreduce2 {
     }
     pub fn devices(&self) -> [i32; 2] {
         self.devs
+    }
+    /// E051 (mapped mode): card c's host slot for the next `run_staged` call. A producer that writes its partial
+    /// there (as well as to its own buffer) replaces the staging copy; it must run on card c's stream right where
+    /// that copy would have run, so the two-slot ordering argument of `run` is unchanged.
+    pub fn next_slot(&self, c: usize, n: usize) -> *mut f32 {
+        assert!(self.mapped && n <= self.cap);
+        let off = (self.n_calls % 2) * self.cap;
+        unsafe { (self.host[c].ptr as *mut f32).add(off) }
+    }
+    /// `run` for partials already written to `next_slot(0)` / `next_slot(1)` by their producers (mapped mode only).
+    pub fn run_staged(&mut self, x0: &mut DeviceBuffer<f32>, x1: &mut DeviceBuffer<f32>, n: usize) -> Result<()> {
+        assert!(self.mapped && n <= self.cap && x0.len() >= n && x1.len() >= n);
+        let off = (self.n_calls % 2) * self.cap;
+        self.n_calls += 1;
+        let slot = |h: &PinnedHost<f32>| unsafe { (h.ptr as *mut f32).add(off) };
+        set_device(self.devs[0])?;
+        self.ready[0].record()?;
+        set_device(self.devs[1])?;
+        self.ready[1].record()?;
+        set_device(self.devs[0])?;
+        self.ready[1].wait()?;
+        ck(unsafe { sys::wm_axpy(x0.as_mut_ptr(), slot(&self.host[1]), 1.0, n as c_int, cur_stream()) })?;
+        set_device(self.devs[1])?;
+        self.ready[0].wait()?;
+        ck(unsafe { sys::wm_axpy(x1.as_mut_ptr(), slot(&self.host[0]), 1.0, n as c_int, cur_stream()) })
     }
     /// Enqueue; leaves the current device set to devs[1].
     pub fn run(&mut self, x0: &mut DeviceBuffer<f32>, x1: &mut DeviceBuffer<f32>, n: usize) -> Result<()> {
@@ -858,14 +909,7 @@ pub struct Q8Planes(DeviceBuffer<u8>);
 
 impl Q8Planes {
     pub fn from_gguf(blocks: &[u8]) -> Result<Self> {
-        assert_eq!(blocks.len() % 34, 0);
-        let mut packed = vec![0; blocks.len()];
-        let (quants, scales) = packed.split_at_mut(blocks.len() / 34 * 32);
-        for ((block, q), d) in blocks.chunks_exact(34).zip(quants.chunks_exact_mut(32)).zip(scales.chunks_exact_mut(2)) {
-            q.copy_from_slice(&block[2..]);
-            d.copy_from_slice(&block[..2]);
-        }
-        Ok(Self(DeviceBuffer::from_slice(&packed)?))
+        Ok(Self(DeviceBuffer::from_slice(&q8_planes_pack(blocks))?))
     }
 
     fn check_shape(&self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &DeviceBuffer<f32>, rows: usize, k: usize) {
@@ -878,6 +922,14 @@ impl Q8Planes {
         self.check_shape(xq, xd, y, rows, k);
         ck(unsafe {
             sys::wm_q8_planes_matvec(self.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, cur_stream())
+        })
+    }
+
+    /// `matvec` that also stores every output to `y2` (E051: an `Allreduce2::next_slot`); y2 must hold `rows` f32.
+    pub fn matvec2(&self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, y2: *mut f32, rows: usize, k: usize) -> Result<()> {
+        self.check_shape(xq, xd, y, rows, k);
+        ck(unsafe {
+            sys::wm_q8_planes_matvec2(self.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), y2, rows as c_int, k as c_int, cur_stream())
         })
     }
 
@@ -924,6 +976,35 @@ pub fn hc_gated_residual(
     t: usize,
     eps: f32,
 ) -> Result<()> {
+    hc_gated_residual_p(h, norm_w, w_down, w_up, w_inj, sc, x, t, eps, false)
+}
+
+/// Pack Q8_0 blocks into the planes layout (E035): all 32-byte quant payloads, then all fp16 scales. Same bytes.
+pub fn q8_planes_pack(blocks: &[u8]) -> Vec<u8> {
+    assert_eq!(blocks.len() % 34, 0);
+    let mut packed = vec![0; blocks.len()];
+    let (quants, scales) = packed.split_at_mut(blocks.len() / 34 * 32);
+    for ((block, q), d) in blocks.chunks_exact(34).zip(quants.chunks_exact_mut(32)).zip(scales.chunks_exact_mut(2)) {
+        q.copy_from_slice(&block[2..]);
+        d.copy_from_slice(&block[..2]);
+    }
+    packed
+}
+
+/// `hc_gated_residual` with W_down / W_up optionally in the planes layout (`q8_planes_pack`, E048); W_inj native.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_gated_residual_p(
+    h: &DeviceBuffer<f32>,
+    norm_w: &DeviceBuffer<f32>,
+    w_down: &DeviceBuffer<u8>,
+    w_up: &DeviceBuffer<u8>,
+    w_inj: Option<&DeviceBuffer<u8>>,
+    sc: &mut HcScratch,
+    x: &mut DeviceBuffer<f32>,
+    t: usize,
+    eps: f32,
+    planes: bool,
+) -> Result<()> {
     assert!(
         (1..=4).contains(&t) && h.len() >= t * 8192 && norm_w.len() >= 8192 && x.len() >= t * 2048
     );
@@ -942,6 +1023,7 @@ pub fn hc_gated_residual(
             sc.rstd.as_mut_ptr(),
             t as c_int,
             eps,
+            planes as c_int,
             cur_stream(),
         ))?;
         ck(sys::wm_hc_gr_b(
@@ -954,6 +1036,7 @@ pub fn hc_gated_residual(
             w_up.ptr,
             x.as_mut_ptr(),
             t as c_int,
+            planes as c_int,
             cur_stream(),
         ))
     }
@@ -1109,6 +1192,29 @@ pub fn moe_gate_up_route_q6k_p(
             cur_stream(),
         )
     })
+}
+/// E050: reduce x[..n] to [max value, lowest index of the max (i32 bits), isnan(x[0])] in `out` (3 floats).
+pub fn argmax_shard(x: &DeviceBuffer<f32>, n: usize, out: &mut DeviceBuffer<f32>) -> Result<()> {
+    assert!(x.len() >= n && n > 0 && out.len() >= 3);
+    ck(unsafe { sys::wm_argmax_shard(x.as_ptr(), n as c_int, out.as_mut_ptr(), cur_stream()) })
+}
+/// Combine `argmax_shard` results of consecutive shards (offsets ascending) into the index `wm_core::oracle::argmax`
+/// returns for the concatenation: NaN at element 0 -> 0; otherwise the first maximum, NaNs skipped.
+pub fn argmax_combine(shards: &[([f32; 3], usize)]) -> usize {
+    if shards.first().is_some_and(|(r, _)| r[2] != 0.0) {
+        return 0;
+    }
+    let mut best: Option<(f32, usize)> = None;
+    for (r, off) in shards {
+        let i = r[1].to_bits() as i32;
+        if i == i32::MAX {
+            continue; // shard without a non-NaN element
+        }
+        if best.is_none_or(|(bv, _)| r[0] > bv) {
+            best = Some((r[0], off + i as usize));
+        }
+    }
+    best.map_or(0, |b| b.1)
 }
 /// y += sigmoid(gl[off]) * x (the shared-expert gate logit stored inside another vector, e.g. the router output).
 pub fn gated_add_at(y: &mut DeviceBuffer<f32>, x: &DeviceBuffer<f32>, gl: &DeviceBuffer<f32>, off: usize, n: usize) -> Result<()> {

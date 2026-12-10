@@ -85,3 +85,47 @@ extern "C" int wm_copy_f32(float* dst, const float* src, int n, void* s) {
 extern "C" int wm_gated_add_at(float* y, const float* x, const float* gl, int n, void* s) {
     return wm_gated_add(y, x, gl, n, s);
 }
+
+// ---- E050: greedy selection on the device. One CTA reduces a vocabulary shard to (max value, lowest index of the
+// max, isnan(x[0])) with the semantics of wm_core::oracle::argmax: strict >, so the first maximum wins and NaNs
+// never win; a NaN at x[0] pins the CPU scan to 0 (reported in out[2], resolved on the host).
+namespace {
+__device__ __forceinline__ void am_better(float& bv, int& bi, float v, int i) {
+    if (v > bv || (v == bv && i < bi)) bv = v, bi = i;   // NaN v: both comparisons false
+}
+__global__ void __launch_bounds__(1024) argmax_shard_k(const float* __restrict__ x, int n, float* __restrict__ out) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int i = threadIdx.x; i < n; i += 1024) am_better(bv, bi, x[i], i);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        am_better(bv, bi, ov, oi);
+    }
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sv[warp] = bv, si[warp] = bi;
+    __syncthreads();
+    if (warp == 0) {
+        bv = sv[lane];
+        bi = si[lane];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            am_better(bv, bi, ov, oi);
+        }
+        if (lane == 0) {
+            out[0] = bv;
+            out[1] = __int_as_float(bi);   // 0x7fffffff: no non-NaN element
+            out[2] = isnan(x[0]) ? 1.f : 0.f;
+        }
+    }
+}
+}  // namespace
+extern "C" int wm_argmax_shard(const float* x, int n, float* out, void* s) {
+    argmax_shard_k<<<1, 1024, 0, (cudaStream_t) s>>>(x, n, out);
+    return (int) cudaGetLastError();
+}
