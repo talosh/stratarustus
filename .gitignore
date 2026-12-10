@@ -1,5 +1,6 @@
 # reference upstream checkout and its builds (reproduce with tools/upstream.sh sync|build)
 /upstream/
+/upstream
 # rust
 /target/
 # never commit weights, dumps or large run artefacts

@@ -32,6 +32,15 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - `trainctl` runs training jobs. It evicts the LLM when it needs VRAM.
 - Benchmarks need both cards free: production off. Only do that with the owner's OK for the session (STATUS.md records whether you have it).
 
+## API server (A2)
+
+- Upstream `serve/server.py` from the pinned clone drives `strata-wm --serve` on 127.0.0.1:8097. Usage: `tools/serve.sh start|stop|status|run CMD`, with `--mock` for no GPU.
+- Host settings come from `$STRATA_WM_SERVE_DIR/serve.env`, outside Git (template: `config/serve/serve.env.template`). The run config is rendered from `config/serve/strata-wm-q6.json.template`.
+- The server holds the GPU lock from start to stop. Never leave it running idle.
+- Smoke: `bench/serve/api_smoke.sh`. Speed: `tools/serve.sh run python3 bench/serve/api_bench.py --out bench/runs/<id>`.
+- Engine log: one `[serve] GEN ... -> resume|fresh` line per request. `WM_SERVE_TRACE=ids` adds each request's ids.
+- Status and open questions: `docs/mvp/API_STATUS.md`.
+
 ## Rust decode kernel benchmarks
 
 - Set `WM_Q8_PLANES=1` on `strata-wm generate` or GPU `ref-forward` to use E035. The flag is read once at model load. The on-disk weights and their quantisation stay the same.
@@ -39,6 +48,7 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 
 ## Engine switches (all read once at load)
 
+- Q6 two-card prefill uses up to 256 rows per chunk when the model layout supports it. `WM_PREFILL=window` selects E066. `WM_ACT=f32|x2|x3` and nonplanar layouts use windows to preserve their arithmetic and layout. Larger `WM_PREFILL_CHUNK` values are experimental.
 - `WM_WIN_PREFILL=0` reverts E066 (prompt fed as windows without the head, bitwise; TTFT −44–47%); `WM_PREFILL_T=n` (1..8, default 8, E067) sets the rows per prefill window.
 - `WM_PLE_T=0` reverts E068 (batched PLE projections in windows); `WM_ATTN_ROWS=0` reverts E070 (window attention in one launch per layer).
 - `WM_ATTN_SCORE8=0` reverts E071 (attention scores by a shared-K kernel; −7% decode at 2k context).
