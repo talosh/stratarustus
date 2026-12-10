@@ -1,20 +1,12 @@
 # STATUS — 2026-12-10
 
-## Q6 MVP checkpoint
+## Q6 MVP handover
 
-- The [Q6 dual-P5000 trial handoff](docs/mvp/Q6_P5000_TRIALS.md) records the 18/18 live API checks and 72 matching greedy IDs, the A4-4 reproduction command, and the next expert, GDN and MTP experiments. Consult the active run `a4-q6-ctx2016-20261210` before repeating A4-4.
-- The saved continuation history through `0b3a2a4` is integrated into main. It includes bounded
-  256-row prefill, scratch reuse, the compatibility API launcher, and the strengthened ISA audit.
-- This session's preflight sees both P5000s idle and production off. The live compatibility API
-  and near-capacity prefill validation are tracked as A2-LIVE and A4-4 in [EXPERIMENTS.md](EXPERIMENTS.md).
-- The Westmere release build and workspace suite passed. The release ISA audit found zero VEX/EVEX
-  instructions. Direct generation rejects empty and over-capacity inputs before model loading.
-  The A/B harness records resolved prefill/speculation settings and can sample per-card peak VRAM.
-- Archived Q6 logits on 202 matched positions reproduced E088–E089 against the scalar reference.
-  Mean KL was 5.18e-3 with planar INT8, 4.17e-3 with exact dense activations, and 4.37e-13 with exact
-  dense and GatedResidual activations. The exact path matched all top-1 and top-five choices.
-- Q8 budgeting and repeatable scalar fixtures are recorded in [Q8_TP_BUDGET.md](docs/Q8_TP_BUDGET.md).
-  The current build priority is Q6 [MVP Phase A](docs/MVP_PLAN.md#phase-a-mvp).
+- **A2 passed live.** On two P5000s at 2,048 context with MTP, the compatibility API passed 18/18 HTTP checks and matched all 72 direct greedy IDs. Staging shut down after the test. See [A2-LIVE](bench/runs/a2-q6-live-20261210/summary.json) and commit `b506a15`.
+- **A4-4 is finishing.** Seven of eight interleaved samples are on disk under `bench/runs/a4-q6-ctx2016-20261210/`. All seven emitted the same 32 IDs. The last window control is the only GPU work this session has left running. Check `summary.json` and the ledger before running another GPU job.
+- Added the fresh-state prefix logit probe for A4-5. A4-5 logit comparisons and A4-6 512-row fit are queued in the ledger for the next session. Follow [the Q6 continuation commands](HANDOVER.md#q6-mvp-continuation).
+- The saved continuation through `0b3a2a4` is integrated into main. The prior Westmere release build and workspace suite passed with zero VEX/EVEX instructions. Archived exact dense and GatedResidual logits reproduced mean KL 4.37e-13 over 202 matched inputs, versus 5.18e-3 for planar INT8.
+- A3 context work is at `origin/mvp-ctx` (`193c307`). Runtime integration and long-context validation remain open. The current release serves at 2K.
 
 **Native Rust API.** The separate checkout at /tmp/stratarustus-production-api is clean at f7dffd0 and includes the mvp-api engine protocol. Native Qwen4 text, token IDs and decoded bytes match pinned Python on five Q6 fixtures (API002). OpenAI Chat Completions covers JSON and SSE, reasoning, tools, stops, usage, logprobs and logit bias. Five frontend tests and four engine protocol tests passed, with zero AVX-class instructions in both release executables. That checkout was tested offline. Current live validation covers the compatibility front end. Cutover and client-specific gaps are in docs/mvp/RUST_API.md on the Rust API branch.
 

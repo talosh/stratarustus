@@ -52,6 +52,21 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - Set `WM_Q8_PLANES=1` on `strata-wm generate` or GPU `ref-forward` to use E035. The flag is read once at model load. The on-disk weights and their quantisation stay the same.
 - After `cargo build --release`, run `python3 bench/m5/q8_planes.py "$MODEL_DIR" bench/runs/<fresh-run>` on the idle P5000s. It alternates layouts, records wall throughput and verifies every emitted ID stream. The short fixed prompt and 128-token generation make this a decode benchmark.
 
+## Q6 MVP continuation
+
+- The integrated 2K compatibility API passed the live smoke. The run records and raw traces are under
+  `bench/runs/a2-q6-live-20261210/`. See the [dual-P5000 trials](docs/mvp/Q6_P5000_TRIALS.md) for the
+  paired prefill command. Use the local staging configuration for the model and lock paths.
+- A4-5 uses [prefix logit probes](CORRECTNESS.md#running). Use fresh prefix lengths 256, 257, 258,
+  512, 513, 514 and 2016 from the fixed 2K fixture. Run both the 256-row chunk and `WM_PREFILL=window` at
+  the same precision, without MTP. For the scalar comparison use the 202 IDs in the local
+  `bench/oracle/out/l2-code1/seq.txt` and the matching `l2-code1-wmref` archive. Check its STAP input IDs
+  against the sequence, probe prefix 202 on the two GPU paths and with `WM_ACT=f32`, and compare LOGS
+  with `upstream/.venv/bin/python bench/oracle/kl.py`.
+- A4-6 repeats the A4-4 prompt with MTP and `WM_PREFILL_CHUNK=512` to check fit and greedy parity.
+  Capture VRAM on both devices. One sample answers the capacity question. A timing claim requires
+  a separate paired run.
+
 ## Engine switches (all read once at load)
 
 - Q6 two-card prefill uses up to 256 rows per chunk when the model layout supports it. `WM_PREFILL=window` selects E066. `WM_ACT=f32|x2|x3` and nonplanar layouts use windows to preserve their arithmetic and layout. Larger `WM_PREFILL_CHUNK` values are experimental.
