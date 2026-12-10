@@ -147,3 +147,44 @@ WM_Q8_PLANES=1 WM_GRAPH=1 target/release/strata-wm generate --gpus 0,1 --tp --to
 ```
 
 Engine switches are listed in HANDOVER.md ("Engine switches").
+
+## 9. Optimization trials, 2026-12-10 (E046–E076, docs/OPTIMIZATION_TRIALS.md)
+
+Every kept change is **bit-identical** to the path it replaces (logits and 512 greedy ids on the three L4 prompts,
+eager and graph; verify windows bitwise vs serial, rollback exact) and was measured with interleaved ABBA pairs
+(run packages under `bench/runs/m5-e0NN-*`). Each has an env switch that reverts it (HANDOVER.md).
+
+| Metric (H2, graph, greedy) | Before (E044) | Now | Main contributors |
+|---|---|---|---|
+| Decode, 12-token prompt | 14.3 ms, 68.4 emitted t/s | **12.84 ms, 77.9 t/s** | E048–E050, E052 (planes / packing / GPU argmax), E061 (exchange + inject fused), E072 (SWAR Q6_K unpack) |
+| Decode at ctx ≈ 1950 | 15.5 ms | **14.4 ms** | E071 (shared-K attention scores) |
+| TTFT, 512-token prompt | 7.46 s | **2.57 s** | E047 (no head on prompt), E066 / E067 (prompt as 8-row windows), E068, E070, E072 |
+| TTFT, 2048-token prompt | 31.7 s | **≈ 11 s** | as above (E070 alone −14% at 2048) |
+| Exact lookup speculation (opt-in) | net loss (E058) | **+1.4 / +11 / +2.9%** code / JSON / prose | E059 (grouped window experts, batched router), cheaper rows |
+
+Design notes for the review:
+
+- **Verify windows** (`crates/wm-engine/src/tp/window.rs`): up to 8 consecutive tokens in one pass. Dense
+  projections, GatedResidual, router, PLE projections and routed experts run T-wide; GDN, routing and attention
+  per row, but attention for all rows in one launch (E070: prep for all rows first; row j reads only positions ≤
+  pos[j]). GDN rows chain through state banks; `window_accept(keep)` swaps bank keep−1 in (E057). Prefill uses the
+  same path without the head and keeps every row (E066).
+- **Grouped experts across rows** (E059, `moe_*_pt_k`): the single-row kernels' bodies with the (row, slot) index as
+  the fastest grid dimension, so CTAs reading the same expert run together and L2 serves the repeats. A
+  dedup-and-stage version was bitwise but slower (occupancy).
+- **SWAR Q6_K unpack** (E072, `q6k_block_dot16`): on sm_61 I2F is quarter rate; the four 6-bit codes of a quad are
+  assembled per byte in 5 integer ops and converted exactly with `__byte_perm` into 0x4B0000cc minus (2^23 + 32).
+  Values and fma order are unchanged. Build with `-DWM_Q6_SCALAR` for the old unpack.
+- **Attention scores** (E071, `attn_score8_k`): a coalesced K tile [32 positions][256] and the 8 q rows of the kv
+  head in padded shared memory; thread (position, head) runs the original d-ordered chain. K is read once for 8
+  heads instead of once per head with 32-row-per-load thrash.
+
+Rejected tonight (bitwise but no gain, code reverted, patches under `docs/wip/` where useful): f32 register batching
+(E062), expert rows-per-warp and L2 prefetch (E063 / E064), shared expert on a side stream (E065), prefill window
+graph (E069: the gaps are exchange waits), GDN state in registers (E073), `gr_b` load hoisting (E074), attention V
+split (E075). MTP port deferred (E060: projected +5–10% at the window costs of the time).
+
+Where the time goes now (decode, card 0, eager profile, 12.2 ms kernel time per token): routed experts 2.6 ms, dense
+Q8 projections 3.5 ms (GDN / attention packed ≈ 91% of 273 GB/s), head 1.0 ms (at bandwidth), GatedResidual 2.2 ms
+(latency-bound, both cards), PLE key 0.25 ms (at bandwidth), router 0.43 ms, GDN rule 0.45 ms, exchange + inject
+0.66 ms, small kernels the rest.
