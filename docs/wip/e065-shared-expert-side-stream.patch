@@ -1,0 +1,145 @@
+diff --git a/crates/wm-cuda/src/lib.rs b/crates/wm-cuda/src/lib.rs
+index 01d6b8d..02afe38 100644
+--- a/crates/wm-cuda/src/lib.rs
++++ b/crates/wm-cuda/src/lib.rs
+@@ -251,8 +251,16 @@ fn ck(e: c_int) -> Result<()> {
+ 
+ thread_local! {
+     static CUR_DEV: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
++    static CUR_SIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+ }
+ static STREAMS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
++static SIDE_STREAMS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
++
++/// E065: route this thread's launches to the current device's side stream (true) or its main stream (false).
++/// Order the two with `Event`s (fork: record on main, wait on side; join: record on side, wait on main).
++pub fn set_side(on: bool) {
++    CUR_SIDE.with(|c| c.set(on));
++}
+ 
+ /// The stream every wrapper launches on: one blocking stream per device (created on first use; it orders with the
+ /// legacy default stream, so synchronous copies stay correct), which unlike the legacy stream can be captured into a
+@@ -263,7 +271,7 @@ pub fn cur_stream() -> *mut c_void {
+         return std::ptr::null_mut();
+     }
+     let d = CUR_DEV.with(|c| c.get()) as usize;
+-    let mut v = STREAMS.lock().unwrap();
++    let mut v = if CUR_SIDE.with(|c| c.get()) { SIDE_STREAMS.lock().unwrap() } else { STREAMS.lock().unwrap() };
+     if v.len() <= d {
+         v.resize(d + 1, 0);
+     }
+diff --git a/crates/wm-engine/src/lib.rs b/crates/wm-engine/src/lib.rs
+index ac0f4cc..c15a2e6 100644
+--- a/crates/wm-engine/src/lib.rs
++++ b/crates/wm-engine/src/lib.rs
+@@ -294,6 +294,8 @@ struct LayerState {
+ 
+ /// Scratch buffers for one token, one set per device.
+ struct Scratch {
++    /// E065: fork / join events of the shared-expert side stream (this scratch's device)
++    ev: (cu::Event, cu::Event),
+     h: DeviceBuffer<f32>,
+     x: DeviceBuffer<f32>,
+     o: DeviceBuffer<f32>,
+@@ -332,6 +334,7 @@ impl Scratch {
+         let nb = |n: usize| DeviceBuffer::<f32>::new(t * n).map_err(e);
+         let sb = |n| DeviceBuffer::<u8>::new(n).map_err(e);
+         Ok(Scratch {
++            ev: (cu::Event::new().map_err(e)?, cu::Event::new().map_err(e)?),
+             h: nb(H)?,
+             x: nb(D)?,
+             o: nb(D)?,
+diff --git a/crates/wm-engine/src/tp.rs b/crates/wm-engine/src/tp.rs
+index 815b654..656901a 100644
+--- a/crates/wm-engine/src/tp.rs
++++ b/crates/wm-engine/src/tp.rs
+@@ -42,6 +42,8 @@ pub struct TpEngine<'a> {
+     pub ar_direct: bool,
+     /// E061 (default; `WM_ADD_INJECT=0` reverts): exchange add fused with the hyper-connection inject.
+     pub add_inject: bool,
++    /// E065 (opt-in `WM_MOE_SIDE=1` pending A/B): shared expert on a side stream, overlapping the routed experts.
++    pub moe_side: bool,
+ }
+ 
+ pub struct TpState {
+@@ -278,6 +280,7 @@ impl<'a> TpEngine<'a> {
+             taps: true,
+             gpu_argmax: std::env::var("WM_GPU_ARGMAX").as_deref() != Ok("0"),
+             add_inject: std::env::var("WM_ADD_INJECT").as_deref() != Ok("0"),
++            moe_side: std::env::var("WM_MOE_SIDE").as_deref() == Ok("1"),
+             // E051: needs mapped exchanges and planar output projections
+             ar_direct: std::env::var("WM_AR_DIRECT").as_deref() == Ok("1")
+                 && std::env::var("WM_AR_MAPPED").as_deref() != Ok("0")
+@@ -374,8 +377,20 @@ impl<'a> TpEngine<'a> {
+     /// This card's half of the MoE output (routed ff half + shared ff half) into sc.y.
+     fn moe(&self, l: &TpLayer, sc: &mut Scratch) -> R<()> {
+         let k = self.reference.n_used();
+-        l.router.mv(&sc.x, &mut sc.logits_r)?; // rows: experts (+ the shared-expert gate when merged)
+         let merged = l.router.rows() == self.reference.n_expert() + 1;
++        // E065: the shared expert (reads x, writes qx / a / o / gl) on the side stream, overlapping the routed experts
++        if self.moe_side {
++            sc.ev.0.record().map_err(e)?;
++            cu::set_side(true);
++            sc.ev.0.wait().map_err(e)?;
++            let r = self.shared_expert(l, sc, merged);
++            if r.is_ok() {
++                sc.ev.1.record().map_err(e)?;
++            }
++            cu::set_side(false);
++            r?;
++        }
++        l.router.mv(&sc.x, &mut sc.logits_r)?; // rows: experts (+ the shared-expert gate when merged)
+         cu::moe_route(&sc.logits_r, self.reference.n_expert(), k, &mut sc.ids, &mut sc.wts).map_err(e)?;
+         if l.padded {
+             cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
+@@ -384,6 +399,19 @@ impl<'a> TpEngine<'a> {
+             cu::moe_gate_up_q6k(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
+             cu::moe_down_q6k(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+         }
++        if self.moe_side {
++            sc.ev.1.wait().map_err(e)?;
++        } else {
++            self.shared_expert(l, sc, merged)?;
++        }
++        if merged {
++            cu::gated_add_at(&mut sc.y, &sc.o, &sc.logits_r, self.reference.n_expert(), D).map_err(e)
++        } else {
++            cu::gated_add(&mut sc.y, &sc.o, &sc.gl, D).map_err(e)
++        }
++    }
++    /// Shared expert: o = down(silu(gate x) * up x); gl = its gate logit when the router is not merged.
++    fn shared_expert(&self, l: &TpLayer, sc: &mut Scratch, merged: bool) -> R<()> {
+         if !merged {
+             l.sh_inp.mv(&sc.x, &mut sc.gl)?;
+         }
+@@ -400,12 +428,7 @@ impl<'a> TpEngine<'a> {
+             }
+         }
+         sc.qx.set(&sc.a, sff)?;
+-        l.sh_down.mvq(&sc.a, &sc.qx, &mut sc.o)?;
+-        if merged {
+-            cu::gated_add_at(&mut sc.y, &sc.o, &sc.logits_r, self.reference.n_expert(), D).map_err(e)
+-        } else {
+-            cu::gated_add(&mut sc.y, &sc.o, &sc.gl, D).map_err(e)
+-        }
++        l.sh_down.mvq(&sc.a, &sc.qx, &mut sc.o)
+     }
+ 
+     /// One token at `st.pos`.
+@@ -414,7 +437,7 @@ impl<'a> TpEngine<'a> {
+         let env = |k: &str| std::env::var(k).unwrap_or_default();
+         let l = &self.layers[0][0];
+         format!(
+-            "planes={} q6_pad={} router_merged={} route_kernel={} exchange={} graph={} streams={} gdn_packed={} attn_packed={} gr_planes={} gpu_argmax={} ar_direct={} add_inject={}",
++            "planes={} q6_pad={} router_merged={} route_kernel={} exchange={} graph={} streams={} gdn_packed={} attn_packed={} gr_planes={} gpu_argmax={} ar_direct={} add_inject={} moe_side={}",
+             env("WM_Q8_PLANES") == "1",
+             l.padded,
+             l.router.rows() == self.reference.n_expert() + 1,
+@@ -428,6 +451,7 @@ impl<'a> TpEngine<'a> {
+             self.gpu_argmax,
+             self.ar_direct,
+             self.add_inject,
++            self.moe_side,
+         )
+     }
+ 
