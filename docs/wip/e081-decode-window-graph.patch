@@ -1,0 +1,127 @@
+diff --git a/crates/wm-cuda/src/lib.rs b/crates/wm-cuda/src/lib.rs
+index 9c9bf0b..ffd0b72 100644
+--- a/crates/wm-cuda/src/lib.rs
++++ b/crates/wm-cuda/src/lib.rs
+@@ -942,6 +942,14 @@ impl GdnDevState {
+         }
+         Ok(())
+     }
++    /// E069 / E081: make bank `i` the live state by copying it on the current stream (live pointers stay fixed, so
++    /// captured graphs keep reading the live state).
++    pub fn commit_bank_copy(&mut self, i: usize) -> Result<()> {
++        let (cv, sv) = &self.bank[i];
++        let (nc, ns) = (self.conv.len(), self.s.len());
++        ck(unsafe { sys::wm_copy_f32(self.conv.as_mut_ptr(), cv.as_ptr(), nc as c_int, cur_stream()) })?;
++        ck(unsafe { sys::wm_copy_f32(self.s.as_mut_ptr(), sv.as_ptr(), ns as c_int, cur_stream()) })
++    }
+     /// Make bank `i` the live state (pointer swap, no copy): the state after verify-window row i.
+     pub fn commit_bank(&mut self, i: usize) {
+         let (cv, sv) = &mut self.bank[i];
+diff --git a/crates/wm-engine/src/tp/window.rs b/crates/wm-engine/src/tp/window.rs
+index 948f6f1..df8c4af 100644
+--- a/crates/wm-engine/src/tp/window.rs
++++ b/crates/wm-engine/src/tp/window.rs
+@@ -16,6 +16,8 @@ pub(crate) struct WinState {
+     ar: cu::Allreduce2,
+     /// The pending (not yet accepted) window: start position, PLE history length, rows.
+     pending: Option<(usize, usize, usize)>,
++    /// E081: captured decode-window graphs (with head and per-row argmax), index t - 1.
++    graphs: Vec<Option<cu::Graph>>,
+ }
+ 
+ /// Card 0's residual rows [t][8192] of the last window (the MTP drafter's input, E078).
+@@ -40,7 +42,7 @@ impl<'a> TpEngine<'a> {
+                     }
+                 }
+             }
+-            st.win = Some(WinState { sc, ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)?, pending: None });
++            st.win = Some(WinState { sc, ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)?, pending: None, graphs: (0..WMAX).map(|_| None).collect() });
+         }
+         Ok(())
+     }
+@@ -121,6 +123,21 @@ impl<'a> TpEngine<'a> {
+         let w = st.win.as_mut().ok_or("no window")?;
+         let (pos0, ple0, t) = w.pending.take().ok_or("no pending window")?;
+         assert!((1..=t).contains(&keep));
++        if self.win_graphs(st) {
++            // E081: copy the kept bank into the live state (fixed pointers for the captured graphs)
++            for pair in st.layers.iter_mut() {
++                for (c, ls) in pair.iter_mut().enumerate() {
++                    if let MixState::Gdn(g) = &mut ls.mix {
++                        cu::set_device(self.devs[c]).map_err(e)?;
++                        g.commit_bank_copy(keep - 1).map_err(e)?;
++                    }
++                }
++            }
++            st.pos = pos0 + keep;
++            st.ple.truncate_tokens(ple0 + keep);
++            st.ple.pos = st.pos.saturating_sub(1);
++            return Ok(());
++        }
+         for pair in st.layers.iter_mut() {
+             for ls in pair.iter_mut() {
+                 if let MixState::Gdn(g) = &mut ls.mix {
+@@ -138,13 +155,51 @@ impl<'a> TpEngine<'a> {
+         Ok(())
+     }
+ 
++    /// E081 (graph mode; `WM_WIN_GRAPH=0` reverts): windows run as captured graphs and commit by copy.
++    fn win_graphs(&self, st: &TpState) -> bool {
++        st.use_graph && std::env::var("WM_WIN_GRAPH").as_deref() != Ok("0")
++    }
++
++    /// Capture a t-row decode window (body with head) as one two-card graph (fork / join as the token graph).
++    fn capture_window(&self, st: &mut TpState, t: usize) -> R<cu::Graph> {
++        cu::set_device(self.devs[0]).map_err(e)?;
++        let fork = cu::Event::new().map_err(e)?;
++        cu::set_device(self.devs[1]).map_err(e)?;
++        let join = cu::Event::new().map_err(e)?;
++        cu::set_device(self.devs[0]).map_err(e)?;
++        cu::capture_begin().map_err(e)?;
++        fork.record().map_err(e)?;
++        cu::set_device(self.devs[1]).map_err(e)?;
++        fork.wait().map_err(e)?;
++        self.window_body(st, t, true)?;
++        cu::set_device(self.devs[1]).map_err(e)?;
++        join.record().map_err(e)?;
++        cu::set_device(self.devs[0]).map_err(e)?;
++        join.wait().map_err(e)?;
++        let g = cu::capture_end().map_err(e)?;
++        eprintln!("captured the {t}-row window graph");
++        Ok(g)
++    }
++
+     /// Each row's greedy next token (device argmax per row and card). The window stays pending: call
+     /// `window_accept` with the number of rows to keep.
+     pub fn forward_window_greedy(&self, st: &mut TpState, tokens: &[u32]) -> R<Vec<u32>> {
+         let t = tokens.len();
+         self.win_state(st)?;
++        let t0 = std::time::Instant::now();
+         self.prepare_window(st, tokens)?;
+-        self.window_body(st, t, true)?;
++        let t1 = std::time::Instant::now();
++        if self.win_graphs(st) {
++            if st.win.as_ref().unwrap().graphs[t - 1].is_none() {
++                let g = self.capture_window(st, t)?;
++                st.win.as_mut().unwrap().graphs[t - 1] = Some(g);
++            }
++            cu::set_device(self.devs[0]).map_err(e)?;
++            st.win.as_ref().unwrap().graphs[t - 1].as_ref().unwrap().launch().map_err(e)?;
++        } else {
++            self.window_body(st, t, true)?;
++        }
++        let t2 = std::time::Instant::now();
+         let w = st.win.as_mut().unwrap();
+         let mut am = vec![];
+         for c in 0..2 {
+@@ -152,6 +207,10 @@ impl<'a> TpEngine<'a> {
+             cu::stream_synchronize().map_err(e)?;
+             am.push(w.sc[c].am.slice(0, 4 * t).to_vec().map_err(e)?);
+         }
++        if std::env::var("WM_WIN_TIMING").is_ok() {
++            let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1e3;
++            eprintln!("win-timing t={t} prepare {:.2} enqueue {:.2} wait {:.2}", ms(t0, t1), ms(t1, t2), ms(t2, std::time::Instant::now()));
++        }
+         let n0 = self.head[0].rows();
+         Ok((0..t)
+             .map(|j| {
