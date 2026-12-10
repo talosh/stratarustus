@@ -255,11 +255,16 @@ impl<'a> TpEngine<'a> {
                 proj.mvq_t(&sc.x, &sc.qx, &mut sc.big, t)?;
                 let [r0, r1, r2] = *rows;
                 let ok = out.k();
-                for j in 0..t {
-                    let b = j * pr;
-                    let (qg, kk, vv) = (sc.big.slice(b, r0), sc.big.slice(b + r0, r1), sc.big.slice(b + r0 + r1, r2));
-                    cu::attn_decode_at(&qg, &kk, &vv, q_norm, k_norm, ast, &mut sc.mid.slice_mut(j * ok, ok), &sc.pos.slice(j, 1), self.rope_dims, self.rope_base, EPS)
-                        .map_err(e)?;
+                if std::env::var("WM_ATTN_ROWS").as_deref() != Ok("0") {
+                    // E070: all rows' prep, then all rows' attention (one launch each)
+                    cu::attn_decode_rows(&sc.big, r0, r0 + r1, pr, q_norm, k_norm, ast, &mut sc.mid, ok, &sc.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+                } else {
+                    for j in 0..t {
+                        let b = j * pr;
+                        let (qg, kk, vv) = (sc.big.slice(b, r0), sc.big.slice(b + r0, r1), sc.big.slice(b + r0 + r1, r2));
+                        cu::attn_decode_at(&qg, &kk, &vv, q_norm, k_norm, ast, &mut sc.mid.slice_mut(j * ok, ok), &sc.pos.slice(j, 1), self.rope_dims, self.rope_base, EPS)
+                            .map_err(e)?;
+                    }
                 }
                 sc.qx.set(&sc.mid, t * ok)?;
                 out.mvq_t(&sc.mid, &sc.qx, &mut sc.o, t)

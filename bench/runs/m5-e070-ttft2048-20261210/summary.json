@@ -1,0 +1,49 @@
+{
+  "ids": {
+    "base": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+    "rows": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+  },
+  "arms": {
+    "base": {
+      "median_ms": NaN,
+      "p90_ms": NaN,
+      "first_forward_ms": 6.460819369320957,
+      "first_decode_ms": NaN,
+      "emitted_tps": NaN,
+      "ttft_ms": 13275.3832415,
+      "prompt_ms": 13275.358334999999,
+      "argmax_ms": NaN
+    },
+    "rows": {
+      "median_ms": NaN,
+      "p90_ms": NaN,
+      "first_forward_ms": 5.561740365657059,
+      "first_decode_ms": NaN,
+      "emitted_tps": NaN,
+      "ttft_ms": 11430.953147,
+      "prompt_ms": 11430.9264295,
+      "argmax_ms": NaN
+    }
+  },
+  "rows_minus_base": {
+    "median_ms_pairs": [
+      NaN,
+      NaN,
+      NaN,
+      NaN
+    ],
+    "emitted_tps_pairs": [
+      NaN,
+      NaN,
+      NaN,
+      NaN
+    ],
+    "ttft_ms_pairs": [
+      -1833.660648000001,
+      -1834.697807999999,
+      -1858.5659529999994,
+      -1842.1705070000007
+    ],
+    "all_pairs_faster": false
+  }
+}

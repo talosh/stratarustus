@@ -34,8 +34,14 @@ __device__ float block_max256(float v, float* sh) {
 __global__ void __launch_bounds__(256) attn_prep_k(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin,
                                                    const float* __restrict__ qn, const float* __restrict__ kn, float* __restrict__ q,
                                                    float* __restrict__ kc, float* __restrict__ vc, const int* __restrict__ posp, int rope_dims, float base, float eps,
-                                                   int NH, int NKV) {
-    const int pos = *posp;
+                                                   int NH, int NKV, int in_stride = 0) {
+    // E070: blockIdx.y = window row (inputs at row * in_stride, q scratch at row * NH * HD, pos at posp[row])
+    const int row = blockIdx.y;
+    qg += (size_t) row * in_stride;
+    kin += (size_t) row * in_stride;
+    vin += (size_t) row * in_stride;
+    q += (size_t) row * NH * HD;
+    const int pos = posp[row];
     __shared__ float sh[8], buf[HD];
     const int h = blockIdx.x, d = threadIdx.x;
     const bool isq = h < NH;
@@ -61,8 +67,13 @@ __global__ void __launch_bounds__(256) attn_prep_k(const float* __restrict__ qg,
 }
 
 __global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, const float* __restrict__ qg, const float* __restrict__ kc,
-                                                  const float* __restrict__ vc, float* __restrict__ o, const int* __restrict__ posp, int NH, int NKV) {
-    const int n_ctx = *posp + 1;
+                                                  const float* __restrict__ vc, float* __restrict__ o, const int* __restrict__ posp, int NH, int NKV,
+                                                  int in_stride = 0, int o_stride = 0) {
+    const int row = blockIdx.y;   // E070: window row (same arithmetic per row)
+    q += (size_t) row * NH * HD;
+    qg += (size_t) row * in_stride;
+    o += (size_t) row * o_stride;
+    const int n_ctx = posp[row] + 1;
     __shared__ float sh[8], qs[HD], sc[MAXCTX];
     const int h = blockIdx.x, g = h / (NH / NKV), t = threadIdx.x;
     qs[t] = q[h * HD + t];
@@ -100,5 +111,17 @@ extern "C" int wm_attn_decode(const float* qg, const float* k, const float* v, c
     cudaStream_t s = (cudaStream_t) stream;
     attn_prep_k<<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv);
     attn_dec_k<<<nh, 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv);
+    return (int) cudaGetLastError();
+}
+
+// E070: t window rows in one launch each (prep for every row first: row j reads only positions <= pos[j], all written
+// by rows <= j). qg / k / v of row j at + j * in_stride; q scratch [t][nh][256]; o row j at + j * o_stride; pos [t].
+extern "C" int wm_attn_decode_rows(const float* qg, const float* k, const float* v, const float* q_norm, const float* k_norm, float* q, float* kc,
+                                   float* vc, float* o, const int* pos, int rope_dims, float base, float eps, int nh, int nkv, int t, int in_stride,
+                                   int o_stride, void* stream) {
+    if (nh % nkv || t < 1 || t > 8) return 1;
+    cudaStream_t s = (cudaStream_t) stream;
+    attn_prep_k<<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride);
+    attn_dec_k<<<dim3(nh, t), 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv, in_stride, o_stride);
     return (int) cudaGetLastError();
 }

@@ -165,6 +165,11 @@ mod sys {
         pub fn wm_axpy(y: *mut f32, x: *const f32, w: f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn wm_gated_add(y: *mut f32, x: *const f32, gl: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn wm_stream_mean(h: *const f32, out: *mut f32, s: *mut c_void) -> c_int;
+        pub fn wm_attn_decode_rows(
+            qg: *const f32, k: *const f32, v: *const f32, q_norm: *const f32, k_norm: *const f32, q: *mut f32, kc: *mut f32, vc: *mut f32,
+            o: *mut f32, pos: *const i32, rope_dims: c_int, base: f32, eps: f32, nh: c_int, nkv: c_int, t: c_int, in_stride: c_int,
+            o_stride: c_int, s: *mut c_void,
+        ) -> c_int;
         pub fn wm_attn_decode(
             qg: *const f32,
             k: *const f32,
@@ -769,7 +774,7 @@ impl AttnDevState {
         Ok(AttnDevState {
             k: DeviceBuffer::new(ATTN_MAX_CTX * nkv * 256)?,
             v: DeviceBuffer::new(ATTN_MAX_CTX * nkv * 256)?,
-            q: DeviceBuffer::new(nh * 256)?,
+            q: DeviceBuffer::new(8 * nh * 256)?, // E070: room for 8 window rows
             nh,
             nkv,
             pos: DeviceBuffer::from_slice(&[0i32])?,
@@ -801,6 +806,53 @@ pub fn attn_decode(
 }
 /// Attention decode with the position in device memory (graph-safe). The caller keeps pos < ATTN_MAX_CTX.
 #[allow(clippy::too_many_arguments)]
+/// E070: `attn_decode_at` for t window rows in one prep + one attention launch. Row j's q|gate at qkv + j * in_stride,
+/// its k at + k_off, v at + v_off (same stride), output at o + j * o_stride, position pos[j]. Per row bit-identical.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_decode_rows(
+    qkv: &DeviceBuffer<f32>,
+    k_off: usize,
+    v_off: usize,
+    in_stride: usize,
+    q_norm: &DeviceBuffer<f32>,
+    k_norm: &DeviceBuffer<f32>,
+    st: &mut AttnDevState,
+    o: &mut DeviceBuffer<f32>,
+    o_stride: usize,
+    pos: &DeviceBuffer<i32>,
+    t: usize,
+    rope_dims: usize,
+    base: f32,
+    eps: f32,
+) -> Result<()> {
+    let (nh, nkv) = (st.nh, st.nkv);
+    assert!((1..=8).contains(&t) && pos.len() >= t && st.q.len() >= t * nh * 256);
+    assert!(qkv.len() >= (t - 1) * in_stride + v_off + nkv * 256 && k_off + nkv * 256 <= v_off.max(k_off + nkv * 256) && o.len() >= (t - 1) * o_stride + nh * 256);
+    let base_ptr = qkv.as_ptr();
+    ck(unsafe {
+        sys::wm_attn_decode_rows(
+            base_ptr,
+            base_ptr.add(k_off),
+            base_ptr.add(v_off),
+            q_norm.as_ptr(),
+            k_norm.as_ptr(),
+            st.q.as_mut_ptr(),
+            st.k.as_mut_ptr(),
+            st.v.as_mut_ptr(),
+            o.as_mut_ptr(),
+            pos.as_ptr(),
+            rope_dims as c_int,
+            base,
+            eps,
+            nh as c_int,
+            nkv as c_int,
+            t as c_int,
+            in_stride as c_int,
+            o_stride as c_int,
+            cur_stream(),
+        )
+    })
+}
 pub fn attn_decode_at(
     qg: &DeviceBuffer<f32>,
     k: &DeviceBuffer<f32>,
