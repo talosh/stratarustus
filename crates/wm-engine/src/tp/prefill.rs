@@ -67,7 +67,7 @@ impl PrefillScratch {
     }
 }
 
-fn chunk_rows() -> usize {
+pub(super) fn chunk_rows() -> usize {
     std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize).clamp(8, 1024)
 }
 

@@ -1,33 +1,23 @@
 # STATUS — 2026-12-10
 
-## Continuation checkpoint
+## Q6 MVP checkpoint
 
-- The offline Westmere release build and workspace test suite passed. `cuobjdump --list-elf` lists 12 sm_61 device images. The executable has zero VEX/EVEX instructions. The audit also detects operandless and general-purpose-register instructions in an assembled fixture.
-- [Q8 TP budget and CPU reference](docs/Q8_TP_BUDGET.md) records E092–E093. The 2K plan has room for 8,286 of 10,240 paired experts with the assumed 512 MiB/card reserve. The three-position file-native Q8 scalar fixture is bitwise repeatable.
-- Archived Q6 LOGS were recomputed on 202 input positions with identical STAP token histories and vocabulary sizes. Against the file-native scalar reference, mean KL was 5.18e-3 in the planar INT8 run, 4.17e-3 with exact dense activations alone, and 4.37e-13 with exact dense and GatedResidual activations (202/202 top-1, 100% top-five overlap). This reproduces E088–E089 using saved runs. Current-build and 2K parity still need live CUDA.
-- Current preflight still reports no accessible NVIDIA driver. `llama-ctl status` reports the selection as off and port 8080 down, with service state unavailable on the system bus. The Q6 live API smoke, paired prefill benchmark, and GPU parity and peak measurements are pending. GitHub DNS still fails in this session, so the saved commits are local.
-- Next build step is packed BF16 projection and Q8_0 expert shard parity against the new scalar control, followed by a synchronous demand-fetch path and actual slot measurements. Recheck both GPU preflights before running that path.
+- The saved continuation history through `0b3a2a4` is integrated into main. It includes bounded
+  256-row prefill, scratch reuse, the compatibility API launcher, and the strengthened ISA audit.
+- This session's preflight sees both P5000s idle and production off. The live compatibility API
+  and near-capacity prefill validation are tracked as A2-LIVE and A4-4 in [EXPERIMENTS.md](EXPERIMENTS.md).
+- The Westmere release build and workspace suite passed. The release ISA audit found zero VEX/EVEX
+  instructions. Direct generation rejects empty and over-capacity inputs before model loading.
+  The A/B harness records resolved prefill/speculation settings and can sample per-card peak VRAM.
+- Archived Q6 logits on 202 matched positions reproduced E088–E089 against the scalar reference.
+  Mean KL was 5.18e-3 with planar INT8, 4.17e-3 with exact dense activations, and 4.37e-13 with exact
+  dense and GatedResidual activations. The exact path matched all top-1 and top-five choices.
+- Q8 budgeting and repeatable scalar fixtures are recorded in [Q8_TP_BUDGET.md](docs/Q8_TP_BUDGET.md).
+  The current build priority is Q6 [MVP Phase A](docs/MVP_PLAN.md#phase-a-mvp).
 
-| Commit | Continuation point |
-|---|---|
-| `882797b`, `1715715` | Compatibility API branch checkpoints included in the integration. |
-| `969dfa8` | Bounded Q6 prefill and arithmetic fallbacks. |
-| `a64d825` | Q6 compatibility API integration and staging. |
-| `d69fe3a` | Reused Q6 prefill scratch. |
-| `110bd80` | Westmere ISA audit covers VEX/EVEX encodings. |
-| `f8f48ee` | Native Q8 placement budget and repeatable scalar fixture. |
-| Current checkpoint HEAD | Continuation log and recovery instructions. |
+**Native Rust API.** The separate checkout at /tmp/stratarustus-production-api is clean at f7dffd0 and includes the mvp-api engine protocol. Native Qwen4 text, token IDs and decoded bytes match pinned Python on five Q6 fixtures (API002). OpenAI Chat Completions covers JSON and SSE, reasoning, tools, stops, usage, logprobs and logit bias. Five frontend tests and four engine protocol tests passed, with zero AVX-class instructions in both release executables. That checkout was tested offline. Current live validation covers the compatibility front end. Cutover and client-specific gaps are in docs/mvp/RUST_API.md on the Rust API branch.
 
-## Q6 readiness checkpoint
-
-1. **Bounded chunked prefill (A4-2).** Set the default to 256 rows and allocate fewer for short prompts. Preserve windows for nonplanar layouts and `WM_ACT=f32|x2|x3`. Westmere release build and CLI tests passed.
-2. **Reviewed compatibility API (A2).** Integrated `mvp-api` locally. The launcher checks GPU ownership under the lock, uses model readiness, binds to loopback and enables token-ID logging only for the smoke run. Four protocol tests, shell syntax, JSON rendering with special characters, and launch/stop with a stub process passed.
-3. **Reused prefill scratch (A4-3).** Removed 32 MiB of projection/core allocations per card at 512 rows by reusing the expert output buffer. The offline workspace suite passed and the release ISA audit found zero AVX-class instructions. CUDA test bodies require `WM_GPU_TESTS=1`.
-
-**Blocked verification.** `nvidia-smi` returned exit 9 after CUDA device nodes became unavailable to the session. The Q6 A/B run stopped at preflight and the upstream mock API could not bind loopback. GitHub DNS also failed, so the integrated commits are local. Production was off at initial preflight.
-
-**Next in order.** Run live Q6 API smoke and repeat ABBA at 2K with the same MTP settings and 32 greedy tokens. Check output IDs, exact-reference logits and peak VRAM at 256 rows, then try 512. Use paired runs for the expert kernel and chunk-wide GDN recurrence. Long context is still paused (A3), so 8K and 32K timings follow A3.
-
+**Owner review, after E087.** The [experiment handoff](docs/EXPERIMENT_HANDOFF.md) verifies 312 saved Q6 A/B samples, identifies a short-sequence oracle discrepancy (16/16 greedy choices, KL 0.01355, top-five overlap 87.5%), and sets the Q8, prefix, sparse attention and Ultra experiments. First reconcile effective precision on fixed IDs and inventory Q8's per-card capacity. Its routed experts alone use 31.875 GiB. The [CUDA attention trials](docs/EXPERIMENT_HANDOFF.md#cuda-attention-and-kv-experiments-for-two-cards) include a kernel that reuses keys across two verifier rows and two-card KV placement alternatives. This session reviewed existing measurements and added instructions only.
 
 **Research handoff.** [Optimization trials for the two P5000s](docs/OPTIMIZATION_TRIALS.md) gives the proposed order, source evidence, baselines and correctness checks for the next experiments. Trials 1–4 measured 2026-12-10 (E046–E053): stacked, bit-identical, **76.0 emitted t/s** (was 68.7 incl. host argmax), TTFT −11% on long prompts; direct exchange writes rejected (E051). Verifier pricing step 1 done (E054). Night of 2026-12-10 (E059–E067): exact speculative windows cheaper (T4 32.0 → 27.0 ms, E059) but lookup drafting still ≈ break-even; exchange add fused with inject (E061, −0.18 ms/token, **76.6 emitted t/s**); **window prefill (E066/E067): TTFT 512 tokens 6.24 → 2.96 s, 2048 tokens 26.8 → 15.1 s (T4 windows; T8 faster still)**, all bit-identical. Later the same night (E068–E074): batched PLE projections (E068) and one-launch window attention (E070) cut TTFT further, **512 tokens 2.57 s, 2048 tokens 11.4 s**; shared-K attention scores (E071) **−7% decode at 2k context**; SWAR Q6_K unpack (E072) **12.84 ms/token, 77.9 emitted t/s**. All bit-identical and default. Rejected: E062–E065, E069, E073, E074 (kernel variants without gain); MTP port deferred (E060). **MTP drafter (E077–E083, default with `--tp` when `<model>/mtp-rt` exists; `WM_SPEC=off` disables; L5 40/40), plus cheaper windows (E084–E087): greedy output identical to plain decoding; emitted t/s code 115.1 / JSON 119.0 / prose 108.2 (plain 76.8 / 74.9 / 75.9, +43–59%), TTFT +4–5%.** **Paused 2026-12-10 for owner review: plans in [docs/NEXT_PLAN.md](docs/NEXT_PLAN.md) (Q8 next, then prefix cache, then context / KV).** Offline acceptance from a CPU reference first (E077), then the GPU port (E078) batched drafter rows with faster expert kernels (E079), and confidence-gated depth 3 (E080).
 

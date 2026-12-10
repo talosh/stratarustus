@@ -474,6 +474,16 @@ fn generate(args: &[String]) -> Result<(), String> {
         .filter(|s| !s.is_empty())
         .map(|s| s.parse().map_err(|e| format!("token {s}: {e}")))
         .collect::<Result<_, _>>()?;
+    if prompt.is_empty() {
+        return Err("generate needs at least one prompt token".into());
+    }
+    let capacity = wm_cuda::ATTN_MAX_CTX;
+    if prompt.len() > capacity || max_new > capacity.saturating_sub(prompt.len()) {
+        return Err(format!(
+            "context limit {capacity}: {} prompt tokens and {max_new} requested output tokens",
+            prompt.len(),
+        ));
+    }
     let ggufs: Vec<GgufFile> = pos.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
     let pl = if gpus.len() == 2 {
         wm_engine::Placement { split: vec![(gpus[0], 0), (gpus[1], split)], resident_experts: true }
@@ -686,6 +696,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     if let Some(p) = &timings_out {
         let j = serde_json::json!({
             "engine": en.describe(), "prompt_tokens": prompt.len(), "max_new": max_new,
+            "speculation": if spec { spec_mode.as_str() } else { "off" },
             "prompt_forward_ms": prompt_ms, "ttft_ms": ttft_ms, "prompt_skip_head": skip_head, "win_prefill": win_prefill,
             "decode_forward_ms": ms, "argmax_ms": argmax_ms, "enqueue_ms": enq,
             "decode_wall_s": decode_seconds, "ids": out,
