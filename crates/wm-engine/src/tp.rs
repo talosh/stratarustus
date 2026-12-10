@@ -512,6 +512,14 @@ impl<'a> TpEngine<'a> {
                 logits.extend(st.sc[c].logits.as_ref().unwrap().to_vec().map_err(e)?);
             }
         }
+        // E077 study hook: append the final residual streams h [8192] of every position to $WM_DUMP_H
+        if let Ok(path) = std::env::var("WM_DUMP_H") {
+            use std::io::Write;
+            cu::set_device(self.devs[0]).map_err(e)?;
+            let h = st.sc[0].h.slice(0, H).to_vec().map_err(e)?;
+            let bytes: Vec<u8> = h.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(&bytes)).map_err(|er| er.to_string())?;
+        }
         st.pos += 1;
         Ok(Step { taps, logits, routing })
     }

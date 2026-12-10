@@ -643,6 +643,94 @@ fn generate(args: &[String]) -> Result<(), String> {
 /// E056: verify windows vs serial decoding. Two states on one engine: A runs `forward` token by token, B runs the
 /// same tokens in windows of 1..4; every row's logits must be bitwise equal, and the greedy window ids must equal
 /// the CPU argmax. Then times windows of T against T serial forwards.
+/// E077: offline MTP draft acceptance. `mtp-accept --mtp <mtp-rt dir> --h <dump> --ids <prompt+generated ids>
+/// [--from N] [--plus1] [--rope-shift 1] [--depth 2] <trunk.gguf> <ple.gguf>`: h dump = the trunk's final residual
+/// streams per position (WM_DUMP_H, f32 [n][8192]); for p >= from, draft x_{p+2} from (h_p, x_{p+1}) and count
+/// matches (full vocabulary and draft subset); depth 2 chains one more step from the first draft.
+fn mtp_accept(args: &[String]) -> Result<(), String> {
+    let (mut mtp, mut hf, mut idsf, mut from, mut plus1, mut shift, mut depth) = (String::new(), String::new(), String::new(), 0usize, false, 0usize, 1usize);
+    let mut files = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let mut val = || {
+            i += 1;
+            args.get(i).cloned().ok_or(format!("{a} needs a value"))
+        };
+        match a.as_str() {
+            "--mtp" => mtp = val()?,
+            "--h" => hf = val()?,
+            "--ids" => idsf = val()?,
+            "--from" => from = val()?.parse().map_err(|e| format!("--from: {e}"))?,
+            "--rope-shift" => shift = val()?.parse().map_err(|e| format!("--rope-shift: {e}"))?,
+            "--depth" => depth = val()?.parse().map_err(|e| format!("--depth: {e}"))?,
+            "--plus1" => plus1 = true,
+            _ => files.push(a.clone()),
+        }
+        i += 1;
+    }
+    let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
+    let m = wm_ref::Model::load(&ggufs)?;
+    let mut w = wm_ref::mtp::MtpWeights::load(&mtp)?;
+    w.norm_plus1 = plus1;
+    w.rope_shift = shift;
+    let ids: Vec<u32> = std::fs::read_to_string(&idsf)
+        .map_err(|e| format!("{idsf}: {e}"))?
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().map_err(|e| format!("{s}: {e}")))
+        .collect::<Result<_, String>>()?;
+    let hb = std::fs::read(&hf).map_err(|e| format!("{hf}: {e}"))?;
+    let hs: Vec<f32> = hb.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let n_h = hs.len() / wm_ref::H;
+    eprintln!("mtp-accept: {} ids, {n_h} h rows, dvocab {}, plus1 {plus1}, rope_shift {shift}, depth {depth}", ids.len(), w.dvocab.len());
+    let inv: std::collections::HashSet<u32> = w.dvocab.iter().copied().collect();
+    let sub_argmax = |l: &[f32]| -> u32 {
+        let mut best = (f32::MIN, 0u32);
+        for &t in &w.dvocab {
+            if l[t as usize] > best.0 {
+                best = (l[t as usize], t);
+            }
+        }
+        best.1
+    };
+    let mut kv = wm_ref::KvCache::default();
+    let (mut n, mut ok_full, mut ok_sub, mut in_sub, mut n2, mut ok2) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let t0 = std::time::Instant::now();
+    for p in 0..n_h.min(ids.len() - 2) {
+        let h = &hs[p * wm_ref::H..(p + 1) * wm_ref::H];
+        let (r, lg) = wm_ref::mtp::mtp_step(&m, &w, &mut kv, h, ids[p + 1], p);
+        if p < from {
+            continue;
+        }
+        let want = ids[p + 2];
+        let full = wm_core::oracle::argmax(&lg) as u32;
+        let sub = sub_argmax(&lg);
+        n += 1;
+        ok_full += (full == want) as usize;
+        ok_sub += (sub == want) as usize;
+        in_sub += inv.contains(&want) as usize;
+        if depth >= 2 && sub == want && p + 3 < ids.len() {
+            // chained step on a scratch copy of the cache
+            let mut kv2 = wm_ref::KvCache { k: kv.k.clone(), v: kv.v.clone() };
+            let (_, lg2) = wm_ref::mtp::mtp_step(&m, &w, &mut kv2, &r, sub, p + 1);
+            n2 += 1;
+            ok2 += (sub_argmax(&lg2) == ids[p + 3]) as usize;
+        }
+        if n % 50 == 0 {
+            eprintln!("  {n}: full {:.3} sub {:.3} ({:.1} s)", ok_full as f64 / n as f64, ok_sub as f64 / n as f64, t0.elapsed().as_secs_f64());
+        }
+    }
+    println!(
+        "mtp-accept: {n} positions: acceptance full-vocab {:.3}, draft-subset {:.3} (target in subset {:.3}); depth-2 given depth-1 ok: {:.3} ({ok2}/{n2})",
+        ok_full as f64 / n.max(1) as f64,
+        ok_sub as f64 / n.max(1) as f64,
+        in_sub as f64 / n.max(1) as f64,
+        ok2 as f64 / n2.max(1) as f64
+    );
+    Ok(())
+}
+
 fn window_test(args: &[String]) -> Result<(), String> {
     let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
@@ -816,6 +904,7 @@ fn main() -> ExitCode {
         Some("tensor-stats") => tensor_stats(&args[1..]),
         Some("ref-forward") => ref_forward(&args[1..]),
         Some("window-test") => window_test(&args[1..]),
+        Some("mtp-accept") => mtp_accept(&args[1..]),
         Some("generate") => generate(&args[1..]),
         Some("doctor") => doctor(),
         Some("oracle-compare") => oracle_compare(&args[1..]),
