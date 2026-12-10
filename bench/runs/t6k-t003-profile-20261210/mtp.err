@@ -1,0 +1,13 @@
+WARNING: CPU IP/backtrace sampling not supported, disabling.
+Try the 'nsys status --environment' command to learn more.
+
+WARNING: CPU context switch tracing not supported, disabling.
+Try the 'nsys status --environment' command to learn more.
+
+mtp: speculative decoding on by default (<model dir>/mtp-rt); WM_SPEC=off disables
+mtp: drafter on device 0: 954 MiB, draft vocabulary 40525
+engine: H2 split over [0, 1]; resident 13.87 + 13.87 GiB; settings planes=true q6_pad=true router_merged=true route_kernel=warp exchange=mapped graph=true streams=per-device gdn_packed=true attn_packed=true gr_planes=true gpu_argmax=true ar_direct=false add_inject=true attn_score8=true; loaded in 47.4 s
+captured the token graph (head: true)
+speculative (mtp): drafter 0.070 s; 0 single steps, 45 windows, 137 rows, 83 drafts accepted of 92; 2.84 tokens per window
+greedy decode wall: 1.476206 s for 128 tokens (includes argmax)
+prompt 155 tokens in 1.11 s (139.6 t/s, token by token); decode 128 tokens: median 31.00 ms/token (32.3 t/s), p90 35.21 ms

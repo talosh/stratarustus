@@ -1,0 +1,1 @@
+nsys profile -t cuda --cuda-graph-trace=node --cuda-event-trace=false; WM_Q8_PLANES=1 WM_GRAPH=1 (plain: WM_SPEC=off); generate --gpus 0,1 --tp --tokens-file bench/m5/prompts/l4-code1.ids --max-new 128; analysed with bench/m5/nsys_kernels.py <sqlite> and bench/m5/nsys_busy.py <sqlite> <tail ms>
