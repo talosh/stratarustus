@@ -40,6 +40,18 @@ mod sys {
         pub fn wm_mtp_top_prob(x: *const f32, n: c_int, out: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_expand_streams(h: *mut f32, e: *const f32, rows: c_int, s: *mut c_void) -> c_int;
         pub fn wm_attn_scratch_slot(slot: c_int);
+        pub fn cudaDeviceGetAttribute(v: *mut c_int, attr: c_int, dev: c_int) -> c_int;
+        pub fn cudaGetDevice(d: *mut c_int) -> c_int;
+        pub fn wm_qsa_keys(wk: *const c_void, wf32: c_int, kn: *const f32, x: *const f32, x_stride: c_int, raw: *mut f32, comp: *mut f32, pos: *const i32, t: c_int, rope_dims: c_int, base: f32, eps: f32, s: *mut c_void) -> c_int;
+        pub fn wm_qsa_select(
+            wq: *const c_void, wf32: c_int, qn: *const f32, x: *const f32, x_stride: c_int, comp: *const f32, qbuf: *mut f32, gs: *mut f32, gs_stride: c_int, sel: *mut i32,
+            pos: *const i32, t: c_int, rope_dims: c_int, base: f32, eps: f32, sms: c_int, s: *mut c_void,
+        ) -> c_int;
+        pub fn wm_attn_sel_rows(
+            qg: *const f32, k: *const f32, v: *const f32, q_norm: *const f32, k_norm: *const f32, q: *mut f32, kc: *mut f32, vc: *mut f32, sel: *const i32,
+            scs: *mut f32, part: *mut f32, o: *mut f32, pos: *const i32, rope_dims: c_int, base: f32, eps: f32, nh: c_int, nkv: c_int, t: c_int,
+            in_stride: c_int, o_stride: c_int, prep: c_int, dense_skip: c_int, s: *mut c_void,
+        ) -> c_int;
         pub fn wm_qx_register(q: *const i8, cap: usize) -> c_int;
         pub fn wm_act_f32() -> c_int;
         pub fn wm_gr_scratch_slot(slot: c_int);
@@ -802,7 +814,7 @@ pub fn q8_0_matvec_f32(
     })
 }
 
-/// Attention layer state on the device: f32 KV cache [2048][2][256] each, plus scratch.
+/// Attention layer state on the device: f32 KV cache [cap][nkv][256] each, plus scratch.
 pub struct AttnDevState {
     pub k: DeviceBuffer<f32>,
     pub v: DeviceBuffer<f32>,
@@ -811,7 +823,10 @@ pub struct AttnDevState {
     pub nkv: usize,
     /// Position for `attn_decode` (uploaded by it); `attn_decode_at` takes a caller-owned one instead.
     pub pos: DeviceBuffer<i32>,
+    /// KV capacity in tokens (A3: `--max-context`; `ATTN_MAX_CTX` by default).
+    pub cap: usize,
 }
+/// The dense attention kernels' limit (shared-memory score row); rows past it take the A3 sparse path.
 pub const ATTN_MAX_CTX: usize = 2048;
 impl AttnDevState {
     /// The whole layer: 16 q heads, 2 kv heads.
@@ -820,15 +835,157 @@ impl AttnDevState {
     }
     /// A shard of the layer (H2: 8 q heads, 1 kv head per card).
     pub fn with_heads(nh: usize, nkv: usize) -> Result<Self> {
+        Self::with_heads_ctx(nh, nkv, ATTN_MAX_CTX)
+    }
+    /// A3: KV capacity `cap` tokens.
+    pub fn with_heads_ctx(nh: usize, nkv: usize, cap: usize) -> Result<Self> {
         Ok(AttnDevState {
-            k: DeviceBuffer::new(ATTN_MAX_CTX * nkv * 256)?,
-            v: DeviceBuffer::new(ATTN_MAX_CTX * nkv * 256)?,
+            k: DeviceBuffer::new(cap * nkv * 256)?,
+            v: DeviceBuffer::new(cap * nkv * 256)?,
             q: DeviceBuffer::new(8 * nh * 256)?, // E070: room for 8 window rows
             nh,
             nkv,
             pos: DeviceBuffer::from_slice(&[0i32])?,
+            cap,
         })
     }
+}
+
+// ---- A3: QSA indexer (docs/mvp/CTX_STATUS.md) ----
+/// Indexer constants (HF config): budget 2048 tokens = 512 groups of 4, 4 heads x 128, one key head.
+pub const QSA_GROUP: usize = 4;
+pub const QSA_HD: usize = 128;
+pub const QSA_SEL: usize = 2051;
+pub const QSA_RING: usize = 1024;
+const QSA_SEL_STRIDE: usize = 2052;
+const QSA_NSPLIT: usize = 9;
+
+/// Indexer weights of one attention layer: q [512][2048], k [128][2048] as BF16 (the GGUF's type) or f32 (the MTP
+/// drafter's Q8_0, widened at load); f32 accumulation in the kernels.
+pub struct QsaWeights {
+    q: DeviceBuffer<u8>,
+    k: DeviceBuffer<u8>,
+    f32w: bool,
+    pub q_norm: DeviceBuffer<f32>,
+    pub k_norm: DeviceBuffer<f32>,
+}
+impl QsaWeights {
+    pub fn bf16(q: &[u16], k: &[u16], q_norm: &[f32], k_norm: &[f32]) -> Result<Self> {
+        assert!(q.len() == 512 * 2048 && k.len() == 128 * 2048 && q_norm.len() == 128 && k_norm.len() == 128);
+        let by = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        Ok(QsaWeights { q: DeviceBuffer::from_slice(&by(q))?, k: DeviceBuffer::from_slice(&by(k))?, f32w: false, q_norm: DeviceBuffer::from_slice(q_norm)?, k_norm: DeviceBuffer::from_slice(k_norm)? })
+    }
+    pub fn f32(q: &[f32], k: &[f32], q_norm: &[f32], k_norm: &[f32]) -> Result<Self> {
+        assert!(q.len() == 512 * 2048 && k.len() == 128 * 2048 && q_norm.len() == 128 && k_norm.len() == 128);
+        let by = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        Ok(QsaWeights { q: DeviceBuffer::from_slice(&by(q))?, k: DeviceBuffer::from_slice(&by(k))?, f32w: true, q_norm: DeviceBuffer::from_slice(q_norm)?, k_norm: DeviceBuffer::from_slice(k_norm)? })
+    }
+    pub fn bytes(&self) -> usize {
+        self.q.len() + self.k.len() + 4 * (self.q_norm.len() + self.k_norm.len())
+    }
+}
+/// Indexer key caches of one attention layer on one card.
+pub struct QsaCache {
+    /// Ring [QSA_RING][128] of raw keys (W_ik x, before the norm), slot pos % QSA_RING.
+    pub raw: DeviceBuffer<f32>,
+    /// [cap / 4][128] compressed keys of the complete groups.
+    pub comp: DeviceBuffer<f32>,
+}
+impl QsaCache {
+    pub fn new(cap: usize) -> Result<Self> {
+        Ok(QsaCache { raw: DeviceBuffer::new(QSA_RING * QSA_HD)?, comp: DeviceBuffer::new(cap.div_ceil(QSA_GROUP) * QSA_HD)? })
+    }
+    pub fn bytes(&self) -> usize {
+        4 * (self.raw.len() + self.comp.len())
+    }
+}
+/// Per-card scratch of the selection and the sparse attention, for up to `rows` rows (shared by the layers).
+pub struct QsaScratch {
+    pub rows: usize,
+    pub qbuf: DeviceBuffer<f32>, // [rows][512]
+    pub gs: DeviceBuffer<f32>,   // [rows][cap / 4]
+    pub gs_stride: usize,
+    /// [rows][QSA_SEL]: token positions per row, ascending, -1 padded (the output of `qsa_select`).
+    pub sel: DeviceBuffer<i32>,
+    pub scs: DeviceBuffer<f32>,  // [rows][nh][2052]
+    pub part: DeviceBuffer<f32>, // [rows][nh][9][258]
+    sms: i32,
+}
+impl QsaScratch {
+    pub fn new(cap: usize, rows: usize, nh: usize) -> Result<Self> {
+        let gs_stride = cap.div_ceil(QSA_GROUP).max(1);
+        let (mut sms, mut dev) = (0, 0);
+        ck(unsafe { sys::cudaGetDevice(&mut dev) })?;
+        ck(unsafe { sys::cudaDeviceGetAttribute(&mut sms, 16, dev) })?; // cudaDevAttrMultiProcessorCount
+        Ok(QsaScratch {
+            rows,
+            qbuf: DeviceBuffer::new(rows * 4 * QSA_HD)?,
+            gs: DeviceBuffer::new(rows * gs_stride)?,
+            gs_stride,
+            sel: DeviceBuffer::new(rows * QSA_SEL)?,
+            scs: DeviceBuffer::new(rows * nh * QSA_SEL_STRIDE)?,
+            part: DeviceBuffer::new(rows * nh * QSA_NSPLIT * 258)?,
+            sms,
+        })
+    }
+    pub fn bytes(&self) -> usize {
+        4 * (self.qbuf.len() + self.gs.len() + self.sel.len() + self.scs.len() + self.part.len())
+    }
+}
+/// Raw indexer keys of t rows (row j: x at x + j * x_stride, position pos[j]) into the ring, then the compressed key of
+/// every group a row completes. Rollback-safe (a re-run position rewrites its slot and group).
+pub fn qsa_keys(w: &QsaWeights, c: &mut QsaCache, x: &DeviceBuffer<f32>, x_stride: usize, pos: &DeviceBuffer<i32>, t: usize, rope_dims: usize, base: f32, eps: f32) -> Result<()> {
+    assert!(t >= 1 && t + QSA_GROUP - 1 <= QSA_RING && pos.len() >= t && x.len() >= (t - 1) * x_stride + 2048);
+    ck(unsafe {
+        sys::wm_qsa_keys(w.k.as_ptr() as *const c_void, w.f32w as c_int, w.k_norm.as_ptr(), x.as_ptr(), x_stride as c_int, c.raw.as_mut_ptr(), c.comp.as_mut_ptr(), pos.as_ptr(), t as c_int, rope_dims as c_int, base, eps, cur_stream())
+    })
+}
+/// The selection of t rows into `sc.sel` (after `qsa_keys` of the same rows): see docs/mvp/CTX_STATUS.md.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_select(w: &QsaWeights, c: &QsaCache, sc: &mut QsaScratch, x: &DeviceBuffer<f32>, x_stride: usize, pos: &DeviceBuffer<i32>, t: usize, rope_dims: usize, base: f32, eps: f32) -> Result<()> {
+    assert!(t >= 1 && t <= sc.rows && pos.len() >= t && x.len() >= (t - 1) * x_stride + 2048);
+    assert!(c.comp.len() / QSA_HD <= sc.gs_stride, "scratch smaller than the cache capacity");
+    ck(unsafe {
+        sys::wm_qsa_select(
+            w.q.as_ptr() as *const c_void, w.f32w as c_int, w.q_norm.as_ptr(), x.as_ptr(), x_stride as c_int, c.comp.as_ptr(), sc.qbuf.as_mut_ptr(), sc.gs.as_mut_ptr(), sc.gs_stride as c_int,
+            sc.sel.as_mut_ptr(), pos.as_ptr(), t as c_int, rope_dims as c_int, base, eps, sc.sms, cur_stream(),
+        )
+    })
+}
+/// Attention of t rows over `sc.sel` (split-K). Inputs / outputs as `attn_decode_rows`. `prep`: also run the q/k norm,
+/// RoPE and K/V append (false when `attn_decode_rows` already did, in the same stream). `dense_skip`: leave rows that
+/// see <= ATTN_MAX_CTX tokens to the dense kernels (decode: bitwise unchanged there).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_sel_rows(
+    qkv: &DeviceBuffer<f32>,
+    k_off: usize,
+    v_off: usize,
+    in_stride: usize,
+    q_norm: &DeviceBuffer<f32>,
+    k_norm: &DeviceBuffer<f32>,
+    st: &mut AttnDevState,
+    sc: &mut QsaScratch,
+    o: &mut DeviceBuffer<f32>,
+    o_stride: usize,
+    pos: &DeviceBuffer<i32>,
+    t: usize,
+    rope_dims: usize,
+    base: f32,
+    eps: f32,
+    prep: bool,
+    dense_skip: bool,
+) -> Result<()> {
+    let (nh, nkv) = (st.nh, st.nkv);
+    assert!(t >= 1 && t <= sc.rows && pos.len() >= t && st.q.len() >= t * nh * 256 && sc.scs.len() >= t * nh * QSA_SEL_STRIDE);
+    assert!(qkv.len() >= (t - 1) * in_stride + v_off + nkv * 256 && o.len() >= (t - 1) * o_stride + nh * 256);
+    let b = qkv.as_ptr();
+    ck(unsafe {
+        sys::wm_attn_sel_rows(
+            b, b.add(k_off), b.add(v_off), q_norm.as_ptr(), k_norm.as_ptr(), st.q.as_mut_ptr(), st.k.as_mut_ptr(), st.v.as_mut_ptr(), sc.sel.as_ptr(),
+            sc.scs.as_mut_ptr(), sc.part.as_mut_ptr(), o.as_mut_ptr(), pos.as_ptr(), rope_dims as c_int, base, eps, nh as c_int, nkv as c_int, t as c_int,
+            in_stride as c_int, o_stride as c_int, prep as c_int, dense_skip as c_int, cur_stream(),
+        )
+    })
 }
 /// Attention decode for the token at `pos` (M3 v0): o [16 x 256] from the projections; appends K/V at `pos`.
 /// Attention decode for the token at `pos` (uploads `pos` into the state, then `attn_decode_at`).

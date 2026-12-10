@@ -5,8 +5,9 @@
 //! written for clarity, not speed: f32 activations, f64 dot products, weights dequantised row by row (scalar
 //! `wm_cpu::dequant`), row-parallel matvecs on std threads.
 //!
-//! Limits: QSA attention without the indexer, which is exact while a query sees ≤ 2048 + 3 tokens (the indexer then
-//! selects every visible token, QWEN4_MATH.md). Text positions only (M-RoPE reduces to plain partial RoPE).
+//! QSA attention with the indexer (A3, `indexer_select`): dense while a query sees ≤ 2048 + 3 tokens (the indexer then
+//! selects every visible token, QWEN4_MATH.md), sparse over the indexer's 512 groups + tail beyond. Text positions only
+//! (M-RoPE reduces to plain partial RoPE).
 use std::thread;
 use wm_core::gguf::{GgufFile, Value};
 use wm_cpu::dequant::{dequant_row, row_bytes};
@@ -180,7 +181,16 @@ enum Mixer<'a> {
         q_norm: Vec<f32>,
         k_norm: Vec<f32>,
         out: Mat<'a>,
+        idx: Indexer<'a>,
     },
+}
+
+/// QSA indexer weights of one attention layer (GGUF `blk.N.indexer.*`; HF `self_attn.indexer`).
+pub struct Indexer<'a> {
+    pub q: Mat<'a>, // [4 heads x 128] rows (HF index_qk_proj, q part)
+    pub k: Mat<'a>, // [128] rows (k part)
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
 }
 
 struct Ple<'a> {
@@ -300,6 +310,12 @@ impl<'a> Model<'a> {
                     q_norm: vecf(files, &b("attn_q_norm.weight"))?,
                     k_norm: vecf(files, &b("attn_k_norm.weight"))?,
                     out: mat(files, &b("attn_output.weight"))?,
+                    idx: Indexer {
+                        q: mat(files, &b("indexer.q_proj.weight"))?,
+                        k: mat(files, &b("indexer.k_proj.weight"))?,
+                        q_norm: vecf(files, &b("indexer.q_norm.weight"))?,
+                        k_norm: vecf(files, &b("indexer.k_norm.weight"))?,
+                    },
                 }
             };
             let ple = if ple_layers.contains(&(l as i64)) {
@@ -534,20 +550,112 @@ fn rope(x: &mut [f32], pos: usize, dims: usize, base: f32) {
     }
 }
 
-/// KV cache of one attention layer: [pos][2 kv heads][256] for K (normed, roped) and V.
-#[derive(Default)]
+/// QSA constants (HF config: indexer_budget 2048, indexer_compress_ratio 4, indexer_head_dim 128, indexer_n_heads 4).
+pub const QSA_BUDGET: usize = 2048;
+pub const QSA_GROUP: usize = 4;
+pub const QSA_HD: usize = 128;
+pub const QSA_HEADS: usize = 4;
+/// A query that sees at most this many tokens attends to all of them (512 complete groups + a 3-token tail).
+pub const QSA_DENSE_MAX: usize = QSA_BUDGET + QSA_GROUP - 1;
+
+/// KV cache of one attention layer: [pos][2 kv heads][256] for K (normed, roped) and V; plus the QSA indexer's raw
+/// keys [pos][128] (W_k x, before the norm) and compressed keys [group][128] (mean of 4 raw keys, k norm, RoPE at the
+/// group's first position), one per complete group.
+#[derive(Default, Clone)]
 pub struct KvCache {
     pub k: Vec<f32>,
     pub v: Vec<f32>,
+    pub idx_raw: Vec<f32>,
+    pub idx_comp: Vec<f32>,
+}
+
+impl KvCache {
+    /// Forget positions >= n (rollback); compressed groups that are no longer complete go too.
+    pub fn truncate(&mut self, n: usize) {
+        let per = 2 * 256; // kv heads x head dim
+        self.k.truncate(n * per);
+        self.v.truncate(n * per);
+        self.idx_raw.truncate(n * QSA_HD);
+        self.idx_comp.truncate(n / QSA_GROUP * QSA_HD);
+    }
+}
+
+/// Indexer step for the token at `pos` (HF `Qwen4MoeTextQSAIndexer.forward` + `select_compression_indices`, one query):
+/// `qv` = W_iq x [4 x 128], `kv_raw` = W_ik x [128]. Appends the raw key; when `pos` completes a group, appends its
+/// compressed key. Returns the selected token positions, ascending (top 512 complete groups by score, ties to the lower
+/// group, expanded to 4 tokens each, then the open tail up to `pos`), or `None` when every visible token is selected.
+pub fn indexer_select(w: &Indexer, qv: &[f32], kv_raw: &[f32], pos: usize, rope_dims: usize, rope_base: f32, c: &mut KvCache) -> Option<Vec<usize>> {
+    let (g, hd) = (QSA_GROUP, QSA_HD);
+    assert_eq!(c.idx_raw.len(), pos * hd, "indexer raw-key cache length must equal pos");
+    c.idx_raw.extend_from_slice(kv_raw);
+    if (pos + 1) % g == 0 {
+        let g0 = pos + 1 - g;
+        let mut mean = vec![0f32; hd];
+        for (d, m) in mean.iter_mut().enumerate() {
+            // HF: keys.float().mean(dim=2)
+            *m = ((0..g).map(|j| c.idx_raw[(g0 + j) * hd + d] as f64).sum::<f64>() / g as f64) as f32;
+        }
+        let mut k = rms_grouped(&mean, &w.k_norm, hd);
+        rope(&mut k, g0, rope_dims, rope_base);
+        assert_eq!(c.idx_comp.len(), g0 / g * hd);
+        c.idx_comp.extend_from_slice(&k);
+    }
+    let n_ctx = pos + 1;
+    let complete = n_ctx / g;
+    if n_ctx <= QSA_DENSE_MAX {
+        return None;
+    }
+    let scores = indexer_scores(w, qv, pos, rope_dims, rope_base, &c.idx_comp[..complete * hd]);
+    let groups = top_groups(&scores, QSA_BUDGET / g);
+    let mut sel: Vec<usize> = groups.iter().flat_map(|&j| (j * g)..(j * g + g)).collect();
+    sel.extend(complete * g..n_ctx);
+    Some(sel)
+}
+
+/// Indexer scores of the query at `pos` over the compressed keys `comp` [groups][128]: q per head RMSNorm + RoPE at
+/// `pos`, then sum_h relu(q_h . k_g) / sqrt(128), f64.
+pub fn indexer_scores(w: &Indexer, qv: &[f32], pos: usize, rope_dims: usize, rope_base: f32, comp: &[f32]) -> Vec<f64> {
+    let hd = QSA_HD;
+    let mut q = vec![0f32; QSA_HEADS * hd];
+    for h in 0..QSA_HEADS {
+        let mut n = rms_grouped(&qv[h * hd..(h + 1) * hd], &w.q_norm, hd);
+        rope(&mut n, pos, rope_dims, rope_base);
+        q[h * hd..(h + 1) * hd].copy_from_slice(&n);
+    }
+    let scale = 1.0 / (hd as f64).sqrt();
+    comp.chunks(hd)
+        .map(|kj| {
+            (0..QSA_HEADS)
+                .map(|h| q[h * hd..(h + 1) * hd].iter().zip(kj).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>().max(0.0))
+                .sum::<f64>()
+                * scale
+        })
+        .collect()
+}
+
+/// The `k` highest scores (ties to the lower index), returned in ascending index order.
+pub fn top_groups(scores: &[f64], k: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap().then(a.cmp(&b)));
+    order.truncate(k);
+    order.sort_unstable();
+    order
 }
 
 /// Attention for one token between the projections and attn_output (QWEN4_MATH.md): `qg` = W_q x [16 x (q 256 | gate 256)],
 /// `kk`, `vv` = W_k x, W_v x [2 x 256]. q/k RMSNorm (gamma folded), partial RoPE (first `rope_dims`), append to the cache,
-/// causal softmax attention (no QSA indexer: exact below 2048 tokens), times sigmoid(gate). Returns [4096].
+/// causal softmax attention over every visible token, times sigmoid(gate). Returns [4096]. Exact model math while the
+/// query sees ≤ `QSA_DENSE_MAX` tokens; `attn_core_sel` takes the indexer's selection beyond.
 #[allow(clippy::too_many_arguments)]
 pub fn attn_core(q_norm: &[f32], k_norm: &[f32], qg: &[f32], kk: &[f32], vv: &[f32], pos: usize, rope_dims: usize, rope_base: f32, kv: &mut KvCache) -> Vec<f32> {
+    assert!(pos < QSA_DENSE_MAX, "dense attention is the model's math only up to {QSA_DENSE_MAX} tokens (use attn_core_sel)");
+    attn_core_sel(q_norm, k_norm, qg, kk, vv, pos, rope_dims, rope_base, kv, None)
+}
+
+/// `attn_core` over the token positions `sel` (ascending, from `indexer_select`), or all of 0..=pos when `None`.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_core_sel(q_norm: &[f32], k_norm: &[f32], qg: &[f32], kk: &[f32], vv: &[f32], pos: usize, rope_dims: usize, rope_base: f32, kv: &mut KvCache, sel: Option<&[usize]>) -> Vec<f32> {
     let (nh, nkv, hd) = (16usize, 2usize, 256usize);
-    assert!(pos < 2048, "wm-ref attention has no QSA indexer: exact only up to 2048 tokens");
     assert_eq!(kv.k.len(), pos * nkv * hd, "KV cache length must equal pos");
     let mut kk = kk.to_vec();
     let mut qs = vec![0f32; nh * hd];
@@ -567,14 +675,22 @@ pub fn attn_core(q_norm: &[f32], k_norm: &[f32], qg: &[f32], kk: &[f32], vv: &[f
     let (kc, vc) = (&mut kv.k, &mut kv.v);
     kc.extend_from_slice(&kk);
     vc.extend_from_slice(vv);
-    let n_ctx = pos + 1;
+    let all: Vec<usize>;
+    let ps: &[usize] = match sel {
+        Some(s) => s,
+        None => {
+            all = (0..=pos).collect();
+            &all
+        }
+    };
     let scale = 1.0 / (hd as f64).sqrt();
     let mut o = vec![0f32; nh * hd];
     for h in 0..nh {
         let g = h / (nh / nkv);
         let qh = &qs[h * hd..(h + 1) * hd];
-        let sc: Vec<f64> = (0..n_ctx)
-            .map(|p| {
+        let sc: Vec<f64> = ps
+            .iter()
+            .map(|&p| {
                 let kp = &kc[(p * nkv + g) * hd..(p * nkv + g + 1) * hd];
                 qh.iter().zip(kp).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() * scale
             })
@@ -584,8 +700,8 @@ pub fn attn_core(q_norm: &[f32], k_norm: &[f32], qg: &[f32], kk: &[f32], vv: &[f
         let z: f64 = e.iter().sum();
         for d in 0..hd {
             let mut acc = 0f64;
-            for p in 0..n_ctx {
-                acc += e[p] * vc[(p * nkv + g) * hd + d] as f64;
+            for (i, &p) in ps.iter().enumerate() {
+                acc += e[i] * vc[(p * nkv + g) * hd + d] as f64;
             }
             o[h * hd + d] = (acc / z) as f32 * sigmoid(gate[h * hd + d]);
         }
@@ -593,11 +709,18 @@ pub fn attn_core(q_norm: &[f32], k_norm: &[f32], qg: &[f32], kk: &[f32], vv: &[f
     o
 }
 
-fn attn(m: &Model, mx: &Mixer, st: &mut MixState, x: &[f32], pos: usize) -> Vec<f32> {
-    let (Mixer::Attn { q, k, v, q_norm, k_norm, out }, MixState::Attn(kv)) = (mx, st) else {
+/// Per-layer indexer selections of the last `forward` (layer index, selected positions); empty while dense.
+pub type Selections = Vec<(usize, Vec<usize>)>;
+
+fn attn(m: &Model, mx: &Mixer, st: &mut MixState, x: &[f32], pos: usize, sel_out: Option<&mut Vec<usize>>) -> Vec<f32> {
+    let (Mixer::Attn { q, k, v, q_norm, k_norm, out, idx }, MixState::Attn(kv)) = (mx, st) else {
         unreachable!()
     };
-    let o = attn_core(q_norm, k_norm, &matvec_c(q, x, "attn"), &matvec_c(k, x, "attn"), &matvec_c(v, x, "attn"), pos, m.rope_dims, m.rope_base, kv);
+    let sel = indexer_select(idx, &matvec_c(&idx.q, x, "idx"), &matvec_c(&idx.k, x, "idx"), pos, m.rope_dims, m.rope_base, kv);
+    let o = attn_core_sel(q_norm, k_norm, &matvec_c(q, x, "attn"), &matvec_c(k, x, "attn"), &matvec_c(v, x, "attn"), pos, m.rope_dims, m.rope_base, kv, sel.as_deref());
+    if let (Some(out), Some(s)) = (sel_out, sel) {
+        *out = s;
+    }
     matvec_c(out, &o, "attn")
 }
 
@@ -732,6 +855,8 @@ pub struct Step {
     pub logits: Vec<f32>,
     /// Per layer: the chosen experts and their weights.
     pub routing: Vec<Vec<(usize, f32)>>,
+    /// Indexer selections (layer, token positions) of the layers past the dense limit.
+    pub selections: Selections,
 }
 
 /// Run one token at position `st.pos` and advance the state.
@@ -744,6 +869,7 @@ pub fn forward(m: &Model, st: &mut State, token: u32) -> Step {
     }
     let mut taps = vec![];
     let mut routing = vec![];
+    let mut selections = vec![];
     for (li, l) in m.layers.iter().enumerate() {
         if let Some(p) = &l.ple {
             let add = ple(p, st, &h);
@@ -752,7 +878,14 @@ pub fn forward(m: &Model, st: &mut State, token: u32) -> Step {
         let (x, inj) = gated_residual(&l.attn_hc, &h);
         let o = match l.mixer {
             Mixer::Gdn { .. } => gdn(&l.mixer, &mut st.mix[li], &x),
-            Mixer::Attn { .. } => attn(m, &l.mixer, &mut st.mix[li], &x, st.pos),
+            Mixer::Attn { .. } => {
+                let mut sel = vec![];
+                let o = attn(m, &l.mixer, &mut st.mix[li], &x, st.pos, Some(&mut sel));
+                if !sel.is_empty() {
+                    selections.push((li, sel));
+                }
+                o
+            }
         };
         let inj = inj.unwrap();
         for s in 0..HC {
@@ -774,12 +907,20 @@ pub fn forward(m: &Model, st: &mut State, token: u32) -> Step {
     let (x, _) = gated_residual(&m.out_hc, &h);
     let logits = matvec_c(&m.head, &x, "head");
     st.pos += 1;
-    Step { taps, logits, routing }
+    Step { taps, logits, routing, selections }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_groups_ties_go_to_lower_index() {
+        let s = [1.0, 3.0, 2.0, 3.0, 0.5, 2.0];
+        assert_eq!(top_groups(&s, 3), vec![1, 2, 3]);
+        assert_eq!(top_groups(&s, 1), vec![1]);
+        assert_eq!(top_groups(&s, 10), vec![0, 1, 2, 3, 4, 5]);
+    }
 
     #[test]
     fn rope_rotates_pairs() {

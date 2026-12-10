@@ -292,6 +292,8 @@ enum MixState {
 struct LayerState {
     mix: MixState,
     ple: Option<cu::PleDevState>,
+    /// A3: the QSA indexer's key caches (attention layers, when the state's capacity exceeds ATTN_MAX_CTX).
+    qsa: Option<cu::QsaCache>,
 }
 
 /// Scratch buffers for one token, one set per device.
@@ -322,6 +324,8 @@ struct Scratch {
     qx: Qx,
     emb: DeviceBuffer<f32>, // PLE n-gram embedding [16 x 128]
     pos: DeviceBuffer<i32>, // the token's position, for graph-safe kernels
+    /// A3: QSA selection / sparse-attention scratch (H2 states with capacity > ATTN_MAX_CTX).
+    qsa: Option<cu::QsaScratch>,
 }
 
 impl Scratch {
@@ -362,6 +366,7 @@ impl Scratch {
             qx: Qx::new(t * 4096)?,
             emb: nb(D)?,
             pos: DeviceBuffer::from_slice(&vec![0i32; t]).map_err(e)?,
+            qsa: None,
         })
     }
 }
@@ -543,6 +548,7 @@ impl<'a> Engine<'a> {
                     Mixer::Attn { .. } => MixState::Attn(cu::AttnDevState::new().map_err(e)?),
                 },
                 ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
+                qsa: None,
             });
         }
         let mut sc = vec![];

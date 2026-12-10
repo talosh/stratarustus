@@ -46,7 +46,11 @@ impl<'a> TpEngine<'a> {
             for c in 0..2 {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let l0 = &self.layers[0][c];
-                sc.push(Scratch::new_rows(l0.router.rows(), 8 * l0.ff, [1, 1, 1], Some(self.head[c].rows()), WMAX)?);
+                let mut s = Scratch::new_rows(l0.router.rows(), 8 * l0.ff, [1, 1, 1], Some(self.head[c].rows()), WMAX)?;
+                if st.cap > cu::ATTN_MAX_CTX {
+                    s.qsa = Some(cu::QsaScratch::new(st.cap, WMAX, 8).map_err(e)?);
+                }
+                sc.push(s);
             }
             for pair in st.layers.iter_mut() {
                 for (c, ls) in pair.iter_mut().enumerate() {
@@ -94,7 +98,7 @@ impl<'a> TpEngine<'a> {
     fn prepare_window(&self, st: &mut TpState, tokens: &[u32]) -> R<()> {
         let t = tokens.len();
         assert!((1..=WMAX).contains(&t));
-        assert!(st.pos + t <= cu::ATTN_MAX_CTX, "context limit {} (no QSA indexer yet)", cu::ATTN_MAX_CTX);
+        assert!(st.pos + t <= st.cap, "context limit {} (state capacity)", st.cap);
         assert!(st.win.as_ref().unwrap().pending.is_none(), "accept the previous window first");
         st.win.as_mut().unwrap().pending = Some((st.pos, st.ple.n_tokens(), t));
         if std::env::var("WM_WIN_STAGE").as_deref() == Ok("0") {
@@ -447,6 +451,7 @@ impl<'a> TpEngine<'a> {
                             .map_err(e)?;
                     }
                 }
+                self.qsa_rows(l, ls, sc, t, &sc.big as *const _, pr, ok, 0)?;
                 sc.qx.set(&sc.mid, t * ok)?;
                 out.mvq_t(&sc.mid, &sc.qx, &mut sc.o, t)
             }

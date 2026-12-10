@@ -1,0 +1,290 @@
+// A3: the QSA indexer of Qwen4's full-attention layers (docs/mvp/CTX_STATUS.md; math: HF transformers
+// models/qwen4_moe/modeling_qwen4_moe.py, Qwen4MoeTextQSAIndexer + select_compression_indices; reference: wm-ref
+// `indexer_select`). Portable: sm_61 and up, plain f32 FMA (BF16 weights are widened by a shift), no tensor cores.
+//   bf16_mv_k       : y = W x for t rows, BF16 weights, f32 accumulation (warp per output row, fixed reduction order)
+//   qsa_compress_k  : the compressed key of every group a row completes: mean of 4 raw keys, RMSNorm, RoPE at 4g
+//   qsa_qprep_k     : indexer q per head: RMSNorm, RoPE at pos (rows past the dense limit only)
+//   qsa_score_k     : sum_h relu(q_h . k_g) / sqrt(128) over the complete groups, 8 rows x 32 groups per tile
+//   qsa_topk_k      : radix select of the top 512 groups (ties to the lower group), ordered compaction, + open tail
+#include <cstdint>
+#include <cmath>
+
+namespace {
+constexpr int IHD = 128, IH = 4, GRP = 4, BUDGET = 2048, KGR = BUDGET / GRP, NSEL = BUDGET + GRP - 1, RING = 1024;
+
+__device__ __forceinline__ float bf_lo(uint32_t u) { return __uint_as_float(u << 16); }
+__device__ __forceinline__ float bf_hi(uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
+
+// y[slot(j) * y_stride + r] = sum_k W[r][k] * x[j * x_stride + k], K % 256 == 0, rows j in blocks of 8.
+// slot(j) = pos[j] % RING when `ring`, else j. `sparse_only`: skip rows that see <= NSEL tokens.
+// W is BF16 [R][K], or f32 when `wf32` (the MTP drafter's indexer, Q8_0 widened at load).
+__global__ void __launch_bounds__(256) bf16_mv_k(const void* __restrict__ W, int wf32, const float* __restrict__ x, int x_stride, float* __restrict__ y,
+                                                 int y_stride, int R, int K, const int* __restrict__ pos, int t, int ring, int sparse_only) {
+    const int r = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (r >= R) return;
+    const uint16_t* w = (const uint16_t*) W + (size_t) r * K;
+    const float* wfp = (const float*) W + (size_t) r * K;
+    for (int j0 = 0; j0 < t; j0 += 8) {
+        const int nj = min(8, t - j0);
+        bool live[8];
+        float acc[8];
+        bool any = false;
+#pragma unroll
+        for (int jj = 0; jj < 8; ++jj) {
+            acc[jj] = 0.f;
+            live[jj] = jj < nj && !(sparse_only && pos[j0 + jj] + 1 <= NSEL);
+            any |= live[jj];
+        }
+        if (!any) continue;
+        for (int k = lane * 8; k < K; k += 256) {
+            float wf[8];
+            if (wf32) {
+                const float4 a = *reinterpret_cast<const float4*>(wfp + k), b = *reinterpret_cast<const float4*>(wfp + k + 4);
+                wf[0] = a.x, wf[1] = a.y, wf[2] = a.z, wf[3] = a.w, wf[4] = b.x, wf[5] = b.y, wf[6] = b.z, wf[7] = b.w;
+            } else {
+                const uint4 u = *reinterpret_cast<const uint4*>(w + k);
+                wf[0] = bf_lo(u.x), wf[1] = bf_hi(u.x), wf[2] = bf_lo(u.y), wf[3] = bf_hi(u.y);
+                wf[4] = bf_lo(u.z), wf[5] = bf_hi(u.z), wf[6] = bf_lo(u.w), wf[7] = bf_hi(u.w);
+            }
+#pragma unroll
+            for (int jj = 0; jj < 8; ++jj) {
+                if (!live[jj]) continue;
+                const float4* xp = reinterpret_cast<const float4*>(x + (size_t) (j0 + jj) * x_stride + k);
+                const float4 a = xp[0], b = xp[1];
+                float s = acc[jj];
+                s = fmaf(wf[0], a.x, s);
+                s = fmaf(wf[1], a.y, s);
+                s = fmaf(wf[2], a.z, s);
+                s = fmaf(wf[3], a.w, s);
+                s = fmaf(wf[4], b.x, s);
+                s = fmaf(wf[5], b.y, s);
+                s = fmaf(wf[6], b.z, s);
+                s = fmaf(wf[7], b.w, s);
+                acc[jj] = s;
+            }
+        }
+#pragma unroll
+        for (int jj = 0; jj < 8; ++jj) {
+            float s = acc[jj];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            if (live[jj] && lane == 0) {
+                const int j = j0 + jj;
+                const int slot = ring ? pos[j] % RING : j;
+                y[(size_t) slot * y_stride + r] = s;
+            }
+        }
+    }
+}
+
+__device__ float block_sum128(float v, float* sh) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
+    __syncthreads();
+    return sh[0] + sh[1] + sh[2] + sh[3];
+}
+
+// RMSNorm (folded gamma) then rotate-half RoPE on the first rope_dims at position p; 128 threads, d = threadIdx.x.
+// Same angle arithmetic as attn_prep_k (double angle, float cos / sin).
+__device__ float norm_rope128(float x, const float* __restrict__ gamma, int p, int rope_dims, float base, float eps, float* sh, float* buf) {
+    const int d = threadIdx.x;
+    const float ms = block_sum128(x * x, sh) / (float) IHD;
+    buf[d] = x * rsqrtf(ms + eps) * gamma[d];
+    __syncthreads();
+    float y = buf[d];
+    const int half = rope_dims / 2;
+    if (d < rope_dims) {
+        const int i = d < half ? d : d - half;
+        const double ang = (double) p * pow((double) base, -2.0 * i / rope_dims);
+        const float c = (float) cos(ang), s = (float) sin(ang);
+        y = d < half ? buf[d] * c - buf[d + half] * s : buf[d] * c + buf[d - half] * s;
+    }
+    return y;
+}
+
+__global__ void __launch_bounds__(128) qsa_compress_k(const float* __restrict__ raw, float* __restrict__ comp, const float* __restrict__ kn,
+                                                      const int* __restrict__ pos, int rope_dims, float base, float eps) {
+    const int p = pos[blockIdx.x];
+    if ((p + 1) % GRP) return;
+    const int g0 = p + 1 - GRP, d = threadIdx.x;
+    __shared__ float sh[4], buf[IHD];
+    float s = 0.f;
+#pragma unroll
+    for (int i = 0; i < GRP; ++i) s += raw[(size_t) ((g0 + i) % RING) * IHD + d];
+    const float y = norm_rope128(s * (1.f / GRP), kn, g0, rope_dims, base, eps, sh, buf);
+    comp[(size_t) (g0 / GRP) * IHD + d] = y;
+}
+
+// grid (IH, t): in place on q [t][IH * IHD]
+__global__ void __launch_bounds__(128) qsa_qprep_k(float* __restrict__ q, const float* __restrict__ qn, const int* __restrict__ pos, int rope_dims,
+                                                   float base, float eps) {
+    const int h = blockIdx.x, j = blockIdx.y, p = pos[j];
+    if (p + 1 <= NSEL) return;
+    __shared__ float sh[4], buf[IHD];
+    float* qh = q + (size_t) j * IH * IHD + h * IHD;
+    const float x = qh[threadIdx.x];
+    const float y = norm_rope128(x, qn, p, rope_dims, base, eps, sh, buf);
+    qh[threadIdx.x] = y;
+}
+
+// grid (gx, ceil(t / 8)), 256 threads; tiles of 8 rows x 32 groups, grid-stride over the groups.
+__global__ void __launch_bounds__(256) qsa_score_k(const float* __restrict__ q, const float* __restrict__ comp, float* __restrict__ gs, int gs_stride,
+                                                   const int* __restrict__ pos, int t) {
+    __shared__ float qs[8][IH * IHD];
+    __shared__ float kt[32][IHD + 1];
+    const int r0 = blockIdx.y * 8, nr = min(8, t - r0), tid = threadIdx.x;
+    int gmax = 0;
+    for (int r = 0; r < nr; ++r) {
+        const int n = pos[r0 + r] + 1;
+        if (n > NSEL) gmax = max(gmax, n / GRP);
+    }
+    if (gmax == 0) return;
+    for (int i = tid; i < nr * IH * IHD; i += 256) qs[i / (IH * IHD)][i % (IH * IHD)] = q[(size_t) (r0 + i / (IH * IHD)) * IH * IHD + i % (IH * IHD)];
+    const int rr = tid >> 5, gl = tid & 31;
+    const int n_r = rr < nr ? pos[r0 + rr] + 1 : 0;
+    const int g_r = n_r > NSEL ? n_r / GRP : 0;
+    const float scale = 0.08838834764831845f;  // 1 / sqrt(128)
+    for (int g0 = blockIdx.x * 32; g0 < gmax; g0 += gridDim.x * 32) {
+        __syncthreads();
+        for (int i = tid; i < 32 * IHD; i += 256) {
+            const int g = g0 + i / IHD;
+            kt[i / IHD][i % IHD] = g < gmax ? comp[(size_t) g * IHD + i % IHD] : 0.f;
+        }
+        __syncthreads();
+        const int g = g0 + gl;
+        if (g < g_r) {
+            float s = 0.f;
+#pragma unroll
+            for (int h = 0; h < IH; ++h) {
+                float dot = 0.f;
+#pragma unroll 8
+                for (int d = 0; d < IHD; ++d) dot = fmaf(qs[rr][h * IHD + d], kt[gl][d], dot);
+                s += fmaxf(dot, 0.f);
+            }
+            gs[(size_t) (r0 + rr) * gs_stride + g] = s * scale;
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t fkey(float f) {
+    const uint32_t b = __float_as_uint(f);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+// exclusive block scan over 1024 threads; `total` = sum over the block
+__device__ int scan1024(int v, int* ws, int& total) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) ws[w] = x;
+    __syncthreads();
+    if (w == 0) {
+        int s = ws[lane];
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, s, o);
+            if (lane >= o) s += y;
+        }
+        ws[lane] = s;
+    }
+    __syncthreads();
+    const int pre = w ? ws[w - 1] : 0;
+    total = ws[31];
+    __syncthreads();
+    return pre + x - v;
+}
+
+// one CTA (1024 threads) per row: sel[j][0..NSEL) = token positions, ascending, -1 padded
+__global__ void __launch_bounds__(1024) qsa_topk_k(const float* __restrict__ gs, int gs_stride, int* __restrict__ sel, const int* __restrict__ pos) {
+    const int j = blockIdx.x, tid = threadIdx.x, n_ctx = pos[j] + 1;
+    int* out = sel + (size_t) j * NSEL;
+    if (n_ctx <= NSEL) {
+        for (int i = tid; i < NSEL; i += 1024) out[i] = i < n_ctx ? i : -1;
+        return;
+    }
+    const int G = n_ctx / GRP;
+    const float* s = gs + (size_t) j * gs_stride;
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t prefix_sh;
+    __shared__ int krem_sh;
+    __shared__ int ws[32];
+    uint32_t prefix = 0;
+    int krem = KGR;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        for (int i = tid; i < 256; i += 1024) hist[i] = 0;
+        __syncthreads();
+        for (int g = tid; g < G; g += 1024) {
+            const uint32_t key = fkey(s[g]);
+            if (pass == 0 || (key >> (shift + 8)) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int cum = 0, b = 255;
+            for (; b > 0; --b) {
+                if (cum + (int) hist[b] >= krem) break;
+                cum += hist[b];
+            }
+            krem_sh = krem - cum;
+            prefix_sh = (prefix << 8) | (uint32_t) b;
+        }
+        __syncthreads();
+        prefix = prefix_sh;
+        krem = krem_sh;
+    }
+    // threshold key = prefix: every key above it is selected, plus the first `krem` keys equal to it
+    int run_sel = 0, run_tie = 0;
+    for (int b0 = 0; b0 < G; b0 += 1024) {
+        const int g = b0 + tid;
+        const uint32_t key = g < G ? fkey(s[g]) : 0u;
+        const int tie = g < G && key == prefix;
+        int tot;
+        const int tie_rank = run_tie + scan1024(tie, ws, tot);
+        run_tie += tot;
+        const int take = g < G && (key > prefix || (tie && tie_rank < krem));
+        const int at = run_sel + scan1024(take, ws, tot);
+        run_sel += tot;
+        if (take) {
+#pragma unroll
+            for (int o = 0; o < GRP; ++o) out[at * GRP + o] = g * GRP + o;
+        }
+    }
+    if (tid < GRP - 1) {
+        const int p = G * GRP + tid;
+        out[BUDGET + tid] = p < n_ctx ? p : -1;
+    }
+}
+}  // namespace
+
+// Raw indexer keys of t rows into the ring (slot pos % 1024), then compressed keys of completed groups.
+// wk [128][2048] bf16; x rows at x + j * x_stride; raw [1024][128]; comp [max_ctx / 4][128].
+extern "C" int wm_qsa_keys(const void* wk, int wf32, const float* kn, const float* x, int x_stride, float* raw, float* comp, const int* pos, int t,
+                           int rope_dims, float base, float eps, void* stream) {
+    if (t < 1 || t + GRP - 1 > RING || x_stride % 4) return 1;
+    cudaStream_t s = (cudaStream_t) stream;
+    bf16_mv_k<<<IHD * 32 / 256, 256, 0, s>>>(wk, wf32, x, x_stride, raw, IHD, IHD, 2048, pos, t, 1, 0);
+    qsa_compress_k<<<t, IHD, 0, s>>>(raw, comp, kn, pos, rope_dims, base, eps);
+    return (int) cudaGetLastError();
+}
+
+// Selection for t rows (after wm_qsa_keys of the same rows). wq [512][2048] bf16; qbuf [t][512] scratch;
+// gs [t][gs_stride >= max_ctx / 4] scratch; sel [t][2051] out. Rows that see <= 2051 tokens get 0..pos.
+extern "C" int wm_qsa_select(const void* wq, int wf32, const float* qn, const float* x, int x_stride, const float* comp, float* qbuf, float* gs,
+                             int gs_stride, int* sel, const int* pos, int t, int rope_dims, float base, float eps, int sms, void* stream) {
+    if (t < 1 || x_stride % 4) return 1;
+    cudaStream_t s = (cudaStream_t) stream;
+    bf16_mv_k<<<IH * IHD * 32 / 256, 256, 0, s>>>(wq, wf32, x, x_stride, qbuf, IH * IHD, IH * IHD, 2048, pos, t, 0, 1);
+    qsa_qprep_k<<<dim3(IH, t), IHD, 0, s>>>(qbuf, qn, pos, rope_dims, base, eps);
+    int gx = (gs_stride + 31) / 32;
+    if (gx > 2 * sms) gx = 2 * sms;
+    if (gx < 1) gx = 1;
+    qsa_score_k<<<dim3(gx, (t + 7) / 8), 256, 0, s>>>(qbuf, comp, gs, gs_stride, pos, t);
+    qsa_topk_k<<<t, 1024, 0, s>>>(gs, gs_stride, sel, pos);
+    return (int) cudaGetLastError();
+}
