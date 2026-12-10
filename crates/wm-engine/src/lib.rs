@@ -116,6 +116,20 @@ impl DevMat {
             _ => self.mv(x, y),
         }
     }
+    /// t rows: x [t][k] (quantised in xq), y [t][rows]; each row as `mvq` computes it (bit-identical).
+    fn mvq_t(&self, x: &DeviceBuffer<f32>, xq: &Qx, y: &mut DeviceBuffer<f32>, t: usize) -> R<()> {
+        let (r, k) = (self.rows(), self.k());
+        match self {
+            DevMat::Q8(w, ..) => cu::q8_0_matvec_dp4a(w, &xq.q, &xq.d, y, r, k, t).map_err(e),
+            DevMat::Q8Planes(w, ..) => w.matvec_t(&xq.q, &xq.d, y, r, k, t).map_err(e),
+            _ => {
+                for j in 0..t {
+                    self.mv(&x.slice(j * k, k), &mut y.slice_mut(j * r, r))?;
+                }
+                Ok(())
+            }
+        }
+    }
     /// y = W x (one token).
     fn mv(&self, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>) -> R<()> {
         match self {
@@ -309,7 +323,11 @@ struct Scratch {
 impl Scratch {
     /// On the current device. `act`: MoE activations [k][ff]; `stage`: v0 expert staging bytes; `logits`: head rows.
     fn new(router_rows: usize, act: usize, stage: [usize; 3], logits: Option<usize>) -> R<Self> {
-        let nb = |n| DeviceBuffer::<f32>::new(n).map_err(e);
+        Scratch::new_rows(router_rows, act, stage, logits, 1)
+    }
+    /// Room for t token rows in every per-token buffer (verify windows); rows are contiguous.
+    fn new_rows(router_rows: usize, act: usize, stage: [usize; 3], logits: Option<usize>, t: usize) -> R<Self> {
+        let nb = |n: usize| DeviceBuffer::<f32>::new(t * n).map_err(e);
         let sb = |n| DeviceBuffer::<u8>::new(n).map_err(e);
         Ok(Scratch {
             h: nb(H)?,
@@ -326,10 +344,10 @@ impl Scratch {
             a: nb(512)?,
             logits_r: nb(router_rows)?,
             gl: nb(1)?,
-            ids: DeviceBuffer::<i32>::new(8).map_err(e)?,
+            ids: DeviceBuffer::<i32>::new(t * 8).map_err(e)?,
             wts: nb(8)?,
             act: nb(act)?,
-            stage: [sb(stage[0])?, sb(stage[1])?, sb(stage[2])?],
+            stage: [sb(stage[0])?, sb(stage[1])?, sb(stage[2])?], // v0 only (t = 1)
             hc: cu::HcScratch::new().map_err(e)?,
             tap: nb(D)?,
             am: nb(4)?,
@@ -337,9 +355,9 @@ impl Scratch {
                 Some(n) => Some(nb(n)?),
                 None => None,
             },
-            qx: Qx::new(4096)?,
+            qx: Qx::new(t * 4096)?,
             emb: nb(D)?,
-            pos: DeviceBuffer::from_slice(&[0i32]).map_err(e)?,
+            pos: DeviceBuffer::from_slice(&vec![0i32; t]).map_err(e)?,
         })
     }
 }
@@ -538,6 +556,10 @@ impl<'a> Engine<'a> {
         Ok(EngineState { layers, ple: wm_ref::State::new(&self.reference), sc, pos: 0 })
     }
 
+    /// GatedResidual over t rows of sc.h -> sc.x (each row bit-identical to t = 1).
+    fn gr_t(g: &Gr, sc: &mut Scratch, t: usize) -> R<()> {
+        cu::hc_gated_residual_p(&sc.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut sc.hc, &mut sc.x, t, EPS, g.planes).map_err(e)
+    }
     fn gr(g: &Gr, sc: &mut Scratch) -> R<()> {
         cu::hc_gated_residual_p(&sc.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut sc.hc, &mut sc.x, 1, EPS, g.planes).map_err(e)
     }
@@ -756,6 +778,20 @@ impl<'a> AnyEngine<'a> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) if en.gpu_argmax => en.forward_greedy(s, token),
             (en, st) => Ok(wm_core::oracle::argmax(&en.forward(st, token)?.logits) as u32),
+        }
+    }
+    /// Verify window (H2 only, E056): each row's full logits.
+    pub fn forward_window(&self, st: &mut AnyState, tokens: &[u32]) -> R<Vec<Vec<f32>>> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_window(s, tokens),
+            _ => Err("verify windows need --tp".into()),
+        }
+    }
+    /// Verify window (H2 only): each row's greedy next token.
+    pub fn forward_window_greedy(&self, st: &mut AnyState, tokens: &[u32]) -> R<Vec<u32>> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_window_greedy(s, tokens),
+            _ => Err("verify windows need --tp".into()),
         }
     }
     pub fn advance(&self, st: &mut AnyState, token: u32) -> R<()> {

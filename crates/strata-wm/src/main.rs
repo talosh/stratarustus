@@ -584,12 +584,122 @@ fn generate(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// E056: verify windows vs serial decoding. Two states on one engine: A runs `forward` token by token, B runs the
+/// same tokens in windows of 1..4; every row's logits must be bitwise equal, and the greedy window ids must equal
+/// the CPU argmax. Then times windows of T against T serial forwards.
+fn window_test(args: &[String]) -> Result<(), String> {
+    let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
+    let pl = wm_engine::Placement { split: vec![(0, 0), (1, 21)], resident_experts: true };
+    let mut en = wm_engine::AnyEngine::load(&ggufs, pl, Some([0, 1]))?;
+    en.set_taps(false);
+    eprintln!("engine: {}", en.describe());
+    let prompt: Vec<u32> = vec![760, 6511, 314, 9338, 369, 11751, 13, 561, 6511, 314, 9564, 369];
+    let (mut a, mut b) = (en.new_state()?, en.new_state()?);
+    let mut seq: Vec<u32> = vec![];
+    let mut last = vec![];
+    for &t in &prompt {
+        last = en.forward(&mut a, t)?.logits;
+        en.forward(&mut b, t)?;
+    }
+    // the continuation: A's own greedy tokens (so the windows see realistic text)
+    for _ in 0..60 {
+        let t = wm_core::oracle::argmax(&last) as u32;
+        seq.push(t);
+        last = en.forward(&mut a, t)?.logits;
+    }
+    // replay A's logits for seq rows by re-running serially on a fresh state C (A has already consumed them)
+    let mut c = en.new_state()?;
+    for &t in &prompt {
+        en.forward(&mut c, t)?;
+    }
+    let mut serial = vec![];
+    for &t in &seq {
+        serial.push(en.forward(&mut c, t)?.logits);
+    }
+    let sizes = [1usize, 2, 3, 4, 4, 3, 2, 1];
+    let (mut i, mut si, mut rows, mut equal, mut greedy_ok) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    while i < seq.len() {
+        let t = sizes[si % sizes.len()].min(seq.len() - i);
+        si += 1;
+        let chunk = &seq[i..i + t];
+        let lw = if si % 2 == 0 {
+            en.forward_window(&mut b, chunk)?
+        } else {
+            // greedy variant: compare ids against the serial logits' argmax
+            let ids = en.forward_window_greedy(&mut b, chunk)?;
+            for (j, &id) in ids.iter().enumerate() {
+                if id as usize == wm_core::oracle::argmax(&serial[i + j]) {
+                    greedy_ok += 1;
+                } else {
+                    eprintln!("row {}: window greedy {id} vs serial argmax {}", i + j, wm_core::oracle::argmax(&serial[i + j]));
+                }
+            }
+            rows += t;
+            equal += t; // logits not downloaded on the greedy path; ids checked above
+            i += t;
+            continue;
+        };
+        for (j, r) in lw.iter().enumerate() {
+            rows += 1;
+            let same = r.len() == serial[i + j].len() && r.iter().zip(&serial[i + j]).all(|(x, y)| x.to_bits() == y.to_bits());
+            if same {
+                equal += 1;
+            } else {
+                let d = r.iter().zip(&serial[i + j]).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                eprintln!("row {} (window of {t}, row {j}): NOT bit-identical, max |diff| {d:e}", i + j);
+            }
+        }
+        i += t;
+    }
+    let greedy_rows = rows - lw_rows(&sizes, seq.len());
+    eprintln!("window vs serial: {equal}/{rows} rows equal (logits bitwise on full-logit windows; greedy ids {greedy_ok}/{greedy_rows})");
+    // timing: windows of T vs T serial forwards, continuing from the current state
+    for t in 1..=4usize {
+        let toks: Vec<u32> = seq[..t].to_vec();
+        let mut ws = vec![];
+        let mut ss = vec![];
+        for _ in 0..20 {
+            let t0 = std::time::Instant::now();
+            en.forward_window_greedy(&mut b, &toks)?;
+            ws.push(t0.elapsed().as_secs_f64() * 1e3);
+            let t0 = std::time::Instant::now();
+            for &x in &toks {
+                en.forward_greedy(&mut c, x)?;
+            }
+            ss.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        ws.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        ss.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        eprintln!("T={t}: window {:.2} ms vs {t} serial {:.2} ms ({:.2} ms/row)", ws[10], ss[10], ws[10] / t as f64);
+    }
+    if equal != rows || greedy_ok != greedy_rows {
+        return Err("window results differ from serial".into());
+    }
+    Ok(())
+}
+
+/// Rows of `n` handled by full-logit windows in `window_test`'s alternating schedule.
+fn lw_rows(sizes: &[usize], n: usize) -> usize {
+    let (mut i, mut si, mut r) = (0usize, 0usize, 0usize);
+    while i < n {
+        let t = sizes[si % sizes.len()].min(n - i);
+        si += 1;
+        if si % 2 == 0 {
+            r += t;
+        }
+        i += t;
+    }
+    r
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("inspect-model") => inspect(&args[1..]),
         Some("tensor-stats") => tensor_stats(&args[1..]),
         Some("ref-forward") => ref_forward(&args[1..]),
+        Some("window-test") => window_test(&args[1..]),
         Some("generate") => generate(&args[1..]),
         Some("doctor") => doctor(),
         Some("oracle-compare") => oracle_compare(&args[1..]),

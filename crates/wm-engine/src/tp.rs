@@ -5,6 +5,8 @@
 use super::*;
 use std::ops::Range;
 
+mod window;
+
 struct TpLayer {
     ple: Option<PleBlock>,
     attn_hc: Gr,
@@ -51,6 +53,8 @@ pub struct TpState {
     /// The same token without the final GatedResidual and vocabulary head (prompt positions whose logits are unused).
     graph_nohead: Option<cu::Graph>,
     use_graph: bool,
+    /// Verify-window scratch (E056), created on first use.
+    win: Option<window::WinState>,
     /// Host time to enqueue the last token (up to the logits download), µs: diagnostic for launch-bound decode.
     pub enqueue_us: f64,
 }
@@ -309,7 +313,7 @@ impl<'a> TpEngine<'a> {
         }
         let ar = cu::Allreduce2::new(self.devs, D).map_err(e)?;
 
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, enqueue_us: 0.0, graph: None, graph_nohead: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).

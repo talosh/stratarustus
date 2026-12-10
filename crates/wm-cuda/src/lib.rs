@@ -386,7 +386,29 @@ impl<T: Copy> std::ops::Deref for DeviceSlice<'_, T> {
         &self.b
     }
 }
+/// A non-owning mutable view of part of a `DeviceBuffer`.
+pub struct DeviceSliceMut<'a, T: Copy> {
+    b: std::mem::ManuallyDrop<DeviceBuffer<T>>,
+    _l: std::marker::PhantomData<&'a mut DeviceBuffer<T>>,
+}
+impl<T: Copy> std::ops::Deref for DeviceSliceMut<'_, T> {
+    type Target = DeviceBuffer<T>;
+    fn deref(&self) -> &DeviceBuffer<T> {
+        &self.b
+    }
+}
+impl<T: Copy> std::ops::DerefMut for DeviceSliceMut<'_, T> {
+    fn deref_mut(&mut self) -> &mut DeviceBuffer<T> {
+        &mut self.b
+    }
+}
 impl<T: Copy> DeviceBuffer<T> {
+    /// Elements off..off + len as a writable buffer (never freed through the view).
+    pub fn slice_mut(&mut self, off: usize, len: usize) -> DeviceSliceMut<'_, T> {
+        assert!(off + len <= self.len, "slice_mut {off}+{len} of {}", self.len);
+        let ptr = unsafe { (self.ptr as *mut T).add(off) } as *mut c_void;
+        DeviceSliceMut { b: std::mem::ManuallyDrop::new(DeviceBuffer { ptr, len, _t: std::marker::PhantomData }), _l: std::marker::PhantomData }
+    }
     /// Elements off..off + len as a read-only buffer (never freed through the view).
     pub fn slice(&self, off: usize, len: usize) -> DeviceSlice<'_, T> {
         assert!(off + len <= self.len, "slice {off}+{len} of {}", self.len);

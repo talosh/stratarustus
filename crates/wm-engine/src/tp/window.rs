@@ -1,0 +1,230 @@
+//! Verify windows (OPTIMIZATION_TRIALS, large experiment; E056): T <= 4 consecutive tokens in one pass.
+//!
+//! Weight-heavy steps run once over all T rows: the GatedResidual (T-wide kernels), quantise + dense projections
+//! (`mvq_t`), the shared-expert down projection, both exchanges (payload T x D) and the head. Recurrent and causal
+//! steps run row by row in order: PLE, the GDN step, attention, routing, the routed experts, the shared gate/up and
+//! the router. Every batched kernel computes each row exactly as its T = 1 form does, so a window's logits are
+//! bit-identical to T serial `forward` calls (tested), and the state it leaves is the serial state.
+use super::*;
+
+pub(crate) const WMAX: usize = 4;
+
+/// Window scratch and exchange (room for WMAX rows), created on first use.
+pub(crate) struct WinState {
+    sc: Vec<Scratch>,
+    ar: cu::Allreduce2,
+}
+
+impl<'a> TpEngine<'a> {
+    fn win_state(&self, st: &mut TpState) -> R<()> {
+        if st.win.is_none() {
+            let mut sc = vec![];
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                let l0 = &self.layers[0][c];
+                sc.push(Scratch::new_rows(l0.router.rows(), 8 * l0.ff, [1, 1, 1], Some(self.head[c].rows()), WMAX)?);
+            }
+            st.win = Some(WinState { sc, ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)? });
+        }
+        Ok(())
+    }
+
+    /// Host side of a window: the PLE history advances token by token; embeddings, PLE rows and positions upload.
+    fn prepare_window(&self, st: &mut TpState, tokens: &[u32]) -> R<()> {
+        let t = tokens.len();
+        assert!((1..=WMAX).contains(&t));
+        assert!(st.pos + t <= cu::ATTN_MAX_CTX, "context limit {} (no QSA indexer yet)", cu::ATTN_MAX_CTX);
+        let (mut hv, mut ev, mut pv) = (Vec::with_capacity(t * H), vec![0f32; t * D], vec![]);
+        for (j, &tok) in tokens.iter().enumerate() {
+            st.ple.push_token(tok);
+            st.ple.pos = st.pos + j;
+            let emb = self.reference.embedding(tok);
+            for _ in 0..4 {
+                hv.extend_from_slice(&emb);
+            }
+            if let Some(em) = (0..self.layers.len()).find_map(|li| wm_ref::ple_embedding(&self.reference, li, &st.ple)) {
+                ev[j * D..j * D + em.len()].copy_from_slice(&em);
+            }
+            pv.push((st.pos + j) as i32);
+        }
+        let w = st.win.as_mut().unwrap();
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            let sc = &mut w.sc[c];
+            sc.h.slice_mut(0, t * H).copy_from(&hv).map_err(e)?;
+            sc.emb.slice_mut(0, t * D).copy_from(&ev).map_err(e)?;
+            sc.pos.slice_mut(0, t).copy_from(&pv).map_err(e)?;
+        }
+        Ok(())
+    }
+
+    /// Run `tokens` (1..=4, consecutive) and return each row's full logits (vocabulary order). State and position
+    /// advance by tokens.len(), exactly as that many `forward` calls would.
+    pub fn forward_window(&self, st: &mut TpState, tokens: &[u32]) -> R<Vec<Vec<f32>>> {
+        let t = tokens.len();
+        self.win_state(st)?;
+        self.prepare_window(st, tokens)?;
+        self.window_body(st, t)?;
+        let w = st.win.as_mut().unwrap();
+        let mut rows = vec![vec![]; t];
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            cu::stream_synchronize().map_err(e)?;
+            let n = self.head[c].rows();
+            let v = w.sc[c].logits.as_ref().unwrap().slice(0, t * n).to_vec().map_err(e)?;
+            for (j, r) in rows.iter_mut().enumerate() {
+                r.extend_from_slice(&v[j * n..(j + 1) * n]);
+            }
+        }
+        st.pos += t;
+        Ok(rows)
+    }
+
+    /// `forward_window` returning each row's greedy next token (device argmax per row and card).
+    pub fn forward_window_greedy(&self, st: &mut TpState, tokens: &[u32]) -> R<Vec<u32>> {
+        let t = tokens.len();
+        self.win_state(st)?;
+        self.prepare_window(st, tokens)?;
+        self.window_body(st, t)?;
+        let w = st.win.as_mut().unwrap();
+        let mut am = vec![];
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            cu::stream_synchronize().map_err(e)?;
+            am.push(w.sc[c].am.slice(0, 4 * t).to_vec().map_err(e)?);
+        }
+        st.pos += t;
+        let n0 = self.head[0].rows();
+        Ok((0..t)
+            .map(|j| {
+                let r = |c: usize| [am[c][4 * j], am[c][4 * j + 1], am[c][4 * j + 2]];
+                cu::argmax_combine(&[(r(0), 0), (r(1), n0)]) as u32
+            })
+            .collect())
+    }
+
+    fn window_body(&self, st: &mut TpState, t: usize) -> R<()> {
+        let k = self.reference.n_used();
+        let ne = self.reference.n_expert();
+        for (li, pair) in self.layers.iter().enumerate() {
+            let w = st.win.as_mut().unwrap();
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                let (l, sc, ls) = (&pair[c], &mut w.sc[c], &mut st.layers[li][c]);
+                if let (Some(p), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
+                    for j in 0..t {
+                        p.key.mv(&sc.emb.slice(j * D, D), &mut sc.big)?;
+                        p.value.mv(&sc.emb.slice(j * D, D), &mut sc.o)?;
+                        cu::ple_at(&p.w, ps, &sc.big, &sc.o, &mut sc.h.slice_mut(j * H, H), &sc.pos.slice(j, 1), EPS).map_err(e)?;
+                    }
+                }
+                Engine::gr_t(&l.attn_hc, sc, t)?;
+                self.mixer_rows(l, ls, sc, t)?;
+            }
+            {
+                let (a, b) = w.sc.split_at_mut(1);
+                w.ar.run(&mut a[0].o, &mut b[0].o, t * D).map_err(e)?;
+            }
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                let (l, sc) = (&pair[c], &mut w.sc[c]);
+                for j in 0..t {
+                    cu::hc_inject(&mut sc.h.slice_mut(j * H, H), &sc.o.slice(j * D, D), &sc.hc.inj.slice(j * 4, 4)).map_err(e)?;
+                }
+                Engine::gr_t(&l.ffn_hc, sc, t)?;
+                self.moe_rows(l, sc, t, k, ne)?;
+            }
+            {
+                let (a, b) = w.sc.split_at_mut(1);
+                w.ar.run(&mut a[0].y, &mut b[0].y, t * D).map_err(e)?;
+            }
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                let sc = &mut w.sc[c];
+                for j in 0..t {
+                    cu::hc_inject(&mut sc.h.slice_mut(j * H, H), &sc.y.slice(j * D, D), &sc.hc.inj.slice(j * 4, 4)).map_err(e)?;
+                }
+            }
+        }
+        let w = st.win.as_mut().unwrap();
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            let sc = &mut w.sc[c];
+            Engine::gr_t(&self.out_hc[c], sc, t)?;
+            sc.qx.set(&sc.x, t * D)?;
+            let n = self.head[c].rows();
+            let lg = sc.logits.as_mut().unwrap();
+            self.head[c].mvq_t(&sc.x, &sc.qx, lg, t)?;
+            for j in 0..t {
+                cu::argmax_shard(&lg.slice(j * n, n), n, &mut sc.am.slice_mut(4 * j, 4)).map_err(e)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The mixer over t rows: one projection launch for all rows, the recurrent / causal core row by row.
+    fn mixer_rows(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, t: usize) -> R<()> {
+        sc.qx.set(&sc.x, t * D)?;
+        match (&l.mixer, &mut ls.mix) {
+            (Mixer::GdnPacked { proj, rows, w, out }, MixState::Gdn(gs)) => {
+                let pr = proj.rows();
+                proj.mvq_t(&sc.x, &sc.qx, &mut sc.big, t)?;
+                let [r0, r1, r2, r3] = *rows;
+                let ok = out.k();
+                for j in 0..t {
+                    let b = j * pr;
+                    let (raw, z) = (sc.big.slice(b, r0), sc.big.slice(b + r0, r1));
+                    let (bt, al) = (sc.big.slice(b + r0 + r1, r2), sc.big.slice(b + r0 + r1 + r2, r3));
+                    cu::gdn_step(w, gs, &raw, &z, &bt, &al, &mut sc.core.slice_mut(j * ok, ok), EPS).map_err(e)?;
+                }
+                sc.qx.set(&sc.core, t * ok)?;
+                out.mvq_t(&sc.core, &sc.qx, &mut sc.o, t)
+            }
+            (Mixer::AttnPacked { proj, rows, q_norm, k_norm, out }, MixState::Attn(ast)) => {
+                let pr = proj.rows();
+                proj.mvq_t(&sc.x, &sc.qx, &mut sc.big, t)?;
+                let [r0, r1, r2] = *rows;
+                let ok = out.k();
+                for j in 0..t {
+                    let b = j * pr;
+                    let (qg, kk, vv) = (sc.big.slice(b, r0), sc.big.slice(b + r0, r1), sc.big.slice(b + r0 + r1, r2));
+                    cu::attn_decode_at(&qg, &kk, &vv, q_norm, k_norm, ast, &mut sc.mid.slice_mut(j * ok, ok), &sc.pos.slice(j, 1), self.rope_dims, self.rope_base, EPS)
+                        .map_err(e)?;
+                }
+                sc.qx.set(&sc.mid, t * ok)?;
+                out.mvq_t(&sc.mid, &sc.qx, &mut sc.o, t)
+            }
+            _ => Err("verify windows need the packed planar mixers (WM_Q8_PLANES=1, WM_GDN_PACK / WM_ATTN_PACK on)".into()),
+        }
+    }
+
+    /// Routed + shared experts over t rows (row by row for now; grouping across rows is the next step).
+    fn moe_rows(&self, l: &TpLayer, sc: &mut Scratch, t: usize, k: usize, ne: usize) -> R<()> {
+        let rr = l.router.rows();
+        if rr != ne + 1 || !l.padded {
+            return Err("verify windows need the merged router and padded experts (defaults)".into());
+        }
+        let (ff, sff) = (l.ff, l.sh_gate.rows());
+        sc.qx.set(&sc.x, t * D)?;
+        for j in 0..t {
+            let x = sc.x.slice(j * D, D);
+            l.router.mv(&x, &mut sc.logits_r.slice_mut(j * rr, rr))?;
+            cu::moe_route(&sc.logits_r.slice(j * rr, rr), ne, k, &mut sc.ids.slice_mut(j * 8, k), &mut sc.wts.slice_mut(j * 8, k)).map_err(e)?;
+            cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids.slice(j * 8, k), &x, &mut sc.act.slice_mut(j * k * ff, k * ff), ff, D, k).map_err(e)?;
+            cu::moe_down_q6k_p(&l.down_exps, &sc.ids.slice(j * 8, k), &sc.wts.slice(j * 8, k), &sc.act.slice(j * k * ff, k * ff), &mut sc.y.slice_mut(j * D, D), ff, D, k)
+                .map_err(e)?;
+            match (&l.sh_gate, &l.sh_up) {
+                (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) => gate
+                    .swiglu(up, &sc.qx.q.slice(j * D, D), &sc.qx.d.slice(j * D / 32, D / 32), &mut sc.a.slice_mut(j * sff, sff), *rows, *kk)
+                    .map_err(e)?,
+                _ => return Err("verify windows need planar shared experts (WM_Q8_PLANES=1)".into()),
+            }
+        }
+        sc.qx.set(&sc.a, t * sff)?;
+        l.sh_down.mvq_t(&sc.a, &sc.qx, &mut sc.o, t)?;
+        for j in 0..t {
+            cu::gated_add_at(&mut sc.y.slice_mut(j * D, D), &sc.o.slice(j * D, D), &sc.logits_r.slice(j * rr, rr), ne, D).map_err(e)?;
+        }
+        Ok(())
+    }
+}
