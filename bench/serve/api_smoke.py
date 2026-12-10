@@ -23,8 +23,18 @@ def check(name, ok, detail=""):
     return ok
 
 
+def headers(url, json_body=False):
+    result = {"Content-Type": "application/json"} if json_body else {}
+    key = os.environ.get("SERVE_SMOKE_KEY")
+    if key:
+        if urllib.parse.urlparse(url).hostname not in ("127.0.0.1", "::1", "localhost"):
+            raise ValueError("authenticated smoke tests require a loopback URL")
+        result["Authorization"] = f"Bearer {key}"
+    return result
+
+
 def post(url, body, timeout=600):
-    req = urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json"})
+    req = urllib.request.Request(url, json.dumps(body).encode(), headers(url, json_body=True))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, json.loads(r.read())
@@ -33,7 +43,7 @@ def post(url, body, timeout=600):
 
 
 def get(url):
-    with urllib.request.urlopen(url, timeout=30) as r:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers(url)), timeout=30) as r:
         return r.status, json.loads(r.read())
 
 
@@ -45,7 +55,7 @@ def stream(base, body, stop_after=None):
     t0 = time.monotonic()
     c.connect()
     sock = c.sock                          # (the response takes the socket over: keep it to close it mid-answer)
-    c.request("POST", "/v1/chat/completions", json.dumps({**body, "stream": True}), {"content-type": "application/json"})
+    c.request("POST", "/v1/chat/completions", json.dumps({**body, "stream": True}), headers(base, json_body=True))
     r = c.getresponse()
     if r.status != 200:
         return [{"status": r.status, "body": r.read().decode(errors="replace")}], None, time.monotonic() - t0
@@ -127,7 +137,7 @@ def smoke(a):
 
     # thinking off, non-stream, greedy: also the greedy check's prompt
     log.mark()
-    body = {"messages": msg("Explain in two sentences why the sky is blue."), "max_tokens": 160, "temperature": 0,
+    body = {"messages": msg("Explain in two sentences why the sky is blue."), "max_tokens": 160, "temperature": 0, "presence_penalty": 0,
             "reasoning_effort": "none"}
     s, r = post(api, body)
     ch = (r.get("choices") or [{}])[0]
@@ -200,7 +210,11 @@ def smoke(a):
     made = len(fin[-1][0].split(",")) if fin else None
     check("disconnect -> engine STOP (finish=cancel)", fin and fin[-1][1] == "cancel" and made < 200, f"{made} tokens made")
     t0 = time.monotonic()
-    s, r = post(api, {"messages": msg("Say OK."), "max_tokens": 10, "temperature": 0, "reasoning_effort": "none"})
+    while True:
+        s, r = post(api, {"messages": msg("Say OK."), "max_tokens": 10, "temperature": 0, "reasoning_effort": "none"})
+        if s != 429 or time.monotonic() - t0 >= 10:
+            break
+        time.sleep(0.05)
     check("next request after the disconnect", s == 200, f"{(time.monotonic() - t0) * 1e3:.0f} ms")
 
     # over the context: a clean error, the engine stays up
@@ -281,4 +295,5 @@ def main():
     sys.exit(0 if smoke(a) else 1)
 
 
-main()
+if __name__ == "__main__":
+    main()

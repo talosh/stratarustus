@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
 use tokio::time::timeout;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
@@ -16,6 +16,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Job {
     pub command: String,
+    pub logprobs: bool,
     pub events: mpsc::Sender<Event>,
     pub slot: OwnedSemaphorePermit,
     pub stop_request: oneshot::Receiver<()>,
@@ -26,6 +27,8 @@ pub struct Job {
 pub enum Event {
     Token {
         id: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        probabilities: Option<Probabilities>,
     },
     Done {
         completion_tokens: usize,
@@ -36,6 +39,12 @@ pub enum Event {
     Error {
         message: &'static str,
     },
+}
+
+#[derive(Serialize)]
+pub struct Probabilities {
+    pub logprob: f64,
+    pub alternatives: Vec<(u32, f64)>,
 }
 
 pub struct Engine {
@@ -88,9 +97,15 @@ impl Engine {
             .ok_or_else(|| io::Error::other("engine output closed"))
     }
 
-    pub async fn run(mut self, jobs: &mut mpsc::Receiver<Job>, context: &AtomicUsize) {
+    pub async fn run(
+        mut self,
+        jobs: &mut mpsc::Receiver<Job>,
+        context: &AtomicUsize,
+        shutdown: &mut watch::Receiver<bool>,
+    ) {
         loop {
             let mut job = tokio::select! {
+                _ = shutdown.wait_for(|stop| *stop) => break,
                 _ = self.child.wait() => break,
                 job = jobs.recv() => match job {
                     Some(job) => job,
@@ -100,7 +115,10 @@ impl Engine {
             if job.events.is_closed() {
                 continue;
             }
-            let result = self.generate(&mut job).await;
+            let result = tokio::select! {
+                _ = shutdown.wait_for(|stop| *stop) => break,
+                result = self.generate(&mut job) => result,
+            };
             match result {
                 Ok(Some(event)) => {
                     drop(job.slot);
@@ -145,10 +163,15 @@ impl Engine {
                     return Ok(None);
                 }
             };
-            let Some(event) = parse_event(&line)? else {
+            let Some(mut event) = parse_event(&line)? else {
                 continue;
             };
-            if !matches!(event, Event::Token { .. }) {
+            if let Event::Token { probabilities, .. } = &mut event {
+                if job.logprobs {
+                    let line = timeout(PROGRESS_TIMEOUT, self.read_line()).await??;
+                    *probabilities = parse_probabilities(&line)?;
+                }
+            } else {
                 return Ok(Some(event));
             }
             if timeout(PROGRESS_TIMEOUT, job.events.send(event))
@@ -165,6 +188,9 @@ impl Engine {
         self.input.write_all(b"STOP\n").await?;
         loop {
             let line = self.read_line().await?;
+            if line.starts_with("LP ") {
+                continue;
+            }
             if let Some(event @ (Event::Done { .. } | Event::Error { .. })) = parse_event(&line)? {
                 return Ok(event);
             }
@@ -177,15 +203,16 @@ pub async fn supervise(
     mut jobs: mpsc::Receiver<Job>,
     context: Arc<AtomicUsize>,
     restart: Option<(OsString, Vec<OsString>, Duration)>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     let Some((program, args, initial_delay)) = restart else {
-        engine.run(&mut jobs, &context).await;
+        engine.run(&mut jobs, &context, &mut shutdown).await;
         return;
     };
     let mut delay = initial_delay;
     loop {
         let started = tokio::time::Instant::now();
-        engine.run(&mut jobs, &context).await;
+        engine.run(&mut jobs, &context, &mut shutdown).await;
         if started.elapsed() >= Duration::from_secs(300) {
             delay = initial_delay;
         }
@@ -196,6 +223,7 @@ pub async fn supervise(
             // Reject any request admitted just before the child cleared readiness.
             tokio::select! {
                 biased;
+                _ = shutdown.wait_for(|stop| *stop) => return,
                 _ = tokio::time::sleep(delay) => {}
                 pending = jobs.recv() => {
                     let Some(pending) = pending else { return; };
@@ -204,7 +232,11 @@ pub async fn supervise(
                 }
             }
             delay = (delay * 2).min(Duration::from_secs(30));
-            match Engine::start(&program, &args).await {
+            let replacement = tokio::select! {
+                _ = shutdown.wait_for(|stop| *stop) => return,
+                result = Engine::start(&program, &args) => result,
+            };
+            match replacement {
                 Ok((replacement, capacity)) => {
                     // A job admitted against the previous engine must not run on the new child.
                     while let Ok(pending) = jobs.try_recv() {
@@ -228,6 +260,7 @@ fn parse_event(line: &str) -> io::Result<Option<Event>> {
     match fields.as_slice() {
         ["T", id] => Ok(Some(Event::Token {
             id: id.parse().map_err(|_| invalid())?,
+            probabilities: None,
         })),
         ["DONE", made, prompt, _, _, finish @ ("stop" | "length" | "cancel"), _, _, reused, ..] => {
             Ok(Some(Event::Done {
@@ -243,4 +276,35 @@ fn parse_event(line: &str) -> io::Result<Option<Event>> {
         ["INFO" | "PP" | "STAT" | "RESUME", ..] => Ok(None),
         _ => Err(invalid()),
     }
+}
+
+fn parse_probabilities(line: &str) -> io::Result<Option<Probabilities>> {
+    let invalid = || io::Error::other("invalid engine log probabilities");
+    let mut fields = line
+        .strip_prefix("LP ")
+        .ok_or_else(invalid)?
+        .split_whitespace();
+    let logprob: f64 = fields
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(invalid)?;
+    let alternatives = fields
+        .map(|entry| {
+            let (id, value) = entry.split_once(':').ok_or_else(invalid)?;
+            let id = id
+                .parse()
+                .ok()
+                .filter(|id| *id < crate::VOCAB_SIZE)
+                .ok_or_else(invalid)?;
+            let value = value.parse::<f64>().map_err(|_| invalid())?;
+            Ok((id, value))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    if !logprob.is_finite() || alternatives.iter().any(|(_, value)| !value.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some(Probabilities {
+        logprob,
+        alternatives,
+    }))
 }

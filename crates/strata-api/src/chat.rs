@@ -6,6 +6,7 @@ use crate::{
 use hyper::StatusCode;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,6 +47,10 @@ pub struct Request {
     frequency_penalty: Option<f32>,
     repetition_penalty: Option<f32>,
     penalty_last_n: Option<i64>,
+    logit_bias: Option<BTreeMap<u32, f32>>,
+    #[serde(default)]
+    logprobs: bool,
+    top_logprobs: Option<u8>,
     #[serde(rename = "user")]
     _user: Option<String>,
 }
@@ -121,20 +126,17 @@ pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, Ap
             "expected one choice and stream_options only when streaming",
         ));
     }
-    let stops = match request.stop.take() {
+    let mut stops = match request.stop.take() {
         Some(Stops::One(stop)) => vec![stop],
         Some(Stops::Many(stops)) => stops,
         None => Vec::new(),
     };
-    if stops.len() > 4
-        || stops
-            .iter()
-            .any(|stop| stop.is_empty() || stop.len() > 4096)
-    {
+    if stops.len() > 4 || stops.iter().any(|stop| stop.len() > 4096) {
         return Err(bad(
-            "stop must contain up to four nonempty strings of at most 4096 bytes",
+            "stop must contain up to four strings of at most 4096 bytes",
         ));
     }
+    stops.retain(|stop| !stop.is_empty());
     if request
         .tool_choice
         .as_ref()
@@ -207,6 +209,9 @@ pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, Ap
         .or(request.max_tokens)
         .filter(|n| *n > 0)
         .map_or(available, |n| available.min(n as usize));
+    if request.top_logprobs.is_some() && !request.logprobs {
+        return Err(bad("top_logprobs requires logprobs"));
+    }
     let generation = Generate {
         prompt_ids,
         max_tokens,
@@ -227,6 +232,10 @@ pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, Ap
         frequency_penalty: request.frequency_penalty,
         repetition_penalty: request.repetition_penalty,
         penalty_last_n: request.penalty_last_n,
+        logit_bias: request.logit_bias,
+        logprobs: request
+            .logprobs
+            .then_some(request.top_logprobs.unwrap_or(0)),
         ..Generate::default()
     };
     let (events, stop) = submit(&api, &generation)?;
@@ -248,6 +257,7 @@ pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, Ap
         stop: Some(stop),
         output: Output::new(thinking, stops, tools),
         utf8: Vec::new(),
+        probabilities: VecDeque::new(),
     };
     if let Some(opening) = forced {
         reader.output.push(&opening, false);
@@ -265,9 +275,14 @@ pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, Ap
         let mut answer = String::new();
         let mut reasoning = String::new();
         let mut calls = Vec::new();
+        let mut logprobs = Map::new();
         loop {
             let (deltas, done) = reader.next().await?;
-            for delta in deltas {
+            for (delta, entries) in deltas {
+                if let (Delta::Text(channel, _), Some(entries)) = (&delta, entries) {
+                    let part = logprobs.entry(channel.key()).or_insert_with(|| json!([]));
+                    part.as_array_mut().unwrap().extend(entries);
+                }
                 match delta {
                     Delta::Text(Channel::Content, text) => answer.push_str(&text),
                     Delta::Text(Channel::Reasoning, text) => reasoning.push_str(&text),
@@ -285,12 +300,15 @@ pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, Ap
                     }
                     message["tool_calls"] = json!(calls);
                 }
+                let mut choice = json!({"index": 0, "message": message, "finish_reason": finish});
+                if request.logprobs {
+                    choice["logprobs"] = Value::Object(logprobs);
+                }
                 return Ok(json_response(
                     StatusCode::OK,
                     json!({
                         "id": response.id, "created": response.created, "model": response.model.as_ref(),
-                        "object": "chat.completion", "usage": usage,
-                        "choices": [{"index": 0, "message": message, "finish_reason": finish}]
+                        "object": "chat.completion", "usage": usage, "choices": [choice]
                     }),
                 ));
             }
@@ -331,35 +349,49 @@ async fn stream(
     mut reader: Reader,
     response: Completion,
     include_usage: bool,
-    out: mpsc::Sender<String>,
+    out: mpsc::Sender<Option<String>>,
 ) {
-    if out
-        .send(response.delta(
-            json!({"role": "assistant", "content": ""}),
-            None,
-            include_usage,
-        ))
-        .await
-        .is_err()
-    {
-        return;
-    }
+    let mut opened = false;
+    let period = std::time::Duration::from_secs(10);
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut index = 0;
     loop {
         let result = tokio::select! {
             _ = out.closed() => return,
+            _ = heartbeat.tick() => {
+                if out.send(None).await.is_err() { return; }
+                continue;
+            }
             result = reader.next() => result,
         };
         let (deltas, done) = match result {
             Ok(result) => result,
             Err(error) => {
                 let _ = out
-                    .send(json!({"error": {"type":"server_error","message":error.1}}).to_string())
+                    .send(Some(
+                        json!({"error": {"type":"server_error","message":error.1}}).to_string(),
+                    ))
                     .await;
                 return;
             }
         };
-        for delta in deltas {
+        if !opened && (!deltas.is_empty() || done.is_some()) {
+            opened = true;
+            let role = response.delta(
+                json!({"role": "assistant", "content": ""}),
+                None,
+                include_usage,
+            );
+            if out.send(Some(role)).await.is_err() {
+                return;
+            }
+        }
+        for (delta, entries) in deltas {
+            let logprobs = match (&delta, entries) {
+                (Delta::Text(channel, _), Some(entries)) => Some(json!({(channel.key()): entries})),
+                _ => None,
+            };
             let delta = match delta {
                 Delta::Text(Channel::Content, text) => json!({"content": text}),
                 Delta::Text(Channel::Reasoning, text) => json!({"reasoning_content": text}),
@@ -370,8 +402,14 @@ async fn stream(
                     json!({"tool_calls": [tool]})
                 }
             };
+            let mut choice = json!({"index": 0, "delta": delta, "finish_reason": null});
+            if let Some(logprobs) = logprobs {
+                choice["logprobs"] = logprobs;
+            }
             if out
-                .send(response.delta(delta, None, include_usage))
+                .send(Some(
+                    response.chunk(json!([choice]), include_usage.then_some(Value::Null)),
+                ))
                 .await
                 .is_err()
             {
@@ -380,19 +418,19 @@ async fn stream(
         }
         if let Some((finish, usage)) = done {
             if out
-                .send(response.delta(json!({}), Some(finish), include_usage))
+                .send(Some(response.delta(json!({}), Some(finish), include_usage)))
                 .await
                 .is_ok()
             {
                 if include_usage
                     && out
-                        .send(response.chunk(json!([]), Some(usage)))
+                        .send(Some(response.chunk(json!([]), Some(usage))))
                         .await
                         .is_err()
                 {
                     return;
                 }
-                let _ = out.send("[DONE]".into()).await;
+                let _ = out.send(Some("[DONE]".into())).await;
             }
             return;
         }
@@ -405,17 +443,20 @@ struct Reader {
     stop: Option<oneshot::Sender<()>>,
     output: Output,
     utf8: Vec<u8>,
+    probabilities: VecDeque<(String, Value)>,
 }
 
 type Terminal = (&'static str, Value);
+type AnnotatedDelta = (Delta, Option<Vec<Value>>);
 
 impl Reader {
-    async fn next(&mut self) -> Result<(Vec<Delta>, Option<Terminal>), ApiError> {
+    async fn next(&mut self) -> Result<(Vec<AnnotatedDelta>, Option<Terminal>), ApiError> {
         match self.events.recv().await.ok_or_else(unavailable)? {
             Event::Token {
                 id: 248044 | 248046,
+                ..
             } => Ok((Vec::new(), None)),
-            Event::Token { id } => {
+            Event::Token { id, probabilities } => {
                 let bytes = self.tokenizer.bytes(id).ok_or(ApiError(
                     StatusCode::BAD_GATEWAY,
                     "engine returned an invalid token",
@@ -423,11 +464,27 @@ impl Reader {
                 self.utf8.extend_from_slice(bytes);
                 let (text, consumed) = decode_prefix(&self.utf8);
                 self.utf8.drain(..consumed);
+                if let Some(probabilities) =
+                    probabilities.filter(|_| !self.output.tool && !self.output.stopped)
+                {
+                    let alternatives: Vec<_> = probabilities.alternatives.into_iter()
+                        .filter_map(|(id, value)| {
+                            let bytes = self.tokenizer.bytes(id)?;
+                            Some(json!({"token": String::from_utf8_lossy(bytes), "bytes": bytes, "logprob": value}))
+                        }).collect();
+                    self.probabilities.push_back((text.clone(), json!({
+                        "token": text, "bytes": bytes, "logprob": probabilities.logprob, "top_logprobs": alternatives
+                    })));
+                }
                 let deltas = self.output.push(&text, false);
                 if self.output.stopped {
                     if let Some(stop) = self.stop.take() {
                         let _ = stop.send(());
                     }
+                }
+                let deltas = self.annotate(deltas);
+                if self.output.tool || self.output.stopped {
+                    self.probabilities.clear();
                 }
                 Ok((deltas, None))
             }
@@ -452,7 +509,7 @@ impl Reader {
                     "length"
                 };
                 Ok((
-                    deltas,
+                    self.annotate(deltas),
                     Some((
                         finish,
                         json!({
@@ -465,6 +522,53 @@ impl Reader {
             }
             Event::Error { message } => Err(ApiError(StatusCode::BAD_GATEWAY, message)),
         }
+    }
+    fn annotate(&mut self, deltas: Vec<Delta>) -> Vec<AnnotatedDelta> {
+        deltas
+            .into_iter()
+            .map(|delta| {
+                let entries = match &delta {
+                    Delta::Text(_, text) => self.take_probabilities(text),
+                    Delta::Tool(_) => None,
+                };
+                (delta, entries)
+            })
+            .collect()
+    }
+
+    // Delimiters and stop holdback can consume source tokens without emitting them.
+    // Attach entries only when their decoded pieces spell the entire outgoing delta.
+    fn take_probabilities(&mut self, text: &str) -> Option<Vec<Value>> {
+        if self.probabilities.is_empty() {
+            return None;
+        }
+        let mut source = String::new();
+        let mut offsets = Vec::new();
+        for (piece, _) in &self.probabilities {
+            offsets.push(source.len());
+            source.push_str(piece);
+        }
+        for (offset, _) in source.match_indices(text) {
+            if let Some(start) = offsets.iter().position(|&n| n == offset) {
+                let stop = offset + text.len();
+                let end = if stop == source.len() {
+                    Some(offsets.len())
+                } else {
+                    offsets.iter().position(|&n| n == stop)
+                };
+                if let Some(end) = end {
+                    return Some(
+                        self.probabilities
+                            .drain(..end)
+                            .skip(start)
+                            .map(|(_, value)| value)
+                            .collect(),
+                    );
+                }
+            }
+        }
+        self.probabilities.clear();
+        None
     }
 }
 
@@ -497,6 +601,15 @@ fn decode_prefix(bytes: &[u8]) -> (String, usize) {
 enum Channel {
     Reasoning,
     Content,
+}
+
+impl Channel {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Reasoning => "reasoning_content",
+            Self::Content => "content",
+        }
+    }
 }
 
 enum Delta {

@@ -28,7 +28,7 @@ The implementation uses Hyper and Tokio around the repository's line protocol. T
 
 `GET /health` and `GET /api/health` report engine readiness. The authenticated `/v1/models` and `/models` routes list or retrieve the configured model. `POST /internal/generate` accepts explicit Qwen4 prompt token IDs and returns token IDs plus finish metadata as JSON or SSE. With `stream: true`, each SSE data payload is a JSON token, done or error event. The done event reports completion, prompt and reused token counts. Stream close before a terminal event indicates an incomplete response.
 
-The listener binds to loopback and requires `STRATA_API_KEY` for discovery and generation. It accepts Bearer or `x-api-key` headers. The internal endpoint uses greedy decoding by default and rejects requests whose prompt plus requested output exceeds the reported context. A busy engine returns 429. On SSE disconnect the worker sends STOP and drains to a terminal event before admitting a new request. A failed child makes health return 503. On child failure the frontend marks readiness unavailable, reaps the child and retries with backoff from one to 30 seconds. It reports the context from the new child’s READY message.
+The listener binds to loopback and requires `STRATA_API_KEY` for discovery and generation. It accepts Bearer or `x-api-key` headers. The internal endpoint uses greedy decoding by default and rejects requests whose prompt plus requested output exceeds the reported context. A busy engine returns 429. On SSE disconnect the worker sends STOP and drains to a terminal event before admitting a new request. A failed child makes health return 503. On child failure the frontend marks readiness unavailable, reaps the child and retries with backoff from one to 30 seconds. SIGTERM and SIGINT stop admission and reap the engine. It reports the context from the new child’s READY message.
 
 Run the GPU-free smoke test:
 
@@ -49,19 +49,31 @@ target/release/strata-api 127.0.0.1:8097 qwen4 -- \
 
 ## Native chat checkpoint
 
-Set \`STRATA_API_TOKENIZER\` to the Q6 pack's \`tokenizer\` directory. The frontend reads the vocabulary, token types and ranked merges and implements the text-only Qwen4 template. \`POST /v1/chat/completions\` supports JSON and SSE with reasoning deltas, function calls, usage, stop strings and Qwen4 sampling defaults. Named and required tools can be forced with thinking off. The in-memory HTTP smoke uses the real pack and a mock engine to verify split Unicode, stop handling, tool calls, EOS suppression and SSE termination.
+Set `STRATA_API_TOKENIZER` to the Q6 pack's `tokenizer` directory. The frontend reads the vocabulary, token types and ranked merges and implements the text-only Qwen4 template. `POST /v1/chat/completions` supports JSON and SSE with reasoning deltas, function calls, usage, stop strings, Qwen4 sampling defaults, logprobs and logit bias against the A2 engine protocol. Named and required tools can be forced with thinking off. The in-memory HTTP smoke uses the real pack and a mock engine to verify split Unicode, stop handling, tool calls, EOS suppression and SSE termination.
 
-Compare prompt text, token IDs and decoded bytes against pinned Python with these commands. Set \`STRATA_PYTHON\` to a Python interpreter with \`regex\` and \`jinja2\` installed and \`PINNED_TERMINAL\` to the pinned upstream checkout's terminal directory.
+Compare prompt text, token IDs and decoded bytes against pinned Python with these commands. Set `STRATA_PYTHON` to a Python interpreter with `regex` and `jinja2` installed and `PINNED_TERMINAL` to the pinned upstream checkout's terminal directory.
 
-\`\`\`sh
+```sh
 oracle=$(mktemp)
 "$STRATA_PYTHON" bench/serve/rust_prompt_oracle.py "$PINNED_TERMINAL" "$STRATA_API_TOKENIZER" >"$oracle"
 STRATA_API_PROMPT_ORACLE="$oracle" cargo test --offline --locked \
   --manifest-path crates/strata-api/Cargo.toml --target-dir target -- --include-ignored
-\`\`\`
+```
+
+## Live Q6 staging
+
+Build both binaries from this checkout. The runner checks GPU and production status under the shared GPU lock. It runs the native API smoke, compares greedy API IDs with direct engine output, then runs repeated Python/Rust/Rust/Python blocks on the same two-card Q6 engine. Both arms hold model, context, prompts and sampling fixed, with MTP off. The run directory receives the resolved settings, raw SSE and token traces, and a summary. Timings enter the summary after parity passes.
+
+~~~
+cargo build --offline --locked --release -p strata-wm
+cargo build --offline --locked --release --manifest-path crates/strata-api/Cargo.toml --target-dir target
+python3 bench/serve/rust_api_stage.py --engine target/release/strata-wm --native target/release/strata-api \
+  --python "$STRATA_PYTHON" --terminal "$PINNED_TERMINAL" --trunk "$TRUNK_GGUF" --ple "$PLE_GGUF" \
+  --tokenizer "$STRATA_API_TOKENIZER" --gpu-lock "$GPU_LOCK" --out bench/runs/native-q6-001
+~~~
 
 ## Cutover gates
 
-1. Load the Q6 tokenizer pack natively and match Python prompt text, prompt IDs and byte decoding over representative chat transcripts. Use the pack's actual vocabulary, token types, merge order and Qwen4 dialect.
-2. Implement OpenAI Chat Completions with streaming and non-streaming output. Compare reasoning, tools, stop sequences, malformed requests, usage, errors and prefix reuse against A2 with a deterministic engine. Use the client inventory to prioritize Anthropic Messages and OpenAI Responses.
-3. Compare health, admission, long-context limits, engine failures, restart and operational probes on a staging listener. Verify the Westmere release binary with objdump. Run real two-card Q6 token parity and interleaved A/B API timings with the same prompts, model and effective sampling. Get the owner's approval before changing services.
+- Five offline fixture prompts match the pinned Python renderer, token IDs and decoded bytes (API002). The in-memory HTTP suite covers protocol and chat, UTF-8, stop strings, cancellation, tool calls, logprobs, restart and shutdown.
+- Run live staging on the P5000 host. Verify auth, /health and the two-card engine through the real listener. Both host wrappers probe /health. The sandbox currently denies IPv4 sockets and cannot reach the NVIDIA driver.
+- Test client transcripts for advanced parser behavior and tool choice with thinking enabled. Confirm usage of Anthropic Messages, OpenAI Responses and other operational routes before implementing those contracts. Service changes require owner approval.

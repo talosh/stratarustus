@@ -24,7 +24,8 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
 const VOCAB_SIZE: u32 = 248320; // Qwen4, strata-wm/src/serve.rs
@@ -37,6 +38,7 @@ struct Api {
     context: Arc<AtomicUsize>,
     tokenizer: Option<Arc<tokenizer::Tokenizer>>,
     jobs: mpsc::Sender<Job>,
+    shutdown: watch::Sender<bool>,
     slot: Arc<Semaphore>,
 }
 
@@ -206,6 +208,8 @@ struct Generate {
     frequency_penalty: Option<f32>,
     repetition_penalty: Option<f32>,
     penalty_last_n: Option<i64>,
+    logit_bias: Option<std::collections::BTreeMap<u32, f32>>,
+    logprobs: Option<u8>,
 }
 
 impl Generate {
@@ -256,6 +260,29 @@ impl Generate {
         if last_n != 64 {
             write!(line, " penalty_last_n={last_n}").unwrap();
         }
+        if let Some(k) = self.logprobs {
+            if k > 20 {
+                return Err(bad("top_logprobs must be between 0 and 20"));
+            }
+            write!(line, " logprobs={k}").unwrap();
+        }
+        if let Some(biases) = self.logit_bias.as_ref().filter(|values| !values.is_empty()) {
+            if biases
+                .iter()
+                .any(|(&id, value)| id >= VOCAB_SIZE || !(-100.0..=100.0).contains(value))
+                || (biases.len() == VOCAB_SIZE as usize
+                    && biases.values().all(|&value| value == -100.0))
+            {
+                return Err(bad("invalid logit_bias"));
+            }
+            line.push_str(" logit_bias=");
+            for (index, (id, value)) in biases.iter().enumerate() {
+                if index != 0 {
+                    line.push(',');
+                }
+                write!(line, "{id}:{value}").unwrap();
+            }
+        }
         line.push(' ');
         for (index, id) in self.prompt_ids.iter().enumerate() {
             if index > 0 {
@@ -291,6 +318,7 @@ fn submit(
     api.jobs
         .try_send(Job {
             command,
+            logprobs: request.logprobs.is_some(),
             events,
             slot,
             stop_request,
@@ -299,8 +327,16 @@ fn submit(
     Ok((rx, stop))
 }
 
-fn sse_response(stream: impl tokio_stream::Stream<Item = String> + Send + 'static) -> HttpResponse {
-    let stream = stream.map(|data| Ok(Frame::data(Bytes::from(format!("data: {data}\n\n")))));
+fn sse_response(
+    stream: impl tokio_stream::Stream<Item = Option<String>> + Send + 'static,
+) -> HttpResponse {
+    let stream = stream.map(|data| {
+        let bytes = match data {
+            Some(data) => Bytes::from(format!("data: {data}\n\n")),
+            None => Bytes::from_static(b": keep-alive\n\n"),
+        };
+        Ok(Frame::data(bytes))
+    });
     let mut response = Response::new(StreamBody::new(stream).boxed_unsync());
     response
         .headers_mut()
@@ -315,18 +351,28 @@ async fn generate(api: Api, request: Generate) -> Result<HttpResponse, ApiError>
     let (mut rx, _stop) = submit(&api, &request)?;
     if request.stream {
         return Ok(sse_response(
-            ReceiverStream::new(rx).map(|event| event_json(&event)),
+            ReceiverStream::new(rx).map(|event| Some(event_json(&event))),
         ));
     }
     let mut token_ids = Vec::new();
+    let mut probabilities = Vec::new();
     while let Some(event) = rx.recv().await {
         match event {
-            Event::Token { id } => token_ids.push(id),
+            Event::Token {
+                id,
+                probabilities: token_probs,
+            } => {
+                token_ids.push(id);
+                if request.logprobs.is_some() {
+                    probabilities.push(token_probs);
+                }
+            }
             done @ Event::Done { .. } => {
-                return Ok(json_response(
-                    StatusCode::OK,
-                    json!({ "token_ids": token_ids, "result": done }),
-                ));
+                let mut body = json!({ "token_ids": token_ids, "result": done });
+                if request.logprobs.is_some() {
+                    body["probabilities"] = json!(probabilities);
+                }
+                return Ok(json_response(StatusCode::OK, body));
             }
             Event::Error { message } => return Err(ApiError(StatusCode::BAD_GATEWAY, message)),
         }
@@ -373,20 +419,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tokenizer = env::var_os("STRATA_API_TOKENIZER")
         .map(|dir| tokenizer::Tokenizer::load(std::path::Path::new(&dir)).map(Arc::new))
         .transpose()?;
-    let mut api = start_api(
-        model,
-        key,
-        &program,
-        &args.collect::<Vec<_>>(),
-        Some(Duration::from_secs(1)),
-    )
-    .await?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let args = args.collect::<Vec<_>>();
+    let (mut api, worker) = tokio::select! {
+        result = start_api(model, key, &program, &args, Some(Duration::from_secs(1))) => result?,
+        _ = term.recv() => return Ok(()),
+        _ = interrupt.recv() => return Ok(()),
+    };
     api.tokenizer = tokenizer;
     eprintln!("strata-api listening on {}", listener.local_addr()?);
-    loop {
-        let (connection, _) = listener.accept().await?;
-        tokio::spawn(serve_connection(api.clone(), connection));
-    }
+    let result = loop {
+        tokio::select! {
+            _ = term.recv() => break Ok(()),
+            _ = interrupt.recv() => break Ok(()),
+            accepted = listener.accept() => match accepted {
+                Ok((connection, _)) => { tokio::spawn(serve_connection(api.clone(), connection)); }
+                Err(error) => break Err(error),
+            }
+        }
+    };
+    drop(listener);
+    api.shutdown.send_replace(true);
+    worker.await?;
+    result?;
+    Ok(())
 }
 
 async fn start_api(
@@ -395,20 +452,29 @@ async fn start_api(
     program: &std::ffi::OsString,
     args: &[std::ffi::OsString],
     restart_delay: Option<Duration>,
-) -> io::Result<Api> {
+) -> io::Result<(Api, tokio::task::JoinHandle<()>)> {
     let (engine, context) = Engine::start(program, args).await?;
     let (jobs, rx) = mpsc::channel(1);
+    let (shutdown, stopping) = watch::channel(false);
     let context = Arc::new(AtomicUsize::new(context));
     let restart = restart_delay.map(|delay| (program.clone(), args.to_vec(), delay));
-    tokio::spawn(engine::supervise(engine, rx, context.clone(), restart));
-    Ok(Api {
+    let worker = tokio::spawn(engine::supervise(
+        engine,
+        rx,
+        context.clone(),
+        restart,
+        stopping,
+    ));
+    let api = Api {
         model: model.into(),
         key: key.into(),
         context,
         tokenizer: None,
         jobs,
+        shutdown,
         slot: Arc::new(Semaphore::new(1)),
-    })
+    };
+    Ok((api, worker))
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ serde = { version = "1", features = ["derive"] }
 # serde_json's std feature enables memchr's runtime-dispatched AVX code.
 serde_json = { version = "1", default-features = false, features = ["alloc", "preserve_order"] }
 subtle = "2.6"
-tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
 
 # Keep serde_json alloc-only even when the engine is built in the same checkout.

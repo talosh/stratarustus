@@ -4,7 +4,7 @@ How to pick up this work cold. Read `AGENTS.md` first.
 
 ## Native Rust API
 
-On `production-rust-api`, see [the upstream audit and smoke command](docs/mvp/RUST_API.md). Build `strata-api` independently from CUDA with `cargo build --locked --release --manifest-path crates/strata-api/Cargo.toml --target-dir target`. The mock HTTP smoke test uses a duplex connection without sockets or CUDA. The Python A2 baseline is on `mvp-api`.
+Build the standalone frontend in [crates/strata-api](crates/strata-api) and its A2-compatible engine from the same checkout. Set STRATA_API_TOKENIZER to the Q6 pack tokenizer directory and STRATA_API_KEY outside Git. [Native chat and staging](docs/mvp/RUST_API.md) has the Python parity fixture command and the GPU-locked smoke and ABBA run.
 
 ## Machine and access
 

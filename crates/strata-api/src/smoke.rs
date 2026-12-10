@@ -60,7 +60,7 @@ async fn http_and_engine_protocol() {
 }
 
 async fn exercise() {
-    let api = start_api(
+    let (api, _worker) = start_api(
         "smoke".into(),
         "test-only-key".into(),
         &"sh".into(),
@@ -126,7 +126,7 @@ async fn exercise() {
 
 #[tokio::test]
 async fn child_is_restarted_after_failure() {
-    let api = start_api(
+    let (api, _worker) = start_api(
         "smoke".into(),
         "test-only-key".into(),
         &"sh".into(),
@@ -155,6 +155,12 @@ async fn child_is_restarted_after_failure() {
 #[tokio::test]
 #[ignore = "requires STRATA_API_TOKENIZER pointing to the Q6 pack tokenizer directory"]
 async fn chat_http_with_q6_tokenizer() {
+    timeout(Duration::from_secs(20), exercise_chat())
+        .await
+        .unwrap();
+}
+
+async fn exercise_chat() {
     const CHAT_MOCK: &str = r#"
 set -eu
 printf 'READY 2048 stop\n'
@@ -176,11 +182,15 @@ while read -r line; do
             done
             printf 'DONE 26 78 1 1 stop 0 0 0 0 0\n'
             ;;
+        "GEN 33 "*)
+            case "$line" in *" logprobs=2 logit_bias=7730:-100 "*) ;; *) exit 5 ;; esac
+            printf 'T 248069\nLP -1\nT 15666\nLP -0.5 15666:-0.5 57590:-1.5\nT 248046\nLP -0.25\nDONE 3 23 1 1 stop 0 0 0 0 0\n'
+            ;;
         *) exit 4 ;;
     esac
 done
 "#;
-    let mut api = start_api(
+    let (mut api, _worker) = start_api(
         "smoke".into(),
         "test-only-key".into(),
         &"sh".into(),
@@ -217,4 +227,44 @@ done
     assert!(reply.contains(r#""completion_tokens":26"#));
     assert!(reply.contains("data: [DONE]\n\n"));
     assert!(!reply.contains("<|im_end|>"));
+    let body = r#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":33,"temperature":0,
+                   "logprobs":true,"top_logprobs":2,"logit_bias":{"7730":-100}}"#;
+    let reply = read_request(&api, "POST", PATH, AUTH, body).await;
+    let json: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let entry = &json["choices"][0]["logprobs"]["content"][0];
+    assert_eq!(entry["token"], "Answer");
+    assert_eq!(entry["logprob"], -0.5);
+    assert_eq!(entry["top_logprobs"][1]["token"], "Paris");
+}
+
+#[tokio::test]
+async fn shutdown_reaps_an_active_engine() {
+    let (api, worker) = start_api(
+        "smoke".into(),
+        "test-only-key".into(),
+        &"sh".into(),
+        &["-c".into(), MOCK.into()],
+        Some(Duration::from_millis(100)),
+    )
+    .await
+    .unwrap();
+    let mut client = request(
+        &api,
+        "POST",
+        "/internal/generate",
+        "Authorization: Bearer test-only-key\r\n",
+        r#"{"prompt_ids":[2],"max_tokens":2,"stream":true}"#,
+    )
+    .await;
+    timeout(Duration::from_secs(3), async {
+        let mut output = Vec::new();
+        while !output.windows(7).any(|bytes| bytes == b"\"id\":13") {
+            output.push(client.read_u8().await.unwrap());
+        }
+        api.shutdown.send_replace(true);
+        worker.await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(!api.loaded());
 }
