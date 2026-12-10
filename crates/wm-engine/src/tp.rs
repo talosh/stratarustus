@@ -7,7 +7,6 @@ use std::ops::Range;
 
 mod mtp;
 mod prefill;
-pub use prefill::chunked_on as chunked_prefill_on;
 mod window;
 
 struct TpLayer {

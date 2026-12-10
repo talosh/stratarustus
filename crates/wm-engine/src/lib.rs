@@ -823,12 +823,12 @@ impl<'a> AnyEngine<'a> {
             _ => Err("the MTP drafter needs --tp".into()),
         }
     }
-    /// E066: feed `tokens` without logits; H2 runs them as windows of up to `WM_PREFILL_T` (default 8) rows, bitwise
-    /// equal to `advance` per token.
+    /// Feed `tokens` without logits. H2 uses A4 chunks when supported, or the E066
+    /// windows of up to `WM_PREFILL_T` (default 8) rows, bitwise equal to per-token advances.
     /// `next`: the token after `tokens` (the MTP drafter, E078, fills its cache from every prefill row).
     pub fn prefill(&self, st: &mut AnyState, tokens: &[u32], next: u32) -> R<()> {
         match (self, st) {
-            (AnyEngine::Tp(en), AnyState::Tp(s)) if tp::chunked_prefill_on() => en.prefill_chunks(s, tokens, next),
+            (AnyEngine::Tp(en), AnyState::Tp(s)) if en.chunked_prefill_on() => en.prefill_chunks(s, tokens, next),
             (AnyEngine::Tp(en), AnyState::Tp(s)) => {
                 // E067: window rows for prefill (1..=8; default 8)
                 let w = std::env::var("WM_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).clamp(1, 8);

@@ -1,4 +1,4 @@
-//! A4 chunked prefill (H2): prompt rows in chunks of up to `WM_PREFILL_CHUNK` (default 1024) rows, without logits.
+//! A4 chunked prefill (H2): prompt rows in chunks of up to `WM_PREFILL_CHUNK` (default 256) rows, without logits.
 //!
 //! Weight-heavy steps run as GEMMs over the whole chunk, so each weight is read once per chunk:
 //! - dense Q8 projections: DP4A GEMM on the same int8 activations as decode;
@@ -6,7 +6,7 @@
 //! - PLE projections and the router: f32 GEMM;
 //! - shared expert: SwiGLU GEMM.
 //! The rest still runs in sub-batches of up to 8 rows with the window kernels:
-//! - GatedResidual and attention (sub-batches of 8);
+//! - attention (sub-batches of 8);
 //! - GDN (row by row, on the live state).
 //! Results equal the window path up to f32 summation order (not bitwise): judged by KL against wm-ref.
 //! `WM_PREFILL=window` reverts to the E066 window prefill.
@@ -25,17 +25,35 @@ pub(crate) struct PfState {
     stage_e: Vec<f32>,
 }
 
-pub(crate) fn chunk_rows() -> usize {
-    std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize).clamp(8, 1024)
-}
-
-pub fn chunked_on() -> bool {
-    std::env::var("WM_PREFILL").as_deref() != Ok("window")
+fn chunk_rows() -> usize {
+    std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize).clamp(8, 1024)
 }
 
 impl<'a> TpEngine<'a> {
-    fn pf_state(&self, st: &mut TpState) -> R<()> {
-        let cap = chunk_rows();
+    pub(crate) fn chunked_prefill_on(&self) -> bool {
+        if std::env::var("WM_PREFILL").as_deref() == Ok("window")
+            || matches!(std::env::var("WM_ACT").as_deref(), Ok("f32" | "x2" | "x3"))
+            || self.reference.n_used() != 8
+            || self.reference.n_expert() != 256
+        {
+            return false;
+        }
+        let gemm = |m: &DevMat| matches!(m, DevMat::F32(..))
+            || matches!(m, DevMat::Q8Planes(_, _, k) if k % 64 == 0);
+        self.layers.iter().flatten().all(|l| {
+            let mixer = match &l.mixer {
+                Mixer::GdnPacked { proj, out, .. } | Mixer::AttnPacked { proj, out, .. } =>
+                    gemm(proj) && gemm(out),
+                _ => false,
+            };
+            mixer && l.padded && l.router.rows() == 257 && gemm(&l.router)
+                && matches!((&l.sh_gate, &l.sh_up), (DevMat::Q8Planes(_, _, k), DevMat::Q8Planes(..)) if k % 64 == 0)
+                && gemm(&l.sh_down)
+                && l.ple.as_ref().is_none_or(|p| matches!((&p.key, &p.value), (DevMat::F32(..), DevMat::F32(..))))
+        })
+    }
+
+    fn pf_state(&self, st: &mut TpState, cap: usize) -> R<()> {
         if st.pf.as_ref().is_some_and(|p| p.cap >= cap) {
             return Ok(());
         }
@@ -58,7 +76,14 @@ impl<'a> TpEngine<'a> {
     /// Feed `tokens` (consecutive prompt rows, any count) without logits; state and position advance as
     /// `prefill_window` would. `next` is the token after them (the MTP drafter's input for the last row).
     pub fn prefill_chunks(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
-        let cap = chunk_rows();
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if tokens.len() > cu::ATTN_MAX_CTX - st.pos {
+            return Err(format!("context limit {}", cu::ATTN_MAX_CTX));
+        }
+        let cap = chunk_rows().min(tokens.len());
+        self.pf_state(st, cap)?;
         let mut off = 0;
         while off < tokens.len() {
             let n = (tokens.len() - off).min(cap);
@@ -72,8 +97,6 @@ impl<'a> TpEngine<'a> {
 
     fn prefill_chunk(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
         let t = tokens.len();
-        assert!(st.pos + t <= cu::ATTN_MAX_CTX, "context limit {} (no QSA indexer yet)", cu::ATTN_MAX_CTX);
-        self.pf_state(st)?;
         let pos0 = st.pos;
         // host side: embeddings, PLE rows, positions (as prepare_window_sync)
         {

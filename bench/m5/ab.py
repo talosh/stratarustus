@@ -66,6 +66,7 @@ for p in range(args.pairs):
 if len(arms) > 2:
     order = [i for p in range(args.pairs) for i in (range(len(arms)) if p % 2 == 0 else reversed(range(len(arms))))]
 prompt_arg = ["--tokens-file", str(args.tokens_file)] if args.tokens_file else ["--tokens", args.tokens]
+prompt_ids = [int(token) for token in re.split(r"[,\s]+", (args.tokens_file.read_text() if args.tokens_file else args.tokens).strip()) if token]
 cmd = ["generate", "--gpus", "0,1", "--tp"] + prompt_arg + ["--max-new", str(args.max_new)]
 files = [str(args.model_dir / m) for m in MODELS]
 config = dict(command=cmd + MODELS, common_env=common, order=order, pairs=args.pairs,
@@ -75,7 +76,7 @@ config = dict(command=cmd + MODELS, common_env=common, order=order, pairs=args.p
               model_bytes=[(args.model_dir / m).stat().st_size for m in MODELS],
               device=subprocess.check_output(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True).strip().replace("\n", " + "),
               cuda_arch=cubin_archs(arms[0]["binary"]), host_cpu_target="westmere",
-              sampling="greedy, T=1, no MTP", context_capacity=2048,
+              sampling="greedy", prompt_ids=prompt_ids, context_capacity=2048,
               metrics="steady forward = median of decode forwards 2..N; first_forward = prompt token 0 (graph capture in graph mode); "
                       "emitted t/s = max_new / decode wall incl. host argmax")
 results, ids_by_arm, settings = [], {}, {}
