@@ -522,7 +522,44 @@ fn generate(args: &[String]) -> Result<(), String> {
         0.0
     };
     let decode_start = std::time::Instant::now();
-    for _ in 0..max_new {
+    // E058: speculative greedy decoding with verify windows and a prompt-lookup drafter (WM_SPEC=lookup, --tp).
+    // Exact: a draft is kept only if it equals the window's own greedy choice at that row.
+    let spec = std::env::var("WM_SPEC").as_deref() == Ok("lookup");
+    let mut spec_stats = (0usize, 0usize, 0usize); // windows, rows, accepted drafts
+    if spec && max_new > 0 {
+        let nmin: usize = std::env::var("WM_SPEC_NGRAM").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        let mut cur = if dev_greedy { dev_next } else { wm_core::oracle::argmax(&last) as u32 };
+        ttft_ms = t1.elapsed().as_secs_f64() * 1e3;
+        let mut hist: Vec<u32> = prompt.clone();
+        hist.push(cur);
+        out.push(cur);
+        while out.len() < max_new {
+            let room = (max_new - out.len()).min(3);
+            let drafts = lookup_drafts(&hist, nmin, room);
+            let mut win = vec![cur];
+            win.extend_from_slice(&drafts);
+            let t = std::time::Instant::now();
+            let p = en.forward_window_greedy(&mut st, &win)?;
+            let mut a = 0;
+            while a < drafts.len() && drafts[a] == p[a] {
+                a += 1;
+            }
+            en.window_accept(&mut st, a + 1)?;
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+            spec_stats.0 += 1;
+            spec_stats.1 += win.len();
+            spec_stats.2 += a;
+            for &x in &p[..=a] {
+                out.push(x);
+                hist.push(x);
+            }
+            cur = p[a];
+        }
+        out.truncate(max_new);
+        // the loop's last emitted token is never fed (as in the plain loop, which feeds max_new tokens); keep the
+        // timing comparable: emitted tokens / wall
+    }
+    for _ in 0..(if spec { 0 } else { max_new }) {
         let ta = std::time::Instant::now();
         let next = if dev_greedy { dev_next } else { wm_core::oracle::argmax(&last) as u32 };
         argmax_ms.push(ta.elapsed().as_secs_f64() * 1e3);
@@ -542,6 +579,14 @@ fn generate(args: &[String]) -> Result<(), String> {
         }
     }
     let decode_seconds = decode_start.elapsed().as_secs_f64();
+    if spec {
+        let (w, r, a) = spec_stats;
+        eprintln!(
+            "speculative (lookup): {w} windows, {r} rows, {a} drafts accepted of {}; {:.2} tokens per window",
+            r - w,
+            (w + a) as f64 / w.max(1) as f64
+        );
+    }
     if let Some(p) = &logits_out {
         // f32 LE: the last prompt position's logits, then the logits after the last decode forward (if any)
         let mut b: Vec<u8> = prompt_logits.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -716,6 +761,27 @@ fn window_test(args: &[String]) -> Result<(), String> {
         return Err("window results differ from serial".into());
     }
     Ok(())
+}
+
+/// Prompt-lookup drafts (E058): the tokens that followed the most recent earlier occurrence of the longest suffix of
+/// `hist` (length 4 down to `nmin`), at most `max` of them.
+fn lookup_drafts(hist: &[u32], nmin: usize, max: usize) -> Vec<u32> {
+    let len = hist.len();
+    for n in (nmin.max(1)..=4).rev() {
+        if len <= n {
+            continue;
+        }
+        let suf = &hist[len - n..];
+        for i in (0..len - n).rev() {
+            if &hist[i..i + n] == suf {
+                let end = (i + n + max).min(len);
+                if end > i + n {
+                    return hist[i + n..end].to_vec();
+                }
+            }
+        }
+    }
+    vec![]
 }
 
 /// Rows of `n` handled by full-logit windows in `window_test`'s alternating schedule.
