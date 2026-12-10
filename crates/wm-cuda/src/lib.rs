@@ -80,6 +80,12 @@ mod sys {
             gate: *const u8, up: *const u8, xq: *const i8, xd: *const f32, a: *mut f32,
             rows: c_int, k: c_int, stream: *mut c_void,
         ) -> c_int;
+        // T1 (kernels/q8_native.cu, hc_gated_residual.cu): UD-Q8_K_XL at file precision
+        pub fn wm_bf16_matvec_t(w: *const c_void, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_gate_up_q8(gate: *const c_void, up: *const c_void, ids: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_down_q8(down: *const c_void, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_hc_gr_b_bf16(h: *const f32, nw: *const f32, rstd: *const f32, pre_p: *const f32, inj_p: *const f32, inj: *mut f32, wu: *const c_void, x: *mut f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_gr_scratch_init() -> c_int;
         pub fn wm_hc_gr_a(
             h: *const f32,
             nw: *const f32,
@@ -1587,4 +1593,62 @@ pub fn mtp_top_prob(x: &DeviceBuffer<f32>, n: usize, out: &mut DeviceBuffer<f32>
 pub fn expand_streams(h: &mut DeviceBuffer<f32>, e: &DeviceBuffer<f32>, rows: usize) -> Result<()> {
     assert!(rows >= 1 && h.len() >= rows * 8192 && e.len() >= rows * 2048);
     ck(unsafe { sys::wm_expand_streams(h.as_mut_ptr(), e.as_ptr(), rows as c_int, cur_stream()) })
+}
+
+// ---- T1: UD-Q8_K_XL at file precision (kernels/q8_native.cu): BF16 dense and Q8_0 experts with f32 activations
+
+/// y [t][rows] = W x [t][k], W BF16 [rows][k] (raw bits); t = 1..8; each row bit-identical for every t.
+pub fn bf16_matvec_t(w: &DeviceBuffer<u16>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
+    assert!(w.len() >= rows * k && x.len() >= t * k && y.len() >= t * rows && (1..=8).contains(&t) && k % 8 == 0);
+    ck(unsafe { sys::wm_bf16_matvec_t(w.ptr, x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream()) })
+}
+/// a [t][k][ff] = silu(gate_e x_t) * (up_e x_t), e = ids[t * k + j]; gate / up: Q8_0 [n_exp][ff][dim] (one card's ff shard).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_q8(gate: &DeviceBuffer<u8>, up: &DeviceBuffer<u8>, ids: &DeviceBuffer<i32>, x: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
+    assert!(ids.len() >= t * k && x.len() >= t * dim && a.len() >= t * k * ff);
+    ck(unsafe { sys::wm_moe_gate_up_q8(gate.ptr, up.ptr, ids.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream()) })
+}
+/// y [t][dim] = sum_j w[t][j] down_e a[t][j]; down: Q8_0 [n_exp][dim][ff] (one card's ff shard); k = 8.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_q8(down: &DeviceBuffer<u8>, ids: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
+    assert!(ids.len() >= t * k && w.len() >= t * k && a.len() >= t * k * ff && y.len() >= t * dim);
+    ck(unsafe { sys::wm_moe_down_q8(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream()) })
+}
+/// Allocate the current device's GatedResidual prepass scratch now (before any graph capture).
+pub fn gr_scratch_init() -> Result<()> {
+    ck(unsafe { sys::wm_gr_scratch_init() })
+}
+/// `hc_gated_residual_p` with W_up in BF16 ([8192][256] raw bits): W_down / W_inj as there (Q8_0, planes optional);
+/// the up step always takes f32 silu(pre / 4).
+#[allow(clippy::too_many_arguments)]
+pub fn hc_gated_residual_bf16up(
+    h: &DeviceBuffer<f32>,
+    norm_w: &DeviceBuffer<f32>,
+    w_down: &DeviceBuffer<u8>,
+    w_up: &DeviceBuffer<u16>,
+    w_inj: Option<&DeviceBuffer<u8>>,
+    sc: &mut HcScratch,
+    x: &mut DeviceBuffer<f32>,
+    t: usize,
+    eps: f32,
+    planes: bool,
+) -> Result<()> {
+    assert!((1..=8).contains(&t) && h.len() >= t * 8192 && norm_w.len() >= 8192 && x.len() >= t * 2048);
+    assert!(w_down.len() >= 256 * 8192 / 32 * 34 && w_up.len() >= 8192 * 256);
+    let wi = w_inj.map(|b| b.ptr as *const c_void).unwrap_or(std::ptr::null());
+    unsafe {
+        ck(sys::wm_hc_gr_a(h.as_ptr(), norm_w.as_ptr(), w_down.ptr, wi, sc.pre.as_mut_ptr(), sc.inj_p.as_mut_ptr(), sc.rstd.as_mut_ptr(), t as c_int, eps, planes as c_int, cur_stream()))?;
+        ck(sys::wm_hc_gr_b_bf16(
+            h.as_ptr(),
+            norm_w.as_ptr(),
+            sc.rstd.as_ptr(),
+            sc.pre.as_ptr(),
+            if wi.is_null() { std::ptr::null() } else { sc.inj_p.as_ptr() },
+            sc.inj.as_mut_ptr(),
+            w_up.ptr,
+            x.as_mut_ptr(),
+            t as c_int,
+            cur_stream(),
+        ))
+    }
 }

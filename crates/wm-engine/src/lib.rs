@@ -30,6 +30,13 @@ pub enum DevMat {
     Q8Planes(cu::Q8Planes, usize, usize),
     Q6K(DeviceBuffer<u8>, usize, usize),
     F32(DeviceBuffer<f32>, usize, usize),
+    /// T1: BF16 weights at file precision (UD-Q8_K_XL dense tensors), f32 activations (`bf16_matvec_t`).
+    Bf16(DeviceBuffer<u16>, usize, usize),
+}
+
+/// BF16 tensor bytes as u16 words (little endian, as stored).
+fn bf16_words(b: &[u8]) -> Vec<u16> {
+    b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
 }
 
 fn tensor<'a>(files: &'a [GgufFile], name: &str) -> R<(&'a [u8], u32, usize, usize)> {
@@ -87,20 +94,25 @@ impl DevMat {
             }
         })
     }
+    /// T1: BF16 bytes [rows][k] kept as BF16 on the device (no conversion).
+    fn bf16(b: &[u8], rows: usize, k: usize) -> R<Self> {
+        Ok(DevMat::Bf16(DeviceBuffer::from_slice(&bf16_words(b)).map_err(e)?, rows, k))
+    }
     fn k(&self) -> usize {
         match self {
-            DevMat::Q8(_, _, k) | DevMat::Q8Planes(_, _, k) | DevMat::Q6K(_, _, k) | DevMat::F32(_, _, k) => *k,
+            DevMat::Q8(_, _, k) | DevMat::Q8Planes(_, _, k) | DevMat::Q6K(_, _, k) | DevMat::F32(_, _, k) | DevMat::Bf16(_, _, k) => *k,
         }
     }
     fn rows(&self) -> usize {
         match self {
-            DevMat::Q8(_, r, _) | DevMat::Q8Planes(_, r, _) | DevMat::Q6K(_, r, _) | DevMat::F32(_, r, _) => *r,
+            DevMat::Q8(_, r, _) | DevMat::Q8Planes(_, r, _) | DevMat::Q6K(_, r, _) | DevMat::F32(_, r, _) | DevMat::Bf16(_, r, _) => *r,
         }
     }
     fn bytes(&self) -> usize {
         match self {
             DevMat::Q8(b, ..) | DevMat::Q6K(b, ..) => b.len(),
             DevMat::F32(b, ..) => b.len() * 4,
+            DevMat::Bf16(b, ..) => b.len() * 2,
             DevMat::Q8Planes(_, r, k) => r * (k / 32) * 34,
         }
     }
@@ -124,6 +136,7 @@ impl DevMat {
             DevMat::Q8Planes(w, ..) => w.matvec_t(&xq.q, &xq.d, y, r, k, t).map_err(e),
             // E059: the T-row f32 kernel pays off from T = 2 (T = 1 keeps the original kernel)
             DevMat::F32(w, ..) if t >= 2 && std::env::var("WM_WIN_GROUPED").as_deref() != Ok("0") => cu::f32_matvec_t(w, x, y, r, k, t).map_err(e),
+            DevMat::Bf16(w, ..) => cu::bf16_matvec_t(w, x, y, r, k, t).map_err(e),
             _ => {
                 for j in 0..t {
                     self.mv(&x.slice(j * k, k), &mut y.slice_mut(j * r, r))?;
@@ -139,6 +152,7 @@ impl DevMat {
             DevMat::Q8(w, r, k) => cu::q8_0_matvec_f32(w, x, y, *r, *k, 1),
             DevMat::Q6K(w, r, k) => cu::q6_k_matvec_f32(w, 0, x, y, *r, *k, 1),
             DevMat::F32(w, r, k) => cu::f32_matvec(w, x, y, *r, *k),
+            DevMat::Bf16(w, r, k) => cu::bf16_matvec_t(w, x, y, *r, *k, 1),
         }
         .map_err(e)
     }
@@ -186,6 +200,8 @@ struct Gr {
     inject: Option<DeviceBuffer<u8>>,
     /// down / up in the planes layout (E048, `WM_GR_PLANES=1`); inject stays native
     planes: bool,
+    /// T1: W_up in BF16 (UD-Q8_K_XL); `up` is then unused
+    up16: Option<DeviceBuffer<u16>>,
 }
 impl Gr {
     fn load(files: &[GgufFile], p: &str, inject: bool) -> R<Self> {
@@ -200,16 +216,28 @@ impl Gr {
             }
             DeviceBuffer::from_slice(&cu::q8_planes_pack(b)).map_err(e)
         };
+        let upn = format!("{p}_up.weight");
+        let (ub, uty, uk, urows) = tensor(files, &upn)?;
+        let (up, up16) = if uty == dequant::BF16 {
+            if (uk, urows) != (256, 8192) {
+                return Err(format!("{upn}: expected [8192][256]"));
+            }
+            cu::gr_scratch_init().map_err(e)?;
+            (DeviceBuffer::new(1).map_err(e)?, Some(DeviceBuffer::from_slice(&bf16_words(ub)).map_err(e)?))
+        } else {
+            (q8p(&upn)?, None)
+        };
         Ok(Gr {
             norm: dev_f32(files, &format!("{p}_norm.weight"))?,
             down: q8p(&format!("{p}_down.weight"))?,
-            up: q8p(&format!("{p}_up.weight"))?,
+            up,
             inject: if inject { Some(q8(files, &format!("{p}_inject.weight"))?) } else { None },
             planes,
+            up16,
         })
     }
     fn bytes(&self) -> usize {
-        self.down.len() + self.up.len() + self.inject.as_ref().map_or(0, |b| b.len()) + self.norm.len() * 4
+        self.down.len() + self.up.len() + self.up16.as_ref().map_or(0, |b| b.len() * 2) + self.inject.as_ref().map_or(0, |b| b.len()) + self.norm.len() * 4
     }
 }
 
@@ -217,6 +245,8 @@ enum Mixer {
     Gdn { qkv: DevMat, z: DevMat, beta: DevMat, alpha: DevMat, w: cu::GdnWeights, out: DevMat },
     /// H2 only (E049, `WM_GDN_PACK=1`): rows [qkv | z | beta | alpha] of one card's shard in one matrix.
     GdnPacked { proj: DevMat, rows: [usize; 4], w: cu::GdnWeights, out: DevMat },
+    /// H2 only (T1, UD-Q8_K_XL): BF16 rows [qkv | z] in `proj`, the Q8_0 rows [beta | alpha] in `ba`.
+    GdnBf16 { proj: DevMat, ba: DevMat, rows: [usize; 4], w: cu::GdnWeights, out: DevMat },
     /// H2 only (E052, `WM_ATTN_PACK=1`): rows [q+gate | k | v] of one card's shard in one matrix.
     AttnPacked { proj: DevMat, rows: [usize; 3], q_norm: DeviceBuffer<f32>, k_norm: DeviceBuffer<f32>, out: DevMat },
     Attn { q: DevMat, k: DevMat, v: DevMat, q_norm: DeviceBuffer<f32>, k_norm: DeviceBuffer<f32>, out: DevMat },
@@ -498,7 +528,7 @@ impl<'a> Engine<'a> {
             }
             bytes += match &layer.mixer {
                 Mixer::Gdn { qkv, z, beta, alpha, out, .. } => qkv.bytes() + z.bytes() + beta.bytes() + alpha.bytes() + out.bytes(),
-                Mixer::GdnPacked { .. } | Mixer::AttnPacked { .. } => unreachable!("H2 only"),
+                Mixer::GdnPacked { .. } | Mixer::AttnPacked { .. } | Mixer::GdnBf16 { .. } => unreachable!("H2 only"),
                 Mixer::Attn { q, k, v, out, .. } => q.bytes() + k.bytes() + v.bytes() + out.bytes(),
             };
             bytes += layer.router.bytes() + layer.sh_inp.bytes() + layer.sh_gate.bytes() + layer.sh_up.bytes() + layer.sh_down.bytes();
@@ -539,7 +569,7 @@ impl<'a> Engine<'a> {
             layers.push(LayerState {
                 mix: match l.mixer {
                     Mixer::Gdn { .. } => MixState::Gdn(cu::GdnDevState::new().map_err(e)?),
-                    Mixer::GdnPacked { .. } | Mixer::AttnPacked { .. } => unreachable!("H2 only"),
+                    Mixer::GdnPacked { .. } | Mixer::AttnPacked { .. } | Mixer::GdnBf16 { .. } => unreachable!("H2 only"),
                     Mixer::Attn { .. } => MixState::Attn(cu::AttnDevState::new().map_err(e)?),
                 },
                 ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
@@ -562,9 +592,15 @@ impl<'a> Engine<'a> {
 
     /// GatedResidual over t rows of sc.h -> sc.x (each row bit-identical to t = 1).
     fn gr_t(g: &Gr, sc: &mut Scratch, t: usize) -> R<()> {
+        if let Some(u) = &g.up16 {
+            return cu::hc_gated_residual_bf16up(&sc.h, &g.norm, &g.down, u, g.inject.as_ref(), &mut sc.hc, &mut sc.x, t, EPS, g.planes).map_err(e);
+        }
         cu::hc_gated_residual_p(&sc.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut sc.hc, &mut sc.x, t, EPS, g.planes).map_err(e)
     }
     fn gr(g: &Gr, sc: &mut Scratch) -> R<()> {
+        if g.up16.is_some() {
+            return Engine::gr_t(g, sc, 1);
+        }
         cu::hc_gated_residual_p(&sc.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut sc.hc, &mut sc.x, 1, EPS, g.planes).map_err(e)
     }
 

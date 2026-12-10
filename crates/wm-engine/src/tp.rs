@@ -23,6 +23,7 @@ struct TpLayer {
     down_exps: DeviceBuffer<u8>,
     ff: usize,    // this card's ff per expert
     padded: bool, // experts in 212-byte blocks (E041, `WM_Q6_PAD=1`)
+    q8: bool,     // T1: native Q8_0 experts (UD-Q8_K_XL), f32 activations
 }
 
 pub struct TpEngine<'a> {
@@ -87,6 +88,8 @@ impl<'a> TpEngine<'a> {
             let (v, r2, k2) = shard_bytes(bb, ty, k, rows, rs, cs);
             if pack_q8 && ty == dequant::Q8_0 {
                 Ok(DevMat::Q8Planes(cu::Q8Planes::from_gguf(&v).map_err(e)?, r2, k2))
+            } else if ty == dequant::BF16 {
+                DevMat::bf16(&v, r2, k2) // T1: file precision (only UD-Q8_K_XL has BF16 projections)
             } else {
                 DevMat::from_raw(&v, ty, r2, k2)
             }
@@ -113,7 +116,42 @@ impl<'a> TpEngine<'a> {
                     };
                     let parts = [("attn_qkv.weight", &qkv), ("attn_gate.weight", &vrows), ("ssm_beta.weight", &vheads), ("ssm_alpha.weight", &vheads)];
                     let all_q8 = parts.iter().all(|(n, _)| tensor(files, &b(n)).map(|t| t.1 == dequant::Q8_0 && t.2 == D).unwrap_or(false));
-                    if pack_gdn && all_q8 {
+                    let ty_of = |n: &str| tensor(files, &b(n)).map(|t| t.1).unwrap_or(u32::MAX);
+                    let bf16_qkvz = ty_of("attn_qkv.weight") == dequant::BF16 && ty_of("attn_gate.weight") == dequant::BF16;
+                    if bf16_qkvz {
+                        // T1: [qkv | z] BF16 in one matrix, [beta | alpha] (Q8_0 in the file) in another
+                        let stack = |names: &[(&str, &Vec<Range<usize>>)]| -> R<(Vec<u8>, Vec<usize>, u32)> {
+                            let (mut blocks, mut rows, mut ty0) = (vec![], vec![], u32::MAX);
+                            for (n, rs) in names {
+                                let (bb, ty, k, nrows) = tensor(files, &b(n))?;
+                                if k != D || (ty0 != u32::MAX && ty != ty0) {
+                                    return Err(format!("{n}: unexpected shape / type for the stacked GDN projection"));
+                                }
+                                ty0 = ty;
+                                let (v, r2, _) = shard_bytes(bb, ty, k, nrows, Some(&rs[..]), None);
+                                blocks.extend_from_slice(&v);
+                                rows.push(r2);
+                            }
+                            Ok((blocks, rows, ty0))
+                        };
+                        let (qz, qzr, _) = stack(&[("attn_qkv.weight", &qkv), ("attn_gate.weight", &vrows)])?;
+                        let (ba, bar, bty) = stack(&[("ssm_beta.weight", &vheads), ("ssm_alpha.weight", &vheads)])?;
+                        let ba_rows = bar[0] + bar[1];
+                        let ba = if pack_q8 && bty == dequant::Q8_0 {
+                            DevMat::Q8Planes(cu::Q8Planes::from_gguf(&ba).map_err(e)?, ba_rows, D)
+                        } else if bty == dequant::BF16 {
+                            DevMat::bf16(&ba, ba_rows, D)?
+                        } else {
+                            DevMat::from_raw(&ba, bty, ba_rows, D)?
+                        };
+                        Mixer::GdnBf16 {
+                            proj: DevMat::bf16(&qz, qzr[0] + qzr[1], D)?,
+                            ba,
+                            rows: [qzr[0], qzr[1], bar[0], bar[1]],
+                            w,
+                            out: proj(&b("ssm_out.weight"), None, Some(&vrows))?,
+                        }
+                    } else if pack_gdn && all_q8 {
                         // E049: the four row shards stacked into one planar matrix (one launch, same per-row bits)
                         let (mut blocks, mut rows) = (vec![], [0usize; 4]);
                         for (i, (n, rs)) in parts.iter().enumerate() {
@@ -145,7 +183,25 @@ impl<'a> TpEngine<'a> {
                     let kr = [r(256 * c, 256)];
                     let parts = [("attn_q.weight", &qr), ("attn_k.weight", &kr), ("attn_v.weight", &kr)];
                     let all_q8 = parts.iter().all(|(n, _)| tensor(files, &b(n)).map(|t| t.1 == dequant::Q8_0 && t.2 == D).unwrap_or(false));
-                    if pack_attn && all_q8 {
+                    let all_bf16 = parts.iter().all(|(n, _)| tensor(files, &b(n)).map(|t| t.1 == dequant::BF16 && t.2 == D).unwrap_or(false));
+                    if all_bf16 {
+                        // T1: [q+gate | k | v] BF16 in one matrix (file precision)
+                        let (mut blocks, mut rows) = (vec![], [0usize; 3]);
+                        for (i, (n, rs)) in parts.iter().enumerate() {
+                            let (bb, ty, k, nrows) = tensor(files, &b(n))?;
+                            let (v, r2, _) = shard_bytes(bb, ty, k, nrows, Some(&rs[..]), None);
+                            blocks.extend_from_slice(&v);
+                            rows[i] = r2;
+                        }
+                        let total = rows.iter().sum();
+                        Mixer::AttnPacked {
+                            proj: DevMat::bf16(&blocks, total, D)?,
+                            rows,
+                            q_norm: dev_f32(files, &b("attn_q_norm.weight"))?,
+                            k_norm: dev_f32(files, &b("attn_k_norm.weight"))?,
+                            out: proj(&b("attn_output.weight"), None, Some(&[r(2048 * c, 2048)]))?,
+                        }
+                    } else if pack_attn && all_q8 {
                         let (mut blocks, mut rows) = (vec![], [0usize; 3]);
                         for (i, (n, rs)) in parts.iter().enumerate() {
                             let (bb, ty, k, nrows) = tensor(files, &b(n))?;
@@ -191,10 +247,16 @@ impl<'a> TpEngine<'a> {
                 let ff_all = grows / n_exp;
                 let ff = ff_all / 2;
                 let erows: Vec<Range<usize>> = (0..n_exp).map(|ex| r(ex * ff_all + ff * c, ff)).collect();
+                let q8x = gty == dequant::Q8_0;
                 let q6 = |name: &str, rs: Option<&[Range<usize>]>, cs: Option<&[Range<usize>]>| -> R<DeviceBuffer<u8>> {
                     let (bb, ty, k, rows) = tensor(files, &b(name))?;
-                    if ty != dequant::Q6_K {
-                        return Err(format!("{name}: H2 expects Q6_K experts"));
+                    if ty == dequant::Q8_0 && q8x {
+                        // T1: native Q8_0 experts, sharded like Q6_K (ff rows of gate / up, ff columns of down)
+                        let (v, ..) = shard_bytes(bb, ty, k, rows, rs, cs);
+                        return DeviceBuffer::from_slice(&v).map_err(e);
+                    }
+                    if ty != dequant::Q6_K || q8x {
+                        return Err(format!("{name}: H2 expects Q6_K or Q8_0 experts (all three the same type)"));
                     }
                     let (v, ..) = shard_bytes(bb, ty, k, rows, rs, cs);
                     if pad_q6 {
@@ -203,7 +265,7 @@ impl<'a> TpEngine<'a> {
                         DeviceBuffer::from_slice(&v).map_err(e)
                     }
                 };
-                let _ = (gb, gty, gk);
+                let _ = (gb, gk);
                 let gate_exps = q6("ffn_gate_exps.weight", Some(&erows), None)?;
                 let up_exps = q6("ffn_up_exps.weight", Some(&erows), None)?;
                 let down_exps = q6("ffn_down_exps.weight", None, Some(&[r(ff * c, ff)]))?;
@@ -233,12 +295,14 @@ impl<'a> TpEngine<'a> {
                     up_exps,
                     down_exps,
                     ff,
-                    padded: pad_q6,
+                    padded: pad_q6 && !q8x,
+                    q8: q8x,
                 };
                 let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len();
                 bytes += match &layer.mixer {
                     Mixer::Gdn { qkv, z, beta, alpha, out, .. } => mat_bytes(qkv) + mat_bytes(z) + mat_bytes(beta) + mat_bytes(alpha) + mat_bytes(out),
                     Mixer::GdnPacked { proj, out, .. } | Mixer::AttnPacked { proj, out, .. } => mat_bytes(proj) + mat_bytes(out),
+                    Mixer::GdnBf16 { proj, ba, out, .. } => mat_bytes(proj) + mat_bytes(ba) + mat_bytes(out),
                     Mixer::Attn { q, k, v, out, .. } => mat_bytes(q) + mat_bytes(k) + mat_bytes(v) + mat_bytes(out),
                 };
                 bytes += [&layer.router, &layer.sh_inp, &layer.sh_gate, &layer.sh_up, &layer.sh_down].iter().map(|m| m.bytes()).sum::<usize>();
@@ -313,7 +377,7 @@ impl<'a> TpEngine<'a> {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 st.push(LayerState {
                     mix: match l.mixer {
-                        Mixer::Gdn { .. } | Mixer::GdnPacked { .. } => MixState::Gdn(cu::GdnDevState::with_heads(8, 16).map_err(e)?),
+                        Mixer::Gdn { .. } | Mixer::GdnPacked { .. } | Mixer::GdnBf16 { .. } => MixState::Gdn(cu::GdnDevState::with_heads(8, 16).map_err(e)?),
                         Mixer::Attn { .. } | Mixer::AttnPacked { .. } => MixState::Attn(cu::AttnDevState::with_heads(8, 1).map_err(e)?),
                     },
                     ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
@@ -371,6 +435,17 @@ impl<'a> TpEngine<'a> {
                 sc.qx.set(&sc.core, out.k())?;
                 outp(out, &sc.core, &sc.qx, &mut sc.o)
             }
+            (Mixer::GdnBf16 { proj, ba, rows, w, out }, MixState::Gdn(gs)) => {
+                sc.qx.set(&sc.x, D)?;
+                proj.mvq(&sc.x, &sc.qx, &mut sc.big)?;
+                ba.mvq(&sc.x, &sc.qx, &mut sc.k)?;
+                let [r0, r1, r2, r3] = *rows;
+                let (raw, z) = (sc.big.slice(0, r0), sc.big.slice(r0, r1));
+                let (bt, al) = (sc.k.slice(0, r2), sc.k.slice(r2, r3));
+                cu::gdn_step(w, gs, &raw, &z, &bt, &al, &mut sc.core, EPS).map_err(e)?;
+                sc.qx.set(&sc.core, out.k())?;
+                outp(out, &sc.core, &sc.qx, &mut sc.o)
+            }
             (Mixer::AttnPacked { proj, rows, q_norm, k_norm, out }, MixState::Attn(ast)) => {
                 sc.qx.set(&sc.x, D)?;
                 proj.mvq(&sc.x, &sc.qx, &mut sc.big)?;
@@ -399,7 +474,10 @@ impl<'a> TpEngine<'a> {
         l.router.mv(&sc.x, &mut sc.logits_r)?; // rows: experts (+ the shared-expert gate when merged)
         let merged = l.router.rows() == self.reference.n_expert() + 1;
         cu::moe_route(&sc.logits_r, self.reference.n_expert(), k, &mut sc.ids, &mut sc.wts).map_err(e)?;
-        if l.padded {
+        if l.q8 {
+            cu::moe_gate_up_q8(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k, 1).map_err(e)?;
+            cu::moe_down_q8(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k, 1).map_err(e)?;
+        } else if l.padded {
             cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
             cu::moe_down_q6k_p(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
         } else {
@@ -451,7 +529,7 @@ impl<'a> TpEngine<'a> {
             self.ar_direct,
             self.add_inject,
             std::env::var("WM_ATTN_SCORE8").as_deref() != Ok("0"),
-        )
+        ) + if l.q8 { " experts=q8_0 dense=bf16 (T1)" } else { "" } // Q6 string unchanged
     }
 
     pub fn forward(&self, st: &mut TpState, token: u32) -> R<Step> {

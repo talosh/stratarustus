@@ -240,6 +240,43 @@ __global__ void __launch_bounds__(256) gr_b(const float* __restrict__ h, const f
         for (int t = 0; t < T; ++t) x[(size_t) t * D + col] = acc[t] / (float) HC;
     }
 }
+// T1: W_up in BF16 (UD-Q8_K_XL stores hc_*_up as BF16), f32 t = silu(pre / 4) from gr_mid_k<T, true>. Same structure
+// as the F path of gr_b: warp = output column, lane = 8 of the 256 weights of each of the 4 rows s * D + col.
+template <int T>
+__global__ void __launch_bounds__(256) gr_b_bf16(const float* __restrict__ h, const float* __restrict__ nw, const float* __restrict__ rstd,
+                                                 const uint16_t* __restrict__ wu, float* __restrict__ x, const float* __restrict__ tfg) {
+    __shared__ __align__(16) float tf[T][R];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+#pragma unroll
+    for (int t = 0; t < T; ++t) tf[t][tid] = tfg[t * R + tid];
+    __syncthreads();
+    const int col = blockIdx.x * 8 + warp;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.f;
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        const int row = s * D + col;
+        const uint4 q = __ldg((const uint4*) (wu + (size_t) row * R) + lane);
+        const float w8[8] = {__uint_as_float(q.x << 16), __uint_as_float(q.x & 0xffff0000u), __uint_as_float(q.y << 16), __uint_as_float(q.y & 0xffff0000u),
+                             __uint_as_float(q.z << 16), __uint_as_float(q.z & 0xffff0000u), __uint_as_float(q.w << 16), __uint_as_float(q.w & 0xffff0000u)};
+        const float nwr = __ldg(nw + row);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float* xp = &tf[t][lane * 8];
+            float p = __fmul_rn(w8[0], xp[0]);
+#pragma unroll
+            for (int i = 1; i < 8; ++i) p = fmaf(w8[i], xp[i], p);
+            const float gsum = warp_sum(p);
+            const float n = __ldg(h + (size_t) t * H + row) * __ldg(rstd + t * HC + s) * nwr;
+            acc[t] += sigmoidf_(gsum) * n;
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) x[(size_t) t * D + col] = acc[t] / (float) HC;
+    }
+}
 // E086 prepasses (T >= 2): the per-row preparation gr_a / gr_b repeat in every CTA, done once. Same expressions in
 // the same order as the in-kernel code above (bit-identical results).
 template <int T, bool F = false>
@@ -487,3 +524,33 @@ extern "C" int wm_hc_gr_b(const float* h, const float* norm_w, const float* rstd
 }
 
 extern "C" void wm_gr_scratch_slot(int slot) { g_gr_slot = slot ? 1 : 0; }
+
+// T1: gr_b with W_up in BF16 ([H][R], row-major as in the GGUF): f32 t via gr_mid_k<T, true>, then gr_b_bf16.
+extern "C" int wm_hc_gr_b_bf16(const float* h, const float* norm_w, const float* rstd, const float* pre_p, const float* inj_p, float* inj,
+                               const void* w_up, float* x, int t, void* stream) {
+    cudaStream_t s = (cudaStream_t) stream;
+    const uint16_t* wu = (const uint16_t*) w_up;
+    GrPre* g = gr_pre_scratch();
+#define GRBB(TT)                                                                                                                      \
+    gr_mid_k<TT, true><<<1, 256, 0, s>>>(pre_p, inj_p, inj, g->tq, g->td, g->tf);                                                       \
+    gr_b_bf16<TT><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, wu, x, g->tf);                                                                 \
+    break;
+    switch (t) {
+        case 1: GRBB(1)
+        case 2: GRBB(2)
+        case 3: GRBB(3)
+        case 4: GRBB(4)
+        case 5: GRBB(5)
+        case 6: GRBB(6)
+        case 7: GRBB(7)
+        case 8: GRBB(8)
+        default: return 1;
+    }
+#undef GRBB
+    return (int) cudaGetLastError();
+}
+// T1: allocate this device's prepass scratch outside any graph capture (gr_b_bf16 always uses it).
+extern "C" int wm_gr_scratch_init() {
+    gr_pre_scratch();
+    return (int) cudaGetLastError();
+}

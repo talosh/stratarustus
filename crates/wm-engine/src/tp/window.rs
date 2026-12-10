@@ -323,6 +323,22 @@ impl<'a> TpEngine<'a> {
                 sc.qx.set(&sc.core, t * ok)?;
                 out.mvq_t(&sc.core, &sc.qx, &mut sc.o, t)
             }
+            (Mixer::GdnBf16 { proj, ba, rows, w, out }, MixState::Gdn(gs)) => {
+                let (pr, br) = (proj.rows(), ba.rows());
+                proj.mvq_t(&sc.x, &sc.qx, &mut sc.big, t)?;
+                ba.mvq_t(&sc.x, &sc.qx, &mut sc.k, t)?;
+                let [r0, r1, r2, r3] = *rows;
+                let ok = out.k();
+                for j in 0..t {
+                    let (b, bb) = (j * pr, j * br);
+                    let (raw, z) = (sc.big.slice(b, r0), sc.big.slice(b + r0, r1));
+                    let (bt, al) = (sc.k.slice(bb, r2), sc.k.slice(bb + r2, r3));
+                    let src = if j == 0 { None } else { Some(j - 1) };
+                    cu::gdn_step_bank(w, gs, src, j, &raw, &z, &bt, &al, &mut sc.core.slice_mut(j * ok, ok), EPS).map_err(e)?;
+                }
+                sc.qx.set(&sc.core, t * ok)?;
+                out.mvq_t(&sc.core, &sc.qx, &mut sc.o, t)
+            }
             (Mixer::AttnPacked { proj, rows, q_norm, k_norm, out }, MixState::Attn(ast)) => {
                 let pr = proj.rows();
                 proj.mvq_t(&sc.x, &sc.qx, &mut sc.big, t)?;
@@ -349,7 +365,7 @@ impl<'a> TpEngine<'a> {
     /// Routed + shared experts over t rows (row by row for now; grouping across rows is the next step).
     fn moe_rows(&self, l: &TpLayer, sc: &mut Scratch, t: usize, k: usize, ne: usize) -> R<()> {
         let rr = l.router.rows();
-        if rr != ne + 1 || !l.padded {
+        if rr != ne + 1 || !(l.padded || l.q8) {
             return Err("verify windows need the merged router and padded experts (defaults)".into());
         }
         let (ff, sff) = (l.ff, l.sh_gate.rows());
@@ -361,12 +377,35 @@ impl<'a> TpEngine<'a> {
             for j in 0..t {
                 cu::moe_route(&sc.logits_r.slice(j * rr, rr), ne, k, &mut sc.ids.slice_mut(j * 8, k), &mut sc.wts.slice_mut(j * 8, k)).map_err(e)?;
             }
-            cu::moe_gate_up_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
-            cu::moe_down_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t).map_err(e)?;
+            if l.q8 {
+                cu::moe_gate_up_q8(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
+                cu::moe_down_q8(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t).map_err(e)?;
+            } else {
+                cu::moe_gate_up_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
+                cu::moe_down_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t).map_err(e)?;
+            }
+        } else if l.q8 {
+            // T1: Q8_0 experts, the same kernels per row (t = 1), routing per row as above
+            for j in 0..t {
+                l.router.mv(&sc.x.slice(j * D, D), &mut sc.logits_r.slice_mut(j * rr, rr))?;
+                cu::moe_route(&sc.logits_r.slice(j * rr, rr), ne, k, &mut sc.ids.slice_mut(j * 8, k), &mut sc.wts.slice_mut(j * 8, k)).map_err(e)?;
+                cu::moe_gate_up_q8(&l.gate_exps, &l.up_exps, &sc.ids.slice(j * 8, k), &sc.x.slice(j * D, D), &mut sc.act.slice_mut(j * k * ff, k * ff), ff, D, k, 1)
+                    .map_err(e)?;
+                cu::moe_down_q8(&l.down_exps, &sc.ids.slice(j * 8, k), &sc.wts.slice(j * 8, k), &sc.act.slice(j * k * ff, k * ff), &mut sc.y.slice_mut(j * D, D), ff, D, k, 1)
+                    .map_err(e)?;
+            }
+        }
+        if let (DevMat::Bf16(..), DevMat::Bf16(..)) = (&l.sh_gate, &l.sh_up) {
+            // T1: BF16 shared expert: gate / up over all rows, SwiGLU per row (as the single-token path)
+            l.sh_gate.mvq_t(&sc.x, &sc.qx, &mut sc.g, t)?;
+            l.sh_up.mvq_t(&sc.x, &sc.qx, &mut sc.u, t)?;
+            for j in 0..t {
+                cu::swiglu(&sc.g.slice(j * sff, sff), &sc.u.slice(j * sff, sff), &mut sc.a.slice_mut(j * sff, sff), sff).map_err(e)?;
+            }
         }
         for j in 0..t {
             let x = sc.x.slice(j * D, D);
-            if !grouped {
+            if !grouped && !l.q8 {
                 l.router.mv(&x, &mut sc.logits_r.slice_mut(j * rr, rr))?;
                 cu::moe_route(&sc.logits_r.slice(j * rr, rr), ne, k, &mut sc.ids.slice_mut(j * 8, k), &mut sc.wts.slice_mut(j * 8, k)).map_err(e)?;
                 cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids.slice(j * 8, k), &x, &mut sc.act.slice_mut(j * k * ff, k * ff), ff, D, k).map_err(e)?;
@@ -374,6 +413,7 @@ impl<'a> TpEngine<'a> {
                     .map_err(e)?;
             }
             match (&l.sh_gate, &l.sh_up) {
+                (DevMat::Bf16(..), DevMat::Bf16(..)) => {}
                 (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) => gate
                     .swiglu(up, &sc.qx.q.slice(j * D, D), &sc.qx.d.slice(j * D / 32, D / 32), &mut sc.a.slice_mut(j * sff, sff), *rows, *kk)
                     .map_err(e)?,

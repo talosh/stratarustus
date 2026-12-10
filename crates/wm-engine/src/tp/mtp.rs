@@ -111,6 +111,7 @@ impl Mtp {
                 up: DeviceBuffer::from_slice(&pk(q8(&format!("{p}.input_mix_weight_up.weight"))?)).map_err(e)?,
                 inject: if inject { Some(DeviceBuffer::from_slice(&q8(&format!("{p}.block_inject_weight.weight"))?).map_err(e)?) } else { None },
                 planes: gr_planes,
+                up16: None,
             })
         };
         let (attn_gr, mlp_gr, mix_gr) = (gr("attn_hyper_connection", true)?, gr("mlp_hyper_connection", true)?, gr("hyper_connection_mixer", false)?);
