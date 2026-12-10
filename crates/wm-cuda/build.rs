@@ -1,11 +1,21 @@
 // Builds kernels/*.cu with nvcc for sm_61 into a static library and links cudart.
-// CUDA_HOME (default /usr/local/cuda-12.9) selects the toolkit; WM_CUDA_ARCH overrides sm_61.
+// CUDA_HOME (default /usr/local/cuda-12.9) selects the toolkit; WM_CUDA_ARCH overrides sm_61. A comma list
+// (e.g. sm_61,sm_75) builds a fat binary with one -gencode per architecture; a single value keeps -arch=<value>.
 use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
     let cuda = std::env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda-12.9".into());
     let arch = std::env::var("WM_CUDA_ARCH").unwrap_or_else(|_| "sm_61".into());
+    let archs: Vec<&str> = arch.split(',').map(str::trim).filter(|a| !a.is_empty()).collect();
+    let arch_args: Vec<String> = if archs.len() == 1 {
+        vec![format!("-arch={}", archs[0])]
+    } else {
+        archs
+            .iter()
+            .map(|a| format!("-gencode=arch=compute_{0},code={1}", a.trim_start_matches("sm_"), a))
+            .collect()
+    };
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let mut objs = vec![];
     let mut srcs: Vec<_> = std::fs::read_dir("kernels")
@@ -26,9 +36,9 @@ fn main() {
                 "-Xcompiler",
                 "-fPIC,-mno-avx",
                 "-c",
-                &format!("-arch={arch}"),
                 "-lineinfo",
             ])
+            .args(&arch_args)
             .arg(&src)
             .arg("-o")
             .arg(&obj)
@@ -47,6 +57,8 @@ fn main() {
         .unwrap();
     assert!(st.success());
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=WM_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-changed=kernels"); // new files, not only edits
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=wmcuda");
