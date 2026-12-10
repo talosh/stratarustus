@@ -138,6 +138,41 @@ E035 used a 12-token prompt, 128 generated tokens, T=1, split at layer 21 and fo
 
 The repack improved wall throughput by 6.6% on this short-context greedy case. All eight output ID streams match. A separate 202-position code sequence matched byte for byte for taps and logits.
 
+## API (A2): upstream server.py on `strata-wm --serve`, Q6, two P5000s, 2026-12-10
+
+- Run `a2-api-warm-20261210` (`bench/serve/api_bench.py`, commit in its config.json).
+- Setup:
+  - thinking on (effort high); 3 reps, order rotated per rep;
+  - greedy = `temperature 0, seed 1`; sampled = `0.6 / top_p 0.95 / top_k 20, seed 1`;
+  - context 2048, MTP on, `WM_Q8_PLANES=1 WM_GRAPH=1`.
+- What is reported:
+  - TTFT = client time to the first streamed delta;
+  - decode = the server's `predicted_per_second` (non-stream), with the client-side stream figure after it;
+  - medians, ranges in brackets.
+- `short` and `code` are production's bench.py prompts and max_tokens (256 / 384). `doc1k` is 4.2K characters of `docs/MVP_PLAN.md`, max_tokens 192.
+- Run `a2-api-20261210` (2 short warm-ups) had its whole first rep at 65–72 t/s. The warm-up is now one full request per case and mode.
+
+| Case / mode | Prompt tok | TTFT ms | Prompt t/s | Decode t/s server | Decode t/s client | MTP accept |
+|---|---:|---:|---:|---:|---:|---:|
+| short / greedy | 50 | 461 | 105 | 106.4 (100.3–108.6) | 102.6 (102.5–105.5) | 0.67 |
+| short / sampled | 49 | 456 | 106 | 92.7 (88.6–93.9) | 87.2 (84.4–97.1) | 0.67 |
+| code / greedy | 65 | 526 | 120 | 111.4 (110.9–113.7) | 111.3 (110.2–111.9) | 0.70 |
+| code / sampled | 64 | 540 | 119 | 95.8 (92.1–97.0) | 95.5 (95.5–102.5) | 0.67 |
+| doc1k / greedy | 1247 | 6279 | 199 | 105.5 (104.9–111.9) | 108.8 (106.3–109.6) | 0.74 |
+| doc1k / sampled | 1246 | 6276 | 199 | 92.3 (86.4–95.8) | 90.2 (90.1–99.2) | 0.70 |
+
+**Production, from its log only (unverified comparison).** Source: `strata-sweep` arm `q4-q6-2x-20261209`, results.jsonl. Same prompts, max_tokens, greedy settings and thinking level, but:
+- context 262144, not 2048;
+- a different salt (60 / 75 prompt tokens);
+- 2 reps, not interleaved with ours.
+
+| Case | Prompt ms | Decode t/s |
+|---|---:|---:|
+| short | 552 / 754 | 66.7 / 63.8 |
+| code | 767 / 610 | 70.0 / 71.8 |
+
+Short prompts read at ~100–120 t/s, and a 1.25K prompt at 199 t/s (6.3 s TTFT). Prompt reading is A4's.
+
 ## Planned (after M0.5)
 
 - Section-20 suite on Q6, Q8 and Ultra:

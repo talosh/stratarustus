@@ -1,0 +1,42 @@
+{
+ "what": "API TTFT / decode t/s (A2 task 4)",
+ "commit": "882797b",
+ "server": "upstream serve/server.py (pinned clone)",
+ "engine": "strata-wm --serve",
+ "engine_env": {
+  "WM_Q8_PLANES": "1",
+  "WM_GRAPH": "1",
+  "WM_SERVE_TRACE": "ids"
+ },
+ "model": "qwen4-35b-a3b-ud-q6_k_xl",
+ "context": 2048,
+ "thinking": "on (effort high)",
+ "cases": {
+  "short": {
+   "max_tokens": 256
+  },
+  "code": {
+   "max_tokens": 384
+  },
+  "doc1k": {
+   "max_tokens": 192
+  }
+ },
+ "modes": {
+  "greedy": {
+   "temperature": 0,
+   "seed": 1
+  },
+  "sampled": {
+   "temperature": 0.6,
+   "top_p": 0.95,
+   "top_k": 20,
+   "seed": 1
+  }
+ },
+ "reps": 3,
+ "gpus": [
+  "Quadro P5000, 1733 MHz, 180.00 W",
+  "Quadro P5000, 1733 MHz, 180.00 W"
+ ]
+}

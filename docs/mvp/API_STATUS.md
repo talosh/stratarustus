@@ -31,7 +31,7 @@ Branch `mvp-api`. Brief: `docs/mvp/A2_API_BRIEF.md`.
    | context overflow | engine `ERR context` | the server checks first: 400 "requests are never truncated"; `max_tokens` over the room is shortened to the room (upstream `fit_max_tokens`) |
 
    Also: a `[serve] GEN prompt n ... resident r common c -> resume|fresh` line per request on stderr (the engine log). `WM_SERVE_TRACE=1|ids` adds the first prompt/resident mismatch and each request's ids.
-3. **Smoke suite**, `bench/serve/api_smoke.{sh,py}`: 18/18 plus greedy == generate pass. Run `smoke2` (results in the serve dir, outside Git):
+3. **Smoke suite**, `bench/serve/api_smoke.{sh,py}`: 18/18 plus greedy == generate pass. Run `smoke2`, on this commit's `serve.rs` (results in the serve dir, outside Git):
    - `/health`, `/v1/models`; non-stream; stream (same text as non-stream, greedy); thinking on (reasoning + answer) and off (no reasoning);
    - tool call `get_weather{"city":"Paris"}` → tool result → answer uses it;
    - second turn, thinking off: `RESUME 36`, `cached_tokens 36`;
@@ -39,10 +39,16 @@ Branch `mvp-api`. Brief: `docs/mvp/A2_API_BRIEF.md`.
    - over the context → 400, engine still up; `max_tokens` 5000 → shortened, finish `length` at 2040/2048; no `max_tokens` near the end → finish `length`;
    - logprobs (top 3); `logit_bias` -100 on the greedy first token changes the answer;
    - greedy through the API == `strata-wm generate --tp` ids (73 tokens, 34-token prompt).
+4. **Measured through the API** (run `a2-api-warm-20261210`; table in BENCHMARKS.md "API (A2)"). Thinking on, 2048 context, 3 rotated reps:
+   - greedy decode 106 / 111 / 106 t/s (short / code / doc1k), against production's logged 64–72 t/s on the same short / code prompts (unverified: not ABBA, context 262144 there);
+   - sampled 93 / 96 / 92 t/s;
+   - TTFT 0.46–0.54 s for 50–65-token prompts (production log: 0.55–0.77 s);
+   - TTFT 6.3 s for a 1247-token prompt (199 t/s prompt reading, A4).
+5. This file is kept current.
 
 ## NEXT
 
-- Task 4: TTFT and decode t/s through the API (greedy and sampled, 2-3 chat prompts, repeats), compared with production's logged numbers.
+- A2 is done. Nothing further is planned on this branch until the lead answers the questions below.
 
 ## BLOCKED
 
@@ -56,3 +62,7 @@ Branch `mvp-api`. Brief: `docs/mvp/A2_API_BRIEF.md`.
    - Upstream fixes this with a checkpoint at the end of each prompt: a state snapshot. `wm-engine` has no state copy (`AnyState` snapshot / restore), and A2 must not change `wm-engine`.
    - Proposal: `AnyEngine::snapshot(&AnyState) -> AnyState` (device copy of the GDN, conv and KV buffers) plus a "prompt-end checkpoint" in `serve.rs`.
    - Owner: the lead (or A4, which touches prefill anyway). Today it costs prompt-read time only: answers are exact.
+   - For scale: production's thinking-on conversation (arm `q4-q6-2x-20261209`) reuses 10.5K tokens per turn (`cache_n` 10499–10569), so a turn costs 0.3 s of prompt instead of 13 s.
+2. **Context in the template.**
+   - `config/serve/strata-wm-q6.json.template` passes `--max-context 2048`, and the engine caps it at `wm_cuda::ATTN_MAX_CTX` anyway.
+   - When A3 lands, raise it there: the server reads the real value from `READY`.

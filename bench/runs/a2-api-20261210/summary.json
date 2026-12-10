@@ -1,0 +1,152 @@
+{
+ "short/greedy": {
+  "n": 6,
+  "prompt_tokens": 50,
+  "completion_tokens": [
+   256,
+   256,
+   256
+  ],
+  "server_prompt_ms": 488.3,
+  "server_prefill_tps": 102.4,
+  "server_decode_tps": 84.9,
+  "server_decode_tps_all": [
+   65.8,
+   84.9,
+   97.9
+  ],
+  "mtp_accept": 0.67,
+  "client_ttft_ms": 464.0,
+  "client_decode_tps": 91.3,
+  "client_decode_tps_all": [
+   69.69,
+   91.3,
+   94.27
+  ]
+ },
+ "short/sampled": {
+  "n": 6,
+  "prompt_tokens": 49,
+  "completion_tokens": [
+   256,
+   256,
+   256
+  ],
+  "server_prompt_ms": 461.4,
+  "server_prefill_tps": 106.2,
+  "server_decode_tps": 70.5,
+  "server_decode_tps_all": [
+   70.4,
+   70.5,
+   84.2
+  ],
+  "mtp_accept": 0.67,
+  "client_ttft_ms": 456.8,
+  "client_decode_tps": 77.42,
+  "client_decode_tps_all": [
+   62.85,
+   83.3,
+   77.42
+  ]
+ },
+ "code/greedy": {
+  "n": 6,
+  "prompt_tokens": 65,
+  "completion_tokens": [
+   384,
+   384,
+   384
+  ],
+  "server_prompt_ms": 540.2,
+  "server_prefill_tps": 120.3,
+  "server_decode_tps": 106.9,
+  "server_decode_tps_all": [
+   69.3,
+   106.9,
+   110.0
+  ],
+  "mtp_accept": 0.7,
+  "client_ttft_ms": 529.6,
+  "client_decode_tps": 96.4,
+  "client_decode_tps_all": [
+   96.4,
+   93.31,
+   97.99
+  ]
+ },
+ "code/sampled": {
+  "n": 6,
+  "prompt_tokens": 64,
+  "completion_tokens": [
+   384,
+   384,
+   384
+  ],
+  "server_prompt_ms": 540.5,
+  "server_prefill_tps": 118.4,
+  "server_decode_tps": 83.7,
+  "server_decode_tps_all": [
+   83.7,
+   87.7,
+   80.6
+  ],
+  "mtp_accept": 0.67,
+  "client_ttft_ms": 543.5,
+  "client_decode_tps": 85.72,
+  "client_decode_tps_all": [
+   77.36,
+   85.72,
+   96.84
+  ]
+ },
+ "doc1k/greedy": {
+  "n": 6,
+  "prompt_tokens": 1247,
+  "completion_tokens": [
+   192,
+   192,
+   192
+  ],
+  "server_prompt_ms": 6280.9,
+  "server_prefill_tps": 198.5,
+  "server_decode_tps": 97.4,
+  "server_decode_tps_all": [
+   71.9,
+   97.4,
+   102.6
+  ],
+  "mtp_accept": 0.74,
+  "client_ttft_ms": 6283.4,
+  "client_decode_tps": 100.78,
+  "client_decode_tps_all": [
+   96.05,
+   102.74,
+   100.78
+  ]
+ },
+ "doc1k/sampled": {
+  "n": 6,
+  "prompt_tokens": 1246,
+  "completion_tokens": [
+   192,
+   192,
+   192
+  ],
+  "server_prompt_ms": 6267.7,
+  "server_prefill_tps": 198.8,
+  "server_decode_tps": 80.7,
+  "server_decode_tps_all": [
+   71.2,
+   86.7,
+   80.7
+  ],
+  "mtp_accept": 0.7,
+  "client_ttft_ms": 6274.3,
+  "client_decode_tps": 86.38,
+  "client_decode_tps_all": [
+   78.31,
+   92.06,
+   86.38
+  ]
+ }
+}
