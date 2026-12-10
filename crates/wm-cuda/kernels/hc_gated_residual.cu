@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 constexpr int D = 2048, HC = 4, H = HC * D, R = 256, QK = 32, BB = 34;
@@ -58,11 +59,13 @@ __device__ __forceinline__ float dot8f(int w0, int w1, const float* xp) {
 // Split-K by RMS group: CTA (rg, g) handles K-slice g (= group g, 2048 wide) of row group rg (8 W_down rows; rg == R / 8 is
 // the 4 W_inj rows). A slice is exactly one RMS group, so each CTA normalises only its own 2048 inputs. Partial sums go
 // to pre_p [HC][T][R] / inj_p [HC][T][HC]; gr_b adds the 4 partials (fixed order, deterministic).
-template <int T, bool P = false, bool PRE = false, bool F = false>
+template <int T, bool P = false, bool PRE = false, bool F = false, int NP = 1>
 __global__ void __launch_bounds__(256) gr_a(const float* __restrict__ h, const float* __restrict__ nw, const uint8_t* __restrict__ wd,
                                             const uint8_t* __restrict__ wi, float* __restrict__ pre_p, float* __restrict__ inj_p,
                                             float* __restrict__ rstd, float eps, const int8_t* __restrict__ xqg = nullptr,
-                                            const float* __restrict__ xdg = nullptr, const float* __restrict__ xfg = nullptr) {
+                                            const float* __restrict__ xdg = nullptr, const float* __restrict__ xfg = nullptr,
+                                            const int8_t* __restrict__ xq2 = nullptr, const float* __restrict__ xd2 = nullptr,
+                                            const int8_t* __restrict__ xq3 = nullptr, const float* __restrict__ xd3 = nullptr) {
     constexpr int NB_G = D / QK;   // 64 blocks per slice
     __shared__ __align__(16) int8_t xq[T][D];
     __shared__ float xd[T][NB_G];
@@ -158,7 +161,20 @@ __global__ void __launch_bounds__(256) gr_a(const float* __restrict__ h, const f
                 acc[t] += dw * dot8f(w0, w1, xfg + (size_t) t * H + g * D + b * QK + 8 * sub);
             } else {
                 const int2 xv = *(const int2*) &xq[t][b * QK + 8 * sub];
-                acc[t] += dw * xd[t][b] * (float) __dp4a(w1, xv.y, __dp4a(w0, xv.x, 0));
+                if constexpr (NP == 1) {
+                    acc[t] += dw * xd[t][b] * (float) __dp4a(w1, xv.y, __dp4a(w0, xv.x, 0));
+                } else {
+                    // E091: residual passes from the prepass planes (global / L2)
+                    const size_t qo = (size_t) t * H + g * D + b * QK + 8 * sub, dofs = (size_t) t * NB_H + g * NB_G + b;
+                    float part = xd[t][b] * (float) __dp4a(w1, xv.y, __dp4a(w0, xv.x, 0));
+                    const int2 x2 = __ldg((const int2*) (xq2 + qo));
+                    part += __ldg(xd2 + dofs) * (float) __dp4a(w1, x2.y, __dp4a(w0, x2.x, 0));
+                    if constexpr (NP == 3) {
+                        const int2 x3 = __ldg((const int2*) (xq3 + qo));
+                        part += __ldg(xd3 + dofs) * (float) __dp4a(w1, x3.y, __dp4a(w0, x3.x, 0));
+                    }
+                    acc[t] += dw * part;
+                }
             }
         }
         w0 = nw0_; w1 = nw1_; dw = ndw;
@@ -173,13 +189,16 @@ __global__ void __launch_bounds__(256) gr_a(const float* __restrict__ h, const f
     }
 }
 
-template <int T, bool P = false, bool PRE = false, bool F = false>
+template <int T, bool P = false, bool PRE = false, bool F = false, int NP = 1>
 __global__ void __launch_bounds__(256) gr_b(const float* __restrict__ h, const float* __restrict__ nw, const float* __restrict__ rstd,
                                             const float* __restrict__ pre_p, const float* __restrict__ inj_p, float* __restrict__ inj,
                                             const uint8_t* __restrict__ wu, float* __restrict__ x, const int8_t* __restrict__ tqg = nullptr,
                                             const float* __restrict__ tdg = nullptr, const float* __restrict__ tfg = nullptr) {
-    __shared__ __align__(16) int8_t tq[T][R];
-    __shared__ float td[T][NB_R];
+    // E091: NP passes: tqg / tdg hold NP planes of [8][R] / [8][NB_R]
+    __shared__ __align__(16) int8_t tqp[NP][T][R];
+    __shared__ float tdp[NP][T][NB_R];
+    auto& tq = tqp[0];
+    auto& td = tdp[0];
     __shared__ __align__(16) float tf[F ? T : 1][F ? R : 4];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     if constexpr (F) {
@@ -188,10 +207,12 @@ __global__ void __launch_bounds__(256) gr_b(const float* __restrict__ h, const f
     } else if constexpr (PRE) {
         // E086: silu(pre / 4) quantised once by gr_mid_k (which also wrote inj), not by each of 256 CTAs
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            tq[t][tid] = tqg[t * R + tid];
-            if (lane == 0) td[t][warp] = tdg[t * NB_R + warp];
-        }
+        for (int p = 0; p < NP; ++p)
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                tqp[p][t][tid] = tqg[p * 8 * R + t * R + tid];
+                if (lane == 0) tdp[p][t][warp] = tdg[p * 8 * NB_R + t * NB_R + warp];
+            }
     } else {
     if (inj_p != nullptr && blockIdx.x == 0 && tid < T * HC) {
         const float v = inj_p[tid] + inj_p[T * HC + tid] + inj_p[2 * T * HC + tid] + inj_p[3 * T * HC + tid];
@@ -229,7 +250,17 @@ __global__ void __launch_bounds__(256) gr_b(const float* __restrict__ h, const f
                 gsum = warp_sum(dw * dot8f(w0, w1, &tf[t][b * QK + 8 * sub]));
             } else {
                 const int2 xv = *(const int2*) &tq[t][b * QK + 8 * sub];
-                gsum = warp_sum(dw * td[t][b] * (float) __dp4a(w1, xv.y, __dp4a(w0, xv.x, 0)));
+                if constexpr (NP == 1) {
+                    gsum = warp_sum(dw * td[t][b] * (float) __dp4a(w1, xv.y, __dp4a(w0, xv.x, 0)));
+                } else {
+                    float part = td[t][b] * (float) __dp4a(w1, xv.y, __dp4a(w0, xv.x, 0));
+#pragma unroll
+                    for (int p = 1; p < NP; ++p) {
+                        const int2 xp = *(const int2*) &tqp[p][t][b * QK + 8 * sub];
+                        part += tdp[p][t][b] * (float) __dp4a(w1, xp.y, __dp4a(w0, xp.x, 0));
+                    }
+                    gsum = warp_sum(dw * part);
+                }
             }
             const float n = __ldg(h + (size_t) t * H + row) * __ldg(rstd + t * HC + s) * nwr;
             acc[t] += sigmoidf_(gsum) * n;
@@ -242,9 +273,10 @@ __global__ void __launch_bounds__(256) gr_b(const float* __restrict__ h, const f
 }
 // E086 prepasses (T >= 2): the per-row preparation gr_a / gr_b repeat in every CTA, done once. Same expressions in
 // the same order as the in-kernel code above (bit-identical results).
-template <int T, bool F = false>
+template <int T, bool F = false, int NP = 1>
 __global__ void __launch_bounds__(256) gr_norm_k(const float* __restrict__ h, const float* __restrict__ nw, float* __restrict__ rstd, float eps,
                                                  int8_t* __restrict__ xqg, float* __restrict__ xdg, float* __restrict__ xfg = nullptr) {
+    // E091: NP > 1 writes pass p's planes at xqg + p * 8 * H / xdg + p * 8 * NB_H
     constexpr int NB_G = D / QK;
     __shared__ float ssw[T][8];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = blockIdx.x;
@@ -295,10 +327,38 @@ __global__ void __launch_bounds__(256) gr_norm_k(const float* __restrict__ h, co
         }
         *(int2*) (xqg + (size_t) t * H + off) = make_int2(q[0], q[1]);
         if ((tid & 3) == 0) xdg[t * NB_H + g * NB_G + (tid >> 2)] = d;
+        if constexpr (NP > 1) {
+            float r[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) r[j] = n[t][j] - (float) __float2int_rn(n[t][j] * id) * d;
+#pragma unroll
+            for (int p = 1; p < NP; ++p) {
+                float am = 0.f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) am = fmaxf(am, fabsf(r[j]));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+                am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+                const float dp = am / 127.f, ip = dp != 0.f ? 1.f / dp : 0.f;
+                int qq[2];
+#pragma unroll
+                for (int k2 = 0; k2 < 2; ++k2) {
+                    int word = 0;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int qv = __float2int_rn(r[4 * k2 + e] * ip);
+                        r[4 * k2 + e] -= (float) qv * dp;
+                        word |= (qv & 0xff) << (8 * e);
+                    }
+                    qq[k2] = word;
+                }
+                *(int2*) (xqg + (size_t) p * 8 * H + (size_t) t * H + off) = make_int2(qq[0], qq[1]);
+                if ((tid & 3) == 0) xdg[(size_t) p * 8 * NB_H + t * NB_H + g * NB_G + (tid >> 2)] = dp;
+            }
+        }
     }
 }
 
-template <int T, bool F = false>
+template <int T, bool F = false, int NP = 1>
 __global__ void __launch_bounds__(256) gr_mid_k(const float* __restrict__ pre_p, const float* __restrict__ inj_p, float* __restrict__ inj,
                                                 int8_t* __restrict__ tqg, float* __restrict__ tdg, float* __restrict__ tfg = nullptr) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -319,6 +379,18 @@ __global__ void __launch_bounds__(256) gr_mid_k(const float* __restrict__ pre_p,
         const float d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
         tqg[t * R + tid] = (int8_t) __float2int_rn(v * id);
         if (lane == 0) tdg[t * NB_R + warp] = d;
+        if constexpr (NP > 1) {
+            float r = v - (float) __float2int_rn(v * id) * d;
+#pragma unroll
+            for (int p = 1; p < NP; ++p) {
+                const float am = warp_max(fabsf(r));
+                const float dp = am / 127.f, ip = dp != 0.f ? 1.f / dp : 0.f;
+                const int qv = __float2int_rn(r * ip);
+                tqg[p * 8 * R + t * R + tid] = (int8_t) qv;
+                if (lane == 0) tdg[p * 8 * NB_R + t * NB_R + warp] = dp;
+                r -= (float) qv * dp;
+            }
+        }
     }
 }
 
@@ -329,6 +401,14 @@ bool gr_f32() {
         on = v && v[0] == 'f' && v[1] == '3' && v[2] == '2' && v[3] == 0;
     }
     return on;
+}
+int gr_passes() {
+    static int n = -1;
+    if (n < 0) {
+        const char* v = getenv("WM_ACT");
+        n = v && strcmp(v, "x2") == 0 ? 2 : v && strcmp(v, "x3") == 0 ? 3 : 1;
+    }
+    return n;
 }
 bool gr_pre_on(int t) {
     static int on = -1;
@@ -354,10 +434,10 @@ GrPre* gr_pre_scratch() {
     cudaGetDevice(&d);
     GrPre* g = &gs[d][g_gr_slot];
     if (!g->xq) {
-        cudaMalloc(&g->xq, 8 * H);
-        cudaMalloc(&g->xd, sizeof(float) * 8 * NB_H);
-        cudaMalloc(&g->tq, 8 * R);
-        cudaMalloc(&g->td, sizeof(float) * 8 * NB_R);
+        cudaMalloc(&g->xq, 3 * 8 * H);   // E091: up to 3 passes, plane p at + p * 8 * H
+        cudaMalloc(&g->xd, sizeof(float) * 3 * 8 * NB_H);
+        cudaMalloc(&g->tq, 3 * 8 * R);
+        cudaMalloc(&g->td, sizeof(float) * 3 * 8 * NB_R);
         cudaMalloc(&g->xf, sizeof(float) * 8 * H);
         cudaMalloc(&g->tf, sizeof(float) * 8 * R);
     }
@@ -372,6 +452,30 @@ extern "C" int wm_hc_gr_a(const float* h, const float* norm_w, const void* w_dow
     const dim3 grid(R / 8 + (w_inj != nullptr ? 1 : 0), HC);
     cudaStream_t s = (cudaStream_t) stream;
     const uint8_t *wd = (const uint8_t*) w_down, *wi = (const uint8_t*) w_inj;
+    if (gr_passes() > 1) {
+        GrPre* g = gr_pre_scratch();
+        const int8_t *q2 = g->xq + 8 * H, *q3 = g->xq + 16 * H;
+        const float *d2 = g->xd + 8 * NB_H, *d3 = g->xd + 16 * NB_H;
+#define GRAM(TT, NP)                                                                                                                  \
+    gr_norm_k<TT, false, NP><<<HC, 256, 0, s>>>(h, norm_w, rstd, eps, g->xq, g->xd);                                                   \
+    planes ? gr_a<TT, true, true, false, NP><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps, g->xq, g->xd, nullptr, q2, d2, q3, d3) \
+           : gr_a<TT, false, true, false, NP><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps, g->xq, g->xd, nullptr, q2, d2, q3, d3);
+#define GRAP(TT) if (gr_passes() == 2) { GRAM(TT, 2) } else { GRAM(TT, 3) } break;
+        switch (t) {
+            case 1: GRAP(1)
+            case 2: GRAP(2)
+            case 3: GRAP(3)
+            case 4: GRAP(4)
+            case 5: GRAP(5)
+            case 6: GRAP(6)
+            case 7: GRAP(7)
+            case 8: GRAP(8)
+            default: return 1;
+        }
+#undef GRAP
+#undef GRAM
+        return (int) cudaGetLastError();
+    }
     if (gr_f32()) {
         GrPre* g = gr_pre_scratch();
 #define GRAF(TT)                                                                                                                      \
@@ -431,6 +535,28 @@ extern "C" int wm_hc_gr_b(const float* h, const float* norm_w, const float* rstd
                           const void* w_up, float* x, int t, int planes, void* stream) {
     cudaStream_t s = (cudaStream_t) stream;
     const uint8_t* wu = (const uint8_t*) w_up;
+    if (gr_passes() > 1) {
+        GrPre* g = gr_pre_scratch();
+#define GRBM(TT, NP)                                                                                                                  \
+    gr_mid_k<TT, false, NP><<<1, 256, 0, s>>>(pre_p, inj_p, inj, g->tq, g->td);                                                         \
+    planes ? gr_b<TT, true, true, false, NP><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x, g->tq, g->td)             \
+           : gr_b<TT, false, true, false, NP><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x, g->tq, g->td);
+#define GRBP(TT) if (gr_passes() == 2) { GRBM(TT, 2) } else { GRBM(TT, 3) } break;
+        switch (t) {
+            case 1: GRBP(1)
+            case 2: GRBP(2)
+            case 3: GRBP(3)
+            case 4: GRBP(4)
+            case 5: GRBP(5)
+            case 6: GRBP(6)
+            case 7: GRBP(7)
+            case 8: GRBP(8)
+            default: return 1;
+        }
+#undef GRBP
+#undef GRBM
+        return (int) cudaGetLastError();
+    }
     if (gr_f32()) {
         GrPre* g = gr_pre_scratch();
 #define GRBF(TT)                                                                                                                      \
