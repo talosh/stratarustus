@@ -2,6 +2,17 @@
 
 How to pick up this work cold. Read `AGENTS.md` first.
 
+## Recovering the local checkpoint
+
+The workspace Git metadata is read-only in the agent session. The validated commits are in a writable clone at `/tmp/stratarustus-q6-checkpoint`. The workspace also has an ignored `continuation.bundle` holding those commits relative to `6e0c481`. Use `git bundle list-heads continuation.bundle` to identify the saved tip. To recover on another session, use a writable clone that contains the base commit.
+
+```sh
+git -C "$WRITABLE_CLONE" fetch "$SOURCE_WORKSPACE/continuation.bundle" refs/heads/main:refs/heads/continuation
+git -C "$WRITABLE_CLONE" log --oneline 6e0c481..continuation
+```
+
+Review and integrate the saved branch after accounting for the existing working-tree edits. See the continuation table in STATUS.md. The Q8 planning command and fixed scalar reference IDs are in [Q8_TP_BUDGET.md](docs/Q8_TP_BUDGET.md).
+
 ## Machine and access
 
 - Host `macpro`, user `agent`. The repo is at `/mnt/StorageMedia/dev/stratarustus`; origin is `git@github.com:talosh/stratarustus.git` (SSH key already authorised).

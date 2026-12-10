@@ -1,5 +1,23 @@
 # STATUS — 2026-12-10
 
+## Continuation checkpoint
+
+- The offline Westmere release build and workspace test suite passed. `cuobjdump --list-elf` lists 12 sm_61 device images. The executable has zero VEX/EVEX instructions. The audit also detects operandless and general-purpose-register instructions in an assembled fixture.
+- [Q8 TP budget and CPU reference](docs/Q8_TP_BUDGET.md) records E092–E093. The 2K plan has room for 8,286 of 10,240 paired experts with the assumed 512 MiB/card reserve. The three-position file-native Q8 scalar fixture is bitwise repeatable.
+- Archived Q6 LOGS were recomputed on 202 input positions with identical STAP token histories and vocabulary sizes. Against the file-native scalar reference, mean KL was 5.18e-3 in the planar INT8 run, 4.17e-3 with exact dense activations alone, and 4.37e-13 with exact dense and GatedResidual activations (202/202 top-1, 100% top-five overlap). This reproduces E088–E089 using saved runs. Current-build and 2K parity still need live CUDA.
+- Current preflight still reports no accessible NVIDIA driver. `llama-ctl status` reports the selection as off and port 8080 down, with service state unavailable on the system bus. The Q6 live API smoke, paired prefill benchmark, and GPU parity and peak measurements are pending. GitHub DNS still fails in this session, so the saved commits are local.
+- Next build step is packed BF16 projection and Q8_0 expert shard parity against the new scalar control, followed by a synchronous demand-fetch path and actual slot measurements. Recheck both GPU preflights before running that path.
+
+| Commit | Continuation point |
+|---|---|
+| `882797b`, `1715715` | Compatibility API branch checkpoints included in the integration. |
+| `969dfa8` | Bounded Q6 prefill and arithmetic fallbacks. |
+| `a64d825` | Q6 compatibility API integration and staging. |
+| `d69fe3a` | Reused Q6 prefill scratch. |
+| `110bd80` | Westmere ISA audit covers VEX/EVEX encodings. |
+| `f8f48ee` | Native Q8 placement budget and repeatable scalar fixture. |
+| Current checkpoint HEAD | Continuation log and recovery instructions. |
+
 ## Q6 readiness checkpoint
 
 1. **Bounded chunked prefill (A4-2).** Set the default to 256 rows and allocate fewer for short prompts. Preserve windows for nonplanar layouts and `WM_ACT=f32|x2|x3`. Westmere release build and CLI tests passed.
@@ -59,4 +77,4 @@ E036's shared-activation transpose saved only 1 µs on expert gate/up. E037 foun
 
 
 ## Blockers
-- None. 2026-12-09: the owner granted the whole machine for this work, and production may stay off.
+- Live GPU checks require a session with CUDA device access and observable GPU ownership. The 2026-12-09 production-off permission was session-specific.
