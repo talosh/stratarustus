@@ -55,6 +55,52 @@ fn threads() -> usize {
         .unwrap_or_else(|| thread::available_parallelism().map(|n| n.get()).unwrap_or(4))
 }
 
+/// Accuracy study (`WM_REF_QACT`, comma list of op classes or `all`; off by default): before a matvec on quantised
+/// weights, round x as the engines' DP4A paths do (int8 per 32-element block, d = amax / 127, round to nearest), to
+/// separate activation quantisation from other differences. Classes: gr gdn attn exp shexp ple head.
+fn qact_on(class: &str) -> bool {
+    static V: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let v = V.get_or_init(|| std::env::var("WM_REF_QACT").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect());
+    v.iter().any(|c| c == "all" || c == class)
+}
+fn qmode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("WM_REF_QMODE").as_deref() {
+        Ok("bf16") => 1,
+        Ok("f16") => 2,
+        _ => 0,
+    })
+}
+pub fn matvec_c(w: &Mat, x: &[f32], class: &str) -> Vec<f32> {
+    // WM_REF_QMODE: int8 (default; the DP4A rounding), bf16 / f16 (round each activation to that type: the
+    // sensitivity curve), any weight type
+    let mode = qmode();
+    if mode != 0 && qact_on(class) {
+        // round to nearest even on the mantissa: bf16 keeps 7 bits, f16 10 (mantissa only, f16's range not emulated)
+        let drop = if mode == 1 { 16 } else { 13 };
+        let q: Vec<f32> = x
+            .iter()
+            .map(|&v| {
+                let b = v.to_bits();
+                let r = ((b >> drop) & 1) + (1u32 << (drop - 1)) - 1;
+                f32::from_bits(b.wrapping_add(r) & !((1u32 << drop) - 1))
+            })
+            .collect();
+        return matvec(w, &q);
+    }
+    if w.ty != wm_cpu::dequant::F32 && w.ty != wm_cpu::dequant::BF16 && w.ty != wm_cpu::dequant::F16 && qact_on(class) && x.len() % 32 == 0 {
+        let mut q = x.to_vec();
+        for b in q.chunks_mut(32) {
+            let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let d = amax / 127.0;
+            let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+            b.iter_mut().for_each(|v| *v = (*v * id).round() * d);
+        }
+        return matvec(w, &q);
+    }
+    matvec(w, x)
+}
+
 /// y = W x, f64 accumulation per row.
 pub fn matvec(w: &Mat, x: &[f32]) -> Vec<f32> {
     assert_eq!(x.len(), w.k);
@@ -375,8 +421,8 @@ impl State {
 /// GatedResidual (QWEN4_MATH.md): (x [D], inj [HC] if the block has an inject projection).
 pub fn gated_residual(g: &GatedResidual, h: &[f32]) -> (Vec<f32>, Option<Vec<f32>>) {
     let n = rms_grouped(h, &g.norm, D);
-    let t: Vec<f32> = matvec(&g.down, &n).iter().map(|&v| silu(v / HC as f32)).collect();
-    let gate: Vec<f32> = matvec(&g.up, &t).iter().map(|&v| sigmoid(v)).collect();
+    let t: Vec<f32> = matvec_c(&g.down, &n, "gr").iter().map(|&v| silu(v / HC as f32)).collect();
+    let gate: Vec<f32> = matvec_c(&g.up, &t, "gr").iter().map(|&v| sigmoid(v)).collect();
     let mut x = vec![0f32; D];
     for d in 0..D {
         let mut acc = 0f64;
@@ -385,7 +431,7 @@ pub fn gated_residual(g: &GatedResidual, h: &[f32]) -> (Vec<f32>, Option<Vec<f32
         }
         x[d] = (acc / HC as f64) as f32;
     }
-    let inj = g.inject.as_ref().map(|w| matvec(w, &n).iter().map(|&v| 2.0 * sigmoid(v / HC as f32)).collect());
+    let inj = g.inject.as_ref().map(|w| matvec_c(w, &n, "gr").iter().map(|&v| 2.0 * sigmoid(v / HC as f32)).collect());
     (x, inj)
 }
 
@@ -472,8 +518,8 @@ fn gdn(m: &Mixer, st: &mut MixState, x: &[f32]) -> Vec<f32> {
     let (Mixer::Gdn { qkv, z, beta, alpha, conv, a, dt_bias, norm, out }, MixState::Gdn(gs)) = (m, st) else {
         unreachable!()
     };
-    let o = gdn_core(conv, a, dt_bias, norm, &matvec(qkv, x), &matvec(z, x), &matvec(beta, x), &matvec(alpha, x), gs);
-    matvec(out, &o)
+    let o = gdn_core(conv, a, dt_bias, norm, &matvec_c(qkv, x, "gdn"), &matvec_c(z, x, "gdn"), &matvec_c(beta, x, "gdn"), &matvec_c(alpha, x, "gdn"), gs);
+    matvec_c(out, &o, "gdn")
 }
 
 fn rope(x: &mut [f32], pos: usize, dims: usize, base: f32) {
@@ -551,27 +597,27 @@ fn attn(m: &Model, mx: &Mixer, st: &mut MixState, x: &[f32], pos: usize) -> Vec<
     let (Mixer::Attn { q, k, v, q_norm, k_norm, out }, MixState::Attn(kv)) = (mx, st) else {
         unreachable!()
     };
-    let o = attn_core(q_norm, k_norm, &matvec(q, x), &matvec(k, x), &matvec(v, x), pos, m.rope_dims, m.rope_base, kv);
-    matvec(out, &o)
+    let o = attn_core(q_norm, k_norm, &matvec_c(q, x, "attn"), &matvec_c(k, x, "attn"), &matvec_c(v, x, "attn"), pos, m.rope_dims, m.rope_base, kv);
+    matvec_c(out, &o, "attn")
 }
 
 fn moe(m: &Model, l: &Layer, x: &[f32]) -> (Vec<f32>, Vec<(usize, f32)>) {
     let chosen = route(&matvec(&l.router, x), m.n_used);
     let mut y = vec![0f64; D];
     for &(ei, w) in &chosen {
-        let g = matvec(&l.gate_exps.expert(ei, m.ff), x);
-        let u = matvec(&l.up_exps.expert(ei, m.ff), x);
+        let g = matvec_c(&l.gate_exps.expert(ei, m.ff), x, "exp");
+        let u = matvec_c(&l.up_exps.expert(ei, m.ff), x, "exp");
         let a: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
-        let d = matvec(&l.down_exps.expert(ei, D), &a);
+        let d = matvec_c(&l.down_exps.expert(ei, D), &a, "exp");
         for i in 0..D {
             y[i] += w as f64 * d[i] as f64;
         }
     }
     let sg = sigmoid(l.shexp_gate_inp.iter().zip(x).map(|(&a, &b)| a as f64 * b as f64).sum::<f64>() as f32);
-    let g = matvec(&l.shexp_gate, x);
-    let u = matvec(&l.shexp_up, x);
+    let g = matvec_c(&l.shexp_gate, x, "shexp");
+    let u = matvec_c(&l.shexp_up, x, "shexp");
     let a: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
-    let d = matvec(&l.shexp_down, &a);
+    let d = matvec_c(&l.shexp_down, &a, "shexp");
     (y.iter().zip(&d).map(|(&r, &s)| r as f32 + sg * s).collect(), chosen)
 }
 
@@ -609,8 +655,8 @@ fn ple(p: &Ple, st: &mut State, h: &[f32]) -> Vec<f32> {
     for &r in &ids {
         emb.extend(p.table.row_f32(r));
     }
-    let key = rms_grouped(&matvec(&p.key, &emb), &p.norm_key, D);
-    let value = matvec(&p.value, &emb);
+    let key = rms_grouped(&matvec_c(&p.key, &emb, "ple"), &p.norm_key, D);
+    let value = matvec_c(&p.value, &emb, "ple");
     let query = rms_grouped(h, &p.norm_query, D);
     let mut gv = vec![0f32; H];
     for s in 0..HC {
@@ -726,7 +772,7 @@ pub fn forward(m: &Model, st: &mut State, token: u32) -> Step {
         routing.push(chosen);
     }
     let (x, _) = gated_residual(&m.out_hc, &h);
-    let logits = matvec(&m.head, &x);
+    let logits = matvec_c(&m.head, &x, "head");
     st.pos += 1;
     Step { taps, logits, routing }
 }

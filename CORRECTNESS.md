@@ -5,6 +5,23 @@ The default mode must never lower quality. There are three modes:
 - `validated`: optimised, passes every check below;
 - `lossy`: opt-in, with its own extra checks. Never the default.
 
+## Reference (amended 2026-12-10, owner decision)
+
+- **The L3 reference is exact math, not upstream.** `wm-ref` (CPU, file-native weights dequantised row by row, f32
+  activations, f64 dot products, FP32 KV) is the model's arithmetic without engine trade-offs. Upstream's own
+  deterministic mode is itself an approximation: on `l2-code1` it is KL 7.7e-3 from wm-ref (top-1 97.9%), and its own
+  INT8 vs FP16 KV runs differ by KL 1.2e-2. So upstream and our engine are both **measured against wm-ref**, side by
+  side, on the same tokens; upstream stays the independent check of our reading of the model (argmax, L1/L2 drift).
+- **Tool:** `bench/oracle/kl.py <ref> <dir>...` (FP64 log-softmax, last record per position, non-finite rows rejected,
+  top-5 overlap = |intersection| / 5). `WM_REF_QACT=<classes|all>` makes wm-ref emulate the engines' int8 activation
+  rounding per op class, to attribute a gap.
+- **Measured (E088, l2-code1, 202 positions, KL vs wm-ref):** int8 DP4A activations 4.6e-3 (our engine 5.2e-3,
+  upstream 7.7e-3 on 48 positions); BF16 activations 1.2e-3; FP16-mantissa activations 0.74e-3. Small activation
+  rounding anywhere amplifies through the 40 layers, so L3 = 1e-4 needs f32 activations; the thresholds are to be
+  recalibrated on a longer, wider test set (and against R0, the BF16 checkpoint, once available).
+- **Thresholds** below are provisional against wm-ref: a lossy-by-design default (as int8 DP4A activations are in
+  both engines) must be stated with its measured cost, and the opt-in exact paths are measured with the same tool.
+
 ## Oracle
 
 - The reference engine is built by `tools/upstream.sh build` at the pin in `UPSTREAM.lock`.

@@ -100,10 +100,10 @@ engine before the context and attention work, which depends on the VRAM budget Q
   Pinned staging and async copies (the E084/E087 machinery) are in place.
 - **L6:** needle retrieval at 32K / 128K / 256K; cache-hit vs cold logits exact.
 
-## 5. Open decisions for the owner
+## 5. Owner decisions (2026-12-10, after the review)
 
-1. Q8 next (recommended) or speed items from section 3 first.
-2. Expert spill policy for Q8:
-   - frequency-ranked residency and a CPU path for misses (closest to upstream, no PCIe traffic per token); or
-   - an LRU/prefetch cache over PCIe.
-3. Prefix cache scope: system prompt only, or full chat-session reuse, and the RAM budget to reserve for it.
+1. Work the open speed items first; the owner's evidence review and trial queue is `docs/EXPERIMENT_HANDOFF.md`.
+2. Q8 expert spill: decided empirically. Host RAM is plentiful but the link is PCIe 2.0, so profile CPU-computed misses
+   against streamed / cached experts (handoff section 3) and keep whichever wins in ms per emitted token.
+3. Prefix cache: optimise for speed and efficiency; RAM may be traded for it (no fixed scope or budget beyond the
+   overall RAM budget).
