@@ -49,6 +49,13 @@ pub(crate) struct MtpState {
     qx8: Qx,
     /// the row of `sc.h` holding the last step's residual (chained drafts start from it)
     last: usize,
+    /// E087: double-buffered pinned staging of the pass inputs (embeddings, positions) with "copies done" events
+    stage: [(cu::PinnedHost<f32>, cu::PinnedHost<i32>, cu::Event, bool); 2],
+    next_stage: usize,
+    /// E087: prompt passes on card 0's side stream: inputs ready (main) / pass done (side)
+    ev_ready: cu::Event,
+    ev_done: cu::Event,
+    side_pending: bool,
 }
 
 /// Where a step's input residual comes from.
@@ -181,6 +188,14 @@ impl MtpState {
             qkv: nb(ROWS * m.qkv.rows())?,
             qx8: Qx::new(8 * D)?,
             last: 0,
+            stage: [
+                (cu::PinnedHost::new(ROWS * D).map_err(e)?, cu::PinnedHost::new(ROWS).map_err(e)?, cu::Event::new().map_err(e)?, false),
+                (cu::PinnedHost::new(ROWS * D).map_err(e)?, cu::PinnedHost::new(ROWS).map_err(e)?, cu::Event::new().map_err(e)?, false),
+            ],
+            next_stage: 0,
+            ev_ready: cu::Event::new().map_err(e)?,
+            ev_done: cu::Event::new().map_err(e)?,
+            side_pending: false,
         })
     }
 }
@@ -198,12 +213,23 @@ impl<'a> TpEngine<'a> {
     /// and the next token `tokens[j]`. `head`: return the draft from the last row. Ends with a stream sync (the
     /// next host uploads reuse the inputs).
     pub(crate) fn mtp_rows(&self, st: &mut TpState, src: Src, tokens: &[u32], pos0: usize, head: bool) -> R<Option<(u32, f32)>> {
+        self.mtp_rows_on(st, src, tokens, pos0, head, false)
+    }
+
+    /// `side`: E087, run the pass (no head) on card 0's side stream, overlapping the trunk's next prompt window;
+    /// the main stream only copies the input rows. Any later pass waits for it.
+    fn mtp_rows_on(&self, st: &mut TpState, src: Src, tokens: &[u32], pos0: usize, head: bool, side: bool) -> R<Option<(u32, f32)>> {
+        assert!(!(side && head));
         let m = self.mtp.as_ref().ok_or("no MTP drafter (WM_MTP)")?;
         let t = tokens.len();
         assert!((1..=ROWS).contains(&t) && pos0 + t <= cu::ATTN_MAX_CTX);
         cu::set_device(self.devs[0]).map_err(e)?;
         let TpState { sc, win, mtp, .. } = st;
         let ms = mtp.as_mut().ok_or("no MTP state")?;
+        if ms.side_pending {
+            ms.ev_done.wait().map_err(e)?; // main stream: the previous side pass (it reads hin, writes the scratch)
+            ms.side_pending = false;
+        }
         match src {
             Src::Single => cu::copy_f32(&mut ms.hin, &sc[0].h, H),
             Src::Win(i) => cu::copy_f32(&mut ms.hin, &window::win_h(win.as_ref().ok_or("no window")?).slice(i * H, t * H), t * H),
@@ -211,6 +237,45 @@ impl<'a> TpEngine<'a> {
         }
         .map_err(e)?;
         assert!(t == 1 || matches!(src, Src::Win(_)));
+        if side {
+            ms.ev_ready.record().map_err(e)?;
+            cu::set_side(true);
+            ms.ev_ready.wait().map_err(e)?;
+        }
+        let r = Self::mtp_pass(self, m, ms, tokens, pos0, head);
+        if side {
+            let rec = ms.ev_done.record().map_err(e);
+            cu::set_side(false);
+            rec?;
+            ms.side_pending = true;
+        }
+        r
+    }
+
+    /// The pass itself on the current stream (inputs in `ms.hin`).
+    fn mtp_pass(&self, m: &Mtp, ms: &mut MtpState, tokens: &[u32], pos0: usize, head: bool) -> R<Option<(u32, f32)>> {
+        let t = tokens.len();
+        // E087: inputs through pinned staging (async; a synchronous copy would serialise with the other stream)
+        let si = ms.next_stage;
+        ms.next_stage ^= 1;
+        {
+            let (f, p, ev, used) = &mut ms.stage[si];
+            if *used {
+                ev.synchronize().map_err(e)?;
+            }
+            let fs = f.as_mut_slice();
+            for (j, &tk) in tokens.iter().enumerate() {
+                fs[j * D..(j + 1) * D].copy_from_slice(&self.reference.embedding(tk));
+            }
+            let ps = p.as_mut_slice();
+            for j in 0..t {
+                ps[j] = (pos0 + j) as i32;
+            }
+            cu::copy_h2d_async(&mut ms.sc.emb, f, 0, t * D).map_err(e)?;
+            cu::copy_h2d_async(&mut ms.sc.pos, p, 0, t).map_err(e)?;
+            ev.record().map_err(e)?;
+            *used = true;
+        }
         let s = &mut ms.sc;
         let (k, ff, ne) = (m.n_used, m.ff, m.n_exp);
         // inputs: fc_hidden(rms(h) * w_h) per stream (4t rows, 8 per launch) + fc_emb(rms(emb) * w_e)
@@ -220,12 +285,6 @@ impl<'a> TpEngine<'a> {
             ms.qx8.set(&ms.hn.slice(c0 * D, n * D), n * D)?;
             m.fc_hidden.mvq_t(&ms.hn.slice(c0 * D, n * D), &ms.qx8, &mut ms.h2.slice_mut(c0 * D, n * D), n)?;
         }
-        let mut ev = Vec::with_capacity(t * D);
-        for &tk in tokens {
-            ev.extend_from_slice(&self.reference.embedding(tk));
-        }
-        s.emb.copy_from(&ev).map_err(e)?;
-        s.pos.copy_from(&(0..t).map(|j| (pos0 + j) as i32).collect::<Vec<_>>()).map_err(e)?;
         cu::mtp_rms_norm(&s.emb, &m.w_en, &mut ms.en, D, t, EPS).map_err(e)?;
         s.qx.set(&ms.en, t * D)?;
         m.fc_emb.mvq_t(&ms.en, &s.qx, &mut ms.e2, t)?;
@@ -273,10 +332,10 @@ impl<'a> TpEngine<'a> {
             cu::argmax_shard(lg, m.head.rows(), &mut s.am).map_err(e)?;
             cu::mtp_top_prob(lg, m.head.rows(), &mut s.am).map_err(e)?;
         }
-        cu::stream_synchronize().map_err(e)?;
         if !head {
             return Ok(None);
         }
+        cu::stream_synchronize().map_err(e)?;
         let v = s.am.to_vec().map_err(e)?;
         Ok(Some((m.dvocab[cu::argmax_combine(&[([v[0], v[1], v[2]], 0)])], v[3])))
     }
@@ -300,6 +359,11 @@ impl<'a> TpEngine<'a> {
     pub fn mtp_prefill_rows(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
         let t = tokens.len();
         let nt: Vec<u32> = (0..t).map(|i| if i + 1 < t { tokens[i + 1] } else { next }).collect();
+        // E087: side-stream prompt passes are opt-in (`WM_MTP_SIDE=1`): overlapping the trunk's windows made TTFT
+        // worse (512 tokens 2.41 -> 2.58 s, also with stream priorities): card 0's idle time is exchange waits
+        if std::env::var("WM_MTP_SIDE").as_deref() == Ok("1") && std::env::var("WM_MTP_ROWS").as_deref() != Ok("0") {
+            return self.mtp_rows_on(st, Src::Win(0), &nt, st.pos - t, false, true).map(|_| ());
+        }
         self.mtp_window_rows(st, &nt, st.pos - t, false).map(|_| ())
     }
 

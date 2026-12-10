@@ -39,6 +39,8 @@ mod sys {
         pub fn wm_copy_f32(dst: *mut f32, src: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn wm_mtp_top_prob(x: *const f32, n: c_int, out: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_expand_streams(h: *mut f32, e: *const f32, rows: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_attn_scratch_slot(slot: c_int);
+        pub fn wm_gr_scratch_slot(slot: c_int);
         pub fn wm_mtp_rms_norm(x: *const f32, w: *const f32, y: *mut f32, n: c_int, rows: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn wm_mtp_bcast_add(r: *mut f32, h2: *const f32, e: *const f32, rows: c_int, s: *mut c_void) -> c_int;
         pub fn wm_mtp_gate_up_q8(ex: *const c_void, blob: usize, ids: *const i32, xq: *const i8, xd: *const f32, a: *mut f32, ff: c_int, k: c_int, rows: c_int, s: *mut c_void) -> c_int;
@@ -263,8 +265,22 @@ fn ck(e: c_int) -> Result<()> {
 
 thread_local! {
     static CUR_DEV: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    /// E087: route this thread's launches to the current device's side stream
+    static SIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 static STREAMS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static SIDE_STREAMS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// E087: launch on the current device's side stream (`true`) or its main stream (`false`). The side stream also
+/// selects the second slot of the per-device kernel scratch (attention scores, GatedResidual prepasses), so work on
+/// the two streams can overlap.
+pub fn set_side(on: bool) {
+    SIDE.with(|c| c.set(on));
+    unsafe {
+        sys::wm_attn_scratch_slot(on as c_int);
+        sys::wm_gr_scratch_slot(on as c_int);
+    }
+}
 
 /// The stream every wrapper launches on: one blocking stream per device (created on first use; it orders with the
 /// legacy default stream, so synchronous copies stay correct), which unlike the legacy stream can be captured into a
@@ -275,7 +291,7 @@ pub fn cur_stream() -> *mut c_void {
         return std::ptr::null_mut();
     }
     let d = CUR_DEV.with(|c| c.get()) as usize;
-    let mut v = STREAMS.lock().unwrap();
+    let mut v = if SIDE.with(|c| c.get()) { SIDE_STREAMS.lock().unwrap() } else { STREAMS.lock().unwrap() };
     if v.len() <= d {
         v.resize(d + 1, 0);
     }

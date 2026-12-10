@@ -300,17 +300,19 @@ struct GrPre {
     int8_t* tq;
     float* td;
 };
+int g_gr_slot = 0;   // E087: main / side stream slot
 GrPre* gr_pre_scratch() {
-    static GrPre g[8] = {};
+    static GrPre gs[8][2] = {};
     int d = 0;
     cudaGetDevice(&d);
-    if (!g[d].xq) {
-        cudaMalloc(&g[d].xq, 8 * H);
-        cudaMalloc(&g[d].xd, sizeof(float) * 8 * NB_H);
-        cudaMalloc(&g[d].tq, 8 * R);
-        cudaMalloc(&g[d].td, sizeof(float) * 8 * NB_R);
+    GrPre* g = &gs[d][g_gr_slot];
+    if (!g->xq) {
+        cudaMalloc(&g->xq, 8 * H);
+        cudaMalloc(&g->xd, sizeof(float) * 8 * NB_H);
+        cudaMalloc(&g->tq, 8 * R);
+        cudaMalloc(&g->td, sizeof(float) * 8 * NB_R);
     }
-    return &g[d];
+    return g;
 }
 }  // namespace
 
@@ -392,3 +394,5 @@ extern "C" int wm_hc_gr_b(const float* h, const float* norm_w, const float* rstd
     }
     return (int) cudaGetLastError();
 }
+
+extern "C" void wm_gr_scratch_slot(int slot) { g_gr_slot = slot ? 1 : 0; }

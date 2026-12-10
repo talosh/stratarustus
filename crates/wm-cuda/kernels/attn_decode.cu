@@ -132,13 +132,17 @@ __global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, c
 }  // namespace
 
 // E071 score scratch [8 rows][NH <= 16][MAXCTX], one per device (allocated by wm_attn_set_score8, outside capture)
-static float* g_scg[8] = {nullptr};
+// E087: two slots per device (main stream, side stream), selected by wm_attn_scratch_slot
+static float* g_scg[8][2] = {};
+static int g_scg_slot = 0;
 static float* scg_buf() {
     int d = 0;
     cudaGetDevice(&d);
-    if (!g_scg[d]) cudaMalloc(&g_scg[d], sizeof(float) * 8 * 16 * MAXCTX);
-    return g_scg[d];
+    float*& p = g_scg[d][g_scg_slot];
+    if (!p) cudaMalloc(&p, sizeof(float) * 8 * 16 * MAXCTX);
+    return p;
 }
+extern "C" void wm_attn_scratch_slot(int slot) { g_scg_slot = slot ? 1 : 0; }
 static bool g_score8 = false;
 // nh q heads, nkv kv heads (q head h uses kv head h / (nh / nkv)).
 // qg [nh][512] = W_q x (q | gate per head), k, v [nkv][256]; q_norm, k_norm [256]; q [nh][256] scratch;
