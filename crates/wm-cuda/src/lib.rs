@@ -172,6 +172,11 @@ mod sys {
             nkv: c_int,
             s: *mut c_void,
         ) -> c_int;
+        pub fn wm_gdn_step_io(
+            raw: *const f32, conv_w: *const f32, conv_in: *const f32, conv_out: *mut f32, c: *mut f32, z: *const f32, b: *const f32,
+            a: *const f32, aa: *const f32, dt_bias: *const f32, norm: *const f32, s_in: *const f32, s_out: *mut f32, o: *mut f32,
+            eps: f32, nk: c_int, nv: c_int, s: *mut c_void,
+        ) -> c_int;
         pub fn wm_gdn_step(
             raw: *const f32,
             conv_w: *const f32,
@@ -798,6 +803,8 @@ pub struct GdnDevState {
     pub c: DeviceBuffer<f32>,
     pub nk: usize,
     pub nv: usize,
+    /// E057: per-row (conv, S) banks for verify windows, allocated on first use.
+    pub bank: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
 }
 impl GdnDevState {
     /// The whole layer: 16 K heads, 32 V heads.
@@ -813,8 +820,70 @@ impl GdnDevState {
             c: DeviceBuffer::new(c)?,
             nk,
             nv,
+            bank: vec![],
         })
     }
+    /// Make sure `n` (conv, S) banks exist (E057).
+    pub fn ensure_banks(&mut self, n: usize) -> Result<()> {
+        while self.bank.len() < n {
+            self.bank.push((DeviceBuffer::new(self.conv.len())?, DeviceBuffer::new(self.s.len())?));
+        }
+        Ok(())
+    }
+    /// Make bank `i` the live state (pointer swap, no copy): the state after verify-window row i.
+    pub fn commit_bank(&mut self, i: usize) {
+        let (cv, sv) = &mut self.bank[i];
+        std::mem::swap(&mut self.conv, cv);
+        std::mem::swap(&mut self.s, sv);
+    }
+}
+
+/// E057: `gdn_step` reading the live state (`src = None`) or bank `src`, writing bank `dst`; the live state is
+/// untouched until `commit_bank`. Same arithmetic as `gdn_step` (bit-identical outputs and states).
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_step_bank(
+    w: &GdnWeights,
+    st: &mut GdnDevState,
+    src: Option<usize>,
+    dst: usize,
+    raw: &DeviceBuffer<f32>,
+    z: &DeviceBuffer<f32>,
+    b: &DeviceBuffer<f32>,
+    a: &DeviceBuffer<f32>,
+    o: &mut DeviceBuffer<f32>,
+    eps: f32,
+) -> Result<()> {
+    let (nk, nv) = (st.nk, st.nv);
+    let c = 128 * (2 * nk + nv);
+    assert!(raw.len() >= c && z.len() >= nv * 128 && b.len() >= nv && a.len() >= nv && o.len() >= nv * 128);
+    assert!(dst < st.bank.len() && src.is_none_or(|s| s < st.bank.len() && s != dst));
+    let (ci, si) = match src {
+        None => (st.conv.as_ptr(), st.s.as_ptr()),
+        Some(i) => (st.bank[i].0.as_ptr(), st.bank[i].1.as_ptr()),
+    };
+    let (co, so) = (st.bank[dst].0.as_mut_ptr(), st.bank[dst].1.as_mut_ptr());
+    ck(unsafe {
+        sys::wm_gdn_step_io(
+            raw.as_ptr(),
+            w.conv_w.as_ptr(),
+            ci,
+            co,
+            st.c.as_mut_ptr(),
+            z.as_ptr(),
+            b.as_ptr(),
+            a.as_ptr(),
+            w.a.as_ptr(),
+            w.dt_bias.as_ptr(),
+            w.norm.as_ptr(),
+            si,
+            so,
+            o.as_mut_ptr(),
+            eps,
+            nk as c_int,
+            nv as c_int,
+            cur_stream(),
+        )
+    })
 }
 /// One GDN decode step (M3 v0): o [4096] from the projections raw [8192], z [4096], b, a [32]; updates the state.
 #[allow(clippy::too_many_arguments)]
@@ -1134,7 +1203,7 @@ pub struct PleDevState {
 }
 impl PleDevState {
     pub fn new() -> Result<Self> {
-        Ok(PleDevState { ring: DeviceBuffer::from_slice(&vec![0f32; 9 * 8192])?, gv: DeviceBuffer::new(8192)?, gvn: DeviceBuffer::new(8192)?, pos: DeviceBuffer::from_slice(&[0i32])? })
+        Ok(PleDevState { ring: DeviceBuffer::from_slice(&vec![0f32; 16 * 8192])?, gv: DeviceBuffer::new(8192)?, gvn: DeviceBuffer::new(8192)?, pos: DeviceBuffer::from_slice(&[0i32])? })
     }
 }
 /// h [8192] += PLE(h) for the token at `pos`, given key = W_k emb [8192] and value = W_v emb [2048].

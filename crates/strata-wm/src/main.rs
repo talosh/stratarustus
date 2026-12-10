@@ -628,6 +628,7 @@ fn window_test(args: &[String]) -> Result<(), String> {
         } else {
             // greedy variant: compare ids against the serial logits' argmax
             let ids = en.forward_window_greedy(&mut b, chunk)?;
+            en.window_accept(&mut b, t)?;
             for (j, &id) in ids.iter().enumerate() {
                 if id as usize == wm_core::oracle::argmax(&serial[i + j]) {
                     greedy_ok += 1;
@@ -654,6 +655,43 @@ fn window_test(args: &[String]) -> Result<(), String> {
     }
     let greedy_rows = rows - lw_rows(&sizes, seq.len());
     eprintln!("window vs serial: {equal}/{rows} rows equal (logits bitwise on full-logit windows; greedy ids {greedy_ok}/{greedy_rows})");
+    // E057 rollback: a fresh state D replays seq in windows [seq[i], drafts...] whose drafts go wrong from a forced
+    // row on; only the rows with correct inputs are kept. Kept rows must stay bitwise equal to serial.
+    let mut d = en.new_state()?;
+    for &t in &prompt {
+        en.forward(&mut d, t)?;
+    }
+    let (mut i, mut case, mut kept_rows, mut kept_ok, mut windows) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut keeps = [0usize; 5];
+    while i < seq.len() {
+        // cycle through every (window rows 2..4, first wrong draft row 1..=rows) pair; rows = first_bad: all correct
+        const CASES: [(usize, usize); 9] = [(2, 1), (4, 4), (3, 2), (4, 1), (2, 2), (4, 3), (3, 1), (4, 2), (3, 3)];
+        let (t, first_bad) = CASES[case % CASES.len()];
+        case += 1;
+        let mut win: Vec<u32> = vec![];
+        for j in 0..t {
+            let correct = seq.get(i + j).copied().unwrap_or(0);
+            win.push(if j < first_bad { correct } else { (correct + 1000 + j as u32) % 248_000 });
+        }
+        let keep = first_bad.min(seq.len() - i);
+        let lw = en.forward_window_pending(&mut d, &win)?;
+        en.window_accept(&mut d, keep)?;
+        windows += 1;
+        keeps[keep] += 1;
+        for j in 0..keep {
+            kept_rows += 1;
+            if lw[j].iter().zip(&serial[i + j]).all(|(x, y)| x.to_bits() == y.to_bits()) {
+                kept_ok += 1;
+            } else {
+                eprintln!("rollback: row {} (window {windows}, keep {keep}) differs from serial", i + j);
+            }
+        }
+        i += keep;
+    }
+    eprintln!("rollback: {kept_ok}/{kept_rows} kept rows bitwise equal over {windows} windows (keep 1/2/3/4: {}/{}/{}/{})", keeps[1], keeps[2], keeps[3], keeps[4]);
+    if kept_ok != kept_rows {
+        return Err("rollback changed the state".into());
+    }
     // timing: windows of T vs T serial forwards, continuing from the current state
     for t in 1..=4usize {
         let toks: Vec<u32> = seq[..t].to_vec();
@@ -662,6 +700,7 @@ fn window_test(args: &[String]) -> Result<(), String> {
         for _ in 0..20 {
             let t0 = std::time::Instant::now();
             en.forward_window_greedy(&mut b, &toks)?;
+            en.window_accept(&mut b, t)?;
             ws.push(t0.elapsed().as_secs_f64() * 1e3);
             let t0 = std::time::Instant::now();
             for &x in &toks {

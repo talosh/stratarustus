@@ -60,6 +60,50 @@ __global__ void __launch_bounds__(128) gdn_rule_k(const float* __restrict__ c, c
     const float ms = block_sum128(out * out, sh) / (float) DV;
     o[j * DV + t] = out * rsqrtf(ms + eps) * norm[t] * sigm(z[j * DV + t]);
 }
+// E057: copies of the two kernels reading (st_in, S_in) and writing (st, S): verify-window rows chain through state
+// banks. Pointers never alias, so __restrict__ holds; the arithmetic is the in-place kernels' (bit-identical).
+__global__ void gdn_conv_io_k(const float* __restrict__ raw, const float* __restrict__ w, const float* __restrict__ st_in, float* __restrict__ st,
+                              float* __restrict__ c, int C) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= C) return;
+    const float4 wv = *(const float4*) (w + 4 * ch);
+    const float s0 = st_in[ch], s1 = st_in[C + ch], s2 = st_in[2 * C + ch], r = raw[ch];
+    const float v = wv.x * s0 + wv.y * s1 + wv.z * s2 + wv.w * r;
+    c[ch] = v * sigm(v);
+    st[ch] = s1;
+    st[C + ch] = s2;
+    st[2 * C + ch] = r;
+}
+
+__global__ void __launch_bounds__(128) gdn_rule_io_k(const float* __restrict__ c, const float* __restrict__ z, const float* __restrict__ bv,
+                                                  const float* __restrict__ av, const float* __restrict__ A, const float* __restrict__ dt_bias,
+                                                  const float* __restrict__ norm, const float* __restrict__ S_in, float* __restrict__ S, float* __restrict__ o, float eps, int NK) {
+    __shared__ float q[DK], k[DK], sh[4];
+    const int j = blockIdx.x, kh = j % NK, t = threadIdx.x;
+    const float qv = c[kh * DK + t], kv = c[NK * DK + kh * DK + t];
+    const float qn = block_sum128(qv * qv, sh), kn = block_sum128(kv * kv, sh);
+    q[t] = qv * rsqrtf(qn + 1e-6f) * rsqrtf((float) DK);
+    k[t] = kv * rsqrtf(kn + 1e-6f);
+    __syncthreads();
+    const float vv = c[2 * NK * DK + j * DV + t];
+    const float beta = sigm(bv[j]);
+    const float a = av[j] + dt_bias[j];
+    const float g = A[j] * (a > 20.f ? a : log1pf(__expf(a)));
+    const float decay = __expf(g);
+    float* Sj = S + (size_t) j * DK * DV;
+    const float* Si = S_in + (size_t) j * DK * DV;
+    float skv = 0.f;
+    for (int kk = 0; kk < DK; ++kk) skv += Si[kk * DV + t] * k[kk];
+    const float delta = (vv - decay * skv) * beta;
+    float out = 0.f;
+    for (int kk = 0; kk < DK; ++kk) {
+        const float s = decay * Si[kk * DV + t] + k[kk] * delta;
+        Sj[kk * DV + t] = s;
+        out += s * q[kk];
+    }
+    const float ms = block_sum128(out * out, sh) / (float) DV;
+    o[j * DV + t] = out * rsqrtf(ms + eps) * norm[t] * sigm(z[j * DV + t]);
+}
 }  // namespace
 
 // nk K heads, nv V heads (V head j uses K head j % nk); C = 128 (2 nk + nv) channels.
@@ -73,5 +117,17 @@ extern "C" int wm_gdn_step(const float* raw, const float* conv_w, float* conv_st
     if (nv % nk || C % 256) return 1;
     gdn_conv_k<<<C / 256, 256, 0, s>>>(raw, conv_w, conv_state, c, C);
     gdn_rule_k<<<nv, 128, 0, s>>>(c, z, b, a, A, dt_bias, norm, S, o, eps, nk);
+    return (int) cudaGetLastError();
+}
+
+// E057: one step from (conv_in, S_in) to (conv_out, S_out), which must not alias the inputs.
+extern "C" int wm_gdn_step_io(const float* raw, const float* conv_w, const float* conv_in, float* conv_out, float* c, const float* z,
+                              const float* b, const float* a, const float* A, const float* dt_bias, const float* norm, const float* S_in,
+                              float* S_out, float* o, float eps, int nk, int nv, void* stream) {
+    cudaStream_t s = (cudaStream_t) stream;
+    const int C = DK * 2 * nk + DV * nv;
+    if (nv % nk || C % 256 || conv_in == conv_out || S_in == S_out) return 1;
+    gdn_conv_io_k<<<C / 256, 256, 0, s>>>(raw, conv_w, conv_in, conv_out, c, C);
+    gdn_rule_io_k<<<nv, 128, 0, s>>>(c, z, b, a, A, dt_bias, norm, S_in, S_out, o, eps, nk);
     return (int) cudaGetLastError();
 }

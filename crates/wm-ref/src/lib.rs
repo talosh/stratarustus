@@ -343,6 +343,13 @@ impl State {
     pub fn push_token(&mut self, token: u32) {
         self.tokens.push(token as i64);
     }
+    /// Forget tokens after the first n (verify-window rollback, E057).
+    pub fn truncate_tokens(&mut self, n: usize) {
+        self.tokens.truncate(n);
+    }
+    pub fn n_tokens(&self) -> usize {
+        self.tokens.len()
+    }
     pub fn new(m: &Model) -> Self {
         State {
             mix: m

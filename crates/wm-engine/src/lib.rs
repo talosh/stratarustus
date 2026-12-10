@@ -787,7 +787,21 @@ impl<'a> AnyEngine<'a> {
             _ => Err("verify windows need --tp".into()),
         }
     }
-    /// Verify window (H2 only): each row's greedy next token.
+    /// Verify window left pending (H2 only): each row's full logits; follow with `window_accept`.
+    pub fn forward_window_pending(&self, st: &mut AnyState, tokens: &[u32]) -> R<Vec<Vec<f32>>> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_window_pending(s, tokens),
+            _ => Err("verify windows need --tp".into()),
+        }
+    }
+    /// Keep the first `keep` rows of the pending window (E057 rollback).
+    pub fn window_accept(&self, st: &mut AnyState, keep: usize) -> R<()> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.window_accept(s, keep),
+            _ => Err("verify windows need --tp".into()),
+        }
+    }
+    /// Verify window left pending (H2 only): each row's greedy next token; follow with `window_accept`.
     pub fn forward_window_greedy(&self, st: &mut AnyState, tokens: &[u32]) -> R<Vec<u32>> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_window_greedy(s, tokens),

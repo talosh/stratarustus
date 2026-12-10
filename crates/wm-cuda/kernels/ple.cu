@@ -7,7 +7,10 @@
 #include <cstdint>
 
 namespace {
-constexpr int D = 2048, HC = 4, H = D * HC, KERN = 4, DIL = 3, RING = (KERN - 1) * DIL;
+constexpr int D = 2048, HC = 4, H = D * HC, KERN = 4, DIL = 3;
+// E057: 16 slots (>= 9 + 4 - 1): rejected rows of a verify window at positions q..q+3 overwrite slots of q-16..q-13,
+// which no later position reads (reads go back 9), so rollback needs no ring snapshot.
+constexpr int RING = 16;
 
 __device__ float block_sum(float v, float* sh) {   // 256 threads
 #pragma unroll
@@ -72,7 +75,7 @@ __global__ void ple_conv_k(const float* __restrict__ gv, const float* __restrict
         const int back = (KERN - 1 - j) * DIL;
         if (pos - back >= 0) acc += w[c * KERN + j] * ring[(size_t) ((pos - back) % RING) * H + c];
     }
-    ring[(size_t) (pos % RING) * H + c] = x0;   // after the reads: back = 9 reads this same slot
+    ring[(size_t) (pos % RING) * H + c] = x0;
     h[c] += gv[c] + acc / (1.f + __expf(-acc));
 }
 }  // namespace

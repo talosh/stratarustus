@@ -13,6 +13,8 @@ pub(crate) const WMAX: usize = 4;
 pub(crate) struct WinState {
     sc: Vec<Scratch>,
     ar: cu::Allreduce2,
+    /// The pending (not yet accepted) window: start position, PLE history length, rows.
+    pending: Option<(usize, usize, usize)>,
 }
 
 impl<'a> TpEngine<'a> {
@@ -24,7 +26,15 @@ impl<'a> TpEngine<'a> {
                 let l0 = &self.layers[0][c];
                 sc.push(Scratch::new_rows(l0.router.rows(), 8 * l0.ff, [1, 1, 1], Some(self.head[c].rows()), WMAX)?);
             }
-            st.win = Some(WinState { sc, ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)? });
+            for pair in st.layers.iter_mut() {
+                for (c, ls) in pair.iter_mut().enumerate() {
+                    if let MixState::Gdn(g) = &mut ls.mix {
+                        cu::set_device(self.devs[c]).map_err(e)?;
+                        g.ensure_banks(WMAX).map_err(e)?;
+                    }
+                }
+            }
+            st.win = Some(WinState { sc, ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)?, pending: None });
         }
         Ok(())
     }
@@ -34,6 +44,8 @@ impl<'a> TpEngine<'a> {
         let t = tokens.len();
         assert!((1..=WMAX).contains(&t));
         assert!(st.pos + t <= cu::ATTN_MAX_CTX, "context limit {} (no QSA indexer yet)", cu::ATTN_MAX_CTX);
+        assert!(st.win.as_ref().unwrap().pending.is_none(), "accept the previous window first");
+        st.win.as_mut().unwrap().pending = Some((st.pos, st.ple.n_tokens(), t));
         let (mut hv, mut ev, mut pv) = (Vec::with_capacity(t * H), vec![0f32; t * D], vec![]);
         for (j, &tok) in tokens.iter().enumerate() {
             st.ple.push_token(tok);
@@ -61,6 +73,13 @@ impl<'a> TpEngine<'a> {
     /// Run `tokens` (1..=4, consecutive) and return each row's full logits (vocabulary order). State and position
     /// advance by tokens.len(), exactly as that many `forward` calls would.
     pub fn forward_window(&self, st: &mut TpState, tokens: &[u32]) -> R<Vec<Vec<f32>>> {
+        let rows = self.forward_window_pending(st, tokens)?;
+        self.window_accept(st, tokens.len())?;
+        Ok(rows)
+    }
+
+    /// `forward_window` leaving the window pending (`window_accept` decides how many rows stay).
+    pub fn forward_window_pending(&self, st: &mut TpState, tokens: &[u32]) -> R<Vec<Vec<f32>>> {
         let t = tokens.len();
         self.win_state(st)?;
         self.prepare_window(st, tokens)?;
@@ -76,11 +95,31 @@ impl<'a> TpEngine<'a> {
                 r.extend_from_slice(&v[j * n..(j + 1) * n]);
             }
         }
-        st.pos += t;
         Ok(rows)
     }
 
-    /// `forward_window` returning each row's greedy next token (device argmax per row and card).
+    /// Keep the first `keep` rows (1..=t) of the pending window: GDN banks swap in, positions and the PLE history
+    /// move to just after row keep - 1. Rows beyond it leave only KV / PLE-ring entries that are rewritten before
+    /// any later read (E057).
+    pub fn window_accept(&self, st: &mut TpState, keep: usize) -> R<()> {
+        let w = st.win.as_mut().ok_or("no window")?;
+        let (pos0, ple0, t) = w.pending.take().ok_or("no pending window")?;
+        assert!((1..=t).contains(&keep));
+        for pair in st.layers.iter_mut() {
+            for ls in pair.iter_mut() {
+                if let MixState::Gdn(g) = &mut ls.mix {
+                    g.commit_bank(keep - 1);
+                }
+            }
+        }
+        st.pos = pos0 + keep;
+        st.ple.truncate_tokens(ple0 + keep);
+        st.ple.pos = st.pos.saturating_sub(1);
+        Ok(())
+    }
+
+    /// Each row's greedy next token (device argmax per row and card). The window stays pending: call
+    /// `window_accept` with the number of rows to keep.
     pub fn forward_window_greedy(&self, st: &mut TpState, tokens: &[u32]) -> R<Vec<u32>> {
         let t = tokens.len();
         self.win_state(st)?;
@@ -93,7 +132,6 @@ impl<'a> TpEngine<'a> {
             cu::stream_synchronize().map_err(e)?;
             am.push(w.sc[c].am.slice(0, 4 * t).to_vec().map_err(e)?);
         }
-        st.pos += t;
         let n0 = self.head[0].rows();
         Ok((0..t)
             .map(|j| {
@@ -175,7 +213,9 @@ impl<'a> TpEngine<'a> {
                     let b = j * pr;
                     let (raw, z) = (sc.big.slice(b, r0), sc.big.slice(b + r0, r1));
                     let (bt, al) = (sc.big.slice(b + r0 + r1, r2), sc.big.slice(b + r0 + r1 + r2, r3));
-                    cu::gdn_step(w, gs, &raw, &z, &bt, &al, &mut sc.core.slice_mut(j * ok, ok), EPS).map_err(e)?;
+                    // E057: row j reads the live state (j = 0) or bank j - 1 and writes bank j
+                    let src = if j == 0 { None } else { Some(j - 1) };
+                    cu::gdn_step_bank(w, gs, src, j, &raw, &z, &bt, &al, &mut sc.core.slice_mut(j * ok, ok), EPS).map_err(e)?;
                 }
                 sc.qx.set(&sc.core, t * ok)?;
                 out.mvq_t(&sc.core, &sc.qx, &mut sc.o, t)
