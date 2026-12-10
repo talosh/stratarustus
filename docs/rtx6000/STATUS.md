@@ -1,23 +1,35 @@
 # STATUS — branch `rtx6000` (2x Quadro RTX 6000) — 2026-12-10
 
-Scope and protocol: docs/RTX6000_PLAN.md. Current block: T0 (docs/rtx6000/TASKS.md). Ledger: docs/rtx6000/EXPERIMENTS.md.
+Scope and protocol: docs/RTX6000_PLAN.md. Ledger: docs/rtx6000/EXPERIMENTS.md. Two sessions work this branch on the RTX 6000
+host: **T0/T2/T4 session** (this file's owner; clone `/nvme/stratarustus`, IDs T001–T099) and **T1 session** (Q8 resident;
+worktree on branch `rtx6000-t1`, IDs T1xx, merged into `rtx6000`). Every GPU command on the host runs under
+`flock /nvme/stratarustus-data/gpu.lock` (both sessions).
 
 ## Done
-- Branch merged with origin/main (E089 head). Release build with `WM_CUDA_ARCH=sm_75` (CUDA 12.9): builds, `tools/check_isa.sh` 0 AVX.
-- Tooling (T001): fat binary via `WM_CUDA_ARCH=sm_61,sm_75` (one `-gencode` per arch; a single value still passes
-  `-arch=<value>`, so the default sm_61 build command line is unchanged); `build.rs` reruns on `WM_CUDA_ARCH` / `CUDA_HOME`;
-  `bench/m5/ab.py` records GPU names and the binary's cubin archs.
+- **T0 bring-up (T001): the main-branch engine is correct on sm_75 unchanged.** L0 20/20; window-test 60/60 bitwise + rollback;
+  plain greedy ids on the 3 L4 prompts bit-identical to the P5000 hashes; L5 (MTP == plain); KL vs wm-ref default 5.178e-3,
+  `WM_ACT=f32` 4.371e-13 (P5000 values). Fat-binary build `WM_CUDA_ARCH=sm_61,sm_75` works.
+- **T002 baseline (emitted t/s, 512 new, code1 / json / prose):** plain 135.8 / 133.5 / 134.6 (1.77x P5000); MTP 156.3 / 168.2 /
+  151.0 (only 1.36–1.41x P5000); f32 + MTP 142.3 / 147.5 / 124.0. TTFT 1.38–1.42x faster than P5000.
+- **T003 profile:** single tokens (graphed) keep the GPUs 85% busy; MTP decode only 31–35%: eager verify windows and drafter
+  passes are launch-bound on the Westmere host once the GPU is 2x faster.
+- **T004 graphed windows (default with `WM_GRAPH=1`, `WM_WIN_GRAPH=0` reverts): MTP emitted t/s 187.2 / 193.1 / 176.2 (+15%),
+  bit-identical**, ids equal to the P5000 hashes. GDN bank commit is a device copy (fixed live buffers), so the single-token
+  graph also survives windows now.
 
-## In progress
-- Waiting for the model copy to finish (Q6 trunk, Q8 trunk, `mtp-rt/`, oracle dumps) before loading models.
+## Current best (2x RTX 6000, Q6, greedy, 512 new)
+`WM_Q8_PLANES=1 WM_GRAPH=1 strata-wm generate --gpus 0,1 --tp` (MTP default): **187.2 / 193.1 / 176.2 emitted t/s**
+(code1 / json / prose; `bench/runs/t6k-t004-*`). Plain decode 7.4 ms/token (135 t/s).
 
 ## NEXT
-1. T0 correctness on sm_75: window-test, L5 ids on the 3 L4 prompts, KL vs wm-ref (default, `WM_ACT=f32`).
-2. T0 speed: ab.py plain vs MTP (and f32), nsys profile of default decode.
-3. T1: Q8 fully resident (Q8_0 experts, BF16 dense at file precision).
+1. T005: graph the MTP drafter passes (about 40 launches per pass, up to 3 passes per window, each ending in a host sync).
+2. Capture all window graphs when the state is created (moves capture cost out of TTFT and short runs).
+3. Fresh profile after T004/T005: window kernels on Turing (q8p_t_smem_k, moe_*_pt, gr_*), then T2 retuning by compute capability.
+4. T4: `WM_ACT=f32` cost on sm_75 after the above; T3 tensor cores for prompt windows (T = 8).
 
 ## BLOCKED
-- Model files and oracle dumps still copying.
+- Nothing.
 
 ## QUESTIONS FOR THE LEAD
-- None yet.
+- T004 is portable and bitwise: merge into main after the P5000 check (window-test with `WM_GRAPH=1`, ids on the 3 L4 prompts)?
+  On P5000 the windows were GPU-bound, so expect a smaller gain there.

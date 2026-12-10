@@ -1,0 +1,11 @@
+WARNING: CPU IP/backtrace sampling not supported, disabling.
+Try the 'nsys status --environment' command to learn more.
+
+WARNING: CPU context switch tracing not supported, disabling.
+Try the 'nsys status --environment' command to learn more.
+
+engine: H2 split over [0, 1]; resident 13.87 + 13.87 GiB; settings planes=true q6_pad=true router_merged=true route_kernel=warp exchange=mapped graph=true streams=per-device gdn_packed=true attn_packed=true gr_planes=true gpu_argmax=true ar_direct=false add_inject=true attn_score8=true; loaded in 46.0 s
+captured the token graph (head: true)
+host enqueue per token: median 3.42 ms (of the forward time below)
+greedy decode wall: 0.984362 s for 128 tokens (includes argmax)
+prompt 155 tokens in 1.09 s (141.6 t/s, token by token); decode 128 tokens: median 7.66 ms/token (130.5 t/s), p90 7.75 ms

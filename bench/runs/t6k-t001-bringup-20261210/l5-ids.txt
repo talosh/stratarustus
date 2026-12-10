@@ -1,0 +1,4 @@
+code1 plain e546e6c0c5cf982c mtp e546e6c0c5cf982c
+json plain 8d49b04ce3305f76 mtp 8d49b04ce3305f76
+prose plain fdee5bede7259db1 mtp fdee5bede7259db1
+(single runs by the T1 session, WM_Q8_PLANES=1 WM_GRAPH=1, 512 new; sha256 of the ids output, same hashing as bench/m5/ab.py)

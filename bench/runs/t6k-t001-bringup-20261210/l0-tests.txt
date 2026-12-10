@@ -1,0 +1,101 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.07s
+     Running unittests src/lib.rs (target/release/deps/wm_cuda-047460c156ab68ce)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/allreduce2.rs (target/release/deps/allreduce2-668e615f4c59ab39)
+
+running 2 tests
+test xchg2_two_threads ... ok
+test allreduce2_sums_and_cost ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+
+     Running tests/argmax.rs (target/release/deps/argmax-621d7f8d82db8fbb)
+
+running 1 test
+test device_argmax_matches_cpu_scan ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+
+     Running tests/attn_decode.rs (target/release/deps/attn_decode-8b80239f468a0725)
+
+running 1 test
+test attn_decode_matches_reference ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.48s
+
+     Running tests/gdn_step.rs (target/release/deps/gdn_step-2cff8f5dac2088c1)
+
+running 1 test
+test gdn_step_matches_reference ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+
+     Running tests/hc_gated_residual.rs (target/release/deps/hc_gated_residual-0dab6ad52f5d1bc0)
+
+running 5 tests
+test gated_residual_bandwidth ... ok
+test gated_residual_matches_reference ... ok
+test gated_residual_bandwidth_cold ... ok
+test gated_residual_real_weights ... ok
+test gated_residual_planes_bit_identical_and_cold_time ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s
+
+     Running tests/moe_q6k.rs (target/release/deps/moe_q6k-c0dccdd86a1a11c5)
+
+running 3 tests
+test fused_route_gate_up_bit_identical ... ok
+test moe_matches_reference ... ok
+test padded_moe_matches_and_times ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.29s
+
+     Running tests/q6_k_matvec.rs (target/release/deps/q6_k_matvec-bded02940e21bdc6)
+
+running 1 test
+test q6_k_matches_reference ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+     Running tests/q8_0_dp4a.rs (target/release/deps/q8_0_dp4a-8f1a34bc0a7d75b8)
+
+running 4 tests
+test q8_planes_bandwidth ... ignored, interleaved timing on an idle GPU
+test dp4a_bandwidth ... ok
+test planar_shared_expert_matches_separate ... ok
+test dp4a_matches_reference ... ok
+
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.67s
+
+     Running tests/q8_0_matvec.rs (target/release/deps/q8_0_matvec-44472363ec4f7515)
+
+running 2 tests
+test q8_0_matvec_bandwidth ... ok
+test q8_0_matvec_matches_reference ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+
+     Running tests/verifier_price.rs (target/release/deps/verifier_price-af649ff16f28597d)
+
+running 1 test
+test verifier_width_pricing ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.24s
+
+     Running tests/window_kernels.rs (target/release/deps/window_kernels-b36e0f6120a9dae0)
+
+running 1 test
+test window_kernels_match_and_time ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.41s
+
+   Doc-tests wm_cuda
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1,0 +1,11 @@
+engine: H2 split over [0, 1]; resident 13.87 + 13.87 GiB; settings planes=true q6_pad=true router_merged=true route_kernel=warp exchange=mapped graph=false streams=per-device gdn_packed=true attn_packed=true gr_planes=true gpu_argmax=true ar_direct=false add_inject=true attn_score8=true
+window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33)
+rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3)
+T=1: window 11.85 ms vs 1 serial 10.75 ms (11.85 ms/row)
+T=2: window 13.76 ms vs 2 serial 18.60 ms (6.88 ms/row)
+T=3: window 15.85 ms vs 3 serial 27.79 ms (5.28 ms/row)
+T=4: window 17.92 ms vs 4 serial 36.94 ms (4.48 ms/row)
+T=5: window 19.94 ms vs 5 serial 46.28 ms (3.99 ms/row)
+T=6: window 22.12 ms vs 6 serial 55.94 ms (3.69 ms/row)
+T=7: window 24.00 ms vs 7 serial 64.36 ms (3.43 ms/row)
+T=8: window 26.11 ms vs 8 serial 74.01 ms (3.26 ms/row)

@@ -1,0 +1,8 @@
+dev 0: last 1400.0 ms: 78306 kernels, busy 490.3 ms (35%)
+dev 1: last 1400.0 ms: 73700 kernels, busy 438.0 ms (31%)
+  api cudaMemcpy_v3020 2125 8202.7 ms
+  api cudaLaunchKernel_v7000 280117 1987.0 ms
+  api cudaMalloc_v3020 3179 468.5 ms
+  api cudaFree_v3020 3165 428.3 ms
+  api cudaStreamSynchronize_v3020 203 43.2 ms
+  api cudaStreamWaitEvent_v3020 10562 43.1 ms

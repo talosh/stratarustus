@@ -1,0 +1,61 @@
+{
+  "command": [
+    "generate",
+    "--gpus",
+    "0,1",
+    "--tp",
+    "--tokens-file",
+    "bench/m5/prompts/l4-json.ids",
+    "--max-new",
+    "512",
+    "trunk40-UD-Q6_K_XL.gguf",
+    "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+  ],
+  "common_env": {
+    "WM_Q8_PLANES": "1",
+    "WM_GRAPH": "1"
+  },
+  "order": [
+    0,
+    1,
+    1,
+    0,
+    0,
+    1,
+    1,
+    0
+  ],
+  "pairs": 4,
+  "arms": [
+    {
+      "name": "eager",
+      "env": {
+        "WM_WIN_GRAPH": "0"
+      },
+      "binary": "<scratch>/strata-wm-t004",
+      "binary_sha256": "ed381a93f7fd04ef6877c419186416cce548615807ee8ac62ea098dfd0c9c691"
+    },
+    {
+      "name": "graphed",
+      "env": {},
+      "binary": "<scratch>/strata-wm-t004",
+      "binary_sha256": "ed381a93f7fd04ef6877c419186416cce548615807ee8ac62ea098dfd0c9c691"
+    }
+  ],
+  "git_head": "ff6f34f7e23379f9788921e55070c39f0166b66b",
+  "git_dirty": true,
+  "model_bytes": [
+    29535837312,
+    21760487616
+  ],
+  "device": "Quadro RTX 6000 + Quadro RTX 6000",
+  "cuda_arch": "sm_75",
+  "host_cpu_target": "westmere",
+  "sampling": "greedy, T=1, no MTP",
+  "context_capacity": 2048,
+  "metrics": "steady forward = median of decode forwards 2..N; first_forward = prompt token 0 (graph capture in graph mode); emitted t/s = max_new / decode wall incl. host argmax",
+  "engine_settings": {
+    "eager": "H2 split over [0, 1]; resident 13.87 + 13.87 GiB; settings planes=true q6_pad=true router_merged=true route_kernel=warp exchange=mapped graph=true streams=per-device gdn_packed=true attn_packed=true gr_planes=true gpu_argmax=true ar_direct=false add_inject=true attn_score8=true",
+    "graphed": "H2 split over [0, 1]; resident 13.87 + 13.87 GiB; settings planes=true q6_pad=true router_merged=true route_kernel=warp exchange=mapped graph=true streams=per-device gdn_packed=true attn_packed=true gr_planes=true gpu_argmax=true ar_direct=false add_inject=true attn_score8=true"
+  }
+}

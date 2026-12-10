@@ -1,0 +1,74 @@
+{
+  "command": [
+    "generate",
+    "--gpus",
+    "0,1",
+    "--tp",
+    "--tokens-file",
+    "bench/m5/prompts/l4-code1.ids",
+    "--max-new",
+    "512",
+    "trunk40-UD-Q6_K_XL.gguf",
+    "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+  ],
+  "common_env": {
+    "WM_Q8_PLANES": "1",
+    "WM_GRAPH": "1"
+  },
+  "order": [
+    0,
+    1,
+    2,
+    2,
+    1,
+    0,
+    0,
+    1,
+    2,
+    2,
+    1,
+    0
+  ],
+  "pairs": 4,
+  "arms": [
+    {
+      "name": "plain",
+      "env": {
+        "WM_SPEC": "off"
+      },
+      "binary": "target/release/strata-wm",
+      "binary_sha256": "d97318bc8290c9f680d16fbc5899057900da9369469a6b770e3bab15740602b9"
+    },
+    {
+      "name": "mtp",
+      "env": {},
+      "binary": "target/release/strata-wm",
+      "binary_sha256": "d97318bc8290c9f680d16fbc5899057900da9369469a6b770e3bab15740602b9"
+    },
+    {
+      "name": "f32",
+      "env": {
+        "WM_ACT": "f32"
+      },
+      "binary": "target/release/strata-wm",
+      "binary_sha256": "d97318bc8290c9f680d16fbc5899057900da9369469a6b770e3bab15740602b9"
+    }
+  ],
+  "git_head": "221b3f36d283c696534ab59502bfa6a026a7994f",
+  "git_dirty": true,
+  "model_bytes": [
+    29535837312,
+    21760487616
+  ],
+  "device": "Quadro RTX 6000 + Quadro RTX 6000",
+  "cuda_arch": "sm_75",
+  "host_cpu_target": "westmere",
+  "sampling": "greedy, T=1, no MTP",
+  "context_capacity": 2048,
+  "metrics": "steady forward = median of decode forwards 2..N; first_forward = prompt token 0 (graph capture in graph mode); emitted t/s = max_new / decode wall incl. host argmax",
+  "engine_settings": {
+    "plain": "H2 split over [0, 1]; resident 13.87 + 13.87 GiB; settings planes=true q6_pad=true router_merged=true route_kernel=warp exchange=mapped graph=true streams=per-device gdn_packed=true attn_packed=true gr_planes=true gpu_argmax=true ar_direct=false add_inject=true attn_score8=true",
+    "mtp": "H2 split over [0, 1]; resident 13.87 + 13.87 GiB; settings planes=true q6_pad=true router_merged=true route_kernel=warp exchange=mapped graph=true streams=per-device gdn_packed=true attn_packed=true gr_planes=true gpu_argmax=true ar_direct=false add_inject=true attn_score8=true",
+    "f32": "H2 split over [0, 1]; resident 13.87 + 13.87 GiB; settings planes=true q6_pad=true router_merged=true route_kernel=warp exchange=mapped graph=true streams=per-device gdn_packed=true attn_packed=true gr_planes=true gpu_argmax=true ar_direct=false add_inject=true attn_score8=true"
+  }
+}
