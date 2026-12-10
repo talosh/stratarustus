@@ -8,6 +8,7 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 constexpr int QK = 32, BB = 34, WARPS = 4;
@@ -27,10 +28,24 @@ __global__ void quantize_x_k(const float* __restrict__ x, int8_t* __restrict__ x
 
 // Planes puts all signed quants first, then all original fp16 scales. Four lanes still
 // own each block, preserving the DP4A groupings and floating-point reduction order.
-template <int T, bool Planes = false, int RowsPerCTA = WARPS, bool SwiGLU = false>
+// E089: F = f32 activations (WM_ACT=f32): the same lanes and blocks, the int8 weights times the unrounded x (xf) in
+// fixed order, the block partial scaled by d_w only.
+__device__ __forceinline__ float dot8_f32(int2 wv, const float* __restrict__ xp) {
+    const float4 a = __ldg((const float4*) xp), c = __ldg((const float4*) (xp + 4));
+    float p = (float) (int8_t) (wv.x) * a.x;
+    p = fmaf((float) (int8_t) (wv.x >> 8), a.y, p);
+    p = fmaf((float) (int8_t) (wv.x >> 16), a.z, p);
+    p = fmaf((float) (int8_t) (wv.x >> 24), a.w, p);
+    p = fmaf((float) (int8_t) (wv.y), c.x, p);
+    p = fmaf((float) (int8_t) (wv.y >> 8), c.y, p);
+    p = fmaf((float) (int8_t) (wv.y >> 16), c.z, p);
+    return fmaf((float) (int8_t) (wv.y >> 24), c.w, p);
+}
+
+template <int T, bool Planes = false, int RowsPerCTA = WARPS, bool SwiGLU = false, bool F = false>
 __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
                                    float* __restrict__ y, int rows, int k, const uint8_t* __restrict__ gate = nullptr,
-                                   float* __restrict__ y2 = nullptr) {
+                                   float* __restrict__ y2 = nullptr, const float* __restrict__ xf = nullptr) {
     static_assert(!SwiGLU || (T == 1 && Planes));
     const int row = blockIdx.x * RowsPerCTA + threadIdx.y;
     if (row >= rows) return;
@@ -56,6 +71,16 @@ __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* 
         const float dw = __half2float(__ushort_as_half(scale));
 #pragma unroll
         for (int t = 0; t < T; ++t) {
+            if constexpr (F) {
+                const float* xp = xf + (size_t) t * k + (size_t) b * QK + 8 * sub;
+                acc[t] += dw * dot8_f32(weights, xp);
+                if constexpr (SwiGLU) {
+                    const int2 g = __ldg((const int2*) (gate + block * QK) + sub);
+                    const unsigned short scale_g = __ldg((const unsigned short*) (gate + (size_t) rows * k) + block);
+                    gate_acc += __half2float(__ushort_as_half(scale_g)) * dot8_f32(g, xp);
+                }
+                continue;
+            }
             const int2 xv = __ldg((const int2*) (xq + (size_t) t * k + (size_t) b * QK + 8 * sub));
             int s = __dp4a(weights.x, xv.x, 0);
             s = __dp4a(weights.y, xv.y, s);
@@ -128,6 +153,29 @@ __global__ void __launch_bounds__(256) q8p_t_smem_k(const uint8_t* __restrict__ 
     }
 }
 
+// E089 registry: the f32 copy of each activation buffer (registered by the engine's Qx), found from the int8 pointer
+// the wrappers already receive (also at an offset into it).
+struct QxF {
+    const int8_t* q;
+    size_t cap;
+    float* f;
+};
+QxF g_qxf[512];
+int g_nqxf = 0;
+bool act_f32() {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("WM_ACT");
+        on = v && strcmp(v, "f32") == 0;
+    }
+    return on;
+}
+const float* qx_f32(const int8_t* q) {
+    for (int i = 0; i < g_nqxf; ++i)
+        if (q >= g_qxf[i].q && q < g_qxf[i].q + g_qxf[i].cap) return g_qxf[i].f + (q - g_qxf[i].q);
+    return nullptr;
+}
+
 int q8t_smem_on() {
     static int on = -1;
     if (on < 0) {
@@ -148,19 +196,44 @@ int sm_count() {
 }
 }  // namespace
 
+extern "C" int wm_qx_register(const int8_t* q, size_t cap) {
+    if (!act_f32()) return 0;
+    if (qx_f32(q) != nullptr) return 0;
+    if (g_nqxf >= 512) return 1;
+    float* f = nullptr;
+    const int e = (int) cudaMalloc(&f, cap * sizeof(float));
+    if (e) return e;
+    g_qxf[g_nqxf++] = {q, cap, f};
+    return 0;
+}
+extern "C" int wm_act_f32() { return act_f32(); }
+
 extern "C" int wm_quantize_x_q8(const float* x, int8_t* xq, float* xd, int n, void* stream) {
     if (n % QK != 0) return 1;
+    if (act_f32()) {
+        float* f = (float*) qx_f32(xq);
+        if (f == nullptr) return 2;   // a Qx buffer that was not registered
+        cudaMemcpyAsync(f, x, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
+    }
     const int nb = n / QK, per = 8;   // 8 warps per CTA
     quantize_x_k<<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb);
     return (int) cudaGetLastError();
 }
 
 extern "C" int wm_q8_planes_matvec(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, void* stream) {
+    if (act_f32()) {
+        q8_0_matvec_dp4a_k<1, true, WARPS, false, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, qx_f32(xq));
+        return (int) cudaGetLastError();
+    }
     q8_0_matvec_dp4a_k<1, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k);
     return (int) cudaGetLastError();
 }
 
 extern "C" int wm_q8_planes_swiglu(const uint8_t* gate, const uint8_t* up, const int8_t* xq, const float* xd, float* a, int rows, int k, void* stream) {
+    if (act_f32()) {
+        q8_0_matvec_dp4a_k<1, true, WARPS, true, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, qx_f32(xq));
+        return (int) cudaGetLastError();
+    }
     q8_0_matvec_dp4a_k<1, true, WARPS, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate);
     return (int) cudaGetLastError();
 }
@@ -170,6 +243,16 @@ extern "C" int wm_q8_0_matvec_dp4a(const void* w, const int8_t* xq, const float*
     const dim3 blk(32, WARPS), grid((rows + WARPS - 1) / WARPS);
     cudaStream_t s = (cudaStream_t) stream;
     const uint8_t* wb = (const uint8_t*) w;
+    if (act_f32()) {
+        const float* f = qx_f32(xq);
+        switch (t) {
+            case 1: q8_0_matvec_dp4a_k<1, false, WARPS, false, true><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k, nullptr, nullptr, f); break;
+            case 2: q8_0_matvec_dp4a_k<2, false, WARPS, false, true><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k, nullptr, nullptr, f); break;
+            case 3: q8_0_matvec_dp4a_k<3, false, WARPS, false, true><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k, nullptr, nullptr, f); break;
+            case 4: q8_0_matvec_dp4a_k<4, false, WARPS, false, true><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k, nullptr, nullptr, f); break;
+        }
+        return (int) cudaGetLastError();
+    }
     switch (t) {
         case 1: q8_0_matvec_dp4a_k<1><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k); break;
         case 2: q8_0_matvec_dp4a_k<2><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k); break;
@@ -181,6 +264,10 @@ extern "C" int wm_q8_0_matvec_dp4a(const void* w, const int8_t* xq, const float*
 
 // E051: planar T=1 matvec writing y and an identical copy y2 (the next all-reduce slot in mapped host memory).
 extern "C" int wm_q8_planes_matvec2(const uint8_t* w, const int8_t* xq, const float* xd, float* y, float* y2, int rows, int k, void* stream) {
+    if (act_f32()) {
+        q8_0_matvec_dp4a_k<1, true, WARPS, false, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, qx_f32(xq));
+        return (int) cudaGetLastError();
+    }
     q8_0_matvec_dp4a_k<1, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2);
     return (int) cudaGetLastError();
 }
@@ -190,6 +277,23 @@ extern "C" int wm_q8_planes_matvec2(const uint8_t* w, const int8_t* xq, const fl
 extern "C" int wm_q8_planes_matvec_t(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, void* stream) {
     const dim3 grid((rows + WARPS - 1) / WARPS), blk(32, WARPS);
     cudaStream_t s = (cudaStream_t) stream;
+    if (act_f32()) {
+        const float* f = qx_f32(xq);
+#define QF(TT) q8_0_matvec_dp4a_k<TT, true, WARPS, false, true><<<grid, blk, 0, s>>>(w, xq, xd, y, rows, k, nullptr, nullptr, f); break;
+        switch (t) {
+            case 1: QF(1)
+            case 2: QF(2)
+            case 3: QF(3)
+            case 4: QF(4)
+            case 5: QF(5)
+            case 6: QF(6)
+            case 7: QF(7)
+            case 8: QF(8)
+            default: return 1;
+        }
+#undef QF
+        return (int) cudaGetLastError();
+    }
     const size_t smem = (size_t) t * k + (size_t) t * (k / QK) * 4;
     if (t >= 2 && q8t_smem_on() && smem <= 48 * 1024 && k % 16 == 0) {
         const dim3 b2(32, 8);

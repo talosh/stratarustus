@@ -40,6 +40,8 @@ mod sys {
         pub fn wm_mtp_top_prob(x: *const f32, n: c_int, out: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_expand_streams(h: *mut f32, e: *const f32, rows: c_int, s: *mut c_void) -> c_int;
         pub fn wm_attn_scratch_slot(slot: c_int);
+        pub fn wm_qx_register(q: *const i8, cap: usize) -> c_int;
+        pub fn wm_act_f32() -> c_int;
         pub fn wm_gr_scratch_slot(slot: c_int);
         pub fn wm_mtp_rms_norm(x: *const f32, w: *const f32, y: *mut f32, n: c_int, rows: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn wm_mtp_bcast_add(r: *mut f32, h2: *const f32, e: *const f32, rows: c_int, s: *mut c_void) -> c_int;
@@ -1082,6 +1084,13 @@ pub fn q6_k_matvec_f32(
 }
 
 /// Quantize f32 activations (len multiple of 32) to int8 per 32-block + f32 scales, for the DP4A kernels.
+/// E089 (`WM_ACT=f32`): give an int8 activation buffer its f32 copy (the DP4A matvecs then read unrounded x).
+pub fn qx_register(q: &DeviceBuffer<i8>) -> Result<()> {
+    ck(unsafe { sys::wm_qx_register(q.as_ptr(), q.len()) })
+}
+pub fn act_f32() -> bool {
+    unsafe { sys::wm_act_f32() != 0 }
+}
 pub fn quantize_x_q8(
     x: &DeviceBuffer<f32>,
     xq: &mut DeviceBuffer<i8>,

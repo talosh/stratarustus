@@ -152,7 +152,9 @@ struct Qx {
 }
 impl Qx {
     fn new(cap: usize) -> R<Self> {
-        Ok(Qx { q: DeviceBuffer::new(cap).map_err(e)?, d: DeviceBuffer::new(cap / 32).map_err(e)?, n: 0 })
+        let q = DeviceBuffer::new(cap).map_err(e)?;
+        cu::qx_register(&q).map_err(e)?;
+        Ok(Qx { q, d: DeviceBuffer::new(cap / 32).map_err(e)?, n: 0 })
     }
     fn set(&mut self, x: &DeviceBuffer<f32>, n: usize) -> R<&Self> {
         cu::quantize_x_q8(x, &mut self.q, &mut self.d, n).map_err(e)?;
