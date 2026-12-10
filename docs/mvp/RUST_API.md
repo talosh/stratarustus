@@ -28,7 +28,7 @@ The implementation uses Hyper and Tokio around the repository's line protocol. T
 
 `GET /health` and `GET /api/health` report engine readiness. The authenticated `/v1/models` and `/models` routes list or retrieve the configured model. `POST /internal/generate` accepts explicit Qwen4 prompt token IDs and returns token IDs plus finish metadata as JSON or SSE. With `stream: true`, each SSE data payload is a JSON token, done or error event. The done event reports completion, prompt and reused token counts. Stream close before a terminal event indicates an incomplete response.
 
-The listener binds to loopback and requires `STRATA_API_KEY` for discovery and generation. It accepts Bearer or `x-api-key` headers. The internal endpoint uses greedy decoding by default and rejects requests whose prompt plus requested output exceeds the reported context. A busy engine returns 429. On SSE disconnect the worker sends STOP and drains to a terminal event before admitting a new request. A failed child makes health return 503. Child restart policy is pending.
+The listener binds to loopback and requires `STRATA_API_KEY` for discovery and generation. It accepts Bearer or `x-api-key` headers. The internal endpoint uses greedy decoding by default and rejects requests whose prompt plus requested output exceeds the reported context. A busy engine returns 429. On SSE disconnect the worker sends STOP and drains to a terminal event before admitting a new request. A failed child makes health return 503. On child failure the frontend marks readiness unavailable, reaps the child and retries with backoff from one to 30 seconds. It reports the context from the new child’s READY message.
 
 Run the GPU-free smoke test:
 
@@ -46,6 +46,19 @@ target/release/strata-api 127.0.0.1:8097 qwen4 -- \
   target/release/strata-wm --serve --gpus 0,1 --max-context 2048 \
   "$TRUNK_GGUF" "$PLE_GGUF"
 ```
+
+## Native chat checkpoint
+
+Set \`STRATA_API_TOKENIZER\` to the Q6 pack's \`tokenizer\` directory. The frontend reads the vocabulary, token types and ranked merges and implements the text-only Qwen4 template. \`POST /v1/chat/completions\` supports JSON and SSE with reasoning deltas, function calls, usage, stop strings and Qwen4 sampling defaults. Named and required tools can be forced with thinking off. The in-memory HTTP smoke uses the real pack and a mock engine to verify split Unicode, stop handling, tool calls, EOS suppression and SSE termination.
+
+Compare prompt text, token IDs and decoded bytes against pinned Python with these commands. Set \`STRATA_PYTHON\` to a Python interpreter with \`regex\` and \`jinja2\` installed and \`PINNED_TERMINAL\` to the pinned upstream checkout's terminal directory.
+
+\`\`\`sh
+oracle=$(mktemp)
+"$STRATA_PYTHON" bench/serve/rust_prompt_oracle.py "$PINNED_TERMINAL" "$STRATA_API_TOKENIZER" >"$oracle"
+STRATA_API_PROMPT_ORACLE="$oracle" cargo test --offline --locked \
+  --manifest-path crates/strata-api/Cargo.toml --target-dir target -- --include-ignored
+\`\`\`
 
 ## Cutover gates
 

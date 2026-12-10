@@ -2,12 +2,12 @@ use serde::Serialize;
 use std::ffi::OsString;
 use std::io;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{mpsc, OwnedSemaphorePermit};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
 use tokio::time::timeout;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
@@ -18,6 +18,7 @@ pub struct Job {
     pub command: String,
     pub events: mpsc::Sender<Event>,
     pub slot: OwnedSemaphorePermit,
+    pub stop_request: oneshot::Receiver<()>,
 }
 
 #[derive(Serialize)]
@@ -87,9 +88,9 @@ impl Engine {
             .ok_or_else(|| io::Error::other("engine output closed"))
     }
 
-    pub async fn run(mut self, mut jobs: mpsc::Receiver<Job>, ready: Arc<AtomicBool>) {
+    pub async fn run(mut self, jobs: &mut mpsc::Receiver<Job>, context: &AtomicUsize) {
         loop {
-            let job = tokio::select! {
+            let mut job = tokio::select! {
                 _ = self.child.wait() => break,
                 job = jobs.recv() => match job {
                     Some(job) => job,
@@ -99,7 +100,7 @@ impl Engine {
             if job.events.is_closed() {
                 continue;
             }
-            let result = self.generate(&job).await;
+            let result = self.generate(&mut job).await;
             match result {
                 Ok(Some(event)) => {
                     drop(job.slot);
@@ -107,7 +108,7 @@ impl Engine {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    ready.store(false, Ordering::Release);
+                    context.store(0, Ordering::Release);
                     eprintln!("engine unavailable: {error}");
                     let _ = job.events.try_send(Event::Error {
                         message: "engine unavailable",
@@ -116,21 +117,29 @@ impl Engine {
                 }
             }
         }
-        ready.store(false, Ordering::Release);
+        context.store(0, Ordering::Release);
         if let Err(error) = self.child.kill().await {
             eprintln!("could not terminate engine: {error}");
         }
     }
 
-    async fn generate(&mut self, job: &Job) -> io::Result<Option<Event>> {
+    async fn generate(&mut self, job: &mut Job) -> io::Result<Option<Event>> {
         timeout(
             PROGRESS_TIMEOUT,
             self.input.write_all(job.command.as_bytes()),
         )
         .await??;
+        let mut can_stop = true;
         loop {
             let line = tokio::select! {
                 line = timeout(PROGRESS_TIMEOUT, self.read_line()) => line??,
+                stop = &mut job.stop_request, if can_stop => {
+                    if stop.is_ok() {
+                        return timeout(STOP_TIMEOUT, self.stop()).await?.map(Some);
+                    }
+                    can_stop = false;
+                    continue;
+                }
                 _ = job.events.closed() => {
                     timeout(STOP_TIMEOUT, self.stop()).await??;
                     return Ok(None);
@@ -152,15 +161,62 @@ impl Engine {
         }
     }
 
-    async fn stop(&mut self) -> io::Result<()> {
+    async fn stop(&mut self) -> io::Result<Event> {
         self.input.write_all(b"STOP\n").await?;
         loop {
             let line = self.read_line().await?;
-            if matches!(
-                parse_event(&line)?,
-                Some(Event::Done { .. } | Event::Error { .. })
-            ) {
-                return Ok(());
+            if let Some(event @ (Event::Done { .. } | Event::Error { .. })) = parse_event(&line)? {
+                return Ok(event);
+            }
+        }
+    }
+}
+
+pub async fn supervise(
+    mut engine: Engine,
+    mut jobs: mpsc::Receiver<Job>,
+    context: Arc<AtomicUsize>,
+    restart: Option<(OsString, Vec<OsString>, Duration)>,
+) {
+    let Some((program, args, initial_delay)) = restart else {
+        engine.run(&mut jobs, &context).await;
+        return;
+    };
+    let mut delay = initial_delay;
+    loop {
+        let started = tokio::time::Instant::now();
+        engine.run(&mut jobs, &context).await;
+        if started.elapsed() >= Duration::from_secs(300) {
+            delay = initial_delay;
+        }
+        loop {
+            if jobs.is_closed() {
+                return;
+            }
+            // Reject any request admitted just before the child cleared readiness.
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(delay) => {}
+                pending = jobs.recv() => {
+                    let Some(pending) = pending else { return; };
+                    let _ = pending.events.try_send(Event::Error { message: "engine restarting" });
+                    continue;
+                }
+            }
+            delay = (delay * 2).min(Duration::from_secs(30));
+            match Engine::start(&program, &args).await {
+                Ok((replacement, capacity)) => {
+                    // A job admitted against the previous engine must not run on the new child.
+                    while let Ok(pending) = jobs.try_recv() {
+                        let _ = pending.events.try_send(Event::Error {
+                            message: "engine restarted",
+                        });
+                    }
+                    engine = replacement;
+                    context.store(capacity, Ordering::Release);
+                    break;
+                }
+                Err(error) => eprintln!("could not restart engine: {error}"),
             }
         }
     }

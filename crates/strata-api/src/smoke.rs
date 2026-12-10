@@ -65,6 +65,7 @@ async fn exercise() {
         "test-only-key".into(),
         &"sh".into(),
         &["-c".into(), MOCK.into()],
+        None,
     )
     .await
     .unwrap();
@@ -121,4 +122,99 @@ async fn exercise() {
     assert!(generate_request(&api, NORMAL)
         .await
         .starts_with("HTTP/1.1 503"));
+}
+
+#[tokio::test]
+async fn child_is_restarted_after_failure() {
+    let api = start_api(
+        "smoke".into(),
+        "test-only-key".into(),
+        &"sh".into(),
+        &["-c".into(), MOCK.into()],
+        Some(Duration::from_millis(100)),
+    )
+    .await
+    .unwrap();
+    let failed = generate_request(&api, r#"{"prompt_ids":[3],"max_tokens":2}"#).await;
+    assert!(failed.starts_with("HTTP/1.1 502"));
+    assert!(read_request(&api, "GET", "/health", "", "")
+        .await
+        .starts_with("HTTP/1.1 503"));
+    timeout(Duration::from_secs(3), async {
+        while !api.loaded() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(generate_request(&api, NORMAL)
+        .await
+        .starts_with("HTTP/1.1 200"));
+}
+
+#[tokio::test]
+#[ignore = "requires STRATA_API_TOKENIZER pointing to the Q6 pack tokenizer directory"]
+async fn chat_http_with_q6_tokenizer() {
+    const CHAT_MOCK: &str = r#"
+set -eu
+printf 'READY 2048 stop\n'
+while read -r line; do
+    case "$line" in STOP) continue ;; GEN\ *) ;; *) exit 2 ;; esac
+    case "$line" in *" 248045,"*) ;; *) exit 3 ;; esac
+    case "$line" in
+        "GEN 31 "*)
+            for id in 7730 31626 248069 15666 10838 100 103 498 48964 60; do
+                printf 'T %s\n' "$id"
+            done
+            read -r stop
+            test "$stop" = STOP
+            printf 'DONE 10 23 1 1 cancel 0 0 12 0 0\n'
+            ;;
+        "GEN 32 "*)
+            for id in 248069 248058 198 27 1628 28 20377 29 198 27 15704 28 8656 29 198 57590 198 510 15704 29 198 510 1628 29 198 248059 248046; do
+                printf 'T %s\n' "$id"
+            done
+            printf 'DONE 26 78 1 1 stop 0 0 0 0 0\n'
+            ;;
+        *) exit 4 ;;
+    esac
+done
+"#;
+    let mut api = start_api(
+        "smoke".into(),
+        "test-only-key".into(),
+        &"sh".into(),
+        &["-c".into(), CHAT_MOCK.into()],
+        None,
+    )
+    .await
+    .unwrap();
+    let pack = env::var_os("STRATA_API_TOKENIZER").unwrap();
+    api.tokenizer = Some(Arc::new(
+        tokenizer::Tokenizer::load(std::path::Path::new(&pack)).unwrap(),
+    ));
+    const AUTH: &str = "Authorization: Bearer test-only-key\r\n";
+    const PATH: &str = "/v1/chat/completions";
+    let body = r#"{"model":"smoke","messages":[{"role":"user","content":"Hi"}],"max_tokens":31,"temperature":0,"stop":" [STOP]"}"#;
+    let reply = read_request(&api, "POST", PATH, AUTH, body).await;
+    let json: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(json["choices"][0]["message"]["content"], "Answer 🧪");
+    assert_eq!(
+        json["choices"][0]["message"]["reasoning_content"],
+        "Our reasoning"
+    );
+    assert_eq!(json["choices"][0]["finish_reason"], "stop");
+    assert_eq!(json["usage"]["prompt_tokens_details"]["cached_tokens"], 12);
+
+    let body = r#"{"model":"smoke","messages":[{"role":"user","content":"Look it up"}],"temperature":0,"max_tokens":32,"stream":true,"stream_options":{"include_usage":true},"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}"#;
+    let reply = read_request(&api, "POST", PATH, AUTH, body).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(
+        reply.contains(r#""arguments":"{\"city\":\"Paris\"}""#),
+        "{reply}"
+    );
+    assert!(reply.contains(r#""finish_reason":"tool_calls""#));
+    assert!(reply.contains(r#""completion_tokens":26"#));
+    assert!(reply.contains("data: [DONE]\n\n"));
+    assert!(!reply.contains("<|im_end|>"));
 }

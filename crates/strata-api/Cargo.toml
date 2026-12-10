@@ -9,9 +9,10 @@ license = "MIT"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+regex = { version = "1", default-features = false, features = ["std", "unicode-gencat", "unicode-perl"] }
 serde = { version = "1", features = ["derive"] }
 # serde_json's std feature enables memchr's runtime-dispatched AVX code.
-serde_json = { version = "1", default-features = false, features = ["alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc", "preserve_order"] }
 subtle = "2.6"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-stream = "0.1"

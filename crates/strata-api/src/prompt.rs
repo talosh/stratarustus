@@ -1,0 +1,346 @@
+// Text rendering adapted from Strata terminal/serve/frontend.py and qwen4_dialect.py
+// at commit 3f72fa282604d2405e00a73c928c5076bc0c0df0 (MIT), using the Qwen4 pack template.
+use crate::tokenizer::Tokenizer;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::ops::Range;
+
+const TOOL_TAGS: &[&str] = &[
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+];
+
+#[derive(Default, Deserialize)]
+pub struct TemplateOptions {
+    pub enable_thinking: Option<bool>,
+    pub reasoning_effort: Option<String>,
+    pub preserve_thinking: Option<bool>,
+}
+
+impl TemplateOptions {
+    pub fn effort(&self, request: Option<&Value>) -> Result<&'static str, &'static str> {
+        let from_request = match request {
+            Some(Value::Bool(false)) => Some("off"),
+            Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+            None | Some(Value::Null | Value::String(_)) => None,
+            _ => return Err("invalid reasoning effort"),
+        };
+        let top_level_off = from_request.is_some_and(|word| {
+            matches!(
+                word.trim().to_ascii_lowercase().as_str(),
+                "none" | "off" | "minimal" | "disabled" | "false"
+            )
+        });
+        let word = if top_level_off {
+            from_request
+        } else {
+            self.reasoning_effort.as_deref().or(from_request)
+        }
+        .unwrap_or("high");
+        let effort = match word.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "minimal" | "disabled" | "false" => "off",
+            "low" => "low",
+            "medium" | "high" => "high",
+            "xhigh" | "max" | "maximum" => "xhigh",
+            _ if from_request.is_none() && self.reasoning_effort.is_none() => "high",
+            _ => return Err("invalid reasoning effort"),
+        };
+        Ok(if self.enable_thinking == Some(false) {
+            "off"
+        } else {
+            effort
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Message {
+    role: Role,
+    #[serde(default)]
+    content: Value,
+    #[serde(default, alias = "reasoning")]
+    reasoning_content: Value,
+    #[serde(default)]
+    tool_calls: Vec<ToolCall>,
+    tool_call_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Role {
+    System,
+    Developer,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Deserialize)]
+struct ToolCall {
+    id: Option<String>,
+    function: Function,
+}
+
+#[derive(Deserialize)]
+struct Function {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+pub struct Prompt {
+    pub text: String,
+    pub plain: Vec<Range<usize>>,
+}
+
+impl Prompt {
+    fn literal(
+        &mut self,
+        tokenizer: &Tokenizer,
+        text: &str,
+        keep: impl Fn(&str, &Range<usize>) -> bool,
+    ) {
+        self.plain.extend(
+            tokenizer
+                .protected(text)
+                .filter(|m| !keep(&text[m.clone()], m))
+                .map(|m| m.start + self.text.len()..m.end + self.text.len()),
+        );
+        self.text.push_str(text);
+    }
+}
+
+fn json_text(value: &Value) -> String {
+    fn write(value: &Value, out: &mut String) {
+        match value {
+            Value::Array(values) => {
+                out.push('[');
+                for (index, value) in values.iter().enumerate() {
+                    if index != 0 {
+                        out.push_str(", ");
+                    }
+                    write(value, out);
+                }
+                out.push(']');
+            }
+            Value::Object(values) => {
+                out.push('{');
+                for (index, (key, value)) in values.iter().enumerate() {
+                    if index != 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&serde_json::to_string(key).unwrap());
+                    out.push_str(": ");
+                    write(value, out);
+                }
+                out.push('}');
+            }
+            scalar => out.push_str(&scalar.to_string()),
+        }
+    }
+    let mut out = String::new();
+    write(value, &mut out);
+    out
+}
+
+fn text(value: &Value, reasoning: bool) -> Result<String, &'static str> {
+    Ok(match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => {
+            let mut text = String::new();
+            for part in parts {
+                if let Some(string) = part.as_str() {
+                    text.push_str(string);
+                } else if part["type"] == "text" || (reasoning && part["type"].is_null()) {
+                    text.push_str(part["text"].as_str().unwrap_or_default());
+                } else if reasoning {
+                    text.push_str(&json_text(part));
+                } else {
+                    return Err("only text message parts are supported");
+                }
+            }
+            text
+        }
+        other => json_text(other),
+    })
+}
+
+fn order_messages(messages: &[Message]) -> Vec<&Message> {
+    let mut messages = messages.iter().peekable();
+    let mut ordered = Vec::new();
+    let mut calls: &[ToolCall] = &[];
+    while let Some(message) = messages.next() {
+        if message.role != Role::Tool {
+            ordered.push(message);
+            calls = if message.role == Role::Assistant {
+                &message.tool_calls
+            } else {
+                &[]
+            };
+            continue;
+        }
+        let start = ordered.len();
+        ordered.push(message);
+        while let Some(next) = messages.next_if(|message| message.role == Role::Tool) {
+            ordered.push(next);
+        }
+        let position = |result: &Message| {
+            result
+                .tool_call_id
+                .as_ref()
+                .and_then(|id| calls.iter().position(|call| call.id.as_ref() == Some(id)))
+        };
+        let ranks: Option<std::collections::HashSet<_>> = ordered[start..]
+            .iter()
+            .map(|result| position(result))
+            .collect();
+        if ranks
+            .is_some_and(|ranks| ranks.len() == calls.len() && ranks.len() == ordered.len() - start)
+        {
+            ordered[start..].sort_by_key(|result| position(result));
+        }
+    }
+    ordered
+}
+
+pub fn render(
+    tokenizer: &Tokenizer,
+    messages: &[Message],
+    tools: &[Value],
+    effort: &str,
+    preserve: bool,
+) -> Result<Prompt, &'static str> {
+    if messages.is_empty() {
+        return Err("messages must be nonempty");
+    }
+    let mut prompt = Prompt {
+        text: format!("<|im_start|>system\nReasoning effort is set to {effort}."),
+        plain: Vec::new(),
+    };
+    if !tools.is_empty() {
+        prompt.text.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for tool in tools {
+            if !tool.is_object() {
+                return Err("invalid function tool");
+            }
+            let formatted =
+                json!({"type":"function", "function":tool.get("function").unwrap_or(tool)});
+            prompt.literal(tokenizer, &json_text(&formatted), |_, _| false);
+            prompt.text.push('\n');
+        }
+        prompt.text.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    }
+    prompt.text.push_str("<|im_end|>\n");
+    let messages = order_messages(messages);
+    let role = |index: usize, message: &Message| {
+        if index > 0 && matches!(message.role, Role::System | Role::Developer) {
+            Role::User
+        } else {
+            message.role
+        }
+    };
+    let last_user = messages
+        .iter()
+        .enumerate()
+        .rfind(|(index, message)| role(*index, message) == Role::User)
+        .map(|(index, _)| index);
+    for (index, message) in messages.iter().enumerate() {
+        let content = text(&message.content, false)?;
+        let assistant = message.role == Role::Assistant;
+        if assistant
+            && content.trim().is_empty()
+            && message.tool_calls.is_empty()
+            && index + 1 < messages.len()
+        {
+            continue;
+        }
+        prompt.text.push_str(match role(index, message) {
+            Role::System | Role::Developer => "<|im_start|>system\n",
+            Role::User => "<|im_start|>user\n",
+            Role::Assistant => "<|im_start|>assistant\n",
+            Role::Tool => "<|im_start|>tool\n",
+        });
+        if assistant {
+            prompt.text.push_str("<think>");
+            if preserve || last_user.is_none_or(|last| index >= last) {
+                let reasoning = text(&message.reasoning_content, true)?;
+                prompt.literal(tokenizer, reasoning.trim(), |tag, _| {
+                    TOOL_TAGS.contains(&tag)
+                });
+            }
+            prompt.text.push_str("</think>");
+        }
+        let content = if assistant { content.trim() } else { &content };
+        let inline_reasoning =
+            assistant && content.starts_with("<think>") && content.contains("</think>");
+        let wrapped_result = message.role == Role::User
+            && content.trim().starts_with("<tool_response>")
+            && content.trim().ends_with("</tool_response>");
+        prompt.literal(tokenizer, content, |tag, span| {
+            (assistant && TOOL_TAGS.contains(&tag))
+                || (inline_reasoning
+                    && ((tag == "<think>" && span.start == 0)
+                        || (tag == "</think>" && content.find(tag) == Some(span.start))))
+                || (wrapped_result
+                    && ((tag == "<tool_response>" && content[..span.start].trim().is_empty())
+                        || (tag == "</tool_response>" && content[span.end..].trim().is_empty())))
+        });
+        if assistant {
+            for call in &message.tool_calls {
+                let function = &call.function;
+                if !valid_name(&function.name) {
+                    return Err("invalid tool function name");
+                }
+                let arguments = match &function.arguments {
+                    Value::String(source) if source.trim().is_empty() => Value::Null,
+                    Value::String(source) => {
+                        serde_json::from_str(source).map_err(|_| "invalid tool arguments")?
+                    }
+                    value => value.clone(),
+                };
+                prompt.text.push_str("<tool_call>\n<function=");
+                prompt.text.push_str(&function.name);
+                prompt.text.push_str(">\n");
+                if let Value::Object(arguments) = arguments {
+                    for (key, value) in arguments {
+                        if key.is_empty() || key.contains(['<', '>', '\r', '\n']) {
+                            return Err("invalid tool parameter name");
+                        }
+                        prompt.text.push_str("<parameter=");
+                        prompt.literal(tokenizer, &key, |_, _| false);
+                        prompt.text.push_str(">\n");
+                        let value = value
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| json_text(&value));
+                        prompt.literal(tokenizer, &value, |tag, _| TOOL_TAGS.contains(&tag));
+                        prompt.text.push_str("\n</parameter>\n");
+                    }
+                } else if !arguments.is_null() {
+                    return Err("tool arguments must be a JSON object");
+                }
+                prompt.text.push_str("</function>\n</tool_call>");
+            }
+        }
+        if message.role == Role::Tool {
+            prompt.text.push('\n');
+        }
+        prompt.text.push_str("<|im_end|>\n");
+    }
+    prompt.text.push_str("<|im_start|>assistant\n<think>");
+    if effort == "off" {
+        prompt.text.push_str("</think>");
+    }
+    Ok(prompt)
+}
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}

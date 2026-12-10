@@ -1,4 +1,7 @@
+mod chat;
 mod engine;
+mod prompt;
+mod tokenizer;
 
 use engine::{Engine, Event, Job};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited, StreamBody};
@@ -15,7 +18,7 @@ use std::env;
 use std::fmt::Write;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -31,8 +34,8 @@ const BODY_LIMIT: usize = 2 * 1024 * 1024;
 struct Api {
     model: Arc<str>,
     key: Arc<str>,
-    context: usize,
-    ready: Arc<AtomicBool>,
+    context: Arc<AtomicUsize>,
+    tokenizer: Option<Arc<tokenizer::Tokenizer>>,
     jobs: mpsc::Sender<Job>,
     slot: Arc<Semaphore>,
 }
@@ -58,13 +61,17 @@ impl Api {
     }
 
     fn loaded(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.context() > 0
+    }
+
+    fn context(&self) -> usize {
+        self.context.load(Ordering::Acquire)
     }
 
     fn model(&self) -> Value {
         json!({
             "id": self.model.as_ref(), "object": "model", "owned_by": "strata",
-            "max_model_len": self.context, "context_length": self.context,
+            "max_model_len": self.context(), "context_length": self.context(),
             "status": { "value": "loaded" }
         })
     }
@@ -98,7 +105,8 @@ impl ApiError {
 }
 
 fn health(api: &Api) -> HttpResponse {
-    let loaded = api.loaded();
+    let context = api.context();
+    let loaded = context > 0;
     let (status, label) = if loaded {
         (StatusCode::OK, "ok")
     } else {
@@ -107,7 +115,7 @@ fn health(api: &Api) -> HttpResponse {
     json_response(
         status,
         json!({
-            "status": label, "model": api.model.as_ref(), "max_context": api.context,
+            "status": label, "model": api.model.as_ref(), "max_context": context,
             "loaded": loaded, "family": "qwen4", "api_key": true, "service": "strata"
         }),
     )
@@ -139,27 +147,35 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
             }
         }
         (&Method::POST, "/internal/generate") => {
-            api.authorize(request.headers())?;
-            let body = tokio::time::timeout(
-                Duration::from_secs(10),
-                Limited::new(request.into_body(), BODY_LIMIT).collect(),
-            )
-            .await
-            .map_err(|_| ApiError(StatusCode::REQUEST_TIMEOUT, "request body timed out"))?
-            .map_err(|err| {
-                if err.is::<http_body_util::LengthLimitError>() {
-                    ApiError(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
-                } else {
-                    ApiError(StatusCode::BAD_REQUEST, "could not read request body")
-                }
-            })?;
-            let request = serde_json::from_slice::<Generate>(&body.to_bytes()).map_err(|_| {
-                ApiError(StatusCode::BAD_REQUEST, "invalid generation request body")
-            })?;
-            generate(api, request).await
+            generate(api.clone(), request_json(&api, request).await?).await
+        }
+        (&Method::POST, "/v1/chat/completions" | "/chat/completions") => {
+            chat::complete(api.clone(), request_json(&api, request).await?).await
         }
         _ => Err(ApiError(StatusCode::NOT_FOUND, "route not found")),
     }
+}
+
+async fn request_json<T: serde::de::DeserializeOwned>(
+    api: &Api,
+    request: Request<Incoming>,
+) -> Result<T, ApiError> {
+    api.authorize(request.headers())?;
+    let body = tokio::time::timeout(
+        Duration::from_secs(10),
+        Limited::new(request.into_body(), BODY_LIMIT).collect(),
+    )
+    .await
+    .map_err(|_| ApiError(StatusCode::REQUEST_TIMEOUT, "request body timed out"))?
+    .map_err(|err| {
+        if err.is::<http_body_util::LengthLimitError>() {
+            ApiError(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+        } else {
+            ApiError(StatusCode::BAD_REQUEST, "could not read request body")
+        }
+    })?;
+    serde_json::from_slice(&body.to_bytes())
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid request body"))
 }
 
 async fn serve_connection(api: Api, io: impl AsyncRead + AsyncWrite + Unpin) {
@@ -174,7 +190,7 @@ async fn serve_connection(api: Api, io: impl AsyncRead + AsyncWrite + Unpin) {
         .await;
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Generate {
     prompt_ids: Vec<u32>,
@@ -186,6 +202,10 @@ struct Generate {
     top_k: Option<u8>,
     min_p: Option<f32>,
     seed: Option<u64>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    repetition_penalty: Option<f32>,
+    penalty_last_n: Option<i64>,
 }
 
 impl Generate {
@@ -208,11 +228,35 @@ impl Generate {
         {
             return Err(bad("sampling parameter out of range"));
         }
+        let presence = self.presence_penalty.unwrap_or(0.0);
+        let frequency = self.frequency_penalty.unwrap_or(0.0);
+        let repetition = self.repetition_penalty.unwrap_or(1.0);
+        let last_n = self.penalty_last_n.unwrap_or(64);
+        if !(-2.0..=2.0).contains(&presence)
+            || !(-2.0..=2.0).contains(&frequency)
+            || !repetition.is_finite()
+            || repetition <= 0.0
+            || last_n < -1
+        {
+            return Err(bad("penalty out of range"));
+        }
         let mut line = format!(
-            "GEN {} temperature={temperature} top_p={top_p} top_k={top_k} min_p={min_p} seed={} ",
+            "GEN {} temperature={temperature} top_p={top_p} top_k={top_k} min_p={min_p} seed={}",
             self.max_tokens,
             self.seed.unwrap_or(0)
         );
+        for (key, value) in [("penalty_present", presence), ("penalty_freq", frequency)] {
+            if value != 0.0 {
+                write!(line, " {key}={value}").unwrap();
+            }
+        }
+        if repetition != 1.0 {
+            write!(line, " penalty_repeat={repetition}").unwrap();
+        }
+        if last_n != 64 {
+            write!(line, " penalty_last_n={last_n}").unwrap();
+        }
+        line.push(' ');
         for (index, id) in self.prompt_ids.iter().enumerate() {
             if index > 0 {
                 line.push(',');
@@ -224,38 +268,55 @@ impl Generate {
     }
 }
 
-async fn generate(api: Api, request: Generate) -> Result<HttpResponse, ApiError> {
-    let command = request.command(api.context)?;
-    let unavailable = || ApiError(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable");
-    if !api.loaded() {
+fn unavailable() -> ApiError {
+    ApiError(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable")
+}
+
+fn submit(
+    api: &Api,
+    request: &Generate,
+) -> Result<(mpsc::Receiver<Event>, tokio::sync::oneshot::Sender<()>), ApiError> {
+    let context = api.context();
+    if context == 0 {
         return Err(unavailable());
     }
+    let command = request.command(context)?;
     let slot = api
         .slot
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "engine busy"))?;
-    let (events, mut rx) = mpsc::channel(32);
+    let (events, rx) = mpsc::channel(32);
+    let (stop, stop_request) = tokio::sync::oneshot::channel();
     api.jobs
         .try_send(Job {
             command,
             events,
             slot,
+            stop_request,
         })
         .map_err(|_| unavailable())?;
+    Ok((rx, stop))
+}
+
+fn sse_response(stream: impl tokio_stream::Stream<Item = String> + Send + 'static) -> HttpResponse {
+    let stream = stream.map(|data| Ok(Frame::data(Bytes::from(format!("data: {data}\n\n")))));
+    let mut response = Response::new(StreamBody::new(stream).boxed_unsync());
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, "text/event-stream".parse().unwrap());
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, "no-cache".parse().unwrap());
+    response
+}
+
+async fn generate(api: Api, request: Generate) -> Result<HttpResponse, ApiError> {
+    let (mut rx, _stop) = submit(&api, &request)?;
     if request.stream {
-        let stream = ReceiverStream::new(rx).map(|event| {
-            let payload = serde_json::to_string(&event).expect("engine event is serializable");
-            Ok(Frame::data(Bytes::from(format!("data: {payload}\n\n"))))
-        });
-        let mut response = Response::new(StreamBody::new(stream).boxed_unsync());
-        response
-            .headers_mut()
-            .insert(CONTENT_TYPE, "text/event-stream".parse().unwrap());
-        response
-            .headers_mut()
-            .insert(CACHE_CONTROL, "no-cache".parse().unwrap());
-        return Ok(response);
+        return Ok(sse_response(
+            ReceiverStream::new(rx).map(|event| event_json(&event)),
+        ));
     }
     let mut token_ids = Vec::new();
     while let Some(event) = rx.recv().await {
@@ -273,12 +334,16 @@ async fn generate(api: Api, request: Generate) -> Result<HttpResponse, ApiError>
     Err(unavailable())
 }
 
+fn event_json(event: &Event) -> String {
+    serde_json::to_string(event).expect("engine event is serializable")
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let usage = || {
         io::Error::other(
-        "usage: strata-api <loopback-address:port> <model-id> -- <engine> [args...] (STRATA_API_KEY required)"
+        "usage: strata-api <loopback-address:port> <model-id> -- <engine> [args...] (STRATA_API_KEY required, STRATA_API_TOKENIZER points to the pack tokenizer directory for chat)"
     )
     };
     let bind: SocketAddr = args
@@ -305,7 +370,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(usage)?;
     let listener = TcpListener::bind(bind).await?;
-    let api = start_api(model, key, &program, &args.collect::<Vec<_>>()).await?;
+    let tokenizer = env::var_os("STRATA_API_TOKENIZER")
+        .map(|dir| tokenizer::Tokenizer::load(std::path::Path::new(&dir)).map(Arc::new))
+        .transpose()?;
+    let mut api = start_api(
+        model,
+        key,
+        &program,
+        &args.collect::<Vec<_>>(),
+        Some(Duration::from_secs(1)),
+    )
+    .await?;
+    api.tokenizer = tokenizer;
     eprintln!("strata-api listening on {}", listener.local_addr()?);
     loop {
         let (connection, _) = listener.accept().await?;
@@ -318,16 +394,18 @@ async fn start_api(
     key: String,
     program: &std::ffi::OsString,
     args: &[std::ffi::OsString],
+    restart_delay: Option<Duration>,
 ) -> io::Result<Api> {
     let (engine, context) = Engine::start(program, args).await?;
     let (jobs, rx) = mpsc::channel(1);
-    let ready = Arc::new(AtomicBool::new(true));
-    tokio::spawn(engine.run(rx, ready.clone()));
+    let context = Arc::new(AtomicUsize::new(context));
+    let restart = restart_delay.map(|delay| (program.clone(), args.to_vec(), delay));
+    tokio::spawn(engine::supervise(engine, rx, context.clone(), restart));
     Ok(Api {
         model: model.into(),
         key: key.into(),
         context,
-        ready,
+        tokenizer: None,
         jobs,
         slot: Arc::new(Semaphore::new(1)),
     })

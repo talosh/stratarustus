@@ -1,0 +1,701 @@
+use crate::prompt::{self, Message, TemplateOptions};
+use crate::tokenizer::Tokenizer;
+use crate::{
+    json_response, sse_response, submit, unavailable, Api, ApiError, Event, Generate, HttpResponse,
+};
+use hyper::StatusCode;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
+
+const THINK: &str = "<think>";
+const THINK_END: &str = "</think>";
+const CALL: &str = "<tool_call>";
+const CALL_END: &str = "</tool_call>";
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    model: Option<String>,
+    messages: Vec<Message>,
+    #[serde(default)]
+    tools: Vec<Value>,
+    tool_choice: Option<Value>,
+    reasoning_effort: Option<Value>,
+    reasoning: Option<Reasoning>,
+    #[serde(default)]
+    chat_template_kwargs: TemplateOptions,
+    max_tokens: Option<i64>,
+    max_completion_tokens: Option<i64>,
+    #[serde(default)]
+    stream: bool,
+    stream_options: Option<StreamOptions>,
+    stop: Option<Stops>,
+    n: Option<u32>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<u32>,
+    min_p: Option<f32>,
+    seed: Option<u64>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    repetition_penalty: Option<f32>,
+    penalty_last_n: Option<i64>,
+    #[serde(rename = "user")]
+    _user: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Reasoning {
+    effort: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stops {
+    One(String),
+    Many(Vec<String>),
+}
+
+fn bad(message: &'static str) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, message)
+}
+
+fn tool_function(tool: &Value) -> &Value {
+    tool.get("function").unwrap_or(tool)
+}
+
+fn choose_tool(choice: Option<&Value>, tools: &[Value]) -> Result<Option<String>, ApiError> {
+    match choice {
+        None => Ok(None),
+        Some(choice) if *choice == "auto" || *choice == "none" => Ok(None),
+        Some(choice) if *choice == "required" && tools.len() > 1 => Ok(Some(format!("{CALL}\n"))),
+        Some(choice) => {
+            let name = if *choice == "required" && tools.len() == 1 {
+                tool_function(&tools[0])["name"].as_str()
+            } else if choice["type"] == "function" {
+                choice["function"]["name"].as_str()
+            } else {
+                None
+            };
+            let name = name
+                .filter(|name| {
+                    tools
+                        .iter()
+                        .any(|tool| tool_function(tool)["name"] == *name)
+                })
+                .ok_or_else(|| bad("tool_choice must select an available function"))?;
+            Ok(Some(format!("{CALL}\n<function={name}>\n")))
+        }
+    }
+}
+
+pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, ApiError> {
+    if !api.loaded() {
+        return Err(unavailable());
+    }
+    let tokenizer = api.tokenizer.clone().ok_or(ApiError(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Qwen4 tokenizer is not loaded",
+    ))?;
+    if request
+        .model
+        .as_deref()
+        .is_some_and(|model| model != api.model.as_ref())
+    {
+        return Err(ApiError(StatusCode::NOT_FOUND, "model not found"));
+    }
+    if request.n.is_some_and(|n| n != 1) || (!request.stream && request.stream_options.is_some()) {
+        return Err(bad(
+            "expected one choice and stream_options only when streaming",
+        ));
+    }
+    let stops = match request.stop.take() {
+        Some(Stops::One(stop)) => vec![stop],
+        Some(Stops::Many(stops)) => stops,
+        None => Vec::new(),
+    };
+    if stops.len() > 4
+        || stops
+            .iter()
+            .any(|stop| stop.is_empty() || stop.len() > 4096)
+    {
+        return Err(bad(
+            "stop must contain up to four nonempty strings of at most 4096 bytes",
+        ));
+    }
+    if request
+        .tool_choice
+        .as_ref()
+        .is_some_and(|choice| *choice == "none")
+    {
+        request.tools.clear();
+    }
+    for tool in &request.tools {
+        if tool.get("type").is_some_and(|kind| *kind != "function")
+            || !tool_function(tool)["name"]
+                .as_str()
+                .is_some_and(prompt::valid_name)
+        {
+            return Err(bad("expected a named function tool"));
+        }
+    }
+    let forced = choose_tool(request.tool_choice.as_ref(), &request.tools)?;
+    let effort = request
+        .chat_template_kwargs
+        .effort(
+            request
+                .reasoning_effort
+                .as_ref()
+                .filter(|v| !v.is_null() && **v != "")
+                .or_else(|| request.reasoning.as_ref()?.effort.as_ref()),
+        )
+        .map_err(bad)?;
+    let thinking = effort != "off";
+    if thinking && forced.is_some() {
+        return Err(bad("forced tool_choice currently requires thinking off"));
+    }
+    let encode_with = tokenizer.clone();
+    let tools = Arc::new(request.tools);
+    let prompt_tools = tools.clone();
+    let opening = forced.clone();
+    let preserve = request
+        .chat_template_kwargs
+        .preserve_thinking
+        .unwrap_or(true);
+    let prompt_ids = tokio::task::spawn_blocking(move || {
+        let mut prompt = prompt::render(
+            &encode_with,
+            &request.messages,
+            &prompt_tools,
+            effort,
+            preserve,
+        )?;
+        if let Some(opening) = opening {
+            prompt.text.push_str(&opening);
+        }
+        Ok(encode_with.encode(&prompt.text, &prompt.plain))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "prompt encoding failed"))?
+    .map_err(bad)?;
+    let available = api.context().saturating_sub(prompt_ids.len());
+    if available == 0 {
+        return Err(bad("prompt exceeds the engine context"));
+    }
+    if [request.max_completion_tokens, request.max_tokens]
+        .into_iter()
+        .flatten()
+        .any(|n| n < -1)
+    {
+        return Err(bad("invalid output token limit"));
+    }
+    let max_tokens = request
+        .max_completion_tokens
+        .filter(|n| *n != 0)
+        .or(request.max_tokens)
+        .filter(|n| *n > 0)
+        .map_or(available, |n| available.min(n as usize));
+    let generation = Generate {
+        prompt_ids,
+        max_tokens,
+        temperature: request
+            .temperature
+            .or(Some(if thinking { 1.0 } else { 0.7 })),
+        top_p: request.top_p.or(Some(if thinking { 0.95 } else { 0.8 })),
+        top_k: Some(match request.top_k {
+            Some(1..=64) => request.top_k.unwrap() as u8,
+            Some(_) => 64,
+            None => 20,
+        }),
+        min_p: request.min_p,
+        seed: request.seed,
+        presence_penalty: request
+            .presence_penalty
+            .or(Some(if thinking { 0.0 } else { 1.5 })),
+        frequency_penalty: request.frequency_penalty,
+        repetition_penalty: request.repetition_penalty,
+        penalty_last_n: request.penalty_last_n,
+        ..Generate::default()
+    };
+    let (events, stop) = submit(&api, &generation)?;
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let response = Completion {
+        id: format!(
+            "chatcmpl-{:x}-{:x}",
+            created.as_nanos(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ),
+        created: created.as_secs(),
+        model: api.model,
+    };
+    let mut reader = Reader {
+        tokenizer,
+        events,
+        stop: Some(stop),
+        output: Output::new(thinking, stops, tools),
+        utf8: Vec::new(),
+    };
+    if let Some(opening) = forced {
+        reader.output.push(&opening, false);
+    }
+    if request.stream {
+        let (out, rx) = mpsc::channel(8);
+        tokio::spawn(stream(
+            reader,
+            response,
+            request.stream_options.is_some_and(|s| s.include_usage),
+            out,
+        ));
+        Ok(sse_response(ReceiverStream::new(rx)))
+    } else {
+        let mut answer = String::new();
+        let mut reasoning = String::new();
+        let mut calls = Vec::new();
+        loop {
+            let (deltas, done) = reader.next().await?;
+            for delta in deltas {
+                match delta {
+                    Delta::Text(Channel::Content, text) => answer.push_str(&text),
+                    Delta::Text(Channel::Reasoning, text) => reasoning.push_str(&text),
+                    Delta::Tool(call) => calls.push(response.tool(calls.len(), &call)),
+                }
+            }
+            if let Some((finish, usage)) = done {
+                let mut message = json!({"role": "assistant", "content": answer});
+                if !reasoning.is_empty() {
+                    message["reasoning_content"] = json!(reasoning.trim());
+                }
+                if !calls.is_empty() {
+                    if answer.is_empty() {
+                        message["content"] = Value::Null;
+                    }
+                    message["tool_calls"] = json!(calls);
+                }
+                return Ok(json_response(
+                    StatusCode::OK,
+                    json!({
+                        "id": response.id, "created": response.created, "model": response.model.as_ref(),
+                        "object": "chat.completion", "usage": usage,
+                        "choices": [{"index": 0, "message": message, "finish_reason": finish}]
+                    }),
+                ));
+            }
+        }
+    }
+}
+
+struct Completion {
+    id: String,
+    created: u64,
+    model: Arc<str>,
+}
+
+impl Completion {
+    fn tool(&self, index: usize, call: &Call) -> Value {
+        json!({"id": format!("call_{}_{index}", &self.id[9..]), "type": "function",
+            "function": {"name": call.name, "arguments": call.arguments.to_string()}})
+    }
+
+    fn chunk(&self, choices: Value, usage: Option<Value>) -> String {
+        let mut value = json!({"id": self.id, "created": self.created, "model": self.model.as_ref(),
+            "object": "chat.completion.chunk", "choices": choices});
+        if let Some(usage) = usage {
+            value["usage"] = usage;
+        }
+        value.to_string()
+    }
+
+    fn delta(&self, delta: Value, finish: Option<&str>, include_usage: bool) -> String {
+        self.chunk(
+            json!([{"index": 0, "delta": delta, "finish_reason": finish}]),
+            include_usage.then_some(Value::Null),
+        )
+    }
+}
+
+async fn stream(
+    mut reader: Reader,
+    response: Completion,
+    include_usage: bool,
+    out: mpsc::Sender<String>,
+) {
+    if out
+        .send(response.delta(
+            json!({"role": "assistant", "content": ""}),
+            None,
+            include_usage,
+        ))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut index = 0;
+    loop {
+        let result = tokio::select! {
+            _ = out.closed() => return,
+            result = reader.next() => result,
+        };
+        let (deltas, done) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = out
+                    .send(json!({"error": {"type":"server_error","message":error.1}}).to_string())
+                    .await;
+                return;
+            }
+        };
+        for delta in deltas {
+            let delta = match delta {
+                Delta::Text(Channel::Content, text) => json!({"content": text}),
+                Delta::Text(Channel::Reasoning, text) => json!({"reasoning_content": text}),
+                Delta::Tool(call) => {
+                    let mut tool = response.tool(index, &call);
+                    tool["index"] = json!(index);
+                    index += 1;
+                    json!({"tool_calls": [tool]})
+                }
+            };
+            if out
+                .send(response.delta(delta, None, include_usage))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        if let Some((finish, usage)) = done {
+            if out
+                .send(response.delta(json!({}), Some(finish), include_usage))
+                .await
+                .is_ok()
+            {
+                if include_usage
+                    && out
+                        .send(response.chunk(json!([]), Some(usage)))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                let _ = out.send("[DONE]".into()).await;
+            }
+            return;
+        }
+    }
+}
+
+struct Reader {
+    tokenizer: Arc<Tokenizer>,
+    events: mpsc::Receiver<Event>,
+    stop: Option<oneshot::Sender<()>>,
+    output: Output,
+    utf8: Vec<u8>,
+}
+
+type Terminal = (&'static str, Value);
+
+impl Reader {
+    async fn next(&mut self) -> Result<(Vec<Delta>, Option<Terminal>), ApiError> {
+        match self.events.recv().await.ok_or_else(unavailable)? {
+            Event::Token {
+                id: 248044 | 248046,
+            } => Ok((Vec::new(), None)),
+            Event::Token { id } => {
+                let bytes = self.tokenizer.bytes(id).ok_or(ApiError(
+                    StatusCode::BAD_GATEWAY,
+                    "engine returned an invalid token",
+                ))?;
+                self.utf8.extend_from_slice(bytes);
+                let (text, consumed) = decode_prefix(&self.utf8);
+                self.utf8.drain(..consumed);
+                let deltas = self.output.push(&text, false);
+                if self.output.stopped {
+                    if let Some(stop) = self.stop.take() {
+                        let _ = stop.send(());
+                    }
+                }
+                Ok((deltas, None))
+            }
+            Event::Done {
+                completion_tokens,
+                prompt_tokens,
+                reused_tokens,
+                finish_reason,
+            } => {
+                if finish_reason == "cancel" && !self.output.stopped {
+                    return Err(ApiError(
+                        StatusCode::BAD_GATEWAY,
+                        "engine cancelled generation",
+                    ));
+                }
+                let deltas = self.output.push(&String::from_utf8_lossy(&self.utf8), true);
+                let finish = if self.output.calls > 0 {
+                    "tool_calls"
+                } else if self.output.stopped || finish_reason != "length" {
+                    "stop"
+                } else {
+                    "length"
+                };
+                Ok((
+                    deltas,
+                    Some((
+                        finish,
+                        json!({
+                            "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": {"cached_tokens": reused_tokens}
+                        }),
+                    )),
+                ))
+            }
+            Event::Error { message } => Err(ApiError(StatusCode::BAD_GATEWAY, message)),
+        }
+    }
+}
+
+fn decode_prefix(bytes: &[u8]) -> (String, usize) {
+    let mut consumed = 0;
+    let mut text = String::new();
+    while consumed < bytes.len() {
+        match std::str::from_utf8(&bytes[consumed..]) {
+            Ok(valid) => {
+                text.push_str(valid);
+                consumed = bytes.len();
+            }
+            Err(error) => {
+                let end = consumed + error.valid_up_to();
+                text.push_str(std::str::from_utf8(&bytes[consumed..end]).unwrap());
+                consumed = end;
+                if let Some(length) = error.error_len() {
+                    text.push('\u{fffd}');
+                    consumed += length;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    (text, consumed)
+}
+
+#[derive(Clone, Copy)]
+enum Channel {
+    Reasoning,
+    Content,
+}
+
+enum Delta {
+    Text(Channel, String),
+    Tool(Call),
+}
+
+struct Call {
+    name: String,
+    arguments: Value,
+}
+
+struct Output {
+    buffer: String,
+    channel: Channel,
+    tool: bool,
+    parse_tools: bool,
+    tools: Arc<Vec<Value>>,
+    stops: Vec<String>,
+    stopped: bool,
+    calls: usize,
+}
+
+impl Output {
+    fn new(thinking: bool, stops: Vec<String>, tools: Arc<Vec<Value>>) -> Self {
+        Self {
+            buffer: String::new(),
+            channel: if thinking {
+                Channel::Reasoning
+            } else {
+                Channel::Content
+            },
+            tool: false,
+            parse_tools: !tools.is_empty(),
+            tools,
+            stops,
+            stopped: false,
+            calls: 0,
+        }
+    }
+
+    fn push(&mut self, text: &str, end: bool) -> Vec<Delta> {
+        let mut deltas = Vec::new();
+        if self.stopped {
+            return deltas;
+        }
+        self.buffer.push_str(text);
+        loop {
+            if self.tool {
+                if let Some(close) = self.buffer.find(CALL_END) {
+                    if let Some(call) = parse_call(&self.buffer[..close], &self.tools) {
+                        self.calls += 1;
+                        deltas.push(Delta::Tool(call));
+                    } else {
+                        deltas.push(Delta::Text(
+                            self.channel,
+                            format!("{CALL}{}", &self.buffer[..close + CALL_END.len()]),
+                        ));
+                    }
+                    self.buffer.drain(..close + CALL_END.len());
+                    self.tool = false;
+                    continue;
+                }
+                if end {
+                    deltas.push(Delta::Text(self.channel, format!("{CALL}{}", self.buffer)));
+                    self.buffer.clear();
+                }
+                break;
+            }
+            let mut markers = vec![THINK, THINK_END];
+            if self.parse_tools {
+                markers.push(CALL);
+            }
+            if matches!(self.channel, Channel::Content) {
+                markers.extend(self.stops.iter().map(String::as_str));
+            }
+            let found = markers
+                .iter()
+                .enumerate()
+                .filter_map(|(kind, marker)| {
+                    self.buffer
+                        .find(marker)
+                        .map(|index| (index, kind, marker.len()))
+                })
+                .min();
+            if let Some((start, kind, length)) = found {
+                if start > 0 {
+                    deltas.push(Delta::Text(self.channel, self.buffer[..start].into()));
+                }
+                self.buffer.drain(..start + length);
+                match kind {
+                    0 => self.channel = Channel::Reasoning,
+                    1 => self.channel = Channel::Content,
+                    2 if self.parse_tools => self.tool = true,
+                    _ => {
+                        self.buffer.clear();
+                        self.stopped = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+            let held = if end {
+                0
+            } else {
+                markers
+                    .iter()
+                    .flat_map(|marker| {
+                        marker
+                            .char_indices()
+                            .skip(1)
+                            .map(move |(n, _)| &marker[..n])
+                    })
+                    .filter(|prefix| self.buffer.ends_with(prefix))
+                    .map(str::len)
+                    .max()
+                    .unwrap_or(0)
+            };
+            let emit = self.buffer.len() - held;
+            if emit > 0 {
+                deltas.push(Delta::Text(
+                    self.channel,
+                    self.buffer.drain(..emit).collect(),
+                ));
+            }
+            break;
+        }
+        deltas
+    }
+}
+
+fn parse_call(body: &str, tools: &[Value]) -> Option<Call> {
+    let (name, mut params) = body.trim().strip_prefix("<function=")?.split_once('>')?;
+    let name = name.trim();
+    let schema = tools
+        .iter()
+        .map(tool_function)
+        .find(|tool| tool["name"] == name)?;
+    let mut args = Map::new();
+    loop {
+        params = params.trim_start();
+        if params.trim_end() == "</function>" {
+            break;
+        }
+        let (key, tail) = params.strip_prefix("<parameter=")?.split_once('>')?;
+        let (raw, rest) = tail.split_once("</parameter>")?;
+        params = rest;
+        let raw = raw.strip_prefix('\n').unwrap_or(raw);
+        let raw = raw.strip_suffix('\n').unwrap_or(raw);
+        let key = key.trim();
+        let is_string = schema["parameters"]["properties"][key]["type"] == "string";
+        let value = if is_string {
+            Value::String(raw.into())
+        } else {
+            serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into()))
+        };
+        args.insert(key.into(), value);
+    }
+    Some(Call {
+        name: name.into(),
+        arguments: Value::Object(args),
+    })
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the Q6 pack and the pinned Python oracle"]
+fn qwen4_prompt_oracle() {
+    #[derive(Deserialize)]
+    struct Fixture {
+        request: Request,
+        rendered: String,
+        ids: Vec<u32>,
+        decoded: Vec<u8>,
+    }
+
+    let pack = std::env::var_os("STRATA_API_TOKENIZER").unwrap();
+    let tokenizer = Tokenizer::load(std::path::Path::new(&pack)).unwrap();
+    let fixture = std::env::var_os("STRATA_API_PROMPT_ORACLE").unwrap();
+    let fixtures: Vec<Fixture> = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+    for (index, fixture) in fixtures.into_iter().enumerate() {
+        let request = fixture.request;
+        let opts = request.chat_template_kwargs;
+        let effort = opts.effort(request.reasoning_effort.as_ref()).unwrap();
+        let rendered = prompt::render(
+            &tokenizer,
+            &request.messages,
+            &request.tools,
+            effort,
+            opts.preserve_thinking.unwrap_or(true),
+        )
+        .unwrap();
+        assert_eq!(rendered.text, fixture.rendered, "prompt {index}");
+        let encoded = tokenizer.encode(&rendered.text, &rendered.plain);
+        assert_eq!(encoded, fixture.ids, "token IDs {index}");
+        let decoded: Vec<_> = encoded
+            .into_iter()
+            .flat_map(|id| tokenizer.bytes(id).unwrap().iter().copied())
+            .collect();
+        assert_eq!(decoded, fixture.decoded, "decoded bytes {index}");
+    }
+}
