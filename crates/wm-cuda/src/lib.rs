@@ -38,6 +38,7 @@ mod sys {
         ) -> c_int;
         pub fn wm_copy_f32(dst: *mut f32, src: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn wm_mtp_top_prob(x: *const f32, n: c_int, out: *mut f32, s: *mut c_void) -> c_int;
+        pub fn wm_expand_streams(h: *mut f32, e: *const f32, rows: c_int, s: *mut c_void) -> c_int;
         pub fn wm_mtp_rms_norm(x: *const f32, w: *const f32, y: *mut f32, n: c_int, rows: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn wm_mtp_bcast_add(r: *mut f32, h2: *const f32, e: *const f32, rows: c_int, s: *mut c_void) -> c_int;
         pub fn wm_mtp_gate_up_q8(ex: *const c_void, blob: usize, ids: *const i32, xq: *const i8, xd: *const f32, a: *mut f32, ff: c_int, k: c_int, rows: c_int, s: *mut c_void) -> c_int;
@@ -468,6 +469,10 @@ impl<T: Copy> PinnedHost<T> {
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: ptr owns len elements of T for the lifetime of self; callers synchronise before reading.
         unsafe { std::slice::from_raw_parts(self.ptr as *const T, self.len) }
+    }
+    /// Host writes; callers make sure no pending device copy reads the buffer.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut T, self.len) }
     }
 }
 impl<T: Copy> Drop for PinnedHost<T> {
@@ -1552,4 +1557,9 @@ pub fn mtp_down_q8(ex: &DeviceBuffer<u8>, blob: usize, ids: &DeviceBuffer<i32>, 
 pub fn mtp_top_prob(x: &DeviceBuffer<f32>, n: usize, out: &mut DeviceBuffer<f32>) -> Result<()> {
     assert!(x.len() >= n && out.len() >= 4);
     ck(unsafe { sys::wm_mtp_top_prob(x.as_ptr(), n as c_int, out.as_mut_ptr(), cur_stream()) })
+}
+/// E084: h [rows][4][2048] = e [rows][2048] copied into every hyper-connection stream.
+pub fn expand_streams(h: &mut DeviceBuffer<f32>, e: &DeviceBuffer<f32>, rows: usize) -> Result<()> {
+    assert!(rows >= 1 && h.len() >= rows * 8192 && e.len() >= rows * 2048);
+    ck(unsafe { sys::wm_expand_streams(h.as_mut_ptr(), e.as_ptr(), rows as c_int, cur_stream()) })
 }

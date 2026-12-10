@@ -16,6 +16,9 @@ pub(crate) struct WinState {
     ar: cu::Allreduce2,
     /// The pending (not yet accepted) window: start position, PLE history length, rows.
     pending: Option<(usize, usize, usize)>,
+    /// E084: double-buffered pinned staging (token embeddings | PLE rows, positions) and per-card "copies done" events
+    stage: [(cu::PinnedHost<f32>, cu::PinnedHost<i32>, [cu::Event; 2], bool); 2],
+    next_stage: usize,
 }
 
 /// Card 0's residual rows [t][8192] of the last window (the MTP drafter's input, E078).
@@ -40,7 +43,20 @@ impl<'a> TpEngine<'a> {
                     }
                 }
             }
-            st.win = Some(WinState { sc, ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)?, pending: None });
+            let mut stage = vec![];
+            for _ in 0..2 {
+                let mut ev = vec![];
+                for c in 0..2 {
+                    cu::set_device(self.devs[c]).map_err(e)?;
+                    ev.push(cu::Event::new().map_err(e)?);
+                }
+                let e1 = ev.pop().unwrap();
+                let e0 = ev.pop().unwrap();
+                stage.push((cu::PinnedHost::new(2 * WMAX * D).map_err(e)?, cu::PinnedHost::new(WMAX).map_err(e)?, [e0, e1], false));
+            }
+            let s1 = stage.pop().unwrap();
+            let s0 = stage.pop().unwrap();
+            st.win = Some(WinState { sc, ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)?, pending: None, stage: [s0, s1], next_stage: 0 });
         }
         Ok(())
     }
@@ -52,6 +68,54 @@ impl<'a> TpEngine<'a> {
         assert!(st.pos + t <= cu::ATTN_MAX_CTX, "context limit {} (no QSA indexer yet)", cu::ATTN_MAX_CTX);
         assert!(st.win.as_ref().unwrap().pending.is_none(), "accept the previous window first");
         st.win.as_mut().unwrap().pending = Some((st.pos, st.ple.n_tokens(), t));
+        if std::env::var("WM_WIN_STAGE").as_deref() == Ok("0") {
+            return self.prepare_window_sync(st, tokens);
+        }
+        // E084: rows into a pinned staging buffer (the one not used by the previous window: wait for its copies),
+        // async copies, the 4-stream expansion of the embeddings on the device
+        let w = st.win.as_mut().unwrap();
+        let si = w.next_stage;
+        w.next_stage ^= 1;
+        let (f, p, ev, used) = &mut w.stage[si];
+        if *used {
+            for x in ev.iter() {
+                x.synchronize().map_err(e)?;
+            }
+        }
+        {
+            let fs = f.as_mut_slice();
+            let ps = p.as_mut_slice();
+            for (j, &tok) in tokens.iter().enumerate() {
+                st.ple.push_token(tok);
+                st.ple.pos = st.pos + j;
+                fs[j * D..(j + 1) * D].copy_from_slice(&self.reference.embedding(tok));
+                let pr = &mut fs[(WMAX + j) * D..(WMAX + j + 1) * D];
+                match (0..self.layers.len()).find_map(|li| wm_ref::ple_embedding(&self.reference, li, &st.ple)) {
+                    Some(em) => {
+                        pr[..em.len()].copy_from_slice(&em);
+                        pr[em.len()..].fill(0.0);
+                    }
+                    None => pr.fill(0.0),
+                }
+                ps[j] = (st.pos + j) as i32;
+            }
+        }
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            let sc = &mut w.sc[c];
+            cu::copy_h2d_async(&mut sc.x, f, 0, t * D).map_err(e)?;
+            cu::copy_h2d_async(&mut sc.emb, f, WMAX * D, t * D).map_err(e)?;
+            cu::copy_h2d_async(&mut sc.pos, p, 0, t).map_err(e)?;
+            ev[c].record().map_err(e)?;
+            cu::expand_streams(&mut sc.h, &sc.x, t).map_err(e)?;
+        }
+        *used = true;
+        Ok(())
+    }
+
+    /// The pre-E084 host side (`WM_WIN_STAGE=0`): synchronous uploads of the 4-stream rows.
+    fn prepare_window_sync(&self, st: &mut TpState, tokens: &[u32]) -> R<()> {
+        let t = tokens.len();
         let (mut hv, mut ev, mut pv) = (Vec::with_capacity(t * H), vec![0f32; t * D], vec![]);
         for (j, &tok) in tokens.iter().enumerate() {
             st.ple.push_token(tok);

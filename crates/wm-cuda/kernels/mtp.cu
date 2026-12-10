@@ -132,6 +132,11 @@ __global__ void __launch_bounds__(1024) top_prob_k(const float* __restrict__ x, 
         if (threadIdx.x == 0) out[3] = 1.f / s;
     }
 }
+// E084: h [rows][4][2048] = e [rows][2048] in every stream (token embedding into the residual streams)
+__global__ void expand_streams_k(float* __restrict__ h, const float* __restrict__ e) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (i < 8192) h[(size_t) row * 8192 + i] = e[(size_t) row * 2048 + (i & 2047)];
+}
 }  // namespace
 
 extern "C" int wm_mtp_rms_norm(const float* x, const float* w, float* y, int n, int rows, float eps, void* s) {
@@ -153,5 +158,9 @@ extern "C" int wm_mtp_down_q8(const void* ex, size_t blob, const int* ids, const
 }
 extern "C" int wm_mtp_top_prob(const float* x, int n, float* out, void* s) {
     top_prob_k<<<1, 1024, 0, (cudaStream_t) s>>>(x, n, out);
+    return (int) cudaGetLastError();
+}
+extern "C" int wm_expand_streams(float* h, const float* e, int rows, void* s) {
+    expand_streams_k<<<dim3(32, rows), 256, 0, (cudaStream_t) s>>>(h, e);
     return (int) cudaGetLastError();
 }
