@@ -7,7 +7,8 @@
 //! bit-identical to T serial `forward` calls (tested), and the state it leaves is the serial state.
 use super::*;
 
-pub(crate) const WMAX: usize = 4;
+/// Rows per window: verify windows use T <= 4, prefill windows up to 8 (E067).
+pub(crate) const WMAX: usize = 8;
 
 /// Window scratch and exchange (room for WMAX rows), created on first use.
 pub(crate) struct WinState {
@@ -78,12 +79,22 @@ impl<'a> TpEngine<'a> {
         Ok(rows)
     }
 
+    /// E066: prefill `tokens` (1..=4) as one window without the head: state and position advance exactly as that
+    /// many `advance` calls would (window rows are bitwise equal to serial, E056).
+    pub fn prefill_window(&self, st: &mut TpState, tokens: &[u32]) -> R<()> {
+        let t = tokens.len();
+        self.win_state(st)?;
+        self.prepare_window(st, tokens)?;
+        self.window_body(st, t, false)?;
+        self.window_accept(st, t)
+    }
+
     /// `forward_window` leaving the window pending (`window_accept` decides how many rows stay).
     pub fn forward_window_pending(&self, st: &mut TpState, tokens: &[u32]) -> R<Vec<Vec<f32>>> {
         let t = tokens.len();
         self.win_state(st)?;
         self.prepare_window(st, tokens)?;
-        self.window_body(st, t)?;
+        self.window_body(st, t, true)?;
         let w = st.win.as_mut().unwrap();
         let mut rows = vec![vec![]; t];
         for c in 0..2 {
@@ -124,7 +135,7 @@ impl<'a> TpEngine<'a> {
         let t = tokens.len();
         self.win_state(st)?;
         self.prepare_window(st, tokens)?;
-        self.window_body(st, t)?;
+        self.window_body(st, t, true)?;
         let w = st.win.as_mut().unwrap();
         let mut am = vec![];
         for c in 0..2 {
@@ -141,7 +152,7 @@ impl<'a> TpEngine<'a> {
             .collect())
     }
 
-    fn window_body(&self, st: &mut TpState, t: usize) -> R<()> {
+    fn window_body(&self, st: &mut TpState, t: usize, head: bool) -> R<()> {
         let k = self.reference.n_used();
         let ne = self.reference.n_expert();
         for (li, pair) in self.layers.iter().enumerate() {
@@ -183,6 +194,9 @@ impl<'a> TpEngine<'a> {
                     cu::hc_inject(&mut sc.h.slice_mut(j * H, H), &sc.y.slice(j * D, D), &sc.hc.inj.slice(j * 4, 4)).map_err(e)?;
                 }
             }
+        }
+        if !head {
+            return Ok(());
         }
         let w = st.win.as_mut().unwrap();
         for c in 0..2 {

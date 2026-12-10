@@ -417,12 +417,12 @@ extern "C" int wm_moe_gate_up_route_q6k_p(const void* gate, const void* up, cons
 
 // E059: T-row (verify window) variants; ids / w with row stride 8 = k.
 extern "C" int wm_moe_gate_up_q6k_pt(const void* gate, const void* up, const int* ids, const float* x, float* a, int ff, int dim, int k, int t, void* s) {
-    if (dim != 2048 || k != 8 || t < 1 || t > 4) return 1;
+    if (dim != 2048 || k != 8 || t < 1 || t > 8) return 1;
     moe_gate_up_pt_k<8><<<dim3(t * k, (ff + 7) / 8), 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, ids, x, a, ff, k);
     return (int) cudaGetLastError();
 }
 extern "C" int wm_moe_down_q6k_pt(const void* down, const int* ids, const float* w, const float* a, float* y, int ff, int dim, int k, int t, void* s) {
-    if (k != 8 || t < 1 || t > 4) return 1;
+    if (k != 8 || t < 1 || t > 8) return 1;
     if (ff == 256)
         moe_down_pt_k<1, 8><<<dim3(t, (dim + 7) / 8), 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
     else if (ff == 512)

@@ -205,6 +205,10 @@ extern "C" int wm_hc_gr_a(const float* h, const float* norm_w, const void* w_dow
         case 2: planes ? gr_a<2, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps) : gr_a<2><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
         case 3: planes ? gr_a<3, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps) : gr_a<3><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
         case 4: planes ? gr_a<4, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps) : gr_a<4><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
+        case 5: planes ? gr_a<5, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps) : gr_a<5><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
+        case 6: planes ? gr_a<6, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps) : gr_a<6><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
+        case 7: planes ? gr_a<7, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps) : gr_a<7><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
+        case 8: planes ? gr_a<8, true><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps) : gr_a<8><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
         default: return 1;
     }
     return (int) cudaGetLastError();
@@ -219,6 +223,10 @@ extern "C" int wm_hc_gr_b(const float* h, const float* norm_w, const float* rstd
         case 2: planes ? gr_b<2, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x) : gr_b<2><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
         case 3: planes ? gr_b<3, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x) : gr_b<3><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
         case 4: planes ? gr_b<4, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x) : gr_b<4><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
+        case 5: planes ? gr_b<5, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x) : gr_b<5><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
+        case 6: planes ? gr_b<6, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x) : gr_b<6><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
+        case 7: planes ? gr_b<7, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x) : gr_b<7><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
+        case 8: planes ? gr_b<8, true><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x) : gr_b<8><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
         default: return 1;
     }
     return (int) cudaGetLastError();

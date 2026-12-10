@@ -1070,7 +1070,7 @@ impl Q8Planes {
 
     /// T = 1..4 rows at once: xq [t][k], xd [t][k/32], y [t][rows]; each row bit-identical to `matvec`.
     pub fn matvec_t(&self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
-        assert!((1..=4).contains(&t) && k % 32 == 0 && self.0.len() == rows * (k / 32) * 34);
+        assert!((1..=8).contains(&t) && k % 32 == 0 && self.0.len() == rows * (k / 32) * 34);
         assert!(xq.len() >= t * k && xd.len() >= t * k / 32 && y.len() >= t * rows);
         ck(unsafe {
             sys::wm_q8_planes_matvec_t(self.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream())
@@ -1096,7 +1096,7 @@ impl Q8Planes {
     }
 }
 
-/// Scratch for the hyper-connection GatedResidual (Qwen4: D 2048, HC 4, R 256), T <= 4 tokens.
+/// Scratch for the hyper-connection GatedResidual (Qwen4: D 2048, HC 4, R 256), T <= 8 tokens.
 pub struct HcScratch {
     /// Split-K partials: pre [4][t][256], inj_p [4][t][4].
     pub pre: DeviceBuffer<f32>,
@@ -1107,10 +1107,11 @@ pub struct HcScratch {
 impl HcScratch {
     pub fn new() -> Result<Self> {
         Ok(HcScratch {
-            pre: DeviceBuffer::new(4 * 4 * 256)?,
-            inj_p: DeviceBuffer::new(4 * 16)?,
-            inj: DeviceBuffer::new(16)?,
-            rstd: DeviceBuffer::new(16)?,
+            // E067: room for T <= 8 (prefill windows)
+            pre: DeviceBuffer::new(4 * 8 * 256)?,
+            inj_p: DeviceBuffer::new(4 * 32)?,
+            inj: DeviceBuffer::new(32)?,
+            rstd: DeviceBuffer::new(32)?,
         })
     }
 }
@@ -1158,7 +1159,7 @@ pub fn hc_gated_residual_p(
     planes: bool,
 ) -> Result<()> {
     assert!(
-        (1..=4).contains(&t) && h.len() >= t * 8192 && norm_w.len() >= 8192 && x.len() >= t * 2048
+        (1..=8).contains(&t) && h.len() >= t * 8192 && norm_w.len() >= 8192 && x.len() >= t * 2048
     );
     assert!(w_down.len() >= 256 * 8192 / 32 * 34 && w_up.len() >= 8192 * 256 / 32 * 34);
     let wi = w_inj
@@ -1388,7 +1389,7 @@ pub fn f32_matvec_v(w: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, y: &mut Device
 }
 /// E059: f32 matvec over t rows (x [t][k], y [t][rows]); per row bit-identical to `f32_matvec`.
 pub fn f32_matvec_t(w: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
-    assert!(w.len() >= rows * k && x.len() >= t * k && y.len() >= t * rows && (1..=4).contains(&t));
+    assert!(w.len() >= rows * k && x.len() >= t * k && y.len() >= t * rows && (1..=8).contains(&t));
     ck(unsafe { sys::wm_f32_matvec_t(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream()) })
 }
 /// y += sigmoid(gl[off]) * x (the shared-expert gate logit stored inside another vector, e.g. the router output).

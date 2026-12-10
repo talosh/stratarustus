@@ -498,7 +498,18 @@ fn generate(args: &[String]) -> Result<(), String> {
     // E050: greedy choice on the device (WM_GPU_ARGMAX=1): no logits download, no host scan
     let dev_greedy = std::env::var("WM_GPU_ARGMAX").as_deref() != Ok("0") && logits_out.is_none();
     let mut dev_next: u32 = 0;
+    // E066 (default; WM_WIN_PREFILL=0 reverts): all prompt tokens but the last as verify-style windows (H2), bitwise
+    let win_prefill = skip_head && std::env::var("WM_WIN_PREFILL").as_deref() != Ok("0") && prompt.len() > 1;
+    if win_prefill {
+        let tt = std::time::Instant::now();
+        en.prefill(&mut st, &prompt[..prompt.len() - 1])?;
+        let per = tt.elapsed().as_secs_f64() * 1e3 / (prompt.len() - 1) as f64;
+        prompt_ms.extend(std::iter::repeat_n(per, prompt.len() - 1));
+    }
     for (i, &t) in prompt.iter().enumerate() {
+        if win_prefill && i + 1 < prompt.len() {
+            continue;
+        }
         let tt = std::time::Instant::now();
         if skip_head && i + 1 < prompt.len() {
             en.advance(&mut st, t)?;
@@ -598,7 +609,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     if let Some(p) = &timings_out {
         let j = serde_json::json!({
             "engine": en.describe(), "prompt_tokens": prompt.len(), "max_new": max_new,
-            "prompt_forward_ms": prompt_ms, "ttft_ms": ttft_ms, "prompt_skip_head": skip_head,
+            "prompt_forward_ms": prompt_ms, "ttft_ms": ttft_ms, "prompt_skip_head": skip_head, "win_prefill": win_prefill,
             "decode_forward_ms": ms, "argmax_ms": argmax_ms, "enqueue_ms": enq,
             "decode_wall_s": decode_seconds, "ids": out,
         });
@@ -662,7 +673,7 @@ fn window_test(args: &[String]) -> Result<(), String> {
     for &t in &seq {
         serial.push(en.forward(&mut c, t)?.logits);
     }
-    let sizes = [1usize, 2, 3, 4, 4, 3, 2, 1];
+    let sizes = [1usize, 2, 3, 4, 8, 5, 7, 6, 4, 3, 2, 1]; // E067: up to 8 rows (prefill windows)
     let (mut i, mut si, mut rows, mut equal, mut greedy_ok) = (0usize, 0usize, 0usize, 0usize, 0usize);
     while i < seq.len() {
         let t = sizes[si % sizes.len()].min(seq.len() - i);
@@ -738,7 +749,7 @@ fn window_test(args: &[String]) -> Result<(), String> {
         return Err("rollback changed the state".into());
     }
     // timing: windows of T vs T serial forwards, continuing from the current state
-    for t in 1..=4usize {
+    for t in 1..=8usize {
         let toks: Vec<u32> = seq[..t].to_vec();
         let mut ws = vec![];
         let mut ss = vec![];

@@ -113,6 +113,10 @@ int wm_f32_matvec_t(const float* w, const float* x, float* y, int rows, int k, i
         case 2: f32_matvec_t_k<2><<<g, b, 0, s>>>(w, x, y, rows, k); break;
         case 3: f32_matvec_t_k<3><<<g, b, 0, s>>>(w, x, y, rows, k); break;
         case 4: f32_matvec_t_k<4><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 5: f32_matvec_t_k<5><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 6: f32_matvec_t_k<6><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 7: f32_matvec_t_k<7><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 8: f32_matvec_t_k<8><<<g, b, 0, s>>>(w, x, y, rows, k); break;
         default: return 1;
     }
     return (int) cudaGetLastError();

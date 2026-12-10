@@ -810,6 +810,26 @@ impl<'a> AnyEngine<'a> {
             _ => Err("verify windows need --tp".into()),
         }
     }
+    /// E066: feed `tokens` without logits; H2 runs them as windows of up to `WM_PREFILL_T` (default 8) rows, bitwise
+    /// equal to `advance` per token.
+    pub fn prefill(&self, st: &mut AnyState, tokens: &[u32]) -> R<()> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => {
+                // E067: window rows for prefill (1..=8; default 8)
+                let w = std::env::var("WM_PREFILL_T").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize).clamp(1, 8);
+                for c in tokens.chunks(w) {
+                    en.prefill_window(s, c)?;
+                }
+                Ok(())
+            }
+            (en, st) => {
+                for &t in tokens {
+                    en.advance(st, t)?;
+                }
+                Ok(())
+            }
+        }
+    }
     pub fn advance(&self, st: &mut AnyState, token: u32) -> R<()> {
         match (self, st) {
             (AnyEngine::Layers(en), AnyState::Layers(s)) => en.forward(s, token).map(|_| ()),

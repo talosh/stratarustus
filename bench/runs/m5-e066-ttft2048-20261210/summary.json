@@ -1,0 +1,49 @@
+{
+  "ids": {
+    "base": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+    "winpf": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
+  },
+  "arms": {
+    "base": {
+      "median_ms": NaN,
+      "p90_ms": NaN,
+      "first_forward_ms": 31.658963,
+      "first_decode_ms": NaN,
+      "emitted_tps": NaN,
+      "ttft_ms": 26754.255354,
+      "prompt_ms": 26753.888739,
+      "argmax_ms": NaN
+    },
+    "winpf": {
+      "median_ms": NaN,
+      "p90_ms": NaN,
+      "first_forward_ms": 7.33422263654128,
+      "first_decode_ms": NaN,
+      "emitted_tps": NaN,
+      "ttft_ms": 15058.3377855,
+      "prompt_ms": 15058.3089205,
+      "argmax_ms": NaN
+    }
+  },
+  "winpf_minus_base": {
+    "median_ms_pairs": [
+      NaN,
+      NaN,
+      NaN,
+      NaN
+    ],
+    "emitted_tps_pairs": [
+      NaN,
+      NaN,
+      NaN,
+      NaN
+    ],
+    "ttft_ms_pairs": [
+      -11698.378747,
+      -11697.789685000002,
+      -11694.183969000002,
+      -11690.95903
+    ],
+    "all_pairs_faster": false
+  }
+}
