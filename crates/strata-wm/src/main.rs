@@ -543,7 +543,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     if en.has_mtp() && prompt.len() > 1 && !win_prefill {
         return Err("the MTP drafter needs window prefill (WM_WIN_PREFILL=1, WM_PROMPT_SKIP_HEAD=1)".into());
     }
-    let mtp_depth: usize = std::env::var("WM_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 7);
+    let mtp_depth: usize = std::env::var("WM_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, 7);
     let mut spec_stats = (0usize, 0usize, 0usize); // windows, rows, accepted drafts
     if spec && max_new > 0 {
         let nmin: usize = std::env::var("WM_SPEC_NGRAM").ok().and_then(|v| v.parse().ok()).unwrap_or(2);

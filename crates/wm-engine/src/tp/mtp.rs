@@ -17,9 +17,8 @@ pub(crate) struct Mtp {
     attn_gr: Gr,
     mlp_gr: Gr,
     mix_gr: Gr,
-    q: DevMat,
-    k: DevMat,
-    v: DevMat,
+    /// q (16 x (q 256 | gate 256)) | k (2 x 256) | v (2 x 256) rows in one matrix (E079)
+    qkv: DevMat,
     o: DevMat,
     q_norm: DeviceBuffer<f32>,
     k_norm: DeviceBuffer<f32>,
@@ -46,7 +45,10 @@ pub(crate) struct MtpState {
     h2: DeviceBuffer<f32>,
     en: DeviceBuffer<f32>,
     e2: DeviceBuffer<f32>,
+    qkv: DeviceBuffer<f32>,
     qx8: Qx,
+    /// the row of `sc.h` holding the last step's residual (chained drafts start from it)
+    last: usize,
 }
 
 /// Where a step's input residual comes from.
@@ -118,12 +120,22 @@ impl Mtp {
             }
         }
         let head = DevMat::shard(files, "output.weight", Some(&ranges), None)?;
-        let m = Mtp {
+        let mut m = Mtp {
             fc_emb: dm("fc_embedding.weight")?,
             fc_hidden: dm("fc_hidden.weight")?,
-            q: dm("self_attn.q_proj.weight")?,
-            k: dm("self_attn.k_proj.weight")?,
-            v: dm("self_attn.v_proj.weight")?,
+            qkv: {
+                let mut b = vec![];
+                let mut rows = 0;
+                for n in ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"] {
+                    let (ty, r, c, bb) = w.tensor(n)?;
+                    if ty != dequant::Q8_0 || c != D {
+                        return Err(format!("mtp: {n}: expected Q8_0 [{D}] rows"));
+                    }
+                    b.extend_from_slice(bb);
+                    rows += r;
+                }
+                if planes { DevMat::Q8Planes(cu::Q8Planes::from_gguf(&b).map_err(e)?, rows, D) } else { DevMat::from_raw(&b, dequant::Q8_0, rows, D)? }
+            },
             o: dm("self_attn.o_proj.weight")?,
             router: dm("mlp.gate.weight")?,
             sh_inp: dm("mlp.shared_expert_gate.weight")?,
@@ -146,6 +158,7 @@ impl Mtp {
             head,
             dvocab,
         };
+        m.bytes += m.qkv.bytes();
         if m.ff > 512 || m.n_used > 8 || m.router.rows() != m.n_exp {
             return Err(format!("mtp: unsupported shape ff {} k {} router rows {}", m.ff, m.n_used, m.router.rows()));
         }
@@ -158,103 +171,135 @@ impl MtpState {
     pub(crate) fn new(m: &Mtp) -> R<Self> {
         let nb = |n: usize| DeviceBuffer::<f32>::new(n).map_err(e);
         Ok(MtpState {
-            sc: Scratch::new(m.n_exp, 8 * m.ff, [1, 1, 1], Some(m.head.rows()))?,
+            sc: Scratch::new_rows(m.n_exp, 8 * m.ff, [1, 1, 1], Some(m.head.rows()), ROWS)?,
             kv: cu::AttnDevState::new().map_err(e)?,
-            hin: nb(H)?,
-            hn: nb(H)?,
-            h2: nb(H)?,
-            en: nb(D)?,
-            e2: nb(D)?,
-            qx8: Qx::new(H)?,
+            hin: nb(ROWS * H)?,
+            hn: nb(ROWS * H)?,
+            h2: nb(ROWS * H)?,
+            en: nb(ROWS * D)?,
+            e2: nb(ROWS * D)?,
+            qkv: nb(ROWS * m.qkv.rows())?,
+            qx8: Qx::new(8 * D)?,
+            last: 0,
         })
     }
 }
+
+/// Most token rows per drafter pass (the T-row kernels' limit).
+const ROWS: usize = 8;
 
 impl<'a> TpEngine<'a> {
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()
     }
 
-    /// One drafter step at cache index `pos` from the residual at `src` and the next token `token`; `head`: return
-    /// the draft for x_{pos+2}. Ends with a stream sync (the next host uploads may reuse the inputs).
-    pub(crate) fn mtp_step(&self, st: &mut TpState, src: Src, token: u32, pos: usize, head: bool) -> R<Option<u32>> {
+    /// E079: drafter steps for token rows j = 0..t at cache indices pos0 + j in one pass (rows are independent
+    /// except for causal attention among them, as in verify windows). Row j reads the residual of `src` row j
+    /// and the next token `tokens[j]`. `head`: return the draft from the last row. Ends with a stream sync (the
+    /// next host uploads reuse the inputs).
+    pub(crate) fn mtp_rows(&self, st: &mut TpState, src: Src, tokens: &[u32], pos0: usize, head: bool) -> R<Option<u32>> {
         let m = self.mtp.as_ref().ok_or("no MTP drafter (WM_MTP)")?;
-        assert!(pos < cu::ATTN_MAX_CTX);
+        let t = tokens.len();
+        assert!((1..=ROWS).contains(&t) && pos0 + t <= cu::ATTN_MAX_CTX);
         cu::set_device(self.devs[0]).map_err(e)?;
         let TpState { sc, win, mtp, .. } = st;
         let ms = mtp.as_mut().ok_or("no MTP state")?;
         match src {
             Src::Single => cu::copy_f32(&mut ms.hin, &sc[0].h, H),
-            Src::Win(i) => cu::copy_f32(&mut ms.hin, &window::win_h(win.as_ref().ok_or("no window")?).slice(i * H, H), H),
-            Src::Chain => cu::copy_f32(&mut ms.hin, &ms.sc.h, H),
+            Src::Win(i) => cu::copy_f32(&mut ms.hin, &window::win_h(win.as_ref().ok_or("no window")?).slice(i * H, t * H), t * H),
+            Src::Chain => cu::copy_f32(&mut ms.hin, &ms.sc.h.slice(ms.last * H, H), H),
         }
         .map_err(e)?;
+        assert!(t == 1 || matches!(src, Src::Win(_)));
         let s = &mut ms.sc;
-        // inputs: fc_hidden(rms(h) * w_h) per stream + fc_emb(rms(emb) * w_e)
-        cu::mtp_rms_norm(&ms.hin, &m.w_hn, &mut ms.hn, H, EPS).map_err(e)?;
-        ms.qx8.set(&ms.hn, H)?;
-        m.fc_hidden.mvq_t(&ms.hn, &ms.qx8, &mut ms.h2, 4)?;
-        s.emb.copy_from(&self.reference.embedding(token)).map_err(e)?;
-        s.pos.copy_from(&[pos as i32]).map_err(e)?;
-        cu::mtp_rms_norm(&s.emb, &m.w_en, &mut ms.en, D, EPS).map_err(e)?;
-        s.qx.set(&ms.en, D)?;
-        m.fc_emb.mvq(&ms.en, &s.qx, &mut ms.e2)?;
-        cu::mtp_bcast_add(&mut s.h, &ms.h2, &ms.e2).map_err(e)?;
+        let (k, ff, ne) = (m.n_used, m.ff, m.n_exp);
+        // inputs: fc_hidden(rms(h) * w_h) per stream (4t rows, 8 per launch) + fc_emb(rms(emb) * w_e)
+        cu::mtp_rms_norm(&ms.hin, &m.w_hn, &mut ms.hn, H, t, EPS).map_err(e)?;
+        for c0 in (0..4 * t).step_by(8) {
+            let n = (4 * t - c0).min(8);
+            ms.qx8.set(&ms.hn.slice(c0 * D, n * D), n * D)?;
+            m.fc_hidden.mvq_t(&ms.hn.slice(c0 * D, n * D), &ms.qx8, &mut ms.h2.slice_mut(c0 * D, n * D), n)?;
+        }
+        let mut ev = Vec::with_capacity(t * D);
+        for &tk in tokens {
+            ev.extend_from_slice(&self.reference.embedding(tk));
+        }
+        s.emb.copy_from(&ev).map_err(e)?;
+        s.pos.copy_from(&(0..t).map(|j| (pos0 + j) as i32).collect::<Vec<_>>()).map_err(e)?;
+        cu::mtp_rms_norm(&s.emb, &m.w_en, &mut ms.en, D, t, EPS).map_err(e)?;
+        s.qx.set(&ms.en, t * D)?;
+        m.fc_emb.mvq_t(&ms.en, &s.qx, &mut ms.e2, t)?;
+        cu::mtp_bcast_add(&mut s.h, &ms.h2, &ms.e2, t).map_err(e)?;
         // attention block (own KV cache, 16 q / 2 kv heads)
         let g = &m.attn_gr;
-        cu::hc_gated_residual_p(&s.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut s.hc, &mut s.x, 1, EPS, g.planes).map_err(e)?;
-        s.qx.set(&s.x, D)?;
-        m.q.mvq(&s.x, &s.qx, &mut s.big)?;
-        m.k.mvq(&s.x, &s.qx, &mut s.k)?;
-        m.v.mvq(&s.x, &s.qx, &mut s.v)?;
-        cu::attn_decode_at(&s.big, &s.k, &s.v, &m.q_norm, &m.k_norm, &mut ms.kv, &mut s.mid, &s.pos, self.rope_dims, self.rope_base, EPS).map_err(e)?;
-        s.qx.set(&s.mid, m.o.k())?;
-        m.o.mvq(&s.mid, &s.qx, &mut s.o)?;
-        cu::hc_inject(&mut s.h, &s.o, &s.hc.inj).map_err(e)?;
+        cu::hc_gated_residual_p(&s.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut s.hc, &mut s.x, t, EPS, g.planes).map_err(e)?;
+        s.qx.set(&s.x, t * D)?;
+        let qr = m.qkv.rows();
+        m.qkv.mvq_t(&s.x, &s.qx, &mut ms.qkv, t)?;
+        cu::attn_decode_rows(&ms.qkv, 8192, 8704, qr, &m.q_norm, &m.k_norm, &mut ms.kv, &mut s.mid, 4096, &s.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+        s.qx.set(&s.mid, t * 4096)?;
+        m.o.mvq_t(&s.mid, &s.qx, &mut s.o, t)?;
+        for j in 0..t {
+            cu::hc_inject(&mut s.h.slice_mut(j * H, H), &s.o.slice(j * D, D), &s.hc.inj.slice(j * 4, 4)).map_err(e)?;
+        }
         // MoE block: top-k of the routed Q8_0 experts + the sigmoid-gated shared expert
         let g = &m.mlp_gr;
-        cu::hc_gated_residual_p(&s.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut s.hc, &mut s.x, 1, EPS, g.planes).map_err(e)?;
-        m.router.mv(&s.x, &mut s.logits_r)?;
-        cu::moe_route(&s.logits_r, m.n_exp, m.n_used, &mut s.ids, &mut s.wts).map_err(e)?;
-        s.qx.set(&s.x, D)?;
-        cu::mtp_gate_up_q8(&m.experts, m.blob, &s.ids, &s.qx.q, &s.qx.d, &mut s.act, m.ff, m.n_used).map_err(e)?;
-        cu::mtp_down_q8(&m.experts, m.blob, &s.ids, &s.wts, &s.act, &mut s.y, m.ff, m.n_used).map_err(e)?;
-        m.sh_inp.mv(&s.x, &mut s.gl)?;
-        m.sh_gate.mvq(&s.x, &s.qx, &mut s.g)?;
-        m.sh_up.mvq(&s.x, &s.qx, &mut s.u)?;
+        cu::hc_gated_residual_p(&s.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut s.hc, &mut s.x, t, EPS, g.planes).map_err(e)?;
+        s.qx.set(&s.x, t * D)?;
+        m.router.mvq_t(&s.x, &s.qx, &mut s.logits_r, t)?;
+        for j in 0..t {
+            cu::moe_route(&s.logits_r.slice(j * ne, ne), ne, k, &mut s.ids.slice_mut(j * 8, k), &mut s.wts.slice_mut(j * 8, k)).map_err(e)?;
+        }
+        cu::mtp_gate_up_q8(&m.experts, m.blob, &s.ids, &s.qx.q, &s.qx.d, &mut s.act, ff, k, t).map_err(e)?;
+        cu::mtp_down_q8(&m.experts, m.blob, &s.ids, &s.wts, &s.act, &mut s.y, ff, k, t).map_err(e)?;
+        m.sh_inp.mvq_t(&s.x, &s.qx, &mut s.gl, t)?;
+        m.sh_gate.mvq_t(&s.x, &s.qx, &mut s.g, t)?;
+        m.sh_up.mvq_t(&s.x, &s.qx, &mut s.u, t)?;
         let sff = m.sh_gate.rows();
-        cu::swiglu(&s.g, &s.u, &mut s.a, sff).map_err(e)?;
-        s.qx.set(&s.a, sff)?;
-        m.sh_down.mvq(&s.a, &s.qx, &mut s.o)?;
-        cu::gated_add(&mut s.y, &s.o, &s.gl, D).map_err(e)?;
-        cu::hc_inject(&mut s.h, &s.y, &s.hc.inj).map_err(e)?;
-        let mut draft = None;
+        cu::swiglu(&s.g, &s.u, &mut s.a, t * sff).map_err(e)?;
+        s.qx.set(&s.a, t * sff)?;
+        m.sh_down.mvq_t(&s.a, &s.qx, &mut s.o, t)?;
+        for j in 0..t {
+            cu::gated_add(&mut s.y.slice_mut(j * D, D), &s.o.slice(j * D, D), &s.gl.slice(j, 1), D).map_err(e)?;
+            cu::hc_inject(&mut s.h.slice_mut(j * H, H), &s.y.slice(j * D, D), &s.hc.inj.slice(j * 4, 4)).map_err(e)?;
+        }
+        ms.last = t - 1;
         if head {
             let g = &m.mix_gr;
-            cu::hc_gated_residual_p(&s.h, &g.norm, &g.down, &g.up, None, &mut s.hc, &mut s.x, 1, EPS, g.planes).map_err(e)?;
+            cu::hc_gated_residual_p(&s.h.slice((t - 1) * H, H), &g.norm, &g.down, &g.up, None, &mut s.hc, &mut s.x, 1, EPS, g.planes).map_err(e)?;
             s.qx.set(&s.x, D)?;
             let lg = s.logits.as_mut().unwrap();
             m.head.mvq(&s.x, &s.qx, lg)?;
             cu::argmax_shard(lg, m.head.rows(), &mut s.am).map_err(e)?;
         }
         cu::stream_synchronize().map_err(e)?;
-        if head {
-            let v = s.am.to_vec().map_err(e)?;
-            draft = Some(m.dvocab[cu::argmax_combine(&[([v[0], v[1], v[2]], 0)])]);
+        if !head {
+            return Ok(None);
         }
-        Ok(draft)
+        let v = s.am.to_vec().map_err(e)?;
+        Ok(Some(m.dvocab[cu::argmax_combine(&[([v[0], v[1], v[2]], 0)])]))
+    }
+
+    /// Rows 0..t of the last window, next tokens `next[j]`, cache indices pos0 + j; one pass, or one per row
+    /// with `WM_MTP_ROWS=0` (E079 revert).
+    fn mtp_window_rows(&self, st: &mut TpState, next: &[u32], pos0: usize, head: bool) -> R<Option<u32>> {
+        let t = next.len();
+        if std::env::var("WM_MTP_ROWS").as_deref() == Ok("0") {
+            let mut d = None;
+            for j in 0..t {
+                d = self.mtp_rows(st, Src::Win(j), &next[j..j + 1], pos0 + j, head && j + 1 == t)?;
+            }
+            return Ok(d);
+        }
+        self.mtp_rows(st, Src::Win(0), next, pos0, head)
     }
 
     /// After `prefill_window` of `tokens` (rows at st.pos - t ..): the drafter's cache entries for those rows;
     /// `next` = the token after the last row.
     pub fn mtp_prefill_rows(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
         let t = tokens.len();
-        let pos0 = st.pos - t;
-        for i in 0..t {
-            let nt = if i + 1 < t { tokens[i + 1] } else { next };
-            self.mtp_step(st, Src::Win(i), nt, pos0 + i, false)?;
-        }
-        Ok(())
+        let nt: Vec<u32> = (0..t).map(|i| if i + 1 < t { tokens[i + 1] } else { next }).collect();
+        self.mtp_window_rows(st, &nt, st.pos - t, false).map(|_| ())
     }
 
     /// Drafts for the next window, after the trunk accepted `keep` rows of a window starting with `toks` (or, with
@@ -267,17 +312,14 @@ impl<'a> TpEngine<'a> {
             return Ok(d);
         }
         let first = if keep == 0 {
-            self.mtp_step(st, Src::Single, next, last, true)?
+            self.mtp_rows(st, Src::Single, &[next], last, true)?
         } else {
-            let pos0 = st.pos - keep;
-            for i in 0..keep - 1 {
-                self.mtp_step(st, Src::Win(i), toks[i + 1], pos0 + i, false)?;
-            }
-            self.mtp_step(st, Src::Win(keep - 1), next, last, true)?
+            let nt: Vec<u32> = (0..keep).map(|i| if i + 1 < keep { toks[i + 1] } else { next }).collect();
+            self.mtp_window_rows(st, &nt, st.pos - keep, true)?
         };
         d.push(first.unwrap());
         while d.len() < depth && last + d.len() + 1 < cu::ATTN_MAX_CTX {
-            let p = self.mtp_step(st, Src::Chain, *d.last().unwrap(), last + d.len(), true)?;
+            let p = self.mtp_rows(st, Src::Chain, &[*d.last().unwrap()], last + d.len(), true)?;
             d.push(p.unwrap());
         }
         Ok(d)

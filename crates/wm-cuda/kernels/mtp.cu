@@ -1,4 +1,4 @@
-// E078: kernels for the GPU MTP drafter (wm-engine tp/mtp.rs). The drafter only proposes tokens that exact verify
+// E078 / E079 (token rows): kernels for the GPU MTP drafter (wm-engine tp/mtp.rs). The drafter only proposes tokens that exact verify
 // windows accept or reject, so these favour simplicity over bit-matching anything.
 //   rms_norm   : y = x * rsqrt(mean(x^2) + eps) * w over n values (one CTA)
 //   bcast_add  : R [4][2048] = h2 [4][2048] + e [2048]
@@ -20,6 +20,8 @@ __device__ __forceinline__ float silu_m(float v) { return v / (1.f + __expf(-v))
 
 __global__ void __launch_bounds__(1024) rms_norm_k(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int n, float eps) {
     __shared__ float sh[32];
+    x += (size_t) blockIdx.x * n;   // E079: one CTA per row
+    y += (size_t) blockIdx.x * n;
     float s = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) s += x[i] * x[i];
     s = warp_sum_m(s);
@@ -36,82 +38,102 @@ __global__ void __launch_bounds__(1024) rms_norm_k(const float* __restrict__ x, 
 }
 
 __global__ void bcast_add_k(float* __restrict__ R, const float* __restrict__ h2, const float* __restrict__ e) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < 4 * 2048) R[i] = h2[i] + e[i & 2047];
-}
-
-// one Q8_0 block (unaligned 34-byte layout: 2-byte loads) times 32 int8 activations
-__device__ __forceinline__ float q8_block_dot(const uint8_t* __restrict__ blk, const int8_t* __restrict__ xq, float dx) {
-    const float d = __half2float(__ushort_as_half(__ldg((const unsigned short*) blk)));
-    const unsigned short* q = (const unsigned short*) (blk + 2);
-    const int* x4 = (const int*) xq;
-    int s = 0;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int wv = (int) __ldg(q + 2 * i) | ((int) __ldg(q + 2 * i + 1) << 16);
-        s = __dp4a(wv, x4[i], s);
-    }
-    return d * dx * (float) s;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (i < 4 * 2048) R[(size_t) row * 8192 + i] = h2[(size_t) row * 8192 + i] + e[(size_t) row * 2048 + (i & 2047)];
 }
 
 // grid (ff / 8, k), 256 threads: warp = row r of slot j; lane takes blocks lane, lane + 32 (k = 2048: 64 blocks)
 __global__ void __launch_bounds__(256) gate_up_q8_k(const uint8_t* __restrict__ ex, size_t blob, const int* __restrict__ ids,
                                                     const int8_t* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ a, int ff) {
-    const int j = blockIdx.y, lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int j = blockIdx.y, lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5), row = blockIdx.z;
     if (r >= ff) return;
+    // E079: token row `row`: ids / weights at row * 8, x at row * 2048, a at row * k * ff
+    ids += row * 8;
+    xq += (size_t) row * 2048;
+    xd += row * 64;
+    a += (size_t) row * gridDim.y * ff;
     const size_t rb = 64 * BQ;
     const uint8_t* base = ex + (size_t) ids[j] * blob;
     const uint8_t* g = base + (size_t) r * rb;
     const uint8_t* u = base + (size_t) ff * rb + (size_t) r * rb;
+    // E079: lane = half (16 weights) of block it * 16 + lane / 2: one warp load covers 544 contiguous bytes
+    const int hf = lane & 1;
     float sg = 0.f, su = 0.f;
 #pragma unroll
-    for (int b = lane; b < 64; b += 32) {
-        sg += q8_block_dot(g + b * BQ, xq + b * 32, xd[b]);
-        su += q8_block_dot(u + b * BQ, xq + b * 32, xd[b]);
+    for (int it = 0; it < 4; ++it) {
+        const int b = it * 16 + (lane >> 1);
+        const int* x4 = (const int*) (xq + b * 32 + hf * 16);
+        const float dx = xd[b];
+        const uint8_t* gb = g + b * BQ;
+        const uint8_t* ub = u + b * BQ;
+        const unsigned short* gq = (const unsigned short*) (gb + 2) + hf * 8;
+        const unsigned short* uq = (const unsigned short*) (ub + 2) + hf * 8;
+        int ig = 0, iu = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int xv = x4[i];
+            ig = __dp4a((int) __ldg(gq + 2 * i) | ((int) __ldg(gq + 2 * i + 1) << 16), xv, ig);
+            iu = __dp4a((int) __ldg(uq + 2 * i) | ((int) __ldg(uq + 2 * i + 1) << 16), xv, iu);
+        }
+        sg += __half2float(__ushort_as_half(__ldg((const unsigned short*) gb))) * dx * (float) ig;
+        su += __half2float(__ushort_as_half(__ldg((const unsigned short*) ub))) * dx * (float) iu;
     }
     sg = warp_sum_m(sg);
     su = warp_sum_m(su);
     if (lane == 0) a[(size_t) j * ff + r] = silu_m(sg) * su;
 }
 
-// grid (2048 / 8), 256 threads: warp = output row d; lanes over the (slot, block) pairs of the k experts' down rows
+// grid (2048 / 8, rows), 256 threads: warp = output row d; lane = half (16 weights) of block lane / 2 of the row,
+// looping over the k slots and over blocks 16 apart (E079: coalesced 2-byte weight loads, float4 activations)
 __global__ void __launch_bounds__(256) down_q8_k(const uint8_t* __restrict__ ex, size_t blob, const int* __restrict__ ids, const float* __restrict__ w,
                                                  const float* __restrict__ a, float* __restrict__ y, int ff, int k) {
-    const int lane = threadIdx.x & 31, d = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, d = blockIdx.x * 8 + (threadIdx.x >> 5), row = blockIdx.y;
     if (d >= 2048) return;
-    const int nb = ff / 32;
+    ids += row * 8;
+    w += row * 8;
+    a += (size_t) row * k * ff;
+    y += (size_t) row * 2048;
+    const int nb = ff / 32, hf = lane & 1;
     const size_t rbd = (size_t) nb * BQ, down_off = 2 * (size_t) ff * 64 * BQ;
     float acc = 0.f;
-    for (int jb = lane; jb < k * nb; jb += 32) {
-        const int j = jb / nb, b = jb % nb;
-        const uint8_t* blk = ex + (size_t) ids[j] * blob + down_off + (size_t) d * rbd + (size_t) b * BQ;
-        const float dw = __half2float(__ushort_as_half(__ldg((const unsigned short*) blk)));
-        const int8_t* q = (const int8_t*) (blk + 2);
-        const float* av = a + (size_t) j * ff + b * 32;
-        float s = 0.f;
-#pragma unroll 8
-        for (int i = 0; i < 32; ++i) s += (float) q[i] * av[i];
-        acc += w[j] * dw * s;
+    for (int j = 0; j < k; ++j) {
+        const uint8_t* rowp = ex + (size_t) __ldg(ids + j) * blob + down_off + (size_t) d * rbd;
+        float sj = 0.f;
+        for (int b = lane >> 1; b < nb; b += 16) {
+            const uint8_t* blk = rowp + (size_t) b * BQ;
+            const float dw = __half2float(__ushort_as_half(__ldg((const unsigned short*) blk)));
+            const unsigned short* q = (const unsigned short*) (blk + 2) + hf * 8;
+            const float4* av = (const float4*) (a + (size_t) j * ff + b * 32 + hf * 16);
+            float s = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 x = av[i];
+                const unsigned short q0 = __ldg(q + 2 * i), q1 = __ldg(q + 2 * i + 1);
+                s += (float) (int8_t) (q0 & 0xff) * x.x + (float) (int8_t) (q0 >> 8) * x.y + (float) (int8_t) (q1 & 0xff) * x.z + (float) (int8_t) (q1 >> 8) * x.w;
+            }
+            sj += dw * s;
+        }
+        acc += __ldg(w + j) * sj;
     }
     acc = warp_sum_m(acc);
     if (lane == 0) y[d] = acc;
 }
 }  // namespace
 
-extern "C" int wm_mtp_rms_norm(const float* x, const float* w, float* y, int n, float eps, void* s) {
-    rms_norm_k<<<1, 1024, 0, (cudaStream_t) s>>>(x, w, y, n, eps);
+extern "C" int wm_mtp_rms_norm(const float* x, const float* w, float* y, int n, int rows, float eps, void* s) {
+    rms_norm_k<<<rows, 1024, 0, (cudaStream_t) s>>>(x, w, y, n, eps);
     return (int) cudaGetLastError();
 }
-extern "C" int wm_mtp_bcast_add(float* R, const float* h2, const float* e, void* s) {
-    bcast_add_k<<<32, 256, 0, (cudaStream_t) s>>>(R, h2, e);
+extern "C" int wm_mtp_bcast_add(float* R, const float* h2, const float* e, int rows, void* s) {
+    bcast_add_k<<<dim3(32, rows), 256, 0, (cudaStream_t) s>>>(R, h2, e);
     return (int) cudaGetLastError();
 }
-extern "C" int wm_mtp_gate_up_q8(const void* ex, size_t blob, const int* ids, const int8_t* xq, const float* xd, float* a, int ff, int k, void* s) {
-    gate_up_q8_k<<<dim3((ff + 7) / 8, k), 256, 0, (cudaStream_t) s>>>((const uint8_t*) ex, blob, ids, xq, xd, a, ff);
+extern "C" int wm_mtp_gate_up_q8(const void* ex, size_t blob, const int* ids, const int8_t* xq, const float* xd, float* a, int ff, int k, int rows, void* s) {
+    gate_up_q8_k<<<dim3((ff + 7) / 8, k, rows), 256, 0, (cudaStream_t) s>>>((const uint8_t*) ex, blob, ids, xq, xd, a, ff);
     return (int) cudaGetLastError();
 }
-extern "C" int wm_mtp_down_q8(const void* ex, size_t blob, const int* ids, const float* w, const float* a, float* y, int ff, int k, void* s) {
+extern "C" int wm_mtp_down_q8(const void* ex, size_t blob, const int* ids, const float* w, const float* a, float* y, int ff, int k, int rows, void* s) {
     if (ff % 32) return 1;
-    down_q8_k<<<2048 / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) ex, blob, ids, w, a, y, ff, k);
+    down_q8_k<<<dim3(2048 / 8, rows), 256, 0, (cudaStream_t) s>>>((const uint8_t*) ex, blob, ids, w, a, y, ff, k);
     return (int) cudaGetLastError();
 }
