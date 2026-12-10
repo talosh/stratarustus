@@ -7,6 +7,7 @@
 // two int32 for two DP4A per token; the block's partial is scaled by d_w * d_x[t].
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <cstdlib>
 
 namespace {
 constexpr int QK = 32, BB = 34, WARPS = 4;
@@ -83,6 +84,68 @@ __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* 
         }
     }
 }
+
+// E085: planar T-row matvec with the activations staged in shared memory once per persistent CTA (T >= 2). The
+// T-row kernel above issues T x-loads + T scale loads per 8 weight bytes (load-instruction bound at T = 4: the
+// head takes 1.57 ms at T = 4 vs 1.02 ms at T = 1). Same per-row arithmetic and reduction order: bit-identical.
+template <int T>
+__global__ void __launch_bounds__(256) q8p_t_smem_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                                   float* __restrict__ y, int rows, int k) {
+    extern __shared__ int4 smem4[];
+    int8_t* xs = (int8_t*) smem4;
+    const int nb = k / QK;
+    float* ds = (float*) (xs + (size_t) T * k);
+    const int tid = threadIdx.y * 32 + threadIdx.x, nth = blockDim.x * blockDim.y;
+    for (int i = tid; i < T * k / 16; i += nth) smem4[i] = __ldg((const int4*) xq + i);
+    for (int i = tid; i < T * nb; i += nth) ds[i] = __ldg(xd + i);
+    __syncthreads();
+    const int lane = threadIdx.x, sub = lane & 3;
+    for (int row = blockIdx.x * blockDim.y + threadIdx.y; row < rows; row += gridDim.x * blockDim.y) {
+        float acc[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) acc[t] = 0.f;
+        for (int b = lane >> 2; b < nb; b += 8) {
+            const size_t block = (size_t) row * nb + b;
+            const unsigned short scale = __ldg((const unsigned short*) (w + (size_t) rows * k) + block);
+            const int2 weights = __ldg((const int2*) (w + block * QK) + sub);
+            const float dw = __half2float(__ushort_as_half(scale));
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const int2 xv = *(const int2*) (xs + (size_t) t * k + (size_t) b * QK + 8 * sub);
+                int s = __dp4a(weights.x, xv.x, 0);
+                s = __dp4a(weights.y, xv.y, s);
+                const float dx = ds[t * nb + b];
+                acc[t] += dw * dx * (float) s;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = acc[t];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) y[(size_t) t * rows + row] = v;
+        }
+    }
+}
+
+int q8t_smem_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("WM_Q8T_SMEM");
+        on = !(v && v[0] == '0');
+    }
+    return on;
+}
+int sm_count() {
+    static int n = 0;
+    if (n == 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        if (n <= 0) n = 20;
+    }
+    return n;
+}
 }  // namespace
 
 extern "C" int wm_quantize_x_q8(const float* x, int8_t* xq, float* xd, int n, void* stream) {
@@ -127,6 +190,22 @@ extern "C" int wm_q8_planes_matvec2(const uint8_t* w, const int8_t* xq, const fl
 extern "C" int wm_q8_planes_matvec_t(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, void* stream) {
     const dim3 grid((rows + WARPS - 1) / WARPS), blk(32, WARPS);
     cudaStream_t s = (cudaStream_t) stream;
+    const size_t smem = (size_t) t * k + (size_t) t * (k / QK) * 4;
+    if (t >= 2 && q8t_smem_on() && smem <= 48 * 1024 && k % 16 == 0) {
+        const dim3 b2(32, 8);
+        const int g2 = min((rows + 7) / 8, sm_count() * 8);
+        switch (t) {
+            case 2: q8p_t_smem_k<2><<<g2, b2, smem, s>>>(w, xq, xd, y, rows, k); break;
+            case 3: q8p_t_smem_k<3><<<g2, b2, smem, s>>>(w, xq, xd, y, rows, k); break;
+            case 4: q8p_t_smem_k<4><<<g2, b2, smem, s>>>(w, xq, xd, y, rows, k); break;
+            case 5: q8p_t_smem_k<5><<<g2, b2, smem, s>>>(w, xq, xd, y, rows, k); break;
+            case 6: q8p_t_smem_k<6><<<g2, b2, smem, s>>>(w, xq, xd, y, rows, k); break;
+            case 7: q8p_t_smem_k<7><<<g2, b2, smem, s>>>(w, xq, xd, y, rows, k); break;
+            case 8: q8p_t_smem_k<8><<<g2, b2, smem, s>>>(w, xq, xd, y, rows, k); break;
+            default: return 1;
+        }
+        return (int) cudaGetLastError();
+    }
     switch (t) {
         case 1: q8_0_matvec_dp4a_k<1, true><<<grid, blk, 0, s>>>(w, xq, xd, y, rows, k); break;
         case 2: q8_0_matvec_dp4a_k<2, true><<<grid, blk, 0, s>>>(w, xq, xd, y, rows, k); break;
