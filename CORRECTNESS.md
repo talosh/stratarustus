@@ -64,4 +64,5 @@ The thresholds are provisional. M2 fixes them by measuring the oracle against it
 ## Running
 
 - Oracle round trip: `bench/oracle/dump.sh <name> bench/configs/ref-q6-2x.json <gpu> <max-new> "<text>"`, then `strata-wm oracle-compare bench/oracle/out/<a> bench/oracle/out/<b>`. `NODET=1` dumps with default settings.
+- Q6 prefill boundary probes use `strata-wm ref-forward <out> --gpus 0,1 --tp --tokens-file <ids> --prefill-prefixes 256,257,258,512,513,514 <trunk> <ple>`. Each prefix starts with fresh state. The command writes a LOGS row at the last input position, so `bench/oracle/kl.py` can compare the chunk path (`WM_Q8_PLANES=1`) with `WM_PREFILL=window` or a file-native scalar run on the same input IDs. Use the same activation mode for the two prefill paths. L3 still requires the complete 2K fixed sequence against the scalar reference.
 - `strata-wm check <level>`: to be written when our engine produces its first dump.

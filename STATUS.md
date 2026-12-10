@@ -4,7 +4,7 @@
 
 - **A2 passed live.** On two P5000s at 2,048 context with MTP, the compatibility API passed 18/18 HTTP checks and matched all 72 direct greedy IDs. Staging shut down after the test. See [A2-LIVE](bench/runs/a2-q6-live-20261210/summary.json) and commit `b506a15`.
 - **A4-4 passed.** Four paired runs reduced median TTFT from 9.98 s to 5.14 s (48.5% lower) with 2,016 input IDs and MTP. All eight runs emitted the same 32 IDs. See [resolved config and results](bench/runs/a4-q6-ctx2016-20261210/summary.json).
-- Added the fresh-state prefix logit probe for A4-5. A4-5 logit comparisons and A4-6 512-row fit are queued in the ledger for the next session. Follow [the Q6 continuation commands](HANDOVER.md#q6-mvp-continuation).
+- Added the fresh-state prefix logit probe for A4-5. The final Westmere build, workspace suite and CLI input checks passed. The binary contains 12 sm_61 images and zero VEX/EVEX instructions. Live A4-5 logit comparisons and A4-6 512-row fit are queued for the next session. Both GPUs are idle at handover. Follow [the Q6 continuation commands](HANDOVER.md#q6-mvp-continuation).
 - The saved continuation through `0b3a2a4` is integrated into main. The prior Westmere release build and workspace suite passed with zero VEX/EVEX instructions. Archived exact dense and GatedResidual logits reproduced mean KL 4.37e-13 over 202 matched inputs, versus 5.18e-3 for planar INT8.
 - A3 context work is at `origin/mvp-ctx` (`193c307`). Runtime integration and long-context validation remain open. The current release serves at 2K.
 

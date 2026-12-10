@@ -11,6 +11,7 @@ const USAGE: &str = "usage:
       forward token by token: the CPU reference (wm-ref), or the engine (wm-engine): --gpu = one card, experts
       streamed from the host (v0); --gpus = experts resident, layers split at --split over two cards;
       writes taps.bin + logits.bin (oracle formats) and routing.txt
+      --prefill-prefixes 256,257,... with --gpus 0,1 --tp runs each prefix from fresh state and writes its final logits
   strata-wm generate (--tokens 1,2,3 | --tokens-file f) [--max-new 64] [--gpus 0,1 [--split 21 | --tp]] <trunk.gguf> <ple-shard.gguf>
       greedy decode on the engine (prompt fed token by token for now); prints the ids and ms per token
   strata-wm --serve [--gpus 0,1] [--max-context N] [--model-name S] <trunk.gguf> <ple-shard.gguf>
@@ -305,6 +306,17 @@ fn f16_to_f32(h: u16) -> f32 {
     if s == 1 { -v } else { v }
 }
 
+fn write_logit_row(mut out: impl std::io::Write, position: usize, logits: &[f32]) -> std::io::Result<()> {
+    for v in [0x53474F4C, 1, logits.len() as i32, position as i32] {
+        out.write_all(&v.to_le_bytes())?;
+    }
+    out.write_all(&(position as i64).to_le_bytes())?;
+    for logit in logits {
+        out.write_all(&logit.to_le_bytes())?;
+    }
+    Ok(())
+}
+
 fn ref_forward(args: &[String]) -> Result<(), String> {
     use std::io::Write;
     let mut toks: Option<String> = None;
@@ -313,6 +325,7 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
     let mut split = 21usize;
     let mut no_taps = false;
     let mut tp = false;
+    let mut prefill_prefixes: Option<Vec<usize>> = None;
     let mut pos = vec![];
     let mut i = 0;
     while i < args.len() {
@@ -337,6 +350,13 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
             }
             "--no-taps" => no_taps = true,
             "--tp" => tp = true,
+            "--prefill-prefixes" => {
+                let lengths = args.get(i + 1).ok_or("--prefill-prefixes needs comma-separated lengths")?;
+                prefill_prefixes = Some(
+                    lengths.split(',').map(|n| n.parse().map_err(|_| format!("invalid prefix length {n:?}"))).collect::<Result<_, _>>()?,
+                );
+                i += 1;
+            }
             "--tokens-file" => {
                 let f = args.get(i + 1).ok_or(USAGE)?;
                 toks = Some(std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?);
@@ -352,10 +372,20 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
         .filter(|s| !s.is_empty())
         .map(|s| s.parse().map_err(|e| format!("token {s}: {e}")))
         .collect::<Result<_, _>>()?;
+    if let Some(prefixes) = &mut prefill_prefixes {
+        if !tp || !matches!(gpus.as_deref(), Some([_, _])) {
+            return Err("--prefill-prefixes needs --gpus a,b --tp".into());
+        }
+        let max_prefix = tokens.len().min(wm_cuda::ATTN_MAX_CTX);
+        if prefixes.iter().any(|&n| n == 0 || n > max_prefix) {
+            return Err(format!("prefix lengths must be between 1 and {max_prefix}"));
+        }
+        prefixes.sort_unstable();
+        prefixes.dedup();
+    }
     let (out, files) = pos.split_first().ok_or(USAGE)?;
     let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
     let m = wm_ref::Model::load(&ggufs)?;
-    let mut st = wm_ref::State::new(&m);
     let placement = match (&gpus, gpu) {
         (Some(g), _) if g.len() == 2 => Some(wm_engine::Placement { split: vec![(g[0], 0), (g[1], split)], resident_experts: true }),
         (Some(g), _) if g.len() == 1 => Some(wm_engine::Placement { split: vec![(g[0], 0)], resident_experts: true }),
@@ -375,21 +405,34 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
                 None
             };
             let mut en = wm_engine::AnyEngine::load(&ggufs, pl, tp_devs)?;
-            en.set_taps(!no_taps);
+            en.set_taps(!no_taps && prefill_prefixes.is_none());
             eprintln!("engine: {}; loaded in {:.1} s", en.describe(), t0.elapsed().as_secs_f64());
             Some(en)
         }
         None => None,
     };
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let dir = std::path::Path::new(out);
+    let mut logits = std::io::BufWriter::new(std::fs::File::create(dir.join("logits.bin")).map_err(|e| e.to_string())?);
+    if let Some(prefixes) = prefill_prefixes {
+        let en = engine.as_ref().ok_or("prefill probe needs a GPU engine")?;
+        for n in prefixes {
+            let mut state = en.new_state()?;
+            let last = tokens[n - 1];
+            en.prefill(&mut state, &tokens[..n - 1], last)?;
+            let row = en.forward(&mut state, last)?.logits;
+            write_logit_row(&mut logits, n - 1, &row).map_err(|e| e.to_string())?;
+            eprintln!("prefix {n:4} -> argmax {:7}", wm_core::oracle::argmax(&row));
+        }
+        return logits.flush().map_err(|e| e.to_string());
+    }
+    let mut st = wm_ref::State::new(&m);
     let mut est = match &engine {
         Some(en) => Some(en.new_state()?),
         None => None,
     };
-    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
-    let dir = std::path::Path::new(out);
     let n_taps = m.n_layers() - 1; // as the oracle: layers 0..n-2 (the last layer's output is the logits)
     let mut taps = std::io::BufWriter::new(std::fs::File::create(dir.join("taps.bin")).map_err(|e| e.to_string())?);
-    let mut logits = std::io::BufWriter::new(std::fs::File::create(dir.join("logits.bin")).map_err(|e| e.to_string())?);
     let mut routing = std::io::BufWriter::new(std::fs::File::create(dir.join("routing.txt")).map_err(|e| e.to_string())?);
     let w32 = |w: &mut dyn Write, v: i32| w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string());
     w32(&mut taps, 0x50415453)?;
@@ -419,13 +462,7 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
                 taps.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
             }
         }
-        for v in [0x53474F4C, 1, m.n_vocab as i32, p as i32] {
-            w32(&mut logits, v)?;
-        }
-        logits.write_all(&(p as i64).to_le_bytes()).map_err(|e| e.to_string())?;
-        for v in &s.logits {
-            logits.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
-        }
+        write_logit_row(&mut logits, p, &s.logits).map_err(|e| e.to_string())?;
         for (l, r) in s.routing.iter().enumerate() {
             let e: Vec<String> = r.iter().map(|(e, w)| format!("{e}:{w:.4}")).collect();
             writeln!(routing, "{p} {l} {}", e.join(" ")).map_err(|e| e.to_string())?;
