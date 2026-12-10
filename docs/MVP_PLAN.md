@@ -10,7 +10,7 @@ stay the default (`WM_ACT=x2|x3|f32` opt-in); speed claims need ABBA run package
 |---|---|---|
 | Decode | Q6 on 2x P5000: 115 / 119 / 108 emitted t/s greedy with MTP (production upstream ~66) | none for MVP |
 | Engine protocol | `strata-wm --serve` (b0fcbce): GEN / T / PP / DONE / STOP / RESUME, prefix reuse, sampling with exact speculative sampling; `bench/serve/protocol_check.py` passes | done |
-| API, tokenizer, chat format, tool calls | upstream `terminal/serve/server.py` already does them and drives an engine over this protocol | wire it up (A2) |
+| API, tokenizer, chat format, tool calls | pinned upstream frontend drives the Rust engine; 18/18 live checks and 72 matching direct IDs ([A2-LIVE](../bench/runs/a2-q6-live-20261210/summary.json)) | A2 passed at 2K |
 | Context | 2048 tokens: dense attention is the model's exact math only up to the QSA budget (2048 keys + tail); beyond it the indexer picks the keys | **A3** |
 | Prompt reading | ~165 t/s (verify-style windows of 8 rows); upstream ~960 t/s at 30K | **A4** |
 | Sampled decode | 67 t/s (1 MB of logits downloaded per row) | refinement B1 |

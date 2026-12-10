@@ -46,13 +46,13 @@ Compatibility API for Q6. Brief: `docs/mvp/A2_API_BRIEF.md`.
    - TTFT 6.3 s for a 1247-token prompt (199 t/s prompt reading, A4).
 5. This file is kept current.
 
-## NEXT
+## Integrated live check
 
-- Re-run the live Q6 API smoke on a host with GPU and loopback access after integration with A4.
-
-## BLOCKED
-
-- The integration session passed release protocol tests, shell syntax, JSON rendering and the Westmere ISA scan. Live smoke needs CUDA devices and a loopback listener, both unavailable in that session.
+- [A2-LIVE](../../bench/runs/a2-q6-live-20261210/summary.json) passed all 18 HTTP checks with Q6
+  at 2,048 context and MTP on. The API and direct generator emitted the same 72 IDs from the
+  same 34-token prompt. The staging launcher shut down after testing.
+- The offline release protocol tests, shell syntax, JSON rendering and Westmere ISA scan also passed.
+  Longer context depends on A3.
 
 ## QUESTIONS FOR THE LEAD
 

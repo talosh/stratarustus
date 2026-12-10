@@ -1,0 +1,37 @@
+{
+  "run": "a2-q6-live-20261210",
+  "command": "bench/serve/api_smoke.sh",
+  "server_source": "0b3a2a4",
+  "direct_source": "7de604b",
+  "model": "Qwen4-35B-A3B UD-Q6_K_XL",
+  "device": "2x Quadro P5000",
+  "context": 2048,
+  "speculation": "mtp",
+  "wm_env": {
+    "WM_GRAPH": "1",
+    "WM_Q8_PLANES": "1"
+  },
+  "http_checks": {
+    "/health": true,
+    "/v1/models": true,
+    "chat non-stream, thinking off": true,
+    "engine trace has the request's ids (WM_SERVE_TRACE=ids)": true,
+    "chat stream == non-stream (greedy)": true,
+    "thinking on: reasoning_content then content": true,
+    "thinking off: no reasoning_content": true,
+    "tool call": true,
+    "tool result -> answer uses it": true,
+    "second turn resumes (RESUME)": true,
+    "disconnect -> engine STOP (finish=cancel)": true,
+    "next request after the disconnect": true,
+    "prompt over the context -> 400": true,
+    "max_tokens over the room -> shortened": true,
+    "no max_tokens, prompt near the context": true,
+    "engine still up after the context errors": true,
+    "logprobs": true,
+    "logit_bias -100 bans the greedy first token": true
+  },
+  "greedy_prompt_ids": 34,
+  "greedy_matched_ids": 72,
+  "greedy_ids_sha256": "553b936c1cec93ad6019d34e18cfb038d00bacdfeb30ad5119488c4d08763b82"
+}
