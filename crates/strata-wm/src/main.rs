@@ -493,10 +493,10 @@ fn generate(args: &[String]) -> Result<(), String> {
     let t1 = std::time::Instant::now();
     let mut last = vec![];
     let mut prompt_ms = vec![];
-    // E047: only the last prompt position needs logits (WM_PROMPT_SKIP_HEAD=1, opt-in until validated)
-    let skip_head = std::env::var("WM_PROMPT_SKIP_HEAD").as_deref() == Ok("1");
+    // E047: only the last prompt position needs logits (default; WM_PROMPT_SKIP_HEAD=0 reverts)
+    let skip_head = std::env::var("WM_PROMPT_SKIP_HEAD").as_deref() != Ok("0");
     // E050: greedy choice on the device (WM_GPU_ARGMAX=1): no logits download, no host scan
-    let dev_greedy = std::env::var("WM_GPU_ARGMAX").as_deref() == Ok("1") && logits_out.is_none();
+    let dev_greedy = std::env::var("WM_GPU_ARGMAX").as_deref() != Ok("0") && logits_out.is_none();
     let mut dev_next: u32 = 0;
     for (i, &t) in prompt.iter().enumerate() {
         let tt = std::time::Instant::now();

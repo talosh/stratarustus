@@ -40,8 +40,8 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 ## Engine switches (all read once at load)
 
 - `--gpus 0,1 --tp` (generate / ref-forward): H2, every layer over both cards (E039). Without `--tp`: layer split at `--split 21`.
-- `WM_Q8_PLANES=1`: E035 / E038. `WM_Q6_PAD=0`: disable E041 padded experts (H2; default on since E044). `WM_ROUTE_BLOCK=1` / `WM_MERGE_ROUTER=0`: pre-E044 routing kernel / separate shared-expert gate. `WM_AR_MAPPED=0`: copy-based exchange instead of the default mapped one (E040). `WM_GRAPH=1`: replay each H2 token as one two-card CUDA graph (E043; taps off). `WM_LEGACY_STREAM=1`: wrappers on the legacy default stream (pre-E043).
-- Current best decode: `WM_Q8_PLANES=1 WM_GRAPH=1 strata-wm generate --gpus 0,1 --tp ...` ≈ 69.9 t/s (14.3 ms/token).
+- `WM_Q8_PLANES=1`: E035 / E038. `WM_PROMPT_SKIP_HEAD=0`, `WM_GR_PLANES=0`, `WM_GDN_PACK=0`, `WM_ATTN_PACK=0`, `WM_GPU_ARGMAX=0`: revert E047 / E048 / E049 / E052 / E050 (default on since E053; packing needs `WM_Q8_PLANES=1`). `WM_AR_DIRECT=1`: E051 direct slot writes (rejected, slower). `WM_Q6_PAD=0`: disable E041 padded experts (H2; default on since E044). `WM_ROUTE_BLOCK=1` / `WM_MERGE_ROUTER=0`: pre-E044 routing kernel / separate shared-expert gate. `WM_AR_MAPPED=0`: copy-based exchange instead of the default mapped one (E040). `WM_GRAPH=1`: replay each H2 token as one two-card CUDA graph (E043; taps off). `WM_LEGACY_STREAM=1`: wrappers on the legacy default stream (pre-E043).
+- Current best decode: `WM_Q8_PLANES=1 WM_GRAPH=1 strata-wm generate --gpus 0,1 --tp ...` ≈ 76.0 emitted t/s (13.16 ms/token, E053). Paired A/B harness: `bench/m5/ab.py`.
 
 ## Gotchas
 

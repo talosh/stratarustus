@@ -69,7 +69,8 @@ impl<'a> TpEngine<'a> {
         let pack_q8 = std::env::var("WM_Q8_PLANES").as_deref() == Ok("1");
         let merge_router = std::env::var("WM_MERGE_ROUTER").as_deref() != Ok("0");
         let pad_q6 = std::env::var("WM_Q6_PAD").as_deref() != Ok("0"); // E041, default since E044
-        let pack_gdn = pack_q8 && std::env::var("WM_GDN_PACK").as_deref() == Ok("1"); // E049
+        let pack_gdn = pack_q8 && std::env::var("WM_GDN_PACK").as_deref() != Ok("0"); // E049
+        let pack_attn = pack_q8 && std::env::var("WM_ATTN_PACK").as_deref() != Ok("0"); // E052
         let proj = |name: &str, rs: Option<&[Range<usize>]>, cs: Option<&[Range<usize>]>| -> R<DevMat> {
             let (bb, ty, k, rows) = tensor(files, name)?;
             let (v, r2, k2) = shard_bytes(bb, ty, k, rows, rs, cs);
@@ -129,6 +130,27 @@ impl<'a> TpEngine<'a> {
                     }
                 } else {
                     // q heads 8c..8c+7 ([q | gate] 512 rows each), kv head c
+                    let qr = [r(4096 * c, 4096)];
+                    let kr = [r(256 * c, 256)];
+                    let parts = [("attn_q.weight", &qr), ("attn_k.weight", &kr), ("attn_v.weight", &kr)];
+                    let all_q8 = parts.iter().all(|(n, _)| tensor(files, &b(n)).map(|t| t.1 == dequant::Q8_0 && t.2 == D).unwrap_or(false));
+                    if pack_attn && all_q8 {
+                        let (mut blocks, mut rows) = (vec![], [0usize; 3]);
+                        for (i, (n, rs)) in parts.iter().enumerate() {
+                            let (bb, ty, k, nrows) = tensor(files, &b(n))?;
+                            let (v, r2, _) = shard_bytes(bb, ty, k, nrows, Some(&rs[..]), None);
+                            blocks.extend_from_slice(&v);
+                            rows[i] = r2;
+                        }
+                        let total = rows.iter().sum();
+                        Mixer::AttnPacked {
+                            proj: DevMat::Q8Planes(cu::Q8Planes::from_gguf(&blocks).map_err(e)?, total, D),
+                            rows,
+                            q_norm: dev_f32(files, &b("attn_q_norm.weight"))?,
+                            k_norm: dev_f32(files, &b("attn_k_norm.weight"))?,
+                            out: proj(&b("attn_output.weight"), None, Some(&[r(2048 * c, 2048)]))?,
+                        }
+                    } else {
                     Mixer::Attn {
                         q: proj(&b("attn_q.weight"), Some(&[r(4096 * c, 4096)]), None)?,
                         k: proj(&b("attn_k.weight"), Some(&[r(256 * c, 256)]), None)?,
@@ -136,6 +158,7 @@ impl<'a> TpEngine<'a> {
                         q_norm: dev_f32(files, &b("attn_q_norm.weight"))?,
                         k_norm: dev_f32(files, &b("attn_k_norm.weight"))?,
                         out: proj(&b("attn_output.weight"), None, Some(&[r(2048 * c, 2048)]))?,
+                    }
                     }
                 };
                 let ple = if reference.has_ple(l) {
@@ -204,7 +227,7 @@ impl<'a> TpEngine<'a> {
                 let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len();
                 bytes += match &layer.mixer {
                     Mixer::Gdn { qkv, z, beta, alpha, out, .. } => mat_bytes(qkv) + mat_bytes(z) + mat_bytes(beta) + mat_bytes(alpha) + mat_bytes(out),
-                    Mixer::GdnPacked { proj, out, .. } => mat_bytes(proj) + mat_bytes(out),
+                    Mixer::GdnPacked { proj, out, .. } | Mixer::AttnPacked { proj, out, .. } => mat_bytes(proj) + mat_bytes(out),
                     Mixer::Attn { q, k, v, out, .. } => mat_bytes(q) + mat_bytes(k) + mat_bytes(v) + mat_bytes(out),
                 };
                 bytes += [&layer.router, &layer.sh_inp, &layer.sh_gate, &layer.sh_up, &layer.sh_down].iter().map(|m| m.bytes()).sum::<usize>();
@@ -247,7 +270,7 @@ impl<'a> TpEngine<'a> {
             rope_base,
             resident,
             taps: true,
-            gpu_argmax: std::env::var("WM_GPU_ARGMAX").as_deref() == Ok("1"),
+            gpu_argmax: std::env::var("WM_GPU_ARGMAX").as_deref() != Ok("0"),
             // E051: needs mapped exchanges and planar output projections
             ar_direct: std::env::var("WM_AR_DIRECT").as_deref() == Ok("1")
                 && std::env::var("WM_AR_MAPPED").as_deref() != Ok("0")
@@ -269,7 +292,7 @@ impl<'a> TpEngine<'a> {
                 st.push(LayerState {
                     mix: match l.mixer {
                         Mixer::Gdn { .. } | Mixer::GdnPacked { .. } => MixState::Gdn(cu::GdnDevState::with_heads(8, 16).map_err(e)?),
-                        Mixer::Attn { .. } => MixState::Attn(cu::AttnDevState::with_heads(8, 1).map_err(e)?),
+                        Mixer::Attn { .. } | Mixer::AttnPacked { .. } => MixState::Attn(cu::AttnDevState::with_heads(8, 1).map_err(e)?),
                     },
                     ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
                 });
@@ -318,6 +341,15 @@ impl<'a> TpEngine<'a> {
                 cu::gdn_step(w, gs, &raw, &z, &bt, &al, &mut sc.core, EPS).map_err(e)?;
                 sc.qx.set(&sc.core, out.k())?;
                 outp(out, &sc.core, &sc.qx, &mut sc.o)
+            }
+            (Mixer::AttnPacked { proj, rows, q_norm, k_norm, out }, MixState::Attn(ast)) => {
+                sc.qx.set(&sc.x, D)?;
+                proj.mvq(&sc.x, &sc.qx, &mut sc.big)?;
+                let [r0, r1, r2] = *rows;
+                let (qg, kk, vv) = (sc.big.slice(0, r0), sc.big.slice(r0, r1), sc.big.slice(r0 + r1, r2));
+                cu::attn_decode_at(&qg, &kk, &vv, q_norm, k_norm, ast, &mut sc.mid, &sc.pos, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+                sc.qx.set(&sc.mid, out.k())?;
+                outp(out, &sc.mid, &sc.qx, &mut sc.o)
             }
             (Mixer::Attn { q, k, v, q_norm, k_norm, out }, MixState::Attn(ast)) => {
                 sc.qx.set(&sc.x, D)?;
@@ -375,7 +407,7 @@ impl<'a> TpEngine<'a> {
         let env = |k: &str| std::env::var(k).unwrap_or_default();
         let l = &self.layers[0][0];
         format!(
-            "planes={} q6_pad={} router_merged={} route_kernel={} exchange={} graph={} streams={} gdn_packed={} gr_planes={} gpu_argmax={} ar_direct={}",
+            "planes={} q6_pad={} router_merged={} route_kernel={} exchange={} graph={} streams={} gdn_packed={} attn_packed={} gr_planes={} gpu_argmax={} ar_direct={}",
             env("WM_Q8_PLANES") == "1",
             l.padded,
             l.router.rows() == self.reference.n_expert() + 1,
@@ -384,6 +416,7 @@ impl<'a> TpEngine<'a> {
             env("WM_GRAPH") == "1" && !self.taps,
             if env("WM_LEGACY_STREAM") == "1" { "legacy" } else { "per-device" },
             self.layers.iter().any(|p| matches!(p[0].mixer, Mixer::GdnPacked { .. })),
+            self.layers.iter().any(|p| matches!(p[0].mixer, Mixer::AttnPacked { .. })),
             l.attn_hc.planes,
             self.gpu_argmax,
             self.ar_direct,

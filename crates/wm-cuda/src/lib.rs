@@ -63,6 +63,9 @@ mod sys {
         pub fn wm_q8_planes_matvec2(
             w: *const u8, xq: *const i8, xd: *const f32, y: *mut f32, y2: *mut f32, rows: c_int, k: c_int, s: *mut c_void,
         ) -> c_int;
+        pub fn wm_q8_planes_matvec_t(
+            w: *const u8, xq: *const i8, xd: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void,
+        ) -> c_int;
         pub fn wm_q8_planes_swiglu(
             gate: *const u8, up: *const u8, xq: *const i8, xd: *const f32, a: *mut f32,
             rows: c_int, k: c_int, stream: *mut c_void,
@@ -922,6 +925,15 @@ impl Q8Planes {
         self.check_shape(xq, xd, y, rows, k);
         ck(unsafe {
             sys::wm_q8_planes_matvec(self.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, cur_stream())
+        })
+    }
+
+    /// T = 1..4 rows at once: xq [t][k], xd [t][k/32], y [t][rows]; each row bit-identical to `matvec`.
+    pub fn matvec_t(&self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
+        assert!((1..=4).contains(&t) && k % 32 == 0 && self.0.len() == rows * (k / 32) * 34);
+        assert!(xq.len() >= t * k && xd.len() >= t * k / 32 && y.len() >= t * rows);
+        ck(unsafe {
+            sys::wm_q8_planes_matvec_t(self.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream())
         })
     }
 

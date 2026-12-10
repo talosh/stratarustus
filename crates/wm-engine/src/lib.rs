@@ -171,7 +171,7 @@ struct Gr {
 }
 impl Gr {
     fn load(files: &[GgufFile], p: &str, inject: bool) -> R<Self> {
-        let planes = std::env::var("WM_GR_PLANES").as_deref() == Ok("1");
+        let planes = std::env::var("WM_GR_PLANES").as_deref() != Ok("0");
         let q8p = |n: &str| -> R<DeviceBuffer<u8>> {
             if !planes {
                 return q8(files, n);
@@ -199,6 +199,8 @@ enum Mixer {
     Gdn { qkv: DevMat, z: DevMat, beta: DevMat, alpha: DevMat, w: cu::GdnWeights, out: DevMat },
     /// H2 only (E049, `WM_GDN_PACK=1`): rows [qkv | z | beta | alpha] of one card's shard in one matrix.
     GdnPacked { proj: DevMat, rows: [usize; 4], w: cu::GdnWeights, out: DevMat },
+    /// H2 only (E052, `WM_ATTN_PACK=1`): rows [q+gate | k | v] of one card's shard in one matrix.
+    AttnPacked { proj: DevMat, rows: [usize; 3], q_norm: DeviceBuffer<f32>, k_norm: DeviceBuffer<f32>, out: DevMat },
     Attn { q: DevMat, k: DevMat, v: DevMat, q_norm: DeviceBuffer<f32>, k_norm: DeviceBuffer<f32>, out: DevMat },
 }
 
@@ -474,7 +476,7 @@ impl<'a> Engine<'a> {
             }
             bytes += match &layer.mixer {
                 Mixer::Gdn { qkv, z, beta, alpha, out, .. } => qkv.bytes() + z.bytes() + beta.bytes() + alpha.bytes() + out.bytes(),
-                Mixer::GdnPacked { .. } => unreachable!("H2 only"),
+                Mixer::GdnPacked { .. } | Mixer::AttnPacked { .. } => unreachable!("H2 only"),
                 Mixer::Attn { q, k, v, out, .. } => q.bytes() + k.bytes() + v.bytes() + out.bytes(),
             };
             bytes += layer.router.bytes() + layer.sh_inp.bytes() + layer.sh_gate.bytes() + layer.sh_up.bytes() + layer.sh_down.bytes();
@@ -515,7 +517,7 @@ impl<'a> Engine<'a> {
             layers.push(LayerState {
                 mix: match l.mixer {
                     Mixer::Gdn { .. } => MixState::Gdn(cu::GdnDevState::new().map_err(e)?),
-                    Mixer::GdnPacked { .. } => unreachable!("H2 only"),
+                    Mixer::GdnPacked { .. } | Mixer::AttnPacked { .. } => unreachable!("H2 only"),
                     Mixer::Attn { .. } => MixState::Attn(cu::AttnDevState::new().map_err(e)?),
                 },
                 ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
