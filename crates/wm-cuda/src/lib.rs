@@ -165,6 +165,7 @@ mod sys {
         pub fn wm_axpy(y: *mut f32, x: *const f32, w: f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn wm_gated_add(y: *mut f32, x: *const f32, gl: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn wm_stream_mean(h: *const f32, out: *mut f32, s: *mut c_void) -> c_int;
+        pub fn wm_attn_set_score8(on: c_int) -> c_int;
         pub fn wm_attn_decode_rows(
             qg: *const f32, k: *const f32, v: *const f32, q_norm: *const f32, k_norm: *const f32, q: *mut f32, kc: *mut f32, vc: *mut f32,
             o: *mut f32, pos: *const i32, rope_dims: c_int, base: f32, eps: f32, nh: c_int, nkv: c_int, t: c_int, in_stride: c_int,
@@ -806,6 +807,11 @@ pub fn attn_decode(
 }
 /// Attention decode with the position in device memory (graph-safe). The caller keeps pos < ATTN_MAX_CTX.
 #[allow(clippy::too_many_arguments)]
+/// E071: attention scores by `attn_score8_k` (K tile shared by the 8 q heads of a kv head; bit-identical). Process-wide
+/// switch; allocates the current device's score scratch, so call it for every device before any capture.
+pub fn attn_set_score8(on: bool) -> Result<()> {
+    ck(unsafe { sys::wm_attn_set_score8(on as c_int) })
+}
 /// E070: `attn_decode_at` for t window rows in one prep + one attention launch. Row j's q|gate at qkv + j * in_stride,
 /// its k at + k_off, v at + v_off (same stride), output at o + j * o_stride, position pos[j]. Per row bit-identical.
 #[allow(clippy::too_many_arguments)]

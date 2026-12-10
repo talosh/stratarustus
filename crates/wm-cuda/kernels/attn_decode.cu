@@ -6,7 +6,8 @@
 #include <cstdint>
 
 namespace {
-constexpr int HD = 256, MAXCTX = 2048;   // head counts are runtime (a card of the H2 split holds 8 q / 1 kv head)
+constexpr int HD = 256, MAXCTX = 2048;
+// head counts are runtime (a card of the H2 split holds 8 q / 1 kv head)
 
 __device__ float block_sum256(float v, float* sh) {
 #pragma unroll
@@ -66,9 +67,30 @@ __global__ void __launch_bounds__(256) attn_prep_k(const float* __restrict__ qg,
     }
 }
 
+// E071: scores for the 8 q heads of one kv head over 32 positions per CTA: the K tile [32][256] and the 8 q rows are
+// loaded once, coalesced, into padded shared memory; thread (position, head) runs the same d-ordered chain.
+__global__ void __launch_bounds__(256) attn_score8_k(const float* __restrict__ q, const float* __restrict__ kc, float* __restrict__ scg,
+                                                     const int* __restrict__ posp, int NH, int NKV) {
+    const int row = blockIdx.y, g = blockIdx.z, t = threadIdx.x;
+    const int n_ctx = posp[row] + 1, p0 = blockIdx.x * 32;
+    if (p0 >= n_ctx) return;
+    __shared__ float kt[32][HD + 1], qs[8][HD + 1];
+    for (int i = t; i < 8 * HD; i += 256) qs[i / HD][i % HD] = q[((size_t) row * NH + g * 8 + i / HD) * HD + i % HD];
+    for (int i = t; i < 32 * HD; i += 256) {
+        const int pr = p0 + i / HD;
+        kt[i / HD][i % HD] = pr < n_ctx ? kc[((size_t) pr * NKV + g) * HD + i % HD] : 0.f;
+    }
+    __syncthreads();
+    const int h = t & 7, pl = t >> 3, p = p0 + pl;
+    if (p >= n_ctx) return;
+    const float scale = rsqrtf((float) HD);
+    float s = 0.f;
+    for (int d = 0; d < HD; ++d) s += qs[h][d] * kt[pl][d];
+    scg[((size_t) row * NH + g * 8 + h) * MAXCTX + p] = s * scale;
+}
 __global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, const float* __restrict__ qg, const float* __restrict__ kc,
                                                   const float* __restrict__ vc, float* __restrict__ o, const int* __restrict__ posp, int NH, int NKV,
-                                                  int in_stride = 0, int o_stride = 0) {
+                                                  int in_stride = 0, int o_stride = 0, const float* __restrict__ scg = nullptr) {
     const int row = blockIdx.y;   // E070: window row (same arithmetic per row)
     q += (size_t) row * NH * HD;
     qg += (size_t) row * in_stride;
@@ -80,6 +102,14 @@ __global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, c
     __syncthreads();
     const float scale = rsqrtf((float) HD);
     float mx = -INFINITY;
+    if (scg) {
+        // E071: scores precomputed by attn_score8_k (bit-identical chains)
+        const float* sg = scg + ((size_t) row * NH + h) * MAXCTX;
+        for (int p = t; p < n_ctx; p += 256) {
+            sc[p] = sg[p];
+            mx = fmaxf(mx, sc[p]);
+        }
+    } else
     for (int p = t; p < n_ctx; p += 256) {
         const float* kp = kc + ((size_t) p * NKV + g) * HD;
         float s = 0.f;
@@ -101,6 +131,15 @@ __global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, c
 }
 }  // namespace
 
+// E071 score scratch [8 rows][NH <= 16][MAXCTX], one per device (allocated by wm_attn_set_score8, outside capture)
+static float* g_scg[8] = {nullptr};
+static float* scg_buf() {
+    int d = 0;
+    cudaGetDevice(&d);
+    if (!g_scg[d]) cudaMalloc(&g_scg[d], sizeof(float) * 8 * 16 * MAXCTX);
+    return g_scg[d];
+}
+static bool g_score8 = false;
 // nh q heads, nkv kv heads (q head h uses kv head h / (nh / nkv)).
 // qg [nh][512] = W_q x (q | gate per head), k, v [nkv][256]; q_norm, k_norm [256]; q [nh][256] scratch;
 // kc, vc [max_ctx][nkv][256] (written at pos); o [nh][256].
@@ -110,6 +149,11 @@ extern "C" int wm_attn_decode(const float* qg, const float* k, const float* v, c
     if (nh % nkv) return 1;
     cudaStream_t s = (cudaStream_t) stream;
     attn_prep_k<<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv);
+    if (g_score8 && nh == 8 * nkv) {
+        float* scg = scg_buf();
+        attn_score8_k<<<dim3(MAXCTX / 32, 1, nkv), 256, 0, s>>>(q, kc, scg, pos, nh, nkv);
+        attn_dec_k<<<nh, 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv, 0, 0, scg);
+    } else
     attn_dec_k<<<nh, 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv);
     return (int) cudaGetLastError();
 }
@@ -122,6 +166,17 @@ extern "C" int wm_attn_decode_rows(const float* qg, const float* k, const float*
     if (nh % nkv || t < 1 || t > 8) return 1;
     cudaStream_t s = (cudaStream_t) stream;
     attn_prep_k<<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride);
+    if (g_score8 && nh == 8 * nkv) {
+        float* scg = scg_buf();
+        attn_score8_k<<<dim3(MAXCTX / 32, t, nkv), 256, 0, s>>>(q, kc, scg, pos, nh, nkv);
+        attn_dec_k<<<dim3(nh, t), 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv, in_stride, o_stride, scg);
+    } else
     attn_dec_k<<<dim3(nh, t), 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv, in_stride, o_stride);
+    return (int) cudaGetLastError();
+}
+
+extern "C" int wm_attn_set_score8(int on) {
+    g_score8 = on != 0;
+    if (on && !scg_buf()) return 2;
     return (int) cudaGetLastError();
 }

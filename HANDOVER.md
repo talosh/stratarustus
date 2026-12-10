@@ -41,6 +41,7 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 
 - `WM_WIN_PREFILL=0` reverts E066 (prompt fed as windows without the head, bitwise; TTFT −44–47%); `WM_PREFILL_T=n` (1..8, default 8, E067) sets the rows per prefill window.
 - `WM_PLE_T=0` reverts E068 (batched PLE projections in windows); `WM_ATTN_ROWS=0` reverts E070 (window attention in one launch per layer).
+- `WM_ATTN_SCORE8=0` reverts E071 (attention scores by a shared-K kernel; −7% decode at 2k context).
 - `WM_ADD_INJECT=0` reverts E061 (exchange add fused with the hyper-connection inject; default on, bit-identical).
 - `--gpus 0,1 --tp` (generate / ref-forward): H2, every layer over both cards (E039). Without `--tp`: layer split at `--split 21`.
 - `WM_Q8_PLANES=1`: E035 / E038. `WM_PROMPT_SKIP_HEAD=0`, `WM_GR_PLANES=0`, `WM_GDN_PACK=0`, `WM_ATTN_PACK=0`, `WM_GPU_ARGMAX=0`: revert E047 / E048 / E049 / E052 / E050 (default on since E053; packing needs `WM_Q8_PLANES=1`). `WM_AR_DIRECT=1`: E051 direct slot writes (rejected, slower). `WM_Q6_PAD=0`: disable E041 padded experts (H2; default on since E044). `WM_ROUTE_BLOCK=1` / `WM_MERGE_ROUTER=0`: pre-E044 routing kernel / separate shared-expert gate. `WM_AR_MAPPED=0`: copy-based exchange instead of the default mapped one (E040). `WM_GRAPH=1`: replay each H2 token as one two-card CUDA graph (E043; taps off). `WM_LEGACY_STREAM=1`: wrappers on the legacy default stream (pre-E043).
