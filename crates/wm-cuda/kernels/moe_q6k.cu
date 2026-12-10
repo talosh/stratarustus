@@ -158,6 +158,19 @@ __device__ __forceinline__ float q6k_block_dot16(const uint8_t* __restrict__ blk
         const uint32_t ql = (quad & 1) ? qlB : qlA;
         const float4 xv = *(const float4*) (xs + 128 * n + 32 * quad + p);
         const float xa[4] = {xv.x, xv.y, xv.z, xv.w};
+        // E072: the four 6-bit codes of this quad packed one per byte (5 integer ops for all four), then each byte becomes
+        // the exact float (code - 32) via 0x4B0000cc = 2^23 + code and one FADD (no I2F). Same values, same fma order
+        // as the scalar version: bit-identical. WM_Q6_SCALAR (build-time) keeps the scalar unpack.
+#ifndef WM_Q6_SCALAR
+        const uint32_t lo4 = (quad >= 2 ? (ql >> 4) : ql) & 0x0F0F0F0Fu;
+        const uint32_t q6 = lo4 | (((qh >> (2 * quad)) & 0x03030303u) << 4);
+        float part = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float qf = __int_as_float((int) __byte_perm(q6, 0x4B000000u, 0x7640 + i)) - 8388640.f;   // 2^23 + 32
+            part += qf * xa[i];
+        }
+#else
         float part = 0.f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -166,6 +179,7 @@ __device__ __forceinline__ float q6k_block_dot16(const uint8_t* __restrict__ blk
             const int hi = (hb >> (2 * quad)) & 3;
             part += (float) ((lo | (hi << 4)) - 32) * xa[i];
         }
+#endif
         const int si = 2 * quad + hi16;   // scale index within the half: bytes 0..7 of sc0 | sc1
         const int8_t scv = (int8_t) (((si < 4 ? sc0 : sc1) >> (8 * (si & 3))) & 0xff);
         s += (float) scv * part;
