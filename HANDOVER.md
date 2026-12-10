@@ -36,6 +36,15 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - `trainctl` runs training jobs. It evicts the LLM when it needs VRAM.
 - Benchmarks need both cards free: production off. Only do that with the owner's OK for the session (STATUS.md records whether you have it).
 
+## API server (A2)
+
+- Upstream `serve/server.py` from the pinned clone drives `strata-wm --serve` on 127.0.0.1:8097. Usage: `tools/serve.sh start|stop|status|run CMD`, with `--mock` for no GPU.
+- Host settings come from `$STRATA_WM_SERVE_DIR/serve.env`, outside Git (template: `config/serve/serve.env.template`). The run config is rendered from `config/serve/strata-wm-q6.json.template`.
+- The server holds the GPU lock from start to stop. Never leave it running idle.
+- Smoke: `bench/serve/api_smoke.sh`. Speed: `tools/serve.sh run python3 bench/serve/api_bench.py --out bench/runs/<id>`.
+- Engine log: one `[serve] GEN ... -> resume|fresh` line per request. `WM_SERVE_TRACE=ids` adds each request's ids.
+- Status and open questions: `docs/mvp/API_STATUS.md`.
+
 ## Rust decode kernel benchmarks
 
 - Set `WM_Q8_PLANES=1` on `strata-wm generate` or GPU `ref-forward` to use E035. The flag is read once at model load. The on-disk weights and their quantisation stay the same.

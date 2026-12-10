@@ -1,0 +1,27 @@
+{
+ "exe": "@EXE@",
+ "args": [
+  "--max-context",
+  "2048",
+  "@MODEL_DIR@/trunk40-UD-Q6_K_XL.gguf",
+  "@MODEL_DIR@/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+ ],
+ "cwd": "@SERVE_DIR@",
+ "tokenizer": "@TOKENIZER@",
+ "model_name": "qwen4-35b-a3b-ud-q6_k_xl",
+ "arch": "qwen4exp_q4_lite",
+ "log": "@SERVE_DIR@/logs/engine.log",
+ "port": 8097,
+ "drafting": "off",
+ "effort": "high",
+ "thinking": "on",
+ "gpu": [0, 1],
+ "open_browser": false,
+ "env": {
+  "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+  "WM_Q8_PLANES": "1",
+  "WM_GRAPH": "1",
+  "WM_SERVE_TRACE": "ids"
+ },
+ "_note": "stratarustus A2: upstream serve/server.py driving `strata-wm --serve` (MTP is the engine's own: <model dir>/mtp-rt). Rendered by tools/serve.sh from serve.env; the rendered copy lives outside Git."
+}

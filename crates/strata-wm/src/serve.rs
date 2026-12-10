@@ -4,11 +4,14 @@
 //!
 //!   stdout, at start:    INFO engine=strata-wm-serve-0 ... then READY <max_context> stop
 //!   stdin, per request:  GEN <max_new> [temperature=F top_p=F top_k=N min_p=F seed=N penalty_repeat=F penalty_freq=F
-//!                        penalty_present=F penalty_last_n=N pen_from=N] id,id,...
+//!                        penalty_present=F penalty_last_n=N pen_from=N logit_bias=ID:V,... logprobs=K allowed=ID,...
+//!                        prefill=1; accepted and ignored: thinking ckpt pin cvec and other engines' tuning keys] id,id,...
 //!   stdout, per request: [RESUME n] PP <done> <total> <ms> <tok/s> (per prefill chunk), T <id> (per token), STAT ...,
 //!                        DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel> <accepted> <drafted> <reused> 0 0
 //!   stdin, any time:     STOP (ends the running request: DONE ... cancel), QUIT or EOF (exit)
-//!   errors:              ERR <text> (bad request: the engine stays up)
+//!   errors:              ERR <text> (bad request: the engine stays up); refused keys: image, img_keys, hold
+//!   with logprobs=K:     after each `T <id>` an `LP <logprob> [id:logprob ...]` line (upstream emit_lp_line: raw logits,
+//!                        before bias, penalties and temperature; such a request runs the host-logits path)
 //!
 //! Only protocol lines go to stdout; everything else goes to stderr.
 //!
@@ -43,6 +46,9 @@ struct Req {
     pen_last_n: i64,
     pen_from: i64,
     prefill_only: bool,
+    bias: Vec<(u32, f32)>,   // logit_bias=id:v,...: added to the logits before penalties; -100 bans (upstream parse_logit_bias)
+    logprobs: i64,           // logprobs=K (0..20): an `LP` line after each `T` (-1: none)
+    allowed: Vec<u32>,       // allowed=a,b,...: the LP line lists these ids instead of the top K
     ids: Vec<u32>,
 }
 
@@ -53,6 +59,60 @@ impl Req {
     fn greedy(&self) -> bool {
         self.temperature <= 0.0
     }
+    /// the logits must be changed before the pick (penalties, bias)
+    fn edits_logits(&self) -> bool {
+        self.has_penalty() || !self.bias.is_empty()
+    }
+    /// the device argmax path (no logits on the host) serves this request
+    fn fast(&self) -> bool {
+        self.greedy() && !self.edits_logits() && self.logprobs < 0
+    }
+}
+
+/// upstream `parse_logit_bias`: id:value pairs, ids in the vocabulary and unique, values in -100..100 (-100 = never)
+fn parse_bias(v: &str) -> Result<Vec<(u32, f32)>, String> {
+    let mut out: Vec<(u32, f32)> = vec![];
+    for kv in v.split(',') {
+        let (i, b) = kv.split_once(':').ok_or("logit_bias: expected id:value,...")?;
+        let i: u32 = i.parse().map_err(|_| "logit_bias: invalid token id")?;
+        let b: f32 = b.parse().map_err(|_| "logit_bias: invalid value")?;
+        if i as usize >= VOCAB || out.iter().any(|x| x.0 == i) {
+            return Err("logit_bias: id outside the vocabulary or duplicated".into());
+        }
+        if !b.is_finite() || !(-100.0..=100.0).contains(&b) {
+            return Err("logit_bias: invalid value (expected -100..100)".into());
+        }
+        out.push((i, if b == -100.0 { f32::NEG_INFINITY } else { b }));
+    }
+    if out.iter().filter(|x| x.1 == f32::NEG_INFINITY).count() == VOCAB {
+        return Err("logit_bias bans the entire vocabulary".into());
+    }
+    Ok(out)
+}
+
+/// upstream `emit_lp_line`: the emitted token's log-probability under the raw logits (before bias, penalties and
+/// temperature), then the top K ids (or the `allowed` ids) with theirs
+fn lp_line(row: &[f32], token: u32, k: i64, allowed: &[u32]) -> String {
+    let mx = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let lse = mx + row.iter().map(|&v| (v as f64 - mx).exp()).sum::<f64>().ln();
+    let mut s = format!("LP {:.6}", row[token as usize] as f64 - lse);
+    if !allowed.is_empty() {
+        for &id in allowed {
+            if id != token && (id as usize) < row.len() {
+                s += &format!(" {id}:{:.6}", row[id as usize] as f64 - lse);
+            }
+        }
+    } else if k > 0 {
+        let mut ord: Vec<u32> = (0..row.len() as u32).collect();
+        let kk = (k as usize).min(row.len());
+        ord.select_nth_unstable_by(kk - 1, |&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+        ord.truncate(kk);
+        ord.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+        for id in ord {
+            s += &format!(" {id}:{:.6}", row[id as usize] as f64 - lse);
+        }
+    }
+    s
 }
 
 fn parse_gen(line: &str) -> Result<Req, String> {
@@ -73,6 +133,9 @@ fn parse_gen(line: &str) -> Result<Req, String> {
         pen_last_n: 64,
         pen_from: -1,
         prefill_only: false,
+        bias: vec![],
+        logprobs: -1,
+        allowed: vec![],
         ids: vec![],
     };
     for kv in &w[2..w.len() - 1] {
@@ -93,7 +156,24 @@ fn parse_gen(line: &str) -> Result<Req, String> {
             "penalty_last_n" => r.pen_last_n = f()? as i64,
             "pen_from" => r.pen_from = f()? as i64,
             "prefill" => r.prefill_only = f()? != 0.0,
-            "image" => return Err("image: this engine has no picture reader".into()),
+            "image" | "img_keys" => return Err("image: this engine has no picture reader".into()),
+            "logprobs" => {
+                let k = f()? as i64;
+                if !(0..=20).contains(&k) {
+                    return Err("logprobs: 0..20".into());
+                }
+                r.logprobs = k;
+            }
+            "allowed" => {
+                for t in v.split(',').filter(|t| !t.is_empty()) {
+                    r.allowed.push(t.parse().map_err(|_| format!("bad value {kv}"))?);
+                }
+            }
+            "logit_bias" => r.bias = parse_bias(v)?,
+            "hold" => return Err("hold: not supported by strata-wm (READY does not offer it)".into()),
+            // hints only (the conversation checkpoint, the shared-prefix pin, the speed-projection vector): no effect on
+            // what is computed here, so accepted and ignored
+            "ckpt" | "pin" | "cvec" => {}
             // not ours: the template is Python-side; tuning keys of other engines
             "thinking" | "pcie_frac" | "spec_min_p" | "prefill_pipe" | "loop_passes" | "loop_cd_omega" | "loop_cd_thinking" => {}
             _ => return Err(format!("unsupported key {k}")),
@@ -159,8 +239,11 @@ fn apply_penalties(lg: &mut [f32], q: &Req, seq: &[u32]) {
 /// kept), renormalised. Returns (token, probability), most likely first.
 fn dist(lg_in: &[f32], q: &Req, seq: &[u32]) -> Vec<(u32, f64)> {
     let mut owned;
-    let lg: &[f32] = if q.has_penalty() {
+    let lg: &[f32] = if q.edits_logits() {
         owned = lg_in.to_vec();
+        for &(i, b) in &q.bias {
+            owned[i as usize] += b;
+        }
         apply_penalties(&mut owned, q, seq);
         &owned
     } else {
@@ -308,6 +391,20 @@ impl Server<'_> {
         }
         // prefix reuse: continue when the prompt extends what the state holds
         let reuse = !self.resident.is_empty() && n > self.resident.len() && q.ids[..self.resident.len()] == self.resident[..];
+        let common = self.resident.iter().zip(&q.ids).take_while(|(a, b)| a == b).count();
+        eprintln!(
+            "[serve] GEN prompt {n} max_new {} {} resident {} common {common} -> {}",
+            q.max_new,
+            if q.greedy() { "greedy".to_string() } else { format!("T={} top_k={} top_p={} min_p={}", q.temperature, q.top_k, q.top_p, q.min_p) },
+            self.resident.len(),
+            if reuse { "resume" } else { "fresh" }
+        );
+        if !reuse && !self.resident.is_empty() && std::env::var_os("WM_SERVE_TRACE").is_some() {
+            let w = |v: &[u32]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+            let lo = common.saturating_sub(4);
+            eprintln!("[serve]   resident[{lo}..]: {}", w(&self.resident[lo..(common + 12).min(self.resident.len())]));
+            eprintln!("[serve]   prompt[{lo}..]:   {}", w(&q.ids[lo..(common + 12).min(n)]));
+        }
         if !reuse || self.st.is_none() {
             self.fresh_state()?;
         }
@@ -339,17 +436,23 @@ impl Server<'_> {
             return Ok(());
         }
         let max_new = q.max_new.min(self.max_ctx - n);
-        let fast = q.greedy() && !q.has_penalty();
+        let fast = q.fast();
+        let lp = q.logprobs >= 0;
         let mut rng = Rng(if q.seed != 0 { q.seed } else { t_req.elapsed().as_nanos() as u64 ^ std::process::id() as u64 ^ 0x5eed });
         let mut seq: Vec<u32> = q.ids.clone(); // prompt + emitted (penalty window)
         // the last prompt token: the first emitted token
         let last = q.ids[n - 1];
+        let mut rows_lp: Vec<Vec<f32>> = vec![]; // with logprobs: the logits row of each token about to be emitted
         let first = if fast {
             self.en.forward_greedy(&mut st, last)?
         } else {
             let lg = self.en.forward(&mut st, last)?.logits;
             let d = dist(&lg, &q, &seq);
-            draw(&d, &mut rng, None)
+            let t = draw(&d, &mut rng, None);
+            if lp {
+                rows_lp.push(lg);
+            }
+            t
         };
         self.resident.push(last);
         let prompt_ms = t_req.elapsed().as_secs_f64() * 1e3;
@@ -358,12 +461,16 @@ impl Server<'_> {
         let mut finish = "length";
         let (mut accepted, mut drafted) = (0usize, 0usize);
         let mut cur = first;
-        let emit = |s: &mut Self, toks: &[u32], made: &mut usize, seq: &mut Vec<u32>| -> bool {
-            // true when the request ends at an EOS among `toks` (written up to and including it)
+        let emit = |s: &mut Self, toks: &[u32], made: &mut usize, seq: &mut Vec<u32>, rows: &mut Vec<Vec<f32>>| -> bool {
+            // true when the request ends at an EOS among `toks` (written up to and including it); with logprobs, each
+            // `T` is followed by its `LP` line from `rows` (row j produced toks[j])
             let mut lines = Vec::with_capacity(toks.len());
             let mut eos = false;
-            for &t in toks {
+            for (j, &t) in toks.iter().enumerate() {
                 lines.push(format!("T {t}"));
+                if q.logprobs >= 0 {
+                    lines.push(rows.get(j).map_or("LP nan".to_string(), |r| lp_line(r, t, q.logprobs, &q.allowed)));
+                }
                 *made += 1;
                 seq.push(t);
                 if EOS.contains(&t) {
@@ -372,9 +479,10 @@ impl Server<'_> {
                 }
             }
             s.out.lines(&lines);
+            rows.clear();
             eos
         };
-        if emit(self, &[cur], &mut made, &mut seq) {
+        if emit(self, &[cur], &mut made, &mut seq, &mut rows_lp) {
             finish = "stop";
         }
         let mut next_drafts: Vec<(u32, f32)> = vec![];
@@ -395,11 +503,15 @@ impl Server<'_> {
                     self.en.forward_greedy(&mut st, cur)?
                 } else {
                     let lg = self.en.forward(&mut st, cur)?.logits;
-                    draw(&dist(&lg, &q, &seq), &mut rng, None)
+                    let t = draw(&dist(&lg, &q, &seq), &mut rng, None);
+                    if lp {
+                        rows_lp.push(lg);
+                    }
+                    t
                 };
                 self.resident.push(cur);
                 cur = nx;
-                if emit(self, &[nx], &mut made, &mut seq) {
+                if emit(self, &[nx], &mut made, &mut seq, &mut rows_lp) {
                     finish = "stop";
                     break;
                 }
@@ -436,6 +548,9 @@ impl Server<'_> {
                     }
                     toks.push(draw(&d, &mut rng, None));
                 }
+                if lp {
+                    rows_lp = rows.into_iter().take(toks.len()).collect();
+                }
             }
             // an EOS ends the window there: keep only the rows that produced the emitted tokens
             let cut = toks.iter().position(|t| EOS.contains(t)).map_or(toks.len(), |j| j + 1);
@@ -446,7 +561,7 @@ impl Server<'_> {
             accepted += keep - 1;
             drafted += drafts.len();
             cur = *toks.last().unwrap();
-            if emit(self, &toks, &mut made, &mut seq) {
+            if emit(self, &toks, &mut made, &mut seq, &mut rows_lp) {
                 finish = "stop";
                 break;
             }
@@ -455,6 +570,11 @@ impl Server<'_> {
             }
         }
         self.st = Some(st);
+        if std::env::var("WM_SERVE_TRACE").as_deref() == Ok("ids") {
+            // the request's ids for the API smoke's greedy check (bench/serve/api_smoke.py): prompt, then what was emitted
+            let w = |v: &[u32]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
+            eprintln!("[serve] ids prompt={} out={} finish={finish}", w(&q.ids), w(&seq[n..]));
+        }
         let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
         self.out.line(&format!(
             "STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps={:.2} prefill_tps={:.1}",
@@ -555,7 +675,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     };
     s.fresh_state()?;
     s.out.line(&format!(
-        "INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model={model_name} layers=40 vocab={VOCAB} chunk={chunk} session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec={} images=0 loop=0",
+        "INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model={model_name} layers=40 vocab={VOCAB} chunk={chunk} logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec={} images=0 loop=0",
         if mtp { "mtp" } else { "off" }
     ));
     s.out.line(&format!("READY {max_ctx} stop"));
@@ -618,6 +738,25 @@ mod tests {
         assert_eq!(d.len(), 1);
         let s: f64 = dist(&lg, &req(0.7, 64, 1.0, 0.0), &[]).iter().map(|x| x.1).sum();
         assert!((s - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn bias_and_lp() {
+        let r = parse_gen("GEN 4 logit_bias=5:2.5,7:-100 logprobs=2 1,2").unwrap();
+        assert_eq!(r.bias, vec![(5, 2.5), (7, f32::NEG_INFINITY)]);
+        assert!(!r.fast());
+        assert!(parse_gen("GEN 4 logit_bias=5:2,5:1 1").is_err());
+        assert!(parse_gen("GEN 4 logit_bias=5:101 1").is_err());
+        assert!(parse_gen("GEN 4 logprobs=21 1").is_err());
+        assert!(parse_gen("GEN 4 ckpt=0 pin=3 1").unwrap().fast());
+        let lg = [0.0f32, 3.0, 1.0, 2.0, 3.0];
+        let d = dist(&lg, &parse_gen("GEN 4 logit_bias=1:-100 1").unwrap(), &[]);
+        assert_eq!(d, vec![(4, 1.0)]);
+        let d = dist(&lg, &parse_gen("GEN 4 logit_bias=0:5 1").unwrap(), &[]);
+        assert_eq!(d, vec![(0, 1.0)]);
+        let l = lp_line(&[0.0, 0.0, f32::ln(2.0)], 2, 2, &[]);
+        assert_eq!(l, "LP -0.693147 2:-0.693147 0:-1.386294");
+        assert_eq!(lp_line(&[0.0, 0.0], 0, 0, &[1]), "LP -0.693147 1:-0.693147");
     }
 
     /// Speculative sampling with a point-mass draft reproduces the target distribution.
