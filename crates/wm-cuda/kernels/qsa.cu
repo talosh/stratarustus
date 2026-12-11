@@ -7,6 +7,7 @@
 //   qsa_score_k     : sum_h relu(q_h . k_g) / sqrt(128) over the complete groups, 8 rows x 32 groups per tile
 //   qsa_topk_k      : radix select of the top 512 groups (ties to the lower group), ordered compaction, + open tail
 #include <cstdint>
+#include <cstdlib>
 #include <cmath>
 
 namespace {
@@ -260,6 +261,61 @@ __global__ void __launch_bounds__(1024) qsa_topk_k(const float* __restrict__ gs,
         out[BUDGET + tid] = p < n_ctx ? p : -1;
     }
 }
+// E105: the same products as bf16_mv_k as a tiled GEMM for prefill batches (t >= 16): CTA 64 rows x 64 outputs,
+// K step 32 through shared memory (weights widened from BF16 on load), 4 x 4 outputs per thread. Same output mapping
+// (ring slots / sparse_only rows skipped); f32 accumulation in k order per 32-wide step (not bitwise bf16_mv_k).
+__global__ void __launch_bounds__(256) bf16_gemm_k(const void* __restrict__ W, int wf32, const float* __restrict__ x, int x_stride, float* __restrict__ y,
+                                                   int y_stride, int R, int K, const int* __restrict__ pos, int t, int ring, int sparse_only) {
+    __shared__ float xs[32][64 + 4], ws[32][64 + 4];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int j0 = blockIdx.y * 64, r0 = blockIdx.x * 64;
+    float acc[4][4] = {};
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        // 64 x 32 of x and of W: 2048 values each, 8 per thread (transposed into [k][row])
+#pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int i = tid + 256 * u, row = i >> 5, kk = i & 31;
+            xs[kk][row] = j0 + row < t ? x[(size_t) (j0 + row) * x_stride + k0 + kk] : 0.f;
+            float wv = 0.f;
+            if (r0 + row < R) {
+                const size_t o = (size_t) (r0 + row) * K + k0 + kk;
+                wv = wf32 ? ((const float*) W)[o] : __uint_as_float((uint32_t) ((const uint16_t*) W)[o] << 16);
+            }
+            ws[kk][row] = wv;
+        }
+        __syncthreads();
+#pragma unroll 8
+        for (int kk = 0; kk < 32; ++kk) {
+            float a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = xs[kk][ty + 16 * i], b[i] = ws[kk][tx + 16 * i];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int jx = 0; jx < 4; ++jx) acc[i][jx] = fmaf(a[i], b[jx], acc[i][jx]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int j = j0 + ty + 16 * i;
+        if (j >= t || (sparse_only && pos[j] + 1 <= NSEL)) continue;
+        const int slot = ring ? pos[j] % RING : j;
+#pragma unroll
+        for (int jx = 0; jx < 4; ++jx) {
+            const int r = r0 + tx + 16 * jx;
+            if (r < R) y[(size_t) slot * y_stride + r] = acc[i][jx];
+        }
+    }
+}
+static bool gemm_on(int t) {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("WM_QSA_GEMM");
+        on = !(e && e[0] == '0');
+    }
+    return on && t >= 16;
+}
 }  // namespace
 
 // Raw indexer keys of t rows into the ring (slot pos % 1024), then compressed keys of completed groups.
@@ -268,7 +324,10 @@ extern "C" int wm_qsa_keys(const void* wk, int wf32, const float* kn, const floa
                            int rope_dims, float base, float eps, void* stream) {
     if (t < 1 || t + GRP - 1 > RING || x_stride % 4) return 1;
     cudaStream_t s = (cudaStream_t) stream;
-    bf16_mv_k<<<IHD * 32 / 256, 256, 0, s>>>(wk, wf32, x, x_stride, raw, IHD, IHD, 2048, pos, t, 1, 0);
+    if (gemm_on(t))
+        bf16_gemm_k<<<dim3(IHD / 64, (t + 63) / 64), 256, 0, s>>>(wk, wf32, x, x_stride, raw, IHD, IHD, 2048, pos, t, 1, 0);
+    else
+        bf16_mv_k<<<IHD * 32 / 256, 256, 0, s>>>(wk, wf32, x, x_stride, raw, IHD, IHD, 2048, pos, t, 1, 0);
     qsa_compress_k<<<t, IHD, 0, s>>>(raw, comp, kn, pos, rope_dims, base, eps);
     return (int) cudaGetLastError();
 }
@@ -279,7 +338,10 @@ extern "C" int wm_qsa_select(const void* wq, int wf32, const float* qn, const fl
                              int gs_stride, int* sel, const int* pos, int t, int rope_dims, float base, float eps, int sms, void* stream) {
     if (t < 1 || x_stride % 4) return 1;
     cudaStream_t s = (cudaStream_t) stream;
-    bf16_mv_k<<<IH * IHD * 32 / 256, 256, 0, s>>>(wq, wf32, x, x_stride, qbuf, IH * IHD, IH * IHD, 2048, pos, t, 0, 1);
+    if (gemm_on(t))
+        bf16_gemm_k<<<dim3(IH * IHD / 64, (t + 63) / 64), 256, 0, s>>>(wq, wf32, x, x_stride, qbuf, IH * IHD, IH * IHD, 2048, pos, t, 0, 1);
+    else
+        bf16_mv_k<<<IH * IHD * 32 / 256, 256, 0, s>>>(wq, wf32, x, x_stride, qbuf, IH * IHD, IH * IHD, 2048, pos, t, 0, 1);
     qsa_qprep_k<<<dim3(IH, t), IHD, 0, s>>>(qbuf, qn, pos, rope_dims, base, eps);
     int gx = (gs_stride + 31) / 32;
     if (gx > 2 * sms) gx = 2 * sms;
