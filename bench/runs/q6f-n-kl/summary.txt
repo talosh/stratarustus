@@ -91,23 +91,23 @@ reference src-96k/act32: 256 positions
 src-96k/prod: n=256 KL mean 6.262e-02 p50 2.477e-03 max 1.750e+00; top-1 93.75%  top-5 overlap 77.58%
 ### src-128k (131072 tokens)
 -- ref exact vs prod
-reference /mnt/StorageMedia/agent/q6f-kl/src-128k/exact: 256 positions
-/mnt/StorageMedia/agent/q6f-kl/src-128k/prod: n=256 KL mean 9.906e-02 p50 3.300e-03 max 2.896e+00; top-1 95.70%  top-5 overlap 80.16%
+reference src-128k/exact: 256 positions
+src-128k/prod: n=256 KL mean 9.906e-02 p50 3.300e-03 max 2.896e+00; top-1 95.70%  top-5 overlap 80.16%
 -- ref exact vs kv32
-reference /mnt/StorageMedia/agent/q6f-kl/src-128k/exact: 256 positions
-/mnt/StorageMedia/agent/q6f-kl/src-128k/kv32: n=256 KL mean 1.033e-01 p50 3.101e-03 max 3.353e+00; top-1 95.70%  top-5 overlap 80.39%
+reference src-128k/exact: 256 positions
+src-128k/kv32: n=256 KL mean 1.033e-01 p50 3.101e-03 max 3.353e+00; top-1 95.70%  top-5 overlap 80.39%
 -- ref exact vs qsa32
-reference /mnt/StorageMedia/agent/q6f-kl/src-128k/exact: 256 positions
-/mnt/StorageMedia/agent/q6f-kl/src-128k/qsa32: n=256 KL mean 9.794e-02 p50 2.944e-03 max 3.285e+00; top-1 94.53%  top-5 overlap 80.16%
+reference src-128k/exact: 256 positions
+src-128k/qsa32: n=256 KL mean 9.794e-02 p50 2.944e-03 max 3.285e+00; top-1 94.53%  top-5 overlap 80.16%
 -- ref exact vs act32
-reference /mnt/StorageMedia/agent/q6f-kl/src-128k/exact: 256 positions
-/mnt/StorageMedia/agent/q6f-kl/src-128k/act32: n=256 KL mean 5.089e-03 p50 6.444e-05 max 1.304e-01; top-1 98.44%  top-5 overlap 95.63%
+reference src-128k/exact: 256 positions
+src-128k/act32: n=256 KL mean 5.089e-03 p50 6.444e-05 max 1.304e-01; top-1 98.44%  top-5 overlap 95.63%
 -- ref kv32 vs prod
-reference /mnt/StorageMedia/agent/q6f-kl/src-128k/kv32: 256 positions
-/mnt/StorageMedia/agent/q6f-kl/src-128k/prod: n=256 KL mean 6.340e-03 p50 3.973e-05 max 1.668e-01; top-1 97.66%  top-5 overlap 94.92%
+reference src-128k/kv32: 256 positions
+src-128k/prod: n=256 KL mean 6.340e-03 p50 3.973e-05 max 1.668e-01; top-1 97.66%  top-5 overlap 94.92%
 -- ref qsa32 vs prod
-reference /mnt/StorageMedia/agent/q6f-kl/src-128k/qsa32: 256 positions
-/mnt/StorageMedia/agent/q6f-kl/src-128k/prod: n=256 KL mean 5.232e-03 p50 2.666e-05 max 1.013e-01; top-1 98.44%  top-5 overlap 95.47%
+reference src-128k/qsa32: 256 positions
+src-128k/prod: n=256 KL mean 5.232e-03 p50 2.666e-05 max 1.013e-01; top-1 98.44%  top-5 overlap 95.47%
 -- ref act32 vs prod
-reference /mnt/StorageMedia/agent/q6f-kl/src-128k/act32: 256 positions
-/mnt/StorageMedia/agent/q6f-kl/src-128k/prod: n=256 KL mean 9.738e-02 p50 3.070e-03 max 2.766e+00; top-1 94.92%  top-5 overlap 79.69%
+reference src-128k/act32: 256 positions
+src-128k/prod: n=256 KL mean 9.738e-02 p50 3.070e-03 max 2.766e+00; top-1 94.92%  top-5 overlap 79.69%
