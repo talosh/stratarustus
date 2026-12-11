@@ -198,7 +198,9 @@ fn prefill_kernels_match_and_time() {
         }
         let (ea, ey) = (rel(&ag, &ar, ff), rel(&yg, &yr, dim));
         eprintln!("grouped experts t={t}: gate/up max rel err {ea:.2e}, down+combine {ey:.2e}");
-        assert!(ea < 1e-5 && ey < 1e-5, "experts {ea} {ey}");
+        // E092 DP4A experts: two int8 activation planes, relative error ~1/127^2 per block (WM_MOE_DP4A=0: f32, 1e-5)
+        let tol = if std::env::var("WM_MOE_DP4A").as_deref() == Ok("0") { 1e-5 } else { 3e-4 };
+        assert!(ea < tol && ey < tol, "experts {ea} {ey}");
         if t >= 256 {
             let gr = time_ms(10, || {
                 moe_sort(&di, t, &mut offs, &mut perm)?;

@@ -1820,6 +1820,9 @@ pub fn moe_sort(ids: &DeviceBuffer<i32>, t: usize, offs: &mut DeviceBuffer<i32>,
 #[allow(clippy::too_many_arguments)]
 pub fn moe_gate_up_g(gate: &DeviceBuffer<u8>, up: &DeviceBuffer<u8>, offs: &DeviceBuffer<i32>, perm: &DeviceBuffer<i32>, x: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, ff: usize, dim: usize, t: usize) -> Result<()> {
     assert!(x.len() >= t * dim && a.len() >= t * 8 * ff);
+    if unsafe { sys_dp::wm_moe_dp4a_on() } != 0 {
+        return ck(unsafe { sys_dp::wm_moe_gate_up_dp(gate.as_ptr() as _, up.as_ptr() as _, offs.as_ptr(), perm.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, cur_stream()) });
+    }
     ck(unsafe {
         sys_pf::wm_moe_gate_up_g(gate.as_ptr() as _, up.as_ptr() as _, offs.as_ptr(), perm.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, cur_stream())
     })
@@ -1828,6 +1831,10 @@ pub fn moe_gate_up_g(gate: &DeviceBuffer<u8>, up: &DeviceBuffer<u8>, offs: &Devi
 #[allow(clippy::too_many_arguments)]
 pub fn moe_down_g(down: &DeviceBuffer<u8>, offs: &DeviceBuffer<i32>, perm: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, yp: &mut DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
     assert!(a.len() >= t * 8 * ff && yp.len() >= t * 8 * dim && y.len() >= t * dim && w.len() >= t * 8);
+    if unsafe { sys_dp::wm_moe_dp4a_on() } != 0 {
+        ck(unsafe { sys_dp::wm_moe_down_dp(down.as_ptr() as _, offs.as_ptr(), perm.as_ptr(), a.as_ptr(), yp.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, cur_stream()) })?;
+        return ck(unsafe { sys_pf::wm_moe_combine(yp.as_ptr(), w.as_ptr(), y.as_mut_ptr(), t as c_int, dim as c_int, k as c_int, cur_stream()) });
+    }
     ck(unsafe { sys_pf::wm_moe_down_g(down.as_ptr() as _, offs.as_ptr(), perm.as_ptr(), a.as_ptr(), yp.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, cur_stream()) })?;
     ck(unsafe { sys_pf::wm_moe_combine(yp.as_ptr(), w.as_ptr(), y.as_mut_ptr(), t as c_int, dim as c_int, k as c_int, cur_stream()) })
 }
@@ -1890,4 +1897,13 @@ pub fn gr_chunk(h: &DeviceBuffer<f32>, norm_w: &DeviceBuffer<f32>, w_down: &Devi
             s.rstd.as_mut_ptr(), s.pre.as_mut_ptr(), s.tq.as_mut_ptr(), s.td.as_mut_ptr(), s.gl.as_mut_ptr(), x.as_mut_ptr(), inj.as_mut_ptr(), t as c_int, eps, cur_stream(),
         )
     })
+}
+
+mod sys_dp {
+    use std::os::raw::{c_int, c_void};
+    extern "C" {
+        pub fn wm_moe_dp4a_on() -> c_int;
+        pub fn wm_moe_gate_up_dp(gate: *const c_void, up: *const c_void, offs: *const i32, perm: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_down_dp(down: *const c_void, offs: *const i32, perm: *const i32, a: *const f32, yp: *mut f32, ff: c_int, dim: c_int, t: c_int, s: *mut c_void) -> c_int;
+    }
 }
