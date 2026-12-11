@@ -1035,6 +1035,40 @@ pub fn qsa_select(w: &QsaWeights, c: &QsaCache, sc: &mut QsaScratch, x: &DeviceB
         )
     })
 }
+mod sys_qp {
+    use std::os::raw::{c_int, c_void};
+    extern "C" {
+        pub fn wm_qsa_proj(wk: *const c_void, wq: *const c_void, wf32: c_int, x: *const f32, x_stride: c_int, raw_all: *mut f32, q_all: *mut f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_qsa_keys_pre(raw_rows: *const f32, kn: *const f32, raw: *mut f32, comp: *mut f32, pos: *const i32, t: c_int, rope_dims: c_int, base: f32, eps: f32, s: *mut c_void) -> c_int;
+        pub fn wm_qsa_select_pre(
+            q_rows: *mut f32, qn: *const f32, comp: *const f32, gs: *mut f32, gs_stride: c_int, sel: *mut i32, pos: *const i32, t: c_int, rope_dims: c_int, base: f32, eps: f32, sms: c_int,
+            s: *mut c_void,
+        ) -> c_int;
+    }
+}
+/// E106: both indexer projections of t prefill rows (x [t][x_stride]) at once: raw_all [t][128], q_all [t][512].
+pub fn qsa_proj(w: &QsaWeights, x: &DeviceBuffer<f32>, x_stride: usize, t: usize, raw_all: &mut DeviceBuffer<f32>, q_all: &mut DeviceBuffer<f32>) -> Result<()> {
+    assert!(t >= 1 && x.len() >= (t - 1) * x_stride + 2048 && raw_all.len() >= t * QSA_HD && q_all.len() >= t * 512);
+    ck(unsafe { sys_qp::wm_qsa_proj(w.k.as_ptr() as *const c_void, w.q.as_ptr() as *const c_void, w.f32w as c_int, x.as_ptr(), x_stride as c_int, raw_all.as_mut_ptr(), q_all.as_mut_ptr(), t as c_int, cur_stream()) })
+}
+/// E106: `qsa_keys` from precomputed raw key rows [t][128].
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_keys_pre(w: &QsaWeights, c: &mut QsaCache, raw_rows: &DeviceBuffer<f32>, pos: &DeviceBuffer<i32>, t: usize, rope_dims: usize, base: f32, eps: f32) -> Result<()> {
+    assert!(t >= 1 && t + QSA_GROUP - 1 <= QSA_RING && pos.len() >= t && raw_rows.len() >= t * QSA_HD);
+    ck(unsafe { sys_qp::wm_qsa_keys_pre(raw_rows.as_ptr(), w.k_norm.as_ptr(), c.raw.as_mut_ptr(), c.comp.as_mut_ptr(), pos.as_ptr(), t as c_int, rope_dims as c_int, base, eps, cur_stream()) })
+}
+/// E106: `qsa_select` from precomputed indexer q rows [t][512] (normalised and roped in place).
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_select_pre(w: &QsaWeights, c: &QsaCache, sc: &mut QsaScratch, q_rows: &mut DeviceBuffer<f32>, pos: &DeviceBuffer<i32>, t: usize, rope_dims: usize, base: f32, eps: f32) -> Result<()> {
+    assert!(t >= 1 && t <= sc.rows && pos.len() >= t && q_rows.len() >= t * 512);
+    assert!(c.comp.len() / QSA_HD <= sc.gs_stride, "scratch smaller than the cache capacity");
+    ck(unsafe {
+        sys_qp::wm_qsa_select_pre(
+            q_rows.as_mut_ptr(), w.q_norm.as_ptr(), c.comp.as_ptr(), sc.gs.as_mut_ptr(), sc.gs_stride as c_int, sc.sel.as_mut_ptr(), pos.as_ptr(), t as c_int, rope_dims as c_int, base, eps, sc.sms,
+            cur_stream(),
+        )
+    })
+}
 /// Attention of t rows over `sc.sel` (split-K). Inputs / outputs as `attn_decode_rows`. `prep`: also run the q/k norm,
 /// RoPE and K/V append (false when `attn_decode_rows` already did, in the same stream). `dense_skip`: leave rows that
 /// see <= ATTN_MAX_CTX tokens to the dense kernels (decode: bitwise unchanged there).

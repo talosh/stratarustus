@@ -318,6 +318,44 @@ static bool gemm_on(int t) {
 }
 }  // namespace
 
+namespace {
+// E106: copy t precomputed raw key rows [t][128] into the ring slots pos % RING
+__global__ void qsa_ring_put_k(const float* __restrict__ src, float* __restrict__ raw, const int* __restrict__ pos) {
+    const int j = blockIdx.x, d = threadIdx.x;
+    raw[(size_t) (pos[j] % RING) * IHD + d] = src[(size_t) j * IHD + d];
+}
+}  // namespace
+
+// E106: both indexer projections of t prefill rows at once (no ring, no skipped rows): raw_all [t][128], q_all [t][512]
+extern "C" int wm_qsa_proj(const void* wk, const void* wq, int wf32, const float* x, int x_stride, float* raw_all, float* q_all, int t, void* stream) {
+    if (t < 1 || x_stride % 4) return 1;
+    cudaStream_t s = (cudaStream_t) stream;
+    bf16_gemm_k<<<dim3(IHD / 64, (t + 63) / 64), 256, 0, s>>>(wk, wf32, x, x_stride, raw_all, IHD, IHD, 2048, nullptr, t, 0, 0);
+    bf16_gemm_k<<<dim3(IH * IHD / 64, (t + 63) / 64), 256, 0, s>>>(wq, wf32, x, x_stride, q_all, IH * IHD, IH * IHD, 2048, nullptr, t, 0, 0);
+    return (int) cudaGetLastError();
+}
+// E106: wm_qsa_keys with the raw keys precomputed (raw_rows [t][128])
+extern "C" int wm_qsa_keys_pre(const float* raw_rows, const float* kn, float* raw, float* comp, const int* pos, int t, int rope_dims, float base, float eps, void* stream) {
+    if (t < 1 || t + GRP - 1 > RING) return 1;
+    cudaStream_t s = (cudaStream_t) stream;
+    qsa_ring_put_k<<<t, IHD, 0, s>>>(raw_rows, raw, pos);
+    qsa_compress_k<<<t, IHD, 0, s>>>(raw, comp, kn, pos, rope_dims, base, eps);
+    return (int) cudaGetLastError();
+}
+// E106: wm_qsa_select with the indexer q rows precomputed (q_rows [t][512], normalised and roped in place)
+extern "C" int wm_qsa_select_pre(float* q_rows, const float* qn, const float* comp, float* gs, int gs_stride, int* sel, const int* pos, int t, int rope_dims,
+                                 float base, float eps, int sms, void* stream) {
+    if (t < 1) return 1;
+    cudaStream_t s = (cudaStream_t) stream;
+    qsa_qprep_k<<<dim3(IH, t), IHD, 0, s>>>(q_rows, qn, pos, rope_dims, base, eps);
+    int gx = (gs_stride + 31) / 32;
+    if (gx > 2 * sms) gx = 2 * sms;
+    if (gx < 1) gx = 1;
+    qsa_score_k<<<dim3(gx, (t + 7) / 8), 256, 0, s>>>(q_rows, comp, gs, gs_stride, pos, t);
+    qsa_topk_k<<<t, 1024, 0, s>>>(gs, gs_stride, sel, pos);
+    return (int) cudaGetLastError();
+}
+
 // Raw indexer keys of t rows into the ring (slot pos % 1024), then compressed keys of completed groups.
 // wk [128][2048] bf16; x rows at x + j * x_stride; raw [1024][128]; comp [max_ctx / 4][128].
 extern "C" int wm_qsa_keys(const void* wk, int wf32, const float* kn, const float* x, int x_stride, float* raw, float* comp, const int* pos, int t,

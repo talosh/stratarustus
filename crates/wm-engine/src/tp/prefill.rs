@@ -499,10 +499,30 @@ impl<'a> TpEngine<'a> {
                 }
                 // A3: QSA keys / selection / sparse attention in sub-batches of QSA_ROWS (after every row's K/V is written)
                 if let Some(qs) = qsa.as_deref_mut() {
+                    // E106: both indexer projections once over the chunk (`WM_QSA_HOIST=0`: per sub-batch), into the free
+                    // tail of `work` after the attention outputs
+                    let hoist = std::env::var("WM_QSA_HOIST").as_deref() != Ok("0") && core.len() >= sc.cap * (ok + 640);
+                    let (mut co, mut ex) = core.split_at_mut(sc.cap * ok);
+                    let (mut raw_all, mut q_all) = ex.split_at_mut(sc.cap * 128);
+                    let (Some(w), Some(cache)) = (&l.qsa, ls.qsa.as_mut()) else {
+                        return Err("QSA scratch without QSA weights / cache".into());
+                    };
+                    if hoist {
+                        cu::qsa_proj(w, &sc.x, D, t, &mut raw_all, &mut q_all).map_err(e)?;
+                    }
                     let mut j0 = 0;
                     while j0 < t {
                         let n = (t - j0).min(QSA_ROWS);
-                        self.qsa_attn(l, &mut ls.qsa, ast, qs, &sc.x.slice(j0 * D, n * D), &sc.pos.slice(j0, n), &big.slice(j0 * pr, n * pr), pr, &mut core.slice_mut(j0 * ok, n * ok), ok, n, true)?;
+                        let pos = sc.pos.slice(j0, n);
+                        if hoist {
+                            cu::qsa_keys_pre(w, cache, &raw_all.slice(j0 * 128, n * 128), &pos, n, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+                            cu::qsa_select_pre(w, cache, qs, &mut q_all.slice_mut(j0 * 512, n * 512), &pos, n, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+                        } else {
+                            cu::qsa_keys(w, cache, &sc.x.slice(j0 * D, n * D), D, &pos, n, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+                            cu::qsa_select(w, cache, qs, &sc.x.slice(j0 * D, n * D), D, &pos, n, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+                        }
+                        cu::attn_sel_rows(&big.slice(j0 * pr, n * pr), r0, r0 + r1, pr, q_norm, k_norm, ast, qs, &mut co.slice_mut(j0 * ok, n * ok), ok, &pos, n, self.rope_dims, self.rope_base, EPS, true, true)
+                            .map_err(e)?;
                         j0 += n;
                     }
                 }
