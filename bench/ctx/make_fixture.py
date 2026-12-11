@@ -57,13 +57,22 @@ def main():
             continue
         ids += tk.encode(f"// file: {f.relative_to(src)}\n{text}\n")
     ids = ids[:budget]
-    while placed < len(needles):  # depths near 1.0 land at the end of the haystack
-        d, v, num = needles[placed]
+    # Needles not placed between files: in short fixtures a single file can exceed the budget, so needles below
+    # depth 0.9 go inside the text at their depth; the rest (depths near 1.0) land at the end of the haystack,
+    # all after one truncation, so none overwrites another (the 2026-12-11 512-token fixture lost its asked needle).
+    ids = ids[:budget]
+    rest = needles[placed:]
+    for d, v, num in [x for x in rest if x[0] < 0.9]:
         enc = tk.encode(f"\n\nNote: the access code for vault {v} is {num}.\n\n")
-        ids = ids[: budget - len(enc)]
+        at = int(d * (budget - len(enc)))
+        ids = ids[:at] + enc + ids[at:]
+        meta.append({"depth": d, "vault": v, "code": num, "pos": at + 1})
+    tail = [(x, tk.encode(f"\n\nNote: the access code for vault {x[1]} is {x[2]}.\n\n")) for x in rest if x[0] >= 0.9]
+    ids = ids[: budget - sum(len(e) for _, e in tail)]
+    for (d, v, num), enc in tail:
         meta.append({"depth": d, "vault": v, "code": num, "pos": len(ids) + 1})
         ids += enc
-        placed += 1
+    meta.sort(key=lambda m: m["pos"])
     out = [2] + ids + tk.encode(question)
     Path(a.out).write_text(",".join(map(str, out)))
     Path(a.out + ".json").write_text(json.dumps({"n": len(out), "needles": meta, "ask": a.ask, "answer": q[2], "seed": a.seed}, indent=1))

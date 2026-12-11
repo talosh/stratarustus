@@ -13,7 +13,7 @@ use wm_cuda as cu;
 use wm_cuda::DeviceBuffer;
 
 mod tp;
-pub use tp::{TpEngine, TpState};
+pub use tp::{TpCheckpoint, TpEngine, TpState};
 
 const D: usize = 2048;
 const H: usize = 8192;
@@ -906,6 +906,20 @@ impl<'a> AnyEngine<'a> {
     /// `next`: the token after `tokens` (the MTP drafter, E078, fills its cache from every prefill row).
     /// C8c: `prefill` reporting progress: `cb(rows fed so far)` between chunks, `false` stops early. Returns the
     /// rows fed (all of `tokens` unless stopped).
+    /// Q6F-I1: prompt-end checkpoint (H2 only; None for the layer-split engine).
+    pub fn checkpoint(&self, st: &mut AnyState) -> R<Option<TpCheckpoint>> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.checkpoint(s).map(Some),
+            _ => Ok(None),
+        }
+    }
+    /// Q6F-I1: rewind to a checkpoint taken from this state.
+    pub fn restore(&self, st: &mut AnyState, ck: &TpCheckpoint) -> R<()> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.restore(s, ck),
+            _ => Err("checkpoints need the H2 engine".into()),
+        }
+    }
     pub fn prefill_progress(&self, st: &mut AnyState, tokens: &[u32], next: u32, cb: &mut dyn FnMut(usize) -> bool) -> R<usize> {
         match (self, &mut *st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) if en.chunked_prefill_on() => en.prefill_chunks_cb(s, tokens, next, cb),

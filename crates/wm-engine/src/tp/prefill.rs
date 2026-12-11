@@ -901,6 +901,37 @@ fn gr_rows(g: &Gr, sc: &mut PrefillScratch, inj: &mut DeviceBuffer<f32>, t: usiz
     Ok(())
 }
 
+/// Q6F-A1 study hook: `WM_DUMP_MOE=<dir>` writes the routed-expert inputs, weights and outputs of the
+/// `WM_DUMP_MOE_CALL`-th (default 80: layer 20, first half, card 0 in the pipelined path) `moe_chunk` call, for the
+/// standalone kernel bench `bench/kern/moe_bench.cu`. Never in Git (real weights).
+fn moe_dump(l: &TpLayer, sc: &PrefillScratch, t: usize, ff: usize) -> R<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let Ok(dir) = std::env::var("WM_DUMP_MOE") else { return Ok(()) };
+    let want = std::env::var("WM_DUMP_MOE_CALL").ok().and_then(|v| v.parse().ok()).unwrap_or(80usize);
+    if CALLS.fetch_add(1, Ordering::Relaxed) != want {
+        return Ok(());
+    }
+    cu::synchronize().map_err(e)?;
+    let w = |name: &str, b: &[u8]| std::fs::write(format!("{dir}/{name}"), b).map_err(|x| format!("{dir}/{name}: {x}"));
+    fn bytes<T: Copy>(v: &[T]) -> &[u8] {
+        // SAFETY: plain-old-data slices viewed as bytes for a file write.
+        unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+    }
+    std::fs::create_dir_all(&dir).map_err(|x| x.to_string())?;
+    w("x.f32", bytes(&sc.x.to_vec().map_err(e)?[..t * D]))?;
+    w("ids.i32", bytes(&sc.ids.to_vec().map_err(e)?[..t * 8]))?;
+    w("wts.f32", bytes(&sc.wts.to_vec().map_err(e)?[..t * 8]))?;
+    w("act.f32", bytes(&sc.act.to_vec().map_err(e)?[..t * 8 * ff]))?;
+    w("y.f32", bytes(&sc.y.to_vec().map_err(e)?[..t * D]))?;
+    w("gate.q6s", &l.gate_exps.to_vec().map_err(e)?)?;
+    w("up.q6s", &l.up_exps.to_vec().map_err(e)?)?;
+    w("down.q6s", &l.down_exps.to_vec().map_err(e)?)?;
+    w("meta.txt", format!("t {t}\nff {ff}\ndim {D}\n").as_bytes())?;
+    eprintln!("[dump] routed-expert call {want}: t = {t}, ff = {ff} -> {dir}");
+    Ok(())
+}
+
 /// Routed + shared experts over the chunk.
 #[allow(clippy::too_many_arguments)]
 fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>, perm: &mut DeviceBuffer<i32>, t: usize, k: usize, ne: usize) -> R<()> {
@@ -914,6 +945,7 @@ fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>,
     cu::moe_sort(&sc.ids, t, offs, perm).map_err(e)?;
     cu::moe_gate_up_g(&l.gate_exps, &l.up_exps, offs, perm, &sc.x, &mut sc.act, ff, D, t).map_err(e)?;
     cu::moe_down_g(&l.down_exps, offs, perm, &sc.wts, &sc.act, &mut sc.work, &mut sc.y, ff, D, k, t).map_err(e)?;
+    moe_dump(l, sc, t, ff)?;
     match (&l.sh_gate, &l.sh_up) {
         (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) if kk % 64 == 0 => {
             sc.qx.set(&sc.x, t * D)?;

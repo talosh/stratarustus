@@ -50,6 +50,12 @@ pub struct TpEngine<'a> {
     mtp: Option<mtp::Mtp>,
 }
 
+/// Q6F-I1: a host copy of a state's recurrent and ring buffers at position `pos` (`TpEngine::checkpoint`).
+pub struct TpCheckpoint {
+    pub pos: usize,
+    bufs: Vec<Vec<f32>>,
+}
+
 pub struct TpState {
     layers: Vec<[LayerState; 2]>,
     ple: wm_ref::State,
@@ -378,6 +384,83 @@ impl<'a> TpEngine<'a> {
     pub fn new_state(&self) -> R<TpState> {
         let cap = std::env::var("WM_MAX_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(cu::ATTN_MAX_CTX);
         self.new_state_ctx(cap)
+    }
+
+    /// Q6F-I1: the device buffers that carry a state's history beyond its KV rows, in a fixed order with their card:
+    /// GDN conv / S / C, the PLE rings, the QSA raw-key rings and the drafter's KV ring. KV rows (resident or the
+    /// paged host copy) and QSA compressed keys below a position stay valid by construction (they are rewritten in
+    /// order past it), so these plus the position are a complete checkpoint.
+    fn ck_bufs(st: &mut TpState) -> Vec<(usize, &mut DeviceBuffer<f32>)> {
+        let mut v: Vec<(usize, &mut DeviceBuffer<f32>)> = vec![];
+        for pair in st.layers.iter_mut() {
+            for (c, ls) in pair.iter_mut().enumerate() {
+                if let MixState::Gdn(g) = &mut ls.mix {
+                    v.push((c, &mut g.conv));
+                    v.push((c, &mut g.s));
+                    v.push((c, &mut g.c));
+                }
+                if let Some(p) = ls.ple.as_mut() {
+                    v.push((c, &mut p.ring));
+                    v.push((c, &mut p.gv));
+                    v.push((c, &mut p.gvn));
+                }
+                if let Some(q) = ls.qsa.as_mut() {
+                    v.push((c, &mut q.raw));
+                }
+            }
+        }
+        if let Some(m) = st.mtp.as_mut() {
+            v.push((0, &mut m.kv.k));
+            v.push((0, &mut m.kv.v));
+        }
+        v
+    }
+    /// Q6F-I1: host copy of the state at its current position (prompt-end checkpoint).
+    pub fn checkpoint(&self, st: &mut TpState) -> R<TpCheckpoint> {
+        for &d in &self.devs {
+            cu::set_device(d).map_err(e)?;
+            cu::synchronize().map_err(e)?;
+        }
+        let pos = st.pos;
+        let devs = self.devs;
+        let mut bufs = vec![];
+        for (c, b) in Self::ck_bufs(st) {
+            cu::set_device(devs[c]).map_err(e)?;
+            bufs.push(b.to_vec().map_err(e)?);
+        }
+        Ok(TpCheckpoint { pos, bufs })
+    }
+    /// Q6F-I1: rewind the state to a checkpoint taken from it (same capacity). The tokens fed after the checkpoint are
+    /// forgotten; the caller must feed at least one prompt row before decoding (a paged state rebuilds its page pool
+    /// at the end of every prompt).
+    pub fn restore(&self, st: &mut TpState, ck: &TpCheckpoint) -> R<()> {
+        if ck.pos > st.pos || ck.pos > st.ple.n_tokens() {
+            return Err(format!("checkpoint at {} is past the state ({} positions)", ck.pos, st.pos));
+        }
+        for &d in &self.devs {
+            cu::set_device(d).map_err(e)?;
+            cu::synchronize().map_err(e)?;
+        }
+        let devs = self.devs;
+        let bufs = Self::ck_bufs(st);
+        if bufs.len() != ck.bufs.len() {
+            return Err("checkpoint from a different state layout".into());
+        }
+        for ((c, b), h) in bufs.into_iter().zip(&ck.bufs) {
+            if b.len() != h.len() {
+                return Err("checkpoint from a different state layout".into());
+            }
+            cu::set_device(devs[c]).map_err(e)?;
+            b.copy_from(h).map_err(e)?;
+        }
+        st.pos = ck.pos;
+        st.ple.truncate_tokens(ck.pos);
+        st.ple.pos = ck.pos.saturating_sub(1);
+        Ok(())
+    }
+    /// Q6F-I1: bytes a checkpoint of this state takes in host memory.
+    pub fn checkpoint_bytes(st: &mut TpState) -> usize {
+        Self::ck_bufs(st).iter().map(|(_, b)| b.len() * 4).sum()
     }
 
     /// A3: a state holding up to `cap` tokens (rounded up to a multiple of 4). Past ATTN_MAX_CTX the QSA indexer runs

@@ -21,7 +21,10 @@
 //! for a point-mass draft: draft d is kept with probability p(d), otherwise the token is drawn from p without d.
 //!
 //! Prefix reuse: the state stays between requests. A prompt that extends the tokens fed so far continues from there
-//! (RESUME n); anything else starts a fresh state (the recurrent state cannot be rewound).
+//! (RESUME n). Q6F-I1: each prompt also leaves a checkpoint just after its last <|im_start|> (host copy of the
+//! recurrent and ring state, ~40-80 MiB, the last two kept); a prompt that diverges after a checkpoint (a template
+//! that rewrites the previous assistant turn, e.g. dropping its reasoning) rewinds there and feeds only the rest
+//! (RESUME p). Anything else starts a fresh state. `WM_CKPT=0` disables checkpoints.
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
@@ -31,6 +34,14 @@ use wm_engine::{AnyEngine, AnyState};
 
 const EOS: [u32; 2] = [248046, 248044]; // <|im_end|>, <|endoftext|> (generation_config.json)
 const VOCAB: usize = 248320;
+/// Q6F-I1: <|im_start|>; prompt-end checkpoints sit just after a prompt's last one.
+const IM_START: u32 = 248045;
+/// Q6F-I1: rows a request must feed before its checkpoint position for a checkpoint to be taken.
+const CKPT_MIN: usize = 0;
+/// Q6F-I1: `WM_CKPT=0` disables prompt-end checkpoints.
+fn ckpt_off() -> bool {
+    std::env::var("WM_CKPT").as_deref() == Ok("0")
+}
 
 #[derive(Clone, Debug)]
 struct Req {
@@ -367,6 +378,8 @@ struct Server<'a> {
     en: AnyEngine<'a>,
     st: Option<AnyState>,
     resident: Vec<u32>, // tokens fed into `st`
+    /// Q6F-I1: prompt-end checkpoints of `st` (oldest first, at most 2), each valid while `resident` keeps its prefix
+    ckpts: Vec<wm_engine::TpCheckpoint>,
     max_ctx: usize,
     mtp: bool,
     depth: usize,
@@ -387,6 +400,7 @@ impl Server<'_> {
         self.st = None; // free the old state's buffers first
         self.st = Some(self.en.new_state_ctx(self.max_ctx)?);
         self.resident.clear();
+        self.ckpts.clear();
         Ok(())
     }
 
@@ -400,12 +414,19 @@ impl Server<'_> {
         // prefix reuse: continue when the prompt extends what the state holds
         let reuse = !self.resident.is_empty() && n > self.resident.len() && q.ids[..self.resident.len()] == self.resident[..];
         let common = self.resident.iter().zip(&q.ids).take_while(|(a, b)| a == b).count();
+        // Q6F-I1: a prompt that leaves the fed tokens after a checkpoint rewinds to the latest checkpoint at or before
+        // the divergence (at least one prompt row must follow it: the prompt pass rebuilds a paged state's pool)
+        let ck = if reuse || self.st.is_none() || ckpt_off() {
+            None
+        } else {
+            self.ckpts.iter().rposition(|c| c.pos <= common && c.pos + 1 < n)
+        };
         eprintln!(
             "[serve] GEN prompt {n} max_new {} {} resident {} common {common} -> {}",
             q.max_new,
             if q.greedy() { "greedy".to_string() } else { format!("T={} top_k={} top_p={} min_p={}", q.temperature, q.top_k, q.top_p, q.min_p) },
             self.resident.len(),
-            if reuse { "resume" } else { "fresh" }
+            if reuse { "resume".to_string() } else if let Some(i) = ck { format!("restore {}", self.ckpts[i].pos) } else { "fresh".to_string() }
         );
         if !reuse && !self.resident.is_empty() && std::env::var_os("WM_SERVE_TRACE").is_some() {
             let w = |v: &[u32]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
@@ -413,7 +434,14 @@ impl Server<'_> {
             eprintln!("[serve]   resident[{lo}..]: {}", w(&self.resident[lo..(common + 12).min(self.resident.len())]));
             eprintln!("[serve]   prompt[{lo}..]:   {}", w(&q.ids[lo..(common + 12).min(n)]));
         }
-        if !reuse || self.st.is_none() {
+        if let Some(i) = ck {
+            let t_r = Instant::now();
+            let p = self.ckpts[i].pos;
+            self.en.restore(self.st.as_mut().unwrap(), &self.ckpts[i])?;
+            self.ckpts.truncate(i + 1);
+            self.resident.truncate(p);
+            eprintln!("[serve] checkpoint restored at {p} (common {common}) in {:.1} ms", t_r.elapsed().as_secs_f64() * 1e3);
+        } else if !reuse || self.st.is_none() {
             self.fresh_state()?;
         }
         let start = self.resident.len();
@@ -425,17 +453,45 @@ impl Server<'_> {
         let mut st = self.st.take().unwrap();
         let mut fed = start;
         let mut cancelled = false;
+        // Q6F-I1: the checkpoint position: just after the prompt's last <|im_start|> (the turn header the next request
+        // repeats even when the template rewrites this turn), when it leaves at least one row for a second pass
+        let cpos = if ckpt_off() { None } else { q.ids[..n - 1].iter().rposition(|&t| t == IM_START).map(|i| i + 1).filter(|&p| p > fed + CKPT_MIN && p + 1 < n) };
+        let mut pieces = vec![];
         if fed + 1 < n {
+            match cpos {
+                Some(p) => {
+                    pieces.push((fed, p, true));
+                    pieces.push((p, n - 1, false));
+                }
+                None => pieces.push((fed, n - 1, false)),
+            }
+        }
+        for (a, b, take_ck) in pieces {
+            if cancelled {
+                break;
+            }
             let (en, out, rx, pending, quit) = (&self.en, &mut self.out, &self.rx, &mut self.pending, &mut self.quit);
-            let got = en.prefill_progress(&mut st, &q.ids[fed..n - 1], q.ids[n - 1], &mut |k| {
+            let got = en.prefill_progress(&mut st, &q.ids[a..b], q.ids[b], &mut |k| {
                 let ms = t_req.elapsed().as_secs_f64() * 1e3;
-                out.line(&format!("PP {} {n} {ms:.0} {:.1}", start + k, k as f64 / (ms / 1e3).max(1e-9)));
+                out.line(&format!("PP {} {n} {ms:.0} {:.1}", a + k, (a + k - start) as f64 / (ms / 1e3).max(1e-9)));
                 let stop = poll(rx, pending, quit);
                 cancelled |= stop;
                 !stop
             })?;
-            self.resident.extend_from_slice(&q.ids[fed..fed + got]);
-            fed += got;
+            self.resident.extend_from_slice(&q.ids[a..a + got]);
+            fed = a + got;
+            if take_ck && fed == b && !cancelled {
+                let t_c = Instant::now();
+                if let Some(c) = self.en.checkpoint(&mut st)? {
+                    if self.ckpts.len() == 2 {
+                        self.ckpts.remove(0);
+                    }
+                    self.ckpts.push(c);
+                    eprintln!("[serve] checkpoint at {fed} in {:.1} ms", t_c.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+        }
+        if fed > start {
             let ms = t_req.elapsed().as_secs_f64() * 1e3;
             self.out.line(&format!("PP {fed} {n} {ms:.0} {:.1}", (fed - start) as f64 / (ms / 1e3).max(1e-9)));
             if !cancelled && self.poll_stop() {
@@ -785,6 +841,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         en,
         st: None,
         resident: vec![],
+        ckpts: vec![],
         max_ctx,
         mtp,
         depth,
