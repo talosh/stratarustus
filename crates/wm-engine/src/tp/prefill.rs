@@ -615,7 +615,13 @@ impl<'a> TpEngine<'a> {
             let nn = (n - j0).min(sb);
             sc.qx.set(&sc.x, n * D)?;
             let (xq, xd) = (sc.qx.q.slice(j0 * D, nn * D), sc.qx.d.slice(j0 * D / 32, nn * D / 32));
-            if grouped {
+            if let Some([g6, u6, d6]) = &m.q6 {
+                // E102: Q6_K drafter experts: the trunk's grouped kernels
+                let (offs, perm) = (&mut p.offs[0], &mut p.perm[0]);
+                cu::moe_sort(&sc.ids.slice(j0 * 8, nn * 8), nn, offs, perm).map_err(e)?;
+                cu::moe_gate_up_g(g6, u6, offs, perm, &sc.x.slice(j0 * D, nn * D), &mut sc.act, ff, D, nn).map_err(e)?;
+                cu::moe_down_g(d6, offs, perm, &sc.wts.slice(j0 * 8, nn * 8), &sc.act, &mut sc.work, &mut sc.y.slice_mut(j0 * D, nn * D), ff, D, k, nn).map_err(e)?;
+            } else if grouped {
                 let (offs, perm) = (&mut p.offs[0], &mut p.perm[0]);
                 cu::moe_sort(&sc.ids.slice(j0 * 8, nn * 8), nn, offs, perm).map_err(e)?;
                 cu::moe_q8_grouped(&m.experts, m.blob, offs, perm, &sc.x.slice(j0 * D, nn * D), &sc.wts.slice(j0 * 8, nn * 8), &mut sc.act, &mut sc.work, &mut sc.y.slice_mut(j0 * D, nn * D), ff, D, nn)

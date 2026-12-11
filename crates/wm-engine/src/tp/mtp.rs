@@ -29,6 +29,9 @@ pub(crate) struct Mtp {
     pub(super) sh_down: DevMat,
     pub(super) experts: DeviceBuffer<u8>,
     pub(super) blob: usize,
+    /// E102 (default; `WM_MTP_EXPERTS=q8` keeps Q8_0): the routed experts requantised to padded Q6_K in the trunk's layout
+    /// (gate / up [n_exp][ff][2048], down [n_exp][2048][ff]); `experts` is then empty
+    pub(super) q6: Option<[DeviceBuffer<u8>; 3]>,
     pub(super) ff: usize,
     pub(super) n_exp: usize,
     pub(super) n_used: usize,
@@ -115,7 +118,9 @@ impl Mtp {
         };
         let (attn_gr, mlp_gr, mix_gr) = (gr("attn_hyper_connection", true)?, gr("mlp_hyper_connection", true)?, gr("hyper_connection_mixer", false)?);
         let (eb, blob, n_exp, ff) = w.experts();
-        let experts = DeviceBuffer::from_slice(eb).map_err(e)?;
+        let q6 = if std::env::var("WM_MTP_EXPERTS").as_deref() != Ok("q8") && ff % 256 == 0 { Some(requant_q6(eb, blob, n_exp, ff)?) } else { None };
+        let experts = if q6.is_some() { DeviceBuffer::new(1).map_err(e)? } else { DeviceBuffer::from_slice(eb).map_err(e)? };
+        let q6_bytes = q6.as_ref().map_or(0, |b| b.iter().map(|x| x.len()).sum::<usize>());
         // draft head: the trunk head's rows of the draft vocabulary (all rows if the subset is absent)
         let dvocab: Vec<u32> = if w.dvocab.is_empty() { (0..reference.n_vocab as u32).collect() } else { w.dvocab.clone() };
         let mut ranges: Vec<Range<usize>> = vec![];
@@ -153,12 +158,13 @@ impl Mtp {
             w_hn: dev_f("pre_fc_norm_hidden.weight")?,
             q_norm: dev_f("self_attn.q_norm.weight")?,
             k_norm: dev_f("self_attn.k_norm.weight")?,
-            bytes: bytes + experts.len() + head.bytes() + attn_gr.bytes() + mlp_gr.bytes() + mix_gr.bytes(),
+            bytes: bytes + experts.len() + q6_bytes + head.bytes() + attn_gr.bytes() + mlp_gr.bytes() + mix_gr.bytes(),
             attn_gr,
             mlp_gr,
             mix_gr,
             experts,
             blob,
+            q6,
             ff,
             n_exp,
             n_used: reference.n_used(),
@@ -314,8 +320,13 @@ impl<'a> TpEngine<'a> {
         for j in 0..t {
             cu::moe_route(&s.logits_r.slice(j * ne, ne), ne, k, &mut s.ids.slice_mut(j * 8, k), &mut s.wts.slice_mut(j * 8, k)).map_err(e)?;
         }
-        cu::mtp_gate_up_q8(&m.experts, m.blob, &s.ids, &s.qx.q, &s.qx.d, &mut s.act, ff, k, t).map_err(e)?;
-        cu::mtp_down_q8(&m.experts, m.blob, &s.ids, &s.wts, &s.act, &mut s.y, ff, k, t).map_err(e)?;
+        if let Some([g6, u6, d6]) = &m.q6 {
+            cu::moe_gate_up_q6k_pt(g6, u6, &s.ids, &s.x, &mut s.act, ff, D, k, t).map_err(e)?;
+            cu::moe_down_q6k_pt(d6, &s.ids, &s.wts, &s.act, &mut s.y, ff, D, k, t).map_err(e)?;
+        } else {
+            cu::mtp_gate_up_q8(&m.experts, m.blob, &s.ids, &s.qx.q, &s.qx.d, &mut s.act, ff, k, t).map_err(e)?;
+            cu::mtp_down_q8(&m.experts, m.blob, &s.ids, &s.wts, &s.act, &mut s.y, ff, k, t).map_err(e)?;
+        }
         m.sh_inp.mvq_t(&s.x, &s.qx, &mut s.gl, t)?;
         m.sh_gate.mvq_t(&s.x, &s.qx, &mut s.g, t)?;
         m.sh_up.mvq_t(&s.x, &s.qx, &mut s.u, t)?;
@@ -399,4 +410,46 @@ impl<'a> TpEngine<'a> {
         }
         Ok(d)
     }
+}
+
+/// E102: the drafter's Q8_0 expert blobs (gate [ff][2048], up [ff][2048], down [2048][ff] per expert) requantised
+/// to padded Q6_K (drafts only; verification stays exact). 8 threads.
+fn requant_q6(eb: &[u8], blob: usize, n_exp: usize, ff: usize) -> R<[DeviceBuffer<u8>; 3]> {
+    let t0 = std::time::Instant::now();
+    let (rg, rd) = ((D / 32) * 34, (ff / 32) * 34);
+    let job = |ex: usize| -> [Vec<u8>; 3] {
+        let b = &eb[ex * blob..(ex + 1) * blob];
+        let mut out = [vec![], vec![], vec![]];
+        let row = |src: &[u8], k: usize, o: &mut Vec<u8>| {
+            let x = wm_cpu::q8_0::dequantize_row(src, k);
+            let mut q = vec![];
+            wm_cpu::q6_k::quantize_row(&x, &mut q);
+            o.extend_from_slice(&q);
+        };
+        for r in 0..ff {
+            row(&b[r * rg..(r + 1) * rg], D, &mut out[0]);
+            row(&b[(ff + r) * rg..(ff + r + 1) * rg], D, &mut out[1]);
+        }
+        let down = &b[2 * ff * rg..];
+        for r in 0..D {
+            row(&down[r * rd..(r + 1) * rd], ff, &mut out[2]);
+        }
+        out
+    };
+    let nth = 8;
+    let parts: Vec<Vec<[Vec<u8>; 3]>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..nth).map(|i| sc.spawn(move || (i..n_exp).step_by(nth).map(job).collect::<Vec<_>>())).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut all = [vec![], vec![], vec![]];
+    for ex in 0..n_exp {
+        let p = &parts[ex % nth][ex / nth];
+        for i in 0..3 {
+            all[i].extend_from_slice(&p[i]);
+        }
+    }
+    let up = |v: &Vec<u8>| DeviceBuffer::from_slice(&cu::q6k_pad212(v)).map_err(e);
+    let r = [up(&all[0])?, up(&all[1])?, up(&all[2])?];
+    eprintln!("mtp: experts requantised Q8_0 -> Q6_K in {:.1} s ({:.0} MiB)", t0.elapsed().as_secs_f64(), r.iter().map(|b| b.len()).sum::<usize>() as f64 / 1048576.0);
+    Ok(r)
 }
