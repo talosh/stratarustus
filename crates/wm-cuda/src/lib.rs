@@ -1098,7 +1098,7 @@ impl KvPaged {
         let p = KvPaged {
             cap,
             n_slots,
-            map: DeviceBuffer::new(nb + 5 * n_slots + 16)?,
+            map: DeviceBuffer::new(nb.div_ceil(4) * 4 + 5 * n_slots.div_ceil(4) * 4 + 16)?,
             hk_tab: DeviceBuffer::from_slice(&vec![0u64; nseg])?,
             hv_tab: DeviceBuffer::from_slice(&vec![0u64; nseg])?,
             host_k: vec![],
@@ -1108,9 +1108,10 @@ impl KvPaged {
         Ok(p)
     }
     fn arrays(&self) -> [*mut i32; 7] {
-        let (nb, s) = (self.cap / 4, self.n_slots);
+        // every array 16-byte aligned (the ctl block holds 64-bit counters; an odd page count misaligned them)
+        let (nb, s) = ((self.cap / 4).div_ceil(4) * 4, self.n_slots.div_ceil(4) * 4);
         let b = self.map.as_ptr() as *mut i32;
-        // SAFETY: offsets inside `map` (nb + 5 S + 16 ints)
+        // SAFETY: offsets inside `map` (nb + 5 S + 16 ints, padded)
         unsafe { [b, b.add(nb), b.add(nb + s), b.add(nb + 2 * s), b.add(nb + 3 * s), b.add(nb + 3 * s + 16), b.add(nb + 4 * s + 16)] }
     }
     /// Every dynamic slot free, pages < KV_FIXED identity, counters zero.
