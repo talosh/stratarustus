@@ -191,7 +191,7 @@ identical. Paired TTFT changes and sample timing ranges are in the
 
 ## Rust Q6 prefill after the A4 campaign, 2026-12-11
 
-Two P5000s, H2 tensor parallel, `strata-wm generate` with warm pages. The values are prompt t/s as the engine reports it, the mean of two runs. Settings: `WM_Q8_PLANES=1 WM_GRAPH=1`; MTP on where marked. Fixtures are `bench/ctx/mix-*.tokens`, which are local and not committed (their source text is not cleared for this public repo); the 2K prompt is the A4-4 prompt. Detail, history and profile: [docs/PREFILL_OPTIMISATION.md](docs/PREFILL_OPTIMISATION.md); each step is in EXPERIMENTS.md (A4-7 … A4-33).
+Two P5000s, H2 tensor parallel, `strata-wm generate` with warm pages. The values are prompt t/s as the engine reports it, the mean of two runs. Settings: `WM_Q8_PLANES=1 WM_GRAPH=1`; MTP on where marked. Fixtures are `bench/ctx/mix-*.tokens`, which are local and not committed (their source text is not cleared for this public repo); the 2K prompt is the A4-4 prompt. Detail, history and profile: [docs/PREFILL_OPTIMISATION.md](docs/PREFILL_OPTIMISATION.md); each step is in EXPERIMENTS.md (A4-7 … A4-34).
 
 | Prompt | Default (f32 KV) | `WM_KV=f16` (opt-in, lossy) | Upstream B2 (nearest length) |
 |---:|---:|---:|---:|
