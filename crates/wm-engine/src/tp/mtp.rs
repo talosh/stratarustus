@@ -32,6 +32,9 @@ pub(crate) struct Mtp {
     /// E102 (default; `WM_MTP_EXPERTS=q8` keeps Q8_0): the routed experts requantised to padded Q6_K in the trunk's layout
     /// (gate / up [n_exp][ff][2048], down [n_exp][2048][ff]); `experts` is then empty
     pub(super) q6: Option<[DeviceBuffer<u8>; 3]>,
+    /// V9 (`WM_MTP_SPLIT`, default on with two cards): the routed experts split by ff halves like the trunk's: `q6` holds
+    /// card 0's half, this card 1's (device, gate, up, down); each drafter pass sends its MoE input rows to card 1
+    pub(super) split: Option<(i32, [DeviceBuffer<u8>; 3])>,
     pub(super) ff: usize,
     pub(super) n_exp: usize,
     pub(super) n_used: usize,
@@ -59,6 +62,8 @@ pub(crate) struct MtpState {
     pub(super) stage: [(cu::PinnedHost<f32>, cu::PinnedHost<i32>, cu::Event, bool); 2],
     pub(super) next_stage: usize,
     /// E087: prompt passes on card 0's side stream: inputs ready (main) / pass done (side)
+    /// V9: card 1's half of the routed experts
+    pub(super) s1: Option<Split1>,
     pub(super) ev_ready: cu::Event,
     pub(super) ev_done: cu::Event,
     pub(super) side_pending: bool,
@@ -89,7 +94,7 @@ pub(crate) enum Src {
 
 impl Mtp {
     /// `share`: card 0's trunk head rows when they are Q8 planes (V5).
-    pub(crate) fn load(files: &[GgufFile], dir: &str, dev: i32, reference: &wm_ref::Model, share: Option<usize>) -> R<Self> {
+    pub(crate) fn load(files: &[GgufFile], dir: &str, dev: i32, reference: &wm_ref::Model, share: Option<usize>, dev1: Option<i32>) -> R<Self> {
         let w = wm_ref::mtp::MtpWeights::load(dir)?;
         cu::set_device(dev).map_err(e)?;
         let planes = std::env::var("WM_Q8_PLANES").as_deref() == Ok("1");
@@ -134,7 +139,34 @@ impl Mtp {
         };
         let (attn_gr, mlp_gr, mix_gr) = (gr("attn_hyper_connection", true)?, gr("mlp_hyper_connection", true)?, gr("hyper_connection_mixer", false)?);
         let (eb, blob, n_exp, ff) = w.experts();
-        let q6 = if std::env::var("WM_MTP_EXPERTS").as_deref() != Ok("q8") && ff % 256 == 0 { Some(requant_q6(eb, blob, n_exp, ff)?) } else { None };
+        let raw = if std::env::var("WM_MTP_EXPERTS").as_deref() != Ok("q8") && ff % 256 == 0 { Some(requant_q6(eb, blob, n_exp, ff)) } else { None };
+        let dev1 = dev1.filter(|_| ff == 512 && std::env::var("WM_MTP_SPLIT").as_deref() != Ok("0"));
+        let up = |v: &[u8]| DeviceBuffer::from_slice(&cu::q6k_split8(v)).map_err(e);
+        let (q6, split) = match (&raw, dev1) {
+            (Some(all), Some(d1)) => {
+                // V9: card c gets ff rows [256 c, 256 c + 256) of gate / up per expert, Q6_K block c of every down row
+                let rg = (D / 256) * 210;
+                let half = |c: usize| -> [Vec<u8>; 3] {
+                    let mut g = Vec::with_capacity(all[0].len() / 2);
+                    let mut u = Vec::with_capacity(all[1].len() / 2);
+                    for ex in 0..n_exp {
+                        let r0 = (ex * ff + c * ff / 2) * rg;
+                        g.extend_from_slice(&all[0][r0..r0 + ff / 2 * rg]);
+                        u.extend_from_slice(&all[1][r0..r0 + ff / 2 * rg]);
+                    }
+                    let d: Vec<u8> = all[2].chunks_exact(2 * 210).flat_map(|row| row[c * 210..c * 210 + 210].iter().copied()).collect();
+                    [g, u, d]
+                };
+                let (h0, h1) = (half(0), half(1));
+                let q0 = [up(&h0[0])?, up(&h0[1])?, up(&h0[2])?];
+                cu::set_device(d1).map_err(e)?;
+                let q1 = [up(&h1[0])?, up(&h1[1])?, up(&h1[2])?];
+                cu::set_device(dev).map_err(e)?;
+                (Some(q0), Some((d1, q1)))
+            }
+            (Some(all), None) => (Some([up(&all[0])?, up(&all[1])?, up(&all[2])?]), None),
+            _ => (None, None),
+        };
         let experts = if q6.is_some() { DeviceBuffer::new(1).map_err(e)? } else { DeviceBuffer::from_slice(eb).map_err(e)? };
         let q6_bytes = q6.as_ref().map_or(0, |b| b.iter().map(|x| x.len()).sum::<usize>());
         // draft head: the trunk head's rows of the draft vocabulary (all rows if the subset is absent)
@@ -194,6 +226,7 @@ impl Mtp {
             experts,
             blob,
             q6,
+            split,
             ff,
             n_exp,
             n_used: reference.n_used(),
@@ -235,6 +268,10 @@ impl MtpState {
                 (cu::PinnedHost::new(ROWS * D).map_err(e)?, cu::PinnedHost::new(ROWS).map_err(e)?, cu::Event::new().map_err(e)?, false),
             ],
             next_stage: 0,
+            s1: match &m.split {
+                Some((d1, _)) => Some(Split1::new(*d1)?),
+                None => None,
+            },
             ev_ready: cu::Event::new().map_err(e)?,
             ev_done: cu::Event::new().map_err(e)?,
             side_pending: false,
@@ -364,8 +401,15 @@ impl<'a> TpEngine<'a> {
             cu::moe_route(&s.logits_r.slice(j * ne, ne), ne, k, &mut s.ids.slice_mut(j * 8, k), &mut s.wts.slice_mut(j * 8, k)).map_err(e)?;
         }
         if let Some([g6, u6, d6]) = &m.q6 {
-            cu::moe_gate_up_q6k_pt(g6, u6, &s.ids, &s.x, &mut s.act, ff, D, k, t).map_err(e)?;
-            cu::moe_down_q6k_pt(d6, &s.ids, &s.wts, &s.act, &mut s.y, ff, D, k, t).map_err(e)?;
+            let fe = m.ff_card();
+            if let (Some((_, q1)), Some(s1)) = (&m.split, ms.s1.as_mut()) {
+                s1.start(q1, &s.x, &s.ids, &s.wts, t, k, false)?;
+            }
+            cu::moe_gate_up_q6k_pt(g6, u6, &s.ids, &s.x, &mut s.act, fe, D, k, t).map_err(e)?;
+            cu::moe_down_q6k_pt(d6, &s.ids, &s.wts, &s.act, &mut s.y, fe, D, k, t).map_err(e)?;
+            if let Some(s1) = ms.s1.as_mut() {
+                s1.finish(&mut s.y, t)?;
+            }
         } else {
             cu::mtp_gate_up_q8(&m.experts, m.blob, &s.ids, &s.qx.q, &s.qx.d, &mut s.act, ff, k, t).map_err(e)?;
             cu::mtp_down_q8(&m.experts, m.blob, &s.ids, &s.wts, &s.act, &mut s.y, ff, k, t).map_err(e)?;
@@ -465,7 +509,8 @@ impl<'a> TpEngine<'a> {
 
 /// E102: the drafter's Q8_0 expert blobs (gate [ff][2048], up [ff][2048], down [2048][ff] per expert) requantised
 /// to padded Q6_K (drafts only; verification stays exact). 8 threads.
-fn requant_q6(eb: &[u8], blob: usize, n_exp: usize, ff: usize) -> R<[DeviceBuffer<u8>; 3]> {
+/// Q6_K bytes (GGUF blocks) of the gate, up and down expert stacks.
+fn requant_q6(eb: &[u8], blob: usize, n_exp: usize, ff: usize) -> [Vec<u8>; 3] {
     let t0 = std::time::Instant::now();
     let (rg, rd) = ((D / 32) * 34, (ff / 32) * 34);
     let job = |ex: usize| -> [Vec<u8>; 3] {
@@ -499,8 +544,107 @@ fn requant_q6(eb: &[u8], blob: usize, n_exp: usize, ff: usize) -> R<[DeviceBuffe
             all[i].extend_from_slice(&p[i]);
         }
     }
-    let up = |v: &Vec<u8>| DeviceBuffer::from_slice(&cu::q6k_split8(v)).map_err(e);
-    let r = [up(&all[0])?, up(&all[1])?, up(&all[2])?];
-    eprintln!("mtp: experts requantised Q8_0 -> Q6_K in {:.1} s ({:.0} MiB)", t0.elapsed().as_secs_f64(), r.iter().map(|b| b.len()).sum::<usize>() as f64 / 1048576.0);
-    Ok(r)
+    eprintln!("mtp: experts requantised Q8_0 -> Q6_K in {:.1} s ({:.0} MiB)", t0.elapsed().as_secs_f64(), all.iter().map(|b| b.len()).sum::<usize>() as f64 / 1048576.0);
+    all
+}
+
+impl Mtp {
+    /// The ff rows of every routed expert on one card (half when split, V9).
+    pub(super) fn ff_card(&self) -> usize {
+        if self.split.is_some() { self.ff / 2 } else { self.ff }
+    }
+}
+
+/// V9: card 1's side of the split drafter MoE. Rows go card 0 -> pinned host -> card 1 (side stream) and the partial
+/// y back, ordered by cross-device events (no peer access). At most `B` rows per exchange.
+pub(super) struct Split1 {
+    dev: i32,
+    x: DeviceBuffer<f32>,
+    ids: DeviceBuffer<i32>,
+    wts: DeviceBuffer<f32>,
+    act: DeviceBuffer<f32>,
+    yp: DeviceBuffer<f32>,
+    y: DeviceBuffer<f32>,
+    offs: DeviceBuffer<i32>,
+    perm: DeviceBuffer<i32>,
+    hx: cu::PinnedHost<f32>,
+    hids: cu::PinnedHost<i32>,
+    hw: cu::PinnedHost<f32>,
+    hy: cu::PinnedHost<f32>,
+    /// card 0: the partial y landing (B rows)
+    y0: DeviceBuffer<f32>,
+    ev0: cu::Event,
+    ev1: cu::Event,
+}
+pub(super) const SPLIT_B: usize = 512;
+impl Split1 {
+    /// Called with card 0 current.
+    fn new(dev: i32) -> R<Self> {
+        let b = SPLIT_B;
+        let d0 = cu::cur_device();
+        let ev0 = cu::Event::new().map_err(e)?;
+        let y0 = DeviceBuffer::new(b * D).map_err(e)?;
+        cu::set_device(dev).map_err(e)?;
+        let r = (|| -> R<Self> {
+            Ok(Split1 {
+                dev,
+                x: DeviceBuffer::new(b * D).map_err(e)?,
+                ids: DeviceBuffer::new(b * 8).map_err(e)?,
+                wts: DeviceBuffer::new(b * 8).map_err(e)?,
+                act: DeviceBuffer::new(b * 8 * 256).map_err(e)?,
+                yp: DeviceBuffer::new(b * 8 * D).map_err(e)?,
+                y: DeviceBuffer::new(b * D).map_err(e)?,
+                offs: DeviceBuffer::new(257).map_err(e)?,
+                perm: DeviceBuffer::new(b * 8).map_err(e)?,
+                hx: cu::PinnedHost::new(b * D).map_err(e)?,
+                hids: cu::PinnedHost::new(b * 8).map_err(e)?,
+                hw: cu::PinnedHost::new(b * 8).map_err(e)?,
+                hy: cu::PinnedHost::new(b * D).map_err(e)?,
+                y0,
+                ev0,
+                ev1: cu::Event::new().map_err(e)?,
+            })
+        })();
+        cu::set_device(d0).map_err(e)?;
+        r
+    }
+    /// Card 0 (current; its current stream): stage `t` rows of x / ids / wts (row stride 8) and launch card 1's half
+    /// on its side stream (`grouped`: the prompt-batch kernels). Pair with `finish` before the next `start`.
+    pub(super) fn start(&mut self, q1: &[DeviceBuffer<u8>; 3], x: &DeviceBuffer<f32>, ids: &DeviceBuffer<i32>, wts: &DeviceBuffer<f32>, t: usize, k: usize, grouped: bool) -> R<()> {
+        assert!(t <= SPLIT_B && (grouped || t <= ROWS));
+        let d0 = cu::cur_device();
+        cu::copy_d2h_async(&self.hx, 0, x, t * D).map_err(e)?;
+        cu::copy_d2h_async(&self.hids, 0, ids, t * 8).map_err(e)?;
+        cu::copy_d2h_async(&self.hw, 0, wts, t * 8).map_err(e)?;
+        self.ev0.record_on(cu::cur_stream()).map_err(e)?;
+        let side = cu::side();
+        cu::set_device(self.dev).map_err(e)?;
+        cu::set_side(true);
+        let r = (|| -> R<()> {
+            self.ev0.wait_on(cu::cur_stream()).map_err(e)?;
+            cu::copy_h2d_async(&mut self.x, &self.hx, 0, t * D).map_err(e)?;
+            cu::copy_h2d_async(&mut self.ids, &self.hids, 0, t * 8).map_err(e)?;
+            cu::copy_h2d_async(&mut self.wts, &self.hw, 0, t * 8).map_err(e)?;
+            let [g, u, d] = q1;
+            if grouped {
+                cu::moe_sort(&self.ids, t, &mut self.offs, &mut self.perm).map_err(e)?;
+                cu::moe_gate_up_g(g, u, &self.offs, &self.perm, &self.x, &mut self.act, 256, D, t).map_err(e)?;
+                cu::moe_down_g(d, &self.offs, &self.perm, &self.wts, &self.act, &mut self.yp, &mut self.y, 256, D, k, t).map_err(e)?;
+            } else {
+                cu::moe_gate_up_q6k_pt(g, u, &self.ids, &self.x, &mut self.act, 256, D, k, t).map_err(e)?;
+                cu::moe_down_q6k_pt(d, &self.ids, &self.wts, &self.act, &mut self.y, 256, D, k, t).map_err(e)?;
+            }
+            cu::copy_d2h_async(&self.hy, 0, &self.y, t * D).map_err(e)?;
+            self.ev1.record_on(cu::cur_stream()).map_err(e)
+        })();
+        cu::set_side(side);
+        cu::set_device(d0).map_err(e)?;
+        r
+    }
+    /// Card 0 (current): y[0 .. t D] += card 1's partial rows.
+    pub(super) fn finish(&mut self, y: &mut DeviceBuffer<f32>, t: usize) -> R<()> {
+        self.ev1.wait_on(cu::cur_stream()).map_err(e)?;
+        cu::copy_h2d_async(&mut self.y0, &self.hy, 0, t * D).map_err(e)?;
+        cu::axpy(y, &self.y0, 1.0, t * D).map_err(e)
+    }
 }

@@ -359,7 +359,7 @@ impl<'a> TpEngine<'a> {
                 Ok(dir) if !dir.is_empty() => {
                     let _m = cu::mem::scope(cu::mem::Tag::MtpWeights);
                     let share = head0_planes.then_some(half);
-                    Some(mtp::Mtp::load(files, &dir, devs[0], &reference, share)?)
+                    Some(mtp::Mtp::load(files, &dir, devs[0], &reference, share, Some(devs[1]))?)
                 }
                 _ => None,
             },

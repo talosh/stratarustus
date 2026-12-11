@@ -826,7 +826,10 @@ impl<'a> TpEngine<'a> {
         let qr = m.qkv.rows();
         // rows per pass: what card 0's prefill scratch holds for the drafter's (wider) expert and shared buffers
         // rows per expert / shared-expert pass: card 0's prefill scratch holds fewer drafter rows (wider ff)
-        let sb = n.min(sc.act.len() / (8 * ff)).min(sc.a.len() / sff).max(1);
+        let mut sb = n.min(sc.act.len() / (8 * ff)).min(sc.a.len() / sff).max(1);
+        if m.split.is_some() {
+            sb = sb.min(super::mtp::SPLIT_B); // V9: rows per exchange with card 1
+        }
         if n > sc.logits_r.len() / ne.max(1) || n * (qr + 4096) > sc.work.len() {
             return Err(format!("E096: drafter chunk {n} too large for the prefill scratch (WM_MTP_PREFILL=windows)"));
         }
@@ -889,11 +892,18 @@ impl<'a> TpEngine<'a> {
             sc.qx.set(&sc.x, n * D)?;
             let (xq, xd) = (sc.qx.q.slice(j0 * D, nn * D), sc.qx.d.slice(j0 * D / 32, nn * D / 32));
             if let Some([g6, u6, d6]) = &m.q6 {
-                // E102: Q6_K drafter experts: the trunk's grouped kernels
+                // E102: Q6_K drafter experts: the trunk's grouped kernels (V9: card 0's ff half, card 1 the other)
+                let fe = m.ff_card();
+                if let (Some((_, q1)), Some(s1)) = (&m.split, ms.s1.as_mut()) {
+                    s1.start(q1, &sc.x.slice(j0 * D, nn * D), &sc.ids.slice(j0 * 8, nn * 8), &sc.wts.slice(j0 * 8, nn * 8), nn, k, true)?;
+                }
                 let (offs, perm) = (&mut p.offs[0], &mut p.perm[0]);
                 cu::moe_sort(&sc.ids.slice(j0 * 8, nn * 8), nn, offs, perm).map_err(e)?;
-                cu::moe_gate_up_g(g6, u6, offs, perm, &sc.x.slice(j0 * D, nn * D), &mut sc.act, ff, D, nn).map_err(e)?;
-                cu::moe_down_g(d6, offs, perm, &sc.wts.slice(j0 * 8, nn * 8), &sc.act, &mut sc.work, &mut sc.y.slice_mut(j0 * D, nn * D), ff, D, k, nn).map_err(e)?;
+                cu::moe_gate_up_g(g6, u6, offs, perm, &sc.x.slice(j0 * D, nn * D), &mut sc.act, fe, D, nn).map_err(e)?;
+                cu::moe_down_g(d6, offs, perm, &sc.wts.slice(j0 * 8, nn * 8), &sc.act, &mut sc.work, &mut sc.y.slice_mut(j0 * D, nn * D), fe, D, k, nn).map_err(e)?;
+                if let Some(s1) = ms.s1.as_mut() {
+                    s1.finish(&mut sc.y.slice_mut(j0 * D, nn * D), nn)?;
+                }
             } else if grouped {
                 let (offs, perm) = (&mut p.offs[0], &mut p.perm[0]);
                 cu::moe_sort(&sc.ids.slice(j0 * 8, nn * 8), nn, offs, perm).map_err(e)?;

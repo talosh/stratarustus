@@ -296,6 +296,14 @@ static SIDE_STREAMS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::n
 /// E087: launch on the current device's side stream (`true`) or its main stream (`false`). The side stream also
 /// selects the second slot of the per-device kernel scratch (attention scores, GatedResidual prepasses), so work on
 /// the two streams can overlap.
+/// The device `set_device` last made current on this thread.
+pub fn cur_device() -> i32 {
+    CUR_DEV.with(|c| c.get())
+}
+/// Whether this thread launches on the side streams (`set_side`).
+pub fn side() -> bool {
+    SIDE.with(|c| c.get())
+}
 pub fn set_side(on: bool) {
     SIDE.with(|c| c.set(on));
     unsafe {
