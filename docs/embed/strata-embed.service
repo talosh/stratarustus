@@ -1,0 +1,22 @@
+# Template, NOT installed (AGENTS.md rule 5: services need the owner). Replaces llama-embed.service on the same port.
+# Install: copy the binary and config to their final paths, fix ExecStart, then
+#   sudo systemctl disable --now llama-embed.service && sudo systemctl enable --now strata-embed.service
+[Unit]
+Description=Embedding server for llama-chat memory: strata-embed (bge-small-en-v1.5 Q8_0, GPU 1 on demand, CPU fallback) (127.0.0.1:8095)
+After=network.target
+Conflicts=llama-embed.service
+
+[Service]
+Type=simple
+User=agent
+Group=agent
+Environment=LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64
+# the service narrows CUDA_VISIBLE_DEVICES to [device] gpu itself; set it here only to override
+ExecStart=/home/agent/ext/embed/strata-embed serve --config /home/agent/ext/embed/strata-embed.toml
+Nice=5
+MemoryMax=1G
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

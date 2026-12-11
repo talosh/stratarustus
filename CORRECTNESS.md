@@ -66,3 +66,15 @@ The thresholds are provisional. M2 fixes them by measuring the oracle against it
 - Oracle round trip: `bench/oracle/dump.sh <name> bench/configs/ref-q6-2x.json <gpu> <max-new> "<text>"`, then `strata-wm oracle-compare bench/oracle/out/<a> bench/oracle/out/<b>`. `NODET=1` dumps with default settings.
 - Q6 prefill boundary probes use `strata-wm ref-forward <out> --gpus 0,1 --tp --tokens-file <ids> --prefill-prefixes 256,257,258,512,513,514 <trunk> <ple>`. Each prefix starts with fresh state. The command writes a LOGS row at the last input position, so `bench/oracle/kl.py` can compare the chunk path (`WM_Q8_PLANES=1`) with `WM_PREFILL=window` or a file-native scalar run on the same input IDs. Use the same activation mode for the two prefill paths. L3 still requires the complete 2K fixed sequence against the scalar reference.
 - `strata-wm check <level>`: to be written when our engine produces its first dump.
+
+## Embeddings (strata-embed)
+
+- **Reference:** the CPU path of `crates/strata-embed` (file-native weights dequantised row by row, f32 activations,
+  f64 LayerNorm statistics, exact erf GELU), on a fixed 13-input corpus (short queries, code, Unicode, 500-token chunks).
+- **Check:** `strata-embed check --gpu N` (exits non-zero on failure): f32 and x2 GPU paths need 1 − cos <= 1e-4 on
+  every input; every mode must rank a paraphrase above an unrelated sentence; packed batches are compared with single
+  passes.
+- **Measured (EM1, EM4):** f32 3.4e-13, x2 2.3e-9 (default), int8 1.6e-4 (opt-in), q4 weights 2.2e-2 (opt-in, lossy).
+- **Open:** comparison with an independent oracle (llama.cpp's CPU service output or HF sentence-transformers); the
+  tokenizer is checked by unit tests and known ids only.
+

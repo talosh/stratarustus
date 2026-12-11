@@ -42,3 +42,8 @@ patches/upstream/, tools/, upstream/ (gitignored reference)
 | Hybrid | in-layer split for decode/verify, layer pipeline for prefill | — | two weight placements, more VRAM |
 
 Routed experts are only about 25% of per-token bytes (docs/MODELS.md), so splitting experts alone can't parallelise decode. The choice waits on the M0.2 PCIe exchange latency.
+
+## Embeddings service (`crates/strata-embed`, branch `embed`)
+
+A separate binary and Cargo workspace. One worker thread owns the CUDA context on one card: it creates it on demand and destroys it after an idle period. The worker serves an OpenAI-compatible hyper front end, and falls back to a CPU path when the card lacks headroom. Kernels: Q8_0 (or opt-in 4-bit) DP4A GEMM on x2 / int8 activation planes, LayerNorm and attention that emit planes, and an f32 reference path. Details and measurements: docs/EMBED.md. *Planned:* hosting the library inside the engine process to share its context.
+

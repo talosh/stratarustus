@@ -1,5 +1,11 @@
 # STATUS — 2026-12-11
 
+## Embeddings side track (branch `embed`, 2026-12-11)
+
+- **`crates/strata-embed`** ([docs/EMBED.md](docs/EMBED.md)) replaces llama.cpp's CPU `llama-embed.service` on `:8095`. It serves the same model (bge-small-en-v1.5 Q8_0, 384 dimensions, so llama-chat's stored vectors stay valid) with our kernels: Q8_0 weights, x2 activations, DP4A, a host-side embedding table and one arena. The HTTP front end is our Rust stack (hyper, OpenAI-compatible). It is configurable (TOML plus flags) and has `enabled = true` by default.
+- **Measured on GPU 1 of the RTX 6000 host:** 124 MiB while loaded (CUDA context about 98 MiB, arena 30 MiB) and **0 MiB once idle** (the context is released after 60 s). A query takes 1.6 ms and 8 × 430 tokens take 28 ms; llama.cpp CPU on production took 36 ms and 8.45 s (unverified comparison). x2 is within 1 − cos 2.3e-9 of the exact path. EM1–EM5.
+- **Not installed.** The swap needs the owner (template `docs/embed/strata-embed.service`). P5000 measurements are still open.
+
 ## Prefill campaign (A4, night of 2026-12-10/11)
 
 - **Prompt reading.** 2K with MTP went from 387 to **956 t/s** (upstream 542), 8K from 451 to **945 t/s** (upstream 768), and 32K is at **918 t/s** (upstream 967). All default changes are bitwise or within the established int8 accuracy (KL vs exact Q6 past 2K: 8.0e-3, top-1 100% on probes). Report: [docs/PREFILL_OPTIMISATION.md](docs/PREFILL_OPTIMISATION.md); tables in BENCHMARKS.md.
@@ -63,6 +69,7 @@ E036's shared-activation transpose saved only 1 µs on expert gate/up. E037 foun
 - **`src/tp/`** is NCCL/MPI tensor parallel; **`src/mgpu/`** has a PCIe link probe, a transport choice and a topology tool. Check whether q4lite can use either. That could test H2 in C++ before any Rust work, and `mgpu/probe` may cover part of M0.2.
 
 ## Open owner decisions
+- **Embeddings (branch `embed`):** (1) whether to install `strata-embed` in place of `llama-embed.service`; (2) the default activation mode: x2 (now; 1 − cos 2.3e-9) or int8 (1.21 vs 1.56 ms per query, −17% per batch, 1 − cos 1.6e-4); (3) whether to build a llama.cpp CPU oracle to compare against the current service's vectors.
 - ~~First target~~ **Decided 2026-12-09 by the owner: Q6 (UD-Q6_K_XL) on two cards first**, then Q8 on the same code, Ultra later (docs/M0_RECOMMENDATION.md).
 
 

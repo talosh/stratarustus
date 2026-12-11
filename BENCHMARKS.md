@@ -205,6 +205,24 @@ Two P5000s, H2 tensor parallel, `strata-wm generate` with warm pages. The values
 
 On the A4-6 baseline (2026-12-10): 2K with MTP 387 → 956 t/s; 8K 451 → 945 t/s.
 
+## Embeddings: strata-embed, bge-small-en-v1.5 Q8_0 (RTX 6000 host, GPU 1), 2026-12-11
+
+Same model, GGUF and normalisation in every arm; inputs fixed by a seeded generator (config in each run directory).
+Interleaved rounds; medians. Not yet measured on the P5000s.
+
+| Run | act / weights | rows per pass | process VRAM | query ~20 tok | 8 × ~430 tok |
+|---|---|---|---|---|---|
+| embed-e003-20261211 | **x2 / q8 (default)** | 1024 | 124 MiB | 1.56 ms | 28.2 ms |
+| embed-e003-20261211 | int8 / q8 | 1024 | 122 MiB | 1.21 ms | 23.5 ms |
+| embed-e003-20261211 | f32 / q8 | 1024 | 126 MiB | 3.32 ms | 52.7 ms |
+| embed-e003-20261211 | x2 / q4 | 1024 | 114 MiB | 1.67 ms | 28.3 ms |
+| embed-e002-20261211 | x2 / q8 | 2048 | 132 MiB | 1.56 ms | 24.6 ms |
+| embed-e001-20261211 | x2 / q8, stack limit 1 KiB | 2048 | 204 MiB | 1.56 ms | 24.6 ms |
+
+Idle: 0 MiB of arena or context after `idle_release_secs` (3 MiB driver bookkeeping); cold request 232 ms over HTTP.
+Unverified comparison: llama.cpp CPU service on the production host, query 36 ms, 8 × 500 tokens 8.45 s (4 threads,
+`/home/agent/ext/embed-bench/results-contention.jsonl`).
+
 ## Planned (after M0.5)
 
 - Section-20 suite on Q6, Q8 and Ultra:
