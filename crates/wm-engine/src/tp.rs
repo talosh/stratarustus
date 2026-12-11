@@ -99,6 +99,8 @@ fn mat_bytes(m: &DevMat) -> usize {
 
 impl<'a> TpEngine<'a> {
     pub fn load(files: &'a [GgufFile], devs: [i32; 2]) -> R<Self> {
+        // V2: the weights in shared chunks (no 2 MiB rounding per tensor); `WM_ARENA=0` reverts
+        let _arena = cu::mem::arena();
         let reference = wm_ref::Model::load(files)?;
         let meta_u = |k: &str| files.iter().find_map(|f| f.meta_u64(k)).ok_or(format!("missing {k}"));
         let n_layer = meta_u("qwen4exp.block_count")? as usize;
@@ -127,6 +129,7 @@ impl<'a> TpEngine<'a> {
             for (c, &dev) in devs.iter().enumerate() {
                 cu::set_device(dev).map_err(e)?;
                 let r = |a: usize, n: usize| a..a + n;
+                let _m = cu::mem::scope(cu::mem::Tag::WDense);
                 let mixer = if has("ssm_out.weight") {
                     // K heads 8c..8c+7; V heads 8c..8c+7 and 16+8c..16+8c+7 (V head j uses K head j % 16)
                     let qkv: Vec<Range<usize>> = vec![r(1024 * c, 1024), r(2048 + 1024 * c, 1024), r(4096 + 1024 * c, 1024), r(6144 + 1024 * c, 1024)];
@@ -199,6 +202,7 @@ impl<'a> TpEngine<'a> {
                     }
                     }
                 };
+                let _m = cu::mem::scope(cu::mem::Tag::WPle);
                 let ple = if reference.has_ple(l) {
                     Some(PleBlock {
                         w: cu::PleWeights {
@@ -214,6 +218,7 @@ impl<'a> TpEngine<'a> {
                     None
                 };
                 // routed experts: ff half c of every expert
+                let _m = cu::mem::scope(cu::mem::Tag::WExperts);
                 let (gb, gty, gk, grows) = tensor(files, &b("ffn_gate_exps.weight"))?;
                 let ff_all = grows / n_exp;
                 let ff = ff_all / 2;
@@ -237,11 +242,12 @@ impl<'a> TpEngine<'a> {
                 let sff = tensor(files, &b("ffn_gate_shexp.weight"))?.3 / 2;
                 let layer = TpLayer {
                     ple,
-                    attn_hc: Gr::load(files, &b("hc_attn"), true)?,
-                    ffn_hc: Gr::load(files, &b("hc_ffn"), true)?,
+                    attn_hc: { let _m = cu::mem::scope(cu::mem::Tag::WHc); Gr::load(files, &b("hc_attn"), true)? },
+                    ffn_hc: { let _m = cu::mem::scope(cu::mem::Tag::WHc); Gr::load(files, &b("hc_ffn"), true)? },
                     mixer,
                     // E044: the shared-expert gate row appended to the router (one matvec, 257 rows)
                     router: {
+                        let _m = cu::mem::scope(cu::mem::Tag::WRouter);
                         let (rb, rty, rk, rrows) = tensor(files, &b("ffn_gate_inp.weight"))?;
                         let (sb, sty, sk, srows) = tensor(files, &b("ffn_gate_inp_shexp.weight"))?;
                         if merge_router && rty == dequant::F32 && sty == dequant::F32 && rk == sk && srows == 1 {
@@ -252,16 +258,16 @@ impl<'a> TpEngine<'a> {
                             DevMat::upload(files, &b("ffn_gate_inp.weight"))?
                         }
                     },
-                    sh_inp: DevMat::upload(files, &b("ffn_gate_inp_shexp.weight"))?,
-                    sh_gate: proj(&b("ffn_gate_shexp.weight"), Some(&[r(sff * c, sff)]), None)?,
-                    sh_up: proj(&b("ffn_up_shexp.weight"), Some(&[r(sff * c, sff)]), None)?,
-                    sh_down: proj(&b("ffn_down_shexp.weight"), None, Some(&[r(sff * c, sff)]))?,
+                    sh_inp: { let _m = cu::mem::scope(cu::mem::Tag::WRouter); DevMat::upload(files, &b("ffn_gate_inp_shexp.weight"))? },
+                    sh_gate: { let _m = cu::mem::scope(cu::mem::Tag::WShared); proj(&b("ffn_gate_shexp.weight"), Some(&[r(sff * c, sff)]), None)? },
+                    sh_up: { let _m = cu::mem::scope(cu::mem::Tag::WShared); proj(&b("ffn_up_shexp.weight"), Some(&[r(sff * c, sff)]), None)? },
+                    sh_down: { let _m = cu::mem::scope(cu::mem::Tag::WShared); proj(&b("ffn_down_shexp.weight"), None, Some(&[r(sff * c, sff)]))? },
                     gate_exps,
                     up_exps,
                     down_exps,
                     ff,
                     padded: pad_q6,
-                    qsa: if has("indexer.q_proj.weight") { Some(qsa_weights(files, l)?) } else { None },
+                    qsa: if has("indexer.q_proj.weight") { let _m = cu::mem::scope(cu::mem::Tag::WQsa); Some(qsa_weights(files, l)?) } else { None },
                 };
                 let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len();
                 bytes += match &layer.mixer {
@@ -287,7 +293,9 @@ impl<'a> TpEngine<'a> {
         let mut head = vec![];
         for (c, &dev) in devs.iter().enumerate() {
             cu::set_device(dev).map_err(e)?;
+            let _m = cu::mem::scope(cu::mem::Tag::WHc);
             out_hc.push(Gr::load(files, "output_hc", false)?);
+            let _m2 = cu::mem::scope(cu::mem::Tag::WHead);
             let rs = if c == 0 { 0..half } else { half..head_rows };
             head.push(proj("output.weight", Some(&[rs]), None)?);
             resident[c] += out_hc[c].bytes() + head[c].bytes();
@@ -323,7 +331,10 @@ impl<'a> TpEngine<'a> {
                 && std::env::var("WM_AR_MAPPED").as_deref() != Ok("0")
                 && std::env::var("WM_Q8_PLANES").as_deref() == Ok("1"),
             mtp: match std::env::var("WM_MTP") {
-                Ok(dir) if !dir.is_empty() => Some(mtp::Mtp::load(files, &dir, devs[0], &reference)?),
+                Ok(dir) if !dir.is_empty() => {
+                    let _m = cu::mem::scope(cu::mem::Tag::MtpWeights);
+                    Some(mtp::Mtp::load(files, &dir, devs[0], &reference)?)
+                }
                 _ => None,
             },
             reference,
@@ -350,6 +361,7 @@ impl<'a> TpEngine<'a> {
             let mut st = vec![];
             for (c, l) in pair.iter().enumerate() {
                 cu::set_device(self.devs[c]).map_err(e)?;
+                let _m = cu::mem::scope(cu::mem::Tag::PleState);
                 st.push(LayerState {
                     mix: match l.mixer {
                         Mixer::Gdn { .. } | Mixer::GdnPacked { .. } => MixState::Gdn(cu::GdnDevState::with_heads(8, 16).map_err(e)?),
@@ -367,6 +379,7 @@ impl<'a> TpEngine<'a> {
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
             let l0 = &self.layers[0][c];
+            let _m = cu::mem::scope(cu::mem::Tag::ScratchDecode);
             let mut s = Scratch::new(l0.router.rows(), 8 * l0.ff, [1, 1, 1], Some(self.head[c].rows()))?;
             if qsa_on {
                 s.qsa = Some(cu::QsaScratch::new(cap, 1, 8).map_err(e)?);
@@ -378,6 +391,7 @@ impl<'a> TpEngine<'a> {
         let mtp = match &self.mtp {
             Some(m) => {
                 cu::set_device(self.devs[0]).map_err(e)?;
+                let _m = cu::mem::scope(cu::mem::Tag::MtpState);
                 Some(mtp::MtpState::new(m)?)
             }
             None => None,

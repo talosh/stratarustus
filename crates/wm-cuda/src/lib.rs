@@ -373,19 +373,30 @@ unsafe impl<T: Copy> Send for DeviceBuffer<T> {}
 unsafe impl<T: Copy> Sync for DeviceBuffer<T> {}
 
 /// A device allocation of `len` elements of T (plain-old-data only).
+pub mod mem;
+
 pub struct DeviceBuffer<T: Copy> {
     ptr: *mut c_void,
     len: usize,
+    /// Memory inventory (`mem::`): device << 8 | tag of an owning allocation; `mem::VIEW` for views.
+    acct: u16,
     _t: std::marker::PhantomData<T>,
 }
 
 impl<T: Copy> DeviceBuffer<T> {
     pub fn new(len: usize) -> Result<Self> {
         let mut ptr = std::ptr::null_mut();
-        ck(unsafe { sys::cudaMalloc(&mut ptr, len.max(1) * std::mem::size_of::<T>()) })?;
+        let bytes = len.max(1) * std::mem::size_of::<T>();
+        if mem::arena_on() {
+            if let Some(p) = mem::arena_alloc(bytes) {
+                return Ok(DeviceBuffer { ptr: p, len, acct: mem::add_dev(bytes) | mem::ARENA_BIT, _t: std::marker::PhantomData });
+            }
+        }
+        ck(unsafe { sys::cudaMalloc(&mut ptr, bytes) })?;
         Ok(DeviceBuffer {
             ptr,
             len,
+            acct: mem::add_dev(bytes),
             _t: std::marker::PhantomData,
         })
     }
@@ -467,7 +478,7 @@ impl<T: Copy> DeviceBuffer<T> {
         assert!(mid <= self.len);
         let ptr = self.ptr.cast::<T>();
         let view = |ptr: *mut T, len| DeviceSliceMut {
-            b: std::mem::ManuallyDrop::new(DeviceBuffer { ptr: ptr.cast(), len, _t: std::marker::PhantomData }),
+            b: std::mem::ManuallyDrop::new(DeviceBuffer { ptr: ptr.cast(), len, acct: mem::VIEW, _t: std::marker::PhantomData }),
             _l: std::marker::PhantomData,
         };
         // SAFETY: mid is in bounds, the two ranges cannot overlap, and the
@@ -479,19 +490,24 @@ impl<T: Copy> DeviceBuffer<T> {
     pub fn slice_mut(&mut self, off: usize, len: usize) -> DeviceSliceMut<'_, T> {
         assert!(off + len <= self.len, "slice_mut {off}+{len} of {}", self.len);
         let ptr = unsafe { (self.ptr as *mut T).add(off) } as *mut c_void;
-        DeviceSliceMut { b: std::mem::ManuallyDrop::new(DeviceBuffer { ptr, len, _t: std::marker::PhantomData }), _l: std::marker::PhantomData }
+        DeviceSliceMut { b: std::mem::ManuallyDrop::new(DeviceBuffer { ptr, len, acct: mem::VIEW, _t: std::marker::PhantomData }), _l: std::marker::PhantomData }
     }
     /// Elements off..off + len as a read-only buffer (never freed through the view).
     pub fn slice(&self, off: usize, len: usize) -> DeviceSlice<'_, T> {
         assert!(off + len <= self.len, "slice {off}+{len} of {}", self.len);
         let ptr = unsafe { (self.ptr as *mut T).add(off) } as *mut c_void;
-        DeviceSlice { b: std::mem::ManuallyDrop::new(DeviceBuffer { ptr, len, _t: std::marker::PhantomData }), _l: std::marker::PhantomData }
+        DeviceSlice { b: std::mem::ManuallyDrop::new(DeviceBuffer { ptr, len, acct: mem::VIEW, _t: std::marker::PhantomData }), _l: std::marker::PhantomData }
     }
 }
 
 impl<T: Copy> Drop for DeviceBuffer<T> {
     fn drop(&mut self) {
-        unsafe { sys::cudaFree(self.ptr) };
+        mem::sub_dev(self.acct, self.len.max(1) * std::mem::size_of::<T>());
+        if self.acct != mem::VIEW && self.acct & mem::ARENA_BIT != 0 {
+            mem::arena_free(self.ptr);
+        } else {
+            unsafe { sys::cudaFree(self.ptr) };
+        }
     }
 }
 
@@ -501,14 +517,16 @@ impl<T: Copy> Drop for DeviceBuffer<T> {
 pub struct PinnedHost<T: Copy> {
     ptr: *mut c_void,
     len: usize,
+    acct: u16,
     _t: std::marker::PhantomData<T>,
 }
 impl<T: Copy> PinnedHost<T> {
     pub fn new(len: usize) -> Result<Self> {
         let mut ptr = std::ptr::null_mut();
         // portable | mapped: usable by DMA from every device, and addressable from kernels (UVA: same pointer)
-        ck(unsafe { sys::cudaHostAlloc(&mut ptr, len.max(1) * std::mem::size_of::<T>(), 3) })?;
-        Ok(PinnedHost { ptr, len, _t: std::marker::PhantomData })
+        let bytes = len.max(1) * std::mem::size_of::<T>();
+        ck(unsafe { sys::cudaHostAlloc(&mut ptr, bytes, 3) })?;
+        Ok(PinnedHost { ptr, len, acct: mem::add_host(bytes), _t: std::marker::PhantomData })
     }
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: ptr owns len elements of T for the lifetime of self; callers synchronise before reading.
@@ -521,6 +539,7 @@ impl<T: Copy> PinnedHost<T> {
 }
 impl<T: Copy> Drop for PinnedHost<T> {
     fn drop(&mut self) {
+        mem::sub_host(self.acct, self.len.max(1) * std::mem::size_of::<T>());
         unsafe { sys::cudaFreeHost(self.ptr) };
     }
 }
@@ -589,6 +608,7 @@ unsafe impl Send for Xchg2 {}
 unsafe impl Sync for Xchg2 {}
 impl Xchg2 {
     pub fn new(devs: [i32; 2], n: usize) -> Result<Self> {
+        let _m = mem::scope(mem::Tag::Xchg);
         let host0 = |len: usize| -> Result<PinnedHost<u32>> {
             let h = PinnedHost::<u32>::new(len)?;
             // SAFETY: freshly allocated, len elements, no device work uses it yet.
@@ -649,6 +669,7 @@ pub struct Allreduce2 {
 }
 impl Allreduce2 {
     pub fn new(devs: [i32; 2], cap: usize) -> Result<Self> {
+        let _m = mem::scope(mem::Tag::Xchg);
         let mk = |d: i32| -> Result<(Event, DeviceBuffer<f32>)> {
             set_device(d)?;
             Ok((Event::new()?, DeviceBuffer::new(cap)?))
@@ -784,6 +805,7 @@ const PIPE_NS: usize = 4;
 impl PipeXchg {
     /// cap: floats per half (rows of a half x 2048).
     pub fn new(devs: [i32; 2], cap: usize) -> Result<Self> {
+        let _m = mem::scope(mem::Tag::Xchg);
         let ev = |d: i32| -> Result<[[Event; 2]; 4]> {
             set_device(d)?;
             Ok([[Event::new()?, Event::new()?], [Event::new()?, Event::new()?], [Event::new()?, Event::new()?], [Event::new()?, Event::new()?]])
@@ -930,6 +952,7 @@ impl AttnDevState {
     }
     /// A3: KV capacity `cap` tokens.
     pub fn with_heads_ctx(nh: usize, nkv: usize, cap: usize) -> Result<Self> {
+        let _m = mem::scope(mem::Tag::KvMain);
         Ok(AttnDevState {
             // E109: WM_KV=f16 stores the cache as f16 pairs in the same f32 buffers (half the length)
             k: DeviceBuffer::new(cap * nkv * kv_words())?,
@@ -986,7 +1009,12 @@ pub struct QsaCache {
 }
 impl QsaCache {
     pub fn new(cap: usize) -> Result<Self> {
-        Ok(QsaCache { raw: DeviceBuffer::new(QSA_RING * QSA_HD)?, comp: DeviceBuffer::new(cap.div_ceil(QSA_GROUP) * QSA_HD)? })
+        let raw = {
+            let _m = mem::scope(mem::Tag::QsaRaw);
+            DeviceBuffer::new(QSA_RING * QSA_HD)?
+        };
+        let _m = mem::scope(mem::Tag::QsaComp);
+        Ok(QsaCache { raw, comp: DeviceBuffer::new(cap.div_ceil(QSA_GROUP) * QSA_HD)? })
     }
     pub fn bytes(&self) -> usize {
         4 * (self.raw.len() + self.comp.len())
@@ -1006,6 +1034,7 @@ pub struct QsaScratch {
 }
 impl QsaScratch {
     pub fn new(cap: usize, rows: usize, nh: usize) -> Result<Self> {
+        let _m = mem::scope(mem::Tag::QsaScratch);
         let gs_stride = cap.div_ceil(QSA_GROUP).max(1);
         let (mut sms, mut dev) = (0, 0);
         ck(unsafe { sys::cudaGetDevice(&mut dev) })?;
@@ -1271,6 +1300,7 @@ impl GdnDevState {
     }
     /// A shard (H2: 8 K, 16 V heads per card). Channels C = 128 (2 nk + nv).
     pub fn with_heads(nk: usize, nv: usize) -> Result<Self> {
+        let _m = mem::scope(mem::Tag::Gdn);
         let c = 128 * (2 * nk + nv);
         Ok(GdnDevState {
             conv: DeviceBuffer::from_slice(&vec![0f32; 3 * c])?,
@@ -1283,6 +1313,7 @@ impl GdnDevState {
     }
     /// Make sure `n` (conv, S) banks exist (E057).
     pub fn ensure_banks(&mut self, n: usize) -> Result<()> {
+        let _m = mem::scope(mem::Tag::GdnBank);
         while self.bank.len() < n {
             self.bank.push((DeviceBuffer::new(self.conv.len())?, DeviceBuffer::new(self.s.len())?));
         }
@@ -2126,6 +2157,7 @@ pub fn mem_log(label: &str, devs: &[i32]) {
     let v: Vec<String> = devs.iter().map(|&d| { let _ = set_device(d); format!("{:.0}", mem_info().0 as f64 / 1048576.0) }).collect();
     let _ = set_device(cur);
     eprintln!("[mem] {label}: free MiB {}", v.join(" / "));
+    mem::report(label, devs);
 }
 mod sys_rel {
     use std::os::raw::{c_int, c_void};

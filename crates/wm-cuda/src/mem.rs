@@ -1,0 +1,237 @@
+//! C1 memory inventory: live bytes of every `DeviceBuffer` (per device) and `PinnedHost` allocation, by category.
+//! The category is the calling thread's current tag (`scope`), captured at allocation; views are not counted.
+//! `report` prints the table with CUDA's own used bytes, so the untracked part (context, kernel-owned scratch,
+//! graphs, allocator rounding) shows as the difference.
+use std::cell::Cell;
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+pub const VIEW: u16 = u16::MAX;
+const NDEV: usize = 8;
+const HOST: usize = NDEV; // row of the pinned-host counters
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Tag {
+    Other = 0,
+    WDense,
+    WExperts,
+    WShared,
+    WRouter,
+    WQsa,
+    WPle,
+    WHead,
+    WHc,
+    MtpWeights,
+    KvMain,
+    KvStage,
+    KvPool,
+    QsaComp,
+    QsaRaw,
+    QsaScratch,
+    Gdn,
+    GdnBank,
+    PleState,
+    ScratchDecode,
+    ScratchWin,
+    ScratchPrefill,
+    Xchg,
+    MtpState,
+}
+pub const NTAG: usize = 24;
+const NAMES: [&str; NTAG] = [
+    "other", "w.dense", "w.experts", "w.shared", "w.router", "w.qsa", "w.ple", "w.head", "w.hc", "mtp.weights", "kv.main", "kv.stage", "kv.pool",
+    "qsa.comp", "qsa.raw", "qsa.scratch", "gdn.state", "gdn.bank", "ple.state", "scr.decode", "scr.window", "scr.prefill", "xchg", "mtp.state",
+];
+
+#[allow(clippy::declare_interior_mutable_const)]
+const Z: AtomicIsize = AtomicIsize::new(0);
+#[allow(clippy::declare_interior_mutable_const)]
+const ROW: [AtomicIsize; NTAG] = [Z; NTAG];
+static LIVE: [[AtomicIsize; NTAG]; NDEV + 1] = [ROW; NDEV + 1];
+static PEAK: [[AtomicIsize; NTAG]; NDEV + 1] = [ROW; NDEV + 1];
+
+thread_local! {
+    static CUR: Cell<Tag> = const { Cell::new(Tag::Other) };
+}
+
+/// Allocations of this thread are counted under `t` until the guard drops (nesting restores the outer tag).
+pub struct Scope(Tag);
+pub fn scope(t: Tag) -> Scope {
+    Scope(CUR.with(|c| c.replace(t)))
+}
+impl Drop for Scope {
+    fn drop(&mut self) {
+        CUR.with(|c| c.set(self.0));
+    }
+}
+
+fn add(row: usize, tag: usize, bytes: usize) {
+    let v = LIVE[row][tag].fetch_add(bytes as isize, Ordering::Relaxed) + bytes as isize;
+    PEAK[row][tag].fetch_max(v, Ordering::Relaxed);
+}
+pub(crate) fn add_dev(bytes: usize) -> u16 {
+    let mut d = 0;
+    unsafe { super::sys::cudaGetDevice(&mut d) };
+    let d = (d.max(0) as usize).min(NDEV - 1);
+    let t = CUR.with(|c| c.get()) as usize;
+    add(d, t, bytes);
+    ((d as u16) << 8) | t as u16
+}
+pub const ARENA_BIT: u16 = 0x80;
+pub(crate) fn sub_dev(acct: u16, bytes: usize) {
+    if acct != VIEW {
+        LIVE[(acct >> 8) as usize][(acct & 0x7f) as usize].fetch_sub(bytes as isize, Ordering::Relaxed);
+    }
+}
+pub(crate) fn add_host(bytes: usize) -> u16 {
+    let t = CUR.with(|c| c.get()) as usize;
+    add(HOST, t, bytes);
+    ((HOST as u16) << 8) | t as u16
+}
+pub(crate) fn sub_host(acct: u16, bytes: usize) {
+    sub_dev(acct, bytes)
+}
+
+/// Live bytes of tag `t` on device `d` (`None`: pinned host).
+pub fn live(d: Option<usize>, t: Tag) -> usize {
+    LIVE[d.unwrap_or(HOST)][t as usize].load(Ordering::Relaxed).max(0) as usize
+}
+pub fn live_total(d: Option<usize>) -> usize {
+    (0..NTAG).map(|t| LIVE[d.unwrap_or(HOST)][t].load(Ordering::Relaxed).max(0) as usize).sum()
+}
+
+fn rss_mib() -> f64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok()))
+        .map_or(0.0, |kb| kb / 1024.0)
+}
+
+/// The inventory table for devices `devs` at `label` (stderr), when `WM_MEM_LOG` is 1 or 2 (2: with peaks).
+pub fn report(label: &str, devs: &[i32]) {
+    let lvl = std::env::var("WM_MEM_LOG").unwrap_or_default();
+    if lvl != "1" && lvl != "2" {
+        return;
+    }
+    let mib = |b: isize| b as f64 / 1048576.0;
+    let mut cur = 0;
+    unsafe { super::sys::cudaGetDevice(&mut cur) };
+    let mut used = vec![];
+    for &d in devs {
+        let _ = super::set_device(d);
+        let (f, t) = super::mem_info();
+        used.push((t - f) as isize);
+    }
+    let _ = super::set_device(cur);
+    let mut s = format!("[mem] == {label} ==\n[mem] {:<12}", "category");
+    for &d in devs {
+        s += &format!(" {:>9}", format!("gpu{d}"));
+    }
+    s += &format!(" {:>9}\n", "pinned");
+    for t in 0..NTAG {
+        let row: Vec<isize> = devs.iter().map(|&d| LIVE[d as usize][t].load(Ordering::Relaxed)).chain([LIVE[HOST][t].load(Ordering::Relaxed)]).collect();
+        let peak: Vec<isize> = devs.iter().map(|&d| PEAK[d as usize][t].load(Ordering::Relaxed)).chain([PEAK[HOST][t].load(Ordering::Relaxed)]).collect();
+        if row.iter().chain(peak.iter()).all(|&v| v == 0) {
+            continue;
+        }
+        s += &format!("[mem] {:<12}", NAMES[t]);
+        for (i, v) in row.iter().enumerate() {
+            if lvl == "2" {
+                s += &format!(" {:>9}", format!("{:.0}/{:.0}", mib(*v), mib(peak[i])));
+            } else {
+                s += &format!(" {:>9.1}", mib(*v));
+            }
+        }
+        s += "\n";
+    }
+    let tracked: Vec<isize> = devs.iter().map(|&d| (0..NTAG).map(|t| LIVE[d as usize][t].load(Ordering::Relaxed)).sum()).collect();
+    s += &format!("[mem] {:<12}", "tracked");
+    for v in &tracked {
+        s += &format!(" {:>9.1}", mib(*v));
+    }
+    s += &format!(" {:>9.1}\n[mem] {:<12}", mib(live_total(None) as isize), "arena rsv");
+    for &d in devs {
+        s += &format!(" {:>9.1}", mib(arena_reserved(d as usize) as isize));
+    }
+    s += &format!("\n[mem] {:<12}", "cuda used");
+    for v in &used {
+        s += &format!(" {:>9.1}", mib(*v));
+    }
+    s += &format!("   rss {:.0} MiB\n[mem] {:<12}", rss_mib(), "untracked");
+    for (u, t) in used.iter().zip(&tracked) {
+        s += &format!(" {:>9.1}", mib(u - t));
+    }
+    eprintln!("{s}");
+}
+
+// ---- V2: weight arena. cudaMalloc rounds every allocation above 1 MiB up to a multiple of 2 MiB (measured on the
+// P5000: 100 x (2 MiB + 4 KiB) take 400 MiB), and the model makes hundreds of them per card. While an `arena()` guard is
+// live on this thread, `DeviceBuffer`s are carved first-fit (512-byte aligned) from shared chunks of at least
+// `CHUNK` bytes; a chunk is freed when its last buffer drops. `WM_ARENA=0` disables.
+use std::sync::Mutex;
+const CHUNK: usize = 64 << 20;
+const ALIGN: usize = 512;
+struct Chunk {
+    dev: i32,
+    base: usize,
+    size: usize,
+    used: usize,
+    live: usize,
+}
+static CHUNKS: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
+thread_local! {
+    static ARENA: Cell<bool> = const { Cell::new(false) };
+}
+pub struct ArenaScope(bool);
+pub fn arena() -> ArenaScope {
+    let on = std::env::var("WM_ARENA").as_deref() != Ok("0");
+    ArenaScope(ARENA.with(|a| a.replace(on)))
+}
+impl Drop for ArenaScope {
+    fn drop(&mut self) {
+        ARENA.with(|a| a.set(self.0));
+    }
+}
+pub(crate) fn arena_on() -> bool {
+    ARENA.with(|a| a.get())
+}
+/// A sub-allocation of `bytes` on the current device (None: allocation failed).
+pub(crate) fn arena_alloc(bytes: usize) -> Option<*mut std::ffi::c_void> {
+    let mut d = 0;
+    unsafe { super::sys::cudaGetDevice(&mut d) };
+    let need = bytes.div_ceil(ALIGN) * ALIGN;
+    let mut ch = CHUNKS.lock().unwrap();
+    if let Some(c) = ch.iter_mut().find(|c| c.dev == d && c.size - c.used >= need) {
+        let p = c.base + c.used;
+        c.used += need;
+        c.live += 1;
+        return Some(p as *mut _);
+    }
+    let size = need.max(CHUNK).div_ceil(2 << 20) * (2 << 20);
+    let mut p = std::ptr::null_mut();
+    if unsafe { super::sys::cudaMalloc(&mut p, size) } != 0 {
+        return None;
+    }
+    ch.push(Chunk { dev: d, base: p as usize, size, used: need, live: 1 });
+    ARENA_RES[d.clamp(0, NDEV as i32 - 1) as usize].fetch_add(size as isize, Ordering::Relaxed);
+    Some(p)
+}
+/// Release one buffer at `p`; frees its chunk when it was the last one.
+pub(crate) fn arena_free(p: *mut std::ffi::c_void) {
+    let mut ch = CHUNKS.lock().unwrap();
+    let a = p as usize;
+    if let Some(i) = ch.iter().position(|c| a >= c.base && a < c.base + c.size) {
+        ch[i].live -= 1;
+        if ch[i].live == 0 {
+            let c = ch.swap_remove(i);
+            ARENA_RES[c.dev.clamp(0, NDEV as i32 - 1) as usize].fetch_sub(c.size as isize, Ordering::Relaxed);
+            unsafe { super::sys::cudaFree(c.base as *mut _) };
+        }
+    }
+}
+#[allow(clippy::declare_interior_mutable_const)]
+static ARENA_RES: [AtomicIsize; NDEV] = [Z; NDEV];
+/// Bytes reserved by arena chunks on device `d` (the tracked tags count what the buffers use).
+pub fn arena_reserved(d: usize) -> usize {
+    ARENA_RES[d].load(Ordering::Relaxed).max(0) as usize
+}

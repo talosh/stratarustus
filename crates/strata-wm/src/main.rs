@@ -568,7 +568,10 @@ fn generate(args: &[String]) -> Result<(), String> {
     let mut en = wm_engine::AnyEngine::load(&ggufs, pl, tp_devs)?;
     en.set_taps(false);
     eprintln!("engine: {}; loaded in {:.1} s", en.describe(), t0.elapsed().as_secs_f64());
+    let mdevs: Vec<i32> = gpus.iter().map(|&g| g as i32).collect();
+    wm_cuda::mem_log("after model load", &mdevs);
     let mut st = en.new_state()?;
+    wm_cuda::mem_log("after session creation", &mdevs);
     let t1 = std::time::Instant::now();
     let mut last = vec![];
     let mut prompt_ms = vec![];
@@ -601,6 +604,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     }
     let prompt_logits = last.clone();
     let pf = t1.elapsed().as_secs_f64();
+    wm_cuda::mem_log("after prefill", &mdevs);
     let mut out = vec![];
     let mut ms = vec![];
     let mut argmax_ms = vec![];
@@ -731,6 +735,9 @@ fn generate(args: &[String]) -> Result<(), String> {
         }
     }
     let decode_seconds = decode_start.elapsed().as_secs_f64();
+    wm_cuda::mem_log("after generation", &mdevs);
+    drop(st);
+    wm_cuda::mem_log("after session destruction", &mdevs);
     if spec {
         let (w, r, a) = spec_stats;
         eprintln!(

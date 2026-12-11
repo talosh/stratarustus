@@ -121,6 +121,7 @@ impl<'a> TpEngine<'a> {
     }
 
     fn pf_state(&self, st: &mut TpState, cap: usize) -> R<()> {
+        let _m = cu::mem::scope(cu::mem::Tag::ScratchPrefill);
         if st.pf.as_ref().is_some_and(|p| p.cap >= cap && p.half.is_some() == pipe_on()) {
             return Ok(());
         }
