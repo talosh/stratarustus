@@ -36,6 +36,9 @@ pub(crate) struct Mtp {
     pub(super) n_exp: usize,
     pub(super) n_used: usize,
     pub(super) head: DevMat,
+    /// V5: the first `n` draft ids read card 0's trunk head rows `idx` (planes) instead of a copy; `head` then holds
+    /// only the remaining rows (ids past card 0's vocab share). `WM_MTP_HEAD_SHARE=0` keeps the full copy.
+    pub(super) head_share: Option<(DeviceBuffer<i32>, usize)>,
     pub(super) dvocab: Vec<u32>,
     pub bytes: usize,
 }
@@ -85,7 +88,8 @@ pub(crate) enum Src {
 }
 
 impl Mtp {
-    pub(crate) fn load(files: &[GgufFile], dir: &str, dev: i32, reference: &wm_ref::Model) -> R<Self> {
+    /// `share`: card 0's trunk head rows when they are Q8 planes (V5).
+    pub(crate) fn load(files: &[GgufFile], dir: &str, dev: i32, reference: &wm_ref::Model, share: Option<usize>) -> R<Self> {
         let w = wm_ref::mtp::MtpWeights::load(dir)?;
         cu::set_device(dev).map_err(e)?;
         let planes = std::env::var("WM_Q8_PLANES").as_deref() == Ok("1");
@@ -135,8 +139,21 @@ impl Mtp {
         let q6_bytes = q6.as_ref().map_or(0, |b| b.iter().map(|x| x.len()).sum::<usize>());
         // draft head: the trunk head's rows of the draft vocabulary (all rows if the subset is absent)
         let dvocab: Vec<u32> = if w.dvocab.is_empty() { (0..reference.n_vocab as u32).collect() } else { w.dvocab.clone() };
+        let share = share.filter(|_| {
+            std::env::var("WM_MTP_HEAD_SHARE").as_deref() != Ok("0") && std::env::var("WM_ACT").map_or(true, |v| v.is_empty())
+        });
+        let n_a = match share {
+            Some(split) if dvocab.windows(2).all(|w| w[0] < w[1]) => dvocab.partition_point(|&t| (t as usize) < split).min(dvocab.len() - 1),
+            _ => 0,
+        };
+        let head_share = if n_a > 0 {
+            let ix: Vec<i32> = dvocab[..n_a].iter().map(|&t| t as i32).collect();
+            Some((DeviceBuffer::from_slice(&ix).map_err(e)?, n_a))
+        } else {
+            None
+        };
         let mut ranges: Vec<Range<usize>> = vec![];
-        for &t in &dvocab {
+        for &t in &dvocab[n_a..] {
             let t = t as usize;
             match ranges.last_mut() {
                 Some(l) if l.end == t => l.end += 1,
@@ -181,6 +198,7 @@ impl Mtp {
             n_exp,
             n_used: reference.n_used(),
             head,
+            head_share,
             dvocab,
         };
         m.bytes += m.qkv.bytes();
@@ -196,7 +214,7 @@ impl MtpState {
     pub(crate) fn new(m: &Mtp) -> R<Self> {
         let nb = |n: usize| DeviceBuffer::<f32>::new(n).map_err(e);
         Ok(MtpState {
-            sc: Scratch::new_rows(m.n_exp, 8 * m.ff, [1, 1, 1], Some(m.head.rows()), ROWS)?,
+            sc: Scratch::new_rows(m.n_exp, 8 * m.ff, [1, 1, 1], Some(m.dvocab.len()), ROWS)?,
             kv: if ring_on() {
                 let mut kv = cu::AttnDevState::with_heads_ctx(16, 2, RING).map_err(e)?;
                 kv.ring = RING;
@@ -369,9 +387,16 @@ impl<'a> TpEngine<'a> {
             cu::hc_gated_residual_p(&s.h.slice((t - 1) * H, H), &g.norm, &g.down, &g.up, None, &mut s.hc, &mut s.x, 1, EPS, g.planes).map_err(e)?;
             s.qx.set(&s.x, D)?;
             let lg = s.logits.as_mut().unwrap();
-            m.head.mvq(&s.x, &s.qx, lg)?;
-            cu::argmax_shard(lg, m.head.rows(), &mut s.am).map_err(e)?;
-            cu::mtp_top_prob(lg, m.head.rows(), &mut s.am).map_err(e)?;
+            let n = m.dvocab.len();
+            match (&m.head_share, &self.head[0]) {
+                (Some((ix, na)), DevMat::Q8Planes(w, wr, k)) => {
+                    w.gather(ix, &s.qx.q, &s.qx.d, &mut lg.slice_mut(0, *na), *na, *wr, *k).map_err(e)?;
+                    m.head.mvq(&s.x, &s.qx, &mut lg.slice_mut(*na, n - *na))?;
+                }
+                _ => m.head.mvq(&s.x, &s.qx, lg)?,
+            }
+            cu::argmax_shard(lg, n, &mut s.am).map_err(e)?;
+            cu::mtp_top_prob(lg, n, &mut s.am).map_err(e)?;
         }
         if !head {
             return Ok(None);
@@ -474,7 +499,7 @@ fn requant_q6(eb: &[u8], blob: usize, n_exp: usize, ff: usize) -> R<[DeviceBuffe
             all[i].extend_from_slice(&p[i]);
         }
     }
-    let up = |v: &Vec<u8>| DeviceBuffer::from_slice(&cu::q6k_pad212(v)).map_err(e);
+    let up = |v: &Vec<u8>| DeviceBuffer::from_slice(&cu::q6k_split8(v)).map_err(e);
     let r = [up(&all[0])?, up(&all[1])?, up(&all[2])?];
     eprintln!("mtp: experts requantised Q8_0 -> Q6_K in {:.1} s ({:.0} MiB)", t0.elapsed().as_secs_f64(), r.iter().map(|b| b.len()).sum::<usize>() as f64 / 1048576.0);
     Ok(r)

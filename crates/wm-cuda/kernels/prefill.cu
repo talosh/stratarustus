@@ -157,14 +157,21 @@ __global__ void __launch_bounds__(256) moe_sort_k(const int* __restrict__ ids, i
 
 // ---- grouped Q6_K x f32 GEMM. CTA: one expert, GM weight rows x GN pairs, K step GK; 256 threads.
 // Weights are decoded 16 values per thread (one quad run: 4 x 32-bit loads of ql and of qh, one scale, one d).
-constexpr int BBP = 212, QKK = 256;
-__device__ __forceinline__ void q6k_decode16(const uint8_t* __restrict__ blk, int i0, float* __restrict__ o) {
+constexpr int QKK = 256;
+// V7: split Q6_K layout, groups of 8 blocks: 8 x 208-byte bodies (ql, qh, scales), then the 8 fp16 d (1680 bytes per
+// group = 210 per block, no padding; bodies 16-byte aligned). gi = the block's index in the whole tensor.
+constexpr int GB8 = 1680;
+__device__ __forceinline__ const uint8_t* q6s_blk(const uint8_t* base, size_t gi) { return base + (gi >> 3) * GB8 + (gi & 7) * 208; }
+__device__ __forceinline__ float q6s_d(const uint8_t* base, size_t gi) {
+    return __half2float(__ushort_as_half(__ldg((const uint16_t*) (base + (gi >> 3) * GB8 + 1664) + (gi & 7))));
+}
+__device__ __forceinline__ void q6k_decode16(const uint8_t* __restrict__ blk, const float dblk, int i0, float* __restrict__ o) {
     // values i0 .. i0 + 15 of the block (i0 % 16 == 0): one half n, one quad, l = l0 .. l0 + 15
     const int n = i0 >> 7, r = i0 & 127, quad = r >> 5, l0 = r & 31;
     const uint32_t* qlp = (const uint32_t*) (blk + 64 * n + (quad & 1) * 32 + l0);
     const uint32_t* qhp = (const uint32_t*) (blk + 128 + 32 * n + l0);
     const int sc = (int) (int8_t) __ldg(blk + 192 + 8 * n + (l0 >> 4) + 2 * quad);
-    const float ds = __half2float(__ushort_as_half(__ldg((const uint16_t*) (blk + 208)))) * (float) sc;   // exact
+    const float ds = dblk * (float) sc;   // exact
     const int lsh = quad >= 2 ? 4 : 0, hsh = 2 * quad;
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
@@ -197,17 +204,16 @@ __global__ void __launch_bounds__(256) moe_gemm_g_k(const uint8_t* __restrict__ 
     if (n <= 0) return;
     const int tid = threadIdx.x, tx = tid % TX, ty = tid / TX;
     if (tid < GN) pr[tid] = tid < n ? perm[base + tid] : -1;
-    const size_t rowb = (size_t) (k / QKK) * BBP;
-    const uint8_t* we = w1 + (size_t) e * m * rowb;
-    const uint8_t* ue = GATE ? w2 + (size_t) e * m * rowb : nullptr;
+    const size_t nbk = k / QKK, ge = (size_t) e * m * nbk;
     float acc[RPT][PPT] = {}, accu[GATE ? RPT : 1][PPT] = {};
     __syncthreads();
     for (int k0 = 0; k0 < k; k0 += GK) {
         for (int i = tid; i < GM * GK / 16; i += 256) {
             const int r = i / (GK / 16), c = (i % (GK / 16)) * 16, kk = k0 + c;
             if (r0 + r < m) {
-                q6k_decode16(we + (size_t) (r0 + r) * rowb + (kk / QKK) * BBP, kk % QKK, &ws[r][c]);
-                if constexpr (GATE) q6k_decode16(ue + (size_t) (r0 + r) * rowb + (kk / QKK) * BBP, kk % QKK, &us[r][c]);
+                const size_t gi = ge + (size_t) (r0 + r) * nbk + kk / QKK;
+                q6k_decode16(q6s_blk(w1, gi), q6s_d(w1, gi), kk % QKK, &ws[r][c]);
+                if constexpr (GATE) q6k_decode16(q6s_blk(w2, gi), q6s_d(w2, gi), kk % QKK, &us[r][c]);
             } else {
 #pragma unroll
                 for (int q = 0; q < 16; ++q) {
@@ -545,9 +551,10 @@ __global__ void __launch_bounds__(256) moe_dp4a_k(const uint8_t* __restrict__ w1
         xr[tid] = p < 0 ? -1 : (GATE ? p >> 3 : p);
     }
     const int nb = k / QKK;
-    const size_t rowb = (size_t) nb * BBP;
     const int row0 = blockIdx.x * CR + slot;
     const uint8_t* wp[NW];
+    const uint8_t* wb[NW];   // V7: tensor base and first block index of each weight row (split layout)
+    size_t gw[NW];
     bool ok[NW];
     const size_t rb8 = (size_t) (k / 32) * 34;
     if constexpr (Q8) {
@@ -556,12 +563,13 @@ __global__ void __launch_bounds__(256) moe_dp4a_k(const uint8_t* __restrict__ w1
         ok[0] = row0 < m;
         ok[1] = GATE ? row0 < m : row0 + 64 < m;
     } else if constexpr (GATE) {
-        wp[0] = w1 + ((size_t) e * m + row0) * rowb;
-        wp[1] = w2 + ((size_t) e * m + row0) * rowb;
+        wb[0] = w1, wb[1] = w2;
+        gw[0] = gw[1] = ((size_t) e * m + row0) * nb;
         ok[0] = ok[1] = row0 < m;
     } else {
-        wp[0] = w1 + ((size_t) e * m + row0) * rowb;
-        wp[1] = w1 + ((size_t) e * m + row0 + 64) * rowb;
+        wb[0] = wb[1] = w1;
+        gw[0] = ((size_t) e * m + row0) * nb;
+        gw[1] = ((size_t) e * m + row0 + 64) * nb;
         ok[0] = row0 < m;
         ok[1] = row0 + 64 < m;
     }
@@ -618,8 +626,8 @@ __global__ void __launch_bounds__(256) moe_dp4a_k(const uint8_t* __restrict__ w1
                 }
                 continue;
             }
-            const uint8_t* blk = wp[a] + (size_t) kb * BBP;
-            const float d = __half2float(__ushort_as_half(__ldg((const uint16_t*) (blk + 208))));
+            const uint8_t* blk = q6s_blk(wb[a], gw[a] + kb);
+            const float d = q6s_d(wb[a], gw[a] + kb);
 #pragma unroll
             for (int r = 0; r < 4; ++r) ws[a][r] = d * (float) (int8_t) __ldg(blk + 192 + 8 * h + (l0 >> 4) + 2 * r);
 #pragma unroll

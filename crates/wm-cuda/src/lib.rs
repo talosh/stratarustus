@@ -86,6 +86,9 @@ mod sys {
         pub fn wm_q8_planes_matvec2(
             w: *const u8, xq: *const i8, xd: *const f32, y: *mut f32, y2: *mut f32, rows: c_int, k: c_int, s: *mut c_void,
         ) -> c_int;
+        pub fn wm_q8_planes_gather(
+            w: *const u8, idx: *const i32, xq: *const i8, xd: *const f32, y: *mut f32, n: c_int, wrows: c_int, k: c_int, s: *mut c_void,
+        ) -> c_int;
         pub fn wm_q8_planes_matvec_t(
             w: *const u8, xq: *const i8, xd: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void,
         ) -> c_int;
@@ -325,6 +328,19 @@ pub fn cur_stream() -> *mut c_void {
 
 pub fn set_device(d: i32) -> Result<()> {
     ck(unsafe { sys::cudaSetDevice(d) })?;
+    // V6: per-thread stack limit (`WM_STACK` bytes; the driver reserves it for every resident thread), once per device
+    thread_local!(static LIMITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+    if (0..64).contains(&d) && LIMITED.with(|l| l.get() & (1 << d) == 0) {
+        LIMITED.with(|l| l.set(l.get() | (1 << d)));
+        // default 256 bytes (largest kernel frame 120 B, `tools/check_stack.sh`); `WM_STACK=0` keeps the driver's 1 KiB
+        let v = std::env::var("WM_STACK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(256);
+        if v > 0 {
+            extern "C" {
+                fn cudaDeviceSetLimit(limit: c_int, value: usize) -> c_int;
+            }
+            ck(unsafe { cudaDeviceSetLimit(0, v) })?;
+        }
+    }
     CUR_DEV.with(|c| c.set(d));
     Ok(())
 }
@@ -1787,6 +1803,15 @@ impl Q8Planes {
         })
     }
 
+    /// V5: y[i] = row idx[i] . x for i < n (rows = this matrix's row count); bit-identical to the native Q8_0
+    /// kernel on a copy of those rows. Default int8 activations only (errors otherwise).
+    pub fn gather(&self, idx: &DeviceBuffer<i32>, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, n: usize, rows: usize, k: usize) -> Result<()> {
+        assert!(k % 32 == 0 && self.0.len() == rows * (k / 32) * 34 && idx.len() >= n && y.len() >= n && xq.len() >= k);
+        ck(unsafe {
+            sys::wm_q8_planes_gather(self.0.as_ptr(), idx.as_ptr(), xq.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), n as c_int, rows as c_int, k as c_int, cur_stream())
+        })
+    }
+
     /// `matvec` that also stores every output to `y2` (E051: an `Allreduce2::next_slot`); y2 must hold `rows` f32.
     pub fn matvec2(&self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, y2: *mut f32, rows: usize, k: usize) -> Result<()> {
         self.check_shape(xq, xd, y, rows, k);
@@ -1996,17 +2021,32 @@ pub fn ple_at(w: &PleWeights, st: &mut PleDevState, key: &DeviceBuffer<f32>, val
     })
 }
 
-/// Q6_K bytes with every 210-byte block padded to 212 (4-byte aligned blocks) for the `_p` MoE kernels (E041).
-pub fn q6k_pad212(b: &[u8]) -> Vec<u8> {
-    assert!(b.len() % 210 == 0);
-    let mut out = Vec::with_capacity(b.len() / 210 * 212);
-    for blk in b.chunks_exact(210) {
-        out.extend_from_slice(blk);
-        out.extend_from_slice(&[0, 0]);
-    }
+/// V7: Q6_K bytes in the split layout of the `_p` MoE kernels: groups of 8 blocks, the 8 208-byte bodies (ql, qh,
+/// scales) then the 8 fp16 d (1680 bytes per group; same size as the GGUF bytes). Block count a multiple of 8.
+pub fn q6k_split8(b: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; b.len()];
+    q6k_split8_into(b, &mut out);
     out
 }
-/// `moe_gate_up_q6k` on `q6k_pad212` experts.
+/// `q6k_split8` into `out` (same length), groups across up to 12 threads.
+pub fn q6k_split8_into(b: &[u8], out: &mut [u8]) {
+    const G: usize = 8 * 210;
+    assert!(b.len() % G == 0 && out.len() == b.len(), "Q6_K split layout needs a multiple of 8 blocks");
+    let per = (b.len() / G).div_ceil(12).max(1) * G;
+    std::thread::scope(|sc| {
+        for (src, dst) in b.chunks(per).zip(out.chunks_mut(per)) {
+            sc.spawn(move || {
+                for (gs, gd) in src.chunks_exact(G).zip(dst.chunks_exact_mut(G)) {
+                    for (i, blk) in gs.chunks_exact(210).enumerate() {
+                        gd[i * 208..i * 208 + 208].copy_from_slice(&blk[..208]);
+                        gd[1664 + 2 * i..1666 + 2 * i].copy_from_slice(&blk[208..]);
+                    }
+                }
+            });
+        }
+    });
+}
+/// `moe_gate_up_q6k` on `q6k_split8` experts.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_gate_up_q6k_p(
     gate: &DeviceBuffer<u8>,
@@ -2107,7 +2147,7 @@ pub fn gated_add_at(y: &mut DeviceBuffer<f32>, x: &DeviceBuffer<f32>, gl: &Devic
     assert!(y.len() >= n && x.len() >= n && gl.len() > off);
     ck(unsafe { sys::wm_gated_add_at(y.as_mut_ptr(), x.as_ptr(), gl.as_ptr().add(off), n as c_int, cur_stream()) })
 }
-/// `moe_down_q6k` on `q6k_pad212` experts.
+/// `moe_down_q6k` on `q6k_split8` experts.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_down_q6k_p(
     down: &DeviceBuffer<u8>,
@@ -2405,7 +2445,7 @@ pub fn mem_info() -> (usize, usize) {
 }
 /// `WM_MEM_LOG=1`: free MiB on devices `devs` at a labelled point (stderr).
 pub fn mem_log(label: &str, devs: &[i32]) {
-    if std::env::var("WM_MEM_LOG").as_deref() != Ok("1") {
+    if !matches!(std::env::var("WM_MEM_LOG").as_deref(), Ok("1") | Ok("2")) {
         return;
     }
     let mut cur = 0;

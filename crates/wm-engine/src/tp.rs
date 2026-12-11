@@ -245,7 +245,7 @@ impl<'a> TpEngine<'a> {
                     }
                     let (v, ..) = shard_bytes(bb, ty, k, rows, rs, cs);
                     if pad_q6 {
-                        DeviceBuffer::from_slice(&cu::q6k_pad212(&v)).map_err(e)
+                        DeviceBuffer::from_slice(&cu::q6k_split8(&v)).map_err(e)
                     } else {
                         DeviceBuffer::from_slice(&v).map_err(e)
                     }
@@ -309,7 +309,10 @@ impl<'a> TpEngine<'a> {
             eprintln!("[load] reference {:.1} s, mixers {:.1} s, ple {:.1} s, experts {:.1} s, rest {:.1} s; layers done at {:.1} s", lt[0], lt[1], lt[2], lt[3], lt[4], tl.elapsed().as_secs_f64());
         }
         let head_rows = tensor(files, "output.weight")?.3;
-        let half = head_rows / 2;
+        // V4: card 0's share of the vocab rows (`WM_HEAD0`, a fraction; 0.5 = the even split), rounded to 256 rows.
+        // Card 0 also holds the drafter, so a smaller share balances free memory.
+        let f0: f64 = std::env::var("WM_HEAD0").ok().and_then(|v| v.parse().ok()).unwrap_or(0.5);
+        let half = ((head_rows as f64 * f0.clamp(0.0, 1.0) / 256.0).round() as usize * 256).clamp(256, head_rows - 256);
         let mut out_hc = vec![];
         let mut head = vec![];
         for (c, &dev) in devs.iter().enumerate() {
@@ -328,6 +331,7 @@ impl<'a> TpEngine<'a> {
             .ok_or("missing rope.freq_base")? as f32;
         let h1 = head.pop().unwrap();
         let h0 = head.pop().unwrap();
+        let head0_planes = matches!(h0, DevMat::Q8Planes(..));
         let o1 = out_hc.pop().unwrap();
         let o0 = out_hc.pop().unwrap();
         // E071: shared-K attention scores (default; WM_ATTN_SCORE8=0 reverts)
@@ -354,7 +358,8 @@ impl<'a> TpEngine<'a> {
             mtp: match std::env::var("WM_MTP") {
                 Ok(dir) if !dir.is_empty() => {
                     let _m = cu::mem::scope(cu::mem::Tag::MtpWeights);
-                    Some(mtp::Mtp::load(files, &dir, devs[0], &reference)?)
+                    let share = head0_planes.then_some(half);
+                    Some(mtp::Mtp::load(files, &dir, devs[0], &reference, share)?)
                 }
                 _ => None,
             },

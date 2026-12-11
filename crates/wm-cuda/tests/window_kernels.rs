@@ -86,7 +86,7 @@ fn window_kernels_match_and_time() {
         for e in 0..256 {
             out.extend_from_slice(&b[(e * ff_all) * per_row..(e * ff_all + ff) * per_row]);
         }
-        q6k_pad212(&out)
+        q6k_split8(&out)
     };
     let gate = DeviceBuffer::from_slice(&half("blk.0.ffn_gate_exps.weight")).unwrap();
     let up = DeviceBuffer::from_slice(&half("blk.0.ffn_up_exps.weight")).unwrap();
@@ -99,7 +99,7 @@ fn window_kernels_match_and_time() {
         for r in 0..256 * dim {
             out.extend_from_slice(&b[r * per_row..r * per_row + blk]);
         }
-        DeviceBuffer::from_slice(&q6k_pad212(&out)).unwrap()
+        DeviceBuffer::from_slice(&q6k_split8(&out)).unwrap()
     };
     // routing ids: consecutive generated positions of a trace (layer 0), or synthetic with reuse
     let routes: Vec<Vec<i32>> = match std::env::var("WM_ROUTES") {

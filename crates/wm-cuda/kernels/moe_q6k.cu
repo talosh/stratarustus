@@ -142,15 +142,20 @@ __global__ void __launch_bounds__(256) moe_down_k(const uint8_t* __restrict__ do
 // ---- padded variant (E041): blocks repacked to 212 bytes (210 + 2 pad) so every block is 4-byte aligned.
 // A half-warp owns a block: lane m = lane & 15 takes half n = m >> 3 and positions p = 4 (m & 7) .. p + 3 of every
 // quad (16 weights), with 32-bit loads of ql / qh and a float4 of x from shared memory.
-constexpr int BBP = 212;
+// V7: split Q6_K layout, groups of 8 blocks: 8 x 208-byte bodies (ql, qh, scales), then the 8 fp16 d (1680 bytes per
+// group = 210 per block, no padding; bodies 16-byte aligned). gi = the block's index in the whole tensor.
+constexpr int GB8 = 1680;
+__device__ __forceinline__ const uint8_t* q6s_blk(const uint8_t* base, size_t gi) { return base + (gi >> 3) * GB8 + (gi & 7) * 208; }
+__device__ __forceinline__ float q6s_d(const uint8_t* base, size_t gi) {
+    return __half2float(__ushort_as_half(__ldg((const uint16_t*) (base + (gi >> 3) * GB8 + 1664) + (gi & 7))));
+}
 
-__device__ __forceinline__ float q6k_block_dot16(const uint8_t* __restrict__ blk, const float* xs, int m) {
+__device__ __forceinline__ float q6k_block_dot16(const uint8_t* __restrict__ blk, const float d, const float* xs, int m) {
     const int n = m >> 3, p = 4 * (m & 7);
     const uint32_t qlA = __ldg((const uint32_t*) (blk + 64 * n + p));
     const uint32_t qlB = __ldg((const uint32_t*) (blk + 64 * n + 32 + p));
     const uint32_t qh = __ldg((const uint32_t*) (blk + 128 + 32 * n + p));
     const uint32_t sc0 = __ldg((const uint32_t*) (blk + 192 + 8 * n)), sc1 = __ldg((const uint32_t*) (blk + 196 + 8 * n));
-    const float d = __half2float(__ushort_as_half(__ldg((const uint16_t*) (blk + 208))));
     const int hi16 = p >> 4;
     float s = 0.f;
 #pragma unroll
@@ -197,14 +202,12 @@ __global__ void __launch_bounds__(256) moe_gate_up_p_k(const uint8_t* __restrict
     const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5), j = blockIdx.y;
     if (r >= ff) return;
     const int h = lane >> 4, m = lane & 15;
-    const size_t rowb = (size_t) NB * BBP, e = (size_t) ids[j];
-    const uint8_t* g = gate + (e * ff + r) * rowb;
-    const uint8_t* u = up + (e * ff + r) * rowb;
+    const size_t e = (size_t) ids[j], g0 = (e * ff + r) * NB;
     float sg = 0.f, su = 0.f;
 #pragma unroll
     for (int b = h; b < NB; b += 2) {
-        sg += q6k_block_dot16(g + b * BBP, xs + b * QK, m);
-        su += q6k_block_dot16(u + b * BBP, xs + b * QK, m);
+        sg += q6k_block_dot16(q6s_blk(gate, g0 + b), q6s_d(gate, g0 + b), xs + b * QK, m);
+        su += q6k_block_dot16(q6s_blk(up, g0 + b), q6s_d(up, g0 + b), xs + b * QK, m);
     }
     sg = warp_sum(sg);
     su = warp_sum(su);
@@ -222,13 +225,12 @@ __global__ void __launch_bounds__(256) moe_down_p_k(const uint8_t* __restrict__ 
     const int lane = threadIdx.x & 31, d = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (d >= dim) return;
     const int h = lane >> 4, m = lane & 15;
-    const size_t rowb = (size_t) NB * BBP;
     float acc = 0.f;
 #pragma unroll
     for (int jb = h; jb < K * NB; jb += 2) {
         const int j = jb / NB, b = jb % NB;
-        const uint8_t* row = down + ((size_t) __ldg(ids + j) * dim + d) * rowb;
-        acc += __ldg(w + j) * q6k_block_dot16(row + b * BBP, as + j * ff + b * QK, m);
+        const size_t gi = ((size_t) __ldg(ids + j) * dim + d) * NB + b;
+        acc += __ldg(w + j) * q6k_block_dot16(q6s_blk(down, gi), q6s_d(down, gi), as + j * ff + b * QK, m);
     }
     acc = warp_sum(acc);
     if (lane == 0) y[d] = acc;
@@ -318,14 +320,12 @@ __global__ void __launch_bounds__(256) moe_gate_up_route_p_k(const uint8_t* __re
     const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5), j = blockIdx.y;
     if (r >= ff) return;
     const int h = lane >> 4, m = lane & 15;
-    const size_t rowb = (size_t) NB * BBP, e = (size_t) sid[j];
-    const uint8_t* g = gate + (e * ff + r) * rowb;
-    const uint8_t* u = up + (e * ff + r) * rowb;
+    const size_t e = (size_t) sid[j], g0 = (e * ff + r) * NB;
     float sg = 0.f, su = 0.f;
 #pragma unroll
     for (int b = h; b < NB; b += 2) {
-        sg += q6k_block_dot16(g + b * BBP, xs + b * QK, m);
-        su += q6k_block_dot16(u + b * BBP, xs + b * QK, m);
+        sg += q6k_block_dot16(q6s_blk(gate, g0 + b), q6s_d(gate, g0 + b), xs + b * QK, m);
+        su += q6k_block_dot16(q6s_blk(up, g0 + b), q6s_d(up, g0 + b), xs + b * QK, m);
     }
     sg = warp_sum(sg);
     su = warp_sum(su);
@@ -347,14 +347,12 @@ __global__ void __launch_bounds__(256) moe_gate_up_pt_k(const uint8_t* __restric
     const int lane = threadIdx.x & 31, r = blockIdx.y * 8 + (threadIdx.x >> 5);
     if (r >= ff) return;
     const int h = lane >> 4, m = lane & 15;
-    const size_t rowb = (size_t) NB * BBP, e = (size_t) ids[j];
-    const uint8_t* g = gate + (e * ff + r) * rowb;
-    const uint8_t* u = up + (e * ff + r) * rowb;
+    const size_t e = (size_t) ids[j], g0 = (e * ff + r) * NB;
     float sg = 0.f, su = 0.f;
 #pragma unroll
     for (int b = h; b < NB; b += 2) {
-        sg += q6k_block_dot16(g + b * BBP, xs + b * QK, m);
-        su += q6k_block_dot16(u + b * BBP, xs + b * QK, m);
+        sg += q6k_block_dot16(q6s_blk(gate, g0 + b), q6s_d(gate, g0 + b), xs + b * QK, m);
+        su += q6k_block_dot16(q6s_blk(up, g0 + b), q6s_d(up, g0 + b), xs + b * QK, m);
     }
     sg = warp_sum(sg);
     su = warp_sum(su);
@@ -375,13 +373,12 @@ __global__ void __launch_bounds__(256) moe_down_pt_k(const uint8_t* __restrict__
     const int lane = threadIdx.x & 31, d = blockIdx.y * 8 + (threadIdx.x >> 5);
     if (d >= dim) return;
     const int h = lane >> 4, m = lane & 15;
-    const size_t rowb = (size_t) NB * BBP;
     float acc = 0.f;
 #pragma unroll
     for (int jb = h; jb < K * NB; jb += 2) {
         const int j = jb / NB, b = jb % NB;
-        const uint8_t* row = down + ((size_t) __ldg(ids + j) * dim + d) * rowb;
-        acc += __ldg(w + j) * q6k_block_dot16(row + b * BBP, as + j * ff + b * QK, m);
+        const size_t gi = ((size_t) __ldg(ids + j) * dim + d) * NB + b;
+        acc += __ldg(w + j) * q6k_block_dot16(q6s_blk(down, gi), q6s_d(down, gi), as + j * ff + b * QK, m);
     }
     acc = warp_sum(acc);
     if (lane == 0) y[d] = acc;

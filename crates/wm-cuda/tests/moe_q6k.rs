@@ -132,9 +132,9 @@ fn padded_moe_matches_and_times() {
     for (name, ff, gsrc, usrc, dsrc) in [("full ff512", 512usize, gb, ub, db), ("H2 shard ff256", 256, &gs[..], &us[..], &ds[..])] {
         let (g0, u0, d0) = (DeviceBuffer::from_slice(gsrc).unwrap(), DeviceBuffer::from_slice(usrc).unwrap(), DeviceBuffer::from_slice(dsrc).unwrap());
         let (g1, u1, d1) = (
-            DeviceBuffer::from_slice(&q6k_pad212(gsrc)).unwrap(),
-            DeviceBuffer::from_slice(&q6k_pad212(usrc)).unwrap(),
-            DeviceBuffer::from_slice(&q6k_pad212(dsrc)).unwrap(),
+            DeviceBuffer::from_slice(&q6k_split8(gsrc)).unwrap(),
+            DeviceBuffer::from_slice(&q6k_split8(usrc)).unwrap(),
+            DeviceBuffer::from_slice(&q6k_split8(dsrc)).unwrap(),
         );
         let mut a0 = DeviceBuffer::<f32>::new(k * ff).unwrap();
         let mut a1 = DeviceBuffer::<f32>::new(k * ff).unwrap();
@@ -220,8 +220,8 @@ fn fused_route_gate_up_bit_identical() {
     let g = wm_core::gguf::GgufFile::open(&p).unwrap();
     let get = |n: &str| g.tensor_data(g.tensor(n).unwrap());
     let (dim, ne, k, ff) = (2048usize, 256usize, 8usize, 512usize);
-    let gp = DeviceBuffer::from_slice(&q6k_pad212(get("blk.7.ffn_gate_exps.weight"))).unwrap();
-    let up = DeviceBuffer::from_slice(&q6k_pad212(get("blk.7.ffn_up_exps.weight"))).unwrap();
+    let gp = DeviceBuffer::from_slice(&q6k_split8(get("blk.7.ffn_gate_exps.weight"))).unwrap();
+    let up = DeviceBuffer::from_slice(&q6k_split8(get("blk.7.ffn_up_exps.weight"))).unwrap();
     let mut seed = 77u64;
     let mut rnd = || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);

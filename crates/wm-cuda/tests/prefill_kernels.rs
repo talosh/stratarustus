@@ -168,7 +168,7 @@ fn prefill_kernels_match_and_time() {
         for e in 0..256 {
             out.extend_from_slice(&b[(e * ff_all) * per_row..(e * ff_all + ff) * per_row]);
         }
-        q6k_pad212(&out)
+        q6k_split8(&out)
     };
     let gate = DeviceBuffer::from_slice(&half("blk.0.ffn_gate_exps.weight")).unwrap();
     let up = DeviceBuffer::from_slice(&half("blk.0.ffn_up_exps.weight")).unwrap();
@@ -180,7 +180,7 @@ fn prefill_kernels_match_and_time() {
         for r in 0..256 * dim {
             out.extend_from_slice(&b[r * per_row..r * per_row + blk]);
         }
-        DeviceBuffer::from_slice(&q6k_pad212(&out)).unwrap()
+        DeviceBuffer::from_slice(&q6k_split8(&out)).unwrap()
     };
     for &t in &[37usize, 256, 512, 1024] {
         // routing: 8 distinct experts per row, skewed towards low ids (real routing is uneven)

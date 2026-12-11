@@ -460,3 +460,36 @@ extern "C" int wm_q8_planes_matvec_t(const uint8_t* w, const int8_t* xq, const f
     }
     return (int) cudaGetLastError();
 }
+
+// V5: the T = 1 planes matvec over a row subset: y[i] = W[idx[i]] . x for i < n, W [wrows][k] in the planes layout.
+// The same lanes, block order and reduction as q8_0_matvec_dp4a_k<1, true> (int8 activations, one pass), so each
+// output is bit-identical to the native Q8_0 kernel on a copy of that row.
+namespace {
+__global__ void q8_planes_gather_k(const uint8_t* __restrict__ w, const int* __restrict__ idx, const int8_t* __restrict__ xq,
+                                   const float* __restrict__ xd, float* __restrict__ y, int n, int wrows, int k) {
+    const int i = blockIdx.x * WARPS + threadIdx.y;
+    if (i >= n) return;
+    const int row = __ldg(idx + i);
+    const int lane = threadIdx.x, nb = k / QK, sub = lane & 3;
+    float acc = 0.f;
+    for (int b = lane >> 2; b < nb; b += 8) {
+        const size_t block = (size_t) row * nb + b;
+        const unsigned short scale = __ldg((const unsigned short*) (w + (size_t) wrows * k) + block);
+        const int2 weights = __ldg((const int2*) (w + block * QK) + sub);
+        const float dw = __half2float(__ushort_as_half(scale));
+        const int2 xv = __ldg((const int2*) (xq + (size_t) b * QK + 8 * sub));
+        int s = __dp4a(weights.x, xv.x, 0);
+        s = __dp4a(weights.y, xv.y, s);
+        const float dx = __ldg(xd + b);
+        acc += dw * dx * (float) s;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[i] = acc;
+}
+}  // namespace
+extern "C" int wm_q8_planes_gather(const uint8_t* w, const int* idx, const int8_t* xq, const float* xd, float* y, int n, int wrows, int k, void* stream) {
+    if (act_f32() || act_passes() != 1) return 2;  // the subset path is for the default int8 activations only
+    q8_planes_gather_k<<<(n + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, idx, xq, xd, y, n, wrows, k);
+    return (int) cudaGetLastError();
+}

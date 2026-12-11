@@ -62,7 +62,7 @@ fn shard_bytes(b: &[u8], ty: u32, k: usize, rows: usize, rsel: Option<&[Range<us
     (out, n_rows, k2)
 }
 
-/// V3: `shard_bytes` (then `q6k_pad212` when `pad`: 210-byte Q6_K blocks to 212) in one pass over the mmapped
+/// V3: `shard_bytes` (then the V7 split Q6_K layout when `pad`) over the mmapped
 /// tensor, rows split across `WM_LOAD_THREADS` threads (default 12). Same bytes as the two-step path.
 fn shard_bytes_par(b: &[u8], ty: u32, k: usize, rows: usize, rsel: Option<&[Range<usize>]>, csel: Option<&[Range<usize>]>, pad: bool) -> (Vec<u8>, usize, usize) {
     let (be, bb) = dequant::block_shape(ty).expect("known type");
@@ -76,7 +76,8 @@ fn shard_bytes_par(b: &[u8], ty: u32, k: usize, rows: usize, rsel: Option<&[Rang
         assert!(c.start % be == 0 && c.end % be == 0 && c.end <= k, "column range {c:?} not block aligned");
     }
     let k2: usize = csel.iter().map(|c| c.len()).sum();
-    let obb = if pad { 212 } else { bb };
+    assert!(!pad || bb == 210);
+    let obb = bb;
     let orb = k2 / be * obb;
     let src_rows: Vec<usize> = rsel.iter().flat_map(|r| {
         assert!(r.end <= rows);
@@ -95,20 +96,19 @@ fn shard_bytes_par(b: &[u8], ty: u32, k: usize, rows: usize, rsel: Option<&[Rang
                     let mut o = 0;
                     for c in csel {
                         let src = &b[r * rb + c.start / be * bb..r * rb + c.end / be * bb];
-                        if pad {
-                            for blk in src.chunks_exact(210) {
-                                orow[o..o + 210].copy_from_slice(blk);
-                                o += 212; // the two pad bytes stay zero
-                            }
-                        } else {
-                            orow[o..o + src.len()].copy_from_slice(src);
-                            o += src.len();
-                        }
+                        orow[o..o + src.len()].copy_from_slice(src);
+                        o += src.len();
                     }
                 }
             });
         }
     });
+    if pad {
+        // V7: the split layout over the whole shard (block groups span rows when a row has fewer than 8 blocks)
+        let mut s = vec![0u8; out.len()];
+        cu::q6k_split8_into(&out, &mut s);
+        return (s, n, k2);
+    }
     (out, n, k2)
 }
 
