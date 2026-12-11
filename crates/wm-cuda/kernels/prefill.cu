@@ -416,16 +416,18 @@ __global__ void __launch_bounds__(256) gr_comb_rows_k(const float* __restrict__ 
 // consecutive l), so the inner product is integer per 16-value sub-block, scaled by d * sc and the plane scales.
 // CTA: one (expert, NT-pair tile) from a device tile list, 2 x 64 rows; thread = (row slot, quarter of the 256 block).
 __global__ void __launch_bounds__(256) quant2_k(const float* __restrict__ x, int n32, int8_t* __restrict__ q1, int8_t* __restrict__ q2,
-                                                float* __restrict__ d1, float* __restrict__ d2) {
+                                                float* __restrict__ d1, float* __restrict__ d2, int fixed = 0) {
     const int b = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b >= n32) return;
     const float v = x[(size_t) b * 32 + lane];
     const float a1 = wmax(fabsf(v)), s1 = a1 / 127.f, i1 = s1 != 0.f ? 1.f / s1 : 0.f;
     const int u = __float2int_rn(v * i1);
     const float r = v - (float) u * s1;
-    const float a2 = wmax(fabsf(r)), s2 = a2 / 127.f, i2 = s2 != 0.f ? 1.f / s2 : 0.f;
+    // E107 (`fixed`): residual scale exactly s1 / 256 (|r| <= s1 / 2 -> levels within +-128, clamped to 127), so the
+    // two planes combine in integers: dot = 256 dot1 + dot2 at scale s1 / 256
+    const float a2 = wmax(fabsf(r)), s2 = fixed ? s1 * (1.f / 256.f) : a2 / 127.f, i2 = s2 != 0.f ? 1.f / s2 : 0.f;
     q1[(size_t) b * 32 + lane] = (int8_t) u;
-    q2[(size_t) b * 32 + lane] = (int8_t) __float2int_rn(r * i2);
+    q2[(size_t) b * 32 + lane] = (int8_t) max(-127, min(127, __float2int_rn(r * i2)));
     if (lane == 0) {
         d1[b] = s1;
         d2[b] = s2;
@@ -447,7 +449,7 @@ __global__ void moe_tiles_k(const int* __restrict__ offs, int nt, int2* __restri
     for (int i = 0; i < c[e + 1] - c[e]; ++i) tiles[c[e] + i] = make_int2(e, offs[e] + i * nt);
 }
 __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) { return __ldg((const unsigned int*) p); }
-template <bool GATE, int NT, bool Q8 = false>
+template <bool GATE, int NT, bool Q8 = false, bool FUSED = false>
 __global__ void __launch_bounds__(256) moe_dp4a_k(const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2, const int* __restrict__ offs,
                                                   const int* __restrict__ perm, const int2* __restrict__ tiles, const int* __restrict__ ntiles,
                                                   const int8_t* __restrict__ xq1, const int8_t* __restrict__ xq2, const float* __restrict__ xd1,
@@ -570,8 +572,13 @@ __global__ void __launch_bounds__(256) moe_dp4a_k(const uint8_t* __restrict__ w1
 #pragma unroll
                 for (int a = 0; a < NW; ++a) {
                     const int i1 = __dp4a(W[a][r][3], x1.w, __dp4a(W[a][r][2], x1.z, __dp4a(W[a][r][1], x1.y, __dp4a(W[a][r][0], x1.x, 0))));
-                    const int i2 = __dp4a(W[a][r][3], x2.w, __dp4a(W[a][r][2], x2.z, __dp4a(W[a][r][1], x2.y, __dp4a(W[a][r][0], x2.x, 0))));
-                    acc[a][j] = fmaf(ws[a][r], fmaf(s1, i2f(i1), s2 * i2f(i2)), acc[a][j]);
+                    if constexpr (FUSED) {
+                        const int ii = __dp4a(W[a][r][3], x2.w, __dp4a(W[a][r][2], x2.z, __dp4a(W[a][r][1], x2.y, __dp4a(W[a][r][0], x2.x, i1 << 8))));
+                        acc[a][j] = fmaf(ws[a][r] * s2, (float) ii, acc[a][j]);
+                    } else {
+                        const int i2 = __dp4a(W[a][r][3], x2.w, __dp4a(W[a][r][2], x2.z, __dp4a(W[a][r][1], x2.y, __dp4a(W[a][r][0], x2.x, 0))));
+                        acc[a][j] = fmaf(ws[a][r], fmaf(s1, i2f(i1), s2 * i2f(i2)), acc[a][j]);
+                    }
                 }
             }
         }
@@ -618,6 +625,14 @@ static int dp_grow(size_t elems, size_t ntiles) {
         s.tcap = ntiles;
     }
     return 0;
+}
+static int moe_fused2() {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("WM_MOE_FUSED2");
+        on = !(v && v[0] == '0');
+    }
+    return on;
 }
 static int moe_dp4a_mode() {
     static int on = -1;
@@ -725,11 +740,17 @@ int wm_moe_gate_up_dp(const void* gate, const void* up, const int* offs, const i
     DpScratch& d = g_dp[dev];
     moe_tiles_k<<<1, 256, 0, st>>>(offs, nt, d.tiles, d.nt);
     const int n32 = t * dim / 32;
-    quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(x, n32, d.q1, d.q2, d.d1, d.d2);
-    if (nt == 8)
-        moe_dp4a_k<true, 8><<<dim3(ff / 64, mt), 256, 0, st>>>((const uint8_t*) gate, (const uint8_t*) up, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, a, ff, dim);
+    const int fu = moe_fused2();
+    quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(x, n32, d.q1, d.q2, d.d1, d.d2, fu);
+    const uint8_t *g8 = (const uint8_t*) gate, *u8 = (const uint8_t*) up;
+    if (nt == 8 && fu)
+        moe_dp4a_k<true, 8, false, true><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, a, ff, dim);
+    else if (nt == 8)
+        moe_dp4a_k<true, 8><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, a, ff, dim);
+    else if (fu)
+        moe_dp4a_k<true, 16, false, true><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, a, ff, dim);
     else
-        moe_dp4a_k<true, 16><<<dim3(ff / 64, mt), 256, 0, st>>>((const uint8_t*) gate, (const uint8_t*) up, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, a, ff, dim);
+        moe_dp4a_k<true, 16><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, a, ff, dim);
     return (int) cudaGetLastError();
 }
 int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const float* a, float* yp, int ff, int dim, int t, void* s) {
@@ -743,11 +764,17 @@ int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const flo
     DpScratch& d = g_dp[dev];
     // the tile list from gate_up (same offs, same nt) is still valid
     const int n32 = t * 8 * ff / 32;
-    quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(a, n32, d.q1, d.q2, d.d1, d.d2);
-    if (nt == 8)
-        moe_dp4a_k<false, 8><<<dim3(dim / 128, mt), 256, 0, st>>>((const uint8_t*) down, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);
+    const int fu = moe_fused2();
+    quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(a, n32, d.q1, d.q2, d.d1, d.d2, fu);
+    const uint8_t* d8 = (const uint8_t*) down;
+    if (nt == 8 && fu)
+        moe_dp4a_k<false, 8, false, true><<<dim3(dim / 128, mt), 256, 0, st>>>(d8, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);
+    else if (nt == 8)
+        moe_dp4a_k<false, 8><<<dim3(dim / 128, mt), 256, 0, st>>>(d8, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);
+    else if (fu)
+        moe_dp4a_k<false, 16, false, true><<<dim3(dim / 128, mt), 256, 0, st>>>(d8, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);
     else
-        moe_dp4a_k<false, 16><<<dim3(dim / 128, mt), 256, 0, st>>>((const uint8_t*) down, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);
+        moe_dp4a_k<false, 16><<<dim3(dim / 128, mt), 256, 0, st>>>(d8, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);
     return (int) cudaGetLastError();
 }
 // E100: the drafter's Q8_0 experts (blob per expert: gate [ff][dim], up [ff][dim], down [dim][ff]) through the
