@@ -401,6 +401,12 @@ pub struct State {
     ple_conv: Vec<Vec<f32>>, // last (kernel - 1) * dilation inputs of the PLE conv
     pub pos: usize,
 }
+impl State {
+    /// The tokens pushed so far (position order).
+    pub fn tokens(&self) -> &[i64] {
+        &self.tokens
+    }
+}
 
 impl State {
     /// Record the current token (for the PLE n-gram history) without running the forward.
@@ -824,6 +830,32 @@ pub fn ple_add(m: &Model, layer: usize, st: &mut State, h: &[f32]) -> Option<Vec
     m.layers[layer].ple.as_ref().map(|p| ple(p, st, h))
 }
 
+/// E103: fault in the PLE table rows that tokens `new` (appended after `hist`, the tokens so far) will read, from
+/// `nth` threads. The n-gram rows are hashed: new text reads rows never touched before, each a random 4 KiB page of
+/// the mmapped table (21.8 GB); serial faults cost ~2 ms per token. Touches the first and last byte of each row.
+pub fn ple_prefetch(m: &Model, hist: &[i64], new: &[u32], nth: usize) {
+    let Some(p) = m.layers.iter().find_map(|l| l.ple.as_ref()) else { return };
+    let mut toks = hist.to_vec();
+    let from = toks.len();
+    toks.extend(new.iter().map(|&t| t as i64));
+    let toks = &toks;
+    std::thread::scope(|sc| {
+        for i in 0..nth.max(1) {
+            sc.spawn(move || {
+                let mut acc = 0u8;
+                for pos in (from + i..toks.len()).step_by(nth.max(1)) {
+                    for r in ple_ids(p, toks, pos) {
+                        let row = p.table.row(r);
+                        // SAFETY: in-bounds reads of the mapped table; volatile so the loads are not elided
+                        acc ^= unsafe { std::ptr::read_volatile(row.as_ptr()) ^ std::ptr::read_volatile(row.as_ptr().add(row.len() - 1)) };
+                    }
+                }
+                std::hint::black_box(acc);
+            });
+        }
+    });
+}
+
 /// The token's concatenated PLE n-gram embedding [16 x 128] for layer `layer` at `st.pos` (the table rows), so an
 /// engine can run the rest of the PLE block on the device. Call `State::push_token` first.
 pub fn ple_embedding(m: &Model, layer: usize, st: &State) -> Option<Vec<f32>> {
@@ -834,6 +866,28 @@ pub fn ple_embedding(m: &Model, layer: usize, st: &State) -> Option<Vec<f32>> {
         emb.extend(p.table.row_f32(r));
     }
     Some(emb)
+}
+
+/// E103: `ple_embedding` for positions pos0 .. pos0 + n (tokens pushed through pos0 + n - 1) into out [n][16 x 128]
+/// (rows left as they are when the model has no PLE), gathered from `nth` threads (cold table rows are page faults).
+pub fn ple_embeddings(m: &Model, tokens: &[i64], pos0: usize, out: &mut [f32], nth: usize) {
+    let Some(p) = m.layers.iter().find_map(|l| l.ple.as_ref()) else { return };
+    let w = (p.ngram - 1) * p.heads_per_ngram * p.table.k;
+    let n = out.len() / w;
+    assert!(pos0 + n <= tokens.len());
+    let per = n.div_ceil(nth.max(1)).max(1);
+    std::thread::scope(|sc| {
+        for (i, part) in out.chunks_mut(per * w).enumerate() {
+            sc.spawn(move || {
+                for (j, row) in part.chunks_exact_mut(w).enumerate() {
+                    let pos = pos0 + i * per + j;
+                    for (h, r) in ple_ids(p, tokens, pos).into_iter().enumerate() {
+                        dequant_row(p.table.ty, p.table.row(r), &mut row[h * p.table.k..(h + 1) * p.table.k]);
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// Router: softmax over the expert logits, top-k, renormalised (QWEN4_MATH.md MoE). Ties go to the lower index.

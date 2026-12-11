@@ -167,21 +167,32 @@ impl<'a> TpEngine<'a> {
         // E101: pipelined chunks hold two halves of cap / 2 rows
         self.pf_state(st, if pipe_on() { cap.div_ceil(2) } else { cap })?;
         cu::mem_log("after prefill scratch", &self.devs);
-        let mut off = 0;
-        while off < tokens.len() {
-            let n = (tokens.len() - off).min(cap);
-            let c = &tokens[off..off + n];
-            let nx = tokens.get(off + n).copied().unwrap_or(next);
-            if pipe_on() && n >= 2 {
-                self.prefill_chunk_pipe(st, c, nx)?;
-            } else {
-                self.prefill_chunk(st, c, nx)?;
+        // E103: fault in the call's PLE n-gram table rows from background threads while the chunks run
+        // (`WM_PLE_PREFETCH=0` disables; value = threads, default 24)
+        let nth = std::env::var("WM_PLE_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(24usize);
+        let hist = if nth > 0 { st.ple.tokens().to_vec() } else { vec![] };
+        let reference = &self.reference;
+        std::thread::scope(|sc| -> R<()> {
+            if nth > 0 && tokens.len() > 1 {
+                sc.spawn(|| wm_ref::ple_prefetch(reference, &hist, tokens, nth));
             }
-            if off == 0 {
-                cu::mem_log("after first chunk", &self.devs);
+            let mut off = 0;
+            while off < tokens.len() {
+                let n = (tokens.len() - off).min(cap);
+                let c = &tokens[off..off + n];
+                let nx = tokens.get(off + n).copied().unwrap_or(next);
+                if pipe_on() && n >= 2 {
+                    self.prefill_chunk_pipe(st, c, nx)?;
+                } else {
+                    self.prefill_chunk(st, c, nx)?;
+                }
+                if off == 0 {
+                    cu::mem_log("after first chunk", &self.devs);
+                }
+                off += n;
             }
-            off += n;
-        }
+            Ok(())
+        })?;
         // E097: the chunk scratch is released after the prompt (decode's verify-window state allocates next;
         // `WM_PF_KEEP=1` keeps it for the next request)
         if std::env::var("WM_PF_KEEP").as_deref() != Ok("1") {
@@ -196,20 +207,8 @@ impl<'a> TpEngine<'a> {
         let pos0 = st.pos;
         // host side: embeddings, PLE rows, positions (as prepare_window_sync)
         {
+            let pv = self.stage_host(st, tokens, pos0);
             let p = st.pf.as_mut().unwrap();
-            p.stage_x.clear();
-            p.stage_e.clear();
-            p.stage_e.resize(t * D, 0.0);
-            let mut pv = Vec::with_capacity(t);
-            for (j, &tok) in tokens.iter().enumerate() {
-                st.ple.push_token(tok);
-                st.ple.pos = pos0 + j;
-                p.stage_x.extend_from_slice(&self.reference.embedding(tok));
-                if let Some(em) = (0..self.layers.len()).find_map(|li| wm_ref::ple_embedding(&self.reference, li, &st.ple)) {
-                    p.stage_e[j * D..j * D + em.len()].copy_from_slice(&em);
-                }
-                pv.push((pos0 + j) as i32);
-            }
             for c in 0..2 {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let sc = &mut p.sc[c];
@@ -296,21 +295,10 @@ impl<'a> TpEngine<'a> {
         let pos0 = st.pos;
         let ta = t.div_ceil(2);
         let rows = [(0usize, ta), (ta, t - ta)];
+        let t_stage = std::time::Instant::now();
         {
+            let pv = self.stage_host(st, tokens, pos0);
             let p = st.pf.as_mut().unwrap();
-            p.stage_x.clear();
-            p.stage_e.clear();
-            p.stage_e.resize(t * D, 0.0);
-            let mut pv = Vec::with_capacity(t);
-            for (j, &tok) in tokens.iter().enumerate() {
-                st.ple.push_token(tok);
-                st.ple.pos = pos0 + j;
-                p.stage_x.extend_from_slice(&self.reference.embedding(tok));
-                if let Some(em) = (0..self.layers.len()).find_map(|li| wm_ref::ple_embedding(&self.reference, li, &st.ple)) {
-                    p.stage_e[j * D..j * D + em.len()].copy_from_slice(&em);
-                }
-                pv.push((pos0 + j) as i32);
-            }
             let PfState { sc, half, stage_x, stage_e, .. } = p;
             let hf = half.as_mut().ok_or("E101: no half state")?;
             for c in 0..2 {
@@ -323,6 +311,9 @@ impl<'a> TpEngine<'a> {
                     cu::expand_streams(&mut s.h, &s.x, n).map_err(e)?;
                 }
             }
+        }
+        if std::env::var("WM_PF_TIME").as_deref() == Ok("1") {
+            eprintln!("[pf] chunk at {pos0}: {t} rows staged in {:.1} ms", t_stage.elapsed().as_secs_f64() * 1e3);
         }
         let k = self.reference.n_used();
         let ne = self.reference.n_expert();
@@ -399,6 +390,27 @@ impl<'a> TpEngine<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Host side of a chunk: token embeddings into `stage_x`, PLE n-gram rows into `stage_e` (E103: gathered from
+    /// threads, `WM_PLE_THREADS`, default 12), positions; pushes the tokens into the PLE history.
+    fn stage_host(&self, st: &mut TpState, tokens: &[u32], pos0: usize) -> Vec<i32> {
+        let t = tokens.len();
+        for &tok in tokens {
+            st.ple.push_token(tok);
+        }
+        st.ple.pos = pos0 + t - 1;
+        let TpState { pf, ple, .. } = st;
+        let p = pf.as_mut().unwrap();
+        p.stage_x.clear();
+        for &tok in tokens {
+            p.stage_x.extend_from_slice(&self.reference.embedding(tok));
+        }
+        p.stage_e.clear();
+        p.stage_e.resize(t * D, 0.0);
+        let nth = std::env::var("WM_PLE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12usize);
+        wm_ref::ple_embeddings(&self.reference, ple.tokens(), pos0, &mut p.stage_e, nth);
+        (0..t).map(|j| (pos0 + j) as i32).collect()
     }
 
     fn mixer_chunk(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut PrefillScratch, mut qsa: Option<&mut cu::QsaScratch>, mut dense: Option<&mut cu::QsaScratch>, t: usize) -> R<()> {
