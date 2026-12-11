@@ -20,78 +20,109 @@ constexpr int D = 2048, HC = 4;
 
 __device__ __forceinline__ float silu(float v) { return v / (1.f + __expf(-v)); }
 __device__ __forceinline__ float sigm(float v) { return 1.f / (1.f + __expf(-v)); }
+// E098: exact int -> float for |v| < 2^22 with an integer add and a float add (I2F is quarter rate on sm_61)
+__device__ __forceinline__ float i2f(int v) { return __int_as_float(0x4B400000 + v) - 12582912.f; }
 
 // ---- mmq_q8p: CTA tile 64 rows x 64 tokens, K step 64 (two Q8_0 blocks); 256 threads, 4 x 4 outputs each
 constexpr int MB = 64, NBT = 64, KS = 64;
-template <bool SWIGLU>
+template <bool SWIGLU, int MBT = MB>
 __global__ void __launch_bounds__(256) mmq_q8p_k(const uint8_t* __restrict__ w, const uint8_t* __restrict__ u, const int8_t* __restrict__ xq,
                                                  const float* __restrict__ xd, float* __restrict__ y, int rows, int k, int t) {
-    __shared__ int ws[MB][KS / 4 + 1];
-    __shared__ int us[SWIGLU ? MB : 1][KS / 4 + 1];
-    __shared__ int xs[NBT][KS / 4 + 1];
-    __shared__ float wds[MB][2], uds[SWIGLU ? MB : 1][2], xds[NBT][2];
+    // E098: rows padded to 20 words (16-byte aligned) for 128-bit shared loads
+    constexpr int SP = KS / 4 + 4;
+    constexpr int RI = MBT / 16;  // rows per thread
+    __shared__ __align__(16) int ws[MBT][SP];
+    __shared__ __align__(16) int us[SWIGLU ? MBT : 1][SP];
+    __shared__ __align__(16) int xs[NBT][SP];
+    __shared__ float wds[MBT][2], uds[SWIGLU ? MBT : 1][2], xds[NBT][2];
     const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
-    const int r0 = blockIdx.x * MB, t0 = blockIdx.y * NBT;
+    const int r0 = blockIdx.x * MBT, t0 = blockIdx.y * NBT;
     const int nb = k / 32;
     const __half* wd = (const __half*) (w + (size_t) rows * k);
     const __half* ud = SWIGLU ? (const __half*) (u + (size_t) rows * k) : nullptr;
-    float acc[4][4] = {}, accu[SWIGLU ? 4 : 1][4] = {};
-    for (int k0 = 0; k0 < k; k0 += KS) {
-        // weights / activations: 64 rows x 64 bytes = 256 int4 loads each
-        {
-            const int r = tid >> 2, c = tid & 3;
-            int4 v = make_int4(0, 0, 0, 0), vu = v, vx = v;
-            if (r0 + r < rows) {
-                v = __ldg((const int4*) (w + (size_t) (r0 + r) * k + k0) + c);
-                if constexpr (SWIGLU) vu = __ldg((const int4*) (u + (size_t) (r0 + r) * k + k0) + c);
+    float acc[RI][4] = {}, accu[SWIGLU ? RI : 1][4] = {};
+    // E098: the next K tile is fetched into registers while the current one is computed
+    const int lr = tid >> 2, lc = tid & 3;
+    int4 pv[MBT / 64], pu[MBT / 64], px;
+    float pwd[MBT / 64], pud[MBT / 64], pxd = 0.f;
+    auto fetch = [&](int kk) {
+        px = make_int4(0, 0, 0, 0);
+#pragma unroll
+        for (int h = 0; h < MBT / 64; ++h) {
+            const int rr = lr + 64 * h;
+            pv[h] = pu[h] = make_int4(0, 0, 0, 0);
+            if (r0 + rr < rows) {
+                pv[h] = __ldg((const int4*) (w + (size_t) (r0 + rr) * k + kk) + lc);
+                if constexpr (SWIGLU) pu[h] = __ldg((const int4*) (u + (size_t) (r0 + rr) * k + kk) + lc);
             }
-            if (t0 + r < t) vx = __ldg((const int4*) (xq + (size_t) (t0 + r) * k + k0) + c);
-            ws[r][4 * c] = v.x, ws[r][4 * c + 1] = v.y, ws[r][4 * c + 2] = v.z, ws[r][4 * c + 3] = v.w;
-            if constexpr (SWIGLU) us[r][4 * c] = vu.x, us[r][4 * c + 1] = vu.y, us[r][4 * c + 2] = vu.z, us[r][4 * c + 3] = vu.w;
-            xs[r][4 * c] = vx.x, xs[r][4 * c + 1] = vx.y, xs[r][4 * c + 2] = vx.z, xs[r][4 * c + 3] = vx.w;
         }
+        if (t0 + lr < t) px = __ldg((const int4*) (xq + (size_t) (t0 + lr) * k + kk) + lc);
         if (tid < 128) {
-            const int r = tid >> 1, b = tid & 1, blk = k0 / 32 + b;
-            wds[r][b] = r0 + r < rows ? __half2float(wd[(size_t) (r0 + r) * nb + blk]) : 0.f;
-            if constexpr (SWIGLU) uds[r][b] = r0 + r < rows ? __half2float(ud[(size_t) (r0 + r) * nb + blk]) : 0.f;
+#pragma unroll
+            for (int h = 0; h < MBT / 64; ++h) {
+                const int r = (tid >> 1) + 64 * h, b = tid & 1, blk = kk / 32 + b;
+                pwd[h] = r0 + r < rows ? __half2float(wd[(size_t) (r0 + r) * nb + blk]) : 0.f;
+                if constexpr (SWIGLU) pud[h] = r0 + r < rows ? __half2float(ud[(size_t) (r0 + r) * nb + blk]) : 0.f;
+            }
         } else {
-            const int i = tid - 128, r = i >> 1, b = i & 1;
-            xds[r][b] = t0 + r < t ? xd[(size_t) (t0 + r) * nb + k0 / 32 + b] : 0.f;
+            const int ii = tid - 128, r = ii >> 1, b = ii & 1;
+            pxd = t0 + r < t ? xd[(size_t) (t0 + r) * nb + kk / 32 + b] : 0.f;
+        }
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < k; k0 += KS) {
+#pragma unroll
+        for (int h = 0; h < MBT / 64; ++h) {
+            *(int4*) &ws[lr + 64 * h][4 * lc] = pv[h];
+            if constexpr (SWIGLU) *(int4*) &us[lr + 64 * h][4 * lc] = pu[h];
+        }
+        *(int4*) &xs[lr][4 * lc] = px;
+        if (tid < 128) {
+#pragma unroll
+            for (int h = 0; h < MBT / 64; ++h) {
+                wds[(tid >> 1) + 64 * h][tid & 1] = pwd[h];
+                if constexpr (SWIGLU) uds[(tid >> 1) + 64 * h][tid & 1] = pud[h];
+            }
+        } else {
+            xds[(tid - 128) >> 1][tid & 1] = pxd;
         }
         __syncthreads();
+        if (k0 + KS < k) fetch(k0 + KS);
 #pragma unroll
         for (int b = 0; b < 2; ++b) {
-            int sw[4][4] = {}, su[SWIGLU ? 4 : 1][4] = {};
+            int sw[RI][4] = {}, su[SWIGLU ? RI : 1][4] = {};
 #pragma unroll
-            for (int q = 0; q < 8; ++q) {
-                int xv[4];
+            for (int q = 0; q < 8; q += 4) {
+                int4 xv[4];
 #pragma unroll
-                for (int j = 0; j < 4; ++j) xv[j] = xs[tx + 16 * j][8 * b + q];
+                for (int j = 0; j < 4; ++j) xv[j] = *(const int4*) &xs[tx + 16 * j][8 * b + q];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const int wv = ws[ty + 16 * i][8 * b + q];
+                for (int i = 0; i < RI; ++i) {
+                    const int4 wv = *(const int4*) &ws[ty + 16 * i][8 * b + q];
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) sw[i][j] = __dp4a(wv, xv[j], sw[i][j]);
+                    for (int j = 0; j < 4; ++j)
+                        sw[i][j] = __dp4a(wv.w, xv[j].w, __dp4a(wv.z, xv[j].z, __dp4a(wv.y, xv[j].y, __dp4a(wv.x, xv[j].x, sw[i][j]))));
                     if constexpr (SWIGLU) {
-                        const int uv = us[ty + 16 * i][8 * b + q];
+                        const int4 uv = *(const int4*) &us[ty + 16 * i][8 * b + q];
 #pragma unroll
-                        for (int j = 0; j < 4; ++j) su[i][j] = __dp4a(uv, xv[j], su[i][j]);
+                        for (int j = 0; j < 4; ++j)
+                            su[i][j] = __dp4a(uv.w, xv[j].w, __dp4a(uv.z, xv[j].z, __dp4a(uv.y, xv[j].y, __dp4a(uv.x, xv[j].x, su[i][j]))));
                     }
                 }
             }
 #pragma unroll
-            for (int i = 0; i < 4; ++i)
+            for (int i = 0; i < RI; ++i)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float dx = xds[tx + 16 * j][b];
-                    acc[i][j] += wds[ty + 16 * i][b] * dx * (float) sw[i][j];
-                    if constexpr (SWIGLU) accu[i][j] += uds[ty + 16 * i][b] * dx * (float) su[i][j];
+                    acc[i][j] += wds[ty + 16 * i][b] * dx * i2f(sw[i][j]);
+                    if constexpr (SWIGLU) accu[i][j] += uds[ty + 16 * i][b] * dx * i2f(su[i][j]);
                 }
         }
         __syncthreads();
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < RI; ++i)
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int r = r0 + ty + 16 * i, tt = t0 + tx + 16 * j;
@@ -514,7 +545,7 @@ __global__ void __launch_bounds__(256) moe_dp4a_k(const uint8_t* __restrict__ w1
                 for (int a = 0; a < NW; ++a) {
                     const int i1 = __dp4a(W[a][r][3], x1.w, __dp4a(W[a][r][2], x1.z, __dp4a(W[a][r][1], x1.y, __dp4a(W[a][r][0], x1.x, 0))));
                     const int i2 = __dp4a(W[a][r][3], x2.w, __dp4a(W[a][r][2], x2.z, __dp4a(W[a][r][1], x2.y, __dp4a(W[a][r][0], x2.x, 0))));
-                    acc[a][j] = fmaf(ws[a][r], fmaf(s1, (float) i1, s2 * (float) i2), acc[a][j]);
+                    acc[a][j] = fmaf(ws[a][r], fmaf(s1, i2f(i1), s2 * i2f(i2)), acc[a][j]);
                 }
             }
         }
@@ -575,7 +606,15 @@ static int moe_dp4a_mode() {
 extern "C" {
 int wm_mmq_q8p(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, void* s) {
     if (k % KS) return 1;
-    mmq_q8p_k<false><<<dim3((rows + MB - 1) / MB, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
+    static int m128 = -1;
+    if (m128 < 0) {
+        const char* e = getenv("WM_MMQ128");  // E098: 128-row tile measured slower (0.85 vs 0.63 ms); opt-in
+        m128 = e && e[0] == '1';
+    }
+    if (m128 && rows >= 1024)
+        mmq_q8p_k<false, 128><<<dim3((rows + 127) / 128, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
+    else
+        mmq_q8p_k<false><<<dim3((rows + MB - 1) / MB, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
     return (int) cudaGetLastError();
 }
 int wm_mmq_q8p_swiglu(const uint8_t* gate, const uint8_t* up, const int8_t* xq, const float* xd, float* a, int rows, int k, int t, void* s) {
