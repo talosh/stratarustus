@@ -1641,14 +1641,19 @@ impl GdnDevState {
     }
 }
 
-/// E057: `gdn_step` reading the live state (`src = None`) or bank `src`, writing bank `dst`; the live state is
-/// untouched until `commit_bank`. Same arithmetic as `gdn_step` (bit-identical outputs and states).
+/// E057: `gdn_step` reading the live state (`src = None`) or bank `src`, writing bank `dst` (V12: or the live state,
+/// `dst = None`, for a window's last row when an earlier row has read it). Same arithmetic as `gdn_step`.
+/// V12: whether a verify window's last row writes the live state (one bank fewer per layer; `WM_GDN_LIVE_LAST=0` reverts).
+pub fn gdn_live_last() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_GDN_LIVE_LAST").as_deref() != Ok("0"))
+}
 #[allow(clippy::too_many_arguments)]
 pub fn gdn_step_bank(
     w: &GdnWeights,
     st: &mut GdnDevState,
     src: Option<usize>,
-    dst: usize,
+    dst: Option<usize>,
     raw: &DeviceBuffer<f32>,
     z: &DeviceBuffer<f32>,
     b: &DeviceBuffer<f32>,
@@ -1659,12 +1664,16 @@ pub fn gdn_step_bank(
     let (nk, nv) = (st.nk, st.nv);
     let c = 128 * (2 * nk + nv);
     assert!(raw.len() >= c && z.len() >= nv * 128 && b.len() >= nv && a.len() >= nv && o.len() >= nv * 128);
-    assert!(dst < st.bank.len() && src.is_none_or(|s| s < st.bank.len() && s != dst));
+    // in place is never asked for: the live state is written only from a bank
+    assert!(dst.is_none_or(|d| d < st.bank.len()) && src.is_none_or(|s| s < st.bank.len() && Some(s) != dst) && (src.is_some() || dst.is_some()));
     let (ci, si) = match src {
         None => (st.conv.as_ptr(), st.s.as_ptr()),
         Some(i) => (st.bank[i].0.as_ptr(), st.bank[i].1.as_ptr()),
     };
-    let (co, so) = (st.bank[dst].0.as_mut_ptr(), st.bank[dst].1.as_mut_ptr());
+    let (co, so) = match dst {
+        Some(d) => (st.bank[d].0.as_mut_ptr(), st.bank[d].1.as_mut_ptr()),
+        None => (st.conv.as_mut_ptr(), st.s.as_mut_ptr()),
+    };
     ck(unsafe {
         sys::wm_gdn_step_io(
             raw.as_ptr(),

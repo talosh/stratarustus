@@ -105,7 +105,8 @@ impl<'a> TpEngine<'a> {
         self.kv_grow(st, st.pos + t)?;
         // V1: GDN checkpoint banks grow to the largest window used (MTP depth 3: 4 rows), not WMAX. Allocated outside any
         // capture; existing banks keep their addresses, so captured window graphs stay valid. `WM_GDN_BANKS=max` reverts.
-        let nb = if std::env::var("WM_GDN_BANKS").as_deref() == Ok("max") { WMAX } else { t };
+        // V12: the last row of a window of t >= 2 writes the live state, so t - 1 banks
+        let nb = if std::env::var("WM_GDN_BANKS").as_deref() == Ok("max") { WMAX } else if t >= 2 && cu::gdn_live_last() { t - 1 } else { t };
         for pair in st.layers.iter_mut() {
             for (c, ls) in pair.iter_mut().enumerate() {
                 if let MixState::Gdn(g) = &mut ls.mix {
@@ -233,7 +234,9 @@ impl<'a> TpEngine<'a> {
         let w = st.win.as_mut().ok_or("no window")?;
         let (pos0, ple0, t) = w.pending.take().ok_or("no pending window")?;
         assert!((1..=t).contains(&keep));
-        if self.win_graphed(st) {
+        if keep == t && t >= 2 && cu::gdn_live_last() {
+            // V12: every row kept: the last row already wrote the live state
+        } else if self.win_graphed(st) {
             // T004: copy bank keep - 1 into the fixed live buffers (one captured graph per keep): every captured
             // graph, the single-token ones included, keeps valid pointers
             let w = st.win.as_mut().unwrap();
@@ -445,7 +448,8 @@ impl<'a> TpEngine<'a> {
                     let (bt, al) = (sc.big.slice(b + r0 + r1, r2), sc.big.slice(b + r0 + r1 + r2, r3));
                     // E057: row j reads the live state (j = 0) or bank j - 1 and writes bank j
                     let src = if j == 0 { None } else { Some(j - 1) };
-                    cu::gdn_step_bank(w, gs, src, j, &raw, &z, &bt, &al, &mut sc.core.slice_mut(j * ok, ok), EPS).map_err(e)?;
+                    let dst = if j + 1 == t && t >= 2 && cu::gdn_live_last() { None } else { Some(j) };
+                    cu::gdn_step_bank(w, gs, src, dst, &raw, &z, &bt, &al, &mut sc.core.slice_mut(j * ok, ok), EPS).map_err(e)?;
                 }
                 sc.qx.set(&sc.core, t * ok)?;
                 out.mvq_t(&sc.core, &sc.qx, &mut sc.o, t)

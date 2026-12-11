@@ -652,7 +652,7 @@ impl<'a> TpEngine<'a> {
                 st.layers
                     .iter()
                     .map(|p| match &p[c].mix {
-                        MixState::Gdn(g) => 4usize.saturating_sub(g.bank.len()) * 4 * (g.conv.len() + g.s.len()),
+                        MixState::Gdn(g) => (if cu::gdn_live_last() { 3usize } else { 4 }).saturating_sub(g.bank.len()) * 4 * (g.conv.len() + g.s.len()),
                         _ => 0,
                     })
                     .sum()
