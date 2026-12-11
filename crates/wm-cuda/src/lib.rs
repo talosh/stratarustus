@@ -50,8 +50,9 @@ mod sys {
         pub fn wm_attn_sel_rows(
             qg: *const f32, k: *const f32, v: *const f32, q_norm: *const f32, k_norm: *const f32, q: *mut f32, kc: *mut f32, vc: *mut f32, sel: *const i32,
             scs: *mut f32, part: *mut f32, o: *mut f32, pos: *const i32, rope_dims: c_int, base: f32, eps: f32, nh: c_int, nkv: c_int, t: c_int,
-            in_stride: c_int, o_stride: c_int, prep: c_int, dense_skip: c_int, s: *mut c_void, pt: *const i32, hk: *const *mut c_void, hv: *const *mut c_void,
+            in_stride: c_int, o_stride: c_int, prep: c_int, dense_skip: c_int, s: *mut c_void, pt: *const i32, hk: *const *mut c_void, hv: *const *mut c_void, ring: c_int,
         ) -> c_int;
+        pub fn wm_ring_sel(pos: *const i32, t: c_int, ring: c_int, sel: *mut i32, s: *mut c_void) -> c_int;
         pub fn wm_qx_register(q: *const i8, cap: usize) -> c_int;
         pub fn wm_act_f32() -> c_int;
         pub fn wm_gr_scratch_slot(slot: c_int);
@@ -192,7 +193,7 @@ mod sys {
         pub fn wm_attn_decode_rows(
             qg: *const f32, k: *const f32, v: *const f32, q_norm: *const f32, k_norm: *const f32, q: *mut f32, kc: *mut f32, vc: *mut f32,
             o: *mut f32, pos: *const i32, rope_dims: c_int, base: f32, eps: f32, nh: c_int, nkv: c_int, t: c_int, in_stride: c_int,
-            o_stride: c_int, s: *mut c_void, pt: *const i32, hk: *const *mut c_void, hv: *const *mut c_void,
+            o_stride: c_int, s: *mut c_void, pt: *const i32, hk: *const *mut c_void, hv: *const *mut c_void, ring: c_int,
         ) -> c_int;
         pub fn wm_attn_decode(
             qg: *const f32,
@@ -567,6 +568,34 @@ impl Event {
     pub fn synchronize(&self) -> Result<()> {
         ck(unsafe { sys::cudaEventSynchronize(self.0) })
     }
+    /// Record on stream `s` (C2: the KV copy stream).
+    pub fn record_on(&self, s: *mut c_void) -> Result<()> {
+        ck(unsafe { sys::cudaEventRecord(self.0, s) })
+    }
+    /// Make stream `s` wait for the last record.
+    pub fn wait_on(&self, s: *mut c_void) -> Result<()> {
+        ck(unsafe { sys::cudaStreamWaitEvent(s, self.0, 0) })
+    }
+}
+/// A stream of its own on the current device (C2: KV staging copies beside the compute stream). Never destroyed
+/// while the process runs prompts; cheap.
+pub fn stream_new() -> Result<*mut c_void> {
+    let mut st = std::ptr::null_mut();
+    ck(unsafe { sys::cudaStreamCreate(&mut st) })?;
+    Ok(st)
+}
+/// The current device's KV copy stream (created once).
+pub fn kv_copy_stream() -> Result<*mut c_void> {
+    static CS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let d = CUR_DEV.with(|c| c.get()) as usize;
+    let mut v = CS.lock().unwrap();
+    if v.len() <= d {
+        v.resize(d + 1, 0);
+    }
+    if v[d] == 0 {
+        v[d] = stream_new()? as usize;
+    }
+    Ok(v[d] as *mut c_void)
 }
 impl Drop for Event {
     fn drop(&mut self) {
@@ -935,12 +964,19 @@ pub struct AttnDevState {
     pub cap: usize,
     /// C2: host-backed paged KV (k / v are then the page pool, `paged.n_slots * 4` rows); None: fully resident.
     pub paged: Option<KvPaged>,
+    /// C5: ring cache of `ring` slots (position p at slot p % ring; the MTP drafter); 0: indexed by position.
+    pub ring: usize,
 }
 /// E109: f32 words per KV head row: 256 (f32 cache, default) or 128 (`WM_KV=f16`, opt-in, lossy).
 pub fn kv_words() -> usize {
-    if kv16() == 1 { 128 } else { 256 }
+    if matches!(kv16(), 1 | 3) { 128 } else { 256 }
 }
-/// 0: f32 K and V; 1: f16 K and V (`WM_KV=f16`); 2: f16 V only (`WM_KV=v16`; V buffers half used)
+/// f32 words per V head row: 128 when V is stored f16 (`f16` default since C3, `v16`), else 256.
+pub fn kv_vwords() -> usize {
+    if matches!(kv16(), 1 | 2) { 128 } else { 256 }
+}
+/// C3: 1: f16 K and V (default since 2026-12-11; f32 scores, softmax, accumulation); 0: f32 (`WM_KV=f32`, exact);
+/// 2: f16 V only (`WM_KV=v16`); 3: f16 K only (`WM_KV=k16`)
 pub fn kv16() -> i32 {
     unsafe { sys::wm_attn_kv16() }
 }
@@ -961,7 +997,7 @@ impl AttnDevState {
         Ok(AttnDevState {
             // E109: WM_KV=f16 stores the cache as f16 pairs in the same f32 buffers (half the length)
             k: DeviceBuffer::new(cap * nkv * kv_words())?,
-            v: DeviceBuffer::new(cap * nkv * if kv16() != 0 { 128 } else { 256 })?,
+            v: DeviceBuffer::new(cap * nkv * kv_vwords())?,
             // E070: room for 8 window rows; E093: 64 (prefill QSA batches) past ATTN_MAX_CTX
             q: DeviceBuffer::new(64 * nh * 256)?,
             nh,
@@ -969,6 +1005,7 @@ impl AttnDevState {
             pos: DeviceBuffer::from_slice(&[0i32])?,
             cap,
             paged: None,
+            ring: 0,
         })
     }
     /// C2: logical capacity `cap`, host-backed, with a pool of `n_slots` 4-row pages (slots below `KV_FIXED` hold
@@ -996,7 +1033,7 @@ impl AttnDevState {
         self.k = DeviceBuffer::new(1)?;
         self.v = DeviceBuffer::new(1)?;
         self.k = DeviceBuffer::new(rows * kv_words())?;
-        self.v = DeviceBuffer::new(rows * if kv16() != 0 { 128 } else { 256 })?;
+        self.v = DeviceBuffer::new(rows * kv_vwords())?;
         Ok(())
     }
     /// C2: release the page pool (the prompt path stages whole layers instead).
@@ -1007,7 +1044,7 @@ impl AttnDevState {
     }
     /// Bytes per position of K and of V (this card's heads, the cache element type).
     pub fn row_bytes(&self) -> (usize, usize) {
-        (self.nkv * kv_words() * 4, self.nkv * if kv16() != 0 { 128 } else { 256 } * 4)
+        (self.nkv * kv_words() * 4, self.nkv * kv_vwords() * 4)
     }
 }
 
@@ -1091,19 +1128,36 @@ impl KvPaged {
     /// Async copies of rows [p0, p1) between a device buffer in identity row layout (`d` row p at p * row bytes) and
     /// the host segments, on the current stream; `to_host` picks the direction. `k`: the K (true) or V arrays.
     pub fn copy_rows(&self, d: *mut c_void, p0: usize, p1: usize, row: usize, k: bool, to_host: bool) -> Result<()> {
-        let hs = if k { &self.host_k } else { &self.host_v };
+        self.copy_rows_on(d, p0, p1, row, k, to_host, cur_stream())
+    }
+    /// `copy_rows` on stream `st`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_rows_on(&self, d: *mut c_void, p0: usize, p1: usize, row: usize, k: bool, to_host: bool, st: *mut c_void) -> Result<()> {
+        let (hk, hv) = self.host_segments();
+        kv_copy_rows(if k { &hk } else { &hv }, d, p0, p1, row, to_host, st)
+    }
+    /// The host segment addresses (K, V); stable until the next `ensure_host` grows them.
+    pub fn host_segments(&self) -> (Vec<usize>, Vec<usize>) {
+        (self.host_k.iter().map(|h| h.ptr as usize).collect(), self.host_v.iter().map(|h| h.ptr as usize).collect())
+    }
+}
+/// `KvPaged::copy_rows_on` over saved segment addresses `hs` (C4: another layer's host copy).
+pub fn kv_copy_rows(hs: &[usize], d: *mut c_void, p0: usize, p1: usize, row: usize, to_host: bool, st: *mut c_void) -> Result<()> {
+    {
         let mut p = p0;
         while p < p1 {
             let seg = p / KV_SEG;
             let e = p1.min((seg + 1) * KV_SEG);
-            let h = unsafe { (hs[seg].ptr as *mut u8).add((p % KV_SEG) * row) } as *mut c_void;
+            let h = unsafe { (hs[seg] as *mut u8).add((p % KV_SEG) * row) } as *mut c_void;
             let dd = unsafe { (d as *mut u8).add(p * row) } as *mut c_void;
             let n = (e - p) * row;
-            ck(unsafe { if to_host { sys::cudaMemcpyAsync(h, dd, n, 2, cur_stream()) } else { sys::cudaMemcpyAsync(dd, h, n, 1, cur_stream()) } })?;
+            ck(unsafe { if to_host { sys::cudaMemcpyAsync(h, dd, n, 2, st) } else { sys::cudaMemcpyAsync(dd, h, n, 1, st) } })?;
             p = e;
         }
         Ok(())
     }
+}
+impl KvPaged {
     /// Counters: (pages fetched, page lookups, resolve calls, overflowing calls). Synchronous.
     pub fn counters(&self) -> Result<(u64, u64, u64, u32)> {
         let a = self.arrays();
@@ -1112,6 +1166,11 @@ impl KvPaged {
         let u = |i: usize| (c[i] as u32 as u64) | ((c[i + 1] as u32 as u64) << 32);
         Ok((u(4), u(6), u(8), c[3] as u32))
     }
+}
+/// C5: the ring lists of t rows (positions `pos`) into `sc.sel` for `attn_sel_rows` (dense_skip: rows past 2048).
+pub fn ring_sel(pos: &DeviceBuffer<i32>, t: usize, ring: usize, sc: &mut QsaScratch) -> Result<()> {
+    assert!(t <= sc.rows && ring > QSA_SEL);
+    ck(unsafe { sys::wm_ring_sel(pos.as_ptr(), t as c_int, ring as c_int, sc.sel.as_mut_ptr(), cur_stream()) })
 }
 /// C2: make every page rows [r0, r0 + t) of `sc.sel` name resident in `st`'s pool, then rewrite those rows' lists to
 /// pool rows. Rows of one call must fit the dynamic slots (t * 514 <= n_slots - KV_FIXED): the caller tiles.
@@ -1326,7 +1385,7 @@ pub fn attn_sel_rows_at(
         sys::wm_attn_sel_rows(
             b, b.add(k_off), b.add(v_off), q_norm.as_ptr(), k_norm.as_ptr(), st.q.as_mut_ptr(), st.k.as_mut_ptr(), st.v.as_mut_ptr(), sc.sel.as_ptr().add(sel_r0 * QSA_SEL),
             sc.scs.as_mut_ptr(), sc.part.as_mut_ptr(), o.as_mut_ptr(), pos.as_ptr(), rope_dims as c_int, base, eps, nh as c_int, nkv as c_int, t as c_int,
-            in_stride as c_int, o_stride as c_int, prep as c_int, dense_skip as c_int, cur_stream(), pg.0, pg.1, pg.2,
+            in_stride as c_int, o_stride as c_int, prep as c_int, dense_skip as c_int, cur_stream(), pg.0, pg.1, pg.2, st.ring as c_int,
         )
     })
 }
@@ -1346,7 +1405,7 @@ pub fn attn_dense_rows(
         sys::wm_attn_sel_rows(
             b, b.add(k_off), b.add(v_off), q_norm.as_ptr(), k_norm.as_ptr(), st.q.as_mut_ptr(), st.k.as_mut_ptr(), st.v.as_mut_ptr(), std::ptr::null(),
             sc.scs.as_mut_ptr(), sc.part.as_mut_ptr(), o.as_mut_ptr(), pos.as_ptr(), rope_dims as c_int, base, eps, nh as c_int, nkv as c_int, t as c_int,
-            in_stride as c_int, o_stride as c_int, 1, 0, cur_stream(), pg.0, pg.1, pg.2,
+            in_stride as c_int, o_stride as c_int, 1, 0, cur_stream(), pg.0, pg.1, pg.2, st.ring as c_int,
         )
     })
 }
@@ -1428,6 +1487,7 @@ pub fn attn_decode_rows(
             pg.0,
             pg.1,
             pg.2,
+            st.ring as c_int,
         )
     })
 }

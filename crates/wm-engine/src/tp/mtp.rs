@@ -59,7 +59,19 @@ pub(crate) struct MtpState {
     pub(super) ev_ready: cu::Event,
     pub(super) ev_done: cu::Event,
     pub(super) side_pending: bool,
+    /// C5: ring-list scratch for drafter rows past 2048 (16 q heads)
+    pub(super) qs: Option<cu::QsaScratch>,
 }
+
+/// C5: the drafter's KV is a ring of RING slots (`WM_MTP_RING=0`: the old 2048-position cache, no drafts past it).
+/// A row at position P attends the last n_sel(P + 1) <= 2051 positions (the trunk's attention budget); RING leaves
+/// room for the up to 64 rows one prompt batch writes before reading (2051 + 64 <= 2128).
+pub(super) const RING: usize = 2128;
+pub(super) fn ring_on() -> bool {
+    std::env::var("WM_MTP_RING").as_deref() != Ok("0")
+}
+/// Prompt rows below `end - MTP_WIN` can never enter a later drafter row's window: their drafter pass is skipped.
+pub(super) const MTP_WIN: usize = 2052;
 
 /// Where a step's input residual comes from.
 #[derive(Clone, Copy)]
@@ -185,7 +197,13 @@ impl MtpState {
         let nb = |n: usize| DeviceBuffer::<f32>::new(n).map_err(e);
         Ok(MtpState {
             sc: Scratch::new_rows(m.n_exp, 8 * m.ff, [1, 1, 1], Some(m.head.rows()), ROWS)?,
-            kv: cu::AttnDevState::new().map_err(e)?,
+            kv: if ring_on() {
+                let mut kv = cu::AttnDevState::with_heads_ctx(16, 2, RING).map_err(e)?;
+                kv.ring = RING;
+                kv
+            } else {
+                cu::AttnDevState::new().map_err(e)?
+            },
             hin: nb(ROWS * H)?,
             hn: nb(ROWS * H)?,
             h2: nb(ROWS * H)?,
@@ -202,6 +220,7 @@ impl MtpState {
             ev_ready: cu::Event::new().map_err(e)?,
             ev_done: cu::Event::new().map_err(e)?,
             side_pending: false,
+            qs: if ring_on() { Some(cu::QsaScratch::new(4, ROWS, 16).map_err(e)?) } else { None },
         })
     }
 }
@@ -227,13 +246,14 @@ impl<'a> TpEngine<'a> {
     fn mtp_rows_on(&self, st: &mut TpState, src: Src, tokens: &[u32], pos0: usize, head: bool, side: bool) -> R<Option<(u32, f32)>> {
         assert!(!(side && head));
         let m = self.mtp.as_ref().ok_or("no MTP drafter (WM_MTP)")?;
-        // A3: the drafter's cache holds ATTN_MAX_CTX positions; rows past it are not drafted from (no-op)
-        if pos0 >= cu::ATTN_MAX_CTX {
+        // A3: without the ring the drafter's cache holds ATTN_MAX_CTX positions; rows past it are not drafted from
+        let lim = if ring_on() { usize::MAX } else { cu::ATTN_MAX_CTX };
+        if pos0 >= lim {
             return Ok(None);
         }
-        let tokens = &tokens[..tokens.len().min(cu::ATTN_MAX_CTX - pos0)];
+        let tokens = &tokens[..tokens.len().min(lim - pos0)];
         let t = tokens.len();
-        assert!((1..=ROWS).contains(&t) && pos0 + t <= cu::ATTN_MAX_CTX);
+        assert!((1..=ROWS).contains(&t));
         cu::set_device(self.devs[0]).map_err(e)?;
         let TpState { sc, win, mtp, .. } = st;
         let ms = mtp.as_mut().ok_or("no MTP state")?;
@@ -307,6 +327,11 @@ impl<'a> TpEngine<'a> {
         let qr = m.qkv.rows();
         m.qkv.mvq_t(&s.x, &s.qx, &mut ms.qkv, t)?;
         cu::attn_decode_rows(&ms.qkv, 8192, 8704, qr, &m.q_norm, &m.k_norm, &mut ms.kv, &mut s.mid, 4096, &s.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+        if let Some(qs) = ms.qs.as_mut().filter(|_| pos0 + t > cu::ATTN_MAX_CTX) {
+            // C5: rows past 2048 over their ring lists (the dense kernels skipped them)
+            cu::ring_sel(&s.pos, t, RING, qs).map_err(e)?;
+            cu::attn_sel_rows(&ms.qkv, 8192, 8704, qr, &m.q_norm, &m.k_norm, &mut ms.kv, qs, &mut s.mid, 4096, &s.pos, t, self.rope_dims, self.rope_base, EPS, false, true).map_err(e)?;
+        }
         s.qx.set(&s.mid, t * 4096)?;
         m.o.mvq_t(&s.mid, &s.qx, &mut s.o, t)?;
         for j in 0..t {
@@ -394,7 +419,8 @@ impl<'a> TpEngine<'a> {
     pub fn mtp_drafts(&self, st: &mut TpState, toks: &[u32], keep: usize, next: u32, depth: usize, min_p: f32) -> R<Vec<(u32, f32)>> {
         let mut d = vec![];
         let last = st.pos - 1;
-        if last + 1 >= cu::ATTN_MAX_CTX {
+        let lim = if ring_on() { usize::MAX } else { cu::ATTN_MAX_CTX };
+        if last + 1 >= lim {
             return Ok(d);
         }
         let first = if keep == 0 {
@@ -404,7 +430,7 @@ impl<'a> TpEngine<'a> {
             self.mtp_window_rows(st, &nt, st.pos - keep, true)?
         };
         d.push(first.unwrap());
-        while d.len() < depth && d.iter().map(|x| x.1).product::<f32>() >= min_p && last + d.len() + 1 < cu::ATTN_MAX_CTX {
+        while d.len() < depth && d.iter().map(|x| x.1).product::<f32>() >= min_p && last + d.len() + 1 < lim {
             let p = self.mtp_rows(st, Src::Chain, &[d.last().unwrap().0], last + d.len(), true)?;
             d.push(p.unwrap());
         }

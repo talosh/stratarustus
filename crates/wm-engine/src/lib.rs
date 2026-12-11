@@ -62,6 +62,56 @@ fn shard_bytes(b: &[u8], ty: u32, k: usize, rows: usize, rsel: Option<&[Range<us
     (out, n_rows, k2)
 }
 
+/// V3: `shard_bytes` (then `q6k_pad212` when `pad`: 210-byte Q6_K blocks to 212) in one pass over the mmapped
+/// tensor, rows split across `WM_LOAD_THREADS` threads (default 12). Same bytes as the two-step path.
+fn shard_bytes_par(b: &[u8], ty: u32, k: usize, rows: usize, rsel: Option<&[Range<usize>]>, csel: Option<&[Range<usize>]>, pad: bool) -> (Vec<u8>, usize, usize) {
+    let (be, bb) = dequant::block_shape(ty).expect("known type");
+    assert!(!pad || bb == 210);
+    let rb = row_bytes(ty, k);
+    let all_r = [0..rows];
+    let all_c = [0..k];
+    let rsel = rsel.unwrap_or(&all_r);
+    let csel = csel.unwrap_or(&all_c);
+    for c in csel {
+        assert!(c.start % be == 0 && c.end % be == 0 && c.end <= k, "column range {c:?} not block aligned");
+    }
+    let k2: usize = csel.iter().map(|c| c.len()).sum();
+    let obb = if pad { 212 } else { bb };
+    let orb = k2 / be * obb;
+    let src_rows: Vec<usize> = rsel.iter().flat_map(|r| {
+        assert!(r.end <= rows);
+        r.clone()
+    }).collect();
+    let n = src_rows.len();
+    let mut out = vec![0u8; n * orb];
+    let nth = std::env::var("WM_LOAD_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12usize).max(1);
+    let per = n.div_ceil(nth).max(1);
+    std::thread::scope(|sc| {
+        for (ci, chunk) in out.chunks_mut(per * orb).enumerate() {
+            let src_rows = &src_rows;
+            sc.spawn(move || {
+                for (i, orow) in chunk.chunks_exact_mut(orb).enumerate() {
+                    let r = src_rows[ci * per + i];
+                    let mut o = 0;
+                    for c in csel {
+                        let src = &b[r * rb + c.start / be * bb..r * rb + c.end / be * bb];
+                        if pad {
+                            for blk in src.chunks_exact(210) {
+                                orow[o..o + 210].copy_from_slice(blk);
+                                o += 212; // the two pad bytes stay zero
+                            }
+                        } else {
+                            orow[o..o + src.len()].copy_from_slice(src);
+                            o += src.len();
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (out, n, k2)
+}
+
 impl DevMat {
     fn upload(files: &[GgufFile], name: &str) -> R<Self> {
         let (b, ty, k, rows) = tensor(files, name)?;

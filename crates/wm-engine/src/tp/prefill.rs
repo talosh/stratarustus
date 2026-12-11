@@ -22,6 +22,15 @@ pub(crate) struct KvStage {
     v: DeviceBuffer<f32>,
     layer: usize,
     upto: usize,
+    /// C4: write-backs and the next attention layer's history load run on this card's copy stream, overlapping the
+    /// GDN / MoE layers in between (`WM_KV_PREFETCH=0`: synchronous on the compute stream)
+    cs: *mut std::ffi::c_void,
+    ev_main: cu::Event,
+    ev_done: cu::Event,
+    pending: bool,
+    end: usize,
+    /// every attention layer's host segments (K, V) on this card, for the prefetch of another layer's history
+    hosts: Vec<Option<(Vec<usize>, Vec<usize>)>>,
 }
 
 pub(crate) struct PfState {
@@ -40,6 +49,8 @@ pub(crate) struct PfState {
     mtp_dense: Option<cu::QsaScratch>,
     stage_x: Vec<f32>,
     stage_e: Vec<f32>,
+    /// C5: the first prompt row the drafter pass must see (rows below never re-enter its window)
+    mtp_from: usize,
     /// E101: the second row half of a pipelined chunk (`WM_PF_PIPE`): its own scratch and inject weights per card,
     /// and the exchange that overlaps one half's card-to-card copies with the other half's compute
     half: Option<Half>,
@@ -159,7 +170,7 @@ impl<'a> TpEngine<'a> {
             None
         };
         let ar = cu::Allreduce2::new(self.devs, if half.is_some() { D } else { cap * D }).map_err(e)?;
-        st.pf = Some(PfState { cap, sc, ar, offs, perm, inj, gr, qsa, dense, mtp_dense: None, stage_x: vec![], stage_e: vec![], half });
+        st.pf = Some(PfState { cap, sc, ar, offs, perm, inj, gr, qsa, dense, mtp_dense: None, stage_x: vec![], stage_e: vec![], mtp_from: 0, half });
         Ok(())
     }
 
@@ -178,6 +189,7 @@ impl<'a> TpEngine<'a> {
         // E101: pipelined chunks hold two halves of cap / 2 rows
         self.pf_state(st, if pipe_on() { cap.div_ceil(2) } else { cap })?;
         cu::mem_log("after prefill scratch", &self.devs);
+        st.pf.as_mut().unwrap().mtp_from = (st.pos + tokens.len()).saturating_sub(mtp::MTP_WIN);
         // E103: fault in the call's PLE n-gram table rows from background threads while the chunks run
         // (`WM_PLE_PREFETCH=0` disables; value = threads, default 24)
         let nth = std::env::var("WM_PLE_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(24usize);
@@ -247,7 +259,7 @@ impl<'a> TpEngine<'a> {
                     }
                 }
                 gr_chunk(&l.attn_hc, sc, &mut p.gr[c], &mut p.inj[c], t)?;
-                self.mixer_chunk(l, ls, sc, p.qsa[c].as_mut(), p.dense[c].as_mut(), t, st.kv_stage.get_mut(c), li, pos0)?;
+                self.mixer_chunk(l, ls, sc, p.qsa[c].as_mut(), p.dense[c].as_mut(), t, st.kv_stage.get_mut(c), li, pos0, (pos0, pos0 + t))?;
             }
             {
                 let (a, b) = p.sc.split_at_mut(1);
@@ -272,10 +284,15 @@ impl<'a> TpEngine<'a> {
         st.pos = pos0 + t;
         st.ple.pos = st.pos.saturating_sub(1);
         // E096: the drafter's prompt rows as a batched pass over the chunk (`WM_MTP_PREFILL=windows` reverts)
-        if self.has_mtp() && pos0 < cu::ATTN_MAX_CTX && std::env::var("WM_MTP_PREFILL").as_deref() != Ok("windows") {
-            let td = t.min(cu::ATTN_MAX_CTX - pos0);
-            let nt: Vec<u32> = (0..td).map(|i| if i + 1 < t { tokens[i + 1] } else { next }).collect();
-            return self.mtp_prefill_batch(st, &nt, pos0, 0);
+        if self.has_mtp() && std::env::var("WM_MTP_PREFILL").as_deref() != Ok("windows") {
+            // C5: with the ring, only chunks reaching the last MTP_WIN prompt rows (earlier rows never re-enter a window)
+            let (lo, hi) = if mtp::ring_on() { (st.pf.as_ref().unwrap().mtp_from, usize::MAX) } else { (0, cu::ATTN_MAX_CTX) };
+            if pos0 < hi && pos0 + t > lo {
+                let td = t.min(hi - pos0);
+                let nt: Vec<u32> = (0..td).map(|i| if i + 1 < t { tokens[i + 1] } else { next }).collect();
+                return self.mtp_prefill_batch(st, &nt, pos0, 0);
+            }
+            return Ok(());
         }
         // the drafter's cache: its rows from the chunk's residuals (card 0), in sub-batches of the window size
         if self.has_mtp() {
@@ -369,7 +386,7 @@ impl<'a> TpEngine<'a> {
                     } else {
                         gr_chunk(&l.attn_hc, s, g, ij, n)?;
                     }
-                    self.mixer_chunk(l, ls, s, qsa[c].as_mut(), dense[c].as_mut(), n, st.kv_stage.get_mut(c), li, pos0 + rows[h].0)?;
+                    self.mixer_chunk(l, ls, s, qsa[c].as_mut(), dense[c].as_mut(), n, st.kv_stage.get_mut(c), li, pos0 + rows[h].0, (pos0, pos0 + t))?;
                 }
                 let (a, b) = if h == 0 { sc.split_at(1) } else { hf.sc.split_at(1) };
                 hf.x.start(h, &a[0].o, &b[0].o, n * D).map_err(e)?;
@@ -396,13 +413,17 @@ impl<'a> TpEngine<'a> {
         }
         st.pos = pos0 + t;
         st.ple.pos = st.pos.saturating_sub(1);
-        if self.has_mtp() && pos0 < cu::ATTN_MAX_CTX {
+        let (lo, hi) = if mtp::ring_on() { (st.pf.as_ref().unwrap().mtp_from, usize::MAX) } else { (0, cu::ATTN_MAX_CTX) };
+        if self.has_mtp() && pos0 < hi {
             for (h, &(r0, n)) in rows.iter().enumerate() {
                 let p0 = pos0 + r0;
-                if p0 >= cu::ATTN_MAX_CTX {
+                if p0 >= hi {
                     break;
                 }
-                let td = n.min(cu::ATTN_MAX_CTX - p0);
+                if p0 + n <= lo {
+                    continue; // C5: these rows never re-enter a drafter window
+                }
+                let td = n.min(hi - p0);
                 let nt: Vec<u32> = (r0..r0 + td).map(|i| if i + 1 < t { tokens[i + 1] } else { next }).collect();
                 self.mtp_prefill_batch(st, &nt, p0, h)?;
             }
@@ -461,13 +482,17 @@ impl<'a> TpEngine<'a> {
     /// (unless this card's stage already holds the layer), the kernels on the stage as if resident, rows [p0, p0 + t)
     /// back to the host copy.
     #[allow(clippy::too_many_arguments)]
-    fn mixer_chunk(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut PrefillScratch, qsa: Option<&mut cu::QsaScratch>, dense: Option<&mut cu::QsaScratch>, t: usize, ks: Option<&mut KvStage>, li: usize, p0: usize) -> R<()> {
+    fn mixer_chunk(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut PrefillScratch, qsa: Option<&mut cu::QsaScratch>, dense: Option<&mut cu::QsaScratch>, t: usize, ks: Option<&mut KvStage>, li: usize, p0: usize, chunk: (usize, usize)) -> R<()> {
         let (ks, ast) = match (ks, &mut ls.mix) {
             (Some(ks), MixState::Attn(a)) if a.paged.is_some() => (ks, a),
             _ => return self.mixer_chunk_inner(l, ls, sc, qsa, dense, t),
         };
         let (kr, vr) = ast.row_bytes();
         let pg = ast.paged.take().unwrap();
+        if ks.pending {
+            ks.ev_done.wait().map_err(e)?;
+            ks.pending = false;
+        }
         if ks.layer != li {
             ks.layer = li;
             ks.upto = 0;
@@ -482,9 +507,38 @@ impl<'a> TpEngine<'a> {
         let MixState::Attn(ast) = &mut ls.mix else { unreachable!() };
         std::mem::swap(&mut ast.k, &mut ks.k);
         std::mem::swap(&mut ast.v, &mut ks.v);
-        pg.copy_rows(ks.k.as_mut_ptr() as *mut _, p0, p0 + t, kr, true, true).map_err(e)?;
-        pg.copy_rows(ks.v.as_mut_ptr() as *mut _, p0, p0 + t, vr, false, true).map_err(e)?;
+        let prefetch = std::env::var("WM_KV_PREFETCH").as_deref() != Ok("0");
+        let cs = if prefetch {
+            ks.ev_main.record().map_err(e)?;
+            ks.ev_main.wait_on(ks.cs).map_err(e)?;
+            ks.cs
+        } else {
+            cu::cur_stream()
+        };
+        pg.copy_rows_on(ks.k.as_mut_ptr() as *mut _, p0, p0 + t, kr, true, true, cs).map_err(e)?;
+        pg.copy_rows_on(ks.v.as_mut_ptr() as *mut _, p0, p0 + t, vr, false, true, cs).map_err(e)?;
         ks.upto = p0 + t;
+        // C4: after the chunk's last rows of this layer, load the next attention layer's history (this chunk's start;
+        // or, past the last attention layer, the next chunk's first one) while the layers in between compute
+        if prefetch && p0 + t == chunk.1 {
+            let next = (li + 1..self.layers.len()).find(|&j| matches!(self.layers[j][0].mixer, Mixer::AttnPacked { .. } | Mixer::Attn { .. }));
+            let target = match next {
+                Some(j) => Some((j, chunk.0)),
+                None if chunk.1 < ks.end => (0..self.layers.len()).find(|&j| matches!(self.layers[j][0].mixer, Mixer::AttnPacked { .. } | Mixer::Attn { .. })).map(|j| (j, chunk.1)),
+                None => None,
+            };
+            if let Some((j, upto)) = target {
+                if j != li {
+                    let (hk, hv) = ks.hosts[j].as_ref().ok_or("C4: no host copy for the prefetched layer")?;
+                    cu::kv_copy_rows(hk, ks.k.as_mut_ptr() as *mut _, 0, upto, kr, false, cs).map_err(e)?;
+                    cu::kv_copy_rows(hv, ks.v.as_mut_ptr() as *mut _, 0, upto, vr, false, cs).map_err(e)?;
+                    ks.layer = j;
+                    ks.upto = upto;
+                }
+                ks.ev_done.record_on(cs).map_err(e)?;
+                ks.pending = true;
+            }
+        }
         ast.paged = Some(pg);
         r
     }
@@ -516,7 +570,25 @@ impl<'a> TpEngine<'a> {
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
             let _m = cu::mem::scope(cu::mem::Tag::KvStage);
-            st.kv_stage.push(KvStage { k: DeviceBuffer::new(end * rb.0 / 4).map_err(e)?, v: DeviceBuffer::new(end * rb.1 / 4).map_err(e)?, layer: usize::MAX, upto: 0 });
+            st.kv_stage.push(KvStage {
+                k: DeviceBuffer::new(end * rb.0 / 4).map_err(e)?,
+                v: DeviceBuffer::new(end * rb.1 / 4).map_err(e)?,
+                layer: usize::MAX,
+                upto: 0,
+                cs: cu::kv_copy_stream().map_err(e)?,
+                ev_main: cu::Event::new().map_err(e)?,
+                ev_done: cu::Event::new().map_err(e)?,
+                pending: false,
+                end,
+                hosts: st
+                    .layers
+                    .iter()
+                    .map(|p| match &p[c].mix {
+                        MixState::Attn(a) => a.paged.as_ref().map(|g| g.host_segments()),
+                        _ => None,
+                    })
+                    .collect(),
+            });
         }
         Ok(())
     }
@@ -526,6 +598,11 @@ impl<'a> TpEngine<'a> {
     fn kv_stage_end(&self, st: &mut TpState) -> R<()> {
         if st.kv_stage.is_empty() {
             return Ok(());
+        }
+        for (c, ks) in st.kv_stage.iter().enumerate() {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            ks.ev_main.record_on(ks.cs).map_err(e)?;
+            ks.ev_main.synchronize().map_err(e)?;
         }
         st.kv_stage.clear();
         let end = st.pos;
@@ -729,7 +806,7 @@ impl<'a> TpEngine<'a> {
     /// E096: drafter rows pos0 .. pos0 + n for the chunk just committed (inputs: the trunk residual rows in card 0's
     /// prefill scratch `h`, the next tokens' embeddings), with the chunk kernels. Card 0's prefill scratch is free once
     /// the trunk chunk is done, so the drafter reuses it (its residual stream overwrites `h` after the input norms).
-    fn mtp_prefill_batch(&self, st: &mut TpState, next: &[u32], _pos0: usize, half: usize) -> R<()> {
+    fn mtp_prefill_batch(&self, st: &mut TpState, next: &[u32], pos0: usize, half: usize) -> R<()> {
         let m = self.mtp.as_ref().ok_or("no MTP drafter")?;
         cu::set_device(self.devs[0]).map_err(e)?;
         let n = next.len();
@@ -785,6 +862,12 @@ impl<'a> TpEngine<'a> {
                 let nn = (n - j0).min(QSA_ROWS);
                 cu::attn_dense_rows(&qkv.slice(j0 * qr, nn * qr), 8192, 8704, qr, &m.q_norm, &m.k_norm, &mut ms.kv, ds, &mut mid.slice_mut(j0 * 4096, nn * 4096), 4096, &sc.pos.slice(j0, nn), nn, self.rope_dims, self.rope_base, EPS)
                     .map_err(e)?;
+                if ms.kv.ring > 0 && pos0 + j0 + nn > cu::ATTN_MAX_CTX {
+                    // C5: rows past 2048 over their ring lists
+                    cu::ring_sel(&sc.pos.slice(j0, nn), nn, ms.kv.ring, ds).map_err(e)?;
+                    cu::attn_sel_rows(&qkv.slice(j0 * qr, nn * qr), 8192, 8704, qr, &m.q_norm, &m.k_norm, &mut ms.kv, ds, &mut mid.slice_mut(j0 * 4096, nn * 4096), 4096, &sc.pos.slice(j0, nn), nn, self.rope_dims, self.rope_base, EPS, false, true)
+                        .map_err(e)?;
+                }
                 j0 += nn;
             }
             gemm_any(&m.o, &mid.slice(0, n * 4096), &mut sc.qx, &mut sc.o, n, true)?;

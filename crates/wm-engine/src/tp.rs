@@ -103,7 +103,10 @@ impl<'a> TpEngine<'a> {
     pub fn load(files: &'a [GgufFile], devs: [i32; 2]) -> R<Self> {
         // V2: the weights in shared chunks (no 2 MiB rounding per tensor); `WM_ARENA=0` reverts
         let _arena = cu::mem::arena();
+        let tl = std::time::Instant::now();
+        let mut lt = [0f64; 5]; // V3 load phases: reference, mixer, ple, experts, rest of the layer
         let reference = wm_ref::Model::load(files)?;
+        lt[0] = tl.elapsed().as_secs_f64();
         let meta_u = |k: &str| files.iter().find_map(|f| f.meta_u64(k)).ok_or(format!("missing {k}"));
         let n_layer = meta_u("qwen4exp.block_count")? as usize;
         let n_exp = reference.n_expert();
@@ -131,6 +134,7 @@ impl<'a> TpEngine<'a> {
             for (c, &dev) in devs.iter().enumerate() {
                 cu::set_device(dev).map_err(e)?;
                 let r = |a: usize, n: usize| a..a + n;
+                let t_l = std::time::Instant::now();
                 let _m = cu::mem::scope(cu::mem::Tag::WDense);
                 let mixer = if has("ssm_out.weight") {
                     // K heads 8c..8c+7; V heads 8c..8c+7 and 16+8c..16+8c+7 (V head j uses K head j % 16)
@@ -204,6 +208,8 @@ impl<'a> TpEngine<'a> {
                     }
                     }
                 };
+                lt[1] += t_l.elapsed().as_secs_f64();
+                let t_l = std::time::Instant::now();
                 let _m = cu::mem::scope(cu::mem::Tag::WPle);
                 let ple = if reference.has_ple(l) {
                     Some(PleBlock {
@@ -220,6 +226,8 @@ impl<'a> TpEngine<'a> {
                     None
                 };
                 // routed experts: ff half c of every expert
+                lt[2] += t_l.elapsed().as_secs_f64();
+                let t_l = std::time::Instant::now();
                 let _m = cu::mem::scope(cu::mem::Tag::WExperts);
                 let (gb, gty, gk, grows) = tensor(files, &b("ffn_gate_exps.weight"))?;
                 let ff_all = grows / n_exp;
@@ -229,6 +237,11 @@ impl<'a> TpEngine<'a> {
                     let (bb, ty, k, rows) = tensor(files, &b(name))?;
                     if ty != dequant::Q6_K {
                         return Err(format!("{name}: H2 expects Q6_K experts"));
+                    }
+                    // V3: shard + pad in one multi-threaded pass (`WM_LOAD_PAR=0`: the two single-threaded steps)
+                    if std::env::var("WM_LOAD_PAR").as_deref() != Ok("0") {
+                        let (v, ..) = shard_bytes_par(bb, ty, k, rows, rs, cs, pad_q6);
+                        return DeviceBuffer::from_slice(&v).map_err(e);
                     }
                     let (v, ..) = shard_bytes(bb, ty, k, rows, rs, cs);
                     if pad_q6 {
@@ -241,6 +254,8 @@ impl<'a> TpEngine<'a> {
                 let gate_exps = q6("ffn_gate_exps.weight", Some(&erows), None)?;
                 let up_exps = q6("ffn_up_exps.weight", Some(&erows), None)?;
                 let down_exps = q6("ffn_down_exps.weight", None, Some(&[r(ff * c, ff)]))?;
+                lt[3] += t_l.elapsed().as_secs_f64();
+                let t_l = std::time::Instant::now();
                 let sff = tensor(files, &b("ffn_gate_shexp.weight"))?.3 / 2;
                 let layer = TpLayer {
                     ple,
@@ -284,10 +299,14 @@ impl<'a> TpEngine<'a> {
                 bytes += layer.qsa.as_ref().map_or(0, |q| q.bytes());
                 resident[c] += bytes;
                 pair.push(layer);
+                lt[4] += t_l.elapsed().as_secs_f64();
             }
             let p1 = pair.pop().unwrap();
             let p0 = pair.pop().unwrap();
             layers.push([p0, p1]);
+        }
+        if std::env::var("WM_LOAD_TIME").as_deref() == Ok("1") {
+            eprintln!("[load] reference {:.1} s, mixers {:.1} s, ple {:.1} s, experts {:.1} s, rest {:.1} s; layers done at {:.1} s", lt[0], lt[1], lt[2], lt[3], lt[4], tl.elapsed().as_secs_f64());
         }
         let head_rows = tensor(files, "output.weight")?.3;
         let half = head_rows / 2;
