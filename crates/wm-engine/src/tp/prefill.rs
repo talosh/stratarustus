@@ -239,11 +239,17 @@ impl<'a> TpEngine<'a> {
                 gemm_any(proj, &sc.x, &mut sc.qx, &mut big, t, true)?;
                 let [r0, r1, r2, r3] = *rows;
                 let ok = out.k();
-                for j in 0..t {
-                    let b = j * pr;
-                    let (raw, z) = (big.slice(b, r0), big.slice(b + r0, r1));
-                    let (bt, al) = (big.slice(b + r0 + r1, r2), big.slice(b + r0 + r1 + r2, r3));
-                    cu::gdn_step(w, gs, &raw, &z, &bt, &al, &mut core.slice_mut(j * ok, ok), EPS).map_err(e)?;
+                if std::env::var("WM_GDN_SEQ").as_deref() != Ok("0") {
+                    // E094: the rows in four launches (bitwise equal to the row loop)
+                    let _ = r3;
+                    cu::gdn_seq(w, gs, &big, pr, r0, r0 + r1, r0 + r1 + r2, &mut core, ok, t, EPS).map_err(e)?;
+                } else {
+                    for j in 0..t {
+                        let b = j * pr;
+                        let (raw, z) = (big.slice(b, r0), big.slice(b + r0, r1));
+                        let (bt, al) = (big.slice(b + r0 + r1, r2), big.slice(b + r0 + r1 + r2, r3));
+                        cu::gdn_step(w, gs, &raw, &z, &bt, &al, &mut core.slice_mut(j * ok, ok), EPS).map_err(e)?;
+                    }
                 }
                 gemm_any(out, &core, &mut sc.qx, &mut sc.o, t, true)
             }

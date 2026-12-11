@@ -1908,3 +1908,27 @@ mod sys_dp {
         pub fn wm_moe_down_dp(down: *const c_void, offs: *const i32, perm: *const i32, a: *const f32, yp: *mut f32, ff: c_int, dim: c_int, t: c_int, s: *mut c_void) -> c_int;
     }
 }
+
+mod sys_gseq {
+    use std::os::raw::{c_int, c_void};
+    extern "C" {
+        pub fn wm_gdn_seq(
+            raw: *const f32, z: *const f32, b: *const f32, a: *const f32, ld: c_int, conv_w: *const f32, conv_state: *mut f32, aa: *const f32, dt_bias: *const f32,
+            norm: *const f32, s: *mut f32, o: *mut f32, ldo: c_int, eps: f32, nk: c_int, nv: c_int, t: c_int, stream: *mut c_void,
+        ) -> c_int;
+    }
+}
+/// E094: GDN over t consecutive rows of a packed projection `proj` [t][ld] (raw at 0, z at `z_off`, b at `b_off`,
+/// a at `a_off`) into o [t][ldo]; bitwise equal to t `gdn_step` calls.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_seq(w: &GdnWeights, st: &mut GdnDevState, proj: &DeviceBuffer<f32>, ld: usize, z_off: usize, b_off: usize, a_off: usize, o: &mut DeviceBuffer<f32>, ldo: usize, t: usize, eps: f32) -> Result<()> {
+    let (nk, nv) = (st.nk, st.nv);
+    assert!(t >= 1 && proj.len() >= (t - 1) * ld + a_off + nv && o.len() >= (t - 1) * ldo + nv * 128);
+    let p = proj.as_ptr();
+    ck(unsafe {
+        sys_gseq::wm_gdn_seq(
+            p, p.add(z_off), p.add(b_off), p.add(a_off), ld as c_int, w.conv_w.as_ptr(), st.conv.as_mut_ptr(), w.a.as_ptr(), w.dt_bias.as_ptr(), w.norm.as_ptr(),
+            st.s.as_mut_ptr(), o.as_mut_ptr(), ldo as c_int, eps, nk as c_int, nv as c_int, t as c_int, cur_stream(),
+        )
+    })
+}

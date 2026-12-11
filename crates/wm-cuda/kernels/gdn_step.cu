@@ -131,3 +131,112 @@ extern "C" int wm_gdn_step_io(const float* raw, const float* conv_w, const float
     gdn_rule_io_k<<<nv, 128, 0, s>>>(c, z, b, a, A, dt_bias, norm, S_in, S_out, o, eps, nk);
     return (int) cudaGetLastError();
 }
+
+// ---- E094: GDN over t consecutive prompt rows in four launches (prefill). Same expressions in the same order as
+// gdn_conv_k / gdn_rule_k per row (bitwise equal): conv per channel down the rows; q / k normalisation per (row, K head);
+// the recurrence per (V head, 32 v columns) with the S column in registers; the output norm per (row, V head).
+// Rows: raw / z / b / a at row stride ld (the packed projection), o at stride ldo.
+namespace {
+__global__ void __launch_bounds__(256) gdn_conv_seq_k(const float* __restrict__ raw, int ld, const float* __restrict__ w, float* __restrict__ st,
+                                                      float* __restrict__ c, int C, int t) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= C) return;
+    const float4 wv = *(const float4*) (w + 4 * ch);
+    float s0 = st[ch], s1 = st[C + ch], s2 = st[2 * C + ch];
+    for (int i = 0; i < t; ++i) {
+        const float r = raw[(size_t) i * ld + ch];
+        const float v = wv.x * s0 + wv.y * s1 + wv.z * s2 + wv.w * r;
+        c[(size_t) i * C + ch] = v * sigm(v);
+        s0 = s1;
+        s1 = s2;
+        s2 = r;
+    }
+    st[ch] = s0;
+    st[C + ch] = s1;
+    st[2 * C + ch] = s2;
+}
+__global__ void __launch_bounds__(128) gdn_qk_seq_k(const float* __restrict__ c, int C, float* __restrict__ qk, int NK) {
+    __shared__ float sh[4];
+    const int i = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
+    const float* ci = c + (size_t) i * C;
+    const float qv = ci[kh * DK + t], kv = ci[NK * DK + kh * DK + t];
+    const float qn = block_sum128(qv * qv, sh), kn = block_sum128(kv * kv, sh);
+    float* o = qk + ((size_t) i * NK + kh) * 2 * DK;
+    o[t] = qv * rsqrtf(qn + 1e-6f) * rsqrtf((float) DK);
+    o[DK + t] = kv * rsqrtf(kn + 1e-6f);
+}
+__global__ void __launch_bounds__(32) gdn_rec_seq_k(const float* __restrict__ c, int C, const float* __restrict__ qk, const float* __restrict__ bv,
+                                                    const float* __restrict__ av, int ld, const float* __restrict__ A, const float* __restrict__ dt_bias,
+                                                    float* __restrict__ S, float* __restrict__ oraw, int NK, int NV, int t) {
+    __shared__ __align__(16) float q[DK], k[DK];
+    const int j = blockIdx.x, kh = j % NK, lane = threadIdx.x, col = blockIdx.y * 32 + lane;
+    float* Sj = S + (size_t) j * DK * DV;
+    float s[DK];
+#pragma unroll
+    for (int kk = 0; kk < DK; ++kk) s[kk] = Sj[kk * DV + col];
+    const float Aj = A[j], dtb = dt_bias[j];
+    for (int i = 0; i < t; ++i) {
+        const float* qki = qk + ((size_t) i * NK + kh) * 2 * DK;
+        __syncwarp();
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            q[lane + 32 * u] = qki[lane + 32 * u];
+            k[lane + 32 * u] = qki[DK + lane + 32 * u];
+        }
+        __syncwarp();
+        const float vv = c[(size_t) i * C + 2 * NK * DK + j * DV + col];
+        const float beta = sigm(bv[(size_t) i * ld + j]);
+        const float a = av[(size_t) i * ld + j] + dtb;
+        const float g = Aj * (a > 20.f ? a : log1pf(__expf(a)));
+        const float decay = __expf(g);
+        float skv = 0.f;
+#pragma unroll
+        for (int kk = 0; kk < DK; ++kk) skv += s[kk] * k[kk];
+        const float delta = (vv - decay * skv) * beta;
+        float out = 0.f;
+#pragma unroll
+        for (int kk = 0; kk < DK; ++kk) {
+            s[kk] = decay * s[kk] + k[kk] * delta;
+            out += s[kk] * q[kk];
+        }
+        oraw[(size_t) i * NV * DV + j * DV + col] = out;
+    }
+#pragma unroll
+    for (int kk = 0; kk < DK; ++kk) Sj[kk * DV + col] = s[kk];
+}
+__global__ void __launch_bounds__(128) gdn_out_seq_k(const float* __restrict__ oraw, const float* __restrict__ z, int ld, const float* __restrict__ norm,
+                                                     float* __restrict__ o, int ldo, float eps, int NV) {
+    __shared__ float sh[4];
+    const int i = blockIdx.x, j = blockIdx.y, t = threadIdx.x;
+    const float out = oraw[(size_t) i * NV * DV + j * DV + t];
+    const float ms = block_sum128(out * out, sh) / (float) DV;
+    o[(size_t) i * ldo + j * DV + t] = out * rsqrtf(ms + eps) * norm[t] * sigm(z[(size_t) i * ld + j * DV + t]);
+}
+struct SeqScratch {
+    float *c = nullptr, *qk = nullptr, *oraw = nullptr;
+    size_t cap = 0;
+};
+static SeqScratch g_seq[8];
+}  // namespace
+
+extern "C" int wm_gdn_seq(const float* raw, const float* z, const float* b, const float* a, int ld, const float* conv_w, float* conv_state,
+                          const float* A, const float* dt_bias, const float* norm, float* S, float* o, int ldo, float eps, int nk, int nv, int t,
+                          void* stream) {
+    cudaStream_t s = (cudaStream_t) stream;
+    const int C = DK * 2 * nk + DV * nv;
+    if (nv % nk || C % 256 || t < 1) return 1;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    SeqScratch& sc = g_seq[dev];
+    const size_t need = (size_t) t * C;
+    if (need > sc.cap) {
+        cudaFree(sc.c); cudaFree(sc.qk); cudaFree(sc.oraw);
+        if (cudaMalloc(&sc.c, need * 4) || cudaMalloc(&sc.qk, (size_t) t * nk * 2 * DK * 4) || cudaMalloc(&sc.oraw, (size_t) t * nv * DV * 4)) return 2;
+        sc.cap = need;
+    }
+    gdn_conv_seq_k<<<C / 256, 256, 0, s>>>(raw, ld, conv_w, conv_state, sc.c, C, t);
+    gdn_qk_seq_k<<<dim3(t, nk), 128, 0, s>>>(sc.c, C, sc.qk, nk);
+    gdn_rec_seq_k<<<dim3(nv, DV / 32), 32, 0, s>>>(sc.c, C, sc.qk, b, a, ld, A, dt_bias, S, sc.oraw, nk, nv, t);
+    gdn_out_seq_k<<<dim3(t, nv), 128, 0, s>>>(sc.oraw, z, ld, norm, o, ldo, eps, nv);
+    return (int) cudaGetLastError();
+}
