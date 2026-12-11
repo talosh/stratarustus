@@ -221,8 +221,8 @@ impl<'a> TpEngine<'a> {
                             norm_conv: dev_f32(files, &b("ple_norm_conv.weight"))?,
                             conv: dev_f32(files, &b("ple_conv1d.weight"))?,
                         },
-                        key: DevMat::upload(files, &b("ple_key.weight"))?,
-                        value: DevMat::upload(files, &b("ple_value.weight"))?,
+                        key: DevMat::upload_bf16(files, &b("ple_key.weight"))?,
+                        value: DevMat::upload_bf16(files, &b("ple_value.weight"))?,
                     })
                 } else {
                     None
@@ -341,6 +341,7 @@ impl<'a> TpEngine<'a> {
         for &d in devs.iter() {
             cu::set_device(d).map_err(e)?;
             cu::attn_set_score8(score8).map_err(e)?;
+            cu::qsa_comp_init().map_err(e)?;
         }
         Ok(TpEngine {
             devs,

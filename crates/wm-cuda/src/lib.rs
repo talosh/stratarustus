@@ -1259,8 +1259,22 @@ impl QsaWeights {
 pub struct QsaCache {
     /// Ring [QSA_RING][128] of raw keys (W_ik x, before the norm), slot pos % QSA_RING.
     pub raw: DeviceBuffer<f32>,
-    /// [cap / 4][128] compressed keys of the complete groups.
+    /// [cap / 4][128] compressed keys of the complete groups (f32, or f16 pairs under V10).
     pub comp: DeviceBuffer<f32>,
+    /// cap / 4
+    pub groups: usize,
+}
+/// V10: compressed indexer keys stored as f16 (default; `WM_QSA_COMP=f32` keeps f32). Scores stay f32.
+pub fn qsa_comp16() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_QSA_COMP").as_deref() != Ok("f32"))
+}
+/// V10: set the kernels' key storage flag on the current device (once per device, at load).
+pub fn qsa_comp_init() -> Result<()> {
+    extern "C" {
+        fn wm_qsa_set_comp16(on: c_int) -> c_int;
+    }
+    ck(unsafe { wm_qsa_set_comp16(qsa_comp16() as c_int) })
 }
 impl QsaCache {
     pub fn new(cap: usize) -> Result<Self> {
@@ -1269,7 +1283,9 @@ impl QsaCache {
             DeviceBuffer::new(QSA_RING * QSA_HD)?
         };
         let _m = mem::scope(mem::Tag::QsaComp);
-        Ok(QsaCache { raw, comp: DeviceBuffer::new(cap.div_ceil(QSA_GROUP) * QSA_HD)? })
+        // V10: f16 keys take half the f32 words (`WM_QSA_COMP=f16`)
+        let words = cap.div_ceil(QSA_GROUP) * QSA_HD;
+        Ok(QsaCache { raw, comp: DeviceBuffer::new(if qsa_comp16() { words / 2 } else { words })?, groups: cap.div_ceil(QSA_GROUP) })
     }
     pub fn bytes(&self) -> usize {
         4 * (self.raw.len() + self.comp.len())
@@ -1321,7 +1337,7 @@ pub fn qsa_keys(w: &QsaWeights, c: &mut QsaCache, x: &DeviceBuffer<f32>, x_strid
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_select(w: &QsaWeights, c: &QsaCache, sc: &mut QsaScratch, x: &DeviceBuffer<f32>, x_stride: usize, pos: &DeviceBuffer<i32>, t: usize, rope_dims: usize, base: f32, eps: f32) -> Result<()> {
     assert!(t >= 1 && t <= sc.rows && pos.len() >= t && x.len() >= (t - 1) * x_stride + 2048);
-    assert!(c.comp.len() / QSA_HD <= sc.gs_stride, "scratch smaller than the cache capacity");
+    assert!(c.groups <= sc.gs_stride, "scratch smaller than the cache capacity");
     ck(unsafe {
         sys::wm_qsa_select(
             w.q.as_ptr() as *const c_void, w.f32w as c_int, w.q_norm.as_ptr(), x.as_ptr(), x_stride as c_int, c.comp.as_ptr(), sc.qbuf.as_mut_ptr(), sc.gs.as_mut_ptr(), sc.gs_stride as c_int,
@@ -1355,7 +1371,7 @@ pub fn qsa_keys_pre(w: &QsaWeights, c: &mut QsaCache, raw_rows: &DeviceBuffer<f3
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_select_pre(w: &QsaWeights, c: &QsaCache, sc: &mut QsaScratch, q_rows: &mut DeviceBuffer<f32>, pos: &DeviceBuffer<i32>, t: usize, rope_dims: usize, base: f32, eps: f32) -> Result<()> {
     assert!(t >= 1 && t <= sc.rows && pos.len() >= t && q_rows.len() >= t * 512);
-    assert!(c.comp.len() / QSA_HD <= sc.gs_stride, "scratch smaller than the cache capacity");
+    assert!(c.groups <= sc.gs_stride, "scratch smaller than the cache capacity");
     ck(unsafe {
         sys_qp::wm_qsa_select_pre(
             q_rows.as_mut_ptr(), w.q_norm.as_ptr(), c.comp.as_ptr(), sc.gs.as_mut_ptr(), sc.gs_stride as c_int, sc.sel.as_mut_ptr(), pos.as_ptr(), t as c_int, rope_dims as c_int, base, eps, sc.sms,
@@ -2185,6 +2201,27 @@ pub fn moe_down_q6k_p(
 }
 
 // ---- small ops (kernels/elementwise.cu); all on the default stream
+/// V11: `f32_matvec` / `f32_matvec_t` / `sgemm_f32` with BF16 weights (widened exactly in the kernels: same results).
+pub fn bf16_matvec(w: &DeviceBuffer<u16>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize) -> Result<()> {
+    assert!(w.len() >= rows * k && x.len() >= k && y.len() >= rows);
+    ck(unsafe { sys_bf::wm_bf16_matvec(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, cur_stream()) })
+}
+pub fn bf16_matvec_t(w: &DeviceBuffer<u16>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
+    assert!(w.len() >= rows * k && x.len() >= t * k && y.len() >= t * rows && (1..=8).contains(&t));
+    ck(unsafe { sys_bf::wm_bf16_matvec_t(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream()) })
+}
+pub fn sgemm_bf16(w: &DeviceBuffer<u16>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
+    assert!(w.len() >= rows * k && x.len() >= t * k && y.len() >= t * rows && k % 4 == 0);
+    ck(unsafe { sys_bf::wm_sgemm_bf16(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream()) })
+}
+mod sys_bf {
+    use std::os::raw::{c_int, c_void};
+    extern "C" {
+        pub fn wm_bf16_matvec(w: *const u16, x: *const f32, y: *mut f32, rows: c_int, k: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_bf16_matvec_t(w: *const u16, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_sgemm_bf16(w: *const u16, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+    }
+}
 pub fn f32_matvec(w: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize) -> Result<()> {
     assert!(w.len() >= rows * k && x.len() >= k && y.len() >= rows);
     ck(unsafe { sys::wm_f32_matvec(w.as_ptr(), x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, cur_stream()) })

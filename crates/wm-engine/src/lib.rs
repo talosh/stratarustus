@@ -30,6 +30,8 @@ pub enum DevMat {
     Q8Planes(cu::Q8Planes, usize, usize),
     Q6K(DeviceBuffer<u8>, usize, usize),
     F32(DeviceBuffer<f32>, usize, usize),
+    /// V11: the GGUF's BF16 kept as BF16 (the f32 kernels widen on load: the same products as `F32`)
+    Bf16(DeviceBuffer<u16>, usize, usize),
 }
 
 fn tensor<'a>(files: &'a [GgufFile], name: &str) -> R<(&'a [u8], u32, usize, usize)> {
@@ -117,6 +119,15 @@ impl DevMat {
         let (b, ty, k, rows) = tensor(files, name)?;
         Self::from_raw(b, ty, rows, k)
     }
+    /// V11: `upload`, keeping a BF16 tensor as BF16 (`WM_BF16_KEEP=0`: widened to f32 as before).
+    fn upload_bf16(files: &[GgufFile], name: &str) -> R<Self> {
+        let (b, ty, k, rows) = tensor(files, name)?;
+        if ty == dequant::BF16 && std::env::var("WM_BF16_KEEP").as_deref() != Ok("0") {
+            let v: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            return Ok(DevMat::Bf16(DeviceBuffer::from_slice(&v).map_err(e)?, rows, k));
+        }
+        Self::from_raw(b, ty, rows, k)
+    }
     /// Rows `rsel` / columns `csel` of a tensor (H2 shards).
     fn shard(files: &[GgufFile], name: &str, rsel: Option<&[Range<usize>]>, csel: Option<&[Range<usize>]>) -> R<Self> {
         let (b, ty, k, rows) = tensor(files, name)?;
@@ -139,18 +150,19 @@ impl DevMat {
     }
     fn k(&self) -> usize {
         match self {
-            DevMat::Q8(_, _, k) | DevMat::Q8Planes(_, _, k) | DevMat::Q6K(_, _, k) | DevMat::F32(_, _, k) => *k,
+            DevMat::Q8(_, _, k) | DevMat::Q8Planes(_, _, k) | DevMat::Q6K(_, _, k) | DevMat::F32(_, _, k) | DevMat::Bf16(_, _, k) => *k,
         }
     }
     fn rows(&self) -> usize {
         match self {
-            DevMat::Q8(_, r, _) | DevMat::Q8Planes(_, r, _) | DevMat::Q6K(_, r, _) | DevMat::F32(_, r, _) => *r,
+            DevMat::Q8(_, r, _) | DevMat::Q8Planes(_, r, _) | DevMat::Q6K(_, r, _) | DevMat::F32(_, r, _) | DevMat::Bf16(_, r, _) => *r,
         }
     }
     fn bytes(&self) -> usize {
         match self {
             DevMat::Q8(b, ..) | DevMat::Q6K(b, ..) => b.len(),
             DevMat::F32(b, ..) => b.len() * 4,
+            DevMat::Bf16(b, ..) => b.len() * 2,
             DevMat::Q8Planes(_, r, k) => r * (k / 32) * 34,
         }
     }
@@ -174,6 +186,7 @@ impl DevMat {
             DevMat::Q8Planes(w, ..) => w.matvec_t(&xq.q, &xq.d, y, r, k, t).map_err(e),
             // E059: the T-row f32 kernel pays off from T = 2 (T = 1 keeps the original kernel)
             DevMat::F32(w, ..) if t >= 2 && std::env::var("WM_WIN_GROUPED").as_deref() != Ok("0") => cu::f32_matvec_t(w, x, y, r, k, t).map_err(e),
+            DevMat::Bf16(w, ..) if t >= 2 && std::env::var("WM_WIN_GROUPED").as_deref() != Ok("0") => cu::bf16_matvec_t(w, x, y, r, k, t).map_err(e),
             _ => {
                 for j in 0..t {
                     self.mv(&x.slice(j * k, k), &mut y.slice_mut(j * r, r))?;
@@ -189,6 +202,7 @@ impl DevMat {
             DevMat::Q8(w, r, k) => cu::q8_0_matvec_f32(w, x, y, *r, *k, 1),
             DevMat::Q6K(w, r, k) => cu::q6_k_matvec_f32(w, 0, x, y, *r, *k, 1),
             DevMat::F32(w, r, k) => cu::f32_matvec(w, x, y, *r, *k),
+            DevMat::Bf16(w, r, k) => cu::bf16_matvec(w, x, y, *r, *k),
         }
         .map_err(e)
     }

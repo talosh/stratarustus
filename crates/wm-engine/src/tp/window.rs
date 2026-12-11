@@ -364,7 +364,7 @@ impl<'a> TpEngine<'a> {
                     // E068: f32 key / value projections over all rows in one launch each (per row bitwise)
                     let (kr, vr) = (p.key.rows(), p.value.rows());
                     let batched = t >= 2
-                        && matches!((&p.key, &p.value), (DevMat::F32(..), DevMat::F32(..)))
+                        && [&p.key, &p.value].iter().all(|m| matches!(m, DevMat::F32(..) | DevMat::Bf16(..)))
                         && t * kr <= sc.big.len()
                         && t * vr <= sc.o.len()
                         && std::env::var("WM_PLE_T").as_deref() != Ok("0");

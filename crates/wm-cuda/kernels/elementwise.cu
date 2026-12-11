@@ -6,24 +6,33 @@ namespace {
 constexpr int D = 2048, HC = 4;
 __device__ __forceinline__ float sigm(float v) { return 1.f / (1.f + __expf(-v)); }
 
+// V11: weights as f32 or BF16 (widened exactly: bits << 16), so a BF16 copy gives the f32 copy's products
+__device__ __forceinline__ float ldw(const float* p) { return __ldg(p); }
+__device__ __forceinline__ float ldw(const uint16_t* p) { return __uint_as_float((uint32_t) __ldg(p) << 16); }
+__device__ __forceinline__ float4 ldw4(const float* p) { return __ldg((const float4*) p); }
+__device__ __forceinline__ float4 ldw4(const uint16_t* p) {
+    const uint2 u = __ldg((const uint2*) p);
+    return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
+}
 // y [rows] = W [rows][k] . x, f32 weights (router, PLE projections after BF16/F16 -> f32 at load). Warp per row.
-__global__ void f32_matvec_k(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int k) {
+template <typename W>
+__global__ void f32_matvec_k(const W* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int k) {
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= rows) return;
-    const float* wr = w + (size_t) row * k;
+    const W* wr = w + (size_t) row * k;
     float s = 0.f;
-    for (int i = threadIdx.x; i < k; i += 32) s += wr[i] * x[i];
+    for (int i = threadIdx.x; i < k; i += 32) s += ldw(wr + i) * x[i];
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
     if (threadIdx.x == 0) y[row] = s;
 }
 // E062: k = 2048 fixed; each lane batches 16 weight and 16 input loads into registers, then runs the same fma chain
 // (i = lane, lane + 32, ... ascending) and the same xor reduction as f32_matvec_k: bit-identical, more loads in flight.
-template <int RPB>
-__global__ void __launch_bounds__(32 * RPB) f32_matvec_2048_k(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows) {
+template <int RPB, typename W>
+__global__ void __launch_bounds__(32 * RPB) f32_matvec_2048_k(const W* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows) {
     const int row = blockIdx.x * RPB + threadIdx.y;
     if (row >= rows) return;
-    const float* wr = w + (size_t) row * 2048 + threadIdx.x;
+    const W* wr = w + (size_t) row * 2048 + threadIdx.x;
     const float* xr = x + threadIdx.x;
     float s = 0.f;
 #pragma unroll
@@ -31,7 +40,7 @@ __global__ void __launch_bounds__(32 * RPB) f32_matvec_2048_k(const float* __res
         float wv[16], xv[16];
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
-            wv[j] = __ldg(wr + (j0 + j) * 32);
+            wv[j] = ldw(wr + (j0 + j) * 32);
             xv[j] = __ldg(xr + (j0 + j) * 32);
         }
 #pragma unroll
@@ -43,17 +52,17 @@ __global__ void __launch_bounds__(32 * RPB) f32_matvec_2048_k(const float* __res
 }
 // E059: T rows (x [T][k], y [T][rows]); per row the same fma chain as f32_matvec_k (i = lane, lane + 32, ...),
 // unrolled so that loads are issued ahead: bit-identical, fewer stalls.
-template <int T>
-__global__ void f32_matvec_t_k(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int k) {
+template <int T, typename W>
+__global__ void f32_matvec_t_k(const W* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int k) {
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= rows) return;
-    const float* wr = w + (size_t) row * k;
+    const W* wr = w + (size_t) row * k;
     float s[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) s[t] = 0.f;
 #pragma unroll 8
     for (int i = threadIdx.x; i < k; i += 32) {
-        const float wv = __ldg(wr + i);
+        const float wv = ldw(wr + i);
 #pragma unroll
         for (int t = 0; t < T; ++t) s[t] += wv * __ldg(x + (size_t) t * k + i);
     }
@@ -105,39 +114,52 @@ int wm_add_inject(float* h, const float* o, const float* r, const float* inj, vo
     add_inject_k<<<D / 256, 256, 0, (cudaStream_t) s>>>(h, o, r, inj);
     return (int) cudaGetLastError();
 }
-int wm_f32_matvec_t(const float* w, const float* x, float* y, int rows, int k, int t, void* st) {
+extern "C++" {
+template <typename W>
+static int matvec_t_any(const W* w, const float* x, float* y, int rows, int k, int t, void* st) {
     const dim3 g((rows + 3) / 4), b(32, 4);
     cudaStream_t s = (cudaStream_t) st;
     switch (t) {
-        case 1: f32_matvec_t_k<1><<<g, b, 0, s>>>(w, x, y, rows, k); break;
-        case 2: f32_matvec_t_k<2><<<g, b, 0, s>>>(w, x, y, rows, k); break;
-        case 3: f32_matvec_t_k<3><<<g, b, 0, s>>>(w, x, y, rows, k); break;
-        case 4: f32_matvec_t_k<4><<<g, b, 0, s>>>(w, x, y, rows, k); break;
-        case 5: f32_matvec_t_k<5><<<g, b, 0, s>>>(w, x, y, rows, k); break;
-        case 6: f32_matvec_t_k<6><<<g, b, 0, s>>>(w, x, y, rows, k); break;
-        case 7: f32_matvec_t_k<7><<<g, b, 0, s>>>(w, x, y, rows, k); break;
-        case 8: f32_matvec_t_k<8><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 1: f32_matvec_t_k<1, W><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 2: f32_matvec_t_k<2, W><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 3: f32_matvec_t_k<3, W><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 4: f32_matvec_t_k<4, W><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 5: f32_matvec_t_k<5, W><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 6: f32_matvec_t_k<6, W><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 7: f32_matvec_t_k<7, W><<<g, b, 0, s>>>(w, x, y, rows, k); break;
+        case 8: f32_matvec_t_k<8, W><<<g, b, 0, s>>>(w, x, y, rows, k); break;
         default: return 1;
     }
     return (int) cudaGetLastError();
 }
+}
+int wm_f32_matvec_t(const float* w, const float* x, float* y, int rows, int k, int t, void* st) { return matvec_t_any(w, x, y, rows, k, t, st); }
+int wm_bf16_matvec_t(const uint16_t* w, const float* x, float* y, int rows, int k, int t, void* st) { return matvec_t_any(w, x, y, rows, k, t, st); }
 int wm_f32_matvec_v(const float* w, const float* x, float* y, int rows, int k, int v, void* s);
 int wm_f32_matvec(const float* w, const float* x, float* y, int rows, int k, void* s) {
     // E059: T = 1 stays on the original kernel (the unrolled template measured slower at T = 1); same bits
     static const int v2 = [] { const char* e = std::getenv("WM_F32_V2"); return e ? std::atoi(e) : 0; }();
     return wm_f32_matvec_v(w, x, y, rows, k, v2, s);
 }
-int wm_f32_matvec_v(const float* w, const float* x, float* y, int rows, int k, int v, void* s) {
+extern "C++" {
+template <typename W>
+static int matvec_any(const W* w, const float* x, float* y, int rows, int k, int v, void* s) {
     if (k == 2048 && v == 1) {
-        f32_matvec_2048_k<4><<<(rows + 3) / 4, dim3(32, 4), 0, (cudaStream_t) s>>>(w, x, y, rows);
+        f32_matvec_2048_k<4, W><<<(rows + 3) / 4, dim3(32, 4), 0, (cudaStream_t) s>>>(w, x, y, rows);
         return (int) cudaGetLastError();
     }
     if (k == 2048 && v == 2) {
-        f32_matvec_2048_k<2><<<(rows + 1) / 2, dim3(32, 2), 0, (cudaStream_t) s>>>(w, x, y, rows);
+        f32_matvec_2048_k<2, W><<<(rows + 1) / 2, dim3(32, 2), 0, (cudaStream_t) s>>>(w, x, y, rows);
         return (int) cudaGetLastError();
     }
-    f32_matvec_k<<<(rows + 3) / 4, dim3(32, 4), 0, (cudaStream_t) s>>>(w, x, y, rows, k);
+    f32_matvec_k<W><<<(rows + 3) / 4, dim3(32, 4), 0, (cudaStream_t) s>>>(w, x, y, rows, k);
     return (int) cudaGetLastError();
+}
+}
+int wm_f32_matvec_v(const float* w, const float* x, float* y, int rows, int k, int v, void* s) { return matvec_any(w, x, y, rows, k, v, s); }
+int wm_bf16_matvec(const uint16_t* w, const float* x, float* y, int rows, int k, void* s) {
+    static const int v2 = [] { const char* e = std::getenv("WM_F32_V2"); return e ? std::atoi(e) : 0; }();
+    return matvec_any(w, x, y, rows, k, v2, s);
 }
 int wm_hc_inject(float* h, const float* o, const float* inj, void* s) {
     hc_inject_k<<<HC * D / 256, 256, 0, (cudaStream_t) s>>>(h, o, inj);

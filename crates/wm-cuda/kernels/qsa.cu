@@ -7,6 +7,7 @@
 //   qsa_score_k     : sum_h relu(q_h . k_g) / sqrt(128) over the complete groups, 8 rows x 32 groups per tile
 //   qsa_topk_k      : radix select of the top 512 groups (ties to the lower group), ordered compaction, + open tail
 #include <cstdint>
+#include <cuda_fp16.h>
 #include <cstdlib>
 #include <cmath>
 
@@ -105,6 +106,7 @@ __device__ float norm_rope128(float x, const float* __restrict__ gamma, int p, i
     return y;
 }
 
+__constant__ int g_comp16;
 __global__ void __launch_bounds__(128) qsa_compress_k(const float* __restrict__ raw, float* __restrict__ comp, const float* __restrict__ kn,
                                                       const int* __restrict__ pos, int rope_dims, float base, float eps) {
     const int p = pos[blockIdx.x];
@@ -115,7 +117,9 @@ __global__ void __launch_bounds__(128) qsa_compress_k(const float* __restrict__ 
 #pragma unroll
     for (int i = 0; i < GRP; ++i) s += raw[(size_t) ((g0 + i) % RING) * IHD + d];
     const float y = norm_rope128(s * (1.f / GRP), kn, g0, rope_dims, base, eps, sh, buf);
-    comp[(size_t) (g0 / GRP) * IHD + d] = y;
+    // V10: f16 storage (`wm_qsa_set_comp16`): the keys as halves in the same buffer (half the length)
+    if (g_comp16) ((__half*) comp)[(size_t) (g0 / GRP) * IHD + d] = __float2half_rn(y);
+    else comp[(size_t) (g0 / GRP) * IHD + d] = y;
 }
 
 // grid (IH, t): in place on q [t][IH * IHD]
@@ -151,7 +155,7 @@ __global__ void __launch_bounds__(256) qsa_score_k(const float* __restrict__ q, 
         __syncthreads();
         for (int i = tid; i < 32 * IHD; i += 256) {
             const int g = g0 + i / IHD;
-            kt[i / IHD][i % IHD] = g < gmax ? comp[(size_t) g * IHD + i % IHD] : 0.f;
+            kt[i / IHD][i % IHD] = g >= gmax ? 0.f : g_comp16 ? __half2float(((const __half*) comp)[(size_t) g * IHD + i % IHD]) : comp[(size_t) g * IHD + i % IHD];
         }
         __syncthreads();
         const int g = g0 + gl;
@@ -387,4 +391,9 @@ extern "C" int wm_qsa_select(const void* wq, int wf32, const float* qn, const fl
     qsa_score_k<<<dim3(gx, (t + 7) / 8), 256, 0, s>>>(qbuf, comp, gs, gs_stride, pos, t);
     qsa_topk_k<<<t, 1024, 0, s>>>(gs, gs_stride, sel, pos);
     return (int) cudaGetLastError();
+}
+
+// V10: compressed keys stored as f16 (1) or f32 (0) on the current device; scores stay f32
+extern "C" int wm_qsa_set_comp16(int on) {
+    return (int) cudaMemcpyToSymbol(g_comp16, &on, sizeof(int));
 }

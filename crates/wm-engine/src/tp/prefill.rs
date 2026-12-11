@@ -136,7 +136,7 @@ impl<'a> TpEngine<'a> {
             mixer && l.padded && l.router.rows() == 257 && gemm(&l.router)
                 && matches!((&l.sh_gate, &l.sh_up), (DevMat::Q8Planes(_, _, k), DevMat::Q8Planes(..)) if k % 64 == 0)
                 && gemm(&l.sh_down)
-                && l.ple.as_ref().is_none_or(|p| matches!((&p.key, &p.value), (DevMat::F32(..), DevMat::F32(..))))
+                && l.ple.as_ref().is_none_or(|p| [&p.key, &p.value].iter().all(|m| matches!(m, DevMat::F32(..) | DevMat::Bf16(..))))
         })
     }
 
@@ -644,8 +644,22 @@ impl<'a> TpEngine<'a> {
         if std::env::var("WM_KV_PROMOTE").as_deref() == Ok("0") {
             return Ok(false);
         }
-        let margin = std::env::var("WM_KV_PROMOTE_MARGIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(384) << 20;
+        let fixed = std::env::var("WM_KV_PROMOTE_MARGIN").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20);
         for c in 0..2 {
+            // the decode state still to come: GDN verify banks (4 per layer with MTP, V1 sizes them to the window),
+            // plus 96 MiB for window scratch and captured graphs (measured growth 168-170 MiB with MTP at 64K-96K)
+            let banks: usize = if self.mtp.is_some() {
+                st.layers
+                    .iter()
+                    .map(|p| match &p[c].mix {
+                        MixState::Gdn(g) => 4usize.saturating_sub(g.bank.len()) * 4 * (g.conv.len() + g.s.len()),
+                        _ => 0,
+                    })
+                    .sum()
+            } else {
+                0
+            };
+            let margin = fixed.unwrap_or(banks + (96 << 20));
             let need: usize = st
                 .layers
                 .iter()
@@ -660,6 +674,9 @@ impl<'a> TpEngine<'a> {
                 .sum();
             cu::set_device(self.devs[c]).map_err(e)?;
             let free = cu::mem_info().0;
+            if std::env::var("WM_MEM_LOG").is_ok() {
+                eprintln!("[mem] C8 card {c}: resident KV needs {} MiB + margin {} MiB, free {} MiB", need >> 20, margin >> 20, free >> 20);
+            }
             if need == 0 || need + margin > free {
                 return Ok(false);
             }
@@ -800,6 +817,7 @@ fn gemm_any(m: &DevMat, x: &DeviceBuffer<f32>, qx: &mut Qx, y: &mut DeviceBuffer
             w.gemm(&qx.q, &qx.d, y, r, k, t).map_err(e)
         }
         DevMat::F32(w, ..) => cu::sgemm_f32(w, x, y, r, k, t).map_err(e),
+        DevMat::Bf16(w, ..) => cu::sgemm_bf16(w, x, y, r, k, t).map_err(e),
         _ => Err("chunked prefill: unsupported matrix type (needs Q8 planes or f32)".into()),
     }
 }
