@@ -4,10 +4,27 @@
 //               `rope_dims` (rotate-half), K and V appended to the cache at `pos`
 //   attn_dec  : per q head: scores over positions 0..pos (kv head h / 8), softmax, weighted V, times sigmoid(gate)
 #include <cstdint>
+#include <cstdlib>
+#include <cuda_fp16.h>
 
 namespace {
 constexpr int HD = 256, MAXCTX = 2048;
 // head counts are runtime (a card of the H2 split holds 8 q / 1 kv head)
+
+
+// E109: KV cache element type (WM_KV=f16 opt-in: half the memory and read bandwidth; f32 default)
+template <typename T> __device__ __forceinline__ float kvld(const T* p);
+template <> __device__ __forceinline__ float kvld<float>(const float* p) { return *p; }
+template <> __device__ __forceinline__ float kvld<__half>(const __half* p) { return __half2float(*p); }
+template <typename T> __device__ __forceinline__ void kvst(T* p, float v);
+template <> __device__ __forceinline__ void kvst<float>(float* p, float v) { *p = v; }
+template <> __device__ __forceinline__ void kvst<__half>(__half* p, float v) { *p = __float2half_rn(v); }
+__device__ __forceinline__ float4 kvld4(const float* p) { return __ldg((const float4*) p); }
+__device__ __forceinline__ float4 kvld4(const __half* p) {
+    const uint2 u = __ldg((const uint2*) p);
+    const float2 a = __half22float2(*(const __half2*) &u.x), b = __half22float2(*(const __half2*) &u.y);
+    return make_float4(a.x, a.y, b.x, b.y);
+}
 
 __device__ float block_sum256(float v, float* sh) {
 #pragma unroll
@@ -32,9 +49,10 @@ __device__ float block_max256(float v, float* sh) {
     return s;
 }
 
+template <typename KT = float, typename VT = KT>
 __global__ void __launch_bounds__(256) attn_prep_k(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin,
                                                    const float* __restrict__ qn, const float* __restrict__ kn, float* __restrict__ q,
-                                                   float* __restrict__ kc, float* __restrict__ vc, const int* __restrict__ posp, int rope_dims, float base, float eps,
+                                                   KT* __restrict__ kc, VT* __restrict__ vc, const int* __restrict__ posp, int rope_dims, float base, float eps,
                                                    int NH, int NKV, int in_stride = 0) {
     // E070: blockIdx.y = window row (inputs at row * in_stride, q scratch at row * NH * HD, pos at posp[row])
     const int row = blockIdx.y;
@@ -62,14 +80,15 @@ __global__ void __launch_bounds__(256) attn_prep_k(const float* __restrict__ qg,
     if (isq) {
         q[h * HD + d] = y;
     } else {
-        kc[((size_t) pos * NKV + kh) * HD + d] = y;
-        vc[((size_t) pos * NKV + kh) * HD + d] = vin[kh * HD + d];
+        kvst(kc + ((size_t) pos * NKV + kh) * HD + d, y);
+        kvst(vc + ((size_t) pos * NKV + kh) * HD + d, vin[kh * HD + d]);
     }
 }
 
 // E071: scores for the 8 q heads of one kv head over 32 positions per CTA: the K tile [32][256] and the 8 q rows are
 // loaded once, coalesced, into padded shared memory; thread (position, head) runs the same d-ordered chain.
-__global__ void __launch_bounds__(256) attn_score8_k(const float* __restrict__ q, const float* __restrict__ kc, float* __restrict__ scg,
+template <typename KT = float>
+__global__ void __launch_bounds__(256) attn_score8_k(const float* __restrict__ q, const KT* __restrict__ kc, float* __restrict__ scg,
                                                      const int* __restrict__ posp, int NH, int NKV) {
     const int row = blockIdx.y, g = blockIdx.z, t = threadIdx.x;
     const int n_ctx = posp[row] + 1, p0 = blockIdx.x * 32;
@@ -78,7 +97,7 @@ __global__ void __launch_bounds__(256) attn_score8_k(const float* __restrict__ q
     for (int i = t; i < 8 * HD; i += 256) qs[i / HD][i % HD] = q[((size_t) row * NH + g * 8 + i / HD) * HD + i % HD];
     for (int i = t; i < 32 * HD; i += 256) {
         const int pr = p0 + i / HD;
-        kt[i / HD][i % HD] = pr < n_ctx ? kc[((size_t) pr * NKV + g) * HD + i % HD] : 0.f;
+        kt[i / HD][i % HD] = pr < n_ctx ? kvld(kc + ((size_t) pr * NKV + g) * HD + i % HD) : 0.f;
     }
     __syncthreads();
     const int h = t & 7, pl = t >> 3, p = p0 + pl;
@@ -88,8 +107,9 @@ __global__ void __launch_bounds__(256) attn_score8_k(const float* __restrict__ q
     for (int d = 0; d < HD; ++d) s += qs[h][d] * kt[pl][d];
     scg[((size_t) row * NH + g * 8 + h) * MAXCTX + p] = s * scale;
 }
-__global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, const float* __restrict__ qg, const float* __restrict__ kc,
-                                                  const float* __restrict__ vc, float* __restrict__ o, const int* __restrict__ posp, int NH, int NKV,
+template <typename KT = float, typename VT = KT>
+__global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, const float* __restrict__ qg, const KT* __restrict__ kc,
+                                                  const VT* __restrict__ vc, float* __restrict__ o, const int* __restrict__ posp, int NH, int NKV,
                                                   int in_stride = 0, int o_stride = 0, const float* __restrict__ scg = nullptr) {
     const int row = blockIdx.y;   // E070: window row (same arithmetic per row)
     q += (size_t) row * NH * HD;
@@ -112,9 +132,9 @@ __global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, c
         }
     } else
     for (int p = t; p < n_ctx; p += 256) {
-        const float* kp = kc + ((size_t) p * NKV + g) * HD;
+        const KT* kp = kc + ((size_t) p * NKV + g) * HD;
         float s = 0.f;
-        for (int d = 0; d < HD; ++d) s += qs[d] * kp[d];
+        for (int d = 0; d < HD; ++d) s += qs[d] * kvld(kp + d);
         sc[p] = s * scale;
         mx = fmaxf(mx, sc[p]);
     }
@@ -126,7 +146,7 @@ __global__ void __launch_bounds__(256) attn_dec_k(const float* __restrict__ q, c
     }
     z = block_sum256(z, sh);   // also a barrier for sc
     float acc = 0.f;
-    for (int p = 0; p < n_ctx; ++p) acc += sc[p] * vc[((size_t) p * NKV + g) * HD + t];
+    for (int p = 0; p < n_ctx; ++p) acc += sc[p] * kvld(vc + ((size_t) p * NKV + g) * HD + t);
     const float gate = qg[h * 2 * HD + HD + t];
     o[h * HD + t] = acc / z / (1.f + __expf(-gate));
 }
@@ -136,7 +156,8 @@ constexpr int NSEL = 2051, SEL_STRIDE = 2052, SPLIT = 256, NSPLIT = (NSEL + SPLI
 __device__ __forceinline__ int n_sel(int n_ctx) { return n_ctx <= NSEL ? n_ctx : 2048 + n_ctx % 4; }
 
 // grid (ceil(NSEL / 32), t, nkv): scores of the 8 q heads of kv head g over 32 listed positions (as attn_score8_k)
-__global__ void __launch_bounds__(256) attn_sel_score_k(const float* __restrict__ q, const float* __restrict__ kc, const int* __restrict__ sel,
+template <typename KT = float>
+__global__ void __launch_bounds__(256) attn_sel_score_k(const float* __restrict__ q, const KT* __restrict__ kc, const int* __restrict__ sel,
                                                         float* __restrict__ scs, const int* __restrict__ posp, int NH, int NKV, int dense_skip) {
     const int row = blockIdx.y, g = blockIdx.z, t = threadIdx.x;
     const int n_ctx = posp[row] + 1, j0 = blockIdx.x * 32;
@@ -148,7 +169,7 @@ __global__ void __launch_bounds__(256) attn_sel_score_k(const float* __restrict_
     for (int i = t; i < 8 * HD; i += 256) qs[i / HD][i % HD] = q[((size_t) row * NH + g * 8 + i / HD) * HD + i % HD];
     for (int i = t; i < 32 * HD; i += 256) {
         const int jj = j0 + i / HD;
-        kt[i / HD][i % HD] = jj < ns ? kc[((size_t) sl[jj] * NKV + g) * HD + i % HD] : 0.f;
+        kt[i / HD][i % HD] = jj < ns ? kvld(kc + ((size_t) sl[jj] * NKV + g) * HD + i % HD) : 0.f;
     }
     __syncthreads();
     const int h = t & 7, jl = t >> 3, jj = j0 + jl;
@@ -160,7 +181,8 @@ __global__ void __launch_bounds__(256) attn_sel_score_k(const float* __restrict_
 }
 // grid (nh, t, NSPLIT), 256 threads (d): partial softmax-weighted V over one split of 256 listed positions
 // part [t][nh][NSPLIT][2 + HD] = (max, sum of exp, acc[HD])
-__global__ void __launch_bounds__(256) attn_sel_pv_k(const float* __restrict__ scs, const float* __restrict__ vc, const int* __restrict__ sel,
+template <typename VT = float>
+__global__ void __launch_bounds__(256) attn_sel_pv_k(const float* __restrict__ scs, const VT* __restrict__ vc, const int* __restrict__ sel,
                                                      float* __restrict__ part, const int* __restrict__ posp, int NH, int NKV, int dense_skip) {
     const int h = blockIdx.x, row = blockIdx.y, sp = blockIdx.z, t = threadIdx.x;
     const int n_ctx = posp[row] + 1;
@@ -187,7 +209,7 @@ __global__ void __launch_bounds__(256) attn_sel_pv_k(const float* __restrict__ s
     }
     z = block_sum256(z, sh);  // also a barrier for e / ps
     float acc = 0.f;
-    for (int i = 0; i < j1 - j0; ++i) acc += e[i] * vc[((size_t) ps[i] * NKV + g) * HD + t];
+    for (int i = 0; i < j1 - j0; ++i) acc += e[i] * kvld(vc + ((size_t) ps[i] * NKV + g) * HD + t);
     pp[2 + t] = acc;
     if (t == 0) {
         pp[0] = m;
@@ -196,7 +218,8 @@ __global__ void __launch_bounds__(256) attn_sel_pv_k(const float* __restrict__ s
 }
 // E093 (t >= 32 rows; decode and verify windows keep the per-head kernels, which have more blocks at small t): scores of the 8 q heads of kv head g over 64 listed positions; thread = (position, quarter of HD), K row from
 // global in registers, q from shared (quarter stride padded), quarters reduced by shuffles. grid (ceil(NSEL / 64), t, nkv)
-__global__ void __launch_bounds__(256) attn_sel_score64_k(const float* __restrict__ q, const float* __restrict__ kc, const int* __restrict__ sel,
+template <typename KT = float>
+__global__ void __launch_bounds__(256) attn_sel_score64_k(const float* __restrict__ q, const KT* __restrict__ kc, const int* __restrict__ sel,
                                                           float* __restrict__ scs, const int* __restrict__ posp, int NH, int NKV, int dense_skip) {
     constexpr int QS = HD / 4 + 4;  // padded quarter stride
     const int row = blockIdx.y, g = blockIdx.z, t = threadIdx.x;
@@ -214,10 +237,10 @@ __global__ void __launch_bounds__(256) attn_sel_score64_k(const float* __restric
     const int jl = t >> 2, qt = t & 3, jj = j0 + jl;
     float acc[8] = {};
     if (jj < ns) {
-        const float* kr = kc + ((size_t) (sel ? sel[(size_t) row * NSEL + jj] : jj) * NKV + g) * HD + qt * (HD / 4);
+        const KT* kr = kc + ((size_t) (sel ? sel[(size_t) row * NSEL + jj] : jj) * NKV + g) * HD + qt * (HD / 4);
 #pragma unroll 4
         for (int d = 0; d < HD / 4; d += 4) {
-            const float4 kv = __ldg((const float4*) (kr + d));
+            const float4 kv = kvld4(kr + d);
 #pragma unroll
             for (int h = 0; h < 8; ++h) {
                 const float4 qv = *(const float4*) &qs[h][qt * QS + d];
@@ -236,7 +259,8 @@ __global__ void __launch_bounds__(256) attn_sel_score64_k(const float* __restric
 }
 // E093: the same partials with all 8 q heads of a kv head in one block: each V row is loaded once for the 8 heads
 // (attn_sel_pv_k loads it per head). grid (t, NSPLIT, nkv), 256 threads (d). Max / sum per head by one warp.
-__global__ void __launch_bounds__(256) attn_sel_pv8_k(const float* __restrict__ scs, const float* __restrict__ vc, const int* __restrict__ sel,
+template <typename VT = float>
+__global__ void __launch_bounds__(256) attn_sel_pv8_k(const float* __restrict__ scs, const VT* __restrict__ vc, const int* __restrict__ sel,
                                                       float* __restrict__ part, const int* __restrict__ posp, int NH, int NKV, int dense_skip) {
     const int row = blockIdx.x, sp = blockIdx.y, g = blockIdx.z, t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const int n_ctx = posp[row] + 1;
@@ -279,7 +303,7 @@ __global__ void __launch_bounds__(256) attn_sel_pv8_k(const float* __restrict__ 
     __syncthreads();
     float acc[8] = {};
     for (int i = 0; i < nn; ++i) {
-        const float vv = vc[((size_t) ps[i] * NKV + g) * HD + t];
+        const float vv = kvld(vc + ((size_t) ps[i] * NKV + g) * HD + t);
         const float4 a = *(const float4*) &e[i][0], b = *(const float4*) &e[i][4];
         acc[0] += a.x * vv; acc[1] += a.y * vv; acc[2] += a.z * vv; acc[3] += a.w * vv;
         acc[4] += b.x * vv; acc[5] += b.y * vv; acc[6] += b.z * vv; acc[7] += b.w * vv;
@@ -314,7 +338,17 @@ __global__ void __launch_bounds__(256) attn_sel_combine_k(const float* __restric
     const float gate = qg[(size_t) row * in_stride + h * 2 * HD + HD + t];
     o[(size_t) row * o_stride + h * HD + t] = acc / Z / (1.f + expf(-gate));
 }
+static int kv16() {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("WM_KV");
+        // "f16": K and V f16; "v16": V only (K stays f32)
+        on = v && v[0] && v[1] == '1' && v[2] == '6' ? (v[0] == 'v' ? 2 : (v[0] == 'f' || v[0] == 'h') ? 1 : 0) : 0;
+    }
+    return on;
+}
 }  // namespace
+extern "C" int wm_attn_kv16() { return kv16(); }
 
 // A3: attention over the QSA selection for t rows. prep = 1: run attn_prep_k first (q/k norm, RoPE, K/V written at pos);
 // prep = 0: the caller already ran it (wm_attn_decode / _rows in the same stream). dense_skip = 1: rows that see
@@ -327,21 +361,21 @@ extern "C" int wm_attn_sel_rows(const float* qg, const float* k, const float* v,
     const bool dense = sel == nullptr;  // E095: implicit list 0..pos for rows <= MAXCTX (many-row kernels only)
     if (dense) dense_skip = -1;
     cudaStream_t s = (cudaStream_t) stream;
-    if (prep) attn_prep_k<<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride);
+    if (prep) { if (kv16() == 1) attn_prep_k<__half, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, (__half*) kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride); else if (kv16() == 2) attn_prep_k<float, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride); else attn_prep_k<float, float><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride); }
     static int s64 = -1;
     if (s64 < 0) {
         const char* e = getenv("WM_ATTN_PV8");
         s64 = !(e && e[0] == '0');
     }
-    if (dense || (s64 && t >= 32)) attn_sel_score64_k<<<dim3((NSEL + 63) / 64, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip);
-    else attn_sel_score_k<<<dim3((NSEL + 31) / 32, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip);
+    if (dense || (s64 && t >= 32)) { if (kv16() == 1) attn_sel_score64_k<__half><<<dim3((NSEL + 63) / 64, t, nkv), 256, 0, s>>>(q, (__half*) kc, sel, scs, pos, nh, nkv, dense_skip); else attn_sel_score64_k<float><<<dim3((NSEL + 63) / 64, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip); }
+    else { if (kv16() == 1) attn_sel_score_k<__half><<<dim3((NSEL + 31) / 32, t, nkv), 256, 0, s>>>(q, (__half*) kc, sel, scs, pos, nh, nkv, dense_skip); else attn_sel_score_k<float><<<dim3((NSEL + 31) / 32, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip); }
     static int pv8 = -1;
     if (pv8 < 0) {
         const char* e = getenv("WM_ATTN_PV8");
         pv8 = !(e && e[0] == '0');
     }
-    if (dense || (pv8 && t >= 32)) attn_sel_pv8_k<<<dim3(t, NSPLIT, nkv), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip);
-    else attn_sel_pv_k<<<dim3(nh, t, NSPLIT), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip);
+    if (dense || (pv8 && t >= 32)) { if (kv16()) attn_sel_pv8_k<__half><<<dim3(t, NSPLIT, nkv), 256, 0, s>>>(scs, (__half*) vc, sel, part, pos, nh, nkv, dense_skip); else attn_sel_pv8_k<float><<<dim3(t, NSPLIT, nkv), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip); }
+    else { if (kv16()) attn_sel_pv_k<__half><<<dim3(nh, t, NSPLIT), 256, 0, s>>>(scs, (__half*) vc, sel, part, pos, nh, nkv, dense_skip); else attn_sel_pv_k<float><<<dim3(nh, t, NSPLIT), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip); }
     attn_sel_combine_k<<<dim3(nh, t), 256, 0, s>>>(part, qg, o, pos, nh, in_stride, o_stride, dense_skip);
     return (int) cudaGetLastError();
 }
@@ -367,13 +401,13 @@ extern "C" int wm_attn_decode(const float* qg, const float* k, const float* v, c
     // pos lives in device memory (graph replay at any position); the caller checks pos < MAXCTX
     if (nh % nkv) return 1;
     cudaStream_t s = (cudaStream_t) stream;
-    attn_prep_k<<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv);
+    if (kv16() == 1) attn_prep_k<__half, __half><<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, (__half*) kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv); else if (kv16() == 2) attn_prep_k<float, __half><<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv); else attn_prep_k<float, float><<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv);
     if (g_score8 && nh == 8 * nkv) {
         float* scg = scg_buf();
-        attn_score8_k<<<dim3(MAXCTX / 32, 1, nkv), 256, 0, s>>>(q, kc, scg, pos, nh, nkv);
-        attn_dec_k<<<nh, 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv, 0, 0, scg);
+        if (kv16() == 1) attn_score8_k<__half><<<dim3(MAXCTX / 32, 1, nkv), 256, 0, s>>>(q, (__half*) kc, scg, pos, nh, nkv); else attn_score8_k<float><<<dim3(MAXCTX / 32, 1, nkv), 256, 0, s>>>(q, kc, scg, pos, nh, nkv);
+        if (kv16() == 1) attn_dec_k<__half, __half><<<nh, 256, 0, s>>>(q, qg, (__half*) kc, (__half*) vc, o, pos, nh, nkv, 0, 0, scg); else if (kv16() == 2) attn_dec_k<float, __half><<<nh, 256, 0, s>>>(q, qg, kc, (__half*) vc, o, pos, nh, nkv, 0, 0, scg); else attn_dec_k<float, float><<<nh, 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv, 0, 0, scg);
     } else
-    attn_dec_k<<<nh, 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv);
+    if (kv16() == 1) attn_dec_k<__half, __half><<<nh, 256, 0, s>>>(q, qg, (__half*) kc, (__half*) vc, o, pos, nh, nkv); else if (kv16() == 2) attn_dec_k<float, __half><<<nh, 256, 0, s>>>(q, qg, kc, (__half*) vc, o, pos, nh, nkv); else attn_dec_k<float, float><<<nh, 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv);
     return (int) cudaGetLastError();
 }
 
@@ -384,13 +418,13 @@ extern "C" int wm_attn_decode_rows(const float* qg, const float* k, const float*
                                    int o_stride, void* stream) {
     if (nh % nkv || t < 1 || t > 8) return 1;
     cudaStream_t s = (cudaStream_t) stream;
-    attn_prep_k<<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride);
+    if (kv16() == 1) attn_prep_k<__half, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, (__half*) kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride); else if (kv16() == 2) attn_prep_k<float, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride); else attn_prep_k<float, float><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride);
     if (g_score8 && nh == 8 * nkv) {
         float* scg = scg_buf();
-        attn_score8_k<<<dim3(MAXCTX / 32, t, nkv), 256, 0, s>>>(q, kc, scg, pos, nh, nkv);
-        attn_dec_k<<<dim3(nh, t), 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv, in_stride, o_stride, scg);
+        if (kv16() == 1) attn_score8_k<__half><<<dim3(MAXCTX / 32, t, nkv), 256, 0, s>>>(q, (__half*) kc, scg, pos, nh, nkv); else attn_score8_k<float><<<dim3(MAXCTX / 32, t, nkv), 256, 0, s>>>(q, kc, scg, pos, nh, nkv);
+        if (kv16() == 1) attn_dec_k<__half, __half><<<dim3(nh, t), 256, 0, s>>>(q, qg, (__half*) kc, (__half*) vc, o, pos, nh, nkv, in_stride, o_stride, scg); else if (kv16() == 2) attn_dec_k<float, __half><<<dim3(nh, t), 256, 0, s>>>(q, qg, kc, (__half*) vc, o, pos, nh, nkv, in_stride, o_stride, scg); else attn_dec_k<float, float><<<dim3(nh, t), 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv, in_stride, o_stride, scg);
     } else
-    attn_dec_k<<<dim3(nh, t), 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv, in_stride, o_stride);
+    if (kv16() == 1) attn_dec_k<__half, __half><<<dim3(nh, t), 256, 0, s>>>(q, qg, (__half*) kc, (__half*) vc, o, pos, nh, nkv, in_stride, o_stride); else if (kv16() == 2) attn_dec_k<float, __half><<<dim3(nh, t), 256, 0, s>>>(q, qg, kc, (__half*) vc, o, pos, nh, nkv, in_stride, o_stride); else attn_dec_k<float, float><<<dim3(nh, t), 256, 0, s>>>(q, qg, kc, vc, o, pos, nh, nkv, in_stride, o_stride);
     return (int) cudaGetLastError();
 }
 

@@ -188,6 +188,7 @@ mod sys {
         pub fn wm_gated_add(y: *mut f32, x: *const f32, gl: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn wm_stream_mean(h: *const f32, out: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_attn_set_score8(on: c_int) -> c_int;
+        pub fn wm_attn_kv16() -> c_int;
         pub fn wm_attn_decode_rows(
             qg: *const f32, k: *const f32, v: *const f32, q_norm: *const f32, k_norm: *const f32, q: *mut f32, kc: *mut f32, vc: *mut f32,
             o: *mut f32, pos: *const i32, rope_dims: c_int, base: f32, eps: f32, nh: c_int, nkv: c_int, t: c_int, in_stride: c_int,
@@ -908,6 +909,14 @@ pub struct AttnDevState {
     /// KV capacity in tokens (A3: `--max-context`; `ATTN_MAX_CTX` by default).
     pub cap: usize,
 }
+/// E109: f32 words per KV head row: 256 (f32 cache, default) or 128 (`WM_KV=f16`, opt-in, lossy).
+pub fn kv_words() -> usize {
+    if kv16() == 1 { 128 } else { 256 }
+}
+/// 0: f32 K and V; 1: f16 K and V (`WM_KV=f16`); 2: f16 V only (`WM_KV=v16`; V buffers half used)
+pub fn kv16() -> i32 {
+    unsafe { sys::wm_attn_kv16() }
+}
 /// The dense attention kernels' limit (shared-memory score row); rows past it take the A3 sparse path.
 pub const ATTN_MAX_CTX: usize = 2048;
 impl AttnDevState {
@@ -922,8 +931,9 @@ impl AttnDevState {
     /// A3: KV capacity `cap` tokens.
     pub fn with_heads_ctx(nh: usize, nkv: usize, cap: usize) -> Result<Self> {
         Ok(AttnDevState {
-            k: DeviceBuffer::new(cap * nkv * 256)?,
-            v: DeviceBuffer::new(cap * nkv * 256)?,
+            // E109: WM_KV=f16 stores the cache as f16 pairs in the same f32 buffers (half the length)
+            k: DeviceBuffer::new(cap * nkv * kv_words())?,
+            v: DeviceBuffer::new(cap * nkv * if kv16() != 0 { 128 } else { 256 })?,
             // E070: room for 8 window rows; E093: 64 (prefill QSA batches) past ATTN_MAX_CTX
             q: DeviceBuffer::new(64 * nh * 256)?,
             nh,

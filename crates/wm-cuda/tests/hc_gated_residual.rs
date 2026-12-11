@@ -4,6 +4,10 @@
 use wm_cpu::{hc, q8_0};
 use wm_cuda::*;
 
+/// The gated-residual kernels keep their pre-pass scratch in a per-device global (one per stream slot), so the
+/// tests of this file must not run concurrently on one device.
+static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn rng(seed: &mut u64) -> f32 {
     *seed = seed
         .wrapping_mul(6364136223846793005)
@@ -48,6 +52,7 @@ fn case(seed: &mut u64) -> Case {
 
 #[test]
 fn gated_residual_matches_reference() {
+    let _g = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dev) = gpu_tests_enabled() else {
         eprintln!("skipped: set WM_GPU_TESTS=1");
         return;
@@ -90,6 +95,7 @@ fn gated_residual_matches_reference() {
 
 #[test]
 fn gated_residual_bandwidth() {
+    let _g = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dev) = gpu_tests_enabled() else {
         return;
     };
@@ -124,6 +130,7 @@ fn gated_residual_bandwidth() {
 /// weights, as one layer's GatedResidual does inside a decode step. Same method as upstream's fused_gr_bench cold sets.
 #[test]
 fn gated_residual_bandwidth_cold() {
+    let _g = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dev) = gpu_tests_enabled() else {
         return;
     };
@@ -167,6 +174,7 @@ fn gated_residual_bandwidth_cold() {
 /// Catches layout and convention errors that synthetic weights share with the reference (e.g. the folded +1 gamma).
 #[test]
 fn gated_residual_real_weights() {
+    let _g = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dev) = gpu_tests_enabled() else {
         return;
     };
@@ -217,6 +225,7 @@ fn gated_residual_real_weights() {
 /// (80 distinct weight sets, 352 MB: no L2 reuse), interleaved native / planar.
 #[test]
 fn gated_residual_planes_bit_identical_and_cold_time() {
+    let _g = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dev) = gpu_tests_enabled() else {
         return;
     };
