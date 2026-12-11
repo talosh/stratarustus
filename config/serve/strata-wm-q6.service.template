@@ -1,0 +1,26 @@
+# Template only (docs/Q6_DEPLOYMENT.md): fill in the @...@ paths and install it only with the owner's approval.
+# It runs upstream serve/server.py driving `strata-wm --serve` with the rendered strata-wm-q6.json (tools/serve.sh renders it).
+[Unit]
+Description=StrataRustus Q6 (strata-wm --serve behind upstream server.py) on both P5000s
+After=network.target
+# list the other services that use the two cards here, so systemd never runs them at the same time
+Conflicts=@OTHER_GPU_SERVICES@
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+WorkingDirectory=@UPSTREAM_TERMINAL@
+Environment=HOME=@SERVE_DIR@/home
+Environment=XDG_CONFIG_HOME=@SERVE_DIR@/home/.config
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@PY@ serve/server.py --host 127.0.0.1 --port @PORT@ --engine strata --config @SERVE_DIR@/strata-wm-q6.json
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,257 @@
+{
+ "url": "http://127.0.0.1:8097",
+ "sampled": false,
+ "effort": "server default",
+ "tasks": [
+  {
+   "task": "kvgrow",
+   "steps": [
+    {
+     "status": 200,
+     "wall_s": 1.66,
+     "finish": "tool_calls",
+     "prompt_tokens": 402,
+     "completion_tokens": 57,
+     "cached_tokens": 0
+    },
+    {
+     "status": 200,
+     "wall_s": 2.16,
+     "finish": "stop",
+     "prompt_tokens": 1862,
+     "completion_tokens": 56,
+     "cached_tokens": 458
+    }
+   ],
+   "tool_calls": 2,
+   "bad_calls": 0,
+   "pass": true,
+   "answer": "**16384**\n\n`crates/wm-engine/src/tp.rs:56` \u2014 `WM_KV_GROW` defaults to `16384` positions of headroom added to the occupancy when sizing promoted resident KV rows.",
+   "error": null,
+   "wall_s": 10.7,
+   "max_prompt_tokens": 1862
+  },
+  {
+   "task": "kvmin",
+   "steps": [
+    {
+     "status": 200,
+     "wall_s": 1.56,
+     "finish": "tool_calls",
+     "prompt_tokens": 396,
+     "completion_tokens": 37,
+     "cached_tokens": 0
+    },
+    {
+     "status": 200,
+     "wall_s": 0.56,
+     "finish": "tool_calls",
+     "prompt_tokens": 448,
+     "completion_tokens": 28,
+     "cached_tokens": 393
+    },
+    {
+     "status": 200,
+     "wall_s": 1.64,
+     "finish": "tool_calls",
+     "prompt_tokens": 1420,
+     "completion_tokens": 58,
+     "cached_tokens": 475
+    },
+    {
+     "status": 200,
+     "wall_s": 2.39,
+     "finish": "stop",
+     "prompt_tokens": 2455,
+     "completion_tokens": 128,
+     "cached_tokens": 1477
+    }
+   ],
+   "tool_calls": 3,
+   "bad_calls": 0,
+   "pass": true,
+   "answer": "**`kv_rows_min`** in `crates/wm-engine/src/tp.rs` (lines 60\u201363).\n\nIt computes `(upto + 1024).div_ceil(1024) * 1024`, capped at `cap` \u2014 i.e. it adds **1024 positions** of headroom (rounded up in 1024-position steps), versus the preferred `kv_rows_for`, which adds `WM_KV_GROW` (default 16384) positions in 4096-position steps.",
+   "error": null,
+   "wall_s": 6.2,
+   "max_prompt_tokens": 2455
+  },
+  {
+   "task": "embedport",
+   "steps": [
+    {
+     "status": 200,
+     "wall_s": 1.59,
+     "finish": "tool_calls",
+     "prompt_tokens": 387,
+     "completion_tokens": 52,
+     "cached_tokens": 0
+    },
+    {
+     "status": 200,
+     "wall_s": 1.74,
+     "finish": "tool_calls",
+     "prompt_tokens": 1628,
+     "completion_tokens": 43,
+     "cached_tokens": 438
+    },
+    {
+     "status": 200,
+     "wall_s": 0.9,
+     "finish": "tool_calls",
+     "prompt_tokens": 1818,
+     "completion_tokens": 53,
+     "cached_tokens": 1670
+    },
+    {
+     "status": 200,
+     "wall_s": 1.62,
+     "finish": "stop",
+     "prompt_tokens": 2332,
+     "completion_tokens": 95,
+     "cached_tokens": 1870
+    }
+   ],
+   "tool_calls": 4,
+   "bad_calls": 0,
+   "pass": true,
+   "answer": "**8098** \u2014 `tools/serve.sh:24` sets `EMBED_PORT=8098` (the in-process embedding service, EM6), explicitly noted as never the production port 8095. It's a default that `$STRATA_WM_SERVE_DIR/serve.env` can override (sourced at line 27), and it's substituted into the rendered config via `@EMBED_PORT@`.",
+   "error": null,
+   "wall_s": 5.9,
+   "max_prompt_tokens": 2332
+  },
+  {
+   "task": "mmqtile",
+   "steps": [
+    {
+     "status": 200,
+     "wall_s": 1.59,
+     "finish": "tool_calls",
+     "prompt_tokens": 405,
+     "completion_tokens": 49,
+     "cached_tokens": 0
+    },
+    {
+     "status": 200,
+     "wall_s": 1.55,
+     "finish": "tool_calls",
+     "prompt_tokens": 1194,
+     "completion_tokens": 62,
+     "cached_tokens": 402
+    },
+    {
+     "status": 200,
+     "wall_s": 5.56,
+     "finish": "stop",
+     "prompt_tokens": 4136,
+     "completion_tokens": 215,
+     "cached_tokens": 1255
+    }
+   ],
+   "tool_calls": 2,
+   "bad_calls": 0,
+   "pass": true,
+   "answer": "**64 rows \u00d7 64 tokens, K step 64** \u2014 `constexpr int MB = 64, NBT = 64, KS = 64;` (crates/wm-cuda/kernels/prefill.cu:26-27), i.e. two Q8_0 blocks per K step, 256 threads with 4\u00d74 outputs each.\n\nCaveat: the template takes `MBT` as a parameter, and one launch site instantiates it with 128 rows (`mmq_q8p_k<false, 128>`, prefill.cu:745), so 64 is the default tile, not the only one.",
+   "error": null,
+   "wall_s": 8.8,
+   "max_prompt_tokens": 4136
+  },
+  {
+   "task": "imstart",
+   "steps": [
+    {
+     "status": 200,
+     "wall_s": 1.77,
+     "finish": "tool_calls",
+     "prompt_tokens": 384,
+     "completion_tokens": 68,
+     "cached_tokens": 0
+    },
+    {
+     "status": 200,
+     "wall_s": 1.29,
+     "finish": "tool_calls",
+     "prompt_tokens": 991,
+     "completion_tokens": 49,
+     "cached_tokens": 381
+    },
+    {
+     "status": 200,
+     "wall_s": 1.16,
+     "finish": "tool_calls",
+     "prompt_tokens": 1165,
+     "completion_tokens": 82,
+     "cached_tokens": 1039
+    },
+    {
+     "status": 200,
+     "wall_s": 2.06,
+     "finish": "stop",
+     "prompt_tokens": 1527,
+     "completion_tokens": 161,
+     "cached_tokens": 1162
+    }
+   ],
+   "tool_calls": 4,
+   "bad_calls": 0,
+   "pass": true,
+   "answer": "**248045**\n\nDefined in `crates/strata-wm/src/serve.rs:38`:\n\n```rust\nconst IM_START: u32 = 248045;\n```\n\nIt's used at line 464 to locate the prompt-end checkpoint position \u2014 the serve loop scans the prompt ids backwards (`rposition`) for the last `IM_START` and places the checkpoint just after it (skipped when `WM_CKPT=0`). Related constants nearby: `EOS = [248046, 248044]` (`<|im_end|>`, `<|endoftext|>`) and `VOCAB = 248320`.",
+   "error": null,
+   "wall_s": 6.4,
+   "max_prompt_tokens": 1527
+  },
+  {
+   "task": "longread",
+   "steps": [
+    {
+     "status": 200,
+     "wall_s": 1.78,
+     "finish": "tool_calls",
+     "prompt_tokens": 441,
+     "completion_tokens": 69,
+     "cached_tokens": 0
+    },
+    {
+     "status": 200,
+     "wall_s": 17.79,
+     "finish": "tool_calls",
+     "prompt_tokens": 16598,
+     "completion_tokens": 200,
+     "cached_tokens": 509
+    },
+    {
+     "status": 200,
+     "wall_s": 29.41,
+     "finish": "tool_calls",
+     "prompt_tokens": 45151,
+     "completion_tokens": 49,
+     "cached_tokens": 16595
+    },
+    {
+     "status": 200,
+     "wall_s": 1.36,
+     "finish": "tool_calls",
+     "prompt_tokens": 45325,
+     "completion_tokens": 91,
+     "cached_tokens": 45199
+    },
+    {
+     "status": 200,
+     "wall_s": 21.83,
+     "finish": "stop",
+     "prompt_tokens": 62224,
+     "completion_tokens": 420,
+     "cached_tokens": 45322
+    }
+   ],
+   "tool_calls": 6,
+   "bad_calls": 0,
+   "pass": true,
+   "answer": " + grow).div_ceil(4096).saturating_mul(4096).min(cap)\n}\n```\n\nIt sizes resident KV rows to the occupancy (`upto`) plus `WM_KV_GROW` headroom (default 16384 positions), rounded up in 4096-position steps and capped at `cap`. It's used by `kv_promote` (prefill.rs:732/753/765) and `kv_grow_resident` (tp.rs:706). Its fallback companion is `kv_rows_min` (tp.rs:61-63), the minimal headroom of `upto` + 1024 in 1024-position steps.\n\n**`IM_START` in serve.rs:** `248045` (crates/strata-wm/src/serve.rs:38) \u2014 the `<|im_start|>` token id, used to place prompt-end checkpoints just after the prompt's last one.",
+   "error": null,
+   "wall_s": 72.2,
+   "max_prompt_tokens": 62224
+  }
+ ],
+ "all_pass": true,
+ "bad_calls": 0
+}

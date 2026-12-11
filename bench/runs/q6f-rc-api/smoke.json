@@ -1,0 +1,92 @@
+[
+ {
+  "check": "/health",
+  "ok": true,
+  "detail": "max_context 262144"
+ },
+ {
+  "check": "/v1/models",
+  "ok": true,
+  "detail": "qwen4-35b-a3b-ud-q6_k_xl"
+ },
+ {
+  "check": "chat non-stream, thinking off",
+  "ok": true,
+  "detail": "69 tokens, finish stop: \"The sky appears blue because molecules in Earth's atmosphere\""
+ },
+ {
+  "check": "engine trace has the request's ids (WM_SERVE_TRACE=ids)",
+  "ok": true,
+  "detail": ""
+ },
+ {
+  "check": "chat stream == non-stream (greedy)",
+  "ok": true,
+  "detail": "TTFT 158 ms, 71 events"
+ },
+ {
+  "check": "thinking on: reasoning_content then content",
+  "ok": true,
+  "detail": "12 reasoning chars, content '156'"
+ },
+ {
+  "check": "thinking off: no reasoning_content",
+  "ok": true,
+  "detail": "'156'"
+ },
+ {
+  "check": "tool call",
+  "ok": true,
+  "detail": "tool_calls [{'id': 'call_abd58157420d41eaa6828c1c', 'type': 'function', 'function': {'name': 'get_weather', 'arguments': '{\"city\":\"Paris\"}'}}]"
+ },
+ {
+  "check": "tool result -> answer uses it",
+  "ok": true,
+  "detail": "'The weather in Paris is currently **17\u00b0C** with **light rain**.'"
+ },
+ {
+  "check": "second turn resumes (RESUME)",
+  "ok": true,
+  "detail": "cached_tokens 36, engine ('51', '36', '36', 'resume')"
+ },
+ {
+  "check": "disconnect -> engine STOP (finish=cancel)",
+  "ok": true,
+  "detail": "13 tokens made"
+ },
+ {
+  "check": "next request after the disconnect",
+  "ok": true,
+  "detail": "804 ms"
+ },
+ {
+  "check": "prompt over the context -> 400",
+  "ok": true,
+  "detail": "request exceeds the context window: prompt (262367 tokens) leaves no room to answer in the context ("
+ },
+ {
+  "check": "max_tokens over the room -> shortened",
+  "ok": true,
+  "detail": "200 finish stop usage 131109+3431 "
+ },
+ {
+  "check": "no max_tokens, prompt near the context",
+  "ok": true,
+  "detail": "200 finish length usage 261881+255 "
+ },
+ {
+  "check": "engine still up after the context errors",
+  "ok": true,
+  "detail": ""
+ },
+ {
+  "check": "logprobs",
+  "ok": true,
+  "detail": "[{\"token\": \"Yes\", \"logprob\": -0.008414, \"bytes\": [89, 101, 115], \"top_logprobs\": [{\"token\": \"Yes\", \"logprob\": -0.008414, \"bytes\": [89, 101, 115]}, {\"token\": \"I\""
+ },
+ {
+  "check": "logit_bias -100 bans the greedy first token",
+  "ok": true,
+  "detail": "'Yes.' -> \"I'm Qwen, not\""
+ }
+]

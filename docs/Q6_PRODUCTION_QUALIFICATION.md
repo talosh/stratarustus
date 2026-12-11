@@ -20,13 +20,13 @@ Each gate is **passed**, **failed** or **untested**, with its evidence. Untested
 | Cancellation and resume | passed at 32K (resident) | `robust_test.py` S2/S3/S5 |
 | Cancellation and resume, paged KV | passed | `bench/runs/q6f-j-robust`: paged without promotion, and with promotion + growth (`WM_KV_GROW=0` and default): S1-S6 all pass |
 | Embedding service stable | passed (in-process, staging binary) | `bench/runs/q6f-e-embed`: 1-cos 3e-9 vs the CPU reference; 2673 requests during a 32K prefill, 0 failures, p50 8.8 ms, LLM ids unchanged (prefill +6% under that load); released for a 128K prompt and reloaded exactly (first request 5.5 s) |
-| API functionality | untested this campaign | A2 smoke (2K context, 2026-12-10) |
+| API functionality | passed (RC binary, 256K ceiling) | `bench/runs/q6f-rc-api/smoke.json`: 19/19 checks: health, models, chat, stream == non-stream, thinking on/off, tool call + tool result, RESUME, disconnect -> STOP, over-context 400, max_tokens shortened at 131K + 3431, 261881-token prompt decoded to the end of the context, logprobs, logit_bias, greedy API == `generate` |
 | Short-context performance | passed | 8K prefill 1,040 t/s, greedy 69.7 t/s (baseline) |
-| Real-workload tests | untested | |
+| Real-workload tests | passed (agentic tool use) | `bench/runs/q6f-rc-api/agent-{greedy,sampled}.json`: 6 repository tasks with list_dir / grep / read_file tools (multi-turn, up to 62K-token conversations), greedy and seeded sampling (T 0.7): 12/12 correct answers, 0 malformed tool calls | |
 | Staging soak | untested | |
 | Reproducible build | passed | `cargo build --release --offline` from the lock file |
-| Deployment configuration documented | open | |
-| Rollback procedure documented | open | |
+| Deployment configuration documented | passed | docs/Q6_DEPLOYMENT.md, `config/serve/` templates |
+| Rollback procedure documented | passed | docs/Q6_DEPLOYMENT.md (service switch; production installation untouched, no state to migrate) |
 | 192K–252K compatibility | passed (generate) | baseline: 192K and 252K needles answered |
 
 ## Numerical qualification (Q6F-N, `bench/runs/q6f-n-kl`)
@@ -39,8 +39,9 @@ Teacher-forced decode rows (256 positions) after a chunked prefill of source-cod
 | 32K | 2.2e-2 / 92.6% | 7.1e-3 |
 | 64K | 3.5e-2 / 99.2% | 3.3e-3 |
 | 96K | 6.5e-2 / 93.8% | 8.5e-3 |
+| 128K | 9.9e-2 / 95.7% | 5.1e-3 |
 
-The production gap is the int8 activations, the owner-accepted lossy default (CORRECTNESS.md). The f16 storage choices cost an order of magnitude less. Isolated f16 KV, isolated f16 QSA keys and the two-plane paths (`WM_ACT=x2|x3`) are running.
+At 128K, single switches against production: f32 KV alone 6.3e-3, f32 QSA keys alone 5.2e-3, f32 activations alone 9.7e-2 (the whole gap). The production gap is the int8 activations, the owner-accepted lossy default (CORRECTNESS.md); it grows with context (1.3e-2 at 8K to 9.9e-2 at 128K) while top-1 agreement stays 93-97%. The f16 storage choices cost an order of magnitude less. Isolated f16 KV and f16 QSA keys at f32 activations, and the two-plane paths (`WM_ACT=x2|x3`), are queued after the soak.
 
 ## Known behaviours (not defects)
 

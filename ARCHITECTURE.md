@@ -50,7 +50,10 @@ Decode is verify windows of up to 4 rows: the last token plus up to 3 drafts.
   - KV is f16 (default; `WM_KV=f32` exact).
   - Up to 64K capacity it is resident. Past 64K the host copy is authoritative: pinned, device-mapped, in 16K segments.
   - Decode then reads through a per-card page pool: the first 2048 positions fixed, the rest by CLOCK.
-- **Promotion.** After each prompt, a paged state is promoted to resident buffers when it fits with a margin (C8). In practice that covers 128K.
+- **Promotion.** After each prompt, a paged state is promoted to resident buffers when it fits with a margin (C8): GDN banks + 64 MiB per card.
+  - The buffers are sized to occupancy + 16K positions (C10), or + 1K when only that fits, not to the context ceiling. A 256K ceiling therefore promotes at 128K like a 128K ceiling does.
+  - Resident KV grows in 4K steps at prefill entry and during decode, keeping 32 MiB free. When growth does not fit, the state demotes back to paged KV from the retained host copies (C10b). All three moves are exact copies.
+  - The host copies are kept after promotion, so demotion only copies the rows written since.
 - **Weights.** Weights live in a VMM arena; scratch is released after each prompt. A guest, the embedder, returns its memory when the engine is short.
 
 ## Serving (`strata-wm --serve`)
