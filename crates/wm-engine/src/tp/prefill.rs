@@ -327,6 +327,10 @@ impl<'a> TpEngine<'a> {
                     let (a, b) = if h == 0 { sc.split_at_mut(1) } else { hf.sc.split_at_mut(1) };
                     hf.x.finish(h, &mut a[0].y, &mut b[0].y, n * D).map_err(e)?;
                     for c in 0..2 {
+                        // E112: fused into the attention GatedResidual below when nothing (PLE) touches h in between
+                        if li < nl && self.layers[li][c].ple.is_none() && gr_fuse() {
+                            continue;
+                        }
                         cu::set_device(self.devs[c]).map_err(e)?;
                         let (s, ij) = if h == 0 { (&mut sc[c], &inj[c]) } else { (&mut hf.sc[c], &hf.inj[c]) };
                         cu::hc_inject_rows(&mut s.h, &s.y, ij, n).map_err(e)?;
@@ -348,7 +352,11 @@ impl<'a> TpEngine<'a> {
                             cu::ple_at(&pb.w, ps, &key.slice(j * kr, kr), &s.o.slice(j * vr, vr), &mut s.h.slice_mut(j * H, H), &s.pos.slice(j, 1), EPS).map_err(e)?;
                         }
                     }
-                    gr_chunk(&l.attn_hc, s, g, ij, n)?;
+                    if li > 0 && l.ple.is_none() && gr_fuse() {
+                        gr_chunk_inj(&l.attn_hc, s, g, ij, n, true)?;
+                    } else {
+                        gr_chunk(&l.attn_hc, s, g, ij, n)?;
+                    }
                     self.mixer_chunk(l, ls, s, qsa[c].as_mut(), dense[c].as_mut(), n)?;
                 }
                 let (a, b) = if h == 0 { sc.split_at(1) } else { hf.sc.split_at(1) };
@@ -549,10 +557,12 @@ fn gemm_any(m: &DevMat, x: &DeviceBuffer<f32>, qx: &mut Qx, y: &mut DeviceBuffer
 /// GatedResidual over the chunk: GEMM form (planes weights; `WM_PREFILL_GR=rows` reverts to sub-batches of 8).
 /// E112: inject the sub-layer output (`sc.o`, or `sc.y` when `from_y`) into h, then the GatedResidual, fused into one
 /// pass over h on the planes path (`WM_GR_FUSE=0`: the two calls).
-fn gr_chunk_inj(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffer<f32>, t: usize, from_y: bool) -> R<()> {
+fn gr_fuse() -> bool {
     static FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let fuse = *FUSE.get_or_init(|| std::env::var("WM_GR_FUSE").as_deref() != Ok("0"));
-    if !fuse || !g.planes || std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows") {
+    *FUSE.get_or_init(|| std::env::var("WM_GR_FUSE").as_deref() != Ok("0"))
+}
+fn gr_chunk_inj(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffer<f32>, t: usize, from_y: bool) -> R<()> {
+    if !gr_fuse() || !g.planes || std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows") {
         cu::hc_inject_rows(&mut sc.h, if from_y { &sc.y } else { &sc.o }, inj, t).map_err(e)?;
         return gr_chunk(g, sc, s, inj, t);
     }

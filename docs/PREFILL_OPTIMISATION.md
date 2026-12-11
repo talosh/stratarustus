@@ -57,7 +57,7 @@ Each engine row is the mean of two runs. Runs use `strata-wm generate`, a warm p
 | E107 | two-plane expert activations combined in integers | 32K 854 → 871 |
 | E109 | f16 KV cache, opt-in (`WM_KV=f16`; `v16` = V only) | 32K 871 → 937; 64K fits; MTP to 32K |
 | E110 | SwiGLU DP4A GEMM at 2 blocks/SM (bitwise) | shared-expert GEMM −26%; +0.3% |
-| E112 | inject fused into the GatedResidual norm pass (bitwise) | 32K 875 → 879 |
+| E112 | inject fused into the GatedResidual norm pass, MoE and mixer phases (bitwise) | 32K 875.7 → 883 |
 
 **Rejected** (A4-16, A4-25, A4-28, A4-29):
 - float4 exchange kernels;
