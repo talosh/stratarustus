@@ -31,7 +31,7 @@ fn prefill_kernels_match_and_time() {
         ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
     };
     // ---- Q8 planes GEMM vs matvec_t (8-row windows)
-    for &(rows, k, t) in &[(1000usize, 2048usize, 100usize), (6176, 2048, 256), (2048, 4096, 37), (2048, 256, 256)] {
+    for &(rows, k, t) in &[(1000usize, 2048usize, 100usize), (6176, 2048, 256), (2048, 4096, 37), (2048, 256, 256), (6176, 2048, 1024)] {
         let mut blocks = vec![];
         for _ in 0..rows * k / 32 {
             // fp16 scale bits: exponent 6..9 (2^-9 .. 2^-6), random mantissa
@@ -77,6 +77,12 @@ fn prefill_kernels_match_and_time() {
         let e = rel(&ys, &ws, rows);
         eprintln!("mmq swiglu {rows}x{k} t={t}: max rel err {e:.2e}");
         assert!(e < 1e-5, "swiglu {e}");
+        if t == 1024 {
+            let wide = time_ms(20, || w.gemm(&xq, &xd, &mut y, rows, k, t)).unwrap();
+            let sw = time_ms(20, || w.gemm_swiglu(&u, &xq, &xd, &mut y, rows, k, t)).unwrap();
+            let tm = |ms: f32, n: f64| n * (rows * k * t) as f64 / ms as f64 / 1e9;
+            eprintln!("  {rows}x{k} T=1024: gemm {wide:.3} ms ({:.2} TMAC/s), swiglu {sw:.3} ms ({:.2} TMAC/s)", tm(wide, 1.0), tm(sw, 2.0));
+        }
         if t == 256 {
             let wide = time_ms(20, || w.gemm(&xq, &xd, &mut y, rows, k, t)).unwrap();
             let win = time_ms(20, || {

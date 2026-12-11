@@ -25,8 +25,8 @@ __device__ __forceinline__ float i2f(int v) { return __int_as_float(0x4B400000 +
 
 // ---- mmq_q8p: CTA tile 64 rows x 64 tokens, K step 64 (two Q8_0 blocks); 256 threads, 4 x 4 outputs each
 constexpr int MB = 64, NBT = 64, KS = 64;
-template <bool SWIGLU, int MBT = MB>
-__global__ void __launch_bounds__(256) mmq_q8p_k(const uint8_t* __restrict__ w, const uint8_t* __restrict__ u, const int8_t* __restrict__ xq,
+template <bool SWIGLU, int MBT = MB, int MINB = 1>
+__global__ void __launch_bounds__(256, MINB) mmq_q8p_k(const uint8_t* __restrict__ w, const uint8_t* __restrict__ u, const int8_t* __restrict__ xq,
                                                  const float* __restrict__ xd, float* __restrict__ y, int rows, int k, int t) {
     // E098: rows padded to 20 words (16-byte aligned) for 128-bit shared loads
     constexpr int SP = KS / 4 + 4;
@@ -660,7 +660,15 @@ int wm_mmq_q8p(const uint8_t* w, const int8_t* xq, const float* xd, float* y, in
 }
 int wm_mmq_q8p_swiglu(const uint8_t* gate, const uint8_t* up, const int8_t* xq, const float* xd, float* a, int rows, int k, int t, void* s) {
     if (k % KS) return 1;
-    mmq_q8p_k<true><<<dim3((rows + MB - 1) / MB, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(gate, up, xq, xd, a, rows, k, t);
+    static int sw2 = -1;
+    if (sw2 < 0) {
+        const char* e = getenv("WM_MMQ_SW2");  // E110: 2 blocks per SM (168 -> 128 registers): 5.25 -> 3.88 ms at T=1024
+        sw2 = !(e && e[0] == '0');
+    }
+    if (sw2)
+        mmq_q8p_k<true, MB, 2><<<dim3((rows + MB - 1) / MB, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(gate, up, xq, xd, a, rows, k, t);
+    else
+        mmq_q8p_k<true><<<dim3((rows + MB - 1) / MB, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(gate, up, xq, xd, a, rows, k, t);
     return (int) cudaGetLastError();
 }
 // ids [t][8] -> offs [257], perm [t * k] (pairs p = row * 8 + slot; k must be 8)
