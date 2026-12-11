@@ -842,7 +842,8 @@ impl AttnDevState {
         Ok(AttnDevState {
             k: DeviceBuffer::new(cap * nkv * 256)?,
             v: DeviceBuffer::new(cap * nkv * 256)?,
-            q: DeviceBuffer::new(8 * nh * 256)?, // E070: room for 8 window rows
+            // E070: room for 8 window rows; E093: 64 (prefill QSA batches) past ATTN_MAX_CTX
+            q: DeviceBuffer::new(if cap > ATTN_MAX_CTX { 64 } else { 8 } * nh * 256)?,
             nh,
             nkv,
             pos: DeviceBuffer::from_slice(&[0i32])?,

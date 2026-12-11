@@ -12,6 +12,9 @@
 //! `WM_PREFILL=window` reverts to the E066 window prefill.
 use super::*;
 
+/// A3 / E093: rows per QSA call in the chunked prefill (the many-row attention kernels start at 32)
+const QSA_ROWS: usize = 64;
+
 pub(crate) struct PfState {
     cap: usize,
     sc: Vec<PrefillScratch>,
@@ -110,7 +113,7 @@ impl<'a> TpEngine<'a> {
             perm.push(DeviceBuffer::new(cap * 8).map_err(e)?);
             inj.push(DeviceBuffer::new(cap * 4).map_err(e)?);
             gr.push(cu::GrChunk::new(cap).map_err(e)?);
-            qsa.push(if st.cap > cu::ATTN_MAX_CTX { Some(cu::QsaScratch::new(st.cap, 8, 8).map_err(e)?) } else { None });
+            qsa.push(if st.cap > cu::ATTN_MAX_CTX { Some(cu::QsaScratch::new(st.cap, QSA_ROWS, 8).map_err(e)?) } else { None });
         }
         st.pf = Some(PfState { cap, sc, ar: cu::Allreduce2::new(self.devs, cap * D).map_err(e)?, offs, perm, inj, gr, qsa, stage_x: vec![], stage_e: vec![] });
         Ok(())
@@ -269,10 +272,16 @@ impl<'a> TpEngine<'a> {
                         EPS,
                     )
                     .map_err(e)?;
-                    if let Some(qs) = qsa.as_deref_mut() {
-                        self.qsa_attn(l, &mut ls.qsa, ast, qs, &sc.x.slice(j0 * D, n * D), &sc.pos.slice(j0, n), &big.slice(j0 * pr, n * pr), pr, &mut core.slice_mut(j0 * ok, n * ok), ok, n)?;
-                    }
                     j0 += n;
+                }
+                // A3: QSA keys / selection / sparse attention in sub-batches of QSA_ROWS (after every row's K/V is written)
+                if let Some(qs) = qsa.as_deref_mut() {
+                    let mut j0 = 0;
+                    while j0 < t {
+                        let n = (t - j0).min(QSA_ROWS);
+                        self.qsa_attn(l, &mut ls.qsa, ast, qs, &sc.x.slice(j0 * D, n * D), &sc.pos.slice(j0, n), &big.slice(j0 * pr, n * pr), pr, &mut core.slice_mut(j0 * ok, n * ok), ok, n, true)?;
+                        j0 += n;
+                    }
                 }
                 gemm_any(out, &core, &mut sc.qx, &mut sc.o, t, true)
             }

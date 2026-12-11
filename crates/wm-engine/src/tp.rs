@@ -453,7 +453,7 @@ impl<'a> TpEngine<'a> {
         let MixState::Attn(ast) = &mut ls.mix else {
             return Ok(());
         };
-        self.qsa_attn(l, &mut ls.qsa, ast, qs, &sc.x, &sc.pos, qkv, in_stride, &mut sc.mid, o_stride, t)
+        self.qsa_attn(l, &mut ls.qsa, ast, qs, &sc.x, &sc.pos, qkv, in_stride, &mut sc.mid, o_stride, t, false)
     }
 
     /// A3: QSA keys, selection and sparse attention of t consecutive rows (x [t][D], positions `pos`, q|gate rows of
@@ -462,18 +462,19 @@ impl<'a> TpEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn qsa_attn(
         &self, l: &TpLayer, cache: &mut Option<cu::QsaCache>, ast: &mut cu::AttnDevState, qs: &mut cu::QsaScratch, x: &DeviceBuffer<f32>, pos: &DeviceBuffer<i32>, qkv: &DeviceBuffer<f32>, in_stride: usize,
-        o: &mut DeviceBuffer<f32>, o_stride: usize, t: usize,
+        o: &mut DeviceBuffer<f32>, o_stride: usize, t: usize, prep: bool,
     ) -> R<()> {
         let (Some(w), Some(cache)) = (&l.qsa, cache.as_mut()) else {
             return Ok(());
         };
         cu::qsa_keys(w, cache, x, D, pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
         cu::qsa_select(w, cache, qs, x, D, pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
-        let (qn, kn) = match &l.mixer {
-            Mixer::AttnPacked { q_norm, k_norm, .. } | Mixer::Attn { q_norm, k_norm, .. } => (q_norm, k_norm),
-            _ => unreachable!(),
+        let (qn, kn, k_off, v_off) = match &l.mixer {
+            Mixer::AttnPacked { q_norm, k_norm, rows, .. } => (q_norm, k_norm, rows[0], rows[0] + rows[1]),
+            Mixer::Attn { q_norm, k_norm, .. } if !prep => (q_norm, k_norm, 0, 0),
+            _ => return Err("QSA prep needs the packed attention projection".into()),
         };
-        cu::attn_sel_rows(qkv, 0, 0, in_stride, qn, kn, ast, qs, o, o_stride, pos, t, self.rope_dims, self.rope_base, EPS, false, true).map_err(e)
+        cu::attn_sel_rows(qkv, k_off, v_off, in_stride, qn, kn, ast, qs, o, o_stride, pos, t, self.rope_dims, self.rope_base, EPS, prep, true).map_err(e)
     }
 
     /// This card's half of the MoE output (routed ff half + shared ff half) into sc.y.

@@ -194,6 +194,104 @@ __global__ void __launch_bounds__(256) attn_sel_pv_k(const float* __restrict__ s
         pp[1] = z;
     }
 }
+// E093 (t >= 32 rows; decode and verify windows keep the per-head kernels, which have more blocks at small t): scores of the 8 q heads of kv head g over 64 listed positions; thread = (position, quarter of HD), K row from
+// global in registers, q from shared (quarter stride padded), quarters reduced by shuffles. grid (ceil(NSEL / 64), t, nkv)
+__global__ void __launch_bounds__(256) attn_sel_score64_k(const float* __restrict__ q, const float* __restrict__ kc, const int* __restrict__ sel,
+                                                          float* __restrict__ scs, const int* __restrict__ posp, int NH, int NKV, int dense_skip) {
+    constexpr int QS = HD / 4 + 4;  // padded quarter stride
+    const int row = blockIdx.y, g = blockIdx.z, t = threadIdx.x;
+    const int n_ctx = posp[row] + 1, j0 = blockIdx.x * 64;
+    if (dense_skip && n_ctx <= MAXCTX) return;
+    const int ns = n_sel(n_ctx);
+    if (j0 >= ns) return;
+    __shared__ __align__(16) float qs[8][4 * QS];
+    for (int i = t; i < 8 * HD; i += 256) {
+        const int h = i / HD, d = i % HD;
+        qs[h][(d / (HD / 4)) * QS + d % (HD / 4)] = q[((size_t) row * NH + g * 8 + h) * HD + d];
+    }
+    __syncthreads();
+    const int jl = t >> 2, qt = t & 3, jj = j0 + jl;
+    float acc[8] = {};
+    if (jj < ns) {
+        const float* kr = kc + ((size_t) sel[(size_t) row * NSEL + jj] * NKV + g) * HD + qt * (HD / 4);
+#pragma unroll 4
+        for (int d = 0; d < HD / 4; d += 4) {
+            const float4 kv = __ldg((const float4*) (kr + d));
+#pragma unroll
+            for (int h = 0; h < 8; ++h) {
+                const float4 qv = *(const float4*) &qs[h][qt * QS + d];
+                acc[h] += qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+            }
+        }
+    }
+    const float scale = rsqrtf((float) HD);
+#pragma unroll
+    for (int h = 0; h < 8; ++h) {
+        float v = acc[h];
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        if (qt == 0 && jj < ns) scs[((size_t) row * NH + g * 8 + h) * SEL_STRIDE + jj] = v * scale;
+    }
+}
+// E093: the same partials with all 8 q heads of a kv head in one block: each V row is loaded once for the 8 heads
+// (attn_sel_pv_k loads it per head). grid (t, NSPLIT, nkv), 256 threads (d). Max / sum per head by one warp.
+__global__ void __launch_bounds__(256) attn_sel_pv8_k(const float* __restrict__ scs, const float* __restrict__ vc, const int* __restrict__ sel,
+                                                      float* __restrict__ part, const int* __restrict__ posp, int NH, int NKV, int dense_skip) {
+    const int row = blockIdx.x, sp = blockIdx.y, g = blockIdx.z, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    const int n_ctx = posp[row] + 1;
+    if (dense_skip && n_ctx <= MAXCTX) return;
+    const int ns = n_sel(n_ctx), j0 = sp * SPLIT;
+    if (j0 >= ns) return;
+    const int j1 = min(ns, j0 + SPLIT), nn = j1 - j0;
+    __shared__ __align__(16) float e[SPLIT][8];
+    __shared__ int ps[SPLIT];
+    __shared__ float mz[8][2];
+    if (t < nn) ps[t] = sel[(size_t) row * NSEL + j0 + t];
+    {
+        // warp h: head g * 8 + h
+        const float* sc = scs + ((size_t) row * NH + g * 8 + warp) * SEL_STRIDE + j0;
+        float v[SPLIT / 32], m = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < SPLIT / 32; ++i) {
+            const int jj = lane + 32 * i;
+            v[i] = jj < nn ? sc[jj] : -INFINITY;
+            m = fmaxf(m, v[i]);
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float z = 0.f;
+#pragma unroll
+        for (int i = 0; i < SPLIT / 32; ++i) {
+            const int jj = lane + 32 * i;
+            const float x = jj < nn ? expf(v[i] - m) : 0.f;
+            e[jj][warp] = x;
+            z += x;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) z += __shfl_xor_sync(0xffffffffu, z, o);
+        if (lane == 0) {
+            mz[warp][0] = m;
+            mz[warp][1] = z;
+        }
+    }
+    __syncthreads();
+    float acc[8] = {};
+    for (int i = 0; i < nn; ++i) {
+        const float vv = vc[((size_t) ps[i] * NKV + g) * HD + t];
+        const float4 a = *(const float4*) &e[i][0], b = *(const float4*) &e[i][4];
+        acc[0] += a.x * vv; acc[1] += a.y * vv; acc[2] += a.z * vv; acc[3] += a.w * vv;
+        acc[4] += b.x * vv; acc[5] += b.y * vv; acc[6] += b.z * vv; acc[7] += b.w * vv;
+    }
+#pragma unroll
+    for (int h = 0; h < 8; ++h) {
+        float* pp = part + (((size_t) row * NH + g * 8 + h) * NSPLIT + sp) * (2 + HD);
+        pp[2 + t] = acc[h];
+        if (t == 0) {
+            pp[0] = mz[h][0];
+            pp[1] = mz[h][1];
+        }
+    }
+}
 // grid (nh, t), 256 threads: combine the splits (fixed order), times sigmoid(gate)
 __global__ void __launch_bounds__(256) attn_sel_combine_k(const float* __restrict__ part, const float* __restrict__ qg, float* __restrict__ o,
                                                           const int* __restrict__ posp, int NH, int in_stride, int o_stride, int dense_skip) {
@@ -225,8 +323,20 @@ extern "C" int wm_attn_sel_rows(const float* qg, const float* k, const float* v,
     if (nh != 8 * nkv || t < 1) return 1;
     cudaStream_t s = (cudaStream_t) stream;
     if (prep) attn_prep_k<<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride);
-    attn_sel_score_k<<<dim3((NSEL + 31) / 32, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip);
-    attn_sel_pv_k<<<dim3(nh, t, NSPLIT), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip);
+    static int s64 = -1;
+    if (s64 < 0) {
+        const char* e = getenv("WM_ATTN_PV8");
+        s64 = !(e && e[0] == '0');
+    }
+    if (s64 && t >= 32) attn_sel_score64_k<<<dim3((NSEL + 63) / 64, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip);
+    else attn_sel_score_k<<<dim3((NSEL + 31) / 32, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip);
+    static int pv8 = -1;
+    if (pv8 < 0) {
+        const char* e = getenv("WM_ATTN_PV8");
+        pv8 = !(e && e[0] == '0');
+    }
+    if (pv8 && t >= 32) attn_sel_pv8_k<<<dim3(t, NSPLIT, nkv), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip);
+    else attn_sel_pv_k<<<dim3(nh, t, NSPLIT), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip);
     attn_sel_combine_k<<<dim3(nh, t), 256, 0, s>>>(part, qg, o, pos, nh, in_stride, o_stride, dense_skip);
     return (int) cudaGetLastError();
 }
