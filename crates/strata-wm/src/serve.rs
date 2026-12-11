@@ -591,7 +591,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     let mut files = vec![];
     let mut model_name = String::from("qwen4-35b-a3b");
     let mut max_ctx = wm_cuda::ATTN_MAX_CTX;
-    let mut chunk = 256usize;
+    let mut chunk = 1024usize; // E097: per prefill call (the engine frees its chunk scratch after each call)
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();

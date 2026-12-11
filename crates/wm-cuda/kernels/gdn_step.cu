@@ -240,3 +240,10 @@ extern "C" int wm_gdn_seq(const float* raw, const float* z, const float* b, cons
     gdn_out_seq_k<<<dim3(t, nv), 128, 0, s>>>(sc.oraw, z, ld, norm, o, ldo, eps, nv);
     return (int) cudaGetLastError();
 }
+extern "C" void wm_gdn_seq_release() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    SeqScratch& sc = g_seq[dev];
+    cudaFree(sc.c); cudaFree(sc.qk); cudaFree(sc.oraw);
+    sc = SeqScratch{};
+}

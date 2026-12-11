@@ -1951,3 +1951,57 @@ pub fn gdn_seq(w: &GdnWeights, st: &mut GdnDevState, proj: &DeviceBuffer<f32>, l
         )
     })
 }
+
+mod sys_mem {
+    extern "C" {
+        pub fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
+    }
+}
+/// Free and total bytes on the current device.
+pub fn mem_info() -> (usize, usize) {
+    let (mut f, mut t) = (0usize, 0usize);
+    unsafe { sys_mem::cudaMemGetInfo(&mut f, &mut t) };
+    (f, t)
+}
+/// `WM_MEM_LOG=1`: free MiB on devices `devs` at a labelled point (stderr).
+pub fn mem_log(label: &str, devs: &[i32]) {
+    if std::env::var("WM_MEM_LOG").as_deref() != Ok("1") {
+        return;
+    }
+    let mut cur = 0;
+    unsafe { sys::cudaGetDevice(&mut cur) };
+    let v: Vec<String> = devs.iter().map(|&d| { let _ = set_device(d); format!("{:.0}", mem_info().0 as f64 / 1048576.0) }).collect();
+    let _ = set_device(cur);
+    eprintln!("[mem] {label}: free MiB {}", v.join(" / "));
+}
+mod sys_rel {
+    extern "C" {
+        pub fn wm_dp_release();
+        pub fn wm_gdn_seq_release();
+    }
+}
+/// E097: release the prefill kernels' grow-on-demand scratch on the current device.
+pub fn prefill_scratch_release_dev() {
+    unsafe {
+        sys_rel::wm_dp_release();
+        sys_rel::wm_gdn_seq_release();
+    }
+}
+/// E097: on every device that holds prefill scratch (0..8).
+pub fn prefill_scratch_release() {
+    let mut cur = 0;
+    unsafe { sys::cudaGetDevice(&mut cur) };
+    let mut n = 0;
+    unsafe { sys_dev::cudaGetDeviceCount(&mut n) };
+    for d in 0..n {
+        if set_device(d).is_ok() {
+            prefill_scratch_release_dev();
+        }
+    }
+    let _ = set_device(cur);
+}
+mod sys_dev {
+    extern "C" {
+        pub fn cudaGetDeviceCount(n: *mut i32) -> i32;
+    }
+}

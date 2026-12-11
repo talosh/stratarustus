@@ -27,6 +27,8 @@ pub(crate) struct PfState {
     qsa: Vec<Option<cu::QsaScratch>>,
     /// E095: many-row dense attention scratch
     dense: Vec<Option<cu::QsaScratch>>,
+    /// E096: drafter prompt attention scratch (16 q heads, card 0)
+    mtp_dense: Option<cu::QsaScratch>,
     stage_x: Vec<f32>,
     stage_e: Vec<f32>,
 }
@@ -75,7 +77,7 @@ impl PrefillScratch {
 }
 
 pub(super) fn chunk_rows() -> usize {
-    std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize).clamp(8, 1024)
+    std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512usize).clamp(8, 1024)
 }
 
 impl<'a> TpEngine<'a> {
@@ -118,7 +120,7 @@ impl<'a> TpEngine<'a> {
             dense.push(if std::env::var("WM_ATTN_DENSE").as_deref() != Ok("0") { Some(cu::QsaScratch::new(cu::ATTN_MAX_CTX, QSA_ROWS, 8).map_err(e)?) } else { None });
             qsa.push(if st.cap > cu::ATTN_MAX_CTX { Some(cu::QsaScratch::new(st.cap, QSA_ROWS, 8).map_err(e)?) } else { None });
         }
-        st.pf = Some(PfState { cap, sc, ar: cu::Allreduce2::new(self.devs, cap * D).map_err(e)?, offs, perm, inj, gr, qsa, dense, stage_x: vec![], stage_e: vec![] });
+        st.pf = Some(PfState { cap, sc, ar: cu::Allreduce2::new(self.devs, cap * D).map_err(e)?, offs, perm, inj, gr, qsa, dense, mtp_dense: None, stage_x: vec![], stage_e: vec![] });
         Ok(())
     }
 
@@ -132,14 +134,25 @@ impl<'a> TpEngine<'a> {
             return Err(format!("context limit {}", st.cap));
         }
         let cap = chunk_rows().min(tokens.len());
+        cu::mem_log("before prefill scratch", &self.devs);
         self.pf_state(st, cap)?;
+        cu::mem_log("after prefill scratch", &self.devs);
         let mut off = 0;
         while off < tokens.len() {
             let n = (tokens.len() - off).min(cap);
             let c = &tokens[off..off + n];
             let nx = tokens.get(off + n).copied().unwrap_or(next);
             self.prefill_chunk(st, c, nx)?;
+            if off == 0 {
+                cu::mem_log("after first chunk", &self.devs);
+            }
             off += n;
+        }
+        // E097: the chunk scratch is released after the prompt (decode's verify-window state allocates next;
+        // `WM_PF_KEEP=1` keeps it for the next request)
+        if std::env::var("WM_PF_KEEP").as_deref() != Ok("1") {
+            st.pf = None;
+            cu::prefill_scratch_release();
         }
         Ok(())
     }
@@ -214,6 +227,12 @@ impl<'a> TpEngine<'a> {
         }
         st.pos = pos0 + t;
         st.ple.pos = st.pos.saturating_sub(1);
+        // E096: the drafter's prompt rows as a batched pass over the chunk (`WM_MTP_PREFILL=windows` reverts)
+        if self.has_mtp() && pos0 < cu::ATTN_MAX_CTX && std::env::var("WM_MTP_PREFILL").as_deref() != Ok("windows") {
+            let td = t.min(cu::ATTN_MAX_CTX - pos0);
+            let nt: Vec<u32> = (0..td).map(|i| if i + 1 < t { tokens[i + 1] } else { next }).collect();
+            return self.mtp_prefill_batch(st, &nt, pos0);
+        }
         // the drafter's cache: its rows from the chunk's residuals (card 0), in sub-batches of the window size
         if self.has_mtp() {
             self.win_state_pub(st)?;
@@ -366,4 +385,101 @@ fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>,
     }
     gemm_any(&l.sh_down, &sc.a, &mut sc.qx, &mut sc.o, t, true)?;
     cu::gated_add_rows(&mut sc.y, &sc.o, &sc.logits_r, rr, ne, t).map_err(e)
+}
+
+impl<'a> TpEngine<'a> {
+    /// E096: drafter rows pos0 .. pos0 + n for the chunk just committed (inputs: the trunk residual rows in card 0's
+    /// prefill scratch `h`, the next tokens' embeddings), with the chunk kernels. Card 0's prefill scratch is free once
+    /// the trunk chunk is done, so the drafter reuses it (its residual stream overwrites `h` after the input norms).
+    fn mtp_prefill_batch(&self, st: &mut TpState, next: &[u32], _pos0: usize) -> R<()> {
+        let m = self.mtp.as_ref().ok_or("no MTP drafter")?;
+        cu::set_device(self.devs[0]).map_err(e)?;
+        let n = next.len();
+        let TpState { pf, mtp, .. } = st;
+        let p = pf.as_mut().unwrap();
+        let ms = mtp.as_mut().ok_or("no MTP state")?;
+        if ms.side_pending {
+            ms.ev_done.wait().map_err(e)?;
+            ms.side_pending = false;
+        }
+        if p.mtp_dense.is_none() {
+            p.mtp_dense = Some(cu::QsaScratch::new(cu::ATTN_MAX_CTX, QSA_ROWS, ms.kv.nh).map_err(e)?);
+        }
+        let sc = &mut p.sc[0];
+        let (k, ff, ne) = (m.n_used, m.ff, m.n_exp);
+        let sff = m.sh_gate.rows();
+        let qr = m.qkv.rows();
+        // rows per pass: what card 0's prefill scratch holds for the drafter's (wider) expert and shared buffers
+        // rows per expert / shared-expert pass: card 0's prefill scratch holds fewer drafter rows (wider ff)
+        let sb = n.min(sc.act.len() / (8 * ff)).min(sc.a.len() / sff).max(1);
+        if n > sc.logits_r.len() / ne.max(1) || n * (qr + 4096) > sc.work.len() {
+            return Err(format!("E096: drafter chunk {n} too large for the prefill scratch (WM_MTP_PREFILL=windows)"));
+        }
+        // inputs: next-token embeddings
+        let mut emb = Vec::with_capacity(n * D);
+        for &tk in next {
+            emb.extend_from_slice(&self.reference.embedding(tk));
+        }
+        sc.emb.slice_mut(0, n * D).copy_from(&emb).map_err(e)?;
+        {
+            let (mut hn, mut h2) = sc.work.split_at_mut(n * H);
+            cu::mtp_rms_norm(&sc.h, &m.w_hn, &mut hn.slice_mut(0, n * H), H, n, EPS).map_err(e)?;
+            // 4n stream rows, as many per GEMM as the quantisation scratch holds
+            let step = (sc.qx.q.len() / D).max(1);
+            let mut r0 = 0;
+            while r0 < 4 * n {
+                let rn = (4 * n - r0).min(step);
+                gemm_any(&m.fc_hidden, &hn.slice(r0 * D, rn * D), &mut sc.qx, &mut h2.slice_mut(r0 * D, rn * D), rn, true)?;
+                r0 += rn;
+            }
+        }
+        cu::mtp_rms_norm(&sc.emb, &m.w_en, &mut sc.x, D, n, EPS).map_err(e)?;
+        gemm_any(&m.fc_emb, &sc.x, &mut sc.qx, &mut sc.o, n, true)?;
+        cu::mtp_bcast_add(&mut sc.h, &sc.work.slice(n * H, n * H), &sc.o, n).map_err(e)?;
+        // attention block
+        gr_chunk(&m.attn_gr, sc, &mut p.gr[0], &mut p.inj[0], n)?;
+        {
+            let (mut qkv, mut mid) = sc.work.split_at_mut(n * qr);
+            gemm_any(&m.qkv, &sc.x, &mut sc.qx, &mut qkv.slice_mut(0, n * qr), n, true)?;
+            let ds = p.mtp_dense.as_mut().unwrap();
+            let mut j0 = 0;
+            while j0 < n {
+                let nn = (n - j0).min(QSA_ROWS);
+                cu::attn_dense_rows(&qkv.slice(j0 * qr, nn * qr), 8192, 8704, qr, &m.q_norm, &m.k_norm, &mut ms.kv, ds, &mut mid.slice_mut(j0 * 4096, nn * 4096), 4096, &sc.pos.slice(j0, nn), nn, self.rope_dims, self.rope_base, EPS)
+                    .map_err(e)?;
+                j0 += nn;
+            }
+            gemm_any(&m.o, &mid.slice(0, n * 4096), &mut sc.qx, &mut sc.o, n, true)?;
+        }
+        cu::hc_inject_rows(&mut sc.h, &sc.o, &p.inj[0], n).map_err(e)?;
+        // MoE block
+        gr_chunk(&m.mlp_gr, sc, &mut p.gr[0], &mut p.inj[0], n)?;
+        gemm_any(&m.router, &sc.x, &mut sc.qx, &mut sc.logits_r, n, true)?;
+        cu::moe_route_rows(&sc.logits_r, ne, ne, k, &mut sc.ids, &mut sc.wts, n).map_err(e)?;
+        let (gate, up, srows, skk) = match (&m.sh_gate, &m.sh_up) {
+            (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) if kk % 64 == 0 => (gate, up, *rows, *kk),
+            _ => return Err("E096 needs planar drafter shared experts (WM_Q8_PLANES=1)".into()),
+        };
+        let mut j0 = 0;
+        while j0 < n {
+            let nn = (n - j0).min(sb);
+            sc.qx.set(&sc.x, n * D)?;
+            let (xq, xd) = (sc.qx.q.slice(j0 * D, nn * D), sc.qx.d.slice(j0 * D / 32, nn * D / 32));
+            cu::mtp_gate_up_q8(&m.experts, m.blob, &sc.ids.slice(j0 * 8, nn * 8), &xq, &xd, &mut sc.act, ff, k, nn).map_err(e)?;
+            cu::mtp_down_q8(&m.experts, m.blob, &sc.ids.slice(j0 * 8, nn * 8), &sc.wts.slice(j0 * 8, nn * 8), &sc.act, &mut sc.y.slice_mut(j0 * D, nn * D), ff, k, nn).map_err(e)?;
+            gate.gemm_swiglu(up, &xq, &xd, &mut sc.a, srows, skk, nn).map_err(e)?;
+            gemm_any(&m.sh_down, &sc.a, &mut sc.qx, &mut sc.o.slice_mut(j0 * D, nn * D), nn, true)?;
+            j0 += nn;
+        }
+        // the shared-expert gate logit per row (after the loop: gemm_any quantises into sc.qx)
+        let gl_off = n * ne;
+        if sc.logits_r.len() < gl_off + n * m.sh_inp.rows() {
+            return Err("E096: logits scratch".into());
+        }
+        gemm_any(&m.sh_inp, &sc.x, &mut sc.qx, &mut sc.logits_r.slice_mut(gl_off, n * m.sh_inp.rows()), n, true)?;
+        cu::gated_add_rows(&mut sc.y, &sc.o, &sc.logits_r.slice(gl_off, n * m.sh_inp.rows()), m.sh_inp.rows(), 0, n).map_err(e)?;
+        cu::hc_inject_rows(&mut sc.h, &sc.y, &p.inj[0], n).map_err(e)?;
+        ms.last = 0;
+        Ok(())
+    }
 }

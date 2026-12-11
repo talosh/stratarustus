@@ -654,7 +654,7 @@ int wm_moe_gate_up_dp(const void* gate, const void* up, const int* offs, const i
     cudaStream_t st = (cudaStream_t) s;
     const int nt = t * 8 / 256 >= 12 ? 16 : 8;
     const size_t mt = (size_t) t * 8 / nt + 256;
-    if (dp_grow((size_t) t * 8 * (ff > dim ? ff : dim), mt)) return 2;
+    if (dp_grow((size_t) t * 8 * ff > (size_t) t * dim ? (size_t) t * 8 * ff : (size_t) t * dim, mt)) return 2;
     int dev = 0;
     cudaGetDevice(&dev);
     DpScratch& d = g_dp[dev];
@@ -672,7 +672,7 @@ int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const flo
     cudaStream_t st = (cudaStream_t) s;
     const int nt = t * 8 / 256 >= 12 ? 16 : 8;
     const size_t mt = (size_t) t * 8 / nt + 256;
-    if (dp_grow((size_t) t * 8 * (ff > dim ? ff : dim), mt)) return 2;
+    if (dp_grow((size_t) t * 8 * ff > (size_t) t * dim ? (size_t) t * 8 * ff : (size_t) t * dim, mt)) return 2;
     int dev = 0;
     cudaGetDevice(&dev);
     DpScratch& d = g_dp[dev];
@@ -684,5 +684,13 @@ int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const flo
     else
         moe_dp4a_k<false, 16><<<dim3(dim / 128, mt), 256, 0, st>>>((const uint8_t*) down, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);
     return (int) cudaGetLastError();
+}
+// E097: free the DP4A expert scratch of the current device (re-grown by the next prefill)
+void wm_dp_release() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    DpScratch& s = g_dp[dev];
+    cudaFree(s.q1); cudaFree(s.q2); cudaFree(s.d1); cudaFree(s.d2); cudaFree(s.tiles); cudaFree(s.nt);
+    s = DpScratch{};
 }
 }
