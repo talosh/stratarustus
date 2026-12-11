@@ -6,8 +6,9 @@ OpenAI-compatible API, so llama-chat needs no change (`[servers.embed] url = "ht
 `embedding_model = "bge-small-en-v1.5"`, 384 dimensions as stored in `memory.db`).
 
 Status (2026-12-11): merged into main and **hosted inside the engine** (`strata-wm --serve`, on by default; EM6).
-The standalone binary remains for `check` / `bench` and for running without the engine. Neither is installed as a
-service yet: replacing `llama-embed.service` (also on 127.0.0.1:8095) needs the owner (AGENTS.md rule 5).
+The standalone binary remains for `check` / `bench` and for running without the engine. The owner retired
+llama.cpp's `llama-embed.service` on 2026-12-11 (stopped and masked; unit backed up outside /etc): embeddings on
+127.0.0.1:8095 are now the engine's job and exist while `strata-wm --serve` runs.
 
 ## In the engine (default)
 
@@ -105,8 +106,8 @@ target/release/strata-embed serve --config crates/strata-embed/strata-embed.toml
 Configuration: `crates/strata-embed/strata-embed.toml` documents every key with its default. Command-line flags
 override it. Set `enabled = false` to turn the service off while leaving it installed.
 
-Swap (owner approval needed; not done): stop `llama-embed.service`, install `docs/embed/strata-embed.service` with the
-binary and config at their final paths, start it on `127.0.0.1:8095`. llama-chat's config stays as it is.
+`docs/embed/strata-embed.service` runs the standalone binary instead (only for running embeddings without the
+engine; do not run it next to `strata-wm --serve`, both default to 8095). llama-chat's config stays as it is.
 
 ## Next
 
