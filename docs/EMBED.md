@@ -5,8 +5,36 @@ CPU, 2 threads, `127.0.0.1:8095`) with our own Rust service and CUDA kernels. It
 OpenAI-compatible API, so llama-chat needs no change (`[servers.embed] url = "http://127.0.0.1:8095/v1"`,
 `embedding_model = "bge-small-en-v1.5"`, 384 dimensions as stored in `memory.db`).
 
-Status: built and measured on the RTX 6000 host (branch `embed`, 2026-12-11). **Not installed**; the unit swap needs the
-owner (AGENTS.md rule 5). P5000 numbers are still to be measured.
+Status (2026-12-11): merged into main and **hosted inside the engine** (`strata-wm --serve`, on by default; EM6).
+The standalone binary remains for `check` / `bench` and for running without the engine. Neither is installed as a
+service yet: replacing `llama-embed.service` (also on 127.0.0.1:8095) needs the owner (AGENTS.md rule 5).
+
+## In the engine (default)
+
+`strata-wm --serve` loads the embedding model (CPU side, ~50 ms) after the LLM and serves the same API on its own
+threads. The device state lives on the engine's second card **inside the engine's CUDA context** (no second context:
++32 MiB on GPU 1 while loaded, vs ~98 MiB for the standalone process on a P5000), loaded on the first request and
+released after `idle_release_secs`. It stays out of the engine's way:
+
+- it loads only if `min_free_mib` (384) stays free; otherwise the request runs on the CPU (2 threads, ~75 ms/query);
+- when the engine is short (a prefill chunk below 2048 rows, or C8 KV promotion that does not fit), it asks the
+  embedder to release first (`wm_cuda::guest_register` / `guest_release`); the embedder then stays on the CPU for
+  30 s before trying the GPU again;
+- no device limits are touched and nothing resets the device (`shared_context`); its stream is non-blocking.
+
+| Flag (serve) | Default | |
+|---|---|---|
+| `--embed-port N` | 8095 | listen on 127.0.0.1:N |
+| `--embed-listen ADDR` | 127.0.0.1:8095 | |
+| `--embed-config FILE` | (none; or `STRATA_EMBED_CONFIG`) | the `strata-embed.toml` keys |
+| `--embed-model GGUF`, `--embed-gpu N`, `--embed-act`, `--embed-residency`, `--embed-idle-release S`, `--embed-min-free-mib N` | from the config | |
+| `--no-embed` / `WM_EMBED=off` | on | |
+
+A bind failure (port taken) or a missing model is logged and the engine runs without embeddings.
+
+P5000 (GPU 1, standalone `check` / `bench`): accuracy as below (x2 1 − cos 2.3e-9); x2 query 1.62 ms, 8 × ~430
+tokens 52 ms (66k tok/s); process 98 MiB (context ~68 MiB + arena 30 MiB). In-engine over HTTP: first request
+17 ms, warm 2.7–2.9 ms; GPU vs CPU-fallback vectors 1 − cos ≤ 1.4e-9.
 
 ## Design
 
@@ -23,7 +51,7 @@ owner (AGENTS.md rule 5). P5000 numbers are still to be measured.
 | Residency | on demand: the context is created on the first request and destroyed after `idle_release_secs` → 0 MiB while idle (3 MiB driver bookkeeping) | called occasionally |
 | Device | `gpu = 1`; the process narrows `CUDA_VISIBLE_DEVICES` to that card so GPU 0 is never touched | card 0 is the tight one at long context (C8b) |
 | Engine interplay | loads only if `min_free_mib` (384) stays free; otherwise CPU fallback (30 s before retrying the GPU) | the engine plans prefill chunks and KV promotion from free VRAM (E104, C8) |
-| HTTP | hyper + tokio, alloc-only `serde_json` in a standalone Cargo workspace (as `crates/strata-api`); Westmere-only, 0 VEX instructions | AGENTS.md rule 9 |
+| HTTP | hyper + tokio, alloc-only `serde_json` (the engine workspace too: its std feature pulls memchr's AVX2 code); Westmere-only, 0 VEX instructions | AGENTS.md rule 9 |
 
 API: `POST /v1/embeddings` (also `/embeddings`, `/embedding`) with `input` as a string, strings, token ids or lists of
 ids; `encoding_format` float or base64; `dimensions` must equal 384. `GET /health` (state, device, arena MiB, loads,
@@ -67,12 +95,11 @@ Speed and VRAM (`strata-embed bench`, interleaved rounds; run `embed-e003-202612
 ## Running
 
 ```sh
-WM_CUDA_ARCH=sm_61,sm_75 cargo build --offline --release \
-  --manifest-path crates/strata-embed/Cargo.toml --target-dir target/embed
-tools/check_isa.sh target/embed/release/strata-embed
-target/embed/release/strata-embed check --gpu 1                  # accuracy vs the CPU reference (GPU modes)
-target/embed/release/strata-embed bench --gpu 1 --reps 3 --out bench/runs/<run>/results.jsonl
-target/embed/release/strata-embed serve --config crates/strata-embed/strata-embed.toml
+WM_CUDA_ARCH=sm_61,sm_75 cargo build --offline --release     # workspace member: builds strata-wm and strata-embed
+tools/check_isa.sh target/release/strata-embed
+target/release/strata-embed check --gpu 1                  # accuracy vs the CPU reference (GPU modes)
+target/release/strata-embed bench --gpu 1 --reps 3 --out bench/runs/<run>/results.jsonl
+target/release/strata-embed serve --config crates/strata-embed/strata-embed.toml
 ```
 
 Configuration: `crates/strata-embed/strata-embed.toml` documents every key with its default. Command-line flags

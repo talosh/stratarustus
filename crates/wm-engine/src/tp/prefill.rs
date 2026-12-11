@@ -177,25 +177,38 @@ impl<'a> TpEngine<'a> {
     /// Feed `tokens` (consecutive prompt rows, any count) without logits; state and position advance as
     /// `prefill_window` would. `next` is the token after them (the MTP drafter's input for the last row).
     pub(crate) fn prefill_chunks(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
+        self.prefill_chunks_cb(st, tokens, next, &mut |_| true).map(|_| ())
+    }
+
+    /// C8c: `prefill_chunks` calling `cb(rows fed so far)` after each chunk but the last; `false` stops after that
+    /// chunk (the state then holds the rows fed, which are returned). One call per prompt keeps one KV stage, one
+    /// scratch and one promotion (a caller feeding 1024-token parts paid ~0.1-0.2 s per part and promoted too early).
+    pub(crate) fn prefill_chunks_cb(&self, st: &mut TpState, tokens: &[u32], next: u32, cb: &mut dyn FnMut(usize) -> bool) -> R<usize> {
         if tokens.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         if tokens.len() > st.cap.saturating_sub(st.pos) {
             return Err(format!("context limit {}", st.cap));
         }
+        let tt = std::env::var("WM_PF_TIME").is_ok();
+        let t0 = std::time::Instant::now();
         self.kv_stage_begin(st, st.pos + tokens.len())?;
+        let t_stage = t0.elapsed().as_secs_f64();
         let cap = self.plan_chunk(st).min(tokens.len());
         cu::mem_log("before prefill scratch", &self.devs);
         // E101: pipelined chunks hold two halves of cap / 2 rows
-        self.pf_state(st, if pipe_on() { cap.div_ceil(2) } else { cap })?;
+        // at least 16 rows of scratch: a 2-3 token prompt (1-row halves) left card 0's scratch too narrow for one
+        // drafter row of the wider shared expert (E096 forced 1 row: assertion in gemm_swiglu)
+        self.pf_state(st, (if pipe_on() { cap.div_ceil(2) } else { cap }).max(16))?;
         cu::mem_log("after prefill scratch", &self.devs);
+        let t_pf = t0.elapsed().as_secs_f64();
         st.pf.as_mut().unwrap().mtp_from = (st.pos + tokens.len()).saturating_sub(mtp::MTP_WIN);
         // E103: fault in the call's PLE n-gram table rows from background threads while the chunks run
         // (`WM_PLE_PREFETCH=0` disables; value = threads, default 24)
         let nth = std::env::var("WM_PLE_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(24usize);
         let hist = if nth > 0 { st.ple.tokens().to_vec() } else { vec![] };
         let reference = &self.reference;
-        std::thread::scope(|sc| -> R<()> {
+        let fed = std::thread::scope(|sc| -> R<usize> {
             if nth > 0 && tokens.len() > 1 {
                 sc.spawn(|| wm_ref::ple_prefetch(reference, &hist, tokens, nth));
             }
@@ -213,16 +226,35 @@ impl<'a> TpEngine<'a> {
                     cu::mem_log("after first chunk", &self.devs);
                 }
                 off += n;
+                if off < tokens.len() && !cb(off) {
+                    break;
+                }
             }
-            Ok(())
+            Ok(off)
         })?;
         // E097: the chunk scratch is released after the prompt (decode's verify-window state allocates next;
         // `WM_PF_KEEP=1` keeps it for the next request). C8: before the KV stage ends, so a promotion can use it.
+        let t_run = t0.elapsed().as_secs_f64();
         if std::env::var("WM_PF_KEEP").as_deref() != Ok("1") {
             st.pf = None;
             cu::prefill_scratch_release();
         }
-        self.kv_stage_end(st)
+        let t_rel = t0.elapsed().as_secs_f64();
+        let r = self.kv_stage_end(st);
+        if tt {
+            let t_end = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "[pf] {} rows to {}: stage {:.0} ms, scratch {:.0} ms, run {:.0} ms, release {:.0} ms, stage end {:.0} ms",
+                tokens.len(),
+                st.pos,
+                t_stage * 1e3,
+                (t_pf - t_stage) * 1e3,
+                (t_run - t_pf) * 1e3,
+                (t_rel - t_run) * 1e3,
+                (t_end - t_rel) * 1e3
+            );
+        }
+        r.map(|_| fed)
     }
 
     fn prefill_chunk(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
@@ -441,15 +473,23 @@ impl<'a> TpEngine<'a> {
         if let Some(p) = &st.pf {
             return if p.half.is_some() { 2 * p.cap } else { p.cap };
         }
-        let free = self
-            .devs
-            .iter()
-            .map(|&d| {
-                let _ = cu::set_device(d);
-                cu::mem_info().0 as f64 / 1048576.0
-            })
-            .fold(f64::INFINITY, f64::min);
-        let c = [2048usize, 1024, 512, 256, 128].into_iter().find(|&c| 0.235 * c as f64 + 96.0 <= free).unwrap_or(64);
+        let min_free = || {
+            self.devs
+                .iter()
+                .map(|&d| {
+                    let _ = cu::set_device(d);
+                    cu::mem_info().0 as f64 / 1048576.0
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let pick = |free: f64| [2048usize, 1024, 512, 256, 128].into_iter().find(|&c| 0.235 * c as f64 + 96.0 <= free).unwrap_or(64);
+        let mut free = min_free();
+        let mut c = pick(free);
+        // short of the full chunk: in-process guests (the embedding service) give their memory back first
+        if c < 2048 && self.devs.iter().map(|&d| cu::guest_release(d)).sum::<usize>() > 0 {
+            free = min_free();
+            c = pick(free);
+        }
         if std::env::var("WM_MEM_LOG").as_deref() == Ok("1") {
             eprintln!("[mem] chunk plan: {c} rows (min free {free:.0} MiB)");
         }
@@ -673,7 +713,11 @@ impl<'a> TpEngine<'a> {
                 })
                 .sum();
             cu::set_device(self.devs[c]).map_err(e)?;
-            let free = cu::mem_info().0;
+            let mut free = cu::mem_info().0;
+            // short: in-process guests (the embedding service) give their memory back first
+            if need > 0 && need + margin > free && cu::guest_release(self.devs[c]) > 0 {
+                free = cu::mem_info().0;
+            }
             if std::env::var("WM_MEM_LOG").is_ok() {
                 eprintln!("[mem] C8 card {c}: resident KV needs {} MiB + margin {} MiB, free {} MiB", need >> 20, margin >> 20, free >> 20);
             }

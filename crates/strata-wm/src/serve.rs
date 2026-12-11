@@ -323,6 +323,30 @@ enum Ctl {
     Eof,
 }
 
+fn poll(rx: &mpsc::Receiver<Ctl>, pending: &mut VecDeque<String>, quit: &mut bool) -> bool {
+    let mut stop = false;
+    while let Ok(c) = rx.try_recv() {
+        if std::env::var_os("WM_SERVE_TRACE").is_some() {
+            if let Ctl::Line(l) = &c {
+                eprintln!("[serve] poll: {}", l.chars().take(40).collect::<String>());
+            }
+        }
+        match c {
+            Ctl::Line(l) if l.trim() == "STOP" => stop = true,
+            Ctl::Line(l) if l.trim() == "QUIT" => {
+                *quit = true;
+                stop = true;
+            }
+            Ctl::Line(l) => pending.push_back(l),
+            Ctl::Eof => {
+                *quit = true;
+                stop = true;
+            }
+        }
+    }
+    stop
+}
+
 struct Out(std::io::Stdout);
 impl Out {
     fn line(&mut self, s: &str) {
@@ -344,7 +368,6 @@ struct Server<'a> {
     st: Option<AnyState>,
     resident: Vec<u32>, // tokens fed into `st`
     max_ctx: usize,
-    chunk: usize,
     mtp: bool,
     depth: usize,
     chain_min: f32,
@@ -357,22 +380,7 @@ struct Server<'a> {
 impl Server<'_> {
     /// Non-blocking look at stdin during a request: true when the request should stop.
     fn poll_stop(&mut self) -> bool {
-        let mut stop = false;
-        while let Ok(c) = self.rx.try_recv() {
-            match c {
-                Ctl::Line(l) if l.trim() == "STOP" => stop = true,
-                Ctl::Line(l) if l.trim() == "QUIT" => {
-                    self.quit = true;
-                    stop = true;
-                }
-                Ctl::Line(l) => self.pending.push_back(l),
-                Ctl::Eof => {
-                    self.quit = true;
-                    stop = true;
-                }
-            }
-        }
-        stop
+        poll(&self.rx, &mut self.pending, &mut self.quit)
     }
 
     fn fresh_state(&mut self) -> Result<(), String> {
@@ -412,20 +420,26 @@ impl Server<'_> {
         if start > 0 {
             self.out.line(&format!("RESUME {start}"));
         }
-        // prefill: everything but the last prompt token, in chunks (PP lines, STOP between chunks)
+        // prefill: everything but the last prompt token in one engine call (C8c), PP lines and STOP between the
+        // engine's chunks
         let mut st = self.st.take().unwrap();
         let mut fed = start;
         let mut cancelled = false;
-        while fed + 1 < n {
-            let end = (fed + self.chunk).min(n - 1);
-            self.en.prefill(&mut st, &q.ids[fed..end], q.ids[end])?;
-            self.resident.extend_from_slice(&q.ids[fed..end]);
-            fed = end;
+        if fed + 1 < n {
+            let (en, out, rx, pending, quit) = (&self.en, &mut self.out, &self.rx, &mut self.pending, &mut self.quit);
+            let got = en.prefill_progress(&mut st, &q.ids[fed..n - 1], q.ids[n - 1], &mut |k| {
+                let ms = t_req.elapsed().as_secs_f64() * 1e3;
+                out.line(&format!("PP {} {n} {ms:.0} {:.1}", start + k, k as f64 / (ms / 1e3).max(1e-9)));
+                let stop = poll(rx, pending, quit);
+                cancelled |= stop;
+                !stop
+            })?;
+            self.resident.extend_from_slice(&q.ids[fed..fed + got]);
+            fed += got;
             let ms = t_req.elapsed().as_secs_f64() * 1e3;
             self.out.line(&format!("PP {fed} {n} {ms:.0} {:.1}", (fed - start) as f64 / (ms / 1e3).max(1e-9)));
-            if self.poll_stop() {
+            if !cancelled && self.poll_stop() {
                 cancelled = true;
-                break;
             }
         }
         if cancelled || q.prefill_only || q.max_new == 0 {
@@ -586,12 +600,61 @@ impl Server<'_> {
     }
 }
 
+/// EM6: host the embedding service (crates/strata-embed) in this process: the model on the CPU side, its device
+/// state on card `gpu` (default: the engine's second card) inside the engine's CUDA context, loaded on demand and
+/// released after idle, and given back whenever the engine is short of memory (`wm_cuda::guest_register`). HTTP on
+/// its own threads (default 127.0.0.1:8095, as llama-chat's `[servers.embed]`). Failures leave the engine running.
+fn start_embed(cfg_path: Option<&str>, args: &[String], gpu: i32) -> Result<(), String> {
+    use strata_embed::{config::Config, model::Model, service::Service};
+    let mut cfg = Config::load(cfg_path)?;
+    // the engine's second card unless the file or a flag names one
+    if cfg_path.is_none() && std::env::var_os("STRATA_EMBED_CONFIG").is_none() {
+        cfg.device.gpu = gpu;
+    }
+    let rest = cfg.apply_args(args)?;
+    if !rest.is_empty() {
+        return Err(format!("unknown embed arguments {rest:?}"));
+    }
+    if !cfg.enabled {
+        return Err("disabled in the configuration (enabled = false)".into());
+    }
+    let t0 = Instant::now();
+    let model = Model::load(std::path::Path::new(&cfg.model.path), cfg.pooling()?)?;
+    let mut opt = cfg.options(model.hp.ctx)?;
+    opt.shared_context = true;
+    eprintln!(
+        "[embed] {} loaded in {:.0} ms; cuda:{} {} (act {}, weights {}), cpu fallback {}",
+        model.name,
+        t0.elapsed().as_secs_f64() * 1e3,
+        opt.gpu,
+        if opt.residency == strata_embed::service::Residency::Resident { "resident" } else { "on demand" },
+        opt.act.name(),
+        opt.weights.name(),
+        opt.cpu_fallback
+    );
+    let dev = opt.gpu;
+    let svc = Service::start(std::sync::Arc::new(model), opt);
+    wm_cuda::guest_register(dev, Box::new(svc.releaser()));
+    std::thread::Builder::new()
+        .name("embed-http".into())
+        .spawn(move || {
+            if let Err(e) = strata_embed::server::run(cfg, svc, false) {
+                eprintln!("[embed] server stopped: {e}");
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn serve(args: &[String]) -> Result<(), String> {
     let mut gpus = vec![0i32, 1];
     let mut files = vec![];
     let mut model_name = String::from("qwen4-35b-a3b");
     let mut max_ctx = wm_cuda::ATTN_MAX_CTX;
-    let mut chunk = 1024usize; // E097: per prefill call (the engine frees its chunk scratch after each call)
+    // EM6: the embedding service in this process (on by default; `--no-embed` or WM_EMBED=off turns it off)
+    let mut embed_on = std::env::var("WM_EMBED").as_deref() != Ok("off");
+    let mut embed_cfg_path: Option<String> = None;
+    let mut embed_args: Vec<String> = vec![];
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -609,8 +672,35 @@ pub fn serve(args: &[String]) -> Result<(), String> {
                 max_ctx = v.parse::<usize>().map_err(|_| "--max-context")?;
                 i += 2;
             }
+            "--no-embed" => {
+                embed_on = false;
+                i += 1;
+            }
+            "--embed-config" => {
+                embed_cfg_path = Some(v);
+                i += 2;
+            }
+            "--embed-port" => {
+                let p: u16 = v.parse().map_err(|_| "--embed-port N")?;
+                embed_args.extend(["--listen".to_string(), format!("127.0.0.1:{p}")]);
+                i += 2;
+            }
+            "--embed-listen" | "--embed-model" | "--embed-gpu" | "--embed-act" | "--embed-residency" | "--embed-idle-release" | "--embed-min-free-mib" => {
+                let k = match a {
+                    "--embed-listen" => "--listen",
+                    "--embed-model" => "--model",
+                    "--embed-gpu" => "--gpu",
+                    "--embed-act" => "--act",
+                    "--embed-residency" => "--residency",
+                    "--embed-idle-release" => "--idle-release",
+                    _ => "--min-free-mib",
+                };
+                embed_args.extend([k.to_string(), v]);
+                i += 2;
+            }
             "--chunk" => {
-                chunk = v.parse::<usize>().map_err(|_| "--chunk")?.max(8) / 8 * 8;
+                // C8c: the prompt goes to the engine in one call (it plans its own chunk; WM_PREFILL_CHUNK caps it)
+                eprintln!("[strata-wm] --chunk {v} ignored: the engine plans its prefill chunk (WM_PREFILL_CHUNK caps it)");
                 i += 2;
             }
             _ if a.starts_with("--") => {
@@ -668,6 +758,11 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     let mut en = AnyEngine::load(&ggufs, pl, Some([gpus[0], gpus[1]]))?;
     en.set_taps(false);
     let mtp = en.has_mtp() && std::env::var("WM_SPEC").as_deref() != Ok("off");
+    if embed_on {
+        if let Err(e) = start_embed(embed_cfg_path.as_deref(), &embed_args, gpus[1]) {
+            eprintln!("[embed] not started: {e}");
+        }
+    }
     eprintln!("[strata-wm] engine: {}; loaded in {:.1} s; mtp {mtp}", en.describe(), t0.elapsed().as_secs_f64());
     let envf = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
     let depth: usize = std::env::var("WM_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 7);
@@ -691,7 +786,6 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         st: None,
         resident: vec![],
         max_ctx,
-        chunk,
         mtp,
         depth,
         chain_min: envf("WM_MTP_MIN", 0.5),
@@ -702,7 +796,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     };
     s.fresh_state()?;
     s.out.line(&format!(
-        "INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model={model_name} layers=40 vocab={VOCAB} chunk={chunk} logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec={} images=0 loop=0",
+        "INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model={model_name} layers=40 vocab={VOCAB} chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec={} images=0 loop=0",
         if mtp { "mtp" } else { "off" }
     ));
     s.out.line(&format!("READY {max_ctx} stop"));

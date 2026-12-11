@@ -14,6 +14,7 @@ extern "C" {
     fn cudaMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
     fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int, s: Stream) -> c_int;
     fn cudaStreamCreate(s: *mut Stream) -> c_int;
+    fn cudaStreamCreateWithFlags(s: *mut Stream, flags: u32) -> c_int;
     fn cudaStreamDestroy(s: Stream) -> c_int;
     fn cudaStreamSynchronize(s: Stream) -> c_int;
     fn cudaDeviceReset() -> c_int;
@@ -189,6 +190,34 @@ pub struct Gpu {
     out: *mut f32,   // [max_seqs, H]
     host_in: *mut f32, // pinned staging of the embedded rows
     hp: crate::model::Hparams,
+    /// hosted inside another CUDA program (the engine): its context is shared, so no device limits are changed,
+    /// nothing resets the device, and only our own allocations are freed
+    shared: bool,
+}
+
+/// Frees what a failed load allocated (shared mode cannot reset the device).
+struct Raw {
+    arena: *mut c_void,
+    stream: Stream,
+    host: *mut c_void,
+    live: bool,
+}
+impl Drop for Raw {
+    fn drop(&mut self) {
+        if self.live {
+            unsafe {
+                if !self.host.is_null() {
+                    cudaFreeHost(self.host);
+                }
+                if !self.arena.is_null() {
+                    cudaFree(self.arena);
+                }
+                if !self.stream.is_null() {
+                    cudaStreamDestroy(self.stream);
+                }
+            }
+        }
+    }
 }
 
 unsafe impl Send for Gpu {}
@@ -303,14 +332,18 @@ impl Gpu {
         sink(c.take(4 * ns * h)); // out
     }
 
-    pub fn new(m: &Model, device: i32, act: Act, wf: Weights, max_tokens: usize, max_seqs: usize, min_free: usize) -> Result<Gpu, String> {
-        // any failure after the context exists resets the device, so a failed load holds no VRAM
-        Self::new_inner(m, device, act, wf, max_tokens, max_seqs, min_free).inspect_err(|_| unsafe {
-            cudaDeviceReset();
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(m: &Model, device: i32, act: Act, wf: Weights, max_tokens: usize, max_seqs: usize, min_free: usize, shared: bool) -> Result<Gpu, String> {
+        // standalone: any failure after the context exists resets the device, so a failed load holds no VRAM
+        Self::new_inner(m, device, act, wf, max_tokens, max_seqs, min_free, shared).inspect_err(|_| unsafe {
+            if !shared {
+                cudaDeviceReset();
+            }
         })
     }
 
-    fn new_inner(m: &Model, device: i32, act: Act, wf: Weights, max_tokens: usize, max_seqs: usize, min_free: usize) -> Result<Gpu, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(m: &Model, device: i32, act: Act, wf: Weights, max_tokens: usize, max_seqs: usize, min_free: usize, shared: bool) -> Result<Gpu, String> {
         if wf == Weights::Q4 && act == Act::F32 {
             return Err("4-bit weights need x2 or int8 activations".into());
         }
@@ -318,12 +351,16 @@ impl Gpu {
         let (h, f) = (hp.hidden, hp.ffn);
         unsafe {
             ck(cudaSetDevice(device), "cudaSetDevice")?;
+        }
+        if !shared {
+            unsafe {
             // trim the context's fixed reservations (the engine does the same, V6): no device printf or
             // malloc and no per-thread stack. Every kernel here has a 0-byte stack frame (ptxas -v); the
             // driver reserves stack x resident threads, so 1 KiB cost 72 MiB on a 72-SM card (E002 of embed).
             ck(cudaDeviceSetLimit(LIMIT_STACK, 0), "stack limit")?;
             ck(cudaDeviceSetLimit(LIMIT_PRINTF, 0), "printf limit")?;
             ck(cudaDeviceSetLimit(LIMIT_HEAP, 0), "heap limit")?;
+            }
         }
         let bytes = Self::plan_bytes(m, act, wf, max_tokens, max_seqs);
         let (free, _) = Self::mem_info(device)?;
@@ -338,10 +375,15 @@ impl Gpu {
         let mut arena = std::ptr::null_mut();
         let mut stream = std::ptr::null_mut();
         let mut host_in = std::ptr::null_mut();
+        let mut raw = Raw { arena: std::ptr::null_mut(), stream: std::ptr::null_mut(), host: std::ptr::null_mut(), live: true };
         unsafe {
             ck(cudaMalloc(&mut arena, bytes), "cudaMalloc arena")?;
-            ck(cudaStreamCreate(&mut stream), "cudaStreamCreate")?;
+            raw.arena = arena;
+            // shared: a non-blocking stream, so the host program's legacy-stream work never waits on ours
+            ck(if shared { cudaStreamCreateWithFlags(&mut stream, 1) } else { cudaStreamCreate(&mut stream) }, "cudaStreamCreate")?;
+            raw.stream = stream;
             ck(cudaHostAlloc(&mut host_in, 4 * max_tokens * h, 0), "cudaHostAlloc")?;
+            raw.host = host_in;
         }
         let base = arena as usize;
         let mut offs = Vec::new();
@@ -425,7 +467,9 @@ impl Gpu {
             q2: (big as usize + max_tokens * f) as *mut i8, // only written with two planes
             d: (big as usize + act.planes() as usize * max_tokens * f) as *mut f32,
         };
+        raw.live = false;
         Ok(Gpu {
+            shared,
             device,
             act,
             weights: wf,
@@ -527,8 +571,10 @@ impl Drop for Gpu {
             cudaFreeHost(self.host_in as _);
             cudaFree(self.arena);
             cudaStreamDestroy(self.stream);
-            // destroy the primary context: the process then holds no device memory at all
-            cudaDeviceReset();
+            // standalone: destroy the primary context, so the process then holds no device memory at all
+            if !self.shared {
+                cudaDeviceReset();
+            }
         }
     }
 }

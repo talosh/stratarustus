@@ -2503,6 +2503,23 @@ mod sys_mem {
     }
 }
 /// Free and total bytes on the current device.
+/// In-process guests on a device (the embedding service) whose memory the engine may ask back when it is short
+/// (prefill chunk plan, KV promotion). The callback frees and returns the bytes it gave back.
+type Guest = (i32, Box<dyn Fn() -> usize + Send + Sync>);
+static GUESTS: std::sync::Mutex<Vec<Guest>> = std::sync::Mutex::new(Vec::new());
+pub fn guest_register(dev: i32, release: Box<dyn Fn() -> usize + Send + Sync>) {
+    GUESTS.lock().unwrap().push((dev, release));
+}
+/// Ask the guests on `dev` to free their memory; returns the bytes freed (0: none held any). Restores the
+/// calling thread's current device (the guests run on their own threads).
+pub fn guest_release(dev: i32) -> usize {
+    let g = GUESTS.lock().unwrap();
+    let n: usize = g.iter().filter(|(d, _)| *d == dev).map(|(_, f)| f()).sum();
+    if n > 0 && std::env::var("WM_MEM_LOG").is_ok() {
+        eprintln!("[mem] guest memory on device {dev} released: {:.1} MiB", n as f64 / 1048576.0);
+    }
+    n
+}
 pub fn mem_info() -> (usize, usize) {
     let (mut f, mut t) = (0usize, 0usize);
     unsafe { sys_mem::cudaMemGetInfo(&mut f, &mut t) };

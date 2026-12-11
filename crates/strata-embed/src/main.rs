@@ -1,8 +1,6 @@
 //! strata-embed: serve | check | bench | tokenize. See docs/EMBED.md.
-mod config;
-mod server;
-
-use config::Config;
+use strata_embed::config::Config;
+use strata_embed::server;
 use std::sync::Arc;
 use std::time::Instant;
 use strata_embed::cpu::{cosine, Cpu};
@@ -80,7 +78,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let opt = cfg.options(model.hp.ctx)?;
             eprintln!("[embed] {opt:?}");
             let svc = Service::start(model, opt);
-            server::run(cfg, svc)
+            server::run(cfg, svc, true)
         }
         "tokenize" => {
             let text = rest.join(" ");
@@ -140,7 +138,7 @@ fn check(m: &Model, cfg: &Config) -> Result<(), String> {
     }
     let mut worst_all = 1.0f64;
     for (act, wf) in [(Act::F32, Weights::Q8), (Act::X2, Weights::Q8), (Act::Int8, Weights::Q8), (Act::X2, Weights::Q4), (Act::Int8, Weights::Q4)] {
-        let mut g = Gpu::new(m, cfg.device.gpu, act, wf, 2048.max(m.hp.ctx), 64, 0)?;
+        let mut g = Gpu::new(m, cfg.device.gpu, act, wf, 2048.max(m.hp.ctx), 64, 0, false)?;
         let mut cos = Vec::new();
         let mut vs = Vec::new();
         // one pass per input and one packed pass, to cover both layouts
@@ -228,7 +226,7 @@ fn bench(m: &Model, cfg: &Config, reps: usize, out: Option<String>) -> Result<()
     for rep in 0..reps {
         for (act, wf) in [(Act::X2, Weights::Q8), (Act::Int8, Weights::Q8), (Act::F32, Weights::Q8), (Act::X2, Weights::Q4), (Act::Int8, Weights::Q4)] {
             let t0 = Instant::now();
-            let mut g = Gpu::new(m, cfg.device.gpu, act, wf, max_t, 64, 0)?;
+            let mut g = Gpu::new(m, cfg.device.gpu, act, wf, max_t, 64, 0, false)?;
             g.embed(m, std::slice::from_ref(&query), true)?; // first launch
             let load_ms = t0.elapsed().as_secs_f64() * 1e3;
             let vram = process_vram_mib();

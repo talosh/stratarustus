@@ -31,9 +31,4 @@ subtle = { version = "2.6", optional = true }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"], optional = true }
 toml = { version = "0.8", default-features = false, features = ["parse"], optional = true }
 
-# Standalone workspace (like crates/strata-api): keeps serde_json alloc-only even when the engine
-# workspace is built in the same checkout.
-[workspace]
-
-[profile.release]
-debug = 1
+# A member of the engine workspace (EM6: `strata-wm --serve` hosts it in-process).

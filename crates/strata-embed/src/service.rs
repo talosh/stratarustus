@@ -39,6 +39,8 @@ pub struct Options {
     pub max_batch_seqs: usize,
     /// do not load if less than this would stay free on the card
     pub min_free_bytes: usize,
+    /// hosted in the engine process: share its CUDA context (see `Gpu::new`)
+    pub shared_context: bool,
     pub cpu_fallback: bool,
     pub cpu_threads: usize,
 }
@@ -60,7 +62,11 @@ pub struct Output {
     pub backend: String,
 }
 
-type Job = (Vec<Vec<u32>>, bool, mpsc::Sender<Result<Output, String>>);
+enum Job {
+    Embed(Vec<Vec<u32>>, bool, mpsc::Sender<Result<Output, String>>),
+    /// drop the GPU state now; replies with the bytes returned to the device
+    Release(mpsc::Sender<usize>),
+}
 
 pub struct Service {
     tx: Mutex<mpsc::Sender<Job>>,
@@ -83,8 +89,31 @@ impl Service {
     /// Embed pre-tokenised sequences (blocking; call from a blocking context).
     pub fn embed(&self, seqs: Vec<Vec<u32>>, normalize: bool) -> Result<Output, String> {
         let (rtx, rrx) = mpsc::channel();
-        self.tx.lock().unwrap().send((seqs, normalize, rtx)).map_err(|_| "worker gone".to_string())?;
+        self.tx.lock().unwrap().send(Job::Embed(seqs, normalize, rtx)).map_err(|_| "worker gone".to_string())?;
         rrx.recv().map_err(|_| "worker gone".to_string())?
+    }
+
+    /// Release the GPU state now (a host program that needs the memory); returns the bytes freed. Waits for a
+    /// request in flight to finish. The next request loads again (or runs on the CPU if memory is still short).
+    pub fn release(&self) -> usize {
+        let (rtx, rrx) = mpsc::channel();
+        if self.tx.lock().unwrap().send(Job::Release(rtx)).is_err() {
+            return 0;
+        }
+        rrx.recv().unwrap_or(0)
+    }
+
+    /// A cheap handle for `release` from other threads.
+    pub fn releaser(&self) -> impl Fn() -> usize + Send + Sync + 'static {
+        let tx = self.tx.lock().unwrap().clone();
+        let tx = Mutex::new(tx);
+        move || {
+            let (rtx, rrx) = mpsc::channel();
+            if tx.lock().unwrap().send(Job::Release(rtx)).is_err() {
+                return 0;
+            }
+            rrx.recv().unwrap_or(0)
+        }
     }
 }
 
@@ -104,10 +133,10 @@ fn worker(m: Arc<Model>, opt: Options, rx: mpsc::Receiver<Job>, st: Arc<Mutex<St
                 return Err("GPU load failed recently; retrying later".into());
             }
         }
-        let r = Gpu::new(&m, opt.gpu, opt.act, opt.weights, opt.max_batch_tokens, opt.max_batch_seqs, opt.min_free_bytes)
+        let t0 = Instant::now();
+        let r = Gpu::new(&m, opt.gpu, opt.act, opt.weights, opt.max_batch_tokens, opt.max_batch_seqs, opt.min_free_bytes, opt.shared_context)
             .map_err(|e| e.replace(&format!("GPU {}", opt.gpu), &format!("GPU {}", opt.gpu_label)));
         *retry_at = if r.is_err() { Some(Instant::now() + RETRY) } else { None };
-        let t0 = Instant::now();
         let g = r?;
         let mut s = st.lock().unwrap();
         s.loaded = true;
@@ -153,7 +182,23 @@ fn worker(m: Arc<Model>, opt: Options, rx: mpsc::Receiver<Job>, st: Arc<Mutex<St
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
-        let (seqs, normalize, reply) = job;
+        let (seqs, normalize, reply) = match job {
+            Job::Embed(a, b, c) => (a, b, c),
+            Job::Release(r) => {
+                let n = gpu.as_ref().map_or(0, |g| g.arena_bytes);
+                if gpu.take().is_some() {
+                    let mut s = st.lock().unwrap();
+                    s.loaded = false;
+                    s.releases += 1;
+                    s.arena_bytes = 0;
+                    eprintln!("[embed] released cuda:{} on request ({:.1} MiB)", opt.gpu_label, n as f64 / 1048576.0);
+                    // the memory is short now: stay on the CPU for a while rather than reload at once
+                    retry_at = Some(Instant::now() + RETRY);
+                }
+                let _ = r.send(n);
+                continue;
+            }
+        };
         st.lock().unwrap().requests += 1;
         if let Err(e) = load(&mut gpu, &st, &mut retry_at) {
             if retry_at.is_none() || !e.starts_with("GPU load failed recently") {

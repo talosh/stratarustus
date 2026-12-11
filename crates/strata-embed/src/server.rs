@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use strata_embed::service::Service;
+use crate::service::Service;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
@@ -229,7 +229,9 @@ impl App {
     }
 }
 
-pub fn run(cfg: Config, svc: Service) -> Result<(), String> {
+/// Serve until SIGTERM / Ctrl-C (`signals`), or for the life of the process (hosted in the engine, which owns
+/// signal handling).
+pub fn run(cfg: Config, svc: Service, signals: bool) -> Result<(), String> {
     let key = if cfg.server.api_key_env.is_empty() {
         None
     } else {
@@ -258,12 +260,22 @@ pub fn run(cfg: Config, svc: Service) -> Result<(), String> {
     rt.block_on(async move {
         let listener = TcpListener::bind(&cfg.server.listen).await.map_err(|e| format!("bind {}: {e}", cfg.server.listen))?;
         eprintln!("[embed] listening on http://{} (model {})", cfg.server.listen, app.alias);
-        let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+        let mut term = if signals { Some(signal(SignalKind::terminate()).map_err(|e| e.to_string())?) } else { None };
         loop {
-            let (sock, _) = tokio::select! {
-                r = listener.accept() => match r { Ok(x) => x, Err(e) => { eprintln!("[embed] accept: {e}"); continue; } },
-                _ = term.recv() => break,
-                _ = tokio::signal::ctrl_c() => break,
+            let (sock, _) = if let Some(term) = term.as_mut() {
+                tokio::select! {
+                    r = listener.accept() => match r { Ok(x) => x, Err(e) => { eprintln!("[embed] accept: {e}"); continue; } },
+                    _ = term.recv() => break,
+                    _ = tokio::signal::ctrl_c() => break,
+                }
+            } else {
+                match listener.accept().await {
+                    Ok(x) => x,
+                    Err(e) => {
+                        eprintln!("[embed] accept: {e}");
+                        continue;
+                    }
+                }
             };
             let app = app.clone();
             tokio::spawn(async move {

@@ -1,9 +1,9 @@
 //! Service configuration: TOML file (`--config`, or STRATA_EMBED_CONFIG), then command-line overrides.
 use serde::Deserialize;
 use std::time::Duration;
-use strata_embed::gpu::{Act, Weights};
-use strata_embed::model::Pooling;
-use strata_embed::service::{Backend, Options, Residency};
+use crate::gpu::{Act, Weights};
+use crate::model::Pooling;
+use crate::service::{Backend, Options, Residency};
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(default, deny_unknown_fields)]
@@ -180,6 +180,7 @@ impl Config {
             max_batch_tokens: d.max_batch_tokens.max(ctx),
             max_batch_seqs: d.max_batch_seqs.max(1),
             min_free_bytes: d.min_free_mib << 20,
+            shared_context: false,
             cpu_fallback: d.cpu_fallback,
             cpu_threads: d.cpu_threads.max(1),
         };

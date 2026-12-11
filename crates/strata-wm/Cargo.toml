@@ -10,4 +10,7 @@ wm-core = { path = "../wm-core" }
 wm-ref = { path = "../wm-ref" }
 wm-engine = { path = "../wm-engine" }
 wm-cuda = { path = "../wm-cuda" }
-serde_json.workspace = true
+# in-process embedding service for the memory system (`--serve` hosts it on the second card; docs/EMBED.md)
+strata-embed = { path = "../strata-embed" }
+# alloc-only, like strata-embed: serde_json std turns on memchr's runtime-dispatched AVX2 code (Westmere rule)
+serde_json = { version = "1", default-features = false, features = ["alloc"] }

@@ -904,6 +904,14 @@ impl<'a> AnyEngine<'a> {
     /// Feed `tokens` without logits. H2 uses A4 chunks when supported, or the E066
     /// windows of up to `WM_PREFILL_T` (default 8) rows, bitwise equal to per-token advances.
     /// `next`: the token after `tokens` (the MTP drafter, E078, fills its cache from every prefill row).
+    /// C8c: `prefill` reporting progress: `cb(rows fed so far)` between chunks, `false` stops early. Returns the
+    /// rows fed (all of `tokens` unless stopped).
+    pub fn prefill_progress(&self, st: &mut AnyState, tokens: &[u32], next: u32, cb: &mut dyn FnMut(usize) -> bool) -> R<usize> {
+        match (self, &mut *st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) if en.chunked_prefill_on() => en.prefill_chunks_cb(s, tokens, next, cb),
+            _ => self.prefill(st, tokens, next).map(|_| tokens.len()),
+        }
+    }
     pub fn prefill(&self, st: &mut AnyState, tokens: &[u32], next: u32) -> R<()> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) if en.chunked_prefill_on() => en.prefill_chunks(s, tokens, next),
