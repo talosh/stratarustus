@@ -1,0 +1,77 @@
+{
+ "max_context": 98304,
+ "checks": [
+  {
+   "check": "three needles",
+   "ok": true,
+   "expected": [
+    52445,
+    29772,
+    61750
+   ],
+   "answer": "52445, 29772, 61750",
+   "wall_s": 55.1,
+   "prompt": 95316,
+   "out": 20,
+   "cached": 0,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 95316,
+    "prompt_ms": 54709.5,
+    "prompt_per_token_ms": 0.574,
+    "prompt_per_second": 1742.2,
+    "predicted_n": 20,
+    "predicted_ms": 200.6,
+    "predicted_per_token_ms": 10.03,
+    "predicted_per_second": 99.7,
+    "draft_n": 22,
+    "draft_n_accepted": 11
+   }
+  },
+  {
+   "check": "second turn resumes",
+   "ok": true,
+   "answer": "29772",
+   "wall_s": 0.3,
+   "prompt": 95354,
+   "out": 6,
+   "cached": 95335,
+   "timings": {
+    "cache_n": 95335,
+    "prompt_n": 19,
+    "prompt_ms": 231.4,
+    "prompt_per_token_ms": 12.179,
+    "prompt_per_second": 82.1,
+    "predicted_n": 6,
+    "predicted_ms": 44.5,
+    "predicted_per_token_ms": 7.417,
+    "predicted_per_second": 134.8,
+    "draft_n": 6,
+    "draft_n_accepted": 3
+   }
+  },
+  {
+   "check": "sampled long answer past the full prompt",
+   "ok": true,
+   "finish": "stop",
+   "head": "```python\nfrom __future__ import annotations\n\nfrom collections import OrderedDic",
+   "wall_s": 8.0,
+   "prompt": 95386,
+   "out": 1067,
+   "cached": 95359,
+   "timings": {
+    "cache_n": 95359,
+    "prompt_n": 27,
+    "prompt_ms": 270.2,
+    "prompt_per_token_ms": 10.007,
+    "prompt_per_second": 99.9,
+    "predicted_n": 1067,
+    "predicted_ms": 7696.8,
+    "predicted_per_token_ms": 7.213,
+    "predicted_per_second": 138.6,
+    "draft_n": 981,
+    "draft_n_accepted": 707
+   }
+  }
+ ]
+}
