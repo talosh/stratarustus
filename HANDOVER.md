@@ -83,6 +83,14 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - `WM_Q8_PLANES=1`: E035 / E038. `WM_PROMPT_SKIP_HEAD=0`, `WM_GR_PLANES=0`, `WM_GDN_PACK=0`, `WM_ATTN_PACK=0`, `WM_GPU_ARGMAX=0`: revert E047 / E048 / E049 / E052 / E050 (default on since E053; packing needs `WM_Q8_PLANES=1`). `WM_AR_DIRECT=1`: E051 direct slot writes (rejected, slower). `WM_Q6_PAD=0`: disable E041 padded experts (H2; default on since E044). `WM_ROUTE_BLOCK=1` / `WM_MERGE_ROUTER=0`: pre-E044 routing kernel / separate shared-expert gate. `WM_AR_MAPPED=0`: copy-based exchange instead of the default mapped one (E040). `WM_GRAPH=1`: replay each H2 token as one two-card CUDA graph (E043; taps off). `WM_LEGACY_STREAM=1`: wrappers on the legacy default stream (pre-E043).
 - Current best decode: `WM_Q8_PLANES=1 WM_GRAPH=1 strata-wm generate --gpus 0,1 --tp ...` ≈ 76.0 emitted t/s (13.16 ms/token, E053). Paired A/B harness: `bench/m5/ab.py`.
 
+## Embeddings (strata-embed, branch `embed`)
+
+- A standalone Cargo workspace like `crates/strata-api`, so `serde_json` stays alloc-only. Build: `WM_CUDA_ARCH=sm_61,sm_75 cargo build --offline --release --manifest-path crates/strata-embed/Cargo.toml --target-dir target/embed`; then `tools/check_isa.sh target/embed/release/strata-embed`.
+- `strata-embed check --gpu 1` checks accuracy against the CPU reference; `bench` gives speed and VRAM; `serve --config crates/strata-embed/strata-embed.toml` runs the service. Test on a spare port (`--listen 127.0.0.1:18095`) while `:8095` belongs to `llama-embed.service`.
+- The process narrows `CUDA_VISIBLE_DEVICES` to `[device] gpu` itself, so inside the process the card is device 0. Messages and `/health` give the physical index.
+- The binary links `libcudart.so.12` dynamically (like `strata-wm`), so the unit sets `LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64`.
+- The kernels must keep 0-byte stack frames (check with `nvcc -Xptxas -v`): the context sets the stack limit to 0 (EM2).
+
 ## Gotchas
 
 - `train-driver.service` keeps an old in-memory copy of `trainctl` until restarted. That copy once revived a removed LLM unit (2026-12-09). Not ours to edit, but it explains odd :8080 owners.

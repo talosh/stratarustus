@@ -1,0 +1,32 @@
+# strata-embed configuration (every key optional; these are the defaults). See docs/EMBED.md.
+# Load with: strata-embed serve --config strata-embed.toml   (or STRATA_EMBED_CONFIG=...)
+
+# false: `serve` exits at once, so the unit can stay installed and enabled while the feature is off.
+enabled = true
+
+[server]
+listen = "127.0.0.1:8095"          # llama-chat's [servers.embed] url = "http://127.0.0.1:8095/v1"
+model_alias = ""                   # "" = the GGUF's general.name (bge-small-en-v1.5)
+api_key_env = ""                   # name of an env var holding a key; "" = no auth (loopback only)
+max_inputs = 512                   # inputs per request
+max_body_bytes = 16777216
+
+[model]
+path = "/home/agent/ext/embed-models/bge-small-en-v1.5-q8_0.gguf"
+pooling = "auto"                   # auto (from the GGUF), cls, mean
+normalize = true                   # L2-normalise (as llama.cpp's /v1/embeddings does)
+truncate = true                    # cut inputs over max_tokens; false = 400 error
+max_tokens = 0                     # per input incl. [CLS]/[SEP]; 0 = model context (512)
+
+[device]
+backend = "cuda"                   # cuda or cpu
+gpu = 1                            # physical card; the process sees only this one
+act = "x2"                         # x2 (two int8 planes, ~exact), int8 (fastest, 1-cos ~1.6e-4), f32 (reference)
+weights = "q8"                     # q8 (as stored) or q4 (4-bit at load: -10 MiB, 1-cos ~2e-2; opt-in)
+residency = "on-demand"            # on-demand: load on first request, release after idle; resident: keep
+idle_release_secs = 60             # release the CUDA context (all VRAM) after this long without requests
+max_batch_tokens = 1024            # rows per device pass; scratch is sized for this (~4 KiB per row)
+max_batch_seqs = 64
+min_free_mib = 384                 # load only if this much stays free on the card; else CPU fallback
+cpu_fallback = true
+cpu_threads = 2

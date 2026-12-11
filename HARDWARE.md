@@ -85,3 +85,11 @@ Interpretation (to confirm with a per-cache-line test after M0.5):
   - FP32 and DP4A throughput;
   - kernel launch and CUDA graph launch overhead;
   - sustained clocks, temperature and power over 10 minutes.
+
+## RTX 6000 host (jocelyn), CUDA context cost
+
+| Fact | Value | Source |
+|---|---|---|
+| CUDA 12.9 context on a Quadro RTX 6000 (72 SMs), heap and printf limits 0 | stack limit 0 / 16 / 256 / 512 / 1024 B → 98 / 100 / 116 / 134 / 170 MiB (default 1 KiB = 168 MiB) | EM2 probe (`cudaMemGetInfo` after one kernel) |
+| Context create / destroy | first in a process 0.36 s, then 0.20 s; `cudaDeviceReset` 0.08 s | EM5 probe |
+
