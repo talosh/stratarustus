@@ -1,4 +1,11 @@
-# STATUS — 2026-12-10
+# STATUS — 2026-12-11
+
+## Prefill campaign (A4, night of 2026-12-10/11)
+
+- **Prompt reading.** 2K with MTP went from 387 to **922 t/s** (upstream 542), 8K from 451 to **910 t/s** (upstream 768), and 32K is at **880 t/s** (upstream 967). All default changes are bitwise or within the established int8 accuracy (KL vs exact Q6 past 2K: 8.0e-3, top-1 100% on probes). Report: [docs/PREFILL_OPTIMISATION.md](docs/PREFILL_OPTIMISATION.md); tables in BENCHMARKS.md.
+- **New opt-in: `WM_KV=f16` (E109).** Half-size KV: 32K reaches 947 t/s, a 64K prompt fits (910 t/s; upstream 978), and MTP fits to 32K. It is lossy: KL +2.8e-3 in exact mode, invisible under int8 activations. Owner decision: whether this becomes the long-context default.
+- **Open.** Context past ~64K needs a host KV tier (upstream reaches 252K). The drafter still stops at 2K. `WM_PLE_PRELOAD` default (cold fresh-text decode −5% without it) is an owner decision.
+
 
 ## Q6 MVP handover
 

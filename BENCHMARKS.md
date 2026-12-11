@@ -189,6 +189,22 @@ TTFT fell 48.5% by median, with all four pairs faster and all eight ID streams
 identical. Paired TTFT changes and sample timing ranges are in the
 [summary](bench/runs/a4-q6-ctx2016-20261210/summary.json).
 
+## Rust Q6 prefill after the A4 campaign, 2026-12-11
+
+Two P5000s, H2 tensor parallel, `strata-wm generate` with warm pages. The values are prompt t/s as the engine reports it, the mean of two runs. Settings: `WM_Q8_PLANES=1 WM_GRAPH=1`; MTP on where marked. Fixtures are `bench/ctx/mix-*.tokens`, which are local and not committed (their source text is not cleared for this public repo); the 2K prompt is the A4-4 prompt. Detail, history and profile: [docs/PREFILL_OPTIMISATION.md](docs/PREFILL_OPTIMISATION.md); each step is in EXPERIMENTS.md (A4-7 … A4-30).
+
+| Prompt | Default (f32 KV) | `WM_KV=f16` (opt-in, lossy) | Upstream B2 (nearest length) |
+|---:|---:|---:|---:|
+| 512, MTP | 756 | 754 | 374 |
+| 2,000, MTP | 922 | 929 | 542 |
+| 8,192, MTP | 910 | 939 | 768 |
+| 16,384 | 915 | 966 (937 with MTP) | — |
+| 32,768 | 880 | 947 | 967 |
+| 65,536 | OOM | 910 | 978 |
+| 128K | OOM | OOM | 919 |
+
+On the A4-6 baseline (2026-12-10): 2K with MTP 387 → 922 t/s; 8K 451 → 910 t/s.
+
 ## Planned (after M0.5)
 
 - Section-20 suite on Q6, Q8 and Ultra:
