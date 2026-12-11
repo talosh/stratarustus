@@ -328,16 +328,28 @@ __device__ __forceinline__ float wmax(float v) {
     return v;
 }
 // grid (HC groups, t rows): n = h * rstd * gamma per 2048-group -> int8 per 32 (xq [t][H], xd [t][NB_H]), rstd [t][HC]
-__global__ void __launch_bounds__(256) gr_norm_rows_k(const float* __restrict__ h, const float* __restrict__ nw, float* __restrict__ rstd, float eps,
-                                                      int8_t* __restrict__ xqg, float* __restrict__ xdg) {
+// E112: with `o` set, the previous sub-layer's inject h += o * inj (hc_inject_rows_k) is applied first and written
+// back (same per-element FMA: bitwise), saving a pass over h
+__global__ void __launch_bounds__(256) gr_norm_rows_k(float* __restrict__ h, const float* __restrict__ nw, float* __restrict__ rstd, float eps,
+                                                      int8_t* __restrict__ xqg, float* __restrict__ xdg, const float* __restrict__ o = nullptr,
+                                                      const float* __restrict__ inj = nullptr) {
     constexpr int NB_G = D / 32;
     __shared__ float ssw[8];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = blockIdx.x, t = blockIdx.y;
     const int off = g * D + tid * 8;
     const float4 nw0 = __ldg((const float4*) (nw + off)), nw1 = __ldg((const float4*) (nw + off + 4));
     float n[8];
-    const float4 a = __ldg((const float4*) (h + (size_t) t * H + off)), b = __ldg((const float4*) (h + (size_t) t * H + off + 4));
+    const float4 a = *(const float4*) (h + (size_t) t * H + off), b = *(const float4*) (h + (size_t) t * H + off + 4);
     n[0] = a.x; n[1] = a.y; n[2] = a.z; n[3] = a.w; n[4] = b.x; n[5] = b.y; n[6] = b.z; n[7] = b.w;
+    if (o != nullptr) {
+        const float iv = inj[t * 4 + g];
+        const float4 oa = __ldg((const float4*) (o + (size_t) t * D + tid * 8)), ob = __ldg((const float4*) (o + (size_t) t * D + tid * 8 + 4));
+        const float ov[8] = {oa.x, oa.y, oa.z, oa.w, ob.x, ob.y, ob.z, ob.w};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) n[j] += ov[j] * iv;
+        *(float4*) (h + (size_t) t * H + off) = make_float4(n[0], n[1], n[2], n[3]);
+        *(float4*) (h + (size_t) t * H + off + 4) = make_float4(n[4], n[5], n[6], n[7]);
+    }
     float ss = 0.f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) ss += n[j] * n[j];
@@ -723,16 +735,20 @@ int wm_gated_add_rows(float* y, const float* x, const float* lg, int rr, int ne,
 }
 // A4 GatedResidual over t rows. Scratch: xq [t][H] int8, xd [t][NB_H], rstd [t][4], pre [t][256], tq [t][256],
 // td [t][8], gl [t][H]. Outputs x [t][D] and inj [t][4]. wd / wu in the planes layout, wi native Q8_0.
-int wm_gr_chunk(const float* h, const float* nw, const uint8_t* wd, const uint8_t* wu, const uint8_t* wi, int8_t* xq, float* xd, float* rstd,
-                float* pre, int8_t* tq, float* td, float* gl, float* x, float* inj, int t, float eps, void* s) {
+int wm_gr_chunk_inj(float* h, const float* o, const float* nw, const uint8_t* wd, const uint8_t* wu, const uint8_t* wi, int8_t* xq, float* xd,
+                    float* rstd, float* pre, int8_t* tq, float* td, float* gl, float* x, float* inj, int t, float eps, void* s) {
     cudaStream_t st = (cudaStream_t) s;
-    gr_norm_rows_k<<<dim3(HC, t), 256, 0, st>>>(h, nw, rstd, eps, xq, xd);
+    gr_norm_rows_k<<<dim3(HC, t), 256, 0, st>>>(h, nw, rstd, eps, xq, xd, o, inj);
     mmq_q8p_k<false><<<dim3(R / MB, (t + NBT - 1) / NBT), 256, 0, st>>>(wd, nullptr, xq, xd, pre, R, H, t);
     if (wi != nullptr) gr_inj_rows_k<<<t, 128, 0, st>>>(wi, xq, xd, inj);
     gr_mid_rows_k<<<t, 256, 0, st>>>(pre, tq, td);
     mmq_q8p_k<false><<<dim3(H / MB, (t + NBT - 1) / NBT), 256, 0, st>>>(wu, nullptr, tq, td, gl, H, R, t);
     gr_comb_rows_k<<<dim3(D / 256, t), 256, 0, st>>>(gl, h, rstd, nw, x);
     return (int) cudaGetLastError();
+}
+int wm_gr_chunk(const float* h, const float* nw, const uint8_t* wd, const uint8_t* wu, const uint8_t* wi, int8_t* xq, float* xd, float* rstd,
+                float* pre, int8_t* tq, float* td, float* gl, float* x, float* inj, int t, float eps, void* s) {
+    return wm_gr_chunk_inj((float*) h, nullptr, nw, wd, wu, wi, xq, xd, rstd, pre, tq, td, gl, x, inj, t, eps, s);
 }
 // E092: DP4A grouped experts (WM_MOE_DP4A=0 reverts to the f32 kernels). Pair tiles of 8 (16 when the chunk averages
 // >= 12 pairs per expert). gate_up quantises x [t][dim]; down quantises a [t * 8][ff].

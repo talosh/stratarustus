@@ -2016,6 +2016,10 @@ mod sys_gr {
             h: *const f32, nw: *const f32, wd: *const u8, wu: *const u8, wi: *const u8, xq: *mut i8, xd: *mut f32, rstd: *mut f32, pre: *mut f32, tq: *mut i8, td: *mut f32,
             gl: *mut f32, x: *mut f32, inj: *mut f32, t: c_int, eps: f32, s: *mut c_void,
         ) -> c_int;
+        pub fn wm_gr_chunk_inj(
+            h: *mut f32, o: *const f32, nw: *const f32, wd: *const u8, wu: *const u8, wi: *const u8, xq: *mut i8, xd: *mut f32, rstd: *mut f32, pre: *mut f32, tq: *mut i8,
+            td: *mut f32, gl: *mut f32, x: *mut f32, inj: *mut f32, t: c_int, eps: f32, s: *mut c_void,
+        ) -> c_int;
     }
 }
 /// A4 scratch for `gr_chunk` (t rows).
@@ -2049,6 +2053,20 @@ pub fn gr_chunk(h: &DeviceBuffer<f32>, norm_w: &DeviceBuffer<f32>, w_down: &Devi
     ck(unsafe {
         sys_gr::wm_gr_chunk(
             h.as_ptr(), norm_w.as_ptr(), w_down.as_ptr(), w_up.as_ptr(), w_inj.map_or(std::ptr::null(), |w| w.as_ptr()), s.xq.as_mut_ptr(), s.xd.as_mut_ptr(),
+            s.rstd.as_mut_ptr(), s.pre.as_mut_ptr(), s.tq.as_mut_ptr(), s.td.as_mut_ptr(), s.gl.as_mut_ptr(), x.as_mut_ptr(), inj.as_mut_ptr(), t as c_int, eps, cur_stream(),
+        )
+    })
+}
+
+/// E112: `hc_inject_rows(h, o, inj)` then `gr_chunk(h, ..)` in one pass over h (bitwise the two calls). `inj` holds
+/// the previous sub-layer's inject weights on entry and this GatedResidual's on return.
+#[allow(clippy::too_many_arguments)]
+pub fn gr_chunk_inj(h: &mut DeviceBuffer<f32>, o: &DeviceBuffer<f32>, norm_w: &DeviceBuffer<f32>, w_down: &DeviceBuffer<u8>, w_up: &DeviceBuffer<u8>, w_inj: Option<&DeviceBuffer<u8>>, s: &mut GrChunk, x: &mut DeviceBuffer<f32>, inj: &mut DeviceBuffer<f32>, t: usize, eps: f32) -> Result<()> {
+    assert!(t >= 1 && s.xq.len() >= t * 8192 && h.len() >= t * 8192 && o.len() >= t * 2048 && x.len() >= t * 2048 && inj.len() >= t * 4);
+    assert!(w_down.len() == 256 * 8192 / 32 * 34 && w_up.len() == 8192 * 256 / 32 * 34);
+    ck(unsafe {
+        sys_gr::wm_gr_chunk_inj(
+            h.as_mut_ptr(), o.as_ptr(), norm_w.as_ptr(), w_down.as_ptr(), w_up.as_ptr(), w_inj.map_or(std::ptr::null(), |w| w.as_ptr()), s.xq.as_mut_ptr(), s.xd.as_mut_ptr(),
             s.rstd.as_mut_ptr(), s.pre.as_mut_ptr(), s.tq.as_mut_ptr(), s.td.as_mut_ptr(), s.gl.as_mut_ptr(), x.as_mut_ptr(), inj.as_mut_ptr(), t as c_int, eps, cur_stream(),
         )
     })

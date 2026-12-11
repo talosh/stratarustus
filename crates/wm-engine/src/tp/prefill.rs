@@ -244,8 +244,7 @@ impl<'a> TpEngine<'a> {
             for c in 0..2 {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc) = (&pair[c], &mut p.sc[c]);
-                cu::hc_inject_rows(&mut sc.h, &sc.o, &p.inj[c], t).map_err(e)?;
-                gr_chunk(&l.ffn_hc, sc, &mut p.gr[c], &mut p.inj[c], t)?;
+                gr_chunk_inj(&l.ffn_hc, sc, &mut p.gr[c], &mut p.inj[c], t, false)?;
                 moe_chunk(l, sc, &mut p.offs[c], &mut p.perm[c], t, k, ne)?;
             }
             {
@@ -368,8 +367,7 @@ impl<'a> TpEngine<'a> {
                     cu::set_device(self.devs[c]).map_err(e)?;
                     let l = &self.layers[li][c];
                     let (s, ij, g) = if h == 0 { (&mut sc[c], &mut inj[c], &mut gr[c]) } else { (&mut hf.sc[c], &mut hf.inj[c], &mut hf.gr[c]) };
-                    cu::hc_inject_rows(&mut s.h, &s.o, ij, n).map_err(e)?;
-                    gr_chunk(&l.ffn_hc, s, g, ij, n)?;
+                    gr_chunk_inj(&l.ffn_hc, s, g, ij, n, false)?;
                     moe_chunk(l, s, &mut offs[c], &mut perm[c], n, k, ne)?;
                 }
                 let (a, b) = if h == 0 { sc.split_at(1) } else { hf.sc.split_at(1) };
@@ -549,6 +547,18 @@ fn gemm_any(m: &DevMat, x: &DeviceBuffer<f32>, qx: &mut Qx, y: &mut DeviceBuffer
 }
 
 /// GatedResidual over the chunk: GEMM form (planes weights; `WM_PREFILL_GR=rows` reverts to sub-batches of 8).
+/// E112: inject the sub-layer output (`sc.o`, or `sc.y` when `from_y`) into h, then the GatedResidual, fused into one
+/// pass over h on the planes path (`WM_GR_FUSE=0`: the two calls).
+fn gr_chunk_inj(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffer<f32>, t: usize, from_y: bool) -> R<()> {
+    static FUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fuse = *FUSE.get_or_init(|| std::env::var("WM_GR_FUSE").as_deref() != Ok("0"));
+    if !fuse || !g.planes || std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows") {
+        cu::hc_inject_rows(&mut sc.h, if from_y { &sc.y } else { &sc.o }, inj, t).map_err(e)?;
+        return gr_chunk(g, sc, s, inj, t);
+    }
+    let o = if from_y { &sc.y } else { &sc.o };
+    cu::gr_chunk_inj(&mut sc.h, o, &g.norm, &g.down, &g.up, g.inject.as_ref(), s, &mut sc.x, inj, t, EPS).map_err(e)
+}
 fn gr_chunk(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffer<f32>, t: usize) -> R<()> {
     if !g.planes || std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows") {
         return gr_rows(g, sc, inj, t);
