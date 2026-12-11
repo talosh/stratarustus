@@ -637,6 +637,33 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     }
     let t0 = Instant::now();
     let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
+    // E103: WM_PLE_PRELOAD=1 reads the PLE n-gram table (21.8 GB) once in the background, so its hashed rows are in
+    // the page cache before prompts and decode touch them (cold rows: ~2 ms per prompt token, ~5% of decode)
+    if std::env::var("WM_PLE_PRELOAD").as_deref() == Ok("1") {
+        for g in &ggufs {
+            if let Some(ti) = g.tensor("per_layer_token_embd.weight") {
+                let (path, off, len) = (g.path.clone(), g.data_offset + ti.offset, ti.size);
+                std::thread::spawn(move || {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let t = Instant::now();
+                    let Ok(mut f) = std::fs::File::open(&path) else { return };
+                    if f.seek(SeekFrom::Start(off)).is_err() {
+                        return;
+                    }
+                    let mut buf = vec![0u8; 8 << 20];
+                    let mut left = len;
+                    while left > 0 {
+                        let n = buf.len().min(left as usize);
+                        if f.read_exact(&mut buf[..n]).is_err() {
+                            return;
+                        }
+                        left -= n as u64;
+                    }
+                    eprintln!("[strata-wm] PLE table preloaded: {:.1} GB in {:.0} s", len as f64 / 1e9, t.elapsed().as_secs_f64());
+                });
+            }
+        }
+    }
     let pl = wm_engine::Placement { split: vec![(gpus[0], 0), (gpus[1], 21)], resident_experts: true };
     let mut en = AnyEngine::load(&ggufs, pl, Some([gpus[0], gpus[1]]))?;
     en.set_taps(false);
