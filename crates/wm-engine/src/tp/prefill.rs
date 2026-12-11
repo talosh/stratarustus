@@ -15,6 +15,15 @@ use super::*;
 /// A3 / E093: rows per QSA call in the chunked prefill (the many-row attention kernels start at 32)
 const QSA_ROWS: usize = 64;
 
+/// C2: one card's whole-layer KV staging for a prompt over paged KV: rows [0, upto) of attention layer `layer`
+/// in identity layout (the resident kernels run on it unchanged); new rows go back to the host copy.
+pub(crate) struct KvStage {
+    k: DeviceBuffer<f32>,
+    v: DeviceBuffer<f32>,
+    layer: usize,
+    upto: usize,
+}
+
 pub(crate) struct PfState {
     cap: usize,
     sc: Vec<PrefillScratch>,
@@ -163,6 +172,7 @@ impl<'a> TpEngine<'a> {
         if tokens.len() > st.cap.saturating_sub(st.pos) {
             return Err(format!("context limit {}", st.cap));
         }
+        self.kv_stage_begin(st, st.pos + tokens.len())?;
         let cap = self.plan_chunk(st).min(tokens.len());
         cu::mem_log("before prefill scratch", &self.devs);
         // E101: pipelined chunks hold two halves of cap / 2 rows
@@ -194,6 +204,7 @@ impl<'a> TpEngine<'a> {
             }
             Ok(())
         })?;
+        self.kv_stage_end(st)?;
         // E097: the chunk scratch is released after the prompt (decode's verify-window state allocates next;
         // `WM_PF_KEEP=1` keeps it for the next request)
         if std::env::var("WM_PF_KEEP").as_deref() != Ok("1") {
@@ -236,7 +247,7 @@ impl<'a> TpEngine<'a> {
                     }
                 }
                 gr_chunk(&l.attn_hc, sc, &mut p.gr[c], &mut p.inj[c], t)?;
-                self.mixer_chunk(l, ls, sc, p.qsa[c].as_mut(), p.dense[c].as_mut(), t)?;
+                self.mixer_chunk(l, ls, sc, p.qsa[c].as_mut(), p.dense[c].as_mut(), t, st.kv_stage.get_mut(c), li, pos0)?;
             }
             {
                 let (a, b) = p.sc.split_at_mut(1);
@@ -358,7 +369,7 @@ impl<'a> TpEngine<'a> {
                     } else {
                         gr_chunk(&l.attn_hc, s, g, ij, n)?;
                     }
-                    self.mixer_chunk(l, ls, s, qsa[c].as_mut(), dense[c].as_mut(), n)?;
+                    self.mixer_chunk(l, ls, s, qsa[c].as_mut(), dense[c].as_mut(), n, st.kv_stage.get_mut(c), li, pos0 + rows[h].0)?;
                 }
                 let (a, b) = if h == 0 { sc.split_at(1) } else { hf.sc.split_at(1) };
                 hf.x.start(h, &a[0].o, &b[0].o, n * D).map_err(e)?;
@@ -446,7 +457,107 @@ impl<'a> TpEngine<'a> {
         (0..t).map(|j| (pos0 + j) as i32).collect()
     }
 
-    fn mixer_chunk(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut PrefillScratch, mut qsa: Option<&mut cu::QsaScratch>, mut dense: Option<&mut cu::QsaScratch>, t: usize) -> R<()> {
+    /// C2: `mixer_chunk_inner` with a paged attention layer's KV staged whole: history rows [0, p0) from the host copy
+    /// (unless this card's stage already holds the layer), the kernels on the stage as if resident, rows [p0, p0 + t)
+    /// back to the host copy.
+    #[allow(clippy::too_many_arguments)]
+    fn mixer_chunk(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut PrefillScratch, qsa: Option<&mut cu::QsaScratch>, dense: Option<&mut cu::QsaScratch>, t: usize, ks: Option<&mut KvStage>, li: usize, p0: usize) -> R<()> {
+        let (ks, ast) = match (ks, &mut ls.mix) {
+            (Some(ks), MixState::Attn(a)) if a.paged.is_some() => (ks, a),
+            _ => return self.mixer_chunk_inner(l, ls, sc, qsa, dense, t),
+        };
+        let (kr, vr) = ast.row_bytes();
+        let pg = ast.paged.take().unwrap();
+        if ks.layer != li {
+            ks.layer = li;
+            ks.upto = 0;
+        }
+        if ks.upto < p0 {
+            pg.copy_rows(ks.k.as_mut_ptr() as *mut _, ks.upto, p0, kr, true, false).map_err(e)?;
+            pg.copy_rows(ks.v.as_mut_ptr() as *mut _, ks.upto, p0, vr, false, false).map_err(e)?;
+        }
+        std::mem::swap(&mut ast.k, &mut ks.k);
+        std::mem::swap(&mut ast.v, &mut ks.v);
+        let r = self.mixer_chunk_inner(l, ls, sc, qsa, dense, t);
+        let MixState::Attn(ast) = &mut ls.mix else { unreachable!() };
+        std::mem::swap(&mut ast.k, &mut ks.k);
+        std::mem::swap(&mut ast.v, &mut ks.v);
+        pg.copy_rows(ks.k.as_mut_ptr() as *mut _, p0, p0 + t, kr, true, true).map_err(e)?;
+        pg.copy_rows(ks.v.as_mut_ptr() as *mut _, p0, p0 + t, vr, false, true).map_err(e)?;
+        ks.upto = p0 + t;
+        ast.paged = Some(pg);
+        r
+    }
+
+    /// C2: before a prompt over paged KV: host segments to `end`, the decode pools released (their memory goes to one
+    /// whole-layer stage per card), captured graphs dropped (they hold pool pointers).
+    fn kv_stage_begin(&self, st: &mut TpState, end: usize) -> R<()> {
+        if !Self::kv_paged(st) {
+            return Ok(());
+        }
+        self.kv_grow(st, end)?;
+        let end = end.div_ceil(4) * 4;
+        st.graph = None;
+        st.graph_nohead = None;
+        if let Some(w) = st.win.as_mut() {
+            w.drop_graphs();
+        }
+        let mut rb = (0, 0);
+        for pair in st.layers.iter_mut() {
+            for (c, ls) in pair.iter_mut().enumerate() {
+                if let MixState::Attn(a) = &mut ls.mix {
+                    cu::set_device(self.devs[c]).map_err(e)?;
+                    a.pool_release().map_err(e)?;
+                    rb = a.row_bytes();
+                }
+            }
+        }
+        st.kv_stage.clear();
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            let _m = cu::mem::scope(cu::mem::Tag::KvStage);
+            st.kv_stage.push(KvStage { k: DeviceBuffer::new(end * rb.0 / 4).map_err(e)?, v: DeviceBuffer::new(end * rb.1 / 4).map_err(e)?, layer: usize::MAX, upto: 0 });
+        }
+        Ok(())
+    }
+
+    /// C2: after the prompt: the stages freed, each layer's pool back with its fixed rows (positions < 2048) and the
+    /// most recent pages (as many as the dynamic slots hold) loaded from the host copy, the residency map rebuilt.
+    fn kv_stage_end(&self, st: &mut TpState) -> R<()> {
+        if st.kv_stage.is_empty() {
+            return Ok(());
+        }
+        st.kv_stage.clear();
+        let end = st.pos;
+        for pair in st.layers.iter_mut() {
+            for (c, ls) in pair.iter_mut().enumerate() {
+                if let MixState::Attn(a) = &mut ls.mix {
+                    cu::set_device(self.devs[c]).map_err(e)?;
+                    a.pool_alloc().map_err(e)?;
+                    let (kr, vr) = a.row_bytes();
+                    let (kp, vp) = (a.k.as_mut_ptr() as *mut u8, a.v.as_mut_ptr() as *mut u8);
+                    let pg = a.paged.as_ref().unwrap();
+                    pg.reset().map_err(e)?;
+                    let fixed_end = end.min(cu::ATTN_MAX_CTX);
+                    pg.copy_rows(kp as *mut _, 0, fixed_end, kr, true, false).map_err(e)?;
+                    pg.copy_rows(vp as *mut _, 0, fixed_end, vr, false, false).map_err(e)?;
+                    let nb = end.div_ceil(4);
+                    if nb > cu::KV_FIXED {
+                        let n = (nb - cu::KV_FIXED).min(pg.n_slots - cu::KV_FIXED);
+                        let b0 = nb - n;
+                        // pool row of position p (page b0..): (KV_FIXED + (p / 4 - b0)) * 4 + p % 4 = p + 4 (KV_FIXED - b0)
+                        let shift = |base: *mut u8, row: usize| base.wrapping_add(4 * cu::KV_FIXED * row).wrapping_sub(4 * b0 * row);
+                        pg.copy_rows(shift(kp, kr) as *mut _, 4 * b0, end, kr, true, false).map_err(e)?;
+                        pg.copy_rows(shift(vp, vr) as *mut _, 4 * b0, end, vr, false, false).map_err(e)?;
+                        pg.warm(b0, n).map_err(e)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mixer_chunk_inner(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut PrefillScratch, mut qsa: Option<&mut cu::QsaScratch>, mut dense: Option<&mut cu::QsaScratch>, t: usize) -> R<()> {
         let (mut big, mut core) = sc.work.split_at_mut(sc.cap * H);
         match (&l.mixer, &mut ls.mix) {
             (Mixer::GdnPacked { proj, rows, w, out }, MixState::Gdn(gs)) => {

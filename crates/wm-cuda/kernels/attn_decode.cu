@@ -53,7 +53,8 @@ template <typename KT = float, typename VT = KT>
 __global__ void __launch_bounds__(256) attn_prep_k(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin,
                                                    const float* __restrict__ qn, const float* __restrict__ kn, float* __restrict__ q,
                                                    KT* __restrict__ kc, VT* __restrict__ vc, const int* __restrict__ posp, int rope_dims, float base, float eps,
-                                                   int NH, int NKV, int in_stride = 0) {
+                                                   int NH, int NKV, int in_stride = 0, const int* __restrict__ pt = nullptr,
+                                                   void* const* __restrict__ hk = nullptr, void* const* __restrict__ hv = nullptr) {
     // E070: blockIdx.y = window row (inputs at row * in_stride, q scratch at row * NH * HD, pos at posp[row])
     const int row = blockIdx.y;
     qg += (size_t) row * in_stride;
@@ -80,8 +81,22 @@ __global__ void __launch_bounds__(256) attn_prep_k(const float* __restrict__ qg,
     if (isq) {
         q[h * HD + d] = y;
     } else {
-        kvst(kc + ((size_t) pos * NKV + kh) * HD + d, y);
-        kvst(vc + ((size_t) pos * NKV + kh) * HD + d, vin[kh * HD + d]);
+        // C2: paged KV writes the host copy always and the pool slot only when the page is resident
+        long long row = pos;
+        if (pt) {
+            const int sl = pt[pos >> 2];
+            row = sl >= 0 ? (long long) sl * 4 + (pos & 3) : -1;
+        }
+        const float vv = vin[kh * HD + d];
+        if (row >= 0) {
+            kvst(kc + ((size_t) row * NKV + kh) * HD + d, y);
+            kvst(vc + ((size_t) row * NKV + kh) * HD + d, vv);
+        }
+        if (hk) {
+            constexpr int SEGB = 14, SEGM = (1 << SEGB) - 1;
+            kvst((KT*) hk[pos >> SEGB] + ((size_t) (pos & SEGM) * NKV + kh) * HD + d, y);
+            kvst((VT*) hv[pos >> SEGB] + ((size_t) (pos & SEGM) * NKV + kh) * HD + d, vv);
+        }
     }
 }
 
@@ -356,12 +371,12 @@ extern "C" int wm_attn_kv16() { return kv16(); }
 // sel [t][2051] (-1 padded); scs [t][nh][2052] and part [t][nh][9][258] scratch; requires nh == 8 * nkv.
 extern "C" int wm_attn_sel_rows(const float* qg, const float* k, const float* v, const float* q_norm, const float* k_norm, float* q, float* kc,
                                 float* vc, const int* sel, float* scs, float* part, float* o, const int* pos, int rope_dims, float base, float eps,
-                                int nh, int nkv, int t, int in_stride, int o_stride, int prep, int dense_skip, void* stream) {
+                                int nh, int nkv, int t, int in_stride, int o_stride, int prep, int dense_skip, void* stream, const int* pt, void* const* hk, void* const* hv) {
     if (nh != 8 * nkv || t < 1) return 1;
     const bool dense = sel == nullptr;  // E095: implicit list 0..pos for rows <= MAXCTX (many-row kernels only)
     if (dense) dense_skip = -1;
     cudaStream_t s = (cudaStream_t) stream;
-    if (prep) { if (kv16() == 1) attn_prep_k<__half, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, (__half*) kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride); else if (kv16() == 2) attn_prep_k<float, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride); else attn_prep_k<float, float><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride); }
+    if (prep) { if (kv16() == 1) attn_prep_k<__half, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, (__half*) kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride, pt, hk, hv); else if (kv16() == 2) attn_prep_k<float, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride, pt, hk, hv); else attn_prep_k<float, float><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride, pt, hk, hv); }
     static int s64 = -1;
     if (s64 < 0) {
         const char* e = getenv("WM_ATTN_PV8");
@@ -397,11 +412,11 @@ static bool g_score8 = false;
 // qg [nh][512] = W_q x (q | gate per head), k, v [nkv][256]; q_norm, k_norm [256]; q [nh][256] scratch;
 // kc, vc [max_ctx][nkv][256] (written at pos); o [nh][256].
 extern "C" int wm_attn_decode(const float* qg, const float* k, const float* v, const float* q_norm, const float* k_norm, float* q, float* kc,
-                              float* vc, float* o, const int* pos, int rope_dims, float base, float eps, int nh, int nkv, void* stream) {
+                              float* vc, float* o, const int* pos, int rope_dims, float base, float eps, int nh, int nkv, void* stream, const int* pt, void* const* hk, void* const* hv) {
     // pos lives in device memory (graph replay at any position); the caller checks pos < MAXCTX
     if (nh % nkv) return 1;
     cudaStream_t s = (cudaStream_t) stream;
-    if (kv16() == 1) attn_prep_k<__half, __half><<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, (__half*) kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv); else if (kv16() == 2) attn_prep_k<float, __half><<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv); else attn_prep_k<float, float><<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv);
+    if (kv16() == 1) attn_prep_k<__half, __half><<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, (__half*) kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, 0, pt, hk, hv); else if (kv16() == 2) attn_prep_k<float, __half><<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, 0, pt, hk, hv); else attn_prep_k<float, float><<<nh + nkv, 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, 0, pt, hk, hv);
     if (g_score8 && nh == 8 * nkv) {
         float* scg = scg_buf();
         if (kv16() == 1) attn_score8_k<__half><<<dim3(MAXCTX / 32, 1, nkv), 256, 0, s>>>(q, (__half*) kc, scg, pos, nh, nkv); else attn_score8_k<float><<<dim3(MAXCTX / 32, 1, nkv), 256, 0, s>>>(q, kc, scg, pos, nh, nkv);
@@ -415,10 +430,10 @@ extern "C" int wm_attn_decode(const float* qg, const float* k, const float* v, c
 // by rows <= j). qg / k / v of row j at + j * in_stride; q scratch [t][nh][256]; o row j at + j * o_stride; pos [t].
 extern "C" int wm_attn_decode_rows(const float* qg, const float* k, const float* v, const float* q_norm, const float* k_norm, float* q, float* kc,
                                    float* vc, float* o, const int* pos, int rope_dims, float base, float eps, int nh, int nkv, int t, int in_stride,
-                                   int o_stride, void* stream) {
+                                   int o_stride, void* stream, const int* pt, void* const* hk, void* const* hv) {
     if (nh % nkv || t < 1 || t > 8) return 1;
     cudaStream_t s = (cudaStream_t) stream;
-    if (kv16() == 1) attn_prep_k<__half, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, (__half*) kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride); else if (kv16() == 2) attn_prep_k<float, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride); else attn_prep_k<float, float><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride);
+    if (kv16() == 1) attn_prep_k<__half, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, (__half*) kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride, pt, hk, hv); else if (kv16() == 2) attn_prep_k<float, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride, pt, hk, hv); else attn_prep_k<float, float><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride, pt, hk, hv);
     if (g_score8 && nh == 8 * nkv) {
         float* scg = scg_buf();
         if (kv16() == 1) attn_score8_k<__half><<<dim3(MAXCTX / 32, t, nkv), 256, 0, s>>>(q, (__half*) kc, scg, pos, nh, nkv); else attn_score8_k<float><<<dim3(MAXCTX / 32, t, nkv), 256, 0, s>>>(q, kc, scg, pos, nh, nkv);

@@ -50,7 +50,7 @@ mod sys {
         pub fn wm_attn_sel_rows(
             qg: *const f32, k: *const f32, v: *const f32, q_norm: *const f32, k_norm: *const f32, q: *mut f32, kc: *mut f32, vc: *mut f32, sel: *const i32,
             scs: *mut f32, part: *mut f32, o: *mut f32, pos: *const i32, rope_dims: c_int, base: f32, eps: f32, nh: c_int, nkv: c_int, t: c_int,
-            in_stride: c_int, o_stride: c_int, prep: c_int, dense_skip: c_int, s: *mut c_void,
+            in_stride: c_int, o_stride: c_int, prep: c_int, dense_skip: c_int, s: *mut c_void, pt: *const i32, hk: *const *mut c_void, hv: *const *mut c_void,
         ) -> c_int;
         pub fn wm_qx_register(q: *const i8, cap: usize) -> c_int;
         pub fn wm_act_f32() -> c_int;
@@ -192,7 +192,7 @@ mod sys {
         pub fn wm_attn_decode_rows(
             qg: *const f32, k: *const f32, v: *const f32, q_norm: *const f32, k_norm: *const f32, q: *mut f32, kc: *mut f32, vc: *mut f32,
             o: *mut f32, pos: *const i32, rope_dims: c_int, base: f32, eps: f32, nh: c_int, nkv: c_int, t: c_int, in_stride: c_int,
-            o_stride: c_int, s: *mut c_void,
+            o_stride: c_int, s: *mut c_void, pt: *const i32, hk: *const *mut c_void, hv: *const *mut c_void,
         ) -> c_int;
         pub fn wm_attn_decode(
             qg: *const f32,
@@ -211,6 +211,9 @@ mod sys {
             nh: c_int,
             nkv: c_int,
             s: *mut c_void,
+            pt: *const i32,
+            hk: *const *mut c_void,
+            hv: *const *mut c_void,
         ) -> c_int;
         pub fn wm_gdn_step_io(
             raw: *const f32, conv_w: *const f32, conv_in: *const f32, conv_out: *mut f32, c: *mut f32, z: *const f32, b: *const f32,
@@ -930,6 +933,8 @@ pub struct AttnDevState {
     pub pos: DeviceBuffer<i32>,
     /// KV capacity in tokens (A3: `--max-context`; `ATTN_MAX_CTX` by default).
     pub cap: usize,
+    /// C2: host-backed paged KV (k / v are then the page pool, `paged.n_slots * 4` rows); None: fully resident.
+    pub paged: Option<KvPaged>,
 }
 /// E109: f32 words per KV head row: 256 (f32 cache, default) or 128 (`WM_KV=f16`, opt-in, lossy).
 pub fn kv_words() -> usize {
@@ -963,8 +968,164 @@ impl AttnDevState {
             nkv,
             pos: DeviceBuffer::from_slice(&[0i32])?,
             cap,
+            paged: None,
         })
     }
+    /// C2: logical capacity `cap`, host-backed, with a pool of `n_slots` 4-row pages (slots below `KV_FIXED` hold
+    /// positions < ATTN_MAX_CTX permanently).
+    pub fn with_heads_paged(nh: usize, nkv: usize, cap: usize, n_slots: usize) -> Result<Self> {
+        let cap = cap.div_ceil(4) * 4;
+        let mut st = Self::with_heads_ctx(nh, nkv, 4)?;
+        st.cap = cap;
+        st.paged = Some(KvPaged::new(cap, n_slots)?);
+        st.pool_alloc()?;
+        Ok(st)
+    }
+    /// (page table, host K segment table, host V segment table) for the prep kernels; nulls when resident.
+    fn pg(&self) -> (*const i32, *const *mut c_void, *const *mut c_void) {
+        match &self.paged {
+            Some(p) => (p.map.as_ptr(), p.hk_tab.as_ptr() as *const *mut c_void, p.hv_tab.as_ptr() as *const *mut c_void),
+            None => (std::ptr::null(), std::ptr::null(), std::ptr::null()),
+        }
+    }
+    /// C2: (re)allocate the page pool (after a prompt released it). Pointers change: captured graphs must go.
+    pub fn pool_alloc(&mut self) -> Result<()> {
+        let p = self.paged.as_ref().expect("paged");
+        let rows = p.n_slots * 4 * self.nkv;
+        let _m = mem::scope(mem::Tag::KvPool);
+        self.k = DeviceBuffer::new(1)?;
+        self.v = DeviceBuffer::new(1)?;
+        self.k = DeviceBuffer::new(rows * kv_words())?;
+        self.v = DeviceBuffer::new(rows * if kv16() != 0 { 128 } else { 256 })?;
+        Ok(())
+    }
+    /// C2: release the page pool (the prompt path stages whole layers instead).
+    pub fn pool_release(&mut self) -> Result<()> {
+        self.k = DeviceBuffer::new(1)?;
+        self.v = DeviceBuffer::new(1)?;
+        Ok(())
+    }
+    /// Bytes per position of K and of V (this card's heads, the cache element type).
+    pub fn row_bytes(&self) -> (usize, usize) {
+        (self.nkv * kv_words() * 4, self.nkv * if kv16() != 0 { 128 } else { 256 } * 4)
+    }
+}
+
+// ---- C2: host-backed paged KV (kernels/kv_page.cu, docs/CONTEXT_256K.md) ----
+/// Pool slots that permanently hold positions < ATTN_MAX_CTX (identity pages; the dense kernels address them directly).
+pub const KV_FIXED: usize = ATTN_MAX_CTX / 4;
+/// Positions per host segment (allocated as the context grows).
+pub const KV_SEG: usize = 1 << 14;
+mod sys_kv {
+    use std::os::raw::{c_int, c_void};
+    extern "C" {
+        pub fn wm_kv_resolve(a: *const *mut i32, n_slots: c_int, fixed: c_int, sel: *const i32, t: c_int, hk: *const *mut c_void, hv: *const *mut c_void, pk: *mut c_void, pv: *mut c_void, kpage: c_int, vpage: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_kv_reset(a: *const *mut i32, n_slots: c_int, fixed: c_int, n_blocks: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_kv_warm(a: *const *mut i32, n_slots: c_int, fixed: c_int, b0: c_int, n: c_int, s: *mut c_void) -> c_int;
+    }
+}
+pub struct KvPaged {
+    pub cap: usize,
+    pub n_slots: usize,
+    /// pt [cap / 4] | slot_block [S] | slot_stamp [S] | slot_ref [S] | ctl [16] | miss_block [S] | miss_slot [S]
+    map: DeviceBuffer<i32>,
+    hk_tab: DeviceBuffer<u64>,
+    hv_tab: DeviceBuffer<u64>,
+    host_k: Vec<PinnedHost<u8>>,
+    host_v: Vec<PinnedHost<u8>>,
+}
+// SAFETY: device / pinned allocations owned by the struct, used from the engine thread that owns the state.
+unsafe impl Send for KvPaged {}
+impl KvPaged {
+    fn new(cap: usize, n_slots: usize) -> Result<Self> {
+        assert!(n_slots > KV_FIXED, "the pool needs dynamic slots");
+        let _m = mem::scope(mem::Tag::KvPool);
+        let nb = cap / 4;
+        let nseg = cap.div_ceil(KV_SEG);
+        let p = KvPaged {
+            cap,
+            n_slots,
+            map: DeviceBuffer::new(nb + 5 * n_slots + 16)?,
+            hk_tab: DeviceBuffer::from_slice(&vec![0u64; nseg])?,
+            hv_tab: DeviceBuffer::from_slice(&vec![0u64; nseg])?,
+            host_k: vec![],
+            host_v: vec![],
+        };
+        p.reset()?;
+        Ok(p)
+    }
+    fn arrays(&self) -> [*mut i32; 7] {
+        let (nb, s) = (self.cap / 4, self.n_slots);
+        let b = self.map.as_ptr() as *mut i32;
+        // SAFETY: offsets inside `map` (nb + 5 S + 16 ints)
+        unsafe { [b, b.add(nb), b.add(nb + s), b.add(nb + 2 * s), b.add(nb + 3 * s), b.add(nb + 3 * s + 16), b.add(nb + 4 * s + 16)] }
+    }
+    /// Every dynamic slot free, pages < KV_FIXED identity, counters zero.
+    pub fn reset(&self) -> Result<()> {
+        ck(unsafe { sys_kv::wm_kv_reset(self.arrays().as_ptr(), self.n_slots as c_int, KV_FIXED as c_int, (self.cap / 4) as c_int, cur_stream()) })
+    }
+    /// Dynamic slots [KV_FIXED, KV_FIXED + n) now hold pages [b0, b0 + n) (the caller fills their rows).
+    pub fn warm(&self, b0: usize, n: usize) -> Result<()> {
+        assert!(n <= self.n_slots - KV_FIXED && b0 >= KV_FIXED && b0 + n <= self.cap / 4);
+        ck(unsafe { sys_kv::wm_kv_warm(self.arrays().as_ptr(), self.n_slots as c_int, KV_FIXED as c_int, b0 as c_int, n as c_int, cur_stream()) })
+    }
+    /// Host segments for positions [0, upto) (pinned, mapped; allocated on demand, 0.55 ms per MiB measured).
+    pub fn ensure_host(&mut self, upto: usize, row_bytes: (usize, usize)) -> Result<()> {
+        let need = upto.min(self.cap).div_ceil(KV_SEG);
+        if need <= self.host_k.len() {
+            return Ok(());
+        }
+        let _m = mem::scope(mem::Tag::KvMain);
+        while self.host_k.len() < need {
+            self.host_k.push(PinnedHost::new(KV_SEG * row_bytes.0)?);
+            self.host_v.push(PinnedHost::new(KV_SEG * row_bytes.1)?);
+        }
+        let tk: Vec<u64> = self.host_k.iter().map(|h| h.ptr as u64).collect();
+        let tv: Vec<u64> = self.host_v.iter().map(|h| h.ptr as u64).collect();
+        self.hk_tab.copy_from(&tk)?;
+        self.hv_tab.copy_from(&tv)
+    }
+    pub fn host_positions(&self) -> usize {
+        self.host_k.len() * KV_SEG
+    }
+    /// Async copies of rows [p0, p1) between a device buffer in identity row layout (`d` row p at p * row bytes) and
+    /// the host segments, on the current stream; `to_host` picks the direction. `k`: the K (true) or V arrays.
+    pub fn copy_rows(&self, d: *mut c_void, p0: usize, p1: usize, row: usize, k: bool, to_host: bool) -> Result<()> {
+        let hs = if k { &self.host_k } else { &self.host_v };
+        let mut p = p0;
+        while p < p1 {
+            let seg = p / KV_SEG;
+            let e = p1.min((seg + 1) * KV_SEG);
+            let h = unsafe { (hs[seg].ptr as *mut u8).add((p % KV_SEG) * row) } as *mut c_void;
+            let dd = unsafe { (d as *mut u8).add(p * row) } as *mut c_void;
+            let n = (e - p) * row;
+            ck(unsafe { if to_host { sys::cudaMemcpyAsync(h, dd, n, 2, cur_stream()) } else { sys::cudaMemcpyAsync(dd, h, n, 1, cur_stream()) } })?;
+            p = e;
+        }
+        Ok(())
+    }
+    /// Counters: (pages fetched, page lookups, resolve calls, overflowing calls). Synchronous.
+    pub fn counters(&self) -> Result<(u64, u64, u64, u32)> {
+        let a = self.arrays();
+        let mut c = [0i32; 16];
+        ck(unsafe { sys::cudaMemcpy(c.as_mut_ptr() as *mut c_void, a[4] as *const c_void, 64, 2) })?;
+        let u = |i: usize| (c[i] as u32 as u64) | ((c[i + 1] as u32 as u64) << 32);
+        Ok((u(4), u(6), u(8), c[3] as u32))
+    }
+}
+/// C2: make every page rows [r0, r0 + t) of `sc.sel` name resident in `st`'s pool, then rewrite those rows' lists to
+/// pool rows. Rows of one call must fit the dynamic slots (t * 514 <= n_slots - KV_FIXED): the caller tiles.
+pub fn kv_resolve(st: &mut AttnDevState, sc: &mut QsaScratch, r0: usize, t: usize) -> Result<()> {
+    let (kr, vr) = st.row_bytes();
+    let p = st.paged.as_ref().expect("paged");
+    assert!(t * 514 <= p.n_slots - KV_FIXED && r0 + t <= sc.rows);
+    let a = p.arrays();
+    ck(unsafe {
+        sys_kv::wm_kv_resolve(
+            a.as_ptr(), p.n_slots as c_int, KV_FIXED as c_int, sc.sel.as_ptr().add(r0 * QSA_SEL), t as c_int, p.hk_tab.as_ptr() as *const *mut c_void, p.hv_tab.as_ptr() as *const *mut c_void,
+            st.k.as_mut_ptr() as *mut c_void, st.v.as_mut_ptr() as *mut c_void, (4 * kr) as c_int, (4 * vr) as c_int, cur_stream(),
+        )
+    })
 }
 
 // ---- A3: QSA indexer (docs/mvp/CTX_STATUS.md) ----
@@ -1131,15 +1292,41 @@ pub fn attn_sel_rows(
     prep: bool,
     dense_skip: bool,
 ) -> Result<()> {
+    attn_sel_rows_at(qkv, k_off, v_off, in_stride, q_norm, k_norm, st, sc, 0, o, o_stride, pos, t, rope_dims, base, eps, prep, dense_skip)
+}
+/// `attn_sel_rows` reading the selection rows from `sel_r0` on (C2: one tile of a paged call).
+#[allow(clippy::too_many_arguments)]
+pub fn attn_sel_rows_at(
+    qkv: &DeviceBuffer<f32>,
+    k_off: usize,
+    v_off: usize,
+    in_stride: usize,
+    q_norm: &DeviceBuffer<f32>,
+    k_norm: &DeviceBuffer<f32>,
+    st: &mut AttnDevState,
+    sc: &mut QsaScratch,
+    sel_r0: usize,
+    o: &mut DeviceBuffer<f32>,
+    o_stride: usize,
+    pos: &DeviceBuffer<i32>,
+    t: usize,
+    rope_dims: usize,
+    base: f32,
+    eps: f32,
+    prep: bool,
+    dense_skip: bool,
+) -> Result<()> {
     let (nh, nkv) = (st.nh, st.nkv);
+    assert!(sel_r0 + t <= sc.rows);
     assert!(t >= 1 && t <= sc.rows && pos.len() >= t && st.q.len() >= t * nh * 256 && sc.scs.len() >= t * nh * QSA_SEL_STRIDE);
     assert!(qkv.len() >= (t - 1) * in_stride + v_off + nkv * 256 && o.len() >= (t - 1) * o_stride + nh * 256);
     let b = qkv.as_ptr();
+    let pg = st.pg();
     ck(unsafe {
         sys::wm_attn_sel_rows(
-            b, b.add(k_off), b.add(v_off), q_norm.as_ptr(), k_norm.as_ptr(), st.q.as_mut_ptr(), st.k.as_mut_ptr(), st.v.as_mut_ptr(), sc.sel.as_ptr(),
+            b, b.add(k_off), b.add(v_off), q_norm.as_ptr(), k_norm.as_ptr(), st.q.as_mut_ptr(), st.k.as_mut_ptr(), st.v.as_mut_ptr(), sc.sel.as_ptr().add(sel_r0 * QSA_SEL),
             sc.scs.as_mut_ptr(), sc.part.as_mut_ptr(), o.as_mut_ptr(), pos.as_ptr(), rope_dims as c_int, base, eps, nh as c_int, nkv as c_int, t as c_int,
-            in_stride as c_int, o_stride as c_int, prep as c_int, dense_skip as c_int, cur_stream(),
+            in_stride as c_int, o_stride as c_int, prep as c_int, dense_skip as c_int, cur_stream(), pg.0, pg.1, pg.2,
         )
     })
 }
@@ -1154,11 +1341,12 @@ pub fn attn_dense_rows(
     assert!(t >= 1 && t <= sc.rows && pos.len() >= t && st.q.len() >= t * nh * 256 && sc.scs.len() >= t * nh * QSA_SEL_STRIDE);
     assert!(qkv.len() >= (t - 1) * in_stride + v_off + nkv * 256 && o.len() >= (t - 1) * o_stride + nh * 256);
     let b = qkv.as_ptr();
+    let pg = st.pg();
     ck(unsafe {
         sys::wm_attn_sel_rows(
             b, b.add(k_off), b.add(v_off), q_norm.as_ptr(), k_norm.as_ptr(), st.q.as_mut_ptr(), st.k.as_mut_ptr(), st.v.as_mut_ptr(), std::ptr::null(),
             sc.scs.as_mut_ptr(), sc.part.as_mut_ptr(), o.as_mut_ptr(), pos.as_ptr(), rope_dims as c_int, base, eps, nh as c_int, nkv as c_int, t as c_int,
-            in_stride as c_int, o_stride as c_int, 1, 0, cur_stream(),
+            in_stride as c_int, o_stride as c_int, 1, 0, cur_stream(), pg.0, pg.1, pg.2,
         )
     })
 }
@@ -1215,6 +1403,7 @@ pub fn attn_decode_rows(
     assert!((1..=8).contains(&t) && pos.len() >= t && st.q.len() >= t * nh * 256);
     assert!(qkv.len() >= (t - 1) * in_stride + v_off + nkv * 256 && k_off + nkv * 256 <= v_off.max(k_off + nkv * 256) && o.len() >= (t - 1) * o_stride + nh * 256);
     let base_ptr = qkv.as_ptr();
+    let pg = st.pg();
     ck(unsafe {
         sys::wm_attn_decode_rows(
             base_ptr,
@@ -1236,6 +1425,9 @@ pub fn attn_decode_rows(
             in_stride as c_int,
             o_stride as c_int,
             cur_stream(),
+            pg.0,
+            pg.1,
+            pg.2,
         )
     })
 }
@@ -1254,6 +1446,7 @@ pub fn attn_decode_at(
 ) -> Result<()> {
     let (nh, nkv) = (st.nh, st.nkv);
     assert!(qg.len() >= nh * 512 && k.len() >= nkv * 256 && v.len() >= nkv * 256 && o.len() >= nh * 256);
+    let pg = st.pg();
     ck(unsafe {
         sys::wm_attn_decode(
             qg.as_ptr(),
@@ -1272,6 +1465,9 @@ pub fn attn_decode_at(
             nh as c_int,
             nkv as c_int,
             cur_stream(),
+            pg.0,
+            pg.1,
+            pg.2,
         )
     })
 }

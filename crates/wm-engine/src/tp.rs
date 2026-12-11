@@ -67,6 +67,8 @@ pub struct TpState {
     win: Option<window::WinState>,
     /// A4: chunked-prefill scratch, created on first use.
     pf: Option<prefill::PfState>,
+    /// C2: per-card whole-layer KV staging while a prompt runs over paged KV (empty otherwise).
+    kv_stage: Vec<prefill::KvStage>,
     /// E078: the drafter's KV cache and scratch (when the engine has one).
     mtp: Option<mtp::MtpState>,
     /// Host time to enqueue the last token (up to the logits download), µs: diagnostic for launch-bound decode.
@@ -356,6 +358,15 @@ impl<'a> TpEngine<'a> {
     pub fn new_state_ctx(&self, cap: usize) -> R<TpState> {
         let cap = cap.max(1).div_ceil(4) * 4;
         let qsa_on = cap > cu::ATTN_MAX_CTX;
+        // C2: KV storage. `WM_KV_STORAGE=resident|paged|auto` (auto: paged past 64K); `WM_KV_RESIDENT` = pool positions
+        // per layer and card beyond the fixed first 2048 (default 16384)
+        let paged = match std::env::var("WM_KV_STORAGE").as_deref() {
+            Ok("paged") => qsa_on,
+            Ok("resident") => false,
+            _ => cap > 65536,
+        };
+        let resident = std::env::var("WM_KV_RESIDENT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16384).max(4 * 514);
+        let n_slots = cu::KV_FIXED + resident.div_ceil(4);
         let mut layers = vec![];
         for pair in &self.layers {
             let mut st = vec![];
@@ -365,6 +376,7 @@ impl<'a> TpEngine<'a> {
                 st.push(LayerState {
                     mix: match l.mixer {
                         Mixer::Gdn { .. } | Mixer::GdnPacked { .. } => MixState::Gdn(cu::GdnDevState::with_heads(8, 16).map_err(e)?),
+                        Mixer::Attn { .. } | Mixer::AttnPacked { .. } if paged => MixState::Attn(cu::AttnDevState::with_heads_paged(8, 1, cap, n_slots).map_err(e)?),
                         Mixer::Attn { .. } | Mixer::AttnPacked { .. } => MixState::Attn(cu::AttnDevState::with_heads_ctx(8, 1, cap).map_err(e)?),
                     },
                     ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
@@ -396,7 +408,7 @@ impl<'a> TpEngine<'a> {
             }
             None => None,
         };
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, kv_stage: vec![], mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).
@@ -488,7 +500,49 @@ impl<'a> TpEngine<'a> {
             Mixer::Attn { q_norm, k_norm, .. } if !prep => (q_norm, k_norm, 0, 0),
             _ => return Err("QSA prep needs the packed attention projection".into()),
         };
-        cu::attn_sel_rows(qkv, k_off, v_off, in_stride, qn, kn, ast, qs, o, o_stride, pos, t, self.rope_dims, self.rope_base, EPS, prep, true).map_err(e)
+        let Some(pg) = &ast.paged else {
+            return cu::attn_sel_rows(qkv, k_off, v_off, in_stride, qn, kn, ast, qs, o, o_stride, pos, t, self.rope_dims, self.rope_base, EPS, prep, true).map_err(e);
+        };
+        // C2: the selected pages resident in the pool (rows tiled so one call's pages always fit), lists -> pool rows
+        assert!(!prep, "paged KV: the prep runs before the selection");
+        let tile = ((pg.n_slots - cu::KV_FIXED) / 514).max(1);
+        let mut r0 = 0;
+        while r0 < t {
+            let n = (t - r0).min(tile);
+            cu::kv_resolve(ast, qs, r0, n).map_err(e)?;
+            if n == t {
+                cu::attn_sel_rows(qkv, k_off, v_off, in_stride, qn, kn, ast, qs, o, o_stride, pos, t, self.rope_dims, self.rope_base, EPS, false, true).map_err(e)?;
+            } else {
+                let (qo, oo) = (r0 * in_stride, r0 * o_stride);
+                cu::attn_sel_rows_at(&qkv.slice(qo, qkv.len() - qo), k_off, v_off, in_stride, qn, kn, ast, qs, r0, &mut o.slice_mut(oo, o.len() - oo), o_stride, &pos.slice(r0, n), n, self.rope_dims, self.rope_base, EPS, false, true)
+                    .map_err(e)?;
+            }
+            r0 += n;
+        }
+        Ok(())
+    }
+
+    /// C2: host KV segments for positions < `upto` on every paged attention layer (outside any capture).
+    pub(super) fn kv_grow(&self, st: &mut TpState, upto: usize) -> R<()> {
+        for pair in st.layers.iter_mut() {
+            for (c, ls) in pair.iter_mut().enumerate() {
+                if let MixState::Attn(a) = &mut ls.mix {
+                    let rb = a.row_bytes();
+                    if let Some(p) = a.paged.as_mut() {
+                        if p.host_positions() < upto.min(p.cap) {
+                            cu::set_device(self.devs[c]).map_err(e)?;
+                            p.ensure_host(upto, rb).map_err(e)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// C2: whether the attention KV is paged (host-backed).
+    pub(super) fn kv_paged(st: &TpState) -> bool {
+        st.layers.iter().any(|p| matches!(&p[0].mix, MixState::Attn(a) if a.paged.is_some()))
     }
 
     /// This card's half of the MoE output (routed ff half + shared ff half) into sc.y.
@@ -647,6 +701,7 @@ impl<'a> TpEngine<'a> {
     fn prepare(&self, st: &mut TpState, token: u32) -> R<()> {
         let pos = st.pos;
         assert!(pos < st.cap, "context limit {} (state capacity)", st.cap);
+        self.kv_grow(st, pos + 1)?;
         st.ple.push_token(token);
         st.ple.pos = pos;
         let emb = self.reference.embedding(token);

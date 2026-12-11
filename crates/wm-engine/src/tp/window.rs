@@ -36,6 +36,14 @@ pub(super) fn win_h(w: &WinState) -> &DeviceBuffer<f32> {
     &w.sc[0].h
 }
 
+impl WinState {
+    /// C2: captured window graphs hold KV pool pointers; drop them when the pool is reallocated.
+    pub(crate) fn drop_graphs(&mut self) {
+        self.graphs.clear();
+        self.commits.clear();
+    }
+}
+
 impl<'a> TpEngine<'a> {
     pub(super) fn win_state_pub(&self, st: &mut TpState) -> R<()> {
         self.win_state(st)
@@ -94,6 +102,7 @@ impl<'a> TpEngine<'a> {
         assert!(st.pos + t <= st.cap, "context limit {} (state capacity)", st.cap);
         assert!(st.win.as_ref().unwrap().pending.is_none(), "accept the previous window first");
         st.win.as_mut().unwrap().pending = Some((st.pos, st.ple.n_tokens(), t));
+        self.kv_grow(st, st.pos + t)?;
         // V1: GDN checkpoint banks grow to the largest window used (MTP depth 3: 4 rows), not WMAX. Allocated outside any
         // capture; existing banks keep their addresses, so captured window graphs stay valid. `WM_GDN_BANKS=max` reverts.
         let nb = if std::env::var("WM_GDN_BANKS").as_deref() == Ok("max") { WMAX } else { t };
