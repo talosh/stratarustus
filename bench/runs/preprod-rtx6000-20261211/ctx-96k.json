@@ -1,0 +1,77 @@
+{
+ "max_context": 98304,
+ "checks": [
+  {
+   "check": "three needles",
+   "ok": true,
+   "expected": [
+    52445,
+    29772,
+    61750
+   ],
+   "answer": "Based on the provided text, here are the access codes for the requested vaults:\n\n1.  **Vault amber:** 52445\n2.  **Vault cobalt:** 29772\n3.  **Vault ember:** 617",
+   "wall_s": 55.6,
+   "prompt": 95316,
+   "out": 61,
+   "cached": 0,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 95316,
+    "prompt_ms": 54900.7,
+    "prompt_per_token_ms": 0.576,
+    "prompt_per_second": 1736.2,
+    "predicted_n": 61,
+    "predicted_ms": 482.1,
+    "predicted_per_token_ms": 7.903,
+    "predicted_per_second": 126.5,
+    "draft_n": 61,
+    "draft_n_accepted": 38
+   }
+  },
+  {
+   "check": "second turn resumes",
+   "ok": true,
+   "answer": "The access code for vault cobalt is **29772**.",
+   "wall_s": 0.3,
+   "prompt": 95395,
+   "out": 16,
+   "cached": 95376,
+   "timings": {
+    "cache_n": 95376,
+    "prompt_n": 19,
+    "prompt_ms": 108.8,
+    "prompt_per_token_ms": 5.726,
+    "prompt_per_second": 174.6,
+    "predicted_n": 16,
+    "predicted_ms": 90.4,
+    "predicted_per_token_ms": 5.65,
+    "predicted_per_second": 177.0,
+    "draft_n": 13,
+    "draft_n_accepted": 10
+   }
+  },
+  {
+   "check": "sampled long answer past the full prompt",
+   "ok": true,
+   "finish": "stop",
+   "head": "```python\nfrom collections import OrderedDict\nfrom typing import Generic, Hashab",
+   "wall_s": 6.5,
+   "prompt": 95437,
+   "out": 794,
+   "cached": 95410,
+   "timings": {
+    "cache_n": 95410,
+    "prompt_n": 27,
+    "prompt_ms": 114.6,
+    "prompt_per_token_ms": 4.244,
+    "prompt_per_second": 235.6,
+    "predicted_n": 794,
+    "predicted_ms": 6296.4,
+    "predicted_per_token_ms": 7.93,
+    "predicted_per_second": 126.1,
+    "draft_n": 778,
+    "draft_n_accepted": 507
+   }
+  }
+ ]
+}

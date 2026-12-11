@@ -1,0 +1,9 @@
+{
+ "engine_commit": "364f0bce6ef0937458bd28cf4bc6fe97d0e05884",
+ "build": "WM_CUDA_ARCH=sm_61,sm_75, target-cpu=westmere, 0 VEX/EVEX",
+ "host": "2x Quadro RTX 6000 (not the P5000 target machine)",
+ "status": "unverified timings: single runs, no baseline",
+ "api_smoke_96k": "18/18, greedy API == generate (69 tokens)",
+ "l3_vs_wmref_202_positions": {"kl_mean": 4.381e-03, "top1": 0.9851, "top5_overlap": 0.9416},
+ "soak_128k": "12 + 10 rounds of tool loop / concurrency / odd inputs; GPU memory flat after first requests"
+}

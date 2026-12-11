@@ -1,0 +1,20 @@
+[Unit]
+Description=stratarustus LLM: Qwen4-35B-A3B UD-Q6_K_XL, %i context, both GPUs (:8080, embeddings :8095)
+After=network.target
+RequiresMountsFor=/nvme
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=agent
+Group=agent
+EnvironmentFile=/etc/agentctl/llm.env
+LimitMEMLOCK=infinity
+ExecStart=/nvme/stratarustus-prod/bin/run.sh %i
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

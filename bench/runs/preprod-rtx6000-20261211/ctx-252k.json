@@ -1,0 +1,77 @@
+{
+ "max_context": 258048,
+ "checks": [
+  {
+   "check": "three needles",
+   "ok": true,
+   "expected": [
+    52445,
+    29772,
+    61750
+   ],
+   "answer": "Based on the three vault notes found in the code:\n\n1. **Vault amber**: 52445\n2. **Vault cobalt**: 29772\n3. **Vault ember**: 61750",
+   "wall_s": 167.2,
+   "prompt": 250385,
+   "out": 52,
+   "cached": 0,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 250385,
+    "prompt_ms": 166180.2,
+    "prompt_per_token_ms": 0.664,
+    "prompt_per_second": 1506.7,
+    "predicted_n": 52,
+    "predicted_ms": 412.1,
+    "predicted_per_token_ms": 7.925,
+    "predicted_per_second": 126.2,
+    "draft_n": 53,
+    "draft_n_accepted": 33
+   }
+  },
+  {
+   "check": "second turn resumes",
+   "ok": true,
+   "answer": "The access code for vault cobalt is **29772**.",
+   "wall_s": 0.4,
+   "prompt": 250455,
+   "out": 16,
+   "cached": 250436,
+   "timings": {
+    "cache_n": 250436,
+    "prompt_n": 19,
+    "prompt_ms": 112.4,
+    "prompt_per_token_ms": 5.916,
+    "prompt_per_second": 169.0,
+    "predicted_n": 16,
+    "predicted_ms": 89.5,
+    "predicted_per_token_ms": 5.594,
+    "predicted_per_second": 178.8,
+    "draft_n": 14,
+    "draft_n_accepted": 10
+   }
+  },
+  {
+   "check": "sampled long answer past the full prompt",
+   "ok": true,
+   "finish": "stop",
+   "head": "```python\nfrom __future__ import annotations\n\nfrom collections import OrderedDic",
+   "wall_s": 8.8,
+   "prompt": 250497,
+   "out": 1080,
+   "cached": 250470,
+   "timings": {
+    "cache_n": 250470,
+    "prompt_n": 27,
+    "prompt_ms": 118.3,
+    "prompt_per_token_ms": 4.381,
+    "prompt_per_second": 228.2,
+    "predicted_n": 1080,
+    "predicted_ms": 8510.1,
+    "predicted_per_token_ms": 7.88,
+    "predicted_per_second": 126.9,
+    "draft_n": 1036,
+    "draft_n_accepted": 700
+   }
+  }
+ ]
+}

@@ -11,10 +11,12 @@ disconnects mid-stream -> the engine ends the request (finish=cancel) and the ne
 same conversation resumes the engine state (RESUME); a prompt over the context -> a clean 400 and the engine still up;
 a prompt that fills the context -> it stops at the end of the context; logprobs and logit_bias; and greedy
 (temperature 0) through the API == `strata-wm generate` ids for the same prompt ids (second invocation).
-Stdlib only. Exit 0 when every check passes."""
+$STRATA_API_KEY, when set, is sent as the Bearer key. Stdlib only. Exit 0 when every check passes."""
 import argparse, http.client, json, os, re, socket, subprocess, sys, time, urllib.parse, urllib.request
 
 results = []
+KEY = os.environ.get("STRATA_API_KEY", "")
+AUTH = {"authorization": "Bearer " + KEY} if KEY else {}
 
 
 def check(name, ok, detail=""):
@@ -24,7 +26,7 @@ def check(name, ok, detail=""):
 
 
 def post(url, body, timeout=600):
-    req = urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json"})
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json", **AUTH})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, json.loads(r.read())
@@ -33,7 +35,7 @@ def post(url, body, timeout=600):
 
 
 def get(url):
-    with urllib.request.urlopen(url, timeout=30) as r:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=AUTH), timeout=30) as r:
         return r.status, json.loads(r.read())
 
 
@@ -45,7 +47,7 @@ def stream(base, body, stop_after=None):
     t0 = time.monotonic()
     c.connect()
     sock = c.sock                          # (the response takes the socket over: keep it to close it mid-answer)
-    c.request("POST", "/v1/chat/completions", json.dumps({**body, "stream": True}), {"content-type": "application/json"})
+    c.request("POST", "/v1/chat/completions", json.dumps({**body, "stream": True}), {"content-type": "application/json", **AUTH})
     r = c.getresponse()
     if r.status != 200:
         return [{"status": r.status, "body": r.read().decode(errors="replace")}], None, time.monotonic() - t0
