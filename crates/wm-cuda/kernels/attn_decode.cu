@@ -140,7 +140,7 @@ __global__ void __launch_bounds__(256) attn_sel_score_k(const float* __restrict_
                                                         float* __restrict__ scs, const int* __restrict__ posp, int NH, int NKV, int dense_skip) {
     const int row = blockIdx.y, g = blockIdx.z, t = threadIdx.x;
     const int n_ctx = posp[row] + 1, j0 = blockIdx.x * 32;
-    if (dense_skip && n_ctx <= MAXCTX) return;
+    if (dense_skip > 0 && n_ctx <= MAXCTX) return;
     const int ns = n_sel(n_ctx);
     if (j0 >= ns) return;
     const int* sl = sel + (size_t) row * NSEL;
@@ -164,7 +164,7 @@ __global__ void __launch_bounds__(256) attn_sel_pv_k(const float* __restrict__ s
                                                      float* __restrict__ part, const int* __restrict__ posp, int NH, int NKV, int dense_skip) {
     const int h = blockIdx.x, row = blockIdx.y, sp = blockIdx.z, t = threadIdx.x;
     const int n_ctx = posp[row] + 1;
-    if (dense_skip && n_ctx <= MAXCTX) return;
+    if (dense_skip > 0 && n_ctx <= MAXCTX) return;
     const int ns = n_sel(n_ctx), j0 = sp * SPLIT;
     if (j0 >= ns) return;
     const int j1 = min(ns, j0 + SPLIT), g = h / (NH / NKV);
@@ -201,7 +201,8 @@ __global__ void __launch_bounds__(256) attn_sel_score64_k(const float* __restric
     constexpr int QS = HD / 4 + 4;  // padded quarter stride
     const int row = blockIdx.y, g = blockIdx.z, t = threadIdx.x;
     const int n_ctx = posp[row] + 1, j0 = blockIdx.x * 64;
-    if (dense_skip && n_ctx <= MAXCTX) return;
+    if (dense_skip > 0 && n_ctx <= MAXCTX) return;
+    if (sel == nullptr && n_ctx > MAXCTX) return;  // dense mode (implicit list 0..pos): rows past MAXCTX are QSA's
     const int ns = n_sel(n_ctx);
     if (j0 >= ns) return;
     __shared__ __align__(16) float qs[8][4 * QS];
@@ -213,7 +214,7 @@ __global__ void __launch_bounds__(256) attn_sel_score64_k(const float* __restric
     const int jl = t >> 2, qt = t & 3, jj = j0 + jl;
     float acc[8] = {};
     if (jj < ns) {
-        const float* kr = kc + ((size_t) sel[(size_t) row * NSEL + jj] * NKV + g) * HD + qt * (HD / 4);
+        const float* kr = kc + ((size_t) (sel ? sel[(size_t) row * NSEL + jj] : jj) * NKV + g) * HD + qt * (HD / 4);
 #pragma unroll 4
         for (int d = 0; d < HD / 4; d += 4) {
             const float4 kv = __ldg((const float4*) (kr + d));
@@ -239,14 +240,15 @@ __global__ void __launch_bounds__(256) attn_sel_pv8_k(const float* __restrict__ 
                                                       float* __restrict__ part, const int* __restrict__ posp, int NH, int NKV, int dense_skip) {
     const int row = blockIdx.x, sp = blockIdx.y, g = blockIdx.z, t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const int n_ctx = posp[row] + 1;
-    if (dense_skip && n_ctx <= MAXCTX) return;
+    if (dense_skip > 0 && n_ctx <= MAXCTX) return;
+    if (sel == nullptr && n_ctx > MAXCTX) return;
     const int ns = n_sel(n_ctx), j0 = sp * SPLIT;
     if (j0 >= ns) return;
     const int j1 = min(ns, j0 + SPLIT), nn = j1 - j0;
     __shared__ __align__(16) float e[SPLIT][8];
     __shared__ int ps[SPLIT];
     __shared__ float mz[8][2];
-    if (t < nn) ps[t] = sel[(size_t) row * NSEL + j0 + t];
+    if (t < nn) ps[t] = sel ? sel[(size_t) row * NSEL + j0 + t] : j0 + t;
     {
         // warp h: head g * 8 + h
         const float* sc = scs + ((size_t) row * NH + g * 8 + warp) * SEL_STRIDE + j0;
@@ -297,7 +299,8 @@ __global__ void __launch_bounds__(256) attn_sel_combine_k(const float* __restric
                                                           const int* __restrict__ posp, int NH, int in_stride, int o_stride, int dense_skip) {
     const int h = blockIdx.x, row = blockIdx.y, t = threadIdx.x;
     const int n_ctx = posp[row] + 1;
-    if (dense_skip && n_ctx <= MAXCTX) return;
+    if (dense_skip > 0 && n_ctx <= MAXCTX) return;
+    if (dense_skip < 0 && n_ctx > MAXCTX) return;  // dense mode
     const int nsp = (n_sel(n_ctx) + SPLIT - 1) / SPLIT;
     const float* pp = part + ((size_t) row * NH + h) * NSPLIT * (2 + HD);
     float M = -INFINITY;
@@ -321,6 +324,8 @@ extern "C" int wm_attn_sel_rows(const float* qg, const float* k, const float* v,
                                 float* vc, const int* sel, float* scs, float* part, float* o, const int* pos, int rope_dims, float base, float eps,
                                 int nh, int nkv, int t, int in_stride, int o_stride, int prep, int dense_skip, void* stream) {
     if (nh != 8 * nkv || t < 1) return 1;
+    const bool dense = sel == nullptr;  // E095: implicit list 0..pos for rows <= MAXCTX (many-row kernels only)
+    if (dense) dense_skip = -1;
     cudaStream_t s = (cudaStream_t) stream;
     if (prep) attn_prep_k<<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride);
     static int s64 = -1;
@@ -328,14 +333,14 @@ extern "C" int wm_attn_sel_rows(const float* qg, const float* k, const float* v,
         const char* e = getenv("WM_ATTN_PV8");
         s64 = !(e && e[0] == '0');
     }
-    if (s64 && t >= 32) attn_sel_score64_k<<<dim3((NSEL + 63) / 64, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip);
+    if (dense || (s64 && t >= 32)) attn_sel_score64_k<<<dim3((NSEL + 63) / 64, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip);
     else attn_sel_score_k<<<dim3((NSEL + 31) / 32, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip);
     static int pv8 = -1;
     if (pv8 < 0) {
         const char* e = getenv("WM_ATTN_PV8");
         pv8 = !(e && e[0] == '0');
     }
-    if (pv8 && t >= 32) attn_sel_pv8_k<<<dim3(t, NSPLIT, nkv), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip);
+    if (dense || (pv8 && t >= 32)) attn_sel_pv8_k<<<dim3(t, NSPLIT, nkv), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip);
     else attn_sel_pv_k<<<dim3(nh, t, NSPLIT), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip);
     attn_sel_combine_k<<<dim3(nh, t), 256, 0, s>>>(part, qg, o, pos, nh, in_stride, o_stride, dense_skip);
     return (int) cudaGetLastError();

@@ -25,6 +25,8 @@ pub(crate) struct PfState {
     gr: Vec<cu::GrChunk>,
     /// A3: QSA selection scratch for sub-batches of 8 rows (capacity past ATTN_MAX_CTX)
     qsa: Vec<Option<cu::QsaScratch>>,
+    /// E095: many-row dense attention scratch
+    dense: Vec<Option<cu::QsaScratch>>,
     stage_x: Vec<f32>,
     stage_e: Vec<f32>,
 }
@@ -105,7 +107,7 @@ impl<'a> TpEngine<'a> {
             return Ok(());
         }
         st.pf = None;
-        let (mut sc, mut offs, mut perm, mut inj, mut gr, mut qsa) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (mut sc, mut offs, mut perm, mut inj, mut gr, mut qsa, mut dense) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
             sc.push(PrefillScratch::new(&self.layers[0][c], cap)?);
@@ -113,9 +115,10 @@ impl<'a> TpEngine<'a> {
             perm.push(DeviceBuffer::new(cap * 8).map_err(e)?);
             inj.push(DeviceBuffer::new(cap * 4).map_err(e)?);
             gr.push(cu::GrChunk::new(cap).map_err(e)?);
+            dense.push(if std::env::var("WM_ATTN_DENSE").as_deref() != Ok("0") { Some(cu::QsaScratch::new(cu::ATTN_MAX_CTX, QSA_ROWS, 8).map_err(e)?) } else { None });
             qsa.push(if st.cap > cu::ATTN_MAX_CTX { Some(cu::QsaScratch::new(st.cap, QSA_ROWS, 8).map_err(e)?) } else { None });
         }
-        st.pf = Some(PfState { cap, sc, ar: cu::Allreduce2::new(self.devs, cap * D).map_err(e)?, offs, perm, inj, gr, qsa, stage_x: vec![], stage_e: vec![] });
+        st.pf = Some(PfState { cap, sc, ar: cu::Allreduce2::new(self.devs, cap * D).map_err(e)?, offs, perm, inj, gr, qsa, dense, stage_x: vec![], stage_e: vec![] });
         Ok(())
     }
 
@@ -186,7 +189,7 @@ impl<'a> TpEngine<'a> {
                     }
                 }
                 gr_chunk(&l.attn_hc, sc, &mut p.gr[c], &mut p.inj[c], t)?;
-                self.mixer_chunk(l, ls, sc, p.qsa[c].as_mut(), t)?;
+                self.mixer_chunk(l, ls, sc, p.qsa[c].as_mut(), p.dense[c].as_mut(), t)?;
             }
             {
                 let (a, b) = p.sc.split_at_mut(1);
@@ -231,7 +234,7 @@ impl<'a> TpEngine<'a> {
         Ok(())
     }
 
-    fn mixer_chunk(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut PrefillScratch, mut qsa: Option<&mut cu::QsaScratch>, t: usize) -> R<()> {
+    fn mixer_chunk(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut PrefillScratch, mut qsa: Option<&mut cu::QsaScratch>, mut dense: Option<&mut cu::QsaScratch>, t: usize) -> R<()> {
         let (mut big, mut core) = sc.work.split_at_mut(sc.cap * H);
         match (&l.mixer, &mut ls.mix) {
             (Mixer::GdnPacked { proj, rows, w, out }, MixState::Gdn(gs)) => {
@@ -259,6 +262,15 @@ impl<'a> TpEngine<'a> {
                 let [r0, r1, _] = *rows;
                 let ok = out.k();
                 let mut j0 = 0;
+                // E095: rows that see <= ATTN_MAX_CTX tokens through the many-row kernels (`WM_ATTN_DENSE=0`: 8-row decode kernels)
+                if let Some(ds) = dense.as_deref_mut() {
+                    while j0 < t {
+                        let n = (t - j0).min(QSA_ROWS);
+                        cu::attn_dense_rows(&big.slice(j0 * pr, n * pr), r0, r0 + r1, pr, q_norm, k_norm, ast, ds, &mut core.slice_mut(j0 * ok, n * ok), ok, &sc.pos.slice(j0, n), n, self.rope_dims, self.rope_base, EPS)
+                            .map_err(e)?;
+                        j0 += n;
+                    }
+                }
                 while j0 < t {
                     let n = (t - j0).min(8);
                     cu::attn_decode_rows(

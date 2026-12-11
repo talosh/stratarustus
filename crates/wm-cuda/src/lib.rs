@@ -843,7 +843,7 @@ impl AttnDevState {
             k: DeviceBuffer::new(cap * nkv * 256)?,
             v: DeviceBuffer::new(cap * nkv * 256)?,
             // E070: room for 8 window rows; E093: 64 (prefill QSA batches) past ATTN_MAX_CTX
-            q: DeviceBuffer::new(if cap > ATTN_MAX_CTX { 64 } else { 8 } * nh * 256)?,
+            q: DeviceBuffer::new(64 * nh * 256)?,
             nh,
             nkv,
             pos: DeviceBuffer::from_slice(&[0i32])?,
@@ -985,6 +985,25 @@ pub fn attn_sel_rows(
             b, b.add(k_off), b.add(v_off), q_norm.as_ptr(), k_norm.as_ptr(), st.q.as_mut_ptr(), st.k.as_mut_ptr(), st.v.as_mut_ptr(), sc.sel.as_ptr(),
             sc.scs.as_mut_ptr(), sc.part.as_mut_ptr(), o.as_mut_ptr(), pos.as_ptr(), rope_dims as c_int, base, eps, nh as c_int, nkv as c_int, t as c_int,
             in_stride as c_int, o_stride as c_int, prep as c_int, dense_skip as c_int, cur_stream(),
+        )
+    })
+}
+/// E095: attention of t consecutive prompt rows that see <= ATTN_MAX_CTX tokens (implicit list 0..pos; rows past it
+/// are left to the QSA path), with the prep (q/k norm, RoPE, K/V written at pos). The many-row kernels of E093.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_dense_rows(
+    qkv: &DeviceBuffer<f32>, k_off: usize, v_off: usize, in_stride: usize, q_norm: &DeviceBuffer<f32>, k_norm: &DeviceBuffer<f32>, st: &mut AttnDevState, sc: &mut QsaScratch,
+    o: &mut DeviceBuffer<f32>, o_stride: usize, pos: &DeviceBuffer<i32>, t: usize, rope_dims: usize, base: f32, eps: f32,
+) -> Result<()> {
+    let (nh, nkv) = (st.nh, st.nkv);
+    assert!(t >= 1 && t <= sc.rows && pos.len() >= t && st.q.len() >= t * nh * 256 && sc.scs.len() >= t * nh * QSA_SEL_STRIDE);
+    assert!(qkv.len() >= (t - 1) * in_stride + v_off + nkv * 256 && o.len() >= (t - 1) * o_stride + nh * 256);
+    let b = qkv.as_ptr();
+    ck(unsafe {
+        sys::wm_attn_sel_rows(
+            b, b.add(k_off), b.add(v_off), q_norm.as_ptr(), k_norm.as_ptr(), st.q.as_mut_ptr(), st.k.as_mut_ptr(), st.v.as_mut_ptr(), std::ptr::null(),
+            sc.scs.as_mut_ptr(), sc.part.as_mut_ptr(), o.as_mut_ptr(), pos.as_ptr(), rope_dims as c_int, base, eps, nh as c_int, nkv as c_int, t as c_int,
+            in_stride as c_int, o_stride as c_int, 1, 0, cur_stream(),
         )
     })
 }
