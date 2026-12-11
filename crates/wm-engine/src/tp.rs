@@ -69,6 +69,8 @@ pub struct TpState {
     pf: Option<prefill::PfState>,
     /// C2: per-card whole-layer KV staging while a prompt runs over paged KV (empty otherwise).
     kv_stage: Vec<prefill::KvStage>,
+    /// C8: host copies of promoted layers, freed with the state (freeing pinned memory synchronises the device)
+    kv_retired: Vec<cu::KvPaged>,
     /// E078: the drafter's KV cache and scratch (when the engine has one).
     mtp: Option<mtp::MtpState>,
     /// Host time to enqueue the last token (up to the logits download), µs: diagnostic for launch-bound decode.
@@ -432,7 +434,7 @@ impl<'a> TpEngine<'a> {
             }
             None => None,
         };
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, kv_stage: vec![], mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, kv_stage: vec![], kv_retired: vec![], mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).

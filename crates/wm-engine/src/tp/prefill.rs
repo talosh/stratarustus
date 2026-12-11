@@ -216,14 +216,13 @@ impl<'a> TpEngine<'a> {
             }
             Ok(())
         })?;
-        self.kv_stage_end(st)?;
         // E097: the chunk scratch is released after the prompt (decode's verify-window state allocates next;
-        // `WM_PF_KEEP=1` keeps it for the next request)
+        // `WM_PF_KEEP=1` keeps it for the next request). C8: before the KV stage ends, so a promotion can use it.
         if std::env::var("WM_PF_KEEP").as_deref() != Ok("1") {
             st.pf = None;
             cu::prefill_scratch_release();
         }
-        Ok(())
+        self.kv_stage_end(st)
     }
 
     fn prefill_chunk(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
@@ -606,6 +605,9 @@ impl<'a> TpEngine<'a> {
         }
         st.kv_stage.clear();
         let end = st.pos;
+        if self.kv_promote(st, end)? {
+            return Ok(());
+        }
         for pair in st.layers.iter_mut() {
             for (c, ls) in pair.iter_mut().enumerate() {
                 if let MixState::Attn(a) = &mut ls.mix {
@@ -632,6 +634,65 @@ impl<'a> TpEngine<'a> {
             }
         }
         Ok(())
+    }
+
+    /// C8: after a paged prompt, when the whole context's KV fits on both cards with `WM_KV_PROMOTE_MARGIN` MiB to
+    /// spare (default 384: the decode state that grows later), make every paged layer resident (rows uploaded from the
+    /// host copy, pages and host copy released): the paged decode path's resolve and misses go away. `WM_KV_PROMOTE=0`
+    /// keeps the pools. Later prompts over a promoted state take the resident path.
+    fn kv_promote(&self, st: &mut TpState, end: usize) -> R<bool> {
+        if std::env::var("WM_KV_PROMOTE").as_deref() == Ok("0") {
+            return Ok(false);
+        }
+        let margin = std::env::var("WM_KV_PROMOTE_MARGIN").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(384) << 20;
+        for c in 0..2 {
+            let need: usize = st
+                .layers
+                .iter()
+                .map(|p| match &p[c].mix {
+                    MixState::Attn(a) if a.paged.is_some() => {
+                        let (kr, vr) = a.row_bytes();
+                        // whole 2 MiB granules per buffer
+                        (a.cap * kr).div_ceil(2 << 20) * (2 << 20) + (a.cap * vr).div_ceil(2 << 20) * (2 << 20)
+                    }
+                    _ => 0,
+                })
+                .sum();
+            cu::set_device(self.devs[c]).map_err(e)?;
+            let free = cu::mem_info().0;
+            if need == 0 || need + margin > free {
+                return Ok(false);
+            }
+        }
+        // uploads queued on both cards (one sync per card at the end); the host copies retire with the state
+        for pair in st.layers.iter_mut() {
+            for (c, ls) in pair.iter_mut().enumerate() {
+                if let MixState::Attn(a) = &mut ls.mix {
+                    if a.paged.is_none() {
+                        continue;
+                    }
+                    cu::set_device(self.devs[c]).map_err(e)?;
+                    let (kr, vr) = a.row_bytes();
+                    let _m = cu::mem::scope(cu::mem::Tag::KvMain);
+                    let mut k = DeviceBuffer::<f32>::new(a.cap * kr / 4).map_err(e)?;
+                    let mut v = DeviceBuffer::<f32>::new(a.cap * vr / 4).map_err(e)?;
+                    let pg = a.paged.take().unwrap();
+                    pg.copy_rows(k.as_mut_ptr() as *mut _, 0, end, kr, true, false).map_err(e)?;
+                    pg.copy_rows(v.as_mut_ptr() as *mut _, 0, end, vr, false, false).map_err(e)?;
+                    a.k = k;
+                    a.v = v;
+                    st.kv_retired.push(pg);
+                }
+            }
+        }
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            cu::stream_synchronize().map_err(e)?;
+        }
+        if std::env::var("WM_MEM_LOG").is_ok() {
+            eprintln!("[mem] C8: paged KV promoted to resident at {end} positions");
+        }
+        Ok(true)
     }
 
     fn mixer_chunk_inner(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut PrefillScratch, mut qsa: Option<&mut cu::QsaScratch>, mut dense: Option<&mut cu::QsaScratch>, t: usize) -> R<()> {

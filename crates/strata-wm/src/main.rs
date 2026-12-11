@@ -615,6 +615,11 @@ fn generate(args: &[String]) -> Result<(), String> {
     } else {
         0.0
     };
+    // `WM_PROFILE_DECODE=1`: cudaProfilerStart / Stop around the decode (nsys --capture-range=cudaProfilerApi)
+    let prof = std::env::var("WM_PROFILE_DECODE").as_deref() == Ok("1");
+    if prof {
+        wm_cuda::profiler(true);
+    }
     let decode_start = std::time::Instant::now();
     // E058: speculative greedy decoding with verify windows and a prompt-lookup drafter (WM_SPEC=lookup, --tp).
     // Exact: a draft is kept only if it equals the window's own greedy choice at that row.
@@ -735,6 +740,9 @@ fn generate(args: &[String]) -> Result<(), String> {
         }
     }
     let decode_seconds = decode_start.elapsed().as_secs_f64();
+    if prof {
+        wm_cuda::profiler(false);
+    }
     wm_cuda::mem_log("after generation", &mdevs);
     drop(st);
     wm_cuda::mem_log("after session destruction", &mdevs);
