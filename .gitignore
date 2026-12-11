@@ -17,3 +17,5 @@ __pycache__/
 
 # Local continuation history from sessions with read-only Git metadata.
 /continuation.bundle
+# local prompt fixtures whose source text is not cleared for this public repo (Q6F spec: keep outside Git)
+/bench/ctx/mix-*.tokens

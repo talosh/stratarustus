@@ -12,6 +12,7 @@ const USAGE: &str = "usage:
       streamed from the host (v0); --gpus = experts resident, layers split at --split over two cards;
       writes taps.bin + logits.bin (oracle formats) and routing.txt
       --prefill-prefixes 256,257,... with --gpus 0,1 --tp runs each prefix from fresh state and writes its final logits
+      --score-tail K (with --gpus 0,1 --tp): chunked prefill of all but the last K+1 tokens, then K teacher-forced decode rows
   strata-wm generate (--tokens 1,2,3 | --tokens-file f) [--max-new 64] [--gpus 0,1 [--split 21 | --tp]] <trunk.gguf> <ple-shard.gguf>
       greedy decode on the engine (prompt fed token by token for now); prints the ids and ms per token
   strata-wm --serve [--gpus 0,1] [--max-context N] [--model-name S] <trunk.gguf> <ple-shard.gguf>
@@ -326,6 +327,7 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
     let mut no_taps = false;
     let mut tp = false;
     let mut prefill_prefixes: Option<Vec<usize>> = None;
+    let mut score_tail: Option<usize> = None;
     let mut logits_from = 0usize;
     let mut pos = vec![];
     let mut i = 0;
@@ -358,6 +360,10 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
                 );
                 i += 1;
             }
+            "--score-tail" => {
+                score_tail = Some(args.get(i + 1).ok_or(USAGE)?.parse().map_err(|_| "--score-tail <positions>")?);
+                i += 1;
+            }
             "--logits-from" => {
                 logits_from = args.get(i + 1).ok_or(USAGE)?.parse().map_err(|_| "--logits-from <position>")?;
                 i += 1;
@@ -377,6 +383,9 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
         .filter(|s| !s.is_empty())
         .map(|s| s.parse().map_err(|e| format!("token {s}: {e}")))
         .collect::<Result<_, _>>()?;
+    if score_tail.is_some() && (!tp || !matches!(gpus.as_deref(), Some([_, _]))) {
+        return Err("--score-tail needs --gpus a,b --tp".into());
+    }
     if let Some(prefixes) = &mut prefill_prefixes {
         if !tp || !matches!(gpus.as_deref(), Some([_, _])) {
             return Err("--prefill-prefixes needs --gpus a,b --tp".into());
@@ -410,7 +419,7 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
                 None
             };
             let mut en = wm_engine::AnyEngine::load(&ggufs, pl, tp_devs)?;
-            en.set_taps(!no_taps && prefill_prefixes.is_none());
+            en.set_taps(!no_taps && prefill_prefixes.is_none() && score_tail.is_none());
             eprintln!("engine: {}; loaded in {:.1} s", en.describe(), t0.elapsed().as_secs_f64());
             Some(en)
         }
@@ -419,6 +428,25 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let dir = std::path::Path::new(out);
     let mut logits = std::io::BufWriter::new(std::fs::File::create(dir.join("logits.bin")).map_err(|e| e.to_string())?);
+    if let Some(k) = score_tail {
+        // Q6F-N: chunked prefill of tokens[..n-k-1], then teacher-force tokens[n-k-1..n-1] through the decode path:
+        // k LOGS rows, at positions n-k-1 .. n-2 (each row predicts the next prompt token)
+        let en = engine.as_ref().ok_or("--score-tail needs a GPU engine")?;
+        let n = tokens.len();
+        if k == 0 || k + 2 > n {
+            return Err(format!("--score-tail {k}: the prompt has {n} tokens"));
+        }
+        let mut state = en.new_state()?;
+        let t0 = std::time::Instant::now();
+        en.prefill(&mut state, &tokens[..n - k - 1], tokens[n - k - 1])?;
+        eprintln!("score-tail: prefilled {} in {:.1} s", n - k - 1, t0.elapsed().as_secs_f64());
+        for p in n - k - 1..n - 1 {
+            let row = en.forward(&mut state, tokens[p])?.logits;
+            write_logit_row(&mut logits, p, &row).map_err(|e| e.to_string())?;
+        }
+        eprintln!("score-tail: {k} positions in {:.1} s", t0.elapsed().as_secs_f64());
+        return logits.flush().map_err(|e| e.to_string());
+    }
     if let Some(prefixes) = prefill_prefixes {
         let en = engine.as_ref().ok_or("prefill probe needs a GPU engine")?;
         for n in prefixes {
@@ -635,8 +663,9 @@ fn generate(args: &[String]) -> Result<(), String> {
     // E080: confidence gates (drafter top probability): first draft below WM_MTP_MIN1 -> plain single-token step;
     // the chain ends once the product of draft probabilities falls below WM_MTP_MIN. WM_MTP_LOG=<file>: per draft "j prob accepted reached".
     let envf = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
-    // E080 sweep on the L4 prompts: depth 3 with the chain cut at 0.5 is best; first-draft gating did not pay
-    let (mtp_min1, mtp_min) = (envf("WM_MTP_MIN1", 0.0), envf("WM_MTP_MIN", 0.5));
+    // E080 sweep on the L4 prompts: depth 3 with the chain cut at 0.5 was best; first-draft gating did not pay.
+    // Q6F-D2 (8 chat workloads, 4 reps, the current drafter): cut 0.8 at depth 3, +4.3% geomean over 0.5, ids unchanged
+    let (mtp_min1, mtp_min) = (envf("WM_MTP_MIN1", 0.0), envf("WM_MTP_MIN", 0.8));
     let mut mtp_log = std::env::var("WM_MTP_LOG").ok().map(|f| std::fs::File::create(f).map(std::io::BufWriter::new)).transpose().map_err(|e| e.to_string())?;
     let mut singles = 0usize;
     let mut draft_s = 0f64; // E083: wall time spent in the drafter

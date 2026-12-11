@@ -1,0 +1,79 @@
+# Q6 final optimisation campaign (Q6F) — two P5000s, UD-Q6_K_XL
+
+This campaign starts from commit `364f0bc`. Each experiment has a Q6F row in `EXPERIMENTS.md`. Release gates are in
+[Q6_PRODUCTION_QUALIFICATION.md](Q6_PRODUCTION_QUALIFICATION.md). This file holds the current state; Git keeps the history.
+
+## Precision configuration (unchanged in this campaign)
+
+| Part | Production arithmetic | Exact mode |
+|---|---|---|
+| Trunk weights | Q6_K (file), Q8_0 planes for dense (file Q8_0) | same |
+| Dense projections, prefill and decode | int8 activations, DP4A, f32 accumulation | `WM_ACT=f32` (window path) |
+| Routed experts, prefill | two int8 planes (residual ~1/127², near-exact) | `WM_ACT=f32` |
+| Routed experts, decode / verify | int8 activations | `WM_ACT=x2` / `f32` |
+| KV | f16 storage, f32 compute (owner decision C3) | `WM_KV=f32` |
+| QSA compressed keys | f16 storage, f32 scores (V10) | `WM_QSA_COMP=f32` |
+| GDN state | f32 | — |
+| Drafter | Q6_K experts (requantised from Q8_0), drafts only | — |
+
+## Baseline (364f0bc, `bench/runs/q6f-base-364f0bc`)
+
+Fixtures are source-code needle prompts (`bench/ctx/make_fixture.py`). Capacity is the prompt plus 512 positions. 400 new tokens; rep 1 (cold page cache).
+
+| Context | Prefill t/s (MTP run) | Plain greedy t/s | MTP emitted t/s | Drafts accepted | KV during decode |
+|---|---|---|---|---|---|
+| 512 | 784 | 75.0 | 94.1 | 207/301 | resident |
+| 2K | 948 | 69.4 | 99.3 | 266/324 | resident |
+| 8K | 1,020 | 69.7 | 112.7 | 283/314 | resident |
+| 16K | 1,033 | 69.4 | 88.3 | 222/320 | resident |
+| 32K | 1,033 | 69.1 | 84.0 | 205/304 | resident |
+| 48K | 1,027 | 68.8 | 96.4 | 250/331 | resident |
+| 64K | 1,002 | 68.3 | 94.0 | 246/329 | promoted |
+| 80K | 991 | 67.9 | 111.0 | 283/316 | promoted |
+| 96K | 981 | 67.2 | 77.0 | 198/363 | promoted |
+| 112K | 968 | 66.8 | 85.1 | 233/361 | promoted |
+| 128K | 957 | 66.3 | 68.6 | | promoted |
+| 192K | 915 | 59.6 | 78.3 | | paged |
+| 252K | 871 | | 73.0 | | paged |
+
+**Context scaling.**
+- **Plain greedy** decode loses only 4.9% from 8K to 128K (69.7 → 66.3 t/s), so C95 for greedy is about 128K.
+  - The drop to 59.6 at 192K is the paged KV path: 192K does not fit resident.
+- **MTP emitted t/s** follows the draft acceptance of the generated text (55–90% on these fixtures), not the context length.
+
+## Accepted
+
+| ID | Change | Measured effect |
+|---|---|---|
+| Q6F-I1 | Prompt-end checkpoints in serve | Multi-turn turn after a template rewrite: TTFT 101.2 → 0.43 s at 98K, 16.2 → 0.40 s at 16K; ids identical to a cold run |
+| Q6F-J | Drafter ring KV zero-initialised; serve robustness suite | No unread uninitialised memory after a cancel followed by a changed suffix |
+| Q6F-C10/C10b | Promoted KV sized to occupancy + 16K positions (minimal + 1K), grown on demand, demoted to paged KV when growth does not fit; generic decode margin 96 → 64 MiB (measured 53–55); failed allocations no longer leave cudart's last error set | At the 256K production ceiling: 128K greedy 58.3 → **66.2** t/s, MTP 62.1 → **68.6**; 96K greedy 62.3 → 67.3, MTP 71.4 → 77.0. Ids identical to baseline in every case, demotion included |
+| Q6F-D2 | MTP chain cut 0.5 → 0.8 (depth 3); per-request `mtp_depth` / `mtp_min` serve keys | Geomean emitted t/s over 8 chat workloads 100.5 → **104.8** (+4.3%), better in all 4 interleaved reps; 576 runs identical to greedy |
+
+## Rejected
+
+| ID | Idea | Why |
+|---|---|---|
+| Q6F-A2 r4 | Four expert rows per thread (bitwise) | Spills at 2 CTAs/SM. 1 CTA/SM is 1.7× slower (load phase not overlapped). Tiles of 8 pairs: equal to production |
+| Q6F-A2 g8 | Four rows over half the k-slice (category 2) | gate_up −4%, down +40% (extra shuffle reductions) |
+| Q6F-B2 | Dense GEMM pipelining: double-buffered tiles, 4-block stages, 1 or 3 CTAs/SM (all bitwise) | At most 2–4% on dense (~0.5–1% of prefill); 1 CTA/SM 1.2–1.4× slower |
+
+## Findings
+
+- **P5000 rate model** (`bench/kern/hwpeak.cu`; per SM per clock):
+  - IDP4A 122.8 and FFMA 122.8; I2F 31.7;
+  - LDS.128 0.19 warp instructions, with no broadcast benefit;
+  - DRAM 257 GB/s.
+- **Expert GEMM** (layer 20, 1024 rows; `bench/kern/moe_bench.cu` on real dumped weights and routing):
+  - gate_up 5.27 ms, down 3.61 ms. That is about 18% of DP4A peak at two planes.
+  - The compute loop alone (no loads) takes 4.19 ms; without its shared loads, 1.59 ms.
+  - Raising rows per shared load did not help (above). The loop is bound by load-to-use latency under the 128-register cap at 2 CTAs/SM.
+  - Routing is skewed: median 3 pairs per expert, 86 of 256 experts empty, max 707.
+- **Dense GEMM** (`bench/kern/mmq_bench.cu`, per-card shapes, 1024 rows):
+  - production runs at 9.5–12.2 TOPS; DP4A alone reaches peak;
+  - removing either the global fetch or the inner shared loads saves 15–28%; removing both saves 58%. The memory-pipe costs compound;
+  - neither the scale epilogue (0–10%) nor I2F (0%) is the limit.
+- **64K prefill profile** (nsys, 972 t/s):
+  - GPUs 93.4% busy;
+  - experts 36.9%, dense 24.6%, attention (sparse selection, QSA) ~14%, GDN recurrence 6.5%, hyper-connection rows ~6%.
+- **Capacity matters for decode.** A state sized for a 256K ceiling could not promote its KV at 96K–128K before C10: −7 to −12% decode.

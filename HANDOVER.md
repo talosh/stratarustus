@@ -67,6 +67,28 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
   Capture VRAM on both devices. One sample answers the capacity question. A timing claim requires
   a separate paired run.
 
+## Q6 final campaign (Q6F) tools
+
+- Reports: [docs/Q6_FINAL_OPTIMISATION.md](docs/Q6_FINAL_OPTIMISATION.md) (speed) and [docs/Q6_PRODUCTION_QUALIFICATION.md](docs/Q6_PRODUCTION_QUALIFICATION.md) (gates).
+- **Dev builds go to `target/q6f`** (`cargo build --release --offline --target-dir target/q6f`). `target/release` stays at the baseline binary while sweeps run from it. Do not rebuild a binary that a queued job will exec: flock execs the binary when it gets the lock, not when it is queued.
+- Context sweep: `bench/ctx/sweep.sh <run dir> <max new> <arms> <fixtures...> [-- ENV=val]`.
+  - `BIN=` selects the binary; `REPS=` sets interleaved reps; `CAP_<name>=` sets per-fixture capacity.
+  - Fixtures come from `bench/ctx/make_fixture.py` (source-code needles) and live in a local directory outside Git.
+  - Writes `rows.tsv`, plus `raw/` (ignored).
+- Expert GEMM on real weights:
+  - `WM_DUMP_MOE=<dir>` dumps one `moe_chunk` call.
+  - `bench/kern/moe_bench.cu` replays it bitwise and times the stages. Build line is in its header.
+  - `bench/kern/hwpeak.cu` measures the per-SM issue rates (HARDWARE.md).
+- Serve tests:
+  - `bench/serve/proto.py` is a line-protocol driver.
+  - `ckpt_test.py`: checkpoint restore == cold.
+  - `robust_test.py`: tiny prompts, STOP/resume, restore, seeded sampling.
+- MTP: `bench/mtp/workloads.py` (chat workloads) and `bench/mtp/mtp_sweep.py`. The sweep uses per-request `mtp_depth=` / `mtp_min=` serve keys and checks every config against greedy.
+- Serve checkpoints:
+  - Taken at the last `<|im_start|>` of each prompt; at most 2 kept.
+  - `WM_CKPT=0` disables them.
+  - Log line `GEN ... -> restore P`.
+
 ## Engine switches (all read once at load)
 
 - Q6 two-card prefill uses up to 256 rows per chunk when the model layout supports it. `WM_PREFILL=window` selects E066. `WM_ACT=f32|x2|x3` and nonplanar layouts use windows to preserve their arithmetic and layout. Larger `WM_PREFILL_CHUNK` values are experimental.
@@ -74,7 +96,7 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - `WM_PLE_T=0` reverts E068 (batched PLE projections in windows); `WM_ATTN_ROWS=0` reverts E070 (window attention in one launch per layer).
 - `WM_ATTN_SCORE8=0` reverts E071 (attention scores by a shared-K kernel; −7% decode at 2k context).
 - `WM_SPEC=lookup WM_SPEC_NGRAM=3` (opt-in, E076): exact prompt-lookup speculation, greedy output identical; +1.4% / +11% / +2.9% emitted t/s on code / JSON / prose.
-- **MTP speculation is the default with `--tp` (E083)** when `<model dir>/mtp-rt` exists; `WM_SPEC=off` gives plain greedy decoding (A/B plain arms must set it). Settings `WM_MTP_DEPTH=3 WM_MTP_MIN=0.5` (E078–E080): exact speculation with the model's MTP block as the drafter (card 0, about +1 GiB; needs window prefill). Greedy output identical to plain decoding on the L4 prompts. Emitted t/s with the defaults (depth 3, chain cut when the product of draft probabilities < `WM_MTP_MIN`=0.5, E080) and E084–E087: code 115.1, JSON 119.0, prose 108.2 (plain 76.8 / 74.9 / 75.9); TTFT +4–5% (the drafter fills its cache from every prompt row). `WM_MTP_ROWS=0` runs drafter rows one at a time (E079 revert).
+- **MTP speculation is the default with `--tp` (E083)** when `<model dir>/mtp-rt` exists; `WM_SPEC=off` gives plain greedy decoding (A/B plain arms must set it). Settings `WM_MTP_DEPTH=3 WM_MTP_MIN=0.8` (E078–E080; the cut moved 0.5 → 0.8 in Q6F-D2: +4.3% geomean over 8 chat workloads, 4 reps, ids unchanged; per request: serve keys `mtp_depth=` / `mtp_min=`): exact speculation with the model's MTP block as the drafter (card 0, about +1 GiB; needs window prefill). Greedy output identical to plain decoding on the L4 prompts. Emitted t/s with the defaults (depth 3, chain cut when the product of draft probabilities < `WM_MTP_MIN`=0.5, E080) and E084–E087: code 115.1, JSON 119.0, prose 108.2 (plain 76.8 / 74.9 / 75.9); TTFT +4–5% (the drafter fills its cache from every prompt row). `WM_MTP_ROWS=0` runs drafter rows one at a time (E079 revert).
 - `WM_WIN_GRAPH=0` reverts T004 (branch `rtx6000`): with `WM_GRAPH=1`, verify / prefill windows and GDN bank commits replay as two-card CUDA graphs (bank commit by device copy instead of pointer swap). Bitwise; +15% emitted t/s with MTP on 2x RTX 6000.
 - Window path (E084–E087, all bitwise and default): `WM_WIN_STAGE=0` (synchronous window prep), `WM_Q8T_SMEM=0` (old T-row planar matvec), `WM_GR_PRE=0` (no GatedResidual prepasses); `WM_MTP_SIDE=1` (opt-in, slower: drafter prompt passes on a side stream).
 - `WM_DUMP_H=<file>` (study hook, E077): append the trunk's final residual streams (f32 [8192]) of every single-token forward; `strata-wm mtp-accept` measures drafter acceptance offline from such a dump on the CPU.

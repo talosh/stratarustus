@@ -61,6 +61,13 @@ The thresholds are provisional. M2 fixes them by measuring the oracle against it
 | L5 speculative | MTP output == non-speculative greedy output; rollback tests for KV, recurrent state, positions | exact token equality |
 | L6 context | prefix-cache reuse == cold run; needle retrieval at 32K / 128K / 256K | exact logits match for cache-hit vs cold (same kernels); retrieval pass |
 
+### L6 scope notes (Q6F-I1, Q6F-J)
+
+- **Checkpoint restore == cold** is exact: same ids, same draft acceptance (`bench/serve/ckpt_test.py`). It holds because a restored prefix was *prefilled*.
+- **Decoded history is not prefill-equal.** Tokens the engine generated were computed by decode arithmetic (int8 activations for the experts), so their KV and recurrent state differ from prefilling the same ids (two-plane experts). A later turn that resumes after them is therefore compared with a *resume* run, not with a cold prefill of the whole conversation. This is by design; it is not a reuse bug.
+- **Cancellation**: a STOP mid-prefill followed by the same prompt resumes exactly (tested at 15/50/90%). A STOP during decode followed by a replay is deterministic (`bench/serve/robust_test.py` S5).
+- **Drafter after cancel**: the drafter's window start is computed from the intended prompt end. A cancel followed by a shorter or changed suffix can leave drafter rows unwritten. Their ring KV is zeroed at allocation (Q6F-J). This lowers acceptance only; the output stays exact (L5).
+
 ## Running
 
 - Oracle round trip: `bench/oracle/dump.sh <name> bench/configs/ref-q6-2x.json <gpu> <max-new> "<text>"`, then `strata-wm oracle-compare bench/oracle/out/<a> bench/oracle/out/<b>`. `NODET=1` dumps with default settings.

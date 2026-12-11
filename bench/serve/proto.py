@@ -13,13 +13,17 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-MD = os.environ.get("MD", "/home/agent/Strata-data-qwen4/models/qwen4-35b-a3b")
+MD = os.environ.get("MD", "")  # model directory (host-specific: set MD)
 WEIGHTS = [f"{MD}/trunk40-UD-Q6_K_XL.gguf", f"{MD}/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"]
-LOCK = "/mnt/StorageMedia/agent/gpu.lock"
+LOCK = os.environ.get("GPU_LOCK", "")  # host-specific: set GPU_LOCK
 
 
 class Engine:
     def __init__(self, exe=None, max_context=40000, extra_args=(), env=None, log="/dev/null", lock=True):
+        if not MD:
+            raise RuntimeError("set MD to the model directory (trunk40-UD-Q6_K_XL.gguf and the PLE shard)")
+        if lock and not LOCK:
+            raise RuntimeError("set GPU_LOCK to the GPU lock file (every engine start runs under flock on it)")
         exe = exe or os.path.join(ROOT, "target/release/strata-wm")
         e = dict(os.environ)
         e.update({"WM_Q8_PLANES": "1", "WM_GRAPH": "1"})

@@ -205,6 +205,32 @@ Two P5000s, H2 tensor parallel, `strata-wm generate` with warm pages. The values
 
 On the A4-6 baseline (2026-12-10): 2K with MTP 387 → 956 t/s; 8K 451 → 945 t/s.
 
+## Q6 final-campaign baseline (Q6F-0, commit 364f0bc), 2026-12-11
+
+Two P5000s, H2 tensor parallel, `strata-wm generate` via `bench/ctx/sweep.sh`. Run `bench/runs/q6f-base-364f0bc`; per-run config, binary hash and clocks are in that directory.
+- **Settings:** `WM_Q8_PLANES=1 WM_GRAPH=1`, capacity = prompt + 512, 400 new tokens.
+- **Arms:** MTP (defaults then: depth 3, cut 0.5) and plain greedy (`WM_SPEC=off`).
+- **Fixtures:** source-code needle prompts (`bench/ctx/make_fixture.py`, kept outside Git). The needle was found in every run.
+- **Reps:** 2, interleaved. Values are means. The two reps agree within 0.3% (one MTP outlier at 2K: 99.3 / 104.6), and their id streams are identical at every size.
+
+| Context | Prefill t/s | Greedy decode t/s | MTP emitted t/s | KV during decode |
+|---|---|---|---|---|
+| 512 | 782 | 75.0 | 94.0 | resident |
+| 2K | 960 | 69.5 | 102.0 | resident |
+| 8K | 1,021 | 69.7 | 112.9 | resident |
+| 16K | 1,032 | 69.4 | 88.2 | resident |
+| 32K | 1,033 | 69.1 | 83.9 | resident |
+| 48K | 1,027 | 68.8 | 96.5 | resident |
+| 64K | 1,001 | 68.3 | 94.0 | promoted (C8) |
+| 80K | 992 | 67.9 | 111.1 | promoted |
+| 96K | 981 | 67.3 | 77.1 | promoted |
+| 112K | 968 | 66.8 | 85.2 | promoted |
+| 128K | 957 | 66.3 | 68.7 | promoted |
+| 192K | 914 | 59.5 | 78.1 | paged |
+| 252K | 869 | 59.8 | 72.5 | paged |
+
+Prefill is the MTP arm's (greedy prefill is within 1% above 8K). MTP emitted t/s depends on how predictable the generated text is, not on the context length. Q6F results against this baseline: [docs/Q6_FINAL_OPTIMISATION.md](docs/Q6_FINAL_OPTIMISATION.md).
+
 ## Embeddings: strata-embed, bge-small-en-v1.5 Q8_0 (RTX 6000 host, GPU 1), 2026-12-11
 
 Same model, GGUF and normalisation in every arm; inputs fixed by a seeded generator (config in each run directory).

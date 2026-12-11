@@ -20,6 +20,8 @@ EXE=$REPO/target/release/strata-wm
 UPSTREAM_TERMINAL=$REPO/upstream/strata/terminal
 PORT=8097
 HOST=127.0.0.1
+MAX_CONTEXT=262144   # Q6F: the production candidate's ceiling (KV promotion sizes to occupancy, C10)
+EMBED_PORT=8098      # the in-process embedding service (EM6); never the production 8095
 READY_S=900
 # shellcheck disable=SC1091
 . "$D/serve.env"
@@ -30,16 +32,17 @@ URL=http://$HOST:$PORT
 mkdir -p "$D/logs" "$D/home/.config"
 
 render() {
-    "$PY" - "$REPO/config/serve/strata-wm-q6.json.template" "$D" "$EXE" "$MODEL_DIR" "$TOKENIZER" "$PORT" <<'PY'
+    "$PY" - "$REPO/config/serve/strata-wm-q6.json.template" "$D" "$EXE" "$MODEL_DIR" "$TOKENIZER" "$PORT" "$MAX_CONTEXT" "$EMBED_PORT" <<'PY'
 import json
 from pathlib import Path
 import sys
 
-template, workdir, engine, model, tokenizer, port = sys.argv[1:]
+template, workdir, engine, model, tokenizer, port, max_context, embed_port = sys.argv[1:]
 config = json.loads(Path(template).read_text())
 config.update(exe=engine, cwd=workdir, tokenizer=tokenizer,
               log=str(Path(workdir) / "logs/engine.log"), port=int(port))
-config["args"] = [arg.replace("@MODEL_DIR@", model) for arg in config["args"]]
+config["args"] = [arg.replace("@MODEL_DIR@", model).replace("@MAX_CONTEXT@", max_context).replace("@EMBED_PORT@", embed_port)
+                  for arg in config["args"]]
 Path(workdir, "strata-wm-q6.json").write_text(json.dumps(config, indent=2) + "\n")
 PY
 }

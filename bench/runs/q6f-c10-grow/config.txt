@@ -1,0 +1,5 @@
+extra: WM_KV_GROW=0
+binary: a6d8c83eda2e76c7ba508f608e9152ff06d88523891457439425ef391c1ce655  target/q6f/release/strata-wm
+index, clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], temperature.gpu
+0, 1733 MHz, 4513 MHz, 180.00 W, 70
+1, 1733 MHz, 4513 MHz, 180.00 W, 77

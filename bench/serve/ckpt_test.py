@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 import proto  # noqa: E402
 import tok_ids  # noqa: E402
 
-TK = os.environ.get("TK", "/home/agent/Strata-data-qwen4/packs/qwen4-35b-a3b-ud-q6_k_xl/tokenizer")
+TK = os.environ.get("TK", "")  # host-specific: set TK
 IM_START, IM_END = 248045, 248046
 
 

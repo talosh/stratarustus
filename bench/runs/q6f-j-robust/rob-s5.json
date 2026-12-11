@@ -1,0 +1,18 @@
+{
+ "env": {},
+ "max_context": 40000,
+ "doc_tokens": 32767,
+ "results": [
+  {
+   "scenario": "S5-stop-decode",
+   "pass": true,
+   "emitted": 133,
+   "fin": "cancel",
+   "resume": 32937,
+   "replay_same": true,
+   "first_diff_vs_cold": null
+  }
+ ],
+ "all_pass": true,
+ "time": 1797006924.9946928
+}

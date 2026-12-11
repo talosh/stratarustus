@@ -1,0 +1,198 @@
+{
+ "env": {
+  "WM_KV_STORAGE": "paged",
+  "WM_KV_GROW": "0",
+  "WM_MEM_LOG": "1"
+ },
+ "max_context": 40000,
+ "doc_tokens": 32767,
+ "results": [
+  {
+   "scenario": "S1-1tok",
+   "pass": true,
+   "done": [
+    "8",
+    "1",
+    "564.8",
+    "191.7",
+    "length",
+    "2",
+    "7",
+    "0",
+    "0",
+    "0"
+   ],
+   "err": null
+  },
+  {
+   "scenario": "S1-2tok",
+   "pass": true,
+   "done": [
+    "8",
+    "2",
+    "514.0",
+    "134.8",
+    "length",
+    "3",
+    "6",
+    "0",
+    "0",
+    "0"
+   ],
+   "err": null
+  },
+  {
+   "scenario": "S1-3tok",
+   "pass": true,
+   "done": [
+    "8",
+    "3",
+    "554.3",
+    "113.7",
+    "length",
+    "5",
+    "5",
+    "0",
+    "0",
+    "0"
+   ],
+   "err": null
+  },
+  {
+   "scenario": "S2-stop15",
+   "pass": true,
+   "stop_done": [
+    "0",
+    "32793",
+    "6644.7",
+    "0.0",
+    "cancel",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+   ],
+   "resume": 6144,
+   "same": true,
+   "done": [
+    "32",
+    "32793",
+    "26180.5",
+    "417.5",
+    "length",
+    "19",
+    "30",
+    "6144",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "scenario": "S2-stop50",
+   "pass": true,
+   "stop_done": [
+    "0",
+    "32793",
+    "18438.3",
+    "0.0",
+    "cancel",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+   ],
+   "resume": 18432,
+   "same": true,
+   "done": [
+    "32",
+    "32793",
+    "14404.5",
+    "415.1",
+    "length",
+    "19",
+    "30",
+    "18432",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "scenario": "S2-stop90",
+   "pass": true,
+   "stop_done": [
+    "0",
+    "32793",
+    "30354.1",
+    "0.0",
+    "cancel",
+    "0",
+    "0",
+    "0",
+    "0",
+    "0"
+   ],
+   "resume": 30720,
+   "same": true,
+   "done": [
+    "32",
+    "32793",
+    "2528.6",
+    "422.0",
+    "length",
+    "19",
+    "30",
+    "30720",
+    "0",
+    "0"
+   ]
+  },
+  {
+   "scenario": "S3-shorter",
+   "pass": true,
+   "fed": 18432,
+   "resume": 18432,
+   "same": true,
+   "acc": [
+    "0",
+    "1"
+   ],
+   "acc_cold": [
+    "0",
+    "1"
+   ]
+  },
+  {
+   "scenario": "S4-restore",
+   "pass": true,
+   "resume": 32787,
+   "ttft": 0.3939852714538574,
+   "ttft_cold": 32.82242155075073,
+   "same": true
+  },
+  {
+   "scenario": "S4-diverge-early",
+   "pass": true,
+   "resume": null,
+   "same": true
+  },
+  {
+   "scenario": "S5-stop-decode",
+   "pass": true,
+   "emitted": 143,
+   "fin": "cancel",
+   "resume": 32947,
+   "replay_same": true,
+   "first_diff_vs_cold": 0
+  },
+  {
+   "scenario": "S6-sampled-restore",
+   "pass": true,
+   "resume": 32787,
+   "same": true
+  }
+ ],
+ "all_pass": true,
+ "time": 1797009919.6653337
+}

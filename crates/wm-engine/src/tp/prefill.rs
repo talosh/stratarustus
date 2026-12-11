@@ -190,6 +190,10 @@ impl<'a> TpEngine<'a> {
         if tokens.len() > st.cap.saturating_sub(st.pos) {
             return Err(format!("context limit {}", st.cap));
         }
+        // C10: resident KV promoted at a smaller occupancy grows before this prompt writes past it (+1: the last token)
+        if !Self::kv_paged(st) {
+            self.kv_grow(st, (st.pos + tokens.len() + 1).min(st.cap))?;
+        }
         let tt = std::env::var("WM_PF_TIME").is_ok();
         let t0 = std::time::Instant::now();
         self.kv_stage_begin(st, st.pos + tokens.len())?;
@@ -648,6 +652,13 @@ impl<'a> TpEngine<'a> {
         if self.kv_promote(st, end)? {
             return Ok(());
         }
+        self.kv_pool_setup(st, end)
+    }
+
+    /// C2: each paged layer's pool back with its fixed rows (positions < 2048) and the most recent pages (as many as
+    /// the dynamic slots hold) loaded from the host copy, the residency map rebuilt (after a prompt; C10: after a
+    /// demotion).
+    pub(super) fn kv_pool_setup(&self, st: &mut TpState, end: usize) -> R<()> {
         for pair in st.layers.iter_mut() {
             for (c, ls) in pair.iter_mut().enumerate() {
                 if let MixState::Attn(a) = &mut ls.mix {
@@ -685,9 +696,13 @@ impl<'a> TpEngine<'a> {
             return Ok(false);
         }
         let fixed = std::env::var("WM_KV_PROMOTE_MARGIN").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20);
+        // C10: occupancy + WM_KV_GROW headroom when both cards fit it, else occupancy + 1024 (kv_grow then grows the
+        // buffers, or returns to paged KV when even that does not fit)
+        let mut minimal = false;
         for c in 0..2 {
             // the decode state still to come: GDN verify banks (4 per layer with MTP, V1 sizes them to the window),
-            // plus 96 MiB for window scratch and captured graphs (measured growth 168-170 MiB with MTP at 64K-96K)
+            // plus 64 MiB for window scratch and captured graphs (C10, 96K with MTP: decode after the promotion used
+            // 147-149 MiB per card, 94 of them banks; earlier 96)
             let banks: usize = if self.mtp.is_some() {
                 st.layers
                     .iter()
@@ -699,19 +714,22 @@ impl<'a> TpEngine<'a> {
             } else {
                 0
             };
-            let margin = fixed.unwrap_or(banks + (96 << 20));
-            let need: usize = st
-                .layers
-                .iter()
-                .map(|p| match &p[c].mix {
-                    MixState::Attn(a) if a.paged.is_some() => {
-                        let (kr, vr) = a.row_bytes();
-                        // whole 2 MiB granules per buffer
-                        (a.cap * kr).div_ceil(2 << 20) * (2 << 20) + (a.cap * vr).div_ceil(2 << 20) * (2 << 20)
-                    }
-                    _ => 0,
-                })
-                .sum();
+            let margin = fixed.unwrap_or(banks + (64 << 20));
+            let need_with = |rows_of: fn(usize, usize) -> usize| -> usize {
+                st.layers
+                    .iter()
+                    .map(|p| match &p[c].mix {
+                        MixState::Attn(a) if a.paged.is_some() => {
+                            let (kr, vr) = a.row_bytes();
+                            // whole 2 MiB granules per buffer
+                            let rows = rows_of(end, a.cap);
+                            (rows * kr).div_ceil(2 << 20) * (2 << 20) + (rows * vr).div_ceil(2 << 20) * (2 << 20)
+                        }
+                        _ => 0,
+                    })
+                    .sum()
+            };
+            let (need, need_min) = (need_with(super::kv_rows_for), need_with(super::kv_rows_min));
             cu::set_device(self.devs[c]).map_err(e)?;
             let mut free = cu::mem_info().0;
             // short: in-process guests (the embedding service) give their memory back first
@@ -719,12 +737,20 @@ impl<'a> TpEngine<'a> {
                 free = cu::mem_info().0;
             }
             if std::env::var("WM_MEM_LOG").is_ok() {
-                eprintln!("[mem] C8 card {c}: resident KV needs {} MiB + margin {} MiB, free {} MiB", need >> 20, margin >> 20, free >> 20);
+                eprintln!(
+                    "[mem] C8 card {c}: resident KV needs {} MiB (minimal headroom {} MiB) + margin {} MiB, free {} MiB",
+                    need >> 20,
+                    need_min >> 20,
+                    margin >> 20,
+                    free >> 20
+                );
             }
-            if need == 0 || need + margin > free {
+            if need == 0 || need_min + margin > free {
                 return Ok(false);
             }
+            minimal |= need + margin > free;
         }
+        let rows_of: fn(usize, usize) -> usize = if minimal { super::kv_rows_min } else { super::kv_rows_for };
         // uploads queued on both cards (one sync per card at the end); the host copies retire with the state
         for pair in st.layers.iter_mut() {
             for (c, ls) in pair.iter_mut().enumerate() {
@@ -735,8 +761,10 @@ impl<'a> TpEngine<'a> {
                     cu::set_device(self.devs[c]).map_err(e)?;
                     let (kr, vr) = a.row_bytes();
                     let _m = cu::mem::scope(cu::mem::Tag::KvMain);
-                    let mut k = DeviceBuffer::<f32>::new(a.cap * kr / 4).map_err(e)?;
-                    let mut v = DeviceBuffer::<f32>::new(a.cap * vr / 4).map_err(e)?;
+                    // C10: sized to the occupancy plus headroom (grown by kv_grow when the state passes it)
+                    let rows = rows_of(end, a.cap);
+                    let mut k = DeviceBuffer::<f32>::new(rows * kr / 4).map_err(e)?;
+                    let mut v = DeviceBuffer::<f32>::new(rows * vr / 4).map_err(e)?;
                     let pg = a.paged.take().unwrap();
                     pg.copy_rows(k.as_mut_ptr() as *mut _, 0, end, kr, true, false).map_err(e)?;
                     pg.copy_rows(v.as_mut_ptr() as *mut _, 0, end, vr, false, false).map_err(e)?;
@@ -750,8 +778,9 @@ impl<'a> TpEngine<'a> {
             cu::set_device(self.devs[c]).map_err(e)?;
             cu::stream_synchronize().map_err(e)?;
         }
+        st.kv_promoted_at = end;
         if std::env::var("WM_MEM_LOG").is_ok() {
-            eprintln!("[mem] C8: paged KV promoted to resident at {end} positions");
+            eprintln!("[mem] C8: paged KV promoted to resident at {end} positions{}", if minimal { " (minimal headroom)" } else { "" });
         }
         Ok(true)
     }

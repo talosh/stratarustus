@@ -1,0 +1,67 @@
+{
+ "tol": 0.0001,
+ "doc_tokens": 32768,
+ "big_tokens": 131072,
+ "E1": {
+  "pass": true,
+  "max_1mcos_single": 3.0115362426030856e-09,
+  "max_1mcos_batch": 3.0115362426030856e-09,
+  "batch_s": 0.014850378036499023
+ },
+ "E2": {
+  "pass": true,
+  "ids_same": true,
+  "requests": 2673,
+  "failures": 0,
+  "max_1mcos": 3.0115362426030856e-09,
+  "lat_p50_ms": 8.811235427856445,
+  "lat_max_ms": 45.29166221618652,
+  "prefill_s_quiet": 32.5959,
+  "prefill_s_busy": 34.597199999999994
+ },
+ "E3": {
+  "pass": true,
+  "llm_ok": true,
+  "max_1mcos": 0.0,
+  "first_request_s": 5.543507099151611,
+  "released_by_engine": true,
+  "health_before": {
+   "device": "cuda:1 (act x2, weights q8)",
+   "last_error": null,
+   "loaded": true,
+   "loads": 1,
+   "model": "bge-small-en-v1.5",
+   "releases": 0,
+   "requests": 2687,
+   "status": "ok",
+   "uptime_s": 70,
+   "vram_arena_mib": 30.1
+  },
+  "health_after_big": {
+   "device": "cuda:1 (act x2, weights q8)",
+   "last_error": null,
+   "loaded": false,
+   "loads": 1,
+   "model": "bge-small-en-v1.5",
+   "releases": 1,
+   "requests": 2687,
+   "status": "ok",
+   "uptime_s": 208,
+   "vram_arena_mib": 0.0
+  },
+  "health_after_request": {
+   "device": "cuda:1 (act x2, weights q8)",
+   "last_error": "GPU 1: 135 MiB free, need 31 MiB + 384 MiB reserve",
+   "loaded": false,
+   "loads": 1,
+   "model": "bge-small-en-v1.5",
+   "releases": 1,
+   "requests": 2688,
+   "status": "ok",
+   "uptime_s": 213,
+   "vram_arena_mib": 0.0
+  },
+  "big_prefill_s": 137.17829999999998
+ },
+ "all_pass": true
+}

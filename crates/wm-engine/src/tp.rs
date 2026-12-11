@@ -50,6 +50,18 @@ pub struct TpEngine<'a> {
     mtp: Option<mtp::Mtp>,
 }
 
+/// C10: resident KV rows for a state that must hold positions < `upto`: the occupancy plus `WM_KV_GROW` positions
+/// (default 16384), in 4096-position steps, at most the capacity.
+pub(crate) fn kv_rows_for(upto: usize, cap: usize) -> usize {
+    let grow = std::env::var("WM_KV_GROW").ok().and_then(|v| v.parse().ok()).unwrap_or(16384usize);
+    (upto + grow).div_ceil(4096).saturating_mul(4096).min(cap)
+}
+
+/// C10: the minimal headroom when `kv_rows_for` does not fit: `upto` + 1024 positions in 1024-position steps.
+pub(crate) fn kv_rows_min(upto: usize, cap: usize) -> usize {
+    (upto + 1024).div_ceil(1024).saturating_mul(1024).min(cap)
+}
+
 /// Q6F-I1: a host copy of a state's recurrent and ring buffers at position `pos` (`TpEngine::checkpoint`).
 pub struct TpCheckpoint {
     pub pos: usize,
@@ -77,6 +89,8 @@ pub struct TpState {
     kv_stage: Vec<prefill::KvStage>,
     /// C8: host copies of promoted layers, freed with the state (freeing pinned memory synchronises the device)
     kv_retired: Vec<cu::KvPaged>,
+    /// C10: the position at which the paged KV was promoted (0: not promoted); the host copies hold rows below it
+    kv_promoted_at: usize,
     /// E078: the drafter's KV cache and scratch (when the engine has one).
     mtp: Option<mtp::MtpState>,
     /// Host time to enqueue the last token (up to the logits download), µs: diagnostic for launch-bound decode.
@@ -518,7 +532,7 @@ impl<'a> TpEngine<'a> {
             }
             None => None,
         };
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, kv_stage: vec![], kv_retired: vec![], mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).
@@ -633,7 +647,14 @@ impl<'a> TpEngine<'a> {
     }
 
     /// C2: host KV segments for positions < `upto` on every paged attention layer (outside any capture).
+    /// C10: a promoted (resident) KV sized to its occupancy grows to hold positions < `upto`; when even the minimal
+    /// growth does not fit, the state goes back to paged KV (`kv_demote`) instead of failing.
     pub(super) fn kv_grow(&self, st: &mut TpState, upto: usize) -> R<()> {
+        // C10 test hook: WM_KV_DEMOTE_AT=<pos> forces the demotion path once a promoted state reaches pos
+        if st.kv_promoted_at > 0 && std::env::var("WM_KV_DEMOTE_AT").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|p| upto > p) {
+            self.kv_demote(st)?;
+        }
+        let mut short = false;
         for pair in st.layers.iter_mut() {
             for (c, ls) in pair.iter_mut().enumerate() {
                 if let MixState::Attn(a) = &mut ls.mix {
@@ -643,9 +664,105 @@ impl<'a> TpEngine<'a> {
                             cu::set_device(self.devs[c]).map_err(e)?;
                             p.ensure_host(upto, rb).map_err(e)?;
                         }
+                    } else if a.ring == 0 && a.k.len() * 4 / rb.0 < upto.min(a.cap) {
+                        short = true;
                     }
                 }
             }
+        }
+        if short {
+            if !self.kv_grow_resident(st, upto)? {
+                self.kv_demote(st)?;
+                return self.kv_grow(st, upto);
+            }
+            // captured graphs hold the old buffers' addresses
+            st.graph = None;
+            st.graph_nohead = None;
+            if let Some(w) = st.win.as_mut() {
+                w.drop_graphs();
+            }
+            if std::env::var("WM_MEM_LOG").is_ok() {
+                eprintln!("[mem] C10: resident KV grown for {upto} positions");
+                cu::mem_log("after KV growth", &self.devs);
+            }
+        }
+        Ok(())
+    }
+
+    /// C10: grow every resident attention layer short of `upto` positions, one buffer at a time (rows copied on the
+    /// device): `kv_rows_for` headroom, else `upto` + 1024, else the same after the in-process guests release their
+    /// memory. False when that does not fit (the caller demotes).
+    fn kv_grow_resident(&self, st: &mut TpState, upto: usize) -> R<bool> {
+        for pair in st.layers.iter_mut() {
+            for (c, ls) in pair.iter_mut().enumerate() {
+                let MixState::Attn(a) = &mut ls.mix else { continue };
+                let rb = a.row_bytes();
+                if a.paged.is_some() || a.ring != 0 || a.k.len() * 4 / rb.0 >= upto.min(a.cap) {
+                    continue;
+                }
+                cu::set_device(self.devs[c]).map_err(e)?;
+                cu::synchronize().map_err(e)?;
+                let _m = cu::mem::scope(cu::mem::Tag::KvMain);
+                let tries = [kv_rows_for(upto, a.cap), kv_rows_min(upto, a.cap)];
+                for (buf, row) in [(&mut a.k, rb.0), (&mut a.v, rb.1)] {
+                    let mut nb = None;
+                    for (i, &rows) in tries.iter().chain(tries[1..].iter()).enumerate() {
+                        if i == 2 && cu::guest_release(self.devs[c]) == 0 {
+                            break;
+                        }
+                        // keep a floor free for the decode state allocated later (window scratch, graphs)
+                        let floor = std::env::var("WM_KV_GROW_FLOOR").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32) << 20;
+                        if cu::mem_info().0 < rows * row + floor {
+                            continue;
+                        }
+                        if let Ok(b) = DeviceBuffer::<f32>::new(rows * row / 4) {
+                            nb = Some(b);
+                            break;
+                        }
+                    }
+                    let Some(mut nb) = nb else { return Ok(false) };
+                    cu::copy_d2d_async(&mut nb, buf).map_err(e)?;
+                    cu::stream_synchronize().map_err(e)?;
+                    *buf = nb;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// C10: back from promoted (resident) KV to paged KV: rows written since the promotion go to the host copies kept
+    /// in `kv_retired`, the resident buffers are freed, and the decode pools are set up as after a paged prompt.
+    fn kv_demote(&self, st: &mut TpState) -> R<()> {
+        let (p0, end) = (st.kv_promoted_at, st.pos);
+        let mut retired = std::mem::take(&mut st.kv_retired).into_iter();
+        for pair in st.layers.iter_mut() {
+            for (c, ls) in pair.iter_mut().enumerate() {
+                let MixState::Attn(a) = &mut ls.mix else { continue };
+                if a.paged.is_some() || a.ring != 0 {
+                    continue;
+                }
+                let mut pg = retired.next().ok_or("C10: demotion without the host copies")?;
+                cu::set_device(self.devs[c]).map_err(e)?;
+                let (kr, vr) = a.row_bytes();
+                pg.ensure_host(end, (kr, vr)).map_err(e)?;
+                if end > p0 {
+                    pg.copy_rows(a.k.as_mut_ptr() as *mut _, p0, end, kr, true, true).map_err(e)?;
+                    pg.copy_rows(a.v.as_mut_ptr() as *mut _, p0, end, vr, false, true).map_err(e)?;
+                }
+                cu::stream_synchronize().map_err(e)?;
+                a.pool_release().map_err(e)?;
+                a.paged = Some(pg);
+            }
+        }
+        st.kv_promoted_at = 0;
+        st.graph = None;
+        st.graph_nohead = None;
+        if let Some(w) = st.win.as_mut() {
+            w.drop_graphs();
+        }
+        self.kv_pool_setup(st, end)?;
+        if std::env::var("WM_MEM_LOG").is_ok() {
+            eprintln!("[mem] C10: resident KV demoted to paged at {end} positions (promoted at {p0})");
         }
         Ok(())
     }

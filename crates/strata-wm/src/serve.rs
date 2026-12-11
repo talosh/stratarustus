@@ -60,6 +60,8 @@ struct Req {
     bias: Vec<(u32, f32)>,   // logit_bias=id:v,...: added to the logits before penalties; -100 bans (upstream parse_logit_bias)
     logprobs: i64,           // logprobs=K (0..20): an `LP` line after each `T` (-1: none)
     allowed: Vec<u32>,       // allowed=a,b,...: the LP line lists these ids instead of the top K
+    mtp_depth: Option<usize>, // Q6F-D: mtp_depth=N (0 = no drafts) for this request (default: the engine's)
+    mtp_min: Option<f32>,     // Q6F-D: mtp_min=F chain cut for this request
     ids: Vec<u32>,
 }
 
@@ -147,6 +149,8 @@ fn parse_gen(line: &str) -> Result<Req, String> {
         bias: vec![],
         logprobs: -1,
         allowed: vec![],
+        mtp_depth: None,
+        mtp_min: None,
         ids: vec![],
     };
     for kv in &w[2..w.len() - 1] {
@@ -181,6 +185,8 @@ fn parse_gen(line: &str) -> Result<Req, String> {
                 }
             }
             "logit_bias" => r.bias = parse_bias(v)?,
+            "mtp_depth" => r.mtp_depth = Some((f()? as usize).min(7)),
+            "mtp_min" => r.mtp_min = Some(f()? as f32),
             "hold" => return Err("hold: not supported by strata-wm (READY does not offer it)".into()),
             // hints only (the conversation checkpoint, the shared-prefix pin, the speed-projection vector): no effect on
             // what is computed here, so accepted and ignored
@@ -556,8 +562,11 @@ impl Server<'_> {
             finish = "stop";
         }
         let mut next_drafts: Vec<(u32, f32)> = vec![];
-        if finish != "stop" && made < max_new && self.mtp {
-            next_drafts = self.en.mtp_drafts(&mut st, &[], 0, cur, self.depth, self.chain_min)?;
+        let depth = q.mtp_depth.unwrap_or(self.depth);
+        let chain_min = q.mtp_min.unwrap_or(self.chain_min);
+        let use_mtp = self.mtp && depth > 0;
+        if finish != "stop" && made < max_new && use_mtp {
+            next_drafts = self.en.mtp_drafts(&mut st, &[], 0, cur, depth, chain_min)?;
         }
         while finish != "stop" && made < max_new {
             if self.poll_stop() {
@@ -566,7 +575,7 @@ impl Server<'_> {
             }
             let room = max_new - made; // tokens still allowed; a window of d drafts emits up to d + 1
             let mut drafts: Vec<u32> = std::mem::take(&mut next_drafts).into_iter().map(|x| x.0).collect();
-            drafts.truncate(room.saturating_sub(1).min(self.depth));
+            drafts.truncate(room.saturating_sub(1).min(depth));
             if drafts.is_empty() {
                 // single token
                 let nx = if fast {
@@ -585,8 +594,8 @@ impl Server<'_> {
                     finish = "stop";
                     break;
                 }
-                if self.mtp && made < max_new {
-                    next_drafts = self.en.mtp_drafts(&mut st, &[], 0, cur, self.depth, self.chain_min)?;
+                if use_mtp && made < max_new {
+                    next_drafts = self.en.mtp_drafts(&mut st, &[], 0, cur, depth, chain_min)?;
                 }
                 continue;
             }
@@ -635,8 +644,8 @@ impl Server<'_> {
                 finish = "stop";
                 break;
             }
-            if self.mtp && made < max_new {
-                next_drafts = self.en.mtp_drafts(&mut st, &win, keep, cur, self.depth, self.chain_min)?;
+            if use_mtp && made < max_new {
+                next_drafts = self.en.mtp_drafts(&mut st, &win, keep, cur, depth, chain_min)?;
             }
         }
         self.st = Some(st);
@@ -845,7 +854,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         max_ctx,
         mtp,
         depth,
-        chain_min: envf("WM_MTP_MIN", 0.5),
+        chain_min: envf("WM_MTP_MIN", 0.8), // Q6F-D2 (main.rs)
         rx,
         pending: VecDeque::new(),
         quit: false,

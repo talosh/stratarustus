@@ -23,6 +23,7 @@ mod sys {
         pub fn cudaMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
         pub fn cudaDeviceSynchronize() -> c_int;
         pub fn cudaGetErrorString(e: c_int) -> *const c_char;
+        pub fn cudaGetLastError() -> c_int;
         pub fn cudaEventCreate(e: *mut *mut c_void) -> c_int;
         pub fn cudaEventRecord(e: *mut c_void, s: *mut c_void) -> c_int;
         pub fn cudaEventSynchronize(e: *mut c_void) -> c_int;
@@ -430,7 +431,13 @@ impl<T: Copy> DeviceBuffer<T> {
                 return Ok(DeviceBuffer { ptr: p, len, acct: mem::add_dev(bytes) | mem::ARENA_BIT, _t: std::marker::PhantomData });
             }
         }
-        ck(unsafe { sys::cudaMalloc(&mut ptr, bytes) })?;
+        let rc = unsafe { sys::cudaMalloc(&mut ptr, bytes) };
+        if rc != 0 {
+            // C10: a failed allocation the caller recovers from (a fallback size, a demotion) must not leave the error in
+            // cudart's last-error slot: the kernel wrappers return cudaGetLastError() and would report it as theirs
+            unsafe { sys::cudaGetLastError() };
+        }
+        ck(rc)?;
         Ok(DeviceBuffer {
             ptr,
             len,

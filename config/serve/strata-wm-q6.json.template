@@ -2,7 +2,9 @@
  "exe": "@EXE@",
  "args": [
   "--max-context",
-  "2048",
+  "@MAX_CONTEXT@",
+  "--embed-port",
+  "@EMBED_PORT@",
   "@MODEL_DIR@/trunk40-UD-Q6_K_XL.gguf",
   "@MODEL_DIR@/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
  ],

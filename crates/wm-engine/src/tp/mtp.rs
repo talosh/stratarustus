@@ -251,6 +251,10 @@ impl MtpState {
             kv: if ring_on() {
                 let mut kv = cu::AttnDevState::with_heads_ctx(16, 2, RING).map_err(e)?;
                 kv.ring = RING;
+                // Q6F-J: zeroed, so a ring slot never written (drafter rows skipped before a cancelled prompt that
+                // later resumes with a shorter or changed suffix) holds finite values, not uninitialised memory
+                kv.k.copy_from(&vec![0f32; kv.k.len()]).map_err(e)?;
+                kv.v.copy_from(&vec![0f32; kv.v.len()]).map_err(e)?;
                 kv
             } else {
                 cu::AttnDevState::new().map_err(e)?

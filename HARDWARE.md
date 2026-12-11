@@ -47,6 +47,19 @@ Both cards gave the same numbers within 2%.
 | GPU0 → GPU1, 32 KiB, peer access **not** enabled | `cudaMemcpyPeer` 27.7 µs; host-staged D2H + H2D 24.5 µs; zero-copy mapped flag 60 µs | the driver stages through the host |
 | GPU0 → GPU1 with `cudaDeviceEnablePeerAccess` | **32 KiB copy 49.6 ms; 1 MiB at 0.018 GB/s, 64 MiB at 0.81 GB/s; kernel P2P write + flag 99 ms** (run `hw-20261209-1419`) | **P2P is pathological on this chipset (5520-class IOH): never enable peer access.** The card-to-card path is host-staged (~25 µs per 32 KiB) |
 
+Per-SM issue rates (Q6F-A2, `bench/kern/hwpeak.cu`, one P5000, 20 SMs; warp instructions per clock per SM unless noted):
+
+| Instruction | Rate | Notes |
+|---|---|---|
+| IDP4A | 122.8 lanes/clk | = FFMA; the int8 dot product is not faster than f32 FMA per instruction, only 4x denser |
+| FFMA | 122.8 lanes/clk | |
+| I2F | 31.7 lanes/clk | quarter rate; not on the expert kernel's critical path (removing it changes nothing) |
+| LDS.32 | ~0.89 | |
+| LDS.128 | ~0.19 | 16 B/lane; no broadcast benefit when lanes read the same address |
+
+So a kernel that feeds one DP4A per 4-byte shared load per lane is bound by LDS issue, not DP4A. Measured expert GEMM
+reaches ~18% of DP4A peak (docs/Q6_FINAL_OPTIMISATION.md).
+
 What this means for H2 (splitting each layer across both cards):
 - At about 25 µs per exchange, 2 exchanges × 40 layers cost about 2 ms per verify window.
 - Q6 2x windows take about 45 ms (B0 / E009), so that's about 4% overhead against potentially halving the weight-read time per window.

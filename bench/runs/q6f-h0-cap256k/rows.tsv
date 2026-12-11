@@ -1,0 +1,5 @@
+tag	arm	rep	needle	n	cap	prefill_s	prefill_tps	new	decode_s	decode_tps	windows	rows	accepted	proposed	drafter_s	load_s	free_load0	free_load1	free_gen0	free_gen1	peak_used0	peak_used1	maxrss_mib	promoted	ids_head
+src-96k-greedy-r1	greedy	1	ok	98304	262144	101.07	972.6	400	6.418	62.3						26.4	2112	2112	1694	1694	15369	15339	49468	no	220,17,24,22,22,17
+src-96k-mtp-r1	mtp	1	ok	98304	262144	100.91	974.2	400	5.601	71.4	201	564	198	363	0.522	33.7	1742	1798	1160	1192	15585	15533	49583	no	220,17,24,22,22,17
+src-128k-greedy-r1	greedy	1	ok	131072	262144	136.91	957.4	400	6.857	58.3						26.0	2112	2112	1692	1692	16161	16131	51054	no	220,17,24,22,22,17
+src-128k-mtp-r1	mtp	1	ok	131072	262144	137.24	955.1	400	6.440	62.1	212	648	187	436	0.602	31.7	1742	1798	1158	1190	16025	15993	51163	no	220,17,24,22,22,17
