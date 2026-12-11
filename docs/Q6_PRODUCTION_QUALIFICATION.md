@@ -15,7 +15,7 @@ Each gate is **passed**, **failed** or **untested**, with its evidence. Untested
 | Speculative verification exact | passed (greedy) | L5; checkpoint and resume runs match cold ids and acceptance |
 | 96K–128K operation | passed (generate) | baseline sweep: 96K, 112K and 128K needles answered, promoted KV; at the 256K ceiling 128K decodes at 66.2 greedy / 68.6 MTP after C10 (58.3 / 62.1 before) |
 | Generation headroom at 128K | passed | C10/C10b: promoted KV sized to occupancy + 16K (minimal: + 1K), growth keeps 32 MiB free, else demotes to paged KV (exact). 128K + 2500 tokens at the 256K ceiling with MTP: promoted, demoted at 132094, ids == paged reference (`bench/runs/q6f-c10b-long`) |
-| No OOM in validated conditions | untested (soak) | |
+| No OOM in validated conditions | passed | staging soak (below) incl. 59 long-document requests to 120K at the 256K ceiling, plus the API smoke's 261881-token request: no CUDA errors |
 | Incremental context reuse | passed | RESUME extension; Q6F-I1 checkpoint restore at 16K and 98K, ids equal to cold |
 | Cancellation and resume | passed at 32K (resident) | `robust_test.py` S2/S3/S5 |
 | Cancellation and resume, paged KV | passed | `bench/runs/q6f-j-robust`: paged without promotion, and with promotion + growth (`WM_KV_GROW=0` and default): S1-S6 all pass |
@@ -23,7 +23,7 @@ Each gate is **passed**, **failed** or **untested**, with its evidence. Untested
 | API functionality | passed (RC binary, 256K ceiling) | `bench/runs/q6f-rc-api/smoke.json`: 19/19 checks: health, models, chat, stream == non-stream, thinking on/off, tool call + tool result, RESUME, disconnect -> STOP, over-context 400, max_tokens shortened at 131K + 3431, 261881-token prompt decoded to the end of the context, logprobs, logit_bias, greedy API == `generate` |
 | Short-context performance | passed | 8K prefill 1,040 t/s, greedy 69.7 t/s (baseline) |
 | Real-workload tests | passed (agentic tool use) | `bench/runs/q6f-rc-api/agent-{greedy,sampled}.json`: 6 repository tasks with list_dir / grep / read_file tools (multi-turn, up to 62K-token conversations), greedy and seeded sampling (T 0.7): 12/12 correct answers, 0 malformed tool calls | |
-| Staging soak | untested | |
+| Staging soak | passed (2 h, RC binary) | `bench/runs/q6f-rc-soak/soak-summary.json`: 719 requests (328 chat, 124 tool, 130 multi-turn, 78 cancelled mid-stream, 59 long documents 16K/64K/120K), 0 non-200, 0 tool-call failures, no engine restart; concurrent embedding loop 3592 requests, 0 failures, p50 11.6 ms; engine RSS plateaus at 47-51 GB (host KV segments), min free VRAM 850 MiB per card, no upward trend | |
 | Reproducible build | passed | `cargo build --release --offline` from the lock file |
 | Deployment configuration documented | passed | docs/Q6_DEPLOYMENT.md, `config/serve/` templates |
 | Rollback procedure documented | passed | docs/Q6_DEPLOYMENT.md (service switch; production installation untouched, no state to migrate) |
