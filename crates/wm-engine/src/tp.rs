@@ -536,7 +536,7 @@ impl<'a> TpEngine<'a> {
             self.add_inject,
             std::env::var("WM_ATTN_SCORE8").as_deref() != Ok("0"),
             if self.chunked_prefill_on() {
-                format!("chunk:{}", prefill::chunk_rows())
+                match prefill::chunk_rows() { 0 => "chunk:auto".to_string(), c => format!("chunk:{c}") }
             } else {
                 "window".to_string()
             },

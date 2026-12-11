@@ -93,7 +93,7 @@ impl PrefillScratch {
 }
 
 pub(super) fn chunk_rows() -> usize {
-    std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize).clamp(8, 1024)
+    std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).map_or(0, |c| c.clamp(8, 2048))
 }
 
 impl<'a> TpEngine<'a> {
@@ -162,7 +162,7 @@ impl<'a> TpEngine<'a> {
         if tokens.len() > st.cap.saturating_sub(st.pos) {
             return Err(format!("context limit {}", st.cap));
         }
-        let cap = chunk_rows().min(tokens.len());
+        let cap = self.plan_chunk(st).min(tokens.len());
         cu::mem_log("before prefill scratch", &self.devs);
         // E101: pipelined chunks hold two halves of cap / 2 rows
         self.pf_state(st, if pipe_on() { cap.div_ceil(2) } else { cap })?;
@@ -390,6 +390,32 @@ impl<'a> TpEngine<'a> {
             }
         }
         Ok(())
+    }
+
+    /// E104: rows per chunk. `WM_PREFILL_CHUNK` if set; else the existing scratch's size; else the largest of
+    /// 2048 / 1024 / 512 / 256 / 128 whose scratch (measured ~0.235 MiB per row with two pipelined halves, card 0
+    /// with the drafter pass) plus 96 MiB fits the smaller free memory of the two cards. Chunk 2048 measured +2.4%
+    /// over 1024 at 32K (expert tiles fill better); the scratch is released after the prompt (E097).
+    fn plan_chunk(&self, st: &TpState) -> usize {
+        if let Some(c) = std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()) {
+            return c.clamp(8, 2048);
+        }
+        if let Some(p) = &st.pf {
+            return if p.half.is_some() { 2 * p.cap } else { p.cap };
+        }
+        let free = self
+            .devs
+            .iter()
+            .map(|&d| {
+                let _ = cu::set_device(d);
+                cu::mem_info().0 as f64 / 1048576.0
+            })
+            .fold(f64::INFINITY, f64::min);
+        let c = [2048usize, 1024, 512, 256, 128].into_iter().find(|&c| 0.235 * c as f64 + 96.0 <= free).unwrap_or(64);
+        if std::env::var("WM_MEM_LOG").as_deref() == Ok("1") {
+            eprintln!("[mem] chunk plan: {c} rows (min free {free:.0} MiB)");
+        }
+        c
     }
 
     /// Host side of a chunk: token embeddings into `stage_x`, PLE n-gram rows into `stage_e` (E103: gathered from
