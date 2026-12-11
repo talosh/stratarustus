@@ -31,6 +31,22 @@ pub(crate) struct PfState {
     mtp_dense: Option<cu::QsaScratch>,
     stage_x: Vec<f32>,
     stage_e: Vec<f32>,
+    /// E101: the second row half of a pipelined chunk (`WM_PF_PIPE`): its own scratch and inject weights per card,
+    /// and the exchange that overlaps one half's card-to-card copies with the other half's compute
+    half: Option<Half>,
+}
+
+struct Half {
+    sc: Vec<PrefillScratch>,
+    inj: Vec<DeviceBuffer<f32>>,
+    gr: Vec<cu::GrChunk>,
+    x: cu::PipeXchg,
+}
+
+/// E101: split each chunk into two row halves whose exchanges overlap the other half's compute (`WM_PF_PIPE=0`
+/// reverts; needs the batched drafter prompt pass)
+fn pipe_on() -> bool {
+    std::env::var("WM_PF_PIPE").as_deref() != Ok("0") && std::env::var("WM_MTP_PREFILL").as_deref() != Ok("windows")
 }
 
 struct PrefillScratch {
@@ -77,7 +93,7 @@ impl PrefillScratch {
 }
 
 pub(super) fn chunk_rows() -> usize {
-    std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512usize).clamp(8, 1024)
+    std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024usize).clamp(8, 1024)
 }
 
 impl<'a> TpEngine<'a> {
@@ -105,7 +121,7 @@ impl<'a> TpEngine<'a> {
     }
 
     fn pf_state(&self, st: &mut TpState, cap: usize) -> R<()> {
-        if st.pf.as_ref().is_some_and(|p| p.cap >= cap) {
+        if st.pf.as_ref().is_some_and(|p| p.cap >= cap && p.half.is_some() == pipe_on()) {
             return Ok(());
         }
         st.pf = None;
@@ -120,7 +136,20 @@ impl<'a> TpEngine<'a> {
             dense.push(if std::env::var("WM_ATTN_DENSE").as_deref() != Ok("0") { Some(cu::QsaScratch::new(cu::ATTN_MAX_CTX, QSA_ROWS, 8).map_err(e)?) } else { None });
             qsa.push(if st.cap > cu::ATTN_MAX_CTX { Some(cu::QsaScratch::new(st.cap, QSA_ROWS, 8).map_err(e)?) } else { None });
         }
-        st.pf = Some(PfState { cap, sc, ar: cu::Allreduce2::new(self.devs, cap * D).map_err(e)?, offs, perm, inj, gr, qsa, dense, mtp_dense: None, stage_x: vec![], stage_e: vec![] });
+        let half = if pipe_on() {
+            let (mut hs, mut hi, mut hg) = (vec![], vec![], vec![]);
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                hs.push(PrefillScratch::new(&self.layers[0][c], cap)?);
+                hi.push(DeviceBuffer::new(cap * 4).map_err(e)?);
+                hg.push(cu::GrChunk::new(cap).map_err(e)?);
+            }
+            Some(Half { sc: hs, inj: hi, gr: hg, x: cu::PipeXchg::new(self.devs, cap * D).map_err(e)? })
+        } else {
+            None
+        };
+        let ar = cu::Allreduce2::new(self.devs, if half.is_some() { D } else { cap * D }).map_err(e)?;
+        st.pf = Some(PfState { cap, sc, ar, offs, perm, inj, gr, qsa, dense, mtp_dense: None, stage_x: vec![], stage_e: vec![], half });
         Ok(())
     }
 
@@ -135,14 +164,19 @@ impl<'a> TpEngine<'a> {
         }
         let cap = chunk_rows().min(tokens.len());
         cu::mem_log("before prefill scratch", &self.devs);
-        self.pf_state(st, cap)?;
+        // E101: pipelined chunks hold two halves of cap / 2 rows
+        self.pf_state(st, if pipe_on() { cap.div_ceil(2) } else { cap })?;
         cu::mem_log("after prefill scratch", &self.devs);
         let mut off = 0;
         while off < tokens.len() {
             let n = (tokens.len() - off).min(cap);
             let c = &tokens[off..off + n];
             let nx = tokens.get(off + n).copied().unwrap_or(next);
-            self.prefill_chunk(st, c, nx)?;
+            if pipe_on() && n >= 2 {
+                self.prefill_chunk_pipe(st, c, nx)?;
+            } else {
+                self.prefill_chunk(st, c, nx)?;
+            }
             if off == 0 {
                 cu::mem_log("after first chunk", &self.devs);
             }
@@ -231,7 +265,7 @@ impl<'a> TpEngine<'a> {
         if self.has_mtp() && pos0 < cu::ATTN_MAX_CTX && std::env::var("WM_MTP_PREFILL").as_deref() != Ok("windows") {
             let td = t.min(cu::ATTN_MAX_CTX - pos0);
             let nt: Vec<u32> = (0..td).map(|i| if i + 1 < t { tokens[i + 1] } else { next }).collect();
-            return self.mtp_prefill_batch(st, &nt, pos0);
+            return self.mtp_prefill_batch(st, &nt, pos0, 0);
         }
         // the drafter's cache: its rows from the chunk's residuals (card 0), in sub-batches of the window size
         if self.has_mtp() {
@@ -250,6 +284,120 @@ impl<'a> TpEngine<'a> {
             }
         }
         // single-token graphs hold pointers to live buffers that did not change: they stay valid
+        Ok(())
+    }
+
+    /// E101: `prefill_chunk` with the rows in two halves (A = the first ceil(t / 2), B = the rest), each with its
+    /// own scratch. Per layer: mixer A, exchange A starts; mixer B, exchange B starts; MoE A after A's exchange
+    /// lands, its exchange starts; MoE B; the y exchanges land at the next layer's start of each half. Every
+    /// row's arithmetic is the plain path's at chunk size ceil(t / 2) (bitwise).
+    fn prefill_chunk_pipe(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
+        let t = tokens.len();
+        let pos0 = st.pos;
+        let ta = t.div_ceil(2);
+        let rows = [(0usize, ta), (ta, t - ta)];
+        {
+            let p = st.pf.as_mut().unwrap();
+            p.stage_x.clear();
+            p.stage_e.clear();
+            p.stage_e.resize(t * D, 0.0);
+            let mut pv = Vec::with_capacity(t);
+            for (j, &tok) in tokens.iter().enumerate() {
+                st.ple.push_token(tok);
+                st.ple.pos = pos0 + j;
+                p.stage_x.extend_from_slice(&self.reference.embedding(tok));
+                if let Some(em) = (0..self.layers.len()).find_map(|li| wm_ref::ple_embedding(&self.reference, li, &st.ple)) {
+                    p.stage_e[j * D..j * D + em.len()].copy_from_slice(&em);
+                }
+                pv.push((pos0 + j) as i32);
+            }
+            let PfState { sc, half, stage_x, stage_e, .. } = p;
+            let hf = half.as_mut().ok_or("E101: no half state")?;
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                for (h, &(r0, n)) in rows.iter().enumerate() {
+                    let s = if h == 0 { &mut sc[c] } else { &mut hf.sc[c] };
+                    s.x.slice_mut(0, n * D).copy_from(&stage_x[r0 * D..(r0 + n) * D]).map_err(e)?;
+                    s.emb.slice_mut(0, n * D).copy_from(&stage_e[r0 * D..(r0 + n) * D]).map_err(e)?;
+                    s.pos.slice_mut(0, n).copy_from(&pv[r0..r0 + n]).map_err(e)?;
+                    cu::expand_streams(&mut s.h, &s.x, n).map_err(e)?;
+                }
+            }
+        }
+        let k = self.reference.n_used();
+        let ne = self.reference.n_expert();
+        let nl = self.layers.len();
+        for li in 0..=nl {
+            let p = st.pf.as_mut().unwrap();
+            let PfState { sc, half, offs, perm, inj, gr, qsa, dense, .. } = p;
+            let hf = half.as_mut().unwrap();
+            // mixer phase per half (after the previous layer's y exchange of that half lands)
+            for (h, &(_, n)) in rows.iter().enumerate() {
+                if li > 0 {
+                    let (a, b) = if h == 0 { sc.split_at_mut(1) } else { hf.sc.split_at_mut(1) };
+                    hf.x.finish(h, &mut a[0].y, &mut b[0].y, n * D).map_err(e)?;
+                    for c in 0..2 {
+                        cu::set_device(self.devs[c]).map_err(e)?;
+                        let (s, ij) = if h == 0 { (&mut sc[c], &inj[c]) } else { (&mut hf.sc[c], &hf.inj[c]) };
+                        cu::hc_inject_rows(&mut s.h, &s.y, ij, n).map_err(e)?;
+                    }
+                }
+                if li == nl {
+                    continue;
+                }
+                for c in 0..2 {
+                    cu::set_device(self.devs[c]).map_err(e)?;
+                    let (l, ls) = (&self.layers[li][c], &mut st.layers[li][c]);
+                    let (s, ij, g) = if h == 0 { (&mut sc[c], &mut inj[c], &mut gr[c]) } else { (&mut hf.sc[c], &mut hf.inj[c], &mut hf.gr[c]) };
+                    if let (Some(pb), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
+                        let (kr, vr) = (pb.key.rows(), pb.value.rows());
+                        let mut key = s.work.slice_mut(0, n * kr);
+                        gemm_any(&pb.key, &s.emb, &mut s.qx, &mut key, n, false)?;
+                        gemm_any(&pb.value, &s.emb, &mut s.qx, &mut s.o, n, false)?;
+                        for j in 0..n {
+                            cu::ple_at(&pb.w, ps, &key.slice(j * kr, kr), &s.o.slice(j * vr, vr), &mut s.h.slice_mut(j * H, H), &s.pos.slice(j, 1), EPS).map_err(e)?;
+                        }
+                    }
+                    gr_chunk(&l.attn_hc, s, g, ij, n)?;
+                    self.mixer_chunk(l, ls, s, qsa[c].as_mut(), dense[c].as_mut(), n)?;
+                }
+                let (a, b) = if h == 0 { sc.split_at(1) } else { hf.sc.split_at(1) };
+                hf.x.start(h, &a[0].o, &b[0].o, n * D).map_err(e)?;
+            }
+            if li == nl {
+                break;
+            }
+            // MoE phase per half
+            for (h, &(_, n)) in rows.iter().enumerate() {
+                {
+                    let (a, b) = if h == 0 { sc.split_at_mut(1) } else { hf.sc.split_at_mut(1) };
+                    hf.x.finish(h, &mut a[0].o, &mut b[0].o, n * D).map_err(e)?;
+                }
+                for c in 0..2 {
+                    cu::set_device(self.devs[c]).map_err(e)?;
+                    let l = &self.layers[li][c];
+                    let (s, ij, g) = if h == 0 { (&mut sc[c], &mut inj[c], &mut gr[c]) } else { (&mut hf.sc[c], &mut hf.inj[c], &mut hf.gr[c]) };
+                    cu::hc_inject_rows(&mut s.h, &s.o, ij, n).map_err(e)?;
+                    gr_chunk(&l.ffn_hc, s, g, ij, n)?;
+                    moe_chunk(l, s, &mut offs[c], &mut perm[c], n, k, ne)?;
+                }
+                let (a, b) = if h == 0 { sc.split_at(1) } else { hf.sc.split_at(1) };
+                hf.x.start(h, &a[0].y, &b[0].y, n * D).map_err(e)?;
+            }
+        }
+        st.pos = pos0 + t;
+        st.ple.pos = st.pos.saturating_sub(1);
+        if self.has_mtp() && pos0 < cu::ATTN_MAX_CTX {
+            for (h, &(r0, n)) in rows.iter().enumerate() {
+                let p0 = pos0 + r0;
+                if p0 >= cu::ATTN_MAX_CTX {
+                    break;
+                }
+                let td = n.min(cu::ATTN_MAX_CTX - p0);
+                let nt: Vec<u32> = (r0..r0 + td).map(|i| if i + 1 < t { tokens[i + 1] } else { next }).collect();
+                self.mtp_prefill_batch(st, &nt, p0, h)?;
+            }
+        }
         Ok(())
     }
 
@@ -391,7 +539,7 @@ impl<'a> TpEngine<'a> {
     /// E096: drafter rows pos0 .. pos0 + n for the chunk just committed (inputs: the trunk residual rows in card 0's
     /// prefill scratch `h`, the next tokens' embeddings), with the chunk kernels. Card 0's prefill scratch is free once
     /// the trunk chunk is done, so the drafter reuses it (its residual stream overwrites `h` after the input norms).
-    fn mtp_prefill_batch(&self, st: &mut TpState, next: &[u32], _pos0: usize) -> R<()> {
+    fn mtp_prefill_batch(&self, st: &mut TpState, next: &[u32], _pos0: usize, half: usize) -> R<()> {
         let m = self.mtp.as_ref().ok_or("no MTP drafter")?;
         cu::set_device(self.devs[0]).map_err(e)?;
         let n = next.len();
@@ -405,7 +553,7 @@ impl<'a> TpEngine<'a> {
         if p.mtp_dense.is_none() {
             p.mtp_dense = Some(cu::QsaScratch::new(cu::ATTN_MAX_CTX, QSA_ROWS, ms.kv.nh).map_err(e)?);
         }
-        let sc = &mut p.sc[0];
+        let sc = if half == 0 { &mut p.sc[0] } else { &mut p.half.as_mut().ok_or("no half")?.sc[0] };
         let (k, ff, ne) = (m.n_used, m.ff, m.n_exp);
         let sff = m.sh_gate.rows();
         let qr = m.qkv.rows();

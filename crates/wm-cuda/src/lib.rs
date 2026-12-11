@@ -761,6 +761,88 @@ impl Allreduce2 {
     }
 }
 
+/// E101: pipelined two-card exchange for the chunked prefill. The partials of one row half go through pinned host
+/// slots as DMA copies on each card's side stream (copy engines, no SMs), ordered by events, so one half's exchange
+/// overlaps the other half's compute. `start(h, ..)` after the main stream enqueued the producers of half h;
+/// `finish(h, ..)` before its consumers: x_c += x_peer on the main stream (same sum as `Allreduce2::run`).
+/// Slot safety: card c's copy into slot k % NS is behind (on its serial side stream) its read of the peer's call
+/// k - 1, which is behind the peer's read of call k - 2; NS = 4 > 2. A half's receive buffer is rewritten only after
+/// the main stream's `used` record of the previous `finish` on it.
+pub struct PipeXchg {
+    devs: [i32; 2],
+    host: [PinnedHost<f32>; 2],
+    recv: [[DeviceBuffer<f32>; 2]; 2],
+    prod: [[Event; 2]; 2],
+    sent: [[Event; 2]; 2],
+    recvd: [[Event; 2]; 2],
+    used: [[Event; 2]; 2],
+    cap: usize,
+    calls: usize,
+}
+const PIPE_NS: usize = 4;
+impl PipeXchg {
+    /// cap: floats per half (rows of a half x 2048).
+    pub fn new(devs: [i32; 2], cap: usize) -> Result<Self> {
+        let ev = |d: i32| -> Result<[[Event; 2]; 4]> {
+            set_device(d)?;
+            Ok([[Event::new()?, Event::new()?], [Event::new()?, Event::new()?], [Event::new()?, Event::new()?], [Event::new()?, Event::new()?]])
+        };
+        let [p0, s0, r0, u0] = ev(devs[0])?;
+        let [p1, s1, r1, u1] = ev(devs[1])?;
+        set_device(devs[0])?;
+        let rv0 = [DeviceBuffer::new(cap)?, DeviceBuffer::new(cap)?];
+        set_device(devs[1])?;
+        let rv1 = [DeviceBuffer::new(cap)?, DeviceBuffer::new(cap)?];
+        Ok(PipeXchg {
+            devs,
+            host: [PinnedHost::new(PIPE_NS * cap)?, PinnedHost::new(PIPE_NS * cap)?],
+            recv: [rv0, rv1],
+            prod: [p0, p1],
+            sent: [s0, s1],
+            recvd: [r0, r1],
+            used: [u0, u1],
+            cap,
+            calls: 0,
+        })
+    }
+    pub fn start(&mut self, h: usize, x0: &DeviceBuffer<f32>, x1: &DeviceBuffer<f32>, n: usize) -> Result<()> {
+        assert!(h < 2 && n <= self.cap && x0.len() >= n && x1.len() >= n);
+        let off = (self.calls % PIPE_NS) * self.cap;
+        self.calls += 1;
+        let xs = [x0, x1];
+        for c in 0..2 {
+            set_device(self.devs[c])?;
+            self.prod[c][h].record()?;
+            set_side(true);
+            self.prod[c][h].wait()?;
+            copy_d2h_async(&self.host[c], off, xs[c], n)?;
+            self.sent[c][h].record()?;
+            set_side(false);
+        }
+        for c in 0..2 {
+            set_device(self.devs[c])?;
+            set_side(true);
+            self.sent[1 - c][h].wait()?;
+            self.used[c][h].wait()?;
+            copy_h2d_async(&mut self.recv[c][h], &self.host[1 - c], off, n)?;
+            self.recvd[c][h].record()?;
+            set_side(false);
+        }
+        Ok(())
+    }
+    pub fn finish(&mut self, h: usize, x0: &mut DeviceBuffer<f32>, x1: &mut DeviceBuffer<f32>, n: usize) -> Result<()> {
+        assert!(h < 2 && n <= self.cap && x0.len() >= n && x1.len() >= n);
+        let xs = [x0, x1];
+        for (c, x) in xs.into_iter().enumerate() {
+            set_device(self.devs[c])?;
+            self.recvd[c][h].wait()?;
+            axpy(x, &self.recv[c][h], 1.0, n)?;
+            self.used[c][h].record()?;
+        }
+        Ok(())
+    }
+}
+
 /// Times `f` on the default stream with CUDA events; returns the median of `reps` runs in ms (after one warm-up).
 pub fn time_ms(reps: usize, mut f: impl FnMut() -> Result<()>) -> Result<f32> {
     let (mut a, mut b) = (std::ptr::null_mut(), std::ptr::null_mut());
