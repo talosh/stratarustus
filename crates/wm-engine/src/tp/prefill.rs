@@ -460,13 +460,22 @@ impl<'a> TpEngine<'a> {
             (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) if kk % 64 == 0 => (gate, up, *rows, *kk),
             _ => return Err("E096 needs planar drafter shared experts (WM_Q8_PLANES=1)".into()),
         };
+        // E100: routed experts grouped by expert through the DP4A kernel (`WM_MTP_DP4A=0`: per-row Q8 kernels)
+        let grouped = ne == 256 && k == 8 && ff % 256 == 0 && std::env::var("WM_MTP_DP4A").as_deref() != Ok("0");
         let mut j0 = 0;
         while j0 < n {
             let nn = (n - j0).min(sb);
             sc.qx.set(&sc.x, n * D)?;
             let (xq, xd) = (sc.qx.q.slice(j0 * D, nn * D), sc.qx.d.slice(j0 * D / 32, nn * D / 32));
-            cu::mtp_gate_up_q8(&m.experts, m.blob, &sc.ids.slice(j0 * 8, nn * 8), &xq, &xd, &mut sc.act, ff, k, nn).map_err(e)?;
-            cu::mtp_down_q8(&m.experts, m.blob, &sc.ids.slice(j0 * 8, nn * 8), &sc.wts.slice(j0 * 8, nn * 8), &sc.act, &mut sc.y.slice_mut(j0 * D, nn * D), ff, k, nn).map_err(e)?;
+            if grouped {
+                let (offs, perm) = (&mut p.offs[0], &mut p.perm[0]);
+                cu::moe_sort(&sc.ids.slice(j0 * 8, nn * 8), nn, offs, perm).map_err(e)?;
+                cu::moe_q8_grouped(&m.experts, m.blob, offs, perm, &sc.x.slice(j0 * D, nn * D), &sc.wts.slice(j0 * 8, nn * 8), &mut sc.act, &mut sc.work, &mut sc.y.slice_mut(j0 * D, nn * D), ff, D, nn)
+                    .map_err(e)?;
+            } else {
+                cu::mtp_gate_up_q8(&m.experts, m.blob, &sc.ids.slice(j0 * 8, nn * 8), &xq, &xd, &mut sc.act, ff, k, nn).map_err(e)?;
+                cu::mtp_down_q8(&m.experts, m.blob, &sc.ids.slice(j0 * 8, nn * 8), &sc.wts.slice(j0 * 8, nn * 8), &sc.act, &mut sc.y.slice_mut(j0 * D, nn * D), ff, k, nn).map_err(e)?;
+            }
             gate.gemm_swiglu(up, &xq, &xd, &mut sc.a, srows, skk, nn).map_err(e)?;
             gemm_any(&m.sh_down, &sc.a, &mut sc.qx, &mut sc.o.slice_mut(j0 * D, nn * D), nn, true)?;
             j0 += nn;

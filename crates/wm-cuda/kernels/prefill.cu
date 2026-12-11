@@ -447,11 +447,13 @@ __global__ void moe_tiles_k(const int* __restrict__ offs, int nt, int2* __restri
     for (int i = 0; i < c[e + 1] - c[e]; ++i) tiles[c[e] + i] = make_int2(e, offs[e] + i * nt);
 }
 __device__ __forceinline__ uint32_t ld32u(const uint8_t* p) { return __ldg((const unsigned int*) p); }
-template <bool GATE, int NT>
+template <bool GATE, int NT, bool Q8 = false>
 __global__ void __launch_bounds__(256) moe_dp4a_k(const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2, const int* __restrict__ offs,
                                                   const int* __restrict__ perm, const int2* __restrict__ tiles, const int* __restrict__ ntiles,
                                                   const int8_t* __restrict__ xq1, const int8_t* __restrict__ xq2, const float* __restrict__ xd1,
-                                                  const float* __restrict__ xd2, float* __restrict__ out, int m, int k) {
+                                                  const float* __restrict__ xd2, float* __restrict__ out, int m, int k, size_t blob = 0) {
+    // E100 (Q8): native Q8_0 drafter blobs (34-byte blocks): GATE w1 = blob base (gate rows, then up rows);
+    //            DOWN w1 = blob base + down offset. Same thread layout: weight block 4h + r, bytes l0 .. l0 + 15.
     // GATE: m = ff rows, k = D, x rows = tokens (pair >> 3), out = a [pairs][m] = silu(g) u
     // DOWN: m = D rows, k = ff, x rows = pairs, out = yp [pairs][m]
     // weight sets per thread: GATE (gate, up) of one row; DOWN two rows (slot, slot + 64). Each x load serves both.
@@ -473,7 +475,13 @@ __global__ void __launch_bounds__(256) moe_dp4a_k(const uint8_t* __restrict__ w1
     const int row0 = blockIdx.x * CR + slot;
     const uint8_t* wp[NW];
     bool ok[NW];
-    if constexpr (GATE) {
+    const size_t rb8 = (size_t) (k / 32) * 34;
+    if constexpr (Q8) {
+        wp[0] = w1 + (size_t) e * blob + (size_t) row0 * rb8;
+        wp[1] = wp[0] + (GATE ? (size_t) m : (size_t) 64) * rb8;
+        ok[0] = row0 < m;
+        ok[1] = GATE ? row0 < m : row0 + 64 < m;
+    } else if constexpr (GATE) {
         wp[0] = w1 + ((size_t) e * m + row0) * rowb;
         wp[1] = w2 + ((size_t) e * m + row0) * rowb;
         ok[0] = ok[1] = row0 < m;
@@ -515,6 +523,24 @@ __global__ void __launch_bounds__(256) moe_dp4a_k(const uint8_t* __restrict__ w1
                     ws[a][r] = 0.f;
 #pragma unroll
                     for (int c = 0; c < 4; ++c) W[a][r][c] = 0;
+                }
+                continue;
+            }
+            if constexpr (Q8) {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const uint8_t* b8 = wp[a] + (size_t) (kb * 8 + 4 * h + r) * 34;
+                    ws[a][r] = __half2float(__ushort_as_half(__ldg((const uint16_t*) b8)));
+                    if (r & 1) {  // odd block: quants 4-byte aligned
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) W[a][r][c] = (int) ld32u(b8 + 2 + l0 + 4 * c);
+                    } else {      // even block: 2 bytes past alignment
+                        uint32_t v[5];
+#pragma unroll
+                        for (int c = 0; c < 5; ++c) v[c] = ld32u(b8 + l0 + 4 * c);
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) W[a][r][c] = (int) __funnelshift_r(v[c], v[c + 1], 16);
+                    }
                 }
                 continue;
             }
@@ -722,6 +748,45 @@ int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const flo
         moe_dp4a_k<false, 8><<<dim3(dim / 128, mt), 256, 0, st>>>((const uint8_t*) down, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);
     else
         moe_dp4a_k<false, 16><<<dim3(dim / 128, mt), 256, 0, st>>>((const uint8_t*) down, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);
+    return (int) cudaGetLastError();
+}
+// E100: the drafter's Q8_0 experts (blob per expert: gate [ff][dim], up [ff][dim], down [dim][ff]) through the
+// DP4A grouped kernel; same tiles / two-plane activations as the trunk. a [t * 8][ff]; yp [t * 8][dim].
+int wm_moe_q8_gate_up_dp(const void* ex, size_t blob, const int* offs, const int* perm, const float* x, float* a, int ff, int dim, int t, void* s) {
+    if (dim % QKK || ff % 64) return 1;
+    cudaStream_t st = (cudaStream_t) s;
+    const int nt = t * 8 / 256 >= 12 ? 16 : 8;
+    const size_t mt = (size_t) t * 8 / nt + 256;
+    if (dp_grow((size_t) t * 8 * ff > (size_t) t * dim ? (size_t) t * 8 * ff : (size_t) t * dim, mt)) return 2;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    DpScratch& d = g_dp[dev];
+    moe_tiles_k<<<1, 256, 0, st>>>(offs, nt, d.tiles, d.nt);
+    const int n32 = t * dim / 32;
+    quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(x, n32, d.q1, d.q2, d.d1, d.d2);
+    const uint8_t* w = (const uint8_t*) ex;
+    if (nt == 8)
+        moe_dp4a_k<true, 8, true><<<dim3(ff / 64, mt), 256, 0, st>>>(w, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, a, ff, dim, blob);
+    else
+        moe_dp4a_k<true, 16, true><<<dim3(ff / 64, mt), 256, 0, st>>>(w, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, a, ff, dim, blob);
+    return (int) cudaGetLastError();
+}
+int wm_moe_q8_down_dp(const void* ex, size_t blob, const int* offs, const int* perm, const float* a, float* yp, int ff, int dim, int t, void* s) {
+    if (ff % QKK || dim % 128) return 1;
+    cudaStream_t st = (cudaStream_t) s;
+    const int nt = t * 8 / 256 >= 12 ? 16 : 8;
+    const size_t mt = (size_t) t * 8 / nt + 256;
+    if (dp_grow((size_t) t * 8 * ff > (size_t) t * dim ? (size_t) t * 8 * ff : (size_t) t * dim, mt)) return 2;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    DpScratch& d = g_dp[dev];
+    const int n32 = t * 8 * ff / 32;
+    quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(a, n32, d.q1, d.q2, d.d1, d.d2);
+    const uint8_t* w = (const uint8_t*) ex + 2 * (size_t) ff * (dim / 32) * 34;
+    if (nt == 8)
+        moe_dp4a_k<false, 8, true><<<dim3(dim / 128, mt), 256, 0, st>>>(w, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff, blob);
+    else
+        moe_dp4a_k<false, 16, true><<<dim3(dim / 128, mt), 256, 0, st>>>(w, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff, blob);
     return (int) cudaGetLastError();
 }
 // E097: free the DP4A expert scratch of the current device (re-grown by the next prefill)

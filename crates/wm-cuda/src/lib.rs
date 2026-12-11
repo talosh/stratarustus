@@ -1858,6 +1858,15 @@ pub fn moe_down_g(down: &DeviceBuffer<u8>, offs: &DeviceBuffer<i32>, perm: &Devi
     ck(unsafe { sys_pf::wm_moe_down_g(down.as_ptr() as _, offs.as_ptr(), perm.as_ptr(), a.as_ptr(), yp.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, cur_stream()) })?;
     ck(unsafe { sys_pf::wm_moe_combine(yp.as_ptr(), w.as_ptr(), y.as_mut_ptr(), t as c_int, dim as c_int, k as c_int, cur_stream()) })
 }
+/// E100: the drafter's Q8_0 expert blobs, grouped by expert (`moe_sort` offs / perm, 256 experts, top-8):
+/// a [t * 8][ff] = silu(gate x) * up x, then yp [t * 8][dim] and y [t][dim] = sum over slots of w * yp.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_q8_grouped(ex: &DeviceBuffer<u8>, blob: usize, offs: &DeviceBuffer<i32>, perm: &DeviceBuffer<i32>, x: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, yp: &mut DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, t: usize) -> Result<()> {
+    assert!(x.len() >= t * dim && a.len() >= t * 8 * ff && yp.len() >= t * 8 * dim && y.len() >= t * dim && w.len() >= t * 8 && ex.len() % blob == 0);
+    ck(unsafe { sys_rel::wm_moe_q8_gate_up_dp(ex.as_ptr() as _, blob, offs.as_ptr(), perm.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, cur_stream()) })?;
+    ck(unsafe { sys_rel::wm_moe_q8_down_dp(ex.as_ptr() as _, blob, offs.as_ptr(), perm.as_ptr(), a.as_ptr(), yp.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, cur_stream()) })?;
+    ck(unsafe { sys_pf::wm_moe_combine(yp.as_ptr(), w.as_ptr(), y.as_mut_ptr(), t as c_int, dim as c_int, 8, cur_stream()) })
+}
 /// A4: y [t][rows] = W x_t for f32 weights.
 pub fn sgemm_f32(w: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
     assert!(w.len() >= rows * k && x.len() >= t * k && y.len() >= t * rows);
@@ -1975,8 +1984,11 @@ pub fn mem_log(label: &str, devs: &[i32]) {
     eprintln!("[mem] {label}: free MiB {}", v.join(" / "));
 }
 mod sys_rel {
+    use std::os::raw::{c_int, c_void};
     extern "C" {
         pub fn wm_dp_release();
+        pub fn wm_moe_q8_gate_up_dp(ex: *const c_void, blob: usize, offs: *const i32, perm: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_q8_down_dp(ex: *const c_void, blob: usize, offs: *const i32, perm: *const i32, a: *const f32, yp: *mut f32, ff: c_int, dim: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_gdn_seq_release();
     }
 }
