@@ -143,6 +143,18 @@ fn prefill_kernels_match_and_time() {
     let e = rel(&yg, &yr, rows);
     eprintln!("sgemm {rows}x{k} t={t}: max rel err {e:.2e}");
     assert!(e < 2e-6);
+    // router shape (merged router 257 x 2048), chunk half of 1024 rows: timing
+    {
+        let (rows, k, t) = (257usize, 2048usize, 1024usize);
+        let w: Vec<f32> = (0..rows * k).map(|_| rnd() * 0.05).collect();
+        let x: Vec<f32> = (0..t * k).map(|_| rnd()).collect();
+        let (dw, dx) = (DeviceBuffer::from_slice(&w).unwrap(), DeviceBuffer::from_slice(&x).unwrap());
+        let mut y = DeviceBuffer::<f32>::new(t * rows).unwrap();
+        let ms = time_ms(20, || sgemm_f32(&dw, &dx, &mut y, rows, k, t)).unwrap();
+        let yv = y.to_vec().unwrap();
+        let sum: f64 = yv.iter().map(|v| *v as f64).sum();
+        eprintln!("  sgemm {rows}x{k} T={t}: {ms:.3} ms ({:.2} TFMA/s), checksum bits {:016x}", (rows * k * t) as f64 / ms as f64 / 1e9, sum.to_bits());
+    }
     // ---- grouped experts on real layer-0 weights (H2 shard: ff 256)
     let Ok(p) = std::env::var("WM_GGUF") else {
         return;

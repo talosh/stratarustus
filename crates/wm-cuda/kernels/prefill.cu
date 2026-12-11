@@ -300,6 +300,66 @@ __global__ void __launch_bounds__(256) sgemm_k(const float* __restrict__ w, cons
         }
 }
 
+// E113: the same f32 GEMM with a 64 x 128 CTA tile, 4 rows x 8 tokens per thread (2.7x the FMAs per shared load) and
+// the next K tile prefetched into registers. Per output the expression is sgemm_k's (four products summed, then added
+// to the accumulator, K ascending): bitwise equal. Requires k % 32 == 0 (float4 loads).
+__global__ void __launch_bounds__(256) sgemm2_k(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int k, int t) {
+    constexpr int TM = 64, TN = 128;
+    __shared__ __align__(16) float ws[TM][36], xs[TN][36];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int r0 = blockIdx.x * TM, t0 = blockIdx.y * TN;
+    float acc[4][8] = {};
+    // loader: float4 index i = tid + 256 h; row = i / 8, column quad = i % 8
+    float4 pw[2], px[4];
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int i = tid + 256 * h, r = i >> 3, c = (i & 7) * 4;
+            pw[h] = r0 + r < rows ? __ldg((const float4*) (w + (size_t) (r0 + r) * k + k0 + c)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const int i = tid + 256 * h, r = i >> 3, c = (i & 7) * 4;
+            px[h] = t0 + r < t ? __ldg((const float4*) (x + (size_t) (t0 + r) * k + k0 + c)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < k; k0 += 32) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int i = tid + 256 * h;
+            *(float4*) &ws[i >> 3][(i & 7) * 4] = pw[h];
+        }
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const int i = tid + 256 * h;
+            *(float4*) &xs[i >> 3][(i & 7) * 4] = px[h];
+        }
+        __syncthreads();
+        if (k0 + 32 < k) fetch(k0 + 32);
+#pragma unroll
+        for (int c = 0; c < 32; c += 4) {
+            float4 xv[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) xv[j] = *(const float4*) &xs[tx + 16 * j][c];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 wv = *(const float4*) &ws[ty + 16 * i][c];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] += wv.x * xv[j].x + wv.y * xv[j].y + wv.z * xv[j].z + wv.w * xv[j].w;
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int r = r0 + ty + 16 * i, tt = t0 + tx + 16 * j;
+            if (r < rows && tt < t) y[(size_t) tt * rows + r] = acc[i][j];
+        }
+}
+
 // ---- rows helpers (elementwise: bitwise the per-row kernels)
 __global__ void hc_inject_rows_k(float* __restrict__ h, const float* __restrict__ o, const float* __restrict__ inj, int t) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -722,7 +782,15 @@ int wm_moe_combine(const float* yp, const float* w, float* y, int t, int dim, in
     return (int) cudaGetLastError();
 }
 int wm_sgemm_f32(const float* w, const float* x, float* y, int rows, int k, int t, void* s) {
-    sgemm_k<64, 32><<<dim3((rows + 63) / 64, (t + 31) / 32), 256, 0, (cudaStream_t) s>>>(w, x, y, rows, k, t);
+    static int v2 = -1;
+    if (v2 < 0) {
+        const char* e = getenv("WM_SGEMM2");
+        v2 = !(e && e[0] == '0');
+    }
+    if (v2 && k % 32 == 0 && t >= 64)
+        sgemm2_k<<<dim3((rows + 63) / 64, (t + 127) / 128), 256, 0, (cudaStream_t) s>>>(w, x, y, rows, k, t);
+    else
+        sgemm_k<64, 32><<<dim3((rows + 63) / 64, (t + 31) / 32), 256, 0, (cudaStream_t) s>>>(w, x, y, rows, k, t);
     return (int) cudaGetLastError();
 }
 int wm_hc_inject_rows(float* h, const float* o, const float* inj, int t, void* s) {
