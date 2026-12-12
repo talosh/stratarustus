@@ -1,0 +1,5 @@
+extra: 
+binary: e172afed4b6dd502e0176de29e472196fbb6ce72504908b80ddaec1583ccf089  target/q6r3/release/strata-wm
+index, clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], temperature.gpu
+0, 1733 MHz, 4513 MHz, 180.00 W, 65
+1, 1733 MHz, 4513 MHz, 180.00 W, 70

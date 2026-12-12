@@ -935,14 +935,39 @@ fn gr_rows(g: &Gr, sc: &mut PrefillScratch, inj: &mut DeviceBuffer<f32>, t: usiz
 /// Q6F-A1 study hook: `WM_DUMP_MOE=<dir>` writes the routed-expert inputs, weights and outputs of the
 /// `WM_DUMP_MOE_CALL`-th (default 80: layer 20, first half, card 0 in the pipelined path) `moe_chunk` call, for the
 /// standalone kernel bench `bench/kern/moe_bench.cu`. Never in Git (real weights).
+/// Q6R: `WM_DUMP_MOE_CALL` may list several calls (`80,200,...`: one subdirectory `c<call>` each), and
+/// `WM_DUMP_MOE_IDS=<file>` appends the routing of every call (u32 call, u32 t, then t x 8 i32 expert ids) for routing
+/// statistics across layers, prompts and context lengths (4 calls per layer: two halves on each of the two cards).
 fn moe_dump(l: &TpLayer, sc: &PrefillScratch, t: usize, ff: usize) -> R<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    let Ok(dir) = std::env::var("WM_DUMP_MOE") else { return Ok(()) };
-    let want = std::env::var("WM_DUMP_MOE_CALL").ok().and_then(|v| v.parse().ok()).unwrap_or(80usize);
-    if CALLS.fetch_add(1, Ordering::Relaxed) != want {
+    let ids_file = std::env::var("WM_DUMP_MOE_IDS").ok();
+    let dir = std::env::var("WM_DUMP_MOE").ok();
+    if ids_file.is_none() && dir.is_none() {
         return Ok(());
     }
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    if let Some(f) = ids_file {
+        use std::io::Write;
+        cu::synchronize().map_err(e)?;
+        let ids = sc.ids.to_vec().map_err(e)?;
+        let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&f).map_err(|x| format!("{f}: {x}"))?;
+        let mut rec = Vec::with_capacity(8 + t * 32);
+        rec.extend_from_slice(&(call as u32).to_le_bytes());
+        rec.extend_from_slice(&(t as u32).to_le_bytes());
+        for v in &ids[..t * 8] {
+            rec.extend_from_slice(&v.to_le_bytes());
+        }
+        out.write_all(&rec).map_err(|x| format!("{f}: {x}"))?;
+    }
+    let Some(dir) = dir else { return Ok(()) };
+    let list = std::env::var("WM_DUMP_MOE_CALL").unwrap_or_else(|_| "80".into());
+    let calls: Vec<usize> = list.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    if !calls.contains(&call) {
+        return Ok(());
+    }
+    let want = call;
+    let dir = if calls.len() > 1 { format!("{dir}/c{call}") } else { dir };
     cu::synchronize().map_err(e)?;
     let w = |name: &str, b: &[u8]| std::fs::write(format!("{dir}/{name}"), b).map_err(|x| format!("{dir}/{name}: {x}"));
     fn bytes<T: Copy>(v: &[T]) -> &[u8] {

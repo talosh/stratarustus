@@ -82,6 +82,57 @@ Interpretation (to confirm with a per-cache-line test after M0.5):
 - If confirmed, per-socket memory placement (brief section 10) has nothing to exploit. Latency-sensitive host work (the GPU submit thread, CPU expert spill) should prefer **socket 0** cores.
 - The whole machine has 26 GB/s of CPU memory bandwidth, about 10x less than one P5000. CPU expert compute (Q8 spill, Ultra) is bandwidth-bound at about 26 GB/s.
 
+## Measured: P5000 operand delivery (Q6R-1, `bench/kern/hwpeak2.cu`)
+
+Clocks and power were not changed. The SM clock was measured at 1733 MHz under load. Rates are warp instructions per
+SM per clock (×32 for lanes), at 8 blocks × 256 threads per SM with 8 independent loads per iteration.
+
+**Shared loads.** The bank conflict cost is per 128-byte wavefront. LDS.128 needs at least 4 wavefronts unless every lane
+reads the same address.
+
+| Pattern | LDS.32 | LDS.64 | LDS.128 |
+|---|---|---|---|
+| Consecutive (conflict-free) | 0.90 | 0.47 | 0.207 (4.8 clk) |
+| Broadcast (1 address) | 0.90 | 0.745 | 0.42 |
+| 4 or 8 distinct consecutive vectors | | 0.47 | 0.207 |
+| 16 distinct consecutive vectors | | | 0.232 |
+| Stride 2 / 4 / 8 / 32 words | 0.495 / 0.249 / 0.125 / 0.031 | stride 4: 0.248 | stride 8: 0.084 |
+| Expert kernel, production `{0, 4, 32, 36}` words | | | **0.091 (11 clk, 2-way conflict)** |
+| Expert kernel, transposed `{0, 4, 8, 12}` | | | 0.208 |
+| Dense mmq activation rows (20-word pitch) | | | 0.232 |
+
+**Other pipes.** SHFL 0.93. LDG.32 L1 hit 0.44. LDG.128 0.084, from L1 or L2.
+
+**Dependent latency (SM cycles):**
+- LDS.32 31.9, LDS.128 34.6, SHFL 30.6;
+- IDP4A 6.9, FFMA 6.7, I2F + F2I + IADD 29.2;
+- `__ldg` L1 hit 119, plain L2 hit 236, L2 with tex miss 421, DRAM 423.
+
+**DP4A issue.** Lanes per clock per SM; the peak is 128.
+
+| Warps/SM | 1 chain | 2 | 4 | 8 |
+|---|---|---|---|---|
+| 4 | 17 | 35 | 70 | 101 |
+| 16 | 68 | 101 | 118 | 120 |
+| 64 | 100 | 118 | 123 | 124 |
+
+**Mixed streams.** Each row is one load feeding N DP4A, at 64 warps/SM; values are % of DP4A peak.
+
+| Load | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|
+| LDS.128 | 22.5 | 44.5 | 78.6 | 87.9 |
+| LDS.32 | 47 | 64 | 80 | 88 |
+| SHFL | 32 | 51 | 67 | 80 |
+| LDG.128 (L1) | 12 | 24.5 | 49 | 81 |
+
+LDS.128 ×1 : 16 DP4A falls to 53% at 8 warps/SM, 68% at 16, and 75% at 32.
+
+**Consequences:**
+- A conflict-free LDS.128 that feeds 8 DP4A caps a kernel at about 44% of DP4A peak. This is the dense mmq inner loop, and the expert kernel per plane.
+- A 2-way conflict halves that.
+- SHFL delivers no more operand bytes per clock than LDS.32, so warp register caches do not beat shared memory here.
+- Broadcast LDS.128 is twice as fast as distinct LDS.128.
+
 ## To measure (M0.2)
 
 - CPU:

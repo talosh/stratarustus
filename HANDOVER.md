@@ -79,6 +79,14 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
   - `WM_DUMP_MOE=<dir>` dumps one `moe_chunk` call.
   - `bench/kern/moe_bench.cu` replays it bitwise and times the stages. Build line is in its header.
   - `bench/kern/hwpeak.cu` measures the per-SM issue rates (HARDWARE.md).
+  - Q6R research (Pascal operand delivery):
+    - `bench/kern/hwpeak2.cu` measures shared, shuffle and global load patterns, latencies and mixed load:DP4A streams (HARDWARE.md). An optional argument filters the sections.
+    - `MOE_R=1 moe_bench <dump> 1024 256` runs the research candidates in `bench/kern/moe_r.cuh`. Each is checked bitwise against production, and `check act/y vs dump` tests the production entry points.
+    - `bench/kern/mmq_bench.cu` (+ `mmq_r.cuh`) does the same for the dense GEMM.
+  - Routing traces:
+    - `WM_DUMP_MOE_IDS=<file>` appends the routing of every routed-expert call (u32 call, u32 rows, then rows × 8 i32 ids).
+    - `bench/kern/routes.py <files>` reports the arithmetic and weight-read share per expert bucket.
+    - `WM_DUMP_MOE_CALL` takes a comma list (one `c<call>` subdirectory each).
 - Serve tests:
   - `bench/serve/proto.py` is a line-protocol driver.
   - `ckpt_test.py`: checkpoint restore == cold.
@@ -96,6 +104,10 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 ## Engine switches (all read once at load)
 
 - Q6 two-card prefill uses up to 256 rows per chunk when the model layout supports it. `WM_PREFILL=window` selects E066. `WM_ACT=f32|x2|x3` and nonplanar layouts use windows to preserve their arithmetic and layout. Larger `WM_PREFILL_CHUNK` values are experimental.
+- Q6R kernels (bitwise; default on):
+  - `WM_MOE_R=0` restores the tiled expert kernels (Q6R-3/4 pipelined gate_up `moe_q6pf_k`, expert-major down `moe_q6em_k`).
+  - `WM_MMQ_R8=0` restores the 4 × 4 dense tile (Q6R-5 `mmq_r8_k`).
+  - The Q6R-2 transposed expert tile has no switch.
 - `WM_WIN_PREFILL=0` reverts E066 (prompt fed as windows without the head, bitwise; TTFT −44–47%); `WM_PREFILL_T=n` (1..8, default 8, E067) sets the rows per prefill window.
 - `WM_PLE_T=0` reverts E068 (batched PLE projections in windows); `WM_ATTN_ROWS=0` reverts E070 (window attention in one launch per layer).
 - `WM_ATTN_SCORE8=0` reverts E071 (attention scores by a shared-K kernel; −7% decode at 2k context).

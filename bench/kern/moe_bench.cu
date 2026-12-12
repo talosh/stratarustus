@@ -6,6 +6,7 @@
 // run:   target/q6f/moe_bench <dump dir> [rows ...]   (rows: replay sizes; rows > dump repeat the dumped rows)
 #include "../../crates/wm-cuda/kernels/prefill.cu"
 #include "moe_cand.cuh"
+#include "moe_r.cuh"
 
 #include <cstdio>
 #include <cstring>
@@ -134,8 +135,12 @@ int main(int argc, char** argv) {
         const double macs = (double) t * 8 * ff * dim * 3;
         printf("t %5d  prod: gate_up %.3f ms  down %.3f ms  combine %.3f ms  total %.3f ms  (%.2f T dp4a-eq/s at 2 planes)\n", t, tg, td, tc,
                tg + td + tc, macs * 2 / 4 / ((tg + td) * 1e-3) / 1e12);
-        cand_run(t, ff, dim, g, u, dn, offs, perm, dx, dw, act, yp, y, tm);
-        cand_g8(t, ff, dim, g, u, dn, offs, perm, dx, act, yp, tm);
+        if (getenv("MOE_R")) {  // Q6R research candidates (bench/kern/moe_r.cuh)
+            moe_research(t, ff, dim, g, u, dn, offs, perm, dx, act, yp, tm);
+        } else {
+            cand_run(t, ff, dim, g, u, dn, offs, perm, dx, dw, act, yp, y, tm);
+            cand_g8(t, ff, dim, g, u, dn, offs, perm, dx, act, yp, tm);
+        }
         cudaFree(dx); cudaFree(dids); cudaFree(dw); cudaFree(offs); cudaFree(perm); cudaFree(act); cudaFree(yp); cudaFree(y);
     }
     return 0;

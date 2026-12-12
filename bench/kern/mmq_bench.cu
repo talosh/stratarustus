@@ -4,6 +4,7 @@
 // build: nvcc -O3 -std=c++17 -arch=sm_61 -Xcompiler -mno-avx -o target/q6f/mmq_bench bench/kern/mmq_bench.cu
 // usage: mmq_bench [t=1024]
 #include "../../crates/wm-cuda/kernels/prefill.cu"
+#include "mmq_r.cuh"
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -24,7 +25,7 @@ __global__ void __launch_bounds__(256, MINB) mmq_cand(const uint8_t* __restrict_
     __shared__ __align__(16) int xs[NBT][SP];
     __shared__ float wds[MBT][2], uds[SWIGLU ? MBT : 1][2], xds[NBT][2];
     const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
-    const int r0 = blockIdx.x * MBT, t0 = blockIdx.y * NBT;
+    const int r0 = ((ABL & 32) ? blockIdx.y : blockIdx.x) * MBT, t0 = ((ABL & 32) ? blockIdx.x : blockIdx.y) * NBT;  // 32: token tiles fastest
     const int nb = k / 32;
     const __half* wd = (const __half*) (w + (size_t) rows * k);
     const __half* ud = SWIGLU ? (const __half*) (u + (size_t) rows * k) : nullptr;
@@ -353,7 +354,10 @@ static float time_ms(cudaEvent_t a, cudaEvent_t b, int reps, const std::function
 
 template <bool SW, int ABL, int MBT = 64, int MINB = (SW ? 2 : 1)>
 static void cand(const Ops& o) {
-    mmq_cand<SW, ABL, MBT, MINB><<<dim3((o.rows + MBT - 1) / MBT, (o.t + NBT - 1) / NBT), 256>>>(o.w, o.u, o.xq, o.xd, o.y, o.rows, o.k, o.t);
+    if (ABL & 32)
+        mmq_cand<SW, ABL, MBT, MINB><<<dim3((o.t + NBT - 1) / NBT, (o.rows + MBT - 1) / MBT), 256>>>(o.w, o.u, o.xq, o.xd, o.y, o.rows, o.k, o.t);
+    else
+        mmq_cand<SW, ABL, MBT, MINB><<<dim3((o.rows + MBT - 1) / MBT, (o.t + NBT - 1) / NBT), 256>>>(o.w, o.u, o.xq, o.xd, o.y, o.rows, o.k, o.t);
 }
 
 int main(int argc, char** argv) {
@@ -431,9 +435,33 @@ int main(int argc, char** argv) {
         RUN("no LDS/fetch/scale (7)", false, 7)
         RUN("copy, 2 CTA/SM", false, 0, 64, 2)
         RUN("HW I2F, 2 CTA/SM", false, 8, 64, 2)
+        RUN("Q6R-5 swap grid (tok fastest)", false, 32)
+        RUN("Q6R-5 swap grid, 2 CTA/SM", false, 32, 64, 2)
+        {
+            float m3 = time_ms(a, b, reps, [&] { mmq_r8<2, false, true><<<dim3((o.t + NBT - 1) / NBT, (o.rows + 127) / 128), 256>>>(o.w, nullptr, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+            printf("   %-28s %.3f ms (%.2f x)  %s\n", "Q6R-5 R8 + swap grid", m3, m3 / mp, same("r8s"));
+        }
+        {
+            float m2 = time_ms(a, b, reps, [&] { mmq_r8<2><<<dim3((o.rows + 127) / 128, (o.t + NBT - 1) / NBT), 256>>>(o.w, nullptr, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+            printf("   %-28s %.3f ms (%.2f x)  %s\n", "Q6R-5 R8 x-held, 2 CTA/SM", m2, m2 / mp, same("r8"));
+            float m1 = time_ms(a, b, reps, [&] { mmq_r8<1><<<dim3((o.rows + 127) / 128, (o.t + NBT - 1) / NBT), 256>>>(o.w, nullptr, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+            printf("   %-28s %.3f ms (%.2f x)  %s\n", "Q6R-5 R8 x-held, 1 CTA/SM", m1, m1 / mp, same("r8"));
+        }
         if (o.k == 2048 && o.rows <= 1024) {
             float ms = time_ms(a, b, reps, prod_sw);
             printf("   swiglu production %.3f ms = %.2f TOPS\n", ms, 2 * gop / ms);
+            {
+                std::vector<float> ref((size_t) t * o.rows), got((size_t) t * o.rows);
+                CK(cudaMemcpy(ref.data(), o.y, ref.size() * 4, cudaMemcpyDeviceToHost));
+                float m2 = time_ms(a, b, reps, [&] { mmq_r8<2, true><<<dim3((o.rows + 63) / 64, (o.t + NBT - 1) / NBT), 256>>>(o.w, o.u, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+                CK(cudaMemcpy(got.data(), o.y, got.size() * 4, cudaMemcpyDeviceToHost));
+                printf("   %-28s %.3f ms (%.2f x sw)  %s\n", "Q6R-5 R8 swiglu, 2 CTA/SM", m2, m2 / ms,
+                       memcmp(ref.data(), got.data(), ref.size() * 4) == 0 ? "bitwise" : "DIFF");
+                float m3 = time_ms(a, b, reps, [&] { mmq_r8<2, true, true><<<dim3((o.t + NBT - 1) / NBT, (o.rows + 63) / 64), 256>>>(o.w, o.u, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+                CK(cudaMemcpy(got.data(), o.y, got.size() * 4, cudaMemcpyDeviceToHost));
+                printf("   %-28s %.3f ms (%.2f x sw)  %s\n", "Q6R-5 R8 swiglu + swap grid", m3, m3 / ms,
+                       memcmp(ref.data(), got.data(), ref.size() * 4) == 0 ? "bitwise" : "DIFF");
+            }
             RUN("swiglu HW I2F", true, 8)
         }
         CK(cudaFree(o.w)); CK(cudaFree(o.u)); CK(cudaFree(o.xq)); CK(cudaFree(o.xd)); CK(cudaFree(o.y));
