@@ -352,6 +352,76 @@ __global__ void __launch_bounds__(256) attn_sel_pv_l_k(const float* __restrict__
         pp[1] = z;
     }
 }
+// RC2-G7 (default; `WM_ATTN_HG=0` reverts): attn_sel_pv_k for NHG heads of one kv head per CTA. Thread = dim d; each V element is loaded
+// once and feeds NHG accumulators. Every head's softmax (block_max256 / block_sum256) and its accumulation over the
+// listed positions run in the original order, so part[] is bit-identical (bench/kern/attn_bench.cu). grid (nh / NHG, t, NSPLIT)
+template <typename VT, int NHG>
+__global__ void __launch_bounds__(256) attn_sel_pv_hg_k(const float* __restrict__ scs, const VT* __restrict__ vc, const int* __restrict__ sel,
+                                                        float* __restrict__ part, const int* __restrict__ posp, int NH, int NKV, int dense_skip) {
+    const int h0 = blockIdx.x * NHG, row = blockIdx.y, sp = blockIdx.z, t = threadIdx.x;
+    const int n_ctx = posp[row] + 1;
+    if (dense_skip > 0 && n_ctx <= MAXCTX) return;
+    const int ns = n_sel(n_ctx), j0 = sp * SPLIT;
+    if (j0 >= ns) return;
+    const int j1 = min(ns, j0 + SPLIT), g = h0 / (NH / NKV);
+    __shared__ float e[NHG][SPLIT], sh[8], mz[NHG][2];
+    __shared__ int ps[SPLIT];
+    const int jj = j0 + t;
+    if (jj < j1) ps[t] = sel[(size_t) row * NSEL + jj];
+#pragma unroll 1
+    for (int k = 0; k < NHG; ++k) {
+        const float* sc = scs + ((size_t) row * NH + h0 + k) * SEL_STRIDE;
+        float m = -INFINITY;
+        if (jj < j1) {
+            e[k][t] = sc[jj];
+            m = e[k][t];
+        }
+        m = block_max256(m, sh);
+        float z = 0.f;
+        if (jj < j1) {
+            e[k][t] = expf(e[k][t] - m);
+            z = e[k][t];
+        }
+        z = block_sum256(z, sh);
+        if (t == 0) {
+            mz[k][0] = m;
+            mz[k][1] = z;
+        }
+    }
+    __syncthreads();
+    float acc[NHG];
+#pragma unroll
+    for (int k = 0; k < NHG; ++k) acc[k] = 0.f;
+    const int n = j1 - j0;
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        float v[8];
+#pragma unroll
+        for (int u = 0; u < 8; ++u) v[u] = kvld(vc + ((size_t) ps[i + u] * NKV + g) * HD + t);
+#pragma unroll
+        for (int u = 0; u < 8; ++u)
+#pragma unroll
+            for (int k = 0; k < NHG; ++k) acc[k] += e[k][i + u] * v[u];
+    }
+    for (; i < n; ++i) {
+        const float v = kvld(vc + ((size_t) ps[i] * NKV + g) * HD + t);
+#pragma unroll
+        for (int k = 0; k < NHG; ++k) acc[k] += e[k][i] * v;
+    }
+#pragma unroll
+    for (int k = 0; k < NHG; ++k) {
+        float* pp = part + (((size_t) row * NH + h0 + k) * NSPLIT + sp) * (2 + HD);
+        pp[2 + t] = acc[k];
+        if (t == 0) {
+            pp[0] = mz[k][0];
+            pp[1] = mz[k][1];
+        }
+    }
+}
+static bool hg() {
+    static const bool v = [] { const char* e = getenv("WM_ATTN_HG"); return !(e && e[0] == '0'); }();
+    return v;
+}
 // E093 (t >= 32 rows; decode and verify windows keep the per-head kernels, which have more blocks at small t): scores of the 8 q heads of kv head g over 64 listed positions; thread = (position, quarter of HD), K row from
 // global in registers, q from shared (quarter stride padded), quarters reduced by shuffles. grid (ceil(NSEL / 64), t, nkv)
 template <typename KT = float, bool RF = false>
@@ -605,6 +675,8 @@ extern "C" int wm_attn_sel_rows(const float* qg, const float* k, const float* v,
     if ((dense || (pv8 && t >= 32)) && pv2 == 4) { if (vh()) attn_sel_pv8h_k<__half, 4><<<dim3(t, NSPLIT, nkv), 64, 0, s>>>(scs, (__half*) vc, sel, part, pos, nh, nkv, dense_skip); else attn_sel_pv8h_k<float, 4><<<dim3(t, NSPLIT, nkv), 64, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip); }
     else if ((dense || (pv8 && t >= 32)) && pv2) { if (vh()) attn_sel_pv8h_k<__half><<<dim3(t, NSPLIT, nkv), 128, 0, s>>>(scs, (__half*) vc, sel, part, pos, nh, nkv, dense_skip); else attn_sel_pv8h_k<float><<<dim3(t, NSPLIT, nkv), 128, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip); }
     else if (dense || (pv8 && t >= 32)) { if (vh()) attn_sel_pv8_k<__half><<<dim3(t, NSPLIT, nkv), 256, 0, s>>>(scs, (__half*) vc, sel, part, pos, nh, nkv, dense_skip); else attn_sel_pv8_k<float><<<dim3(t, NSPLIT, nkv), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip); }
+    else if (hg() && t == 1) { if (vh()) attn_sel_pv_hg_k<__half, 4><<<dim3(nh / 4, t, NSPLIT), 256, 0, s>>>(scs, (__half*) vc, sel, part, pos, nh, nkv, dense_skip); else attn_sel_pv_hg_k<float, 4><<<dim3(nh / 4, t, NSPLIT), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip); }
+    else if (hg()) { if (vh()) attn_sel_pv_hg_k<__half, 8><<<dim3(nh / 8, t, NSPLIT), 256, 0, s>>>(scs, (__half*) vc, sel, part, pos, nh, nkv, dense_skip); else attn_sel_pv_hg_k<float, 8><<<dim3(nh / 8, t, NSPLIT), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip); }
     else if (lat()) { if (vh()) attn_sel_pv_l_k<__half><<<dim3(nh, t, NSPLIT), 256, 0, s>>>(scs, (__half*) vc, sel, part, pos, nh, nkv, dense_skip); else attn_sel_pv_l_k<float><<<dim3(nh, t, NSPLIT), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip); }
     else { if (vh()) attn_sel_pv_k<__half><<<dim3(nh, t, NSPLIT), 256, 0, s>>>(scs, (__half*) vc, sel, part, pos, nh, nkv, dense_skip); else attn_sel_pv_k<float><<<dim3(nh, t, NSPLIT), 256, 0, s>>>(scs, vc, sel, part, pos, nh, nkv, dense_skip); }
     attn_sel_combine_k<<<dim3(nh, t), 256, 0, s>>>(part, qg, o, pos, nh, in_stride, o_stride, dense_skip);

@@ -17,6 +17,7 @@ Research branch `rc2-gen`, starting from `q6-rc1` (0da87d9).
 | RC2-G3 T-row window kernels (`WM_WIN_ROWK=1`) | 9 | done, opt-in | bitwise; MTP decode +5.4% geomean (7 workloads) |
 | RC2-G3b fused window exchange + inject (`WM_WIN_XINJ=1`) | 9 | done, opt-in | bitwise; +0.9% geomean on top of G3 |
 | RC2-G4 load-ahead sparse attention (`WM_ATTN_LAT=1`) | 9 | done, opt-in | bitwise; greedy −1.0 to −1.5% ms/token at 8K–128K, MTP +2.5% at 8K–64K |
+| RC2-G7 head-grouped sparse-attention PV (`WM_ATTN_HG`) | 9 | done, default | bitwise; long-context MTP +2.9 to +3.3% (T4 window −0.8 ms); greedy +0.1 to +0.7% |
 | RC2-G6 GatedResidual load-ahead | 10 | rejected | bitwise but +2% (unbounded: occupancy) / +7% (capped: spills); GR is launch-bound, not load-chain-bound |
 | RC2-G5 speculation policy re-tune | 7 | done | optimum flat: d3 / 0.8 within noise of the best (d5 / 0.8 +0.8%); adaptive upside ≤ ~2–3% |
 | Routed-expert decode precision audit | 5 | done | docs corrected: decode / verify experts are f32 activations, not int8 |

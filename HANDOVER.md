@@ -113,6 +113,7 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
   - `WM_WIN_ROWK=0` reverts (RC2-G3): T-row route / inject / gated-add and the T-row shared-expert SwiGLU in verify windows (bitwise).
   - `WM_WIN_XINJ=0` reverts (RC2-G3b): window exchanges fused with the inject (bitwise).
   - `WM_ATTN_LAT=0` reverts (RC2-G4): load-ahead sparse-attention selection kernels at small t (bitwise).
+  - `WM_ATTN_HG=0` reverts (RC2-G7): sparse-attention PV with the heads of one kv head per CTA, each V load feeding all of them (bitwise). Bench: `bench/kern/attn_bench.cu`.
   - `WM_GPU_TOPK=0` reverts (RC2-G2, serve): sampling, penalties, negative bias and greedy-with-edits through an exact device top-k per vocabulary shard (seeded ids identical); logprob requests keep the host path.
   - Diagnostics: `WM_SPEC_TRACE=<file>` (generate: per window rows, accepted, window ms, drafter catch-up / chain ms), `WM_SERVE_PROF=1` (serve: sampled decode split into forward + download, host sampling, drafter).
   - L0: `cargo test -p wm-cuda --test topk` (WM_GPU_TESTS=1); serve unit test `top_dist_matches_dist`.
