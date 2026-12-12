@@ -3,32 +3,34 @@
 The candidate is `strata-wm --serve` (Q6 UD-Q6_K_XL, two P5000s, H2, MTP) behind upstream's Python API server, plus the in-process embedder.
 Each gate is **passed**, **failed** or **untested**, with its evidence. Untested means not production-ready.
 
+**Final candidate: main 7fd1479** (Q6F RC e06c1c6 + the Q6R prefill kernels, which are bitwise). Rows marked *final* were re-run on its `target/release` build (sha256 8d19c4f8…).
+
 ## Release gates
 
 | Gate | Status | Evidence |
 |---|---|---|
 | CUDA kernel tests (`WM_GPU_TESTS`) | passed (after test fixes) | `WM_GPU_TESTS=1 cargo test --release -p wm-cuda`, default and `WM_KV=f32`: all pass. Two tests were stale, not the kernels: `qsa` never set the kernels' f16-key flag (the engine does at load), so the kernels wrote f32 keys into the half-size buffer; `attn_decode`/`qsa` held f16 KV (the C3 default) to the f32 tolerance. Fixed in the tests; f32 modes keep the exact tolerances |
-| Rust workspace tests | passed (27 suites) | `cargo test --release`, 2026-12-11, after Q6F-I1 |
+| Rust workspace tests | passed (27 suites) | `cargo test --release`: 2026-12-11 after Q6F-I1; *final* 2026-12-12 on the Q6R source: 27 suites, 43 tests pass, 1 ignored |
 | Q6R kernels (2026-12-12): no arithmetic change | passed | CUDA kernel tests, default and `WM_KV=f32`: 15 suites pass, incl. real-weight expert tests. Production-config logits byte-identical to main at 8K and 32K. Ids identical in all 50 full-model ABBA runs (`bench/runs/q6r-*-abba`): 44 at 64K greedy, and 6 at 128K, greedy and MTP |
-| Westmere ISA audit | passed | `tools/check_isa.sh`: 0 VEX/EVEX in `strata-wm` |
+| Westmere ISA audit | passed | `tools/check_isa.sh`: 0 VEX/EVEX in `strata-wm` (*final*: 0) |
 | Pascal compatibility | passed | sm_61 build; all runs on the P5000s |
 | No additional quality loss | passed for the changes so far | no arithmetic changed: C10 (KV sizing), I1 (checkpoints), D2 (MTP cut) all give ids identical to the baseline / greedy; long-context KL vs exact mode measured (Q6F-N, below) |
 | Speculative verification exact | passed (greedy) | L5; checkpoint and resume runs match cold ids and acceptance |
-| 96K–128K operation | passed (generate) | baseline sweep: 96K, 112K and 128K needles answered, promoted KV; at the 256K ceiling 128K decodes at 66.2 greedy / 68.6 MTP after C10 (58.3 / 62.1 before) |
+| 96K–128K operation | passed (generate) | baseline sweep: 96K, 112K and 128K needles answered, promoted KV; at the 256K ceiling 128K decodes at 66.2 greedy / 68.6 MTP after C10 (58.3 / 62.1 before); *final*: 96K, 112K and 128K needles answered, promoted, prefill 1,110 / 1,095 / 1,079 t/s; at the 256K ceiling 128K decodes at 66.2 greedy / 72.0 MTP, ids equal to the tight-capacity run (`bench/runs/q6r-final-7fd1479*`) |
 | Generation headroom at 128K | passed | C10/C10b: promoted KV sized to occupancy + 16K (minimal: + 1K), growth keeps 32 MiB free, else demotes to paged KV (exact). 128K + 2500 tokens at the 256K ceiling with MTP: promoted, demoted at 132094, ids == paged reference (`bench/runs/q6f-c10b-long`) |
 | No OOM in validated conditions | passed | staging soak (below) incl. 59 long-document requests to 120K at the 256K ceiling, plus the API smoke's 261881-token request: no CUDA errors |
 | Incremental context reuse | passed | RESUME extension; Q6F-I1 checkpoint restore at 16K and 98K, ids equal to cold |
 | Cancellation and resume | passed at 32K (resident) | `robust_test.py` S2/S3/S5 |
-| Cancellation and resume, paged KV | passed (also re-run on the RC binary: resident and paged + promotion, S1-S6 all pass, `bench/runs/q6f-q12-robust`) | `bench/runs/q6f-j-robust`: paged without promotion, and with promotion + growth (`WM_KV_GROW=0` and default): S1-S6 all pass |
+| Cancellation and resume, paged KV | passed (also re-run on the RC binary: resident and paged + promotion, S1-S6 all pass, `bench/runs/q6f-q12-robust`; *final*: resident and paged + promotion, S1-S6 all pass, `bench/runs/q6r-final-robust`) | `bench/runs/q6f-j-robust`: paged without promotion, and with promotion + growth (`WM_KV_GROW=0` and default): S1-S6 all pass |
 | Embedding service stable | passed (in-process, staging binary) | `bench/runs/q6f-e-embed`: 1-cos 3e-9 vs the CPU reference; 2673 requests during a 32K prefill, 0 failures, p50 8.8 ms, LLM ids unchanged (prefill +6% under that load); released for a 128K prompt and reloaded exactly (first request 5.5 s) |
-| API functionality | passed (RC binary, 256K ceiling) | `bench/runs/q6f-rc-api/smoke.json`: 19/19 checks: health, models, chat, stream == non-stream, thinking on/off, tool call + tool result, RESUME, disconnect -> STOP, over-context 400, max_tokens shortened at 131K + 3431, 261881-token prompt decoded to the end of the context, logprobs, logit_bias, greedy API == `generate` |
-| Short-context performance | passed | 8K prefill 1,040 t/s, greedy 69.7 t/s (baseline) |
-| Real-workload tests | passed (agentic tool use) | `bench/runs/q6f-rc-api/agent-{greedy,sampled}.json`: 6 repository tasks with list_dir / grep / read_file tools (multi-turn, up to 62K-token conversations), greedy and seeded sampling (T 0.7): 12/12 correct answers, 0 malformed tool calls | |
+| API functionality | passed (RC and *final* binaries, 256K ceiling) | `bench/runs/q6f-rc-api/smoke.json`: 19/19 checks: health, models, chat, stream == non-stream, thinking on/off, tool call + tool result, RESUME, disconnect -> STOP, over-context 400, max_tokens shortened at 131K + 3431, 261881-token prompt decoded to the end of the context, logprobs, logit_bias, greedy API == `generate`; *final*: `bench/runs/q6r-final-api/smoke.json` 18/18 + greedy API == generate |
+| Short-context performance | passed | 8K prefill 1,040 t/s, greedy 69.7 t/s (baseline); *final* 1,173 t/s, greedy 69.7 t/s, MTP 114.7 t/s |
+| Real-workload tests | passed (agentic tool use) | `bench/runs/q6f-rc-api/agent-{greedy,sampled}.json`: 6 repository tasks with list_dir / grep / read_file tools (multi-turn, up to 62K-token conversations), greedy and seeded sampling (T 0.7): 12/12 correct answers, 0 malformed tool calls; *final*: `bench/runs/q6r-final-api/agent-{greedy,sampled}.json` 12/12, 0 malformed tool calls, up to 64K-token conversations (the harness's expected-answer parser was stale after the Q6F-Q2 `kv_rows_min` refactor; fixed) |
 | Staging soak | passed (2 h, RC binary) | `bench/runs/q6f-rc-soak/soak-summary.json`: 719 requests (328 chat, 124 tool, 130 multi-turn, 78 cancelled mid-stream, 59 long documents 16K/64K/120K), 0 non-200, 0 tool-call failures, no engine restart; concurrent embedding loop 3592 requests, 0 failures, p50 11.6 ms; engine RSS plateaus at 47-51 GB (host KV segments), min free VRAM 850 MiB per card, no upward trend | |
 | Reproducible build | passed | `cargo build --release --offline` from the lock file |
 | Deployment configuration documented | passed | docs/Q6_DEPLOYMENT.md, `config/serve/` templates |
 | Rollback procedure documented | passed | docs/Q6_DEPLOYMENT.md (service switch; production installation untouched, no state to migrate) |
-| 192K–252K compatibility | passed (generate) | baseline: 192K and 252K needles answered |
+| 192K–252K compatibility | passed (generate) | baseline: 192K and 252K needles answered; *final*: answered, prefill 1,019 / 967 t/s (paged KV), greedy decode 59.5 / 60.0 t/s |
 
 ## Numerical qualification (Q6F-N, `bench/runs/q6f-n-kl`)
 

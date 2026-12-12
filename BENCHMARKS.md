@@ -231,6 +231,48 @@ Two P5000s, H2 tensor parallel, `strata-wm generate` via `bench/ctx/sweep.sh`. R
 
 Prefill is the MTP arm's (greedy prefill is within 1% above 8K). MTP emitted t/s depends on how predictable the generated text is, not on the context length. Q6F results against this baseline: [docs/Q6_FINAL_OPTIMISATION.md](docs/Q6_FINAL_OPTIMISATION.md).
 
+## Q6 final, after the Pascal research (Q6R, main 7fd1479), 2026-12-12
+
+Same method as Q6F-0 above:
+- `bench/ctx/sweep.sh`, `WM_Q8_PLANES=1 WM_GRAPH=1`, capacity = prompt + 512, 400 new tokens, source-code needle fixtures, 2 reps interleaved; values are means.
+- Run directory `bench/runs/q6r-final-7fd1479`; binary sha256 8d19c4f8…
+- MTP defaults now: depth 3, cut 0.8 (Q6F-D2).
+- The needle was found in every run. The reps agree within 1%. The id streams are identical across reps **and** across the MTP and greedy arms at every size.
+
+| Context | Prefill t/s | vs Q6F-0 | Greedy decode t/s | MTP emitted t/s | KV during decode |
+|---|---|---|---|---|---|
+| 512 | 912 | +16.5% | 74.9 | 92.4 | resident |
+| 2K | 1,113 | +16.0% | 69.5 | 104.2 | resident |
+| 8K | 1,173 | +14.9% | 69.7 | 114.7 | resident |
+| 16K | 1,187 | +15.0% | 69.3 | 87.5 | resident |
+| 32K | 1,186 | +14.8% | 69.2 | 83.1 | resident |
+| 48K | 1,178 | +14.7% | 68.8 | 96.2 | resident |
+| 64K | 1,142 | +14.1% | 68.2 | 95.1 | promoted |
+| 80K | 1,126 | +13.6% | 67.8 | 112.8 | promoted |
+| 96K | 1,110 | +13.2% | 67.2 | 77.8 | promoted |
+| 112K | 1,095 | +13.1% | 66.8 | 87.3 | promoted |
+| 128K | 1,079 | +12.8% | 66.2 | 71.3 | promoted |
+| 192K | 1,019 | +11.5% | 59.5 | 77.7 | paged |
+| 252K | 967 | +11.3% | 60.0 | 75.0 | paged |
+
+- Prefill is the MTP arm's; greedy prefill is within 0.5% above 8K.
+- The prefill gain is the Q6R kernels (bitwise; docs/Q6R_PASCAL_RESEARCH.md). It shrinks with context because the context-dependent share grows: attention, and the paged KV above 128K.
+- Against the upstream reference (B1: v0.2.29, production arguments, Q6 on two cards):
+  - prefill at 32K is 1,186 vs 966 t/s;
+  - at 128K, 1,079 vs 894;
+  - at 252K, 967 vs 794: engine prefill 267 s vs upstream API TTFT 318 s.
+
+At the 256K ceiling (capacity 262,144, `bench/runs/q6r-final-7fd1479-cap256k`, 2 reps):
+
+| Context | Prefill t/s | Greedy decode t/s | MTP emitted t/s | KV during decode |
+|---|---|---|---|---|
+| 64K | 1,134 | 68.2 | 95.2 | promoted |
+| 96K | 1,105 | 67.2 | 77.7 | promoted |
+| 128K | 1,072 | 66.2 | 72.0 | promoted |
+
+- Prefill is within 0.6% of the capacity = prompt + 512 runs. Decode is the same, because the KV is sized to occupancy (C10).
+- The ids are identical to the prompt + 512 runs.
+
 ## Embeddings: strata-embed, bge-small-en-v1.5 Q8_0 (RTX 6000 host, GPU 1), 2026-12-11
 
 Same model, GGUF and normalisation in every arm; inputs fixed by a seeded generator (config in each run directory).

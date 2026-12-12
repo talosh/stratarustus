@@ -96,7 +96,9 @@ def expected():
     """Task id -> (question, list of accepted answer patterns), computed from the repository now."""
     tp = src("crates/wm-engine/src/tp.rs")
     grow = re.search(r'WM_KV_GROW"\).*?unwrap_or\((\d+)', tp, re.S).group(1)
-    minimal = re.search(r"fn kv_rows_min.*?\(upto \+ (\d+)\)", tp, re.S).group(1)
+    # C10 wrote `(upto + N)` inline; since Q6F-Q2 the body is `kv_rows_h(upto, cap, N)`
+    m = re.search(r"fn kv_rows_min\b.*?(?:\(upto \+ (\d+)\)|kv_rows_h\(upto, cap, (\d+)\))", tp, re.S)
+    minimal = m.group(1) or m.group(2)
     serve_sh = src("tools/serve.sh")
     eport = re.search(r"^EMBED_PORT=(\d+)", serve_sh, re.M).group(1)
     pre = src("crates/wm-cuda/kernels/prefill.cu")

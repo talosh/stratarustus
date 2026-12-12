@@ -19,7 +19,7 @@ Research branch `q6r-smem`, starting from main `e06c1c6`.
 | Expert gate_up / down, 256 rows | 1.59 / 1.11 ms | 0.99 / 0.67 ms | −38% / −40% |
 | Dense GEMM, largest shape (4096 × 2048, t = 1024) | 1.565 ms (11.0 TOPS) | 1.403 ms (12.3 TOPS) | Q6R-5; other shapes −2 to −5% |
 | Prefill 64K, greedy | 1003.0 t/s | **1144.1 t/s (+14.1%)** | medians of chained ABBAs (8 + 8, 8 + 8, 6 + 6 runs); ids identical in all |
-| Prefill 128K | 957.7 t/s | PENDING-FINAL128 | ids identical |
+| Prefill 128K, greedy | 957.7 t/s | **1,079 t/s (+12.7%)** | final sweep, 2 reps (`bench/runs/q6r-final-7fd1479`); 96K 1,110, 252K 967 |
 
 Every kernel change is bitwise. Evidence:
 - the research harness compares each candidate with production on real layer-20 weights and routing, and with the engine's own dump (`check act/y vs dump: 0 differing`);

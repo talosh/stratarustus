@@ -1,4 +1,4 @@
-# STATUS — 2026-12-11 (final Q6 campaign, Q6F)
+# STATUS — 2026-12-12 (final Q6 campaign Q6F, Pascal research Q6R)
 
 ## Where things are
 
@@ -11,7 +11,17 @@
   - prefill 1,012 t/s at 2K, 1,040 at 8K–32K, 1,003 at 64K, 981 at 96K and 957 at 128K;
   - plain greedy decode 69.7 t/s at 8K and 66.3 at 128K;
   - MTP decode varies with the text: 77–113 t/s.
+- **Final, main 7fd1479** (`bench/runs/q6r-final-7fd1479`, same method):
+  - prefill 1,113 t/s at 2K, 1,173–1,187 at 8K–48K, 1,142 at 64K, 1,110 at 96K, 1,079 at 128K, 1,019 at 192K and 967 at 252K: +11% to +16% at every size, bitwise;
+  - decode unchanged (greedy 69.7 at 8K, 66.2 at 128K);
+  - MTP and greedy id streams identical at every size.
 - **New this campaign:**
+  - **Pascal operand-delivery research (Q6R, [docs/Q6R_PASCAL_RESEARCH.md](docs/Q6R_PASCAL_RESEARCH.md)).**
+    - The routed-expert GEMM's activation tile was a 2-way shared-memory bank conflict; the tile is now transposed.
+    - gate_up is register-pipelined and down is expert-major; dense projections use 8 rows per thread.
+    - All bitwise: production logits are byte-identical to the previous main (e06c1c6).
+    - Routed-expert time −32% and 64K prefill +14%.
+    - Rejected, with measurements: SHFL register caches, `__ldg` bypass, per-bucket dispatch, CTA sizes 128 and 512.
   - **Prompt-end checkpoints (Q6F-I1).** A chat turn that rewrites the previous assistant message no longer re-reads the conversation: at 98K, TTFT drops from 101 s to 0.43 s, with ids identical to a cold run.
   - **Serve robustness suite (`bench/serve/robust_test.py`).** It covers tiny prompts, STOP/resume, shorter or changed suffixes, checkpoint restore, STOP during decode and seeded sampling.
   - **Kernel study tools (`bench/kern/`).**
