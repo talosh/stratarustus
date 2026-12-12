@@ -1,0 +1,5 @@
+extra: 
+binary: 3e4c5ec8dac803fbe6c2946286826764f962a42e0c1f7d46abeb94ac53628107  target/rc2-9597090/strata-wm
+index, clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], temperature.gpu
+0, 164 MHz, 405 MHz, 180.00 W, 38
+1, 139 MHz, 405 MHz, 180.00 W, 37

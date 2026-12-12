@@ -73,6 +73,33 @@ __global__ void f32_matvec_t_k(const W* __restrict__ w, const float* __restrict_
         if (threadIdx.x == 0) y[(size_t) t * rows + row] = s[t];
     }
 }
+// RC2-G8 (`WM_MV_SMEM=1`, T >= 3): f32_matvec_t_k with x [T][k] staged in shared memory once per block of 8 rows (warps);
+// per row the same fma chain (lane-strided i, ascending, s += w * x) and shuffle tree: bit-identical (bench/kern/mv_bench.cu).
+template <int T>
+__global__ void __launch_bounds__(256) f32_matvec_ts_k(const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int k) {
+    extern __shared__ float xs[];   // [T][k]
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    for (int i = tid; i < T * k / 4; i += 256) ((float4*) xs)[i] = __ldg((const float4*) x + i);
+    __syncthreads();
+    const int row = blockIdx.x * 8 + threadIdx.y;
+    if (row >= rows) return;
+    const float* wr = w + (size_t) row * k;
+    float s[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) s[t] = 0.f;
+#pragma unroll 16
+    for (int i = threadIdx.x; i < k; i += 32) {
+        const float wv = ldw(wr + i);
+#pragma unroll
+        for (int t = 0; t < T; ++t) s[t] += wv * xs[t * k + i];
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s[t] += __shfl_xor_sync(0xffffffffu, s[t], o);
+        if (threadIdx.x == 0) y[(size_t) t * rows + row] = s[t];
+    }
+}
 // E061: exchange receive fused with the hyper-connection inject: h [4][D] += (o [D] + r [D]) * inj [4], where r is the
 // peer's partial (read once per d, from mapped host memory). Same operations as axpy (o + 1 * r) then hc_inject.
 __global__ void add_inject_k(float* __restrict__ h, const float* __restrict__ o, const float* r, const float* __restrict__ inj) {
@@ -146,7 +173,22 @@ static int matvec_t_any(const W* w, const float* x, float* y, int rows, int k, i
     return (int) cudaGetLastError();
 }
 }
-int wm_f32_matvec_t(const float* w, const float* x, float* y, int rows, int k, int t, void* st) { return matvec_t_any(w, x, y, rows, k, t, st); }
+int wm_f32_matvec_t(const float* w, const float* x, float* y, int rows, int k, int t, void* st) {
+    static const bool sm = [] { const char* e = std::getenv("WM_MV_SMEM"); return e && e[0] == '1'; }();
+    const size_t smb = (size_t) t * k * 4;
+    if (sm && t >= 3 && t <= 8 && k % 4 == 0 && smb <= 48 * 1024) {
+        const dim3 g((rows + 7) / 8), b(32, 8);
+        cudaStream_t s = (cudaStream_t) st;
+        switch (t) {
+            case 3: f32_matvec_ts_k<3><<<g, b, smb, s>>>(w, x, y, rows, k); break;
+            case 4: f32_matvec_ts_k<4><<<g, b, smb, s>>>(w, x, y, rows, k); break;
+            case 5: f32_matvec_ts_k<5><<<g, b, smb, s>>>(w, x, y, rows, k); break;
+            default: return matvec_t_any(w, x, y, rows, k, t, st);
+        }
+        return (int) cudaGetLastError();
+    }
+    return matvec_t_any(w, x, y, rows, k, t, st);
+}
 int wm_bf16_matvec_t(const uint16_t* w, const float* x, float* y, int rows, int k, int t, void* st) { return matvec_t_any(w, x, y, rows, k, t, st); }
 int wm_f32_matvec_v(const float* w, const float* x, float* y, int rows, int k, int v, void* s);
 int wm_f32_matvec(const float* w, const float* x, float* y, int rows, int k, void* s) {

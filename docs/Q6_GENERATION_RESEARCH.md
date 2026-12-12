@@ -17,6 +17,9 @@ Research branch `rc2-gen`, starting from `q6-rc1` (0da87d9).
 | RC2-G3 T-row window kernels (`WM_WIN_ROWK=1`) | 9 | done, opt-in | bitwise; MTP decode +5.4% geomean (7 workloads) |
 | RC2-G3b fused window exchange + inject (`WM_WIN_XINJ=1`) | 9 | done, opt-in | bitwise; +0.9% geomean on top of G3 |
 | RC2-G4 load-ahead sparse attention (`WM_ATTN_LAT=1`) | 9 | done, opt-in | bitwise; greedy −1.0 to −1.5% ms/token at 8K–128K, MTP +2.5% at 8K–64K |
+| RC2-G9 decode experts on int8 activations (DP4A) | 3/5 | rejected | no speed gain (v3 14.19 vs 14.18 ms/token); quality fine (KL vs exact at or below prod at 8K / 32K); reverted |
+| RC2-G10 decode expert weight prefetch | 3/5 | rejected (bench) | bitwise but 1-10% slower (registers vs occupancy) |
+| RC2-G8 router activations in shared memory (`WM_MV_SMEM`) | 9 | opt-in (marginal) | bitwise; +0.2% geomean (T3 windows −0.15 ms, T4 ~0) |
 | RC2-G7 head-grouped sparse-attention PV (`WM_ATTN_HG`) | 9 | done, default | bitwise; long-context MTP +2.9 to +3.3% (T4 window −0.8 ms); greedy +0.1 to +0.7% |
 | RC2-G6 GatedResidual load-ahead | 10 | rejected | bitwise but +2% (unbounded: occupancy) / +7% (capped: spills); GR is launch-bound, not load-chain-bound |
 | RC2-G5 speculation policy re-tune | 7 | done | optimum flat: d3 / 0.8 within noise of the best (d5 / 0.8 +0.8%); adaptive upside ≤ ~2–3% |
@@ -92,3 +95,29 @@ Verify windows (MTP, depth 3, cut 0.8): window wall time by width, from `WM_SPEC
   - turn 2 rewrites the assistant turn, restores the checkpoint at 32,803 (below the promotion position) and feeds the difference;
   - `WM_KV_DEMOTE_AT` forces a demotion to paged KV 40 tokens into turn 2's decode, in both the restored and the cold run (2 demotions logged);
   - restored ids == cold ids (48 tokens). TTFT 0.41 s restored vs 28.75 s cold. Run: `rc2-runs/ckdemote` (local).
+
+- **Release-gate runs, 2026-12-12:**
+  - Candidate rc2-gen 9597090 (G1-G4 default on), frozen binary:
+    - CUDA kernel tests, default and f32 KV: 16 suites each, pass.
+    - Workspace tests: 28 suites, pass.
+    - ISA check: 0 VEX.
+    - Full context sweep 512-252K, 2 reps (BENCHMARKS): all needles answered.
+    - 256K-ceiling runs at 64K / 96K / 128K, 2 reps: 0 needle misses, promoted KV. At 128K: MTP 78.0 t/s vs RC1 68.6, greedy 67.0 vs 66.2.
+  - The first attempt at the functional stages on 9597090 failed: smoke's greedy check and both agent-test stages exited 1 without running.
+    - Cause: I had queued the G7 checks on the GPU lock, and `tools/serve.sh` / `api_smoke.sh` take that lock non-blocking.
+    - Not an engine fault. The chain was stopped and the functional stages re-run on the next build with nothing else on the GPU.
+  - Functional gates on rc2-gen c5e8b59 (G1-G4 + G7 default on), exclusive GPU:
+    - API smoke 18/18, plus greedy API == generate.
+    - Agent tests: 6/6 greedy and 6/6 sampled, 0 bad tool calls (up to 68K-token conversations).
+    - Robustness: resident and paged + promotion, all scenarios pass.
+    - Checkpoint restore == cold, and with a forced demotion == cold.
+  - Still to run at the final freeze: the full sweep and 2 h soak on the final candidate.
+
+- **Decode routed experts: what bounds them (RC2-G9 / G10, 2026-12-12):**
+  - Per token, gate/up 44.8 µs + down 23.2 µs per layer (40 layers), about 19% of a greedy token.
+  - The f32 path is not ALU-bound. DP4A cut gate/up instructions and saved only 5%, which the extra quantise ate.
+  - Clean-L2 bench at the production occupancy: 186 GB/s (72% of peak).
+  - The engine adds about 5 µs because the GDN state written just before the MoE (about 2 MB per layer) is written back from L2 during the expert loads.
+  - Register prefetch costs occupancy and loses.
+  - What's left is either fewer bytes (lower-bit experts: not a bit-identical change, and a model-quality question) or less GDN state traffic (section 10).
+  - Method note: when judging a bandwidth-bound kernel candidate on clean-L2 microbenches, expect 2-5 µs per call less gain in the engine (dirty L2 from the state writes).
