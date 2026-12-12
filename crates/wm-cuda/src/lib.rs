@@ -148,6 +148,8 @@ mod sys {
             x: *const f32, a: *mut f32, ff: c_int, dim: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn wm_argmax_shard(x: *const f32, n: c_int, out: *mut f32, s: *mut c_void) -> c_int;
+        pub fn wm_topk_rows(x: *const f32, n: c_int, k: c_int, rows: c_int, val: *mut f32, idx: *mut i32, flag: *mut i32, ws: *mut i32, s: *mut c_void) -> c_int;
+        pub fn wm_topk_ws_ints(rows: c_int) -> c_int;
         pub fn wm_moe_gate_up_q6k_pt(
             gate: *const c_void, up: *const c_void, ids: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int,
             s: *mut c_void,
@@ -2158,6 +2160,27 @@ pub fn moe_gate_up_route_q6k_p(
 pub fn argmax_shard(x: &DeviceBuffer<f32>, n: usize, out: &mut DeviceBuffer<f32>) -> Result<()> {
     assert!(x.len() >= n && n > 0 && out.len() >= 3);
     ck(unsafe { sys::wm_argmax_shard(x.as_ptr(), n as c_int, out.as_mut_ptr(), cur_stream()) })
+}
+/// G2: per row r < rows of x (stride n): the k <= 128 largest (value, index) pairs, value descending, ties by lower
+/// index, into val / idx [rows][k] (k = min(k, n) valid); flag[r] = 1 when the row holds a NaN (the lists are then
+/// meaningless). `ws`: scratch of `topk_ws_len(rows)` ints.
+#[allow(clippy::too_many_arguments)]
+pub fn topk_rows(x: &DeviceBuffer<f32>, n: usize, k: usize, rows: usize, val: &mut DeviceBuffer<f32>, idx: &mut DeviceBuffer<i32>, flag: &mut DeviceBuffer<i32>, ws: &mut DeviceBuffer<i32>) -> Result<()> {
+    assert!((1..=128).contains(&k) && rows >= 1 && n > 0 && x.len() >= rows * n && val.len() >= rows * k && idx.len() >= rows * k && flag.len() >= rows && ws.len() >= topk_ws_len(rows));
+    ck(unsafe { sys::wm_topk_rows(x.as_ptr(), n as c_int, k as c_int, rows as c_int, val.as_mut_ptr(), idx.as_mut_ptr(), flag.as_mut_ptr(), ws.as_mut_ptr(), cur_stream()) })
+}
+/// G2: scratch ints `topk_rows` needs for `rows` rows.
+pub fn topk_ws_len(rows: usize) -> usize {
+    unsafe { sys::wm_topk_ws_ints(rows as c_int) as usize }
+}
+/// G2: merge per-shard `topk_rows` lists (each sorted; global index = offset + idx) into the k best of the union:
+/// value descending, ties by lower global index (exact top-k of the concatenation when every list holds its shard's
+/// min(k, len) best).
+pub fn topk_merge(shards: &[(&[f32], &[i32], usize)], k: usize) -> Vec<(f32, u32)> {
+    let mut all: Vec<(f32, u32)> = shards.iter().flat_map(|(v, i, off)| v.iter().zip(i.iter()).map(move |(&v, &i)| (v, (off + i as usize) as u32))).collect();
+    all.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+    all.truncate(k);
+    all
 }
 /// Combine `argmax_shard` results of consecutive shards (offsets ascending) into the index `wm_core::oracle::argmax`
 /// returns for the concatenation: NaN at element 0 -> 0; otherwise the first maximum, NaNs skipped.

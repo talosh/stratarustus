@@ -7,7 +7,9 @@ use std::ops::Range;
 
 mod mtp;
 mod prefill;
+mod topk;
 mod window;
+pub use topk::{TopRow, TOPK_MAX};
 
 struct TpLayer {
     ple: Option<PleBlock>,
@@ -112,6 +114,8 @@ pub struct TpState {
     mtp: Option<mtp::MtpState>,
     /// Host time to enqueue the last token (up to the logits download), µs: diagnostic for launch-bound decode.
     pub enqueue_us: f64,
+    /// RC2-G2: per-card top-k outputs, created on first use.
+    topk: Vec<topk::TopkBuf>,
 }
 
 /// A3: the indexer weights of attention layer `l` (BF16 projections as in the GGUF).
@@ -549,7 +553,7 @@ impl<'a> TpEngine<'a> {
             }
             None => None,
         };
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).

@@ -49,7 +49,7 @@ At 128K, single switches against production: f32 KV alone 6.3e-3, f32 QSA keys a
 ## Known behaviours (not defects)
 
 - **History produced by decoding is not bitwise equal to the same ids prefilled.**
-  - Decoded tokens enter the state through the verify windows, which use int8 activations. A cold prompt reads them through the chunk kernels, which use two planes for the experts.
+  - Decoded tokens enter the state through the verify windows: int8 activations for the dense projections, f32 activations for the routed experts. A cold prompt reads them through the chunk kernels, which use two int8 planes for the experts. (Corrected 2026-12-12 in the RC2 audit: earlier text said the windows' experts were int8.)
   - Upstream has the same property.
   - `robust_test.py` S5 therefore checks that decode-then-extend is deterministic, and does not compare it with a cold run.
 - **Drafter rows after a cancelled prompt.**

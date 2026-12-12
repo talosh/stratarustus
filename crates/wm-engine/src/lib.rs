@@ -13,7 +13,7 @@ use wm_cuda as cu;
 use wm_cuda::DeviceBuffer;
 
 mod tp;
-pub use tp::{TpCheckpoint, TpEngine, TpState};
+pub use tp::{TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
 
 const D: usize = 2048;
 const H: usize = 8192;
@@ -876,6 +876,20 @@ impl<'a> AnyEngine<'a> {
             _ => Err("verify windows need --tp".into()),
         }
     }
+    /// RC2-G2: `forward` returning the next token's top-k (k <= 128) instead of the logits (H2 only).
+    pub fn forward_topk(&self, st: &mut AnyState, token: u32, k: usize) -> R<TopRow> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_topk(s, token, k),
+            _ => Err("device top-k needs --tp".into()),
+        }
+    }
+    /// RC2-G2: `forward_window_pending` returning each row's top-k instead of its logits.
+    pub fn forward_window_topk(&self, st: &mut AnyState, tokens: &[u32], k: usize) -> R<Vec<TopRow>> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_window_topk(s, tokens, k),
+            _ => Err("verify windows need --tp".into()),
+        }
+    }
     /// Keep the first `keep` rows of the pending window (E057 rollback).
     pub fn window_accept(&self, st: &mut AnyState, keep: usize) -> R<()> {
         match (self, st) {
@@ -893,6 +907,13 @@ impl<'a> AnyEngine<'a> {
     /// E078: whether the engine has the MTP drafter (`WM_MTP`, H2 only).
     pub fn has_mtp(&self) -> bool {
         matches!(self, AnyEngine::Tp(en) if en.has_mtp())
+    }
+    /// G0: timing of the last `mtp_drafts` call (see `TpEngine::mtp_last_times`).
+    pub fn mtp_last_times(&self) -> [f64; 4] {
+        match self {
+            AnyEngine::Tp(en) => en.mtp_last_times(),
+            _ => [0.0; 4],
+        }
     }
     /// E078: MTP drafts for the next window (see `TpEngine::mtp_drafts`).
     pub fn mtp_drafts(&self, st: &mut AnyState, toks: &[u32], keep: usize, next: u32, depth: usize, min_p: f32) -> R<Vec<(u32, f32)>> {

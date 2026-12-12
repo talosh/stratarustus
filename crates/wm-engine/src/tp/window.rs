@@ -12,7 +12,7 @@ pub(crate) const WMAX: usize = 8;
 
 /// Window scratch and exchange (room for WMAX rows), created on first use.
 pub(crate) struct WinState {
-    sc: Vec<Scratch>,
+    pub(super) sc: Vec<Scratch>,
     ar: cu::Allreduce2,
     /// The pending (not yet accepted) window: start position, PLE history length, rows.
     pending: Option<(usize, usize, usize)>,
@@ -48,7 +48,7 @@ impl<'a> TpEngine<'a> {
     pub(super) fn win_state_pub(&self, st: &mut TpState) -> R<()> {
         self.win_state(st)
     }
-    fn win_state(&self, st: &mut TpState) -> R<()> {
+    pub(super) fn win_state(&self, st: &mut TpState) -> R<()> {
         if st.win.is_none() {
             let mut sc = vec![];
             for c in 0..2 {
@@ -96,7 +96,7 @@ impl<'a> TpEngine<'a> {
     }
 
     /// Host side of a window: the PLE history advances token by token; embeddings, PLE rows and positions upload.
-    fn prepare_window(&self, st: &mut TpState, tokens: &[u32]) -> R<()> {
+    pub(super) fn prepare_window(&self, st: &mut TpState, tokens: &[u32]) -> R<()> {
         let t = tokens.len();
         assert!((1..=WMAX).contains(&t));
         assert!(st.pos + t <= st.cap, "context limit {} (state capacity)", st.cap);
@@ -294,7 +294,7 @@ impl<'a> TpEngine<'a> {
     }
 
     /// `window_body`, replayed from a graph captured on first use per (t, head) when `win_graphed`.
-    fn run_window_body(&self, st: &mut TpState, t: usize, head: bool) -> R<()> {
+    pub(super) fn run_window_body(&self, st: &mut TpState, t: usize, head: bool) -> R<()> {
         if !self.win_graphed(st) {
             return self.window_body(st, t, head);
         }

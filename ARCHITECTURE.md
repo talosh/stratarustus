@@ -38,7 +38,7 @@ The engine runs Qwen4-35B-A3B Q6 (UD-Q6_K_XL) on two P5000s. It is written in Ru
   - GDN: a chunk recurrence.
   - Attention: dense up to 2K, sparse (QSA) past it, with an indexer over f16 compressed keys and top-k selection.
 - **Drafter.** The drafter's rows for the last 2052 prompt positions run as a batched pass (E096).
-- **Activations.** Activations to the DP4A kernels are int8 (one plane, dense) or two planes (experts). `WM_ACT=x2|f32` are the exact modes.
+- **Activations.** Activations to the DP4A kernels are int8 (one plane, dense) or two planes (prefill experts). `WM_ACT=x2|f32` are the exact modes. Decode and verify-window routed experts (`moe_gate_up_q6k_p`/`_pt`, `moe_down_q6k_p`/`_pt`) multiply f32 activations by the Q6_K codes with f32 accumulation in every mode.
 
 ## Decode path
 

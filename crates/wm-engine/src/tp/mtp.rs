@@ -75,6 +75,14 @@ pub(crate) struct MtpState {
 /// A row at position P attends the last n_sel(P + 1) <= 2051 positions (the trunk's attention budget); RING leaves
 /// room for the up to 64 rows one prompt batch writes before reading (2051 + 64 <= 2128).
 pub(super) const RING: usize = 2128;
+static TIMES: std::sync::Mutex<[f64; 4]> = std::sync::Mutex::new([0.0; 4]);
+
+/// G1: cache-only catch-up rows (`WM_MTP_KVONLY=1`; read once).
+pub(super) fn kv_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WM_MTP_KVONLY").as_deref() == Ok("1"))
+}
+
 pub(super) fn ring_on() -> bool {
     std::env::var("WM_MTP_RING").as_deref() != Ok("0")
 }
@@ -391,14 +399,21 @@ impl<'a> TpEngine<'a> {
             cu::ring_sel(&s.pos, t, RING, qs).map_err(e)?;
             cu::attn_sel_rows(&ms.qkv, 8192, 8704, qr, &m.q_norm, &m.k_norm, &mut ms.kv, qs, &mut s.mid, 4096, &s.pos, t, self.rope_dims, self.rope_base, EPS, false, true).map_err(e)?;
         }
-        s.qx.set(&s.mid, t * 4096)?;
-        m.o.mvq_t(&s.mid, &s.qx, &mut s.o, t)?;
-        for j in 0..t {
-            cu::hc_inject(&mut s.h.slice_mut(j * H, H), &s.o.slice(j * D, D), &s.hc.inj.slice(j * 4, 4)).map_err(e)?;
+        ms.last = t - 1;
+        // G1 (`WM_MTP_KVONLY=1`): only the last row's residual is ever read (the head, or the next chained pass), and
+        // a row's K/V depend only on its own input projections, so the earlier rows stop once their K/V are written
+        // and a head-less pass stops here altogether. The rows carried on (r0..t) run the same kernels as before.
+        let r0 = if kv_only() { if !head { return Ok(None); } t - 1 } else { 0 };
+        let tr = t - r0;
+        s.qx.set(&s.mid.slice(r0 * 4096, tr * 4096), tr * 4096)?;
+        m.o.mvq_t(&s.mid.slice(r0 * 4096, tr * 4096), &s.qx, &mut s.o, tr)?;
+        for j in 0..tr {
+            cu::hc_inject(&mut s.h.slice_mut((r0 + j) * H, H), &s.o.slice(j * D, D), &s.hc.inj.slice((r0 + j) * 4, 4)).map_err(e)?;
         }
         // MoE block: top-k of the routed Q8_0 experts + the sigmoid-gated shared expert
         let g = &m.mlp_gr;
-        cu::hc_gated_residual_p(&s.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut s.hc, &mut s.x, t, EPS, g.planes).map_err(e)?;
+        cu::hc_gated_residual_p(&s.h.slice(r0 * H, tr * H), &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut s.hc, &mut s.x, tr, EPS, g.planes).map_err(e)?;
+        let t = tr; // the MoE block runs on rows r0..t (scratch rows 0..tr; residual rows r0 + j)
         s.qx.set(&s.x, t * D)?;
         m.router.mvq_t(&s.x, &s.qx, &mut s.logits_r, t)?;
         for j in 0..t {
@@ -427,12 +442,11 @@ impl<'a> TpEngine<'a> {
         m.sh_down.mvq_t(&s.a, &s.qx, &mut s.o, t)?;
         for j in 0..t {
             cu::gated_add(&mut s.y.slice_mut(j * D, D), &s.o.slice(j * D, D), &s.gl.slice(j, 1), D).map_err(e)?;
-            cu::hc_inject(&mut s.h.slice_mut(j * H, H), &s.y.slice(j * D, D), &s.hc.inj.slice(j * 4, 4)).map_err(e)?;
+            cu::hc_inject(&mut s.h.slice_mut((r0 + j) * H, H), &s.y.slice(j * D, D), &s.hc.inj.slice(j * 4, 4)).map_err(e)?;
         }
-        ms.last = t - 1;
         if head {
             let g = &m.mix_gr;
-            cu::hc_gated_residual_p(&s.h.slice((t - 1) * H, H), &g.norm, &g.down, &g.up, None, &mut s.hc, &mut s.x, 1, EPS, g.planes).map_err(e)?;
+            cu::hc_gated_residual_p(&s.h.slice(ms.last * H, H), &g.norm, &g.down, &g.up, None, &mut s.hc, &mut s.x, 1, EPS, g.planes).map_err(e)?;
             s.qx.set(&s.x, D)?;
             let lg = s.logits.as_mut().unwrap();
             let n = m.dvocab.len();
@@ -489,6 +503,11 @@ impl<'a> TpEngine<'a> {
     /// `keep == 0`, after a single-token forward) and chose `next`. Up to `depth` chained drafts (fewer near the
     /// context limit), each with the drafter's top probability; E080: chaining stops once the product of the
     /// probabilities (the chance that every draft so far is accepted) falls below `min_p`.
+    /// G0: the last `mtp_drafts` call: [catch-up pass ms, its rows, chained passes ms, chained passes].
+    pub fn mtp_last_times(&self) -> [f64; 4] {
+        *TIMES.lock().unwrap()
+    }
+
     pub fn mtp_drafts(&self, st: &mut TpState, toks: &[u32], keep: usize, next: u32, depth: usize, min_p: f32) -> R<Vec<(u32, f32)>> {
         let mut d = vec![];
         let last = st.pos - 1;
@@ -496,17 +515,21 @@ impl<'a> TpEngine<'a> {
         if last + 1 >= lim {
             return Ok(d);
         }
+        let t0 = std::time::Instant::now();
         let first = if keep == 0 {
             self.mtp_rows(st, Src::Single, &[next], last, true)?
         } else {
             let nt: Vec<u32> = (0..keep).map(|i| if i + 1 < keep { toks[i + 1] } else { next }).collect();
             self.mtp_window_rows(st, &nt, st.pos - keep, true)?
         };
+        let t1 = std::time::Instant::now();
         d.push(first.unwrap());
         while d.len() < depth && d.iter().map(|x| x.1).product::<f32>() >= min_p && last + d.len() + 1 < lim {
             let p = self.mtp_rows(st, Src::Chain, &[d.last().unwrap().0], last + d.len(), true)?;
             d.push(p.unwrap());
         }
+        // head passes end with a host read, so wall times are the passes' times
+        *TIMES.lock().unwrap() = [(t1 - t0).as_secs_f64() * 1e3, keep.max(1) as f64, t1.elapsed().as_secs_f64() * 1e3, (d.len() - 1) as f64];
         Ok(d)
     }
 }

@@ -31,7 +31,7 @@ Same fixtures and method as the baseline below; means of 2 reps (`bench/runs/q6r
 | Trunk weights | Q6_K (file), Q8_0 planes for dense (file Q8_0) | same |
 | Dense projections, prefill and decode | int8 activations, DP4A, f32 accumulation | `WM_ACT=f32` (window path) |
 | Routed experts, prefill | two int8 planes (residual ~1/127², near-exact) | `WM_ACT=f32` |
-| Routed experts, decode / verify | int8 activations | `WM_ACT=x2` / `f32` |
+| Routed experts, decode / verify | f32 activations × Q6_K weights, f32 accumulation (`q6k_block_dot16`; corrected 2026-12-12, RC2 audit: this row said int8) | already f32; `WM_ACT` does not change it |
 | KV | f16 storage, f32 compute (owner decision C3) | `WM_KV=f32` |
 | QSA compressed keys | f16 storage, f32 scores (V10) | `WM_QSA_COMP=f32` |
 | GDN state | f32 | — |

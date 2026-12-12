@@ -275,7 +275,11 @@ fn dist(lg_in: &[f32], q: &Req, seq: &[u32]) -> Vec<(u32, f64)> {
         }
         return vec![(best as u32, 1.0)];
     }
-    let k = q.top_k.clamp(1, 64);
+    dist_top(&host_topk(lg, q.top_k.clamp(1, 64)), q)
+}
+
+/// The top-k of a logits row by value, ties by lower index (`cu::topk_rows` + `cu::topk_merge` return the same).
+fn host_topk(lg: &[f32], k: usize) -> Vec<(f32, u32)> {
     let mut top: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
     for (i, &x) in lg.iter().enumerate() {
         if top.len() == k && !(x > top[k - 1].0) {
@@ -293,6 +297,11 @@ fn dist(lg_in: &[f32], q: &Req, seq: &[u32]) -> Vec<(u32, f64)> {
         }
         top[p] = (x, i as u32);
     }
+    top
+}
+
+/// `dist` after the top-k: softmax(/T) over the top-k (most likely first), then the min-p and top-p cuts.
+fn dist_top(top: &[(f32, u32)], q: &Req) -> Vec<(u32, f64)> {
     let v0 = top[0].0 as f64;
     let pr: Vec<f64> = top.iter().map(|t| ((t.0 as f64 - v0) / q.temperature as f64).exp()).collect();
     let z: f64 = pr.iter().sum();
@@ -316,6 +325,14 @@ fn dist(lg_in: &[f32], q: &Req, seq: &[u32]) -> Vec<(u32, f64)> {
     }
     let zc: f64 = pr[..cut].iter().sum();
     (0..cut).map(|i| (top[i].1, pr[i] / zc)).collect()
+}
+
+/// RC2-G2: the distribution of a row selected on the device (`Full`: a NaN row, the host path).
+fn row_dist(row: &wm_engine::TopRow, q: &Req, seq: &[u32]) -> Vec<(u32, f64)> {
+    match row {
+        wm_engine::TopRow::Top(t) => dist_top(&t[..t.len().min(q.top_k.clamp(1, 64))], q),
+        wm_engine::TopRow::Full(lg) => dist(lg, q, seq),
+    }
 }
 
 fn draw(d: &[(u32, f64)], rng: &mut Rng, without: Option<u32>) -> u32 {
@@ -514,13 +531,22 @@ impl Server<'_> {
         let max_new = q.max_new.min(self.max_ctx - n);
         let fast = q.fast();
         let lp = q.logprobs >= 0;
+        // RC2-G2: sampling without logit edits or logprobs selects the top-k on the device (`WM_GPU_TOPK=1`)
+        let dev_top = !fast && !lp && !q.greedy() && !q.edits_logits() && std::env::var("WM_GPU_TOPK").as_deref() == Ok("1");
+        let kq = q.top_k.clamp(1, 64);
         let mut rng = Rng(if q.seed != 0 { q.seed } else { t_req.elapsed().as_nanos() as u64 ^ std::process::id() as u64 ^ 0x5eed });
         let mut seq: Vec<u32> = q.ids.clone(); // prompt + emitted (penalty window)
         // the last prompt token: the first emitted token
         let last = q.ids[n - 1];
         let mut rows_lp: Vec<Vec<f32>> = vec![]; // with logprobs: the logits row of each token about to be emitted
+        // G0: `WM_SERVE_PROF=1`: decode time split into engine calls returning logits (incl. the download) and host
+        // sampling, written to stderr at the end of the request
+        let mut prof = [0f64; 4]; // forward+download ms, host dist/draw ms, drafter ms, logits rows
         let first = if fast {
             self.en.forward_greedy(&mut st, last)?
+        } else if dev_top {
+            let r = self.en.forward_topk(&mut st, last, kq)?;
+            draw(&row_dist(&r, &q, &seq), &mut rng, None)
         } else {
             let lg = self.en.forward(&mut st, last)?.logits;
             let d = dist(&lg, &q, &seq);
@@ -580,9 +606,23 @@ impl Server<'_> {
                 // single token
                 let nx = if fast {
                     self.en.forward_greedy(&mut st, cur)?
+                } else if dev_top {
+                    let tf = Instant::now();
+                    let r = self.en.forward_topk(&mut st, cur, kq)?;
+                    let th = Instant::now();
+                    let t = draw(&row_dist(&r, &q, &seq), &mut rng, None);
+                    prof[0] += (th - tf).as_secs_f64() * 1e3;
+                    prof[1] += th.elapsed().as_secs_f64() * 1e3;
+                    prof[3] += 1.0;
+                    t
                 } else {
+                    let tf = Instant::now();
                     let lg = self.en.forward(&mut st, cur)?.logits;
+                    let th = Instant::now();
                     let t = draw(&dist(&lg, &q, &seq), &mut rng, None);
+                    prof[0] += (th - tf).as_secs_f64() * 1e3;
+                    prof[1] += th.elapsed().as_secs_f64() * 1e3;
+                    prof[3] += 1.0;
                     if lp {
                         rows_lp.push(lg);
                     }
@@ -595,7 +635,9 @@ impl Server<'_> {
                     break;
                 }
                 if use_mtp && made < max_new {
+                    let td = Instant::now();
                     next_drafts = self.en.mtp_drafts(&mut st, &[], 0, cur, depth, chain_min)?;
+                    prof[2] += td.elapsed().as_secs_f64() * 1e3;
                 }
                 continue;
             }
@@ -611,10 +653,14 @@ impl Server<'_> {
                 }
                 toks.extend_from_slice(&p[..=a]);
             } else {
-                let rows = self.en.forward_window_pending(&mut st, &win)?;
+                let tf = Instant::now();
+                let (rows, trows) = if dev_top { (vec![], self.en.forward_window_topk(&mut st, &win, kq)?) } else { (self.en.forward_window_pending(&mut st, &win)?, vec![]) };
+                let th = Instant::now();
+                prof[0] += (th - tf).as_secs_f64() * 1e3;
+                prof[3] += win.len() as f64;
                 let mut s2 = seq.clone();
-                for (i, row) in rows.iter().enumerate() {
-                    let d = dist(row, &q, &s2);
+                for i in 0..win.len() {
+                    let d = if dev_top { row_dist(&trows[i], &q, &s2) } else { dist(&rows[i], &q, &s2) };
                     if i < drafts.len() {
                         let pd = d.iter().find(|x| x.0 == drafts[i]).map_or(0.0, |x| x.1);
                         if rng.uniform() < pd {
@@ -627,6 +673,7 @@ impl Server<'_> {
                     }
                     toks.push(draw(&d, &mut rng, None));
                 }
+                prof[1] += th.elapsed().as_secs_f64() * 1e3;
                 if lp {
                     rows_lp = rows.into_iter().take(toks.len()).collect();
                 }
@@ -645,8 +692,13 @@ impl Server<'_> {
                 break;
             }
             if use_mtp && made < max_new {
+                let td = Instant::now();
                 next_drafts = self.en.mtp_drafts(&mut st, &win, keep, cur, depth, chain_min)?;
+                prof[2] += td.elapsed().as_secs_f64() * 1e3;
             }
+        }
+        if std::env::var("WM_SERVE_PROF").as_deref() == Ok("1") {
+            eprintln!("[serve] prof logits_fwd_ms={:.1} host_sample_ms={:.1} drafter_ms={:.1} logits_rows={}", prof[0], prof[1], prof[2], prof[3]);
         }
         self.st = Some(st);
         if std::env::var("WM_SERVE_TRACE").as_deref() == Ok("ids") {

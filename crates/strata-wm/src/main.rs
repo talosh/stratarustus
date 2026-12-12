@@ -666,6 +666,9 @@ fn generate(args: &[String]) -> Result<(), String> {
     // E080 sweep on the L4 prompts: depth 3 with the chain cut at 0.5 was best; first-draft gating did not pay.
     // Q6F-D2 (8 chat workloads, 4 reps, the current drafter): cut 0.8 at depth 3, +4.3% geomean over 0.5, ids unchanged
     let (mtp_min1, mtp_min) = (envf("WM_MTP_MIN1", 0.0), envf("WM_MTP_MIN", 0.8));
+    // G0: `WM_SPEC_TRACE=<file>`: per window "rows accepted window_ms draft_ms draft_rows chain_ms chains" (the
+    // drafts for the next window; draft fields 0 when none were made)
+    let mut spec_trace = std::env::var("WM_SPEC_TRACE").ok().map(|f| std::fs::File::create(f).map(std::io::BufWriter::new)).transpose().map_err(|e| e.to_string())?;
     let mut mtp_log = std::env::var("WM_MTP_LOG").ok().map(|f| std::fs::File::create(f).map(std::io::BufWriter::new)).transpose().map_err(|e| e.to_string())?;
     let mut singles = 0usize;
     let mut draft_s = 0f64; // E083: wall time spent in the drafter
@@ -739,10 +742,16 @@ fn generate(args: &[String]) -> Result<(), String> {
                 hist.push(x);
             }
             cur = p[a];
+            let mut dt = [0f64; 4];
             if mtp && out.len() < max_new {
                 let td = std::time::Instant::now();
                 next_drafts = en.mtp_drafts(&mut st, &win, a + 1, cur, mtp_depth, mtp_min)?;
                 draft_s += td.elapsed().as_secs_f64();
+                dt = en.mtp_last_times();
+            }
+            if let Some(f) = spec_trace.as_mut() {
+                use std::io::Write;
+                writeln!(f, "{} {a} {:.4} {:.4} {} {:.4} {}", win.len(), ms.last().unwrap(), dt[0], dt[1], dt[2], dt[3]).map_err(|e| e.to_string())?;
             }
         }
         out.truncate(max_new);
