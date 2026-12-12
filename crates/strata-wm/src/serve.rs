@@ -613,9 +613,9 @@ impl Server<'_> {
         let max_new = q.max_new.min(self.max_ctx - n);
         let fast = q.fast();
         let lp = q.logprobs >= 0;
-        // RC2-G2: requests without logprobs select the top-k on the device (`WM_GPU_TOPK=1`); edits are applied to
+        // RC2-G2: requests without logprobs select the top-k on the device (default; `WM_GPU_TOPK=0` reverts); edits are applied to
         // the selected values on the host, and a row the selection cannot decide exactly is downloaded whole
-        let dev_top = !fast && !lp && std::env::var("WM_GPU_TOPK").as_deref() == Ok("1");
+        let dev_top = !fast && !lp && std::env::var("WM_GPU_TOPK").as_deref() != Ok("0");
         // row r of the last head (the window's when `win`) -> its distribution
         let pick = |en: &AnyEngine, st: &mut AnyState, row: &wm_engine::TopRow, win: bool, r: usize, seq: &[u32]| -> Result<Vec<(u32, f64)>, String> {
             Ok(match row {

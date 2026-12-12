@@ -13,9 +13,9 @@ constexpr int HD = 256, MAXCTX = 2048;
 
 
 // E109: KV cache element type (WM_KV=f16 opt-in: half the memory and read bandwidth; f32 default)
-// RC2-G4: `WM_ATTN_LAT=1` selects the load-ahead small-t selection kernels (same arithmetic).
+// RC2-G4 (default; `WM_ATTN_LAT=0` reverts) selects the load-ahead small-t selection kernels (same arithmetic).
 static bool lat() {
-    static const bool v = [] { const char* e = getenv("WM_ATTN_LAT"); return e && e[0] == '1'; }();
+    static const bool v = [] { const char* e = getenv("WM_ATTN_LAT"); return !(e && e[0] == '0'); }();
     return v;
 }
 template <typename T> __device__ __forceinline__ float kvld(const T* p);

@@ -7,17 +7,17 @@
 //! bit-identical to T serial `forward` calls (tested), and the state it leaves is the serial state.
 use super::*;
 
-/// RC2-G3 (`WM_WIN_ROWK=1`): the window's per-row inject / routing / shared-gate launches as one T-row launch each
+/// RC2-G3 (default; `WM_WIN_ROWK=0` reverts): the window's per-row inject / routing / shared-gate launches as one T-row launch each
 /// (the A4 chunk kernels, same per-row expressions).
-fn rowk() -> bool {
+pub(super) fn rowk() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("WM_WIN_ROWK").as_deref() == Ok("1"))
+    *V.get_or_init(|| std::env::var("WM_WIN_ROWK").as_deref() != Ok("0"))
 }
 
-/// RC2-G3b (`WM_WIN_XINJ=1`): the window's two exchanges per layer fused with the inject (E061 for t rows).
-fn xinj() -> bool {
+/// RC2-G3b (default; `WM_WIN_XINJ=0` reverts): the window's two exchanges per layer fused with the inject (E061 for t rows).
+pub(super) fn xinj() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("WM_WIN_XINJ").as_deref() == Ok("1"))
+    *V.get_or_init(|| std::env::var("WM_WIN_XINJ").as_deref() != Ok("0"))
 }
 
 /// Rows per window: verify windows use T <= 4, prefill windows up to 8 (E067).

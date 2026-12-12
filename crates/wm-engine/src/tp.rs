@@ -887,7 +887,7 @@ impl<'a> TpEngine<'a> {
         let env = |k: &str| std::env::var(k).unwrap_or_default();
         let l = &self.layers[0][0];
         format!(
-            "planes={} q6_pad={} router_merged={} route_kernel={} exchange={} graph={} streams={} gdn_packed={} attn_packed={} gr_planes={} gpu_argmax={} ar_direct={} add_inject={} attn_score8={} prefill={}",
+            "planes={} q6_pad={} router_merged={} route_kernel={} exchange={} graph={} streams={} gdn_packed={} attn_packed={} gr_planes={} gpu_argmax={} ar_direct={} add_inject={} attn_score8={} prefill={} mtp_kvonly={} win_rowk={} win_xinj={} attn_lat={}",
             env("WM_Q8_PLANES") == "1",
             l.padded,
             l.router.rows() == self.reference.n_expert() + 1,
@@ -907,6 +907,10 @@ impl<'a> TpEngine<'a> {
             } else {
                 "window".to_string()
             },
+            mtp::kv_only(),
+            window::rowk(),
+            window::xinj(),
+            env("WM_ATTN_LAT") != "0",
         )
     }
 

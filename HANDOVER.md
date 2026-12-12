@@ -108,6 +108,14 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
   - `WM_MOE_R=0` restores the tiled expert kernels (Q6R-3/4 pipelined gate_up `moe_q6pf_k`, expert-major down `moe_q6em_k`).
   - `WM_MMQ_R8=0` restores the 4 × 4 dense tile (Q6R-5 `mmq_r8_k`).
   - The Q6R-2 transposed expert tile has no switch.
+- RC2 generation research (branch `rc2-gen`, docs/Q6_GENERATION_RESEARCH.md; default on in `rc2-gen`, `=0` reverts each; q6-rc1 / main unchanged):
+  - `WM_MTP_KVONLY=0` reverts (RC2-G1): the drafter's catch-up rows stop after their K/V write (bitwise).
+  - `WM_WIN_ROWK=0` reverts (RC2-G3): T-row route / inject / gated-add and the T-row shared-expert SwiGLU in verify windows (bitwise).
+  - `WM_WIN_XINJ=0` reverts (RC2-G3b): window exchanges fused with the inject (bitwise).
+  - `WM_ATTN_LAT=0` reverts (RC2-G4): load-ahead sparse-attention selection kernels at small t (bitwise).
+  - `WM_GPU_TOPK=0` reverts (RC2-G2, serve): sampling, penalties, negative bias and greedy-with-edits through an exact device top-k per vocabulary shard (seeded ids identical); logprob requests keep the host path.
+  - Diagnostics: `WM_SPEC_TRACE=<file>` (generate: per window rows, accepted, window ms, drafter catch-up / chain ms), `WM_SERVE_PROF=1` (serve: sampled decode split into forward + download, host sampling, drafter).
+  - L0: `cargo test -p wm-cuda --test topk` (WM_GPU_TESTS=1); serve unit test `top_dist_matches_dist`.
 - `WM_WIN_PREFILL=0` reverts E066 (prompt fed as windows without the head, bitwise; TTFT −44–47%); `WM_PREFILL_T=n` (1..8, default 8, E067) sets the rows per prefill window.
 - `WM_PLE_T=0` reverts E068 (batched PLE projections in windows); `WM_ATTN_ROWS=0` reverts E070 (window attention in one launch per layer).
 - `WM_ATTN_SCORE8=0` reverts E071 (attention scores by a shared-K kernel; −7% decode at 2k context).

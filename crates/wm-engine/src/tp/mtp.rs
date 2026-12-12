@@ -77,10 +77,10 @@ pub(crate) struct MtpState {
 pub(super) const RING: usize = 2128;
 static TIMES: std::sync::Mutex<[f64; 4]> = std::sync::Mutex::new([0.0; 4]);
 
-/// G1: cache-only catch-up rows (`WM_MTP_KVONLY=1`; read once).
+/// G1: cache-only catch-up rows (default; `WM_MTP_KVONLY=0` reverts; read once).
 pub(super) fn kv_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("WM_MTP_KVONLY").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("WM_MTP_KVONLY").as_deref() != Ok("0"))
 }
 
 pub(super) fn ring_on() -> bool {

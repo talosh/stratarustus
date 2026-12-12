@@ -5,7 +5,7 @@ Research branch `rc2-gen`, starting from `q6-rc1` (0da87d9).
 - Scope: generation at 96K–128K (ceiling 262,144). That covers greedy, speculative verification, the MTP drafter and sampled inference.
 - Prefill, resident experts, long-context capacity and the release gates must not regress.
 - Experiment rows are `RC2-G*` in `EXPERIMENTS.md`.
-- Switches stay opt-in until qualified. RC1 behaviour is the default.
+- The exact candidates (G1, G2, G3, G3b, G4) are default-on in `rc2-gen` since the integration commit; `=0` reverts each. main and q6-rc1 are unchanged.
 
 ## Status
 
@@ -13,9 +13,11 @@ Research branch `rc2-gen`, starting from `q6-rc1` (0da87d9).
 |---|---|---|---|
 | RC2-G0 instruments (`WM_SPEC_TRACE`, `WM_SERVE_PROF`) | 1 | done | diagnostics |
 | RC2-G1 cache-only drafter catch-up (`WM_MTP_KVONLY=1`) | 2 | done, opt-in | bitwise on 10/10 workloads; catch-up passes −8 to −17%, drafter −3 to −6%, decode wall −0.4 to −1.1% |
-| RC2-G2 device top-k for sampling (`WM_GPU_TOPK=1`) | 6 | done for plain sampling, opt-in | exact (ids identical in 96 seeded requests); sampled MTP +11.0%, sampled plain +6.3% |
+| RC2-G2 device top-k for sampling (`WM_GPU_TOPK=1`) | 6 | done, opt-in | exact (ids identical in 96 + 64 seeded requests); sampled MTP +11.0%, plain +6.3%; with penalties / bias MTP +13 to +15%, plain +8.5 to +9% |
 | RC2-G3 T-row window kernels (`WM_WIN_ROWK=1`) | 9 | done, opt-in | bitwise; MTP decode +5.4% geomean (7 workloads) |
 | RC2-G3b fused window exchange + inject (`WM_WIN_XINJ=1`) | 9 | done, opt-in | bitwise; +0.9% geomean on top of G3 |
+| RC2-G4 load-ahead sparse attention (`WM_ATTN_LAT=1`) | 9 | done, opt-in | bitwise; greedy −1.0 to −1.5% ms/token at 8K–128K, MTP +2.5% at 8K–64K |
+| RC2-G5 speculation policy re-tune | 7 | done | optimum flat: d3 / 0.8 within noise of the best (d5 / 0.8 +0.8%); adaptive upside ≤ ~2–3% |
 | Routed-expert decode precision audit | 5 | done | docs corrected: decode / verify experts are f32 activations, not int8 |
 
 ## Findings
@@ -73,7 +75,7 @@ Verify windows (MTP, depth 3, cut 0.8): window wall time by width, from `WM_SPEC
 
 - The host path cost about 0.25 ms per row: the pageable, synchronous full-row download on two cards plus a 248K host scan. A verify window pays that for every row.
 - The device top-k removes both. What remains on the host is the FP64 softmax over ≤ 64 candidates, the cuts and the RNG draw, all unchanged, so seeded ids are identical.
-- Requests with penalties, logit bias or logprobs still take the host path.
+- Penalties and negative logit bias run through the same path: the device returns the top k + |edited ids| + 1, and the host edits those values. A positive bias, a tie at the boundary or a logprobs request downloads the full row.
 
 ### Precision audit (section 5)
 
