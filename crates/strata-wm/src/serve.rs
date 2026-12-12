@@ -327,12 +327,94 @@ fn dist_top(top: &[(f32, u32)], q: &Req) -> Vec<(u32, f64)> {
     (0..cut).map(|i| (top[i].1, pr[i] / zc)).collect()
 }
 
-/// RC2-G2: the distribution of a row selected on the device (`Full`: a NaN row, the host path).
-fn row_dist(row: &wm_engine::TopRow, q: &Req, seq: &[u32]) -> Vec<(u32, f64)> {
-    match row {
-        wm_engine::TopRow::Top(t) => dist_top(&t[..t.len().min(q.top_k.clamp(1, 64))], q),
-        wm_engine::TopRow::Full(lg) => dist(lg, q, seq),
+/// RC2-G2: device top-k size for a request: its top-k (1 when greedy), plus the ids its edits touch and one, at most 128.
+fn dev_k(q: &Req, seq: &[u32]) -> usize {
+    let k = if q.greedy() { 1 } else { q.top_k.clamp(1, 64) };
+    // + 1: with every edited id listed, the k-th unedited one must sit strictly above the last listed value
+    (k + if q.edits_logits() { edit_ids(q, seq).len() + 1 } else { 0 }).min(wm_engine::TOPK_MAX)
+}
+
+/// The ids `dist`'s edits touch (bias ids, then penalty-window ids with their counts, as `apply_penalties` groups them).
+fn edit_ids(q: &Req, seq: &[u32]) -> Vec<u32> {
+    let mut v: Vec<u32> = q.bias.iter().map(|b| b.0).collect();
+    v.extend(pen_counts(q, seq).iter().map(|x| x.0));
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// `apply_penalties`'s (id, occurrences) over its window, ascending ids (empty when it changes nothing).
+fn pen_counts(q: &Req, seq: &[u32]) -> Vec<(u32, usize)> {
+    if !q.has_penalty() || q.pen_last_n == 0 {
+        return vec![];
     }
+    let n = seq.len() as i64;
+    let mut lo = if q.pen_last_n < 0 { 0 } else { (n - q.pen_last_n).max(0) };
+    if q.pen_from >= 0 {
+        lo = lo.max(q.pen_from.min(n));
+    }
+    let mut c: Vec<u32> = seq[lo as usize..].to_vec();
+    c.sort_unstable();
+    let mut out = vec![];
+    let mut a = 0;
+    while a < c.len() {
+        let mut b = a;
+        while b < c.len() && c[b] == c[a] {
+            b += 1;
+        }
+        out.push((c[a], b - a));
+        a = b;
+    }
+    out
+}
+
+/// RC2-G2: `dist` from the device top-K (value descending, ties by lower index) of the raw logits, or None when it
+/// cannot decide exactly. With edits (bias, penalties) every edit must only lower a logit (bias <= 0, repeat >= 1,
+/// frequency / presence >= 0): the listed values are edited with `dist`'s own expressions in its order, and the result
+/// stands when the request's k-th edited value is strictly above the K-th raw value (every unlisted logit, edited or
+/// not, is at most that).
+fn top_dist(t: &[(f32, u32)], q: &Req, seq: &[u32]) -> Option<Vec<(u32, f64)>> {
+    let k = if q.greedy() { 1 } else { q.top_k.clamp(1, 64) };
+    if !q.edits_logits() {
+        return if q.greedy() { Some(vec![(t[0].1, 1.0)]) } else { Some(dist_top(&t[..t.len().min(k)], q)) };
+    }
+    if q.bias.iter().any(|b| !(b.1 <= 0.0)) || (q.has_penalty() && !(q.pen_repeat >= 1.0 && q.pen_freq >= 0.0 && q.pen_present >= 0.0)) {
+        return None;
+    }
+    if t.len() <= k {
+        return None;
+    }
+    let floor = t[t.len() - 1].0;
+    let pc = pen_counts(q, seq);
+    let mut ed: Vec<(f32, u32)> = t
+        .iter()
+        .map(|&(raw, id)| {
+            let mut x = raw;
+            for &(i, b) in &q.bias {
+                if i == id {
+                    x += b;
+                }
+            }
+            if let Ok(j) = pc.binary_search_by_key(&id, |p| p.0) {
+                if q.pen_repeat != 1.0 {
+                    x = if x > 0.0 { x / q.pen_repeat } else { x * q.pen_repeat };
+                }
+                x -= q.pen_freq * pc[j].1 as f32 + q.pen_present;
+            }
+            (x, id)
+        })
+        .collect();
+    if ed.iter().any(|x| x.0.is_nan()) {
+        return None;
+    }
+    ed.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));
+    if !(ed[k - 1].0 > floor) {
+        return None;
+    }
+    if q.greedy() {
+        return Some(vec![(ed[0].1, 1.0)]);
+    }
+    Some(dist_top(&ed[..k], q))
 }
 
 fn draw(d: &[(u32, f64)], rng: &mut Rng, without: Option<u32>) -> u32 {
@@ -531,9 +613,19 @@ impl Server<'_> {
         let max_new = q.max_new.min(self.max_ctx - n);
         let fast = q.fast();
         let lp = q.logprobs >= 0;
-        // RC2-G2: sampling without logit edits or logprobs selects the top-k on the device (`WM_GPU_TOPK=1`)
-        let dev_top = !fast && !lp && !q.greedy() && !q.edits_logits() && std::env::var("WM_GPU_TOPK").as_deref() == Ok("1");
-        let kq = q.top_k.clamp(1, 64);
+        // RC2-G2: requests without logprobs select the top-k on the device (`WM_GPU_TOPK=1`); edits are applied to
+        // the selected values on the host, and a row the selection cannot decide exactly is downloaded whole
+        let dev_top = !fast && !lp && std::env::var("WM_GPU_TOPK").as_deref() == Ok("1");
+        // row r of the last head (the window's when `win`) -> its distribution
+        let pick = |en: &AnyEngine, st: &mut AnyState, row: &wm_engine::TopRow, win: bool, r: usize, seq: &[u32]| -> Result<Vec<(u32, f64)>, String> {
+            Ok(match row {
+                wm_engine::TopRow::Top(t) => match top_dist(t, &q, seq) {
+                    Some(d) => d,
+                    None => dist(&en.logits_row(st, win, r)?, &q, seq),
+                },
+                wm_engine::TopRow::Full(lg) => dist(lg, &q, seq),
+            })
+        };
         let mut rng = Rng(if q.seed != 0 { q.seed } else { t_req.elapsed().as_nanos() as u64 ^ std::process::id() as u64 ^ 0x5eed });
         let mut seq: Vec<u32> = q.ids.clone(); // prompt + emitted (penalty window)
         // the last prompt token: the first emitted token
@@ -545,8 +637,8 @@ impl Server<'_> {
         let first = if fast {
             self.en.forward_greedy(&mut st, last)?
         } else if dev_top {
-            let r = self.en.forward_topk(&mut st, last, kq)?;
-            draw(&row_dist(&r, &q, &seq), &mut rng, None)
+            let r = self.en.forward_topk(&mut st, last, dev_k(&q, &seq))?;
+            draw(&pick(&self.en, &mut st, &r, false, 0, &seq)?, &mut rng, None)
         } else {
             let lg = self.en.forward(&mut st, last)?.logits;
             let d = dist(&lg, &q, &seq);
@@ -608,9 +700,9 @@ impl Server<'_> {
                     self.en.forward_greedy(&mut st, cur)?
                 } else if dev_top {
                     let tf = Instant::now();
-                    let r = self.en.forward_topk(&mut st, cur, kq)?;
+                    let r = self.en.forward_topk(&mut st, cur, dev_k(&q, &seq))?;
                     let th = Instant::now();
-                    let t = draw(&row_dist(&r, &q, &seq), &mut rng, None);
+                    let t = draw(&pick(&self.en, &mut st, &r, false, 0, &seq)?, &mut rng, None);
                     prof[0] += (th - tf).as_secs_f64() * 1e3;
                     prof[1] += th.elapsed().as_secs_f64() * 1e3;
                     prof[3] += 1.0;
@@ -654,13 +746,15 @@ impl Server<'_> {
                 toks.extend_from_slice(&p[..=a]);
             } else {
                 let tf = Instant::now();
-                let (rows, trows) = if dev_top { (vec![], self.en.forward_window_topk(&mut st, &win, kq)?) } else { (self.en.forward_window_pending(&mut st, &win)?, vec![]) };
+                // the penalty window grows by up to win.len() - 1 accepted drafts within the window
+                let kw = if dev_top { (dev_k(&q, &seq) + if q.has_penalty() { win.len() } else { 0 }).min(wm_engine::TOPK_MAX) } else { 0 };
+                let (rows, trows) = if dev_top { (vec![], self.en.forward_window_topk(&mut st, &win, kw)?) } else { (self.en.forward_window_pending(&mut st, &win)?, vec![]) };
                 let th = Instant::now();
                 prof[0] += (th - tf).as_secs_f64() * 1e3;
                 prof[3] += win.len() as f64;
                 let mut s2 = seq.clone();
                 for i in 0..win.len() {
-                    let d = if dev_top { row_dist(&trows[i], &q, &s2) } else { dist(&rows[i], &q, &s2) };
+                    let d = if dev_top { pick(&self.en, &mut st, &trows[i], true, i, &s2)? } else { dist(&rows[i], &q, &s2) };
                     if i < drafts.len() {
                         let pd = d.iter().find(|x| x.0 == drafts[i]).map_or(0.0, |x| x.1);
                         if rng.uniform() < pd {
@@ -1015,5 +1109,60 @@ mod tests {
         for (i, &(_, p)) in d.iter().enumerate() {
             assert!((c[i] as f64 / n as f64 - p).abs() < 0.005, "{c:?}");
         }
+    }
+
+    /// RC2-G2: `top_dist` on the exact top-K (as the device returns it) == `dist` on the full row, or None; with
+    /// penalties, bias, greedy and heavy ties; and None for edits that can raise a logit.
+    #[test]
+    fn top_dist_matches_dist() {
+        let mut seed = 7u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let (mut decided, mut undecided) = (0, 0);
+        for case in 0..400 {
+            let n = 5000;
+            let coarse = case % 3 == 0;
+            let lg: Vec<f32> = (0..n).map(|_| { let v = rnd() * 20.0 - 5.0; if coarse { (v * 2.0).round() / 2.0 } else { v } }).collect();
+            let mut q = req(if case % 4 == 0 { 0.0 } else { 0.8 }, [20, 40, 64][case % 3], if case % 2 == 0 { 0.9 } else { 1.0 }, if case % 5 == 0 { 0.05 } else { 0.0 });
+            // the sequence repeats likely tokens so the penalties hit the top of the distribution
+            let mut order: Vec<u32> = (0..n as u32).collect();
+            order.sort_by(|a, b| lg[*b as usize].partial_cmp(&lg[*a as usize]).unwrap());
+            let seq: Vec<u32> = (0..80).map(|i| order[(i * 7 + case) % 50]).collect();
+            match case % 4 {
+                0 => q.pen_repeat = 1.3,
+                1 => (q.pen_freq, q.pen_present) = (0.4, 0.2),
+                2 => q.bias = vec![(order[0], -100.0), (order[3], -1.5), (order[3], -0.25)],
+                _ => (q.pen_repeat, q.pen_freq, q.bias) = (1.1, 0.1, vec![(order[1], -2.0)]),
+            }
+            let want = dist(&lg, &q, &seq);
+            let kk = dev_k(&q, &seq);
+            let top = host_topk(&lg, kk);
+            match top_dist(&top, &q, &seq) {
+                Some(d) => {
+                    decided += 1;
+                    assert_eq!(d.len(), want.len(), "case {case}");
+                    for (a, b) in d.iter().zip(&want) {
+                        assert_eq!(a.0, b.0, "case {case}");
+                        assert_eq!(a.1.to_bits(), b.1.to_bits(), "case {case}");
+                    }
+                }
+                None => {
+                    // only rows with ties at the K-th value (the coarse ones) may need the full row
+                    assert!(coarse, "case {case}: undecided without ties");
+                    undecided += 1
+                }
+            }
+        }
+        assert!(decided >= 266, "decided {decided} undecided {undecided}");
+        // raising edits are refused
+        let lg: Vec<f32> = (0..100).map(|i| i as f32 * 0.1).collect();
+        let mut q = req(0.8, 20, 1.0, 0.0);
+        q.bias = vec![(3, 5.0)];
+        assert!(top_dist(&host_topk(&lg, 40), &q, &[]).is_none());
+        let mut q = req(0.8, 20, 1.0, 0.0);
+        q.pen_repeat = 0.9;
+        assert!(top_dist(&host_topk(&lg, 40), &q, &[99, 98]).is_none());
     }
 }

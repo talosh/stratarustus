@@ -74,6 +74,19 @@ impl<'a> TpEngine<'a> {
         Ok(out)
     }
 
+    /// Row `r` of the last head's logits (the window's when `win`), full: the host path for a row the top-k cannot
+    /// serve. Valid until the next forward.
+    pub fn logits_row(&self, st: &mut TpState, win: bool, r: usize) -> R<Vec<f32>> {
+        let mut full = vec![];
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            let n = self.head[c].rows();
+            let lg = if win { st.win.as_ref().unwrap().sc[c].logits.as_ref().unwrap() } else { st.sc[c].logits.as_ref().unwrap() };
+            full.extend(lg.slice(r * n, n).to_vec().map_err(e)?);
+        }
+        Ok(full)
+    }
+
     /// `forward` returning the next-token top-k instead of the logits.
     pub fn forward_topk(&self, st: &mut TpState, token: u32, k: usize) -> R<TopRow> {
         let t_enq = std::time::Instant::now();

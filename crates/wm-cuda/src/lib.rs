@@ -97,6 +97,7 @@ mod sys {
             gate: *const u8, up: *const u8, xq: *const i8, xd: *const f32, a: *mut f32,
             rows: c_int, k: c_int, stream: *mut c_void,
         ) -> c_int;
+        pub fn wm_q8_planes_swiglu_t(gate: *const u8, up: *const u8, xq: *const i8, xd: *const f32, a: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_hc_gr_a(
             h: *const f32,
             nw: *const f32,
@@ -161,6 +162,7 @@ mod sys {
         pub fn wm_f32_matvec_t(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_f32_matvec_v(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, v: c_int, s: *mut c_void) -> c_int;
         pub fn wm_add_inject(h: *mut f32, o: *const f32, r: *const f32, inj: *const f32, s: *mut c_void) -> c_int;
+        pub fn wm_add_inject_rows(h: *mut f32, o: *const f32, r: *const f32, inj: *const f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_gated_add_at(y: *mut f32, x: *const f32, gl: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn wm_moe_down_q6k(
             down: *const c_void,
@@ -819,6 +821,44 @@ impl Allreduce2 {
         set_device(self.devs[1])?;
         self.ready[0].wait()?;
         ck(unsafe { sys::wm_add_inject(h1.as_mut_ptr(), o1.as_ptr(), slot(&self.host[0]), inj1.as_ptr(), cur_stream()) })
+    }
+    /// RC2-G3: `run_inject` for t rows (o [t][2048], h [t][4][2048], inj [t][4]); same operations per row.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_inject_rows(
+        &mut self,
+        o0: &mut DeviceBuffer<f32>,
+        o1: &mut DeviceBuffer<f32>,
+        h0: &mut DeviceBuffer<f32>,
+        h1: &mut DeviceBuffer<f32>,
+        inj0: &DeviceBuffer<f32>,
+        inj1: &DeviceBuffer<f32>,
+        t: usize,
+    ) -> Result<()> {
+        const N: usize = 2048;
+        let n = t * N;
+        assert!(n <= self.cap && o0.len() >= n && o1.len() >= n && h0.len() >= 4 * n && h1.len() >= 4 * n && inj0.len() >= 4 * t && inj1.len() >= 4 * t);
+        if !self.mapped {
+            self.run(o0, o1, n)?;
+            set_device(self.devs[0])?;
+            hc_inject_rows(h0, o0, inj0, t)?;
+            set_device(self.devs[1])?;
+            return hc_inject_rows(h1, o1, inj1, t);
+        }
+        let off = (self.n_calls % 2) * self.cap;
+        self.n_calls += 1;
+        let slot = |h: &PinnedHost<f32>| unsafe { (h.ptr as *mut f32).add(off) };
+        set_device(self.devs[0])?;
+        ck(unsafe { sys::wm_copy_f32(slot(&self.host[0]), o0.as_ptr(), n as c_int, cur_stream()) })?;
+        self.ready[0].record()?;
+        set_device(self.devs[1])?;
+        ck(unsafe { sys::wm_copy_f32(slot(&self.host[1]), o1.as_ptr(), n as c_int, cur_stream()) })?;
+        self.ready[1].record()?;
+        set_device(self.devs[0])?;
+        self.ready[1].wait()?;
+        ck(unsafe { sys::wm_add_inject_rows(h0.as_mut_ptr(), o0.as_ptr(), slot(&self.host[1]), inj0.as_ptr(), t as c_int, cur_stream()) })?;
+        set_device(self.devs[1])?;
+        self.ready[0].wait()?;
+        ck(unsafe { sys::wm_add_inject_rows(h1.as_mut_ptr(), o1.as_ptr(), slot(&self.host[0]), inj1.as_ptr(), t as c_int, cur_stream()) })
     }
     /// Enqueue; leaves the current device set to devs[1].
     pub fn run(&mut self, x0: &mut DeviceBuffer<f32>, x1: &mut DeviceBuffer<f32>, n: usize) -> Result<()> {
@@ -1880,6 +1920,13 @@ impl Q8Planes {
         })
     }
 
+    /// RC2-G3: `swiglu` for t rows (xq [t][k], xd [t][k / 32], a [t][rows]); each row bit-identical to `swiglu`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn swiglu_t(&self, up: &Self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
+        assert!((1..=8).contains(&t) && xq.len() >= t * k && xd.len() >= t * k / 32 && a.len() >= t * rows);
+        assert_eq!(self.0.len(), up.0.len());
+        ck(unsafe { sys::wm_q8_planes_swiglu_t(self.0.as_ptr(), up.0.as_ptr(), xq.as_ptr(), xd.as_ptr(), a.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream()) })
+    }
     /// silu(gate * x) * (up * x), with the same reductions as two T=1 matvecs.
     pub fn swiglu(&self, up: &Self, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, rows: usize, k: usize) -> Result<()> {
         self.check_shape(xq, xd, a, rows, k);

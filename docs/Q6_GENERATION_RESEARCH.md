@@ -14,9 +14,53 @@ Research branch `rc2-gen`, starting from `q6-rc1` (0da87d9).
 | RC2-G0 instruments (`WM_SPEC_TRACE`, `WM_SERVE_PROF`) | 1 | done | diagnostics |
 | RC2-G1 cache-only drafter catch-up (`WM_MTP_KVONLY=1`) | 2 | done, opt-in | bitwise on 10/10 workloads; catch-up passes −8 to −17%, drafter −3 to −6%, decode wall −0.4 to −1.1% |
 | RC2-G2 device top-k for sampling (`WM_GPU_TOPK=1`) | 6 | done for plain sampling, opt-in | exact (ids identical in 96 seeded requests); sampled MTP +11.0%, sampled plain +6.3% |
+| RC2-G3 T-row window kernels (`WM_WIN_ROWK=1`) | 9 | done, opt-in | bitwise; MTP decode +5.4% geomean (7 workloads) |
+| RC2-G3b fused window exchange + inject (`WM_WIN_XINJ=1`) | 9 | done, opt-in | bitwise; +0.9% geomean on top of G3 |
 | Routed-expert decode precision audit | 5 | done | docs corrected: decode / verify experts are f32 activations, not int8 |
 
 ## Findings
+
+### Decode profile (section 1), q6-rc1 arithmetic, 2026-12-12
+
+nsys over the decode phase only (`WM_PROFILE_DECODE=1`, `--cuda-graph-trace=node`), 256 tokens, src fixtures, card 0. Card 1 is the same within 1% except for the drafter.
+
+Greedy, kernel time per token:
+
+| | 8K | 64K | 128K |
+|---|---|---|---|
+| Decode t/s (under nsys) | 66.6 | 65.6 | 63.7 |
+| Kernel time per token / card busy | 14.02 ms / 93% | 14.26 ms / 93% | 14.70 ms / 93% |
+| Dense Q8 projections (`q8_0_matvec_dp4a`, 161 calls) | 4.62 ms | 4.63 | 4.63 |
+| Hyper-connection GatedResidual (`gr_a` + `gr_b`, 81 calls each) | 2.34 ms | 2.32 | 2.32 |
+| Routed experts (gate_up 1.80 + down 0.93) | 2.73 ms | 2.72 | 2.72 |
+| Router f32 matvec | 0.70 ms | 0.71 | 0.71 |
+| Sparse attention (selection score + pv + combine + prep) | 1.03 ms | 1.04 | 1.04 |
+| QSA indexer (bf16 q/k, score, top-k, prep, compress) | 0.79 ms | 1.03 | 1.47 |
+| GDN recurrence + conv | 0.53 ms | 0.52 | 0.52 |
+| Small per-layer kernels (inject, quantise, exchange copy, route, gated add) | 1.27 ms | 1.28 | 1.27 |
+
+- Context hardly matters: only the indexer grows (8K → 128K: +0.68 ms per token).
+- Decode is bound by weight streaming: dense, experts and GR are 69% of kernel time.
+- Logits download and argmax: 11 µs per token (device argmax).
+
+Verify windows (MTP, depth 3, cut 0.8): window wall time by width, from `WM_SPEC_TRACE`, no profiler:
+
+| Fixture | T2 | T3 | T4 | plain step |
+|---|---|---|---|---|
+| chat workloads (short context) | 17.0–17.2 ms | 20.2–20.6 | 23.2–23.8 | ~14.4 |
+| src-8k / longdoc 30K / src-64k | 19.2–19.3 | 23.0–23.6 | 27.1–27.5 | ~15.0 |
+
+- Each extra verify row costs 3.3 ms at short context and ~4 ms at 8K–64K, about 25% of a plain token. This marginal row is the main lever for MTP throughput.
+- From the 8K profiles (77 windows, 3.47 rows per window), the extra rows' kernel time splits as:
+  - routed experts ~35%: unique expert weights; the T-row kernels run at 170–195 GB/s;
+  - sparse attention and indexer for T rows ~21%;
+  - per-row small kernels ~20%: `moe_route` (one launch per row), shared-expert SwiGLU (one launch per row, re-reading the weights), per-row `hc_inject` and `gated_add`, exchange `copy` + `axpy`;
+  - GatedResidual ~14%;
+  - GDN recurrence and router ~8%.
+- Drafter: the draft head (`q8_planes_gather_k`, 40,525-entry draft vocabulary) is 339 µs of each ~0.9–1.0 ms drafter pass. Its routed experts are split to card 1.
+- Card 0 is 85% busy in MTP decode, card 1 77%.
+- GDN rollback copies are small: 27 µs per window at 8K and 0.18 ms at 128K with low acceptance.
+- Bandwidth against the 257 GB/s ceiling: single-row expert gate_up ~153 GB/s, down ~147 GB/s; GR ~156 GB/s on its 349 MiB of reads per card per token.
 
 ### Drafter (section 2)
 

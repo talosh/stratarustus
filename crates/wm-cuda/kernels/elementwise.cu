@@ -114,6 +114,19 @@ int wm_add_inject(float* h, const float* o, const float* r, const float* inj, vo
     add_inject_k<<<D / 256, 256, 0, (cudaStream_t) s>>>(h, o, r, inj);
     return (int) cudaGetLastError();
 }
+// RC2-G3: add_inject_k for t rows (o, r [t][D], h [t][4][D], inj [t][4]); same per-element operations.
+__global__ void add_inject_rows_k(float* __restrict__ h, const float* __restrict__ o, const float* r, const float* __restrict__ inj, int t) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= t * D) return;
+    const int tt = i / D, d = i % D;
+    const float v = o[i] + r[i];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) h[((size_t) tt * HC + s) * D + d] += v * inj[tt * HC + s];
+}
+extern "C" int wm_add_inject_rows(float* h, const float* o, const float* r, const float* inj, int t, void* s) {
+    add_inject_rows_k<<<(t * D + 255) / 256, 256, 0, (cudaStream_t) s>>>(h, o, r, inj, t);
+    return (int) cudaGetLastError();
+}
 extern "C++" {
 template <typename W>
 static int matvec_t_any(const W* w, const float* x, float* y, int rows, int k, int t, void* st) {

@@ -7,6 +7,19 @@
 //! bit-identical to T serial `forward` calls (tested), and the state it leaves is the serial state.
 use super::*;
 
+/// RC2-G3 (`WM_WIN_ROWK=1`): the window's per-row inject / routing / shared-gate launches as one T-row launch each
+/// (the A4 chunk kernels, same per-row expressions).
+fn rowk() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_WIN_ROWK").as_deref() == Ok("1"))
+}
+
+/// RC2-G3b (`WM_WIN_XINJ=1`): the window's two exchanges per layer fused with the inject (E061 for t rows).
+fn xinj() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_WIN_XINJ").as_deref() == Ok("1"))
+}
+
 /// Rows per window: verify windows use T <= 4, prefill windows up to 8 (E067).
 pub(crate) const WMAX: usize = 8;
 
@@ -391,26 +404,48 @@ impl<'a> TpEngine<'a> {
             }
             {
                 let (a, b) = w.sc.split_at_mut(1);
-                w.ar.run(&mut a[0].o, &mut b[0].o, t * D).map_err(e)?;
+                if xinj() {
+                    let (sa, sb) = (&mut a[0], &mut b[0]);
+                    w.ar.run_inject_rows(&mut sa.o, &mut sb.o, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t).map_err(e)?;
+                } else {
+                    w.ar.run(&mut a[0].o, &mut b[0].o, t * D).map_err(e)?;
+                }
             }
             for c in 0..2 {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc) = (&pair[c], &mut w.sc[c]);
-                for j in 0..t {
-                    cu::hc_inject(&mut sc.h.slice_mut(j * H, H), &sc.o.slice(j * D, D), &sc.hc.inj.slice(j * 4, 4)).map_err(e)?;
+                if xinj() {
+                    // injected by the exchange
+                } else if rowk() {
+                    cu::hc_inject_rows(&mut sc.h, &sc.o, &sc.hc.inj, t).map_err(e)?;
+                } else {
+                    for j in 0..t {
+                        cu::hc_inject(&mut sc.h.slice_mut(j * H, H), &sc.o.slice(j * D, D), &sc.hc.inj.slice(j * 4, 4)).map_err(e)?;
+                    }
                 }
                 Engine::gr_t(&l.ffn_hc, sc, t)?;
                 self.moe_rows(l, sc, t, k, ne)?;
             }
             {
                 let (a, b) = w.sc.split_at_mut(1);
-                w.ar.run(&mut a[0].y, &mut b[0].y, t * D).map_err(e)?;
+                if xinj() {
+                    let (sa, sb) = (&mut a[0], &mut b[0]);
+                    w.ar.run_inject_rows(&mut sa.y, &mut sb.y, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t).map_err(e)?;
+                } else {
+                    w.ar.run(&mut a[0].y, &mut b[0].y, t * D).map_err(e)?;
+                }
             }
             for c in 0..2 {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let sc = &mut w.sc[c];
-                for j in 0..t {
-                    cu::hc_inject(&mut sc.h.slice_mut(j * H, H), &sc.y.slice(j * D, D), &sc.hc.inj.slice(j * 4, 4)).map_err(e)?;
+                if xinj() {
+                    // injected by the exchange
+                } else if rowk() {
+                    cu::hc_inject_rows(&mut sc.h, &sc.y, &sc.hc.inj, t).map_err(e)?;
+                } else {
+                    for j in 0..t {
+                        cu::hc_inject(&mut sc.h.slice_mut(j * H, H), &sc.y.slice(j * D, D), &sc.hc.inj.slice(j * 4, 4)).map_err(e)?;
+                    }
                 }
             }
         }
@@ -490,13 +525,27 @@ impl<'a> TpEngine<'a> {
         sc.qx.set(&sc.x, t * D)?;
         if grouped {
             l.router.mvq_t(&sc.x, &sc.qx, &mut sc.logits_r, t)?;
-            for j in 0..t {
-                cu::moe_route(&sc.logits_r.slice(j * rr, rr), ne, k, &mut sc.ids.slice_mut(j * 8, k), &mut sc.wts.slice_mut(j * 8, k)).map_err(e)?;
+            if rowk() {
+                cu::moe_route_rows(&sc.logits_r, rr, ne, k, &mut sc.ids, &mut sc.wts, t).map_err(e)?;
+            } else {
+                for j in 0..t {
+                    cu::moe_route(&sc.logits_r.slice(j * rr, rr), ne, k, &mut sc.ids.slice_mut(j * 8, k), &mut sc.wts.slice_mut(j * 8, k)).map_err(e)?;
+                }
             }
             cu::moe_gate_up_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
             cu::moe_down_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t).map_err(e)?;
         }
+        // RC2-G3: the shared expert's gate/up + SwiGLU over all rows in one launch
+        let sh_rows = rowk() && grouped && matches!((&l.sh_gate, &l.sh_up), (DevMat::Q8Planes(..), DevMat::Q8Planes(..)));
+        if sh_rows {
+            if let (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) = (&l.sh_gate, &l.sh_up) {
+                gate.swiglu_t(up, &sc.qx.q, &sc.qx.d, &mut sc.a, *rows, *kk, t).map_err(e)?;
+            }
+        }
         for j in 0..t {
+            if sh_rows {
+                break;
+            }
             let x = sc.x.slice(j * D, D);
             if !grouped {
                 l.router.mv(&x, &mut sc.logits_r.slice_mut(j * rr, rr))?;
@@ -514,8 +563,12 @@ impl<'a> TpEngine<'a> {
         }
         sc.qx.set(&sc.a, t * sff)?;
         l.sh_down.mvq_t(&sc.a, &sc.qx, &mut sc.o, t)?;
-        for j in 0..t {
-            cu::gated_add_at(&mut sc.y.slice_mut(j * D, D), &sc.o.slice(j * D, D), &sc.logits_r.slice(j * rr, rr), ne, D).map_err(e)?;
+        if rowk() {
+            cu::gated_add_rows(&mut sc.y, &sc.o, &sc.logits_r, rr, ne, t).map_err(e)?;
+        } else {
+            for j in 0..t {
+                cu::gated_add_at(&mut sc.y.slice_mut(j * D, D), &sc.o.slice(j * D, D), &sc.logits_r.slice(j * rr, rr), ne, D).map_err(e)?;
+            }
         }
         Ok(())
     }

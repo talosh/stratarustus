@@ -342,6 +342,69 @@ extern "C" int wm_q8_planes_swiglu(const uint8_t* gate, const uint8_t* up, const
     return (int) cudaGetLastError();
 }
 
+// RC2-G3: the shared expert's fused gate/up + SwiGLU over T rows (planes, one int8 plane): each weight block (gate and
+// up) is loaded once for all rows; row t's accumulators take the same products in the same order as the T = 1 kernel
+// (q8_0_matvec_dp4a_k<1, true, WARPS, true>), so every row is bit-identical to it. a [t][rows].
+template <int T>
+__global__ void q8p_swiglu_t_k(const uint8_t* __restrict__ up, const uint8_t* __restrict__ gate, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                               float* __restrict__ y, int rows, int k) {
+    const int row = blockIdx.x * WARPS + threadIdx.y;
+    if (row >= rows) return;
+    const int lane = threadIdx.x, nb = k / QK, sub = lane & 3;
+    float acc[T], gacc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.f, gacc[t] = 0.f;
+    for (int b = lane >> 2; b < nb; b += 8) {
+        const size_t block = (size_t) row * nb + b;
+        const float dw = __half2float(__ushort_as_half(__ldg((const unsigned short*) (up + (size_t) rows * k) + block)));
+        const int2 weights = __ldg((const int2*) (up + block * QK) + sub);
+        const float dg = __half2float(__ushort_as_half(__ldg((const unsigned short*) (gate + (size_t) rows * k) + block)));
+        const int2 g = __ldg((const int2*) (gate + block * QK) + sub);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const int2 xv = __ldg((const int2*) (xq + (size_t) t * k + (size_t) b * QK + 8 * sub));
+            int s = __dp4a(weights.x, xv.x, 0);
+            s = __dp4a(weights.y, xv.y, s);
+            const float dx = __ldg(xd + (size_t) t * nb + b);
+            acc[t] += dw * dx * (float) s;
+            gacc[t] += dg * dx * (float) __dp4a(g.y, xv.y, __dp4a(g.x, xv.x, 0));
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float v = acc[t], ga = gacc[t];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ga += __shfl_xor_sync(0xffffffffu, ga, o);
+        if (lane == 0) y[(size_t) t * rows + row] = ga * (1.f / (1.f + __expf(-ga))) * v;
+    }
+}
+
+extern "C" int wm_q8_planes_swiglu_t(const uint8_t* gate, const uint8_t* up, const int8_t* xq, const float* xd, float* a, int rows, int k, int t, void* stream) {
+    if (t < 1 || t > 8) return 1;
+    if (act_f32() || act_passes() != 1) {   // other activation modes: the per-row kernel
+        for (int j = 0; j < t; ++j) {
+            const int r = wm_q8_planes_swiglu(gate, up, xq + (size_t) j * k, xd + (size_t) j * (k / QK), a + (size_t) j * rows, rows, k, stream);
+            if (r) return r;
+        }
+        return 0;
+    }
+    const dim3 g((rows + WARPS - 1) / WARPS), b(32, WARPS);
+    cudaStream_t s = (cudaStream_t) stream;
+    switch (t) {
+        case 1: q8p_swiglu_t_k<1><<<g, b, 0, s>>>(up, gate, xq, xd, a, rows, k); break;
+        case 2: q8p_swiglu_t_k<2><<<g, b, 0, s>>>(up, gate, xq, xd, a, rows, k); break;
+        case 3: q8p_swiglu_t_k<3><<<g, b, 0, s>>>(up, gate, xq, xd, a, rows, k); break;
+        case 4: q8p_swiglu_t_k<4><<<g, b, 0, s>>>(up, gate, xq, xd, a, rows, k); break;
+        case 5: q8p_swiglu_t_k<5><<<g, b, 0, s>>>(up, gate, xq, xd, a, rows, k); break;
+        case 6: q8p_swiglu_t_k<6><<<g, b, 0, s>>>(up, gate, xq, xd, a, rows, k); break;
+        case 7: q8p_swiglu_t_k<7><<<g, b, 0, s>>>(up, gate, xq, xd, a, rows, k); break;
+        default: q8p_swiglu_t_k<8><<<g, b, 0, s>>>(up, gate, xq, xd, a, rows, k); break;
+    }
+    return (int) cudaGetLastError();
+}
+
 extern "C" int wm_q8_0_matvec_dp4a(const void* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, void* stream) {
     if (k % QK != 0 || t < 1 || t > 4) return 1;
     const dim3 blk(32, WARPS), grid((rows + WARPS - 1) / WARPS);

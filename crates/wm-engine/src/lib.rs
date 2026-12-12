@@ -883,6 +883,13 @@ impl<'a> AnyEngine<'a> {
             _ => Err("device top-k needs --tp".into()),
         }
     }
+    /// RC2-G2: row `r` of the last head's full logits (the pending window's when `win`).
+    pub fn logits_row(&self, st: &mut AnyState, win: bool, r: usize) -> R<Vec<f32>> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.logits_row(s, win, r),
+            _ => Err("device top-k needs --tp".into()),
+        }
+    }
     /// RC2-G2: `forward_window_pending` returning each row's top-k instead of its logits.
     pub fn forward_window_topk(&self, st: &mut AnyState, tokens: &[u32], k: usize) -> R<Vec<TopRow>> {
         match (self, st) {
