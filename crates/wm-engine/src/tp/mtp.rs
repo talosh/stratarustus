@@ -42,6 +42,9 @@ pub(crate) struct Mtp {
     /// V5: the first `n` draft ids read card 0's trunk head rows `idx` (planes) instead of a copy; `head` then holds
     /// only the remaining rows (ids past card 0's vocab share). `WM_MTP_HEAD_SHARE=0` keeps the full copy.
     pub(super) head_share: Option<(DeviceBuffer<i32>, usize)>,
+    /// RC2-G13 (`WM_MTP_HEAD_SPLIT` = card 1's share of the shared rows, default 0.45; 0: off): card 1 holds a copy
+    /// of the shared draft rows dvocab[n_b .. n_share] and computes their logits beside card 0's (device, rows, n_b)
+    pub(super) head_b: Option<(i32, DevMat, usize)>,
     pub(super) dvocab: Vec<u32>,
     pub bytes: usize,
 }
@@ -69,6 +72,10 @@ pub(crate) struct MtpState {
     pub(super) side_pending: bool,
     /// C5: ring-list scratch for drafter rows past 2048 (16 q heads)
     pub(super) qs: Option<cu::QsaScratch>,
+    /// RC2-G13: card 1's draft-head part
+    pub(super) hs: Option<HeadSplit1>,
+    /// RC2-G14: the head's [max, index bits, isnan, top prob | sum] read back through pinned memory
+    pub(super) am_h: cu::PinnedHost<f32>,
 }
 
 /// C5: the drafter's KV is a ring of RING slots (`WM_MTP_RING=0`: the old 2048-position cache, no drafts past it).
@@ -201,6 +208,28 @@ impl Mtp {
             }
         }
         let head = DevMat::shard(files, "output.weight", Some(&ranges), None)?;
+        // RC2-G13: card 1's part of the shared draft rows (drafts only steer verify windows: the output stays exact)
+        let frac = std::env::var("WM_MTP_HEAD_SPLIT").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.45).clamp(0.0, 0.9);
+        let head_b = match (n_a, dev1) {
+            (na, Some(d1)) if na >= 1024 && frac > 0.0 => {
+                let n_b = ((na as f64) * (1.0 - frac)).round() as usize;
+                let mut rb: Vec<Range<usize>> = vec![];
+                for &t in &dvocab[n_b..na] {
+                    let t = t as usize;
+                    match rb.last_mut() {
+                        Some(l) if l.end == t => l.end += 1,
+                        _ => rb.push(t..t + 1),
+                    }
+                }
+                cu::set_device(d1).map_err(e)?;
+                let hb = DevMat::shard(files, "output.weight", Some(&rb), None);
+                cu::set_device(dev).map_err(e)?;
+                let hb = hb?;
+                eprintln!("mtp: draft head rows {n_b}..{na} on device {d1} ({:.0} MiB)", hb.bytes() as f64 / 1048576.0);
+                Some((d1, hb, n_b))
+            }
+            _ => None,
+        };
         let mut m = Mtp {
             fc_emb: dm("fc_embedding.weight")?,
             fc_hidden: dm("fc_hidden.weight")?,
@@ -240,6 +269,7 @@ impl Mtp {
             n_used: reference.n_used(),
             head,
             head_share,
+            head_b,
             dvocab,
         };
         m.bytes += m.qkv.bytes();
@@ -288,6 +318,11 @@ impl MtpState {
             ev_done: cu::Event::new().map_err(e)?,
             side_pending: false,
             qs: if ring_on() { Some(cu::QsaScratch::new(4, ROWS, 16).map_err(e)?) } else { None },
+            am_h: cu::PinnedHost::new(4).map_err(e)?,
+            hs: match &m.head_b {
+                Some((d1, hb, _)) => Some(HeadSplit1::new(*d1, hb.rows())?),
+                None => None,
+            },
         })
     }
 }
@@ -444,27 +479,56 @@ impl<'a> TpEngine<'a> {
             cu::gated_add(&mut s.y.slice_mut(j * D, D), &s.o.slice(j * D, D), &s.gl.slice(j, 1), D).map_err(e)?;
             cu::hc_inject(&mut s.h.slice_mut((r0 + j) * H, H), &s.y.slice(j * D, D), &s.hc.inj.slice(j * 4, 4)).map_err(e)?;
         }
+        let mut split: Option<(usize, usize, usize)> = None;
         if head {
             let g = &m.mix_gr;
             cu::hc_gated_residual_p(&s.h.slice(ms.last * H, H), &g.norm, &g.down, &g.up, None, &mut s.hc, &mut s.x, 1, EPS, g.planes).map_err(e)?;
             s.qx.set(&s.x, D)?;
             let lg = s.logits.as_mut().unwrap();
             let n = m.dvocab.len();
-            match (&m.head_share, &self.head[0]) {
-                (Some((ix, na)), DevMat::Q8Planes(w, wr, k)) => {
+            match (&m.head_share, &self.head[0], &m.head_b, ms.hs.as_mut()) {
+                (Some((ix, na)), DevMat::Q8Planes(w, wr, k), Some((_, hb, n_b)), Some(hs)) => {
+                    // RC2-G13: card 1 takes shared rows n_b..na; card 0 keeps 0..n_b and the rows past its vocab share
+                    hs.start(hb, &s.qx)?;
+                    w.gather(ix, &s.qx.q, &s.qx.d, &mut lg.slice_mut(0, *n_b), *n_b, *wr, *k).map_err(e)?;
+                    m.head.mvq(&s.x, &s.qx, &mut lg.slice_mut(*n_b, n - *na))?;
+                    let n0 = *n_b + n - *na;
+                    cu::argmax_shard(lg, n0, &mut s.am).map_err(e)?;
+                    cu::mtp_top_sum(lg, n0, &mut s.am).map_err(e)?;
+                    split = Some((*n_b, *na, n0));
+                }
+                (Some((ix, na)), DevMat::Q8Planes(w, wr, k), ..) => {
                     w.gather(ix, &s.qx.q, &s.qx.d, &mut lg.slice_mut(0, *na), *na, *wr, *k).map_err(e)?;
                     m.head.mvq(&s.x, &s.qx, &mut lg.slice_mut(*na, n - *na))?;
                 }
                 _ => m.head.mvq(&s.x, &s.qx, lg)?,
             }
-            cu::argmax_shard(lg, n, &mut s.am).map_err(e)?;
-            cu::mtp_top_prob(lg, n, &mut s.am).map_err(e)?;
+            if split.is_none() {
+                cu::argmax_shard(lg, n, &mut s.am).map_err(e)?;
+                cu::mtp_top_prob(lg, n, &mut s.am).map_err(e)?;
+            }
         }
         if !head {
             return Ok(None);
         }
-        cu::stream_synchronize().map_err(e)?;
-        let v = s.am.to_vec().map_err(e)?;
+        let v = if window::pin_read() {
+            cu::copy_d2h_async(&ms.am_h, 0, &s.am, 4).map_err(e)?;
+            cu::stream_synchronize().map_err(e)?;
+            ms.am_h.as_slice().to_vec()
+        } else {
+            cu::stream_synchronize().map_err(e)?;
+            s.am.to_vec().map_err(e)?
+        };
+        if let (Some((n_b, na, n0)), Some(hs)) = (split, ms.hs.as_ref()) {
+            // the draft = argmax over both parts; its probability = 1 / (S0 e^(m0 - M) + S1 e^(m1 - M)), M = max(m0, m1)
+            let v1 = hs.wait()?;
+            let g = cu::argmax_combine(&[([v[0], v[1], v[2]], 0), ([v1[0], v1[1], v1[2]], n0)]);
+            let di = if g < n_b { g } else if g < n0 { na + (g - n_b) } else { n_b + (g - n0) };
+            let (m0, m1) = (v[0] as f64, v1[0] as f64);
+            let mx = m0.max(m1);
+            let p = 1.0 / (v[3] as f64 * (m0 - mx).exp() + v1[3] as f64 * (m1 - mx).exp());
+            return Ok(Some((m.dvocab[di], p as f32)));
+        }
         Ok(Some((m.dvocab[cu::argmax_combine(&[([v[0], v[1], v[2]], 0)])], v[3])))
     }
 
@@ -584,6 +648,79 @@ impl Mtp {
 
 /// V9: card 1's side of the split drafter MoE. Rows go card 0 -> pinned host -> card 1 (side stream) and the partial
 /// y back, ordered by cross-device events (no peer access). At most `B` rows per exchange.
+/// RC2-G13: card 1's part of the draft head. Card 0 sends the quantised drafter output (int8 codes + scales) through
+/// pinned memory; card 1's side stream computes its rows' logits, argmax and softmax share; the host combines.
+pub(super) struct HeadSplit1 {
+    dev: i32,
+    qx: Qx,
+    lg: DeviceBuffer<f32>,
+    am: DeviceBuffer<f32>,
+    hq: cu::PinnedHost<i8>,
+    hd: cu::PinnedHost<f32>,
+    ham: cu::PinnedHost<f32>,
+    ev0: cu::Event,
+    ev1: cu::Event,
+    rows: usize,
+}
+impl HeadSplit1 {
+    /// Called with card 0 current.
+    fn new(dev: i32, rows: usize) -> R<Self> {
+        let d0 = cu::cur_device();
+        let ev0 = cu::Event::new().map_err(e)?;
+        cu::set_device(dev).map_err(e)?;
+        let r = (|| -> R<Self> {
+            Ok(HeadSplit1 {
+                dev,
+                qx: Qx::new(D)?,
+                lg: DeviceBuffer::new(rows).map_err(e)?,
+                am: DeviceBuffer::new(4).map_err(e)?,
+                hq: cu::PinnedHost::new(D).map_err(e)?,
+                hd: cu::PinnedHost::new(D / 32).map_err(e)?,
+                ham: cu::PinnedHost::new(4).map_err(e)?,
+                ev0,
+                ev1: cu::Event::new().map_err(e)?,
+                rows,
+            })
+        })();
+        cu::set_device(d0).map_err(e)?;
+        r
+    }
+    /// Card 0 (current; its current stream holds the quantised `x`): launch card 1's part on its side stream.
+    fn start(&mut self, hb: &DevMat, x: &Qx) -> R<()> {
+        let d0 = cu::cur_device();
+        cu::copy_d2h_async(&self.hq, 0, &x.q, D).map_err(e)?;
+        cu::copy_d2h_async(&self.hd, 0, &x.d, D / 32).map_err(e)?;
+        self.ev0.record_on(cu::cur_stream()).map_err(e)?;
+        let side = cu::side();
+        cu::set_device(self.dev).map_err(e)?;
+        cu::set_side(true);
+        let r = (|| -> R<()> {
+            self.ev0.wait_on(cu::cur_stream()).map_err(e)?;
+            cu::copy_h2d_async(&mut self.qx.q, &self.hq, 0, D).map_err(e)?;
+            cu::copy_h2d_async(&mut self.qx.d, &self.hd, 0, D / 32).map_err(e)?;
+            self.qx.n = D;
+            match hb {
+                DevMat::Q8(w, r, k) => cu::q8_0_matvec_dp4a(w, &self.qx.q, &self.qx.d, &mut self.lg, *r, *k, 1).map_err(e)?,
+                DevMat::Q8Planes(w, r, k) => w.matvec(&self.qx.q, &self.qx.d, &mut self.lg, *r, *k).map_err(e)?,
+                _ => return Err("mtp head split: Q8_0 head rows expected".into()),
+            }
+            cu::argmax_shard(&self.lg, self.rows, &mut self.am).map_err(e)?;
+            cu::mtp_top_sum(&self.lg, self.rows, &mut self.am).map_err(e)?;
+            cu::copy_d2h_async(&self.ham, 0, &self.am, 4).map_err(e)?;
+            self.ev1.record_on(cu::cur_stream()).map_err(e)
+        })();
+        cu::set_side(side);
+        cu::set_device(d0).map_err(e)?;
+        r
+    }
+    /// Host: card 1's [max, index bits, isnan(x[0]), sum exp(x - max)].
+    fn wait(&self) -> R<[f32; 4]> {
+        self.ev1.synchronize().map_err(e)?;
+        let v = self.ham.as_slice();
+        Ok([v[0], v[1], v[2], v[3]])
+    }
+}
+
 pub(super) struct Split1 {
     dev: i32,
     x: DeviceBuffer<f32>,

@@ -40,6 +40,7 @@ mod sys {
         ) -> c_int;
         pub fn wm_copy_f32(dst: *mut f32, src: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn wm_mtp_top_prob(x: *const f32, n: c_int, out: *mut f32, s: *mut c_void) -> c_int;
+        pub fn wm_mtp_top_sum(x: *const f32, n: c_int, out: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_expand_streams(h: *mut f32, e: *const f32, rows: c_int, s: *mut c_void) -> c_int;
         pub fn wm_attn_scratch_slot(slot: c_int);
         pub fn cudaDeviceGetAttribute(v: *mut c_int, attr: c_int, dev: c_int) -> c_int;
@@ -2394,6 +2395,11 @@ pub fn mtp_down_q8(ex: &DeviceBuffer<u8>, blob: usize, ids: &DeviceBuffer<i32>, 
 pub fn mtp_top_prob(x: &DeviceBuffer<f32>, n: usize, out: &mut DeviceBuffer<f32>) -> Result<()> {
     assert!(x.len() >= n && out.len() >= 4);
     ck(unsafe { sys::wm_mtp_top_prob(x.as_ptr(), n as c_int, out.as_mut_ptr(), cur_stream()) })
+}
+/// RC2-G13: out[3] = sum_i exp(x_i - out[0]) over this vocabulary part (out[0]: its max, from `argmax_shard`).
+pub fn mtp_top_sum(x: &DeviceBuffer<f32>, n: usize, out: &mut DeviceBuffer<f32>) -> Result<()> {
+    assert!(x.len() >= n && out.len() >= 4);
+    ck(unsafe { sys::wm_mtp_top_sum(x.as_ptr(), n as c_int, out.as_mut_ptr(), cur_stream()) })
 }
 /// E084: h [rows][4][2048] = e [rows][2048] copied into every hyper-connection stream.
 pub fn expand_streams(h: &mut DeviceBuffer<f32>, e: &DeviceBuffer<f32>, rows: usize) -> Result<()> {

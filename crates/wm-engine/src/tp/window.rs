@@ -37,9 +37,17 @@ pub(crate) struct WinState {
     commits: Vec<(usize, cu::Graph)>,
     /// One event per card (created on it): orders the other card's stream around a graph launched on card 0.
     order: [cu::Event; 2],
+    /// RC2-G14: per-card argmax rows of a window, read back through pinned memory ([card][4 WMAX])
+    am_h: cu::PinnedHost<f32>,
     /// RC2-G12: card 1's event, recorded by every captured two-card graph at the end of card 1's part (an external
     /// record node); card 1's stream waits on it after a launch (same-card wait) instead of on card 0's `order`.
     done1: cu::Event,
+}
+
+/// RC2-G14: small device results (argmax rows) through pinned memory and async copies (`WM_PIN_READ=0`: pageable).
+pub(super) fn pin_read() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_PIN_READ").as_deref() != Ok("0"))
 }
 
 /// RC2-G12: card 1 waits after a two-card graph launch on a same-card event recorded inside the graph (default), or on
@@ -116,6 +124,7 @@ impl<'a> TpEngine<'a> {
                 commits: vec![],
                 order: [o0, o1],
                 done1,
+                am_h: cu::PinnedHost::new(2 * 4 * WMAX).map_err(e)?,
             });
         }
         Ok(())
@@ -300,10 +309,26 @@ impl<'a> TpEngine<'a> {
         self.run_window_body(st, t, true)?;
         let w = st.win.as_mut().unwrap();
         let mut am = vec![];
-        for c in 0..2 {
-            cu::set_device(self.devs[c]).map_err(e)?;
-            cu::stream_synchronize().map_err(e)?;
-            am.push(w.sc[c].am.slice(0, 4 * t).to_vec().map_err(e)?);
+        if pin_read() {
+            // RC2-G14: async copies into pinned memory behind each card's part of the window (card 1's stream already
+            // waits for its part: `launch_two_card`), then one wait per card
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                cu::copy_d2h_async(&w.am_h, c * 4 * WMAX, &w.sc[c].am, 4 * t).map_err(e)?;
+            }
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                cu::stream_synchronize().map_err(e)?;
+            }
+            let v = w.am_h.as_slice();
+            am.push(v[..4 * t].to_vec());
+            am.push(v[4 * WMAX..4 * WMAX + 4 * t].to_vec());
+        } else {
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                cu::stream_synchronize().map_err(e)?;
+                am.push(w.sc[c].am.slice(0, 4 * t).to_vec().map_err(e)?);
+            }
         }
         let n0 = self.head[0].rows();
         Ok((0..t)

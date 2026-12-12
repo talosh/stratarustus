@@ -118,7 +118,9 @@ __global__ void __launch_bounds__(256) down_q8_k(const uint8_t* __restrict__ ex,
     acc = warp_sum_m(acc);
     if (lane == 0) y[d] = acc;
 }
-// E080: out[3] = 1 / sum_i exp(x_i - out[0]) = the top probability (out[0] = max from argmax_shard)
+// E080: out[3] = 1 / sum_i exp(x_i - out[0]) = the top probability (out[0] = max from argmax_shard).
+// RC2-G13 (INV false): out[3] = the sum itself, one vocabulary part's share (the host combines the parts).
+template <bool INV>
 __global__ void __launch_bounds__(1024) top_prob_k(const float* __restrict__ x, int n, float* __restrict__ out) {
     __shared__ float sh[32];
     const float mx = out[0];
@@ -129,7 +131,7 @@ __global__ void __launch_bounds__(1024) top_prob_k(const float* __restrict__ x, 
     __syncthreads();
     if (threadIdx.x < 32) {
         s = warp_sum_m(sh[threadIdx.x]);
-        if (threadIdx.x == 0) out[3] = 1.f / s;
+        if (threadIdx.x == 0) out[3] = INV ? 1.f / s : s;
     }
 }
 // E084: h [rows][4][2048] = e [rows][2048] in every stream (token embedding into the residual streams)
@@ -157,7 +159,11 @@ extern "C" int wm_mtp_down_q8(const void* ex, size_t blob, const int* ids, const
     return (int) cudaGetLastError();
 }
 extern "C" int wm_mtp_top_prob(const float* x, int n, float* out, void* s) {
-    top_prob_k<<<1, 1024, 0, (cudaStream_t) s>>>(x, n, out);
+    top_prob_k<true><<<1, 1024, 0, (cudaStream_t) s>>>(x, n, out);
+    return (int) cudaGetLastError();
+}
+extern "C" int wm_mtp_top_sum(const float* x, int n, float* out, void* s) {
+    top_prob_k<false><<<1, 1024, 0, (cudaStream_t) s>>>(x, n, out);
     return (int) cudaGetLastError();
 }
 extern "C" int wm_expand_streams(float* h, const float* e, int rows, void* s) {

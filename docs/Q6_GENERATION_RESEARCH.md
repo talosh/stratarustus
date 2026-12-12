@@ -17,6 +17,8 @@ Research branch `rc2-gen`, starting from `q6-rc1` (0da87d9).
 | RC2-G3 T-row window kernels (`WM_WIN_ROWK=1`) | 9 | done, opt-in | bitwise; MTP decode +5.4% geomean (7 workloads) |
 | RC2-G3b fused window exchange + inject (`WM_WIN_XINJ=1`) | 9 | done, opt-in | bitwise; +0.9% geomean on top of G3 |
 | RC2-G4 load-ahead sparse attention (`WM_ATTN_LAT=1`) | 9 | done, opt-in | bitwise; greedy −1.0 to −1.5% ms/token at 8K–128K, MTP +2.5% at 8K–64K |
+| RC2-G14 pinned readbacks of window / drafter argmax (`WM_PIN_READ`) | 13 | default on | bitwise; +0.3-0.6% (3 workloads) |
+| RC2-G13 draft head split across both cards (`WM_MTP_HEAD_SPLIT`) | 8 | **default on** | ids identical, drafts identical in depth / acceptance; MTP +1.5% geomean |
 | RC2-G12 same-card wait after two-card graph launches (`WM_WIN_POSTWAIT`) | 6/13 | **default on** | bitwise; MTP +1.3% geomean (every window 0.15-0.33 ms shorter) |
 | RC2-G11 staged single-token uploads (`WM_TOK_STAGE`) | 13 | default on | bitwise; greedy −0.2% ms/token |
 | RC2-G9 decode experts on int8 activations (DP4A) | 3/5 | rejected | no speed gain (v3 14.19 vs 14.18 ms/token); quality fine (KL vs exact at or below prod at 8K / 32K); reverted |
@@ -134,3 +136,15 @@ Verify windows (MTP, depth 3, cut 0.8): window wall time by width, from `WM_SPEC
     - Prefill-window chains (`WM_PREFILL=window`, with no host sync between windows): 32-row score-tail logits byte-identical, and MTP ids identical, between `WM_WIN_POSTWAIT=xdev` and `same`.
     - Robustness: resident and paged + promotion, ALL PASS.
     - Checkpoint restore == cold, and with a forced demotion == cold.
+
+- **Drafter time per window (RC2-G13, 2026-12-12; 8K MTP profile on the G12 build):**
+  - Card 0 runs about 2.4 ms of eager drafter kernels per window (2.6 passes), while card 1 waits:
+    - draft head gather 340 µs per pass (40,000 shared rows at about 230 GB/s);
+    - dense Q8 matvecs 353 µs per window;
+    - sparse attention 285 µs per window;
+    - hyper-connections 229 µs per window;
+    - MoE (already split across cards by V9) 182 µs per window.
+  - G13 moves 18,000 of the shared head rows to card 1 (pinned-memory hand-off, host-side combine of argmax and softmax sums).
+  - The drafter's output can change only in draft probabilities. Exactness never depends on it: verify windows decide every emitted token.
+  - Next lever: the drafter layer itself (attention heads and dense matvecs split like the trunk's), up to about 1.4 ms per window on card 0.
+  - G13 build (frozen `target/rc2-g13`): robustness resident and paged + promotion ALL PASS; checkpoint restore == cold, and with a forced demotion == cold.

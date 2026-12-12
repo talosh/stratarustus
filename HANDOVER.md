@@ -115,6 +115,8 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
   - `WM_ATTN_LAT=0` reverts (RC2-G4): load-ahead sparse-attention selection kernels at small t (bitwise).
   - `WM_ATTN_HG=0` reverts (RC2-G7): sparse-attention PV with the heads of one kv head per CTA, each V load feeding all of them (bitwise). Bench: `bench/kern/attn_bench.cu`.
   - `WM_WIN_POSTWAIT=xdev` reverts (RC2-G12): after a two-card graph launch, card 1 waits on a card-1 event recorded inside the graph instead of on card 0's post-launch event (bitwise; a cross-card wait pending for a whole window slowed every exchange).
+  - `WM_MTP_HEAD_SPLIT=0` reverts (RC2-G13): card 1 computes the logits of draft rows 22001..40002 (a 37 MiB copy) beside card 0's; the host combines argmax and softmax sums. Value = card 1's share of the shared rows (default 0.45). Drafts identical in depth / acceptance; output exact by verification.
+  - `WM_PIN_READ=0` reverts (RC2-G14): window argmax rows and the drafter head's result come back by async copies into pinned memory (bitwise).
   - `WM_TOK_STAGE=0` reverts (RC2-G11): single-token uploads staged in pinned memory with async copies and the device-side 4-stream expansion; argmax shards through pinned memory (bitwise).
   - Opt-in: `WM_MV_SMEM=1` (RC2-G8): window router matvec with the T rows in shared memory for T 3-5 (bitwise, about +0.2%).
   - `WM_GPU_TOPK=0` reverts (RC2-G2, serve): sampling, penalties, negative bias and greedy-with-edits through an exact device top-k per vocabulary shard (seeded ids identical); logprob requests keep the host path.
