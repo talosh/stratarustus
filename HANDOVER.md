@@ -89,7 +89,7 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
   - `WM_CKPT=0` disables them.
   - Log line `GEN ... -> restore P`.
 - Bench environment: the scripts need `MD` (model dir), `TK` (tokenizer dir) and `GPU_LOCK` (lock file) from the environment; keep them in a local env file outside Git and source it.
-- KV growth and demotion (C10/C10b): promoted KV is sized to occupancy + `WM_KV_GROW` (default 16384; falls back to + 1024 when tight). It grows at prefill entry and in decode, keeping `WM_KV_GROW_FLOOR` (default 32 MiB) free; when growth does not fit it demotes to paged KV (exact). `WM_KV_DEMOTE_AT=<pos>` forces a demotion (test hook). `WM_MEM_LOG=1` logs promotion, growth and demotion.
+- KV growth and demotion (C10/C10b): promoted KV is sized to occupancy + `WM_KV_GROW` (default 16384; falls back to + 1024 when tight). It grows at prefill entry and in decode, keeping `WM_KV_GROW_FLOOR` (default 32 MiB) free; when growth does not fit it demotes to paged KV (exact). `WM_KV_DEMOTE_AT=<pos>` forces a demotion (test hook). `WM_MEM_LOG=1` logs promotion, growth and demotion. Promotion and growth take the largest headroom that fits (+16K, 8K, 4K, 2K, 1K; Q6F-Q2). The QSA compressed keys are sized and grown the same way (Q6F-Q1); `WM_QSA_FULL=1` sizes them to the context ceiling as before.
 - Numerical qualification: `strata-wm ref-forward --score-tail K` (teacher-forced decode rows after a chunked prefill) and `bench/qual/kl_ctx.sh` (configs vs exact mode).
 - API and staging: `bench/serve/api_smoke.sh`, `agent_test.py` (repository tool-use tasks, `--sampled`), `soak.py` (mixed load + embedding loop), `embed_qual.py`; all run through `tools/serve.sh run` on the staging port. Deployment and rollback: docs/Q6_DEPLOYMENT.md.
 

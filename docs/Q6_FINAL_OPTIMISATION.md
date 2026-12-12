@@ -48,6 +48,7 @@ Fixtures are source-code needle prompts (`bench/ctx/make_fixture.py`). Capacity 
 | Q6F-I1 | Prompt-end checkpoints in serve | Multi-turn turn after a template rewrite: TTFT 101.2 → 0.43 s at 98K, 16.2 → 0.40 s at 16K; ids identical to a cold run |
 | Q6F-J | Drafter ring KV zero-initialised; serve robustness suite | No unread uninitialised memory after a cancel followed by a changed suffix |
 | Q6F-C10/C10b | Promoted KV sized to occupancy + 16K positions (minimal + 1K), grown on demand, demoted to paged KV when growth does not fit; generic decode margin 96 → 64 MiB (measured 53–55); failed allocations no longer leave cudart's last error set | At the 256K production ceiling: 128K greedy 58.3 → **66.2** t/s, MTP 62.1 → **68.6**; 96K greedy 62.3 → 67.3, MTP 71.4 → 77.0. Ids identical to baseline in every case, demotion included |
+| Q6F-Q1/Q2 | QSA compressed keys sized to occupancy and grown with the KV (were sized to the context ceiling, 160 MiB per card at 256K); promotion and growth take the largest headroom that fits (16K/8K/4K/2K/1K) | 128K with MTP at the 256K ceiling: KV promoted with +8192 headroom instead of +1K, so replies up to ~8K tokens no longer grow or demote the KV; 128K + 2500 tokens 69.1 → 72.5 t/s (no demotion). 400-token decode unchanged (ABBA 4 pairs: median 72.0 vs 71.9). Ids identical |
 | Q6F-D2 | MTP chain cut 0.5 → 0.8 (depth 3); per-request `mtp_depth` / `mtp_min` serve keys | Geomean emitted t/s over 8 chat workloads 100.5 → **104.8** (+4.3%), better in all 4 interleaved reps; 576 runs identical to greedy |
 
 ## Rejected

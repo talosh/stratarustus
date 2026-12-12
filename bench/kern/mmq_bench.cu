@@ -251,6 +251,87 @@ __global__ void __launch_bounds__(256, MINB) mmq_v2(const uint8_t* __restrict__ 
         }
 }
 
+
+// Q6F-B3 candidate: x2 activations (two int8 planes, E107 fixed: plane-2 scale = plane-1 scale / 256) in the dense
+// GEMM: per block dot = 256 dot(w, q1) + dot(w, q2) in integers, acc += dw * (d1 / 256) * float(dot). Quality mode
+// (category 3), not bitwise to int8.
+template <int MINB>
+__global__ void __launch_bounds__(256, MINB) mmq_x2(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq1, const int8_t* __restrict__ xq2,
+                                                 const float* __restrict__ xd2, float* __restrict__ y, int rows, int k, int t) {
+    constexpr int SP = KS / 4 + 4;
+    __shared__ __align__(16) int ws[64][SP];
+    __shared__ __align__(16) int xs1[64][SP];
+    __shared__ __align__(16) int xs2[64][SP];
+    __shared__ float wds[64][2], xds[64][2];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int r0 = blockIdx.x * 64, t0 = blockIdx.y * 64;
+    const int nb = k / 32;
+    const __half* wd = (const __half*) (w + (size_t) rows * k);
+    float acc[4][4] = {};
+    const int lr = tid >> 2, lc = tid & 3;
+    int4 pv, px1, px2;
+    float pwd = 0.f, pxd = 0.f;
+    auto fetch = [&](int kk) {
+        pv = r0 + lr < rows ? __ldg((const int4*) (w + (size_t) (r0 + lr) * k + kk) + lc) : make_int4(0, 0, 0, 0);
+        px1 = px2 = make_int4(0, 0, 0, 0);
+        if (t0 + lr < t) {
+            px1 = __ldg((const int4*) (xq1 + (size_t) (t0 + lr) * k + kk) + lc);
+            px2 = __ldg((const int4*) (xq2 + (size_t) (t0 + lr) * k + kk) + lc);
+        }
+        if (tid < 128) {
+            const int r = tid >> 1, b = tid & 1;
+            pwd = r0 + r < rows ? __half2float(wd[(size_t) (r0 + r) * nb + kk / 32 + b]) : 0.f;
+        } else {
+            const int r = (tid - 128) >> 1, b = tid & 1;
+            pxd = t0 + r < t ? xd2[(size_t) (t0 + r) * nb + kk / 32 + b] : 0.f;
+        }
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < k; k0 += KS) {
+        *(int4*) &ws[lr][4 * lc] = pv;
+        *(int4*) &xs1[lr][4 * lc] = px1;
+        *(int4*) &xs2[lr][4 * lc] = px2;
+        if (tid < 128) wds[tid >> 1][tid & 1] = pwd;
+        else xds[(tid - 128) >> 1][tid & 1] = pxd;
+        __syncthreads();
+        if (k0 + KS < k) fetch(k0 + KS);
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            int s1[4][4] = {}, s2[4][4] = {};
+#pragma unroll
+            for (int q = 0; q < 8; q += 4) {
+                int4 xa[4], xb[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    xa[j] = *(const int4*) &xs1[tx + 16 * j][8 * b + q];
+                    xb[j] = *(const int4*) &xs2[tx + 16 * j][8 * b + q];
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int4 wv = *(const int4*) &ws[ty + 16 * i][8 * b + q];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        s1[i][j] = __dp4a(wv.w, xa[j].w, __dp4a(wv.z, xa[j].z, __dp4a(wv.y, xa[j].y, __dp4a(wv.x, xa[j].x, s1[i][j]))));
+                        s2[i][j] = __dp4a(wv.w, xb[j].w, __dp4a(wv.z, xb[j].z, __dp4a(wv.y, xb[j].y, __dp4a(wv.x, xb[j].x, s2[i][j]))));
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] += wds[ty + 16 * i][b] * xds[tx + 16 * j][b] * (float) (s1[i][j] * 256 + s2[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = r0 + ty + 16 * i, tt = t0 + tx + 16 * j;
+            if (r < rows && tt < t) y[(size_t) tt * rows + r] = acc[i][j];
+        }
+}
+
 struct Ops {
     int rows, k, t;
     uint8_t *w, *u;
@@ -335,6 +416,12 @@ int main(int argc, char** argv) {
         V2("v2 KSB4 DB", 4, true, 2)
         V2("v2 KSB4 DB 1CTA", 4, true, 1)
         V2("v2 KSB2 DB 3CTA", 2, true, 3)
+        {
+            // x2: plane 2 = the same random bytes (timing only), scales d1 / 256
+            float m1 = time_ms(a, b, reps, [&] { mmq_x2<1><<<dim3((o.rows + 63) / 64, (o.t + 63) / 64), 256>>>(o.w, o.xq, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+            float m2 = time_ms(a, b, reps, [&] { mmq_x2<2><<<dim3((o.rows + 63) / 64, (o.t + 63) / 64), 256>>>(o.w, o.xq, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+            printf("   %-28s %.3f ms (%.2f x)\n   %-28s %.3f ms (%.2f x)\n", "x2 planes, 1 CTA/SM min", m1, m1 / mp, "x2 planes, 2 CTA/SM", m2, m2 / mp);
+        }
         RUN("no scale epilogue (1)", false, 1)
         RUN("no inner LDS (2)", false, 2)
         RUN("no global fetch (4)", false, 4)
