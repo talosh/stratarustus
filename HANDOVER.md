@@ -114,6 +114,9 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
   - `WM_WIN_XINJ=0` reverts (RC2-G3b): window exchanges fused with the inject (bitwise).
   - `WM_ATTN_LAT=0` reverts (RC2-G4): load-ahead sparse-attention selection kernels at small t (bitwise).
   - `WM_ATTN_HG=0` reverts (RC2-G7): sparse-attention PV with the heads of one kv head per CTA, each V load feeding all of them (bitwise). Bench: `bench/kern/attn_bench.cu`.
+  - `WM_WIN_POSTWAIT=xdev` reverts (RC2-G12): after a two-card graph launch, card 1 waits on a card-1 event recorded inside the graph instead of on card 0's post-launch event (bitwise; a cross-card wait pending for a whole window slowed every exchange).
+  - `WM_TOK_STAGE=0` reverts (RC2-G11): single-token uploads staged in pinned memory with async copies and the device-side 4-stream expansion; argmax shards through pinned memory (bitwise).
+  - Opt-in: `WM_MV_SMEM=1` (RC2-G8): window router matvec with the T rows in shared memory for T 3-5 (bitwise, about +0.2%).
   - `WM_GPU_TOPK=0` reverts (RC2-G2, serve): sampling, penalties, negative bias and greedy-with-edits through an exact device top-k per vocabulary shard (seeded ids identical); logprob requests keep the host path.
   - Diagnostics: `WM_SPEC_TRACE=<file>` (generate: per window rows, accepted, window ms, drafter catch-up / chain ms), `WM_SERVE_PROF=1` (serve: sampled decode split into forward + download, host sampling, drafter).
   - L0: `cargo test -p wm-cuda --test topk` (WM_GPU_TESTS=1); serve unit test `top_dist_matches_dist`.

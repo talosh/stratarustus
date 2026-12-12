@@ -37,6 +37,16 @@ pub(crate) struct WinState {
     commits: Vec<(usize, cu::Graph)>,
     /// One event per card (created on it): orders the other card's stream around a graph launched on card 0.
     order: [cu::Event; 2],
+    /// RC2-G12: card 1's event, recorded by every captured two-card graph at the end of card 1's part (an external
+    /// record node); card 1's stream waits on it after a launch (same-card wait) instead of on card 0's `order`.
+    done1: cu::Event,
+}
+
+/// RC2-G12: card 1 waits after a two-card graph launch on a same-card event recorded inside the graph (default), or on
+/// card 0's event after the launch (`WM_WIN_POSTWAIT=xdev`, the RC1 order).
+fn postwait_same() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_WIN_POSTWAIT").as_deref() != Ok("xdev"))
 }
 
 /// A4: card 0's window residual rows, writable (the chunked prefill stages its rows here for the drafter).
@@ -94,6 +104,8 @@ impl<'a> TpEngine<'a> {
             }
             let o1 = order.pop().unwrap();
             let o0 = order.pop().unwrap();
+            cu::set_device(self.devs[1]).map_err(e)?;
+            let done1 = cu::Event::new().map_err(e)?;
             st.win = Some(WinState {
                 sc,
                 ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)?,
@@ -103,6 +115,7 @@ impl<'a> TpEngine<'a> {
                 graphs: vec![],
                 commits: vec![],
                 order: [o0, o1],
+                done1,
             });
         }
         Ok(())
@@ -347,6 +360,9 @@ impl<'a> TpEngine<'a> {
         fork.wait().map_err(e)?;
         f(self, st)?;
         cu::set_device(self.devs[1]).map_err(e)?;
+        if postwait_same() {
+            st.win.as_ref().unwrap().done1.record_external().map_err(e)?;
+        }
         join.record().map_err(e)?;
         cu::set_device(self.devs[0]).map_err(e)?;
         join.wait().map_err(e)?;
@@ -362,9 +378,17 @@ impl<'a> TpEngine<'a> {
         cu::set_device(self.devs[0]).map_err(e)?;
         w.order[1].wait().map_err(e)?;
         g.launch().map_err(e)?;
-        w.order[0].record().map_err(e)?;
-        cu::set_device(self.devs[1]).map_err(e)?;
-        w.order[0].wait().map_err(e)?;
+        if postwait_same() {
+            // RC2-G12: card 1's later work waits for card 1's part of the graph (same-card event, recorded inside the
+            // graph). A cross-card wait on card 0's event stays pending for the whole graph and slowed every mapped
+            // exchange by 2-3 us (RC2-G11). `WM_WIN_POSTWAIT=xdev` restores it.
+            cu::set_device(self.devs[1]).map_err(e)?;
+            w.done1.wait().map_err(e)?;
+        } else {
+            w.order[0].record().map_err(e)?;
+            cu::set_device(self.devs[1]).map_err(e)?;
+            w.order[0].wait().map_err(e)?;
+        }
         cu::set_device(self.devs[0]).map_err(e)
     }
 

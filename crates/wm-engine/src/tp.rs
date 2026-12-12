@@ -116,6 +116,26 @@ pub struct TpState {
     pub enqueue_us: f64,
     /// RC2-G2: per-card top-k outputs, created on first use.
     topk: Vec<topk::TopkBuf>,
+    /// RC2-G11: single-token staging, created on first use (`WM_TOK_STAGE=0`: the synchronous uploads).
+    tok: Option<TokStage>,
+}
+
+/// RC2-G11: the single-token host side as E084's windows: the embedding row, the PLE rows and the position in pinned
+/// memory with async copies and the 4-stream expansion on the device (was three synchronous pageable uploads per
+/// card); the argmax shards come back through async copies into pinned memory (was two pageable downloads).
+struct TokStage {
+    f: cu::PinnedHost<f32>,  // [2 D]: embedding | PLE rows
+    p: cu::PinnedHost<i32>,  // [1]: position
+    am: cu::PinnedHost<f32>, // [8]: card c's argmax shard at 4 c
+    /// per card: "staging copies done" (guards the pinned buffers) and the launch order around a two-card graph
+    done: [cu::Event; 2],
+    order: [cu::Event; 2],
+    used: bool,
+}
+
+fn tok_stage_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_TOK_STAGE").as_deref() != Ok("0"))
 }
 
 /// A3: the indexer weights of attention layer `l` (BF16 projections as in the GGUF).
@@ -553,7 +573,7 @@ impl<'a> TpEngine<'a> {
             }
             None => None,
         };
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], tok: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).
@@ -887,7 +907,7 @@ impl<'a> TpEngine<'a> {
         let env = |k: &str| std::env::var(k).unwrap_or_default();
         let l = &self.layers[0][0];
         format!(
-            "planes={} q6_pad={} router_merged={} route_kernel={} exchange={} graph={} streams={} gdn_packed={} attn_packed={} gr_planes={} gpu_argmax={} ar_direct={} add_inject={} attn_score8={} prefill={} mtp_kvonly={} win_rowk={} win_xinj={} attn_lat={} attn_hg={} mv_smem={}",
+            "planes={} q6_pad={} router_merged={} route_kernel={} exchange={} graph={} streams={} gdn_packed={} attn_packed={} gr_planes={} gpu_argmax={} ar_direct={} add_inject={} attn_score8={} prefill={} mtp_kvonly={} win_rowk={} win_xinj={} attn_lat={} attn_hg={} mv_smem={} tok_stage={} win_postwait={}",
             env("WM_Q8_PLANES") == "1",
             l.padded,
             l.router.rows() == self.reference.n_expert() + 1,
@@ -913,6 +933,8 @@ impl<'a> TpEngine<'a> {
             env("WM_ATTN_LAT") != "0",
             env("WM_ATTN_HG") != "0",
             env("WM_MV_SMEM") == "1",
+            tok_stage_on(),
+            if env("WM_WIN_POSTWAIT") == "xdev" { "xdev" } else { "same" },
         )
     }
 
@@ -931,15 +953,60 @@ impl<'a> TpEngine<'a> {
         st.enqueue_us = t_enq.elapsed().as_secs_f64() * 1e6;
         let mut shards = vec![];
         let mut off = 0;
-        for c in 0..2 {
-            cu::set_device(self.devs[c]).map_err(e)?;
-            cu::stream_synchronize().map_err(e)?;
-            let v = st.sc[c].am.to_vec().map_err(e)?;
-            shards.push(([v[0], v[1], v[2]], off));
-            off += self.head[c].rows();
+        if let Some(ts) = st.tok.as_ref() {
+            // RC2-G11: card 0's shard by an async copy behind the graph; card 1's once card 0's stream (which the graph
+            // joins) has finished, so card 1's stream needs no cross-card wait
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                if c == 0 {
+                    cu::copy_d2h_async(&ts.am, 0, &st.sc[0].am, 4).map_err(e)?;
+                    cu::stream_synchronize().map_err(e)?;
+                } else {
+                    cu::copy_d2h_async(&ts.am, 4, &st.sc[1].am, 4).map_err(e)?;
+                    cu::stream_synchronize().map_err(e)?;
+                }
+            }
+            let v = ts.am.as_slice();
+            for c in 0..2 {
+                shards.push(([v[4 * c], v[4 * c + 1], v[4 * c + 2]], off));
+                off += self.head[c].rows();
+            }
+        } else {
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                cu::stream_synchronize().map_err(e)?;
+                let v = st.sc[c].am.to_vec().map_err(e)?;
+                shards.push(([v[0], v[1], v[2]], off));
+                off += self.head[c].rows();
+            }
         }
         st.pos += 1;
         Ok(cu::argmax_combine(&shards) as u32)
+    }
+
+    /// Launch the token graph on card 0's stream; with RC2-G11 staging, ordered after card 1's staging copies and
+    /// before card 1's later work (as `launch_two_card` for windows). Leaves card 0 current.
+    fn launch_graph(&self, st: &TpState, head: bool) -> R<()> {
+        let g = if head { &st.graph } else { &st.graph_nohead };
+        let g = g.as_ref().unwrap();
+        let Some(ts) = st.tok.as_ref() else {
+            cu::set_device(self.devs[0]).map_err(e)?;
+            return g.launch().map_err(e);
+        };
+        cu::set_device(self.devs[1]).map_err(e)?;
+        ts.order[1].record().map_err(e)?;
+        cu::set_device(self.devs[0]).map_err(e)?;
+        ts.order[1].wait().map_err(e)?;
+        g.launch().map_err(e)?;
+        // No "card 1 waits for the graph" here (unlike `launch_two_card`): every caller synchronises card 0's stream,
+        // which the graph joins, before card 1 gets more work; a cross-card wait left pending for the whole token
+        // slowed every mapped exchange (+2-3 us each, 80 per token: RC2-G11 v1). `WM_TOK_POSTWAIT=1` restores it.
+        if std::env::var("WM_TOK_POSTWAIT").as_deref() == Ok("1") {
+            ts.order[0].record().map_err(e)?;
+            cu::set_device(self.devs[1]).map_err(e)?;
+            ts.order[0].wait().map_err(e)?;
+        }
+        cu::set_device(self.devs[0]).map_err(e)
     }
 
     /// prepare + graph launch (capturing on first use) or eager body, without waiting.
@@ -952,9 +1019,7 @@ impl<'a> TpEngine<'a> {
             if !head && st.graph_nohead.is_none() {
                 st.graph_nohead = Some(self.capture(st, false)?);
             }
-            cu::set_device(self.devs[0]).map_err(e)?;
-            let g = if head { &st.graph } else { &st.graph_nohead };
-            g.as_ref().unwrap().launch().map_err(e)?;
+            self.launch_graph(st, head)?;
         } else {
             let (mut t, mut r) = (vec![], vec![]);
             self.body(st, &mut t, &mut r, head)?;
@@ -973,9 +1038,7 @@ impl<'a> TpEngine<'a> {
             if !head && st.graph_nohead.is_none() {
                 st.graph_nohead = Some(self.capture(st, false)?);
             }
-            cu::set_device(self.devs[0]).map_err(e)?;
-            let g = if head { &st.graph } else { &st.graph_nohead };
-            g.as_ref().unwrap().launch().map_err(e)?;
+            self.launch_graph(st, head)?;
         } else {
             self.body(st, &mut taps, &mut routing, head)?;
         }
@@ -1002,7 +1065,8 @@ impl<'a> TpEngine<'a> {
         Ok(Step { taps, logits, routing })
     }
 
-    /// Host side of a token: synchronous uploads of the embedding, the PLE rows and the position, on both cards.
+    /// Host side of a token: the embedding, the PLE rows and the position on both cards (RC2-G11: staged async copies
+    /// and the device-side 4-stream expansion; `WM_TOK_STAGE=0`: synchronous uploads).
     fn prepare(&self, st: &mut TpState, token: u32) -> R<()> {
         let pos = st.pos;
         assert!(pos < st.cap, "context limit {} (state capacity)", st.cap);
@@ -1010,11 +1074,61 @@ impl<'a> TpEngine<'a> {
         st.ple.push_token(token);
         st.ple.pos = pos;
         let emb = self.reference.embedding(token);
+        let ple_emb: Option<Vec<f32>> = (0..self.layers.len()).find_map(|li| wm_ref::ple_embedding(&self.reference, li, &st.ple));
+        if tok_stage_on() {
+            if st.tok.is_none() {
+                let mut ev = vec![];
+                for c in 0..2 {
+                    cu::set_device(self.devs[c]).map_err(e)?;
+                    ev.push((cu::Event::new().map_err(e)?, cu::Event::new().map_err(e)?));
+                }
+                let (d1, o1) = ev.pop().unwrap();
+                let (d0, o0) = ev.pop().unwrap();
+                st.tok = Some(TokStage {
+                    f: cu::PinnedHost::new(2 * D).map_err(e)?,
+                    p: cu::PinnedHost::new(1).map_err(e)?,
+                    am: cu::PinnedHost::new(8).map_err(e)?,
+                    done: [d0, d1],
+                    order: [o0, o1],
+                    used: false,
+                });
+            }
+            let ts = st.tok.as_mut().unwrap();
+            if ts.used {
+                for x in ts.done.iter() {
+                    x.synchronize().map_err(e)?;
+                }
+            }
+            {
+                let fs = ts.f.as_mut_slice();
+                fs[..D].copy_from_slice(&emb);
+                match &ple_emb {
+                    Some(em) => {
+                        fs[D..D + em.len()].copy_from_slice(em);
+                        fs[D + em.len()..].fill(0.0);
+                    }
+                    None => fs[D..].fill(0.0),
+                }
+                ts.p.as_mut_slice()[0] = pos as i32;
+            }
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                let sc = &mut st.sc[c];
+                cu::copy_h2d_async(&mut sc.x, &ts.f, 0, D).map_err(e)?;
+                if ple_emb.is_some() {
+                    cu::copy_h2d_async(&mut sc.emb, &ts.f, D, D).map_err(e)?;
+                }
+                cu::copy_h2d_async(&mut sc.pos, &ts.p, 0, 1).map_err(e)?;
+                ts.done[c].record().map_err(e)?;
+                cu::expand_streams(&mut sc.h, &sc.x, 1).map_err(e)?;
+            }
+            ts.used = true;
+            return Ok(());
+        }
         let mut hv: Vec<f32> = Vec::with_capacity(H);
         for _ in 0..4 {
             hv.extend_from_slice(&emb);
         }
-        let ple_emb: Option<Vec<f32>> = (0..self.layers.len()).find_map(|li| wm_ref::ple_embedding(&self.reference, li, &st.ple));
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
             let sc = &mut st.sc[c];

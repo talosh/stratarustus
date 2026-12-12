@@ -17,6 +17,8 @@ Research branch `rc2-gen`, starting from `q6-rc1` (0da87d9).
 | RC2-G3 T-row window kernels (`WM_WIN_ROWK=1`) | 9 | done, opt-in | bitwise; MTP decode +5.4% geomean (7 workloads) |
 | RC2-G3b fused window exchange + inject (`WM_WIN_XINJ=1`) | 9 | done, opt-in | bitwise; +0.9% geomean on top of G3 |
 | RC2-G4 load-ahead sparse attention (`WM_ATTN_LAT=1`) | 9 | done, opt-in | bitwise; greedy −1.0 to −1.5% ms/token at 8K–128K, MTP +2.5% at 8K–64K |
+| RC2-G12 same-card wait after two-card graph launches (`WM_WIN_POSTWAIT`) | 6/13 | **default on** | bitwise; MTP +1.3% geomean (every window 0.15-0.33 ms shorter) |
+| RC2-G11 staged single-token uploads (`WM_TOK_STAGE`) | 13 | default on | bitwise; greedy −0.2% ms/token |
 | RC2-G9 decode experts on int8 activations (DP4A) | 3/5 | rejected | no speed gain (v3 14.19 vs 14.18 ms/token); quality fine (KL vs exact at or below prod at 8K / 32K); reverted |
 | RC2-G10 decode expert weight prefetch | 3/5 | rejected (bench) | bitwise but 1-10% slower (registers vs occupancy) |
 | RC2-G8 router activations in shared memory (`WM_MV_SMEM`) | 9 | opt-in (marginal) | bitwise; +0.2% geomean (T3 windows −0.15 ms, T4 ~0) |
@@ -121,3 +123,14 @@ Verify windows (MTP, depth 3, cut 0.8): window wall time by width, from `WM_SPEC
   - Register prefetch costs occupancy and loses.
   - What's left is either fewer bytes (lower-bit experts: not a bit-identical change, and a model-quality question) or less GDN state traffic (section 10).
   - Method note: when judging a bandwidth-bound kernel candidate on clean-L2 microbenches, expect 2-5 µs per call less gain in the engine (dirty L2 from the state writes).
+
+- **Cross-card waits left pending during a graph (RC2-G11 / G12, 2026-12-12):**
+  - Without peer access, a stream on one card waiting on an event recorded on the other card stays pending for as long as that event's work runs.
+  - While pending, every mapped-memory exchange gets slower: about +2-3 µs each, with 80 exchanges per token and per window.
+  - RC1's `launch_two_card` made card 1 wait on card 0's post-launch event, for every verify window and bank commit.
+  - G12 records a card-1 event inside the graph (an external record node at the end of card 1's part) and makes card 1 wait on that instead. Same ordering, but a same-card wait: MTP +1.3%.
+  - Rule for later work: no long-lived cross-card stream waits. Order across cards inside graphs, or with waits that are already satisfied when issued.
+  - Early checks on the G11 + G12 build (frozen `target/rc2-g12`), all passing:
+    - Prefill-window chains (`WM_PREFILL=window`, with no host sync between windows): 32-row score-tail logits byte-identical, and MTP ids identical, between `WM_WIN_POSTWAIT=xdev` and `same`.
+    - Robustness: resident and paged + promotion, ALL PASS.
+    - Checkpoint restore == cold, and with a forced demotion == cold.

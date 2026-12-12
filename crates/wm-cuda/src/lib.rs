@@ -26,6 +26,7 @@ mod sys {
         pub fn cudaGetLastError() -> c_int;
         pub fn cudaEventCreate(e: *mut *mut c_void) -> c_int;
         pub fn cudaEventRecord(e: *mut c_void, s: *mut c_void) -> c_int;
+        pub fn cudaEventRecordWithFlags(e: *mut c_void, s: *mut c_void, flags: u32) -> c_int;
         pub fn cudaEventSynchronize(e: *mut c_void) -> c_int;
         pub fn cudaEventElapsedTime(ms: *mut f32, a: *mut c_void, b: *mut c_void) -> c_int;
         pub fn cudaEventDestroy(e: *mut c_void) -> c_int;
@@ -605,6 +606,11 @@ impl Event {
     /// Record on the current device's default stream (the event must belong to the current device).
     pub fn record(&self) -> Result<()> {
         ck(unsafe { sys::cudaEventRecord(self.0, cur_stream()) })
+    }
+    /// RC2-G12: during stream capture, a record node that records this (real) event each time the graph runs, so work
+    /// outside the graph can wait for the captured stream's work (`cudaEventRecordExternal`).
+    pub fn record_external(&self) -> Result<()> {
+        ck(unsafe { sys::cudaEventRecordWithFlags(self.0, cur_stream(), 1) })
     }
     /// Make the current device's default stream wait for the last record (the event may be another device's).
     pub fn wait(&self) -> Result<()> {
