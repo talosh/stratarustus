@@ -696,9 +696,23 @@ impl<'a> TpEngine<'a> {
             return Ok(false);
         }
         let fixed = std::env::var("WM_KV_PROMOTE_MARGIN").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20);
-        // C10: occupancy + WM_KV_GROW headroom when both cards fit it, else occupancy + 1024 (kv_grow then grows the
-        // buffers, or returns to paged KV when even that does not fit)
-        let mut minimal = false;
+        // C10: occupancy + WM_KV_GROW headroom when both cards fit it; Q6F-Q2: else the largest of 8K / 4K / 2K / 1K
+        // (kv_grow then grows the buffers, or returns to paged KV when even 1K more does not fit)
+        let need_with = |st: &TpState, c: usize, h: usize| -> usize {
+            st.layers
+                .iter()
+                .map(|p| match &p[c].mix {
+                    MixState::Attn(a) if a.paged.is_some() => {
+                        let (kr, vr) = a.row_bytes();
+                        // whole 2 MiB granules per buffer
+                        let rows = super::kv_rows_h(end, a.cap, h);
+                        (rows * kr).div_ceil(2 << 20) * (2 << 20) + (rows * vr).div_ceil(2 << 20) * (2 << 20)
+                    }
+                    _ => 0,
+                })
+                .sum()
+        };
+        let mut room = [0usize; 2];
         for c in 0..2 {
             // the decode state still to come: GDN verify banks (4 per layer with MTP, V1 sizes them to the window),
             // plus 64 MiB for window scratch and captured graphs (C10, 96K with MTP: decode after the promotion used
@@ -715,21 +729,7 @@ impl<'a> TpEngine<'a> {
                 0
             };
             let margin = fixed.unwrap_or(banks + (64 << 20));
-            let need_with = |rows_of: fn(usize, usize) -> usize| -> usize {
-                st.layers
-                    .iter()
-                    .map(|p| match &p[c].mix {
-                        MixState::Attn(a) if a.paged.is_some() => {
-                            let (kr, vr) = a.row_bytes();
-                            // whole 2 MiB granules per buffer
-                            let rows = rows_of(end, a.cap);
-                            (rows * kr).div_ceil(2 << 20) * (2 << 20) + (rows * vr).div_ceil(2 << 20) * (2 << 20)
-                        }
-                        _ => 0,
-                    })
-                    .sum()
-            };
-            let (need, need_min) = (need_with(super::kv_rows_for), need_with(super::kv_rows_min));
+            let (need, need_min) = (need_with(st, c, 0), need_with(st, c, 1024));
             cu::set_device(self.devs[c]).map_err(e)?;
             let mut free = cu::mem_info().0;
             // short: in-process guests (the embedding service) give their memory back first
@@ -748,9 +748,11 @@ impl<'a> TpEngine<'a> {
             if need == 0 || need_min + margin > free {
                 return Ok(false);
             }
-            minimal |= need + margin > free;
+            room[c] = free - margin;
         }
-        let rows_of: fn(usize, usize) -> usize = if minimal { super::kv_rows_min } else { super::kv_rows_for };
+        let Some(&h) = super::KV_HEADROOMS.iter().find(|&&h| (0..2).all(|c| need_with(st, c, h) <= room[c])) else {
+            return Ok(false);
+        };
         // uploads queued on both cards (one sync per card at the end); the host copies retire with the state
         for pair in st.layers.iter_mut() {
             for (c, ls) in pair.iter_mut().enumerate() {
@@ -762,7 +764,7 @@ impl<'a> TpEngine<'a> {
                     let (kr, vr) = a.row_bytes();
                     let _m = cu::mem::scope(cu::mem::Tag::KvMain);
                     // C10: sized to the occupancy plus headroom (grown by kv_grow when the state passes it)
-                    let rows = rows_of(end, a.cap);
+                    let rows = super::kv_rows_h(end, a.cap, h);
                     let mut k = DeviceBuffer::<f32>::new(rows * kr / 4).map_err(e)?;
                     let mut v = DeviceBuffer::<f32>::new(rows * vr / 4).map_err(e)?;
                     let pg = a.paged.take().unwrap();
@@ -780,7 +782,7 @@ impl<'a> TpEngine<'a> {
         }
         st.kv_promoted_at = end;
         if std::env::var("WM_MEM_LOG").is_ok() {
-            eprintln!("[mem] C8: paged KV promoted to resident at {end} positions{}", if minimal { " (minimal headroom)" } else { "" });
+            eprintln!("[mem] C8: paged KV promoted to resident at {end} positions (headroom {})", if h == 0 { "WM_KV_GROW".to_string() } else { format!("+{h}") });
         }
         Ok(true)
     }
@@ -933,14 +935,39 @@ fn gr_rows(g: &Gr, sc: &mut PrefillScratch, inj: &mut DeviceBuffer<f32>, t: usiz
 /// Q6F-A1 study hook: `WM_DUMP_MOE=<dir>` writes the routed-expert inputs, weights and outputs of the
 /// `WM_DUMP_MOE_CALL`-th (default 80: layer 20, first half, card 0 in the pipelined path) `moe_chunk` call, for the
 /// standalone kernel bench `bench/kern/moe_bench.cu`. Never in Git (real weights).
+/// Q6R: `WM_DUMP_MOE_CALL` may list several calls (`80,200,...`: one subdirectory `c<call>` each), and
+/// `WM_DUMP_MOE_IDS=<file>` appends the routing of every call (u32 call, u32 t, then t x 8 i32 expert ids) for routing
+/// statistics across layers, prompts and context lengths (4 calls per layer: two halves on each of the two cards).
 fn moe_dump(l: &TpLayer, sc: &PrefillScratch, t: usize, ff: usize) -> R<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    let Ok(dir) = std::env::var("WM_DUMP_MOE") else { return Ok(()) };
-    let want = std::env::var("WM_DUMP_MOE_CALL").ok().and_then(|v| v.parse().ok()).unwrap_or(80usize);
-    if CALLS.fetch_add(1, Ordering::Relaxed) != want {
+    let ids_file = std::env::var("WM_DUMP_MOE_IDS").ok();
+    let dir = std::env::var("WM_DUMP_MOE").ok();
+    if ids_file.is_none() && dir.is_none() {
         return Ok(());
     }
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    if let Some(f) = ids_file {
+        use std::io::Write;
+        cu::synchronize().map_err(e)?;
+        let ids = sc.ids.to_vec().map_err(e)?;
+        let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&f).map_err(|x| format!("{f}: {x}"))?;
+        let mut rec = Vec::with_capacity(8 + t * 32);
+        rec.extend_from_slice(&(call as u32).to_le_bytes());
+        rec.extend_from_slice(&(t as u32).to_le_bytes());
+        for v in &ids[..t * 8] {
+            rec.extend_from_slice(&v.to_le_bytes());
+        }
+        out.write_all(&rec).map_err(|x| format!("{f}: {x}"))?;
+    }
+    let Some(dir) = dir else { return Ok(()) };
+    let list = std::env::var("WM_DUMP_MOE_CALL").unwrap_or_else(|_| "80".into());
+    let calls: Vec<usize> = list.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    if !calls.contains(&call) {
+        return Ok(());
+    }
+    let want = call;
+    let dir = if calls.len() > 1 { format!("{dir}/c{call}") } else { dir };
     cu::synchronize().map_err(e)?;
     let w = |name: &str, b: &[u8]| std::fs::write(format!("{dir}/{name}"), b).map_err(|x| format!("{dir}/{name}: {x}"));
     fn bytes<T: Copy>(v: &[T]) -> &[u8] {

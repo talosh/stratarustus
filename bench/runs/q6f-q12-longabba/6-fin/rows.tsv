@@ -1,0 +1,2 @@
+tag	arm	rep	needle	n	cap	prefill_s	prefill_tps	new	decode_s	decode_tps	windows	rows	accepted	proposed	drafter_s	load_s	free_load0	free_load1	free_gen0	free_gen1	peak_used0	peak_used1	maxrss_mib	promoted	ids_head
+src-128k-mtp-r1	mtp	1	ok	131072	262144	137.73	951.7	2500	34.542	72.4	1421	3589	1078	2168	3.180	32.9	1742	1798	60	92	16207	16175	50796	131071	220,17,24,22,22,17

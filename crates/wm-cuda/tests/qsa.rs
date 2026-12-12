@@ -28,6 +28,8 @@ fn qsa_matches_reference() {
         return;
     };
     set_device(dev).unwrap();
+    // V10: the kernels' key-storage flag (the engine sets it at load); without it they write f32 keys into the f16 buffer
+    qsa_comp_init().unwrap();
     let n: usize = std::env::var("WM_QSA_N").ok().and_then(|s| s.parse().ok()).unwrap_or(2400);
     let (nh, nkv, d) = (16usize, 2usize, 2048usize);
     let mut seed = 11u64;
@@ -105,7 +107,9 @@ fn qsa_matches_reference() {
                         let gs: std::collections::BTreeSet<usize> = gsel.iter().map(|&t| t / 4).collect();
                         for g in ws.symmetric_difference(&gs) {
                             if *g < s.len() {
-                                assert!((s[*g] - thr).abs() <= 1e-5 * thr.abs(), "pos {p}: group {g} score {} vs threshold {thr}", s[*g]);
+                                // V10: f16 keys round each score by about 2^-11 of the row scale (ties at a zero threshold included)
+                                let tie = if qsa_comp16() { 2e-3 * sorted[0].abs().max(thr.abs()) } else { 1e-5 * thr.abs() };
+                                assert!((s[*g] - thr).abs() <= tie, "pos {p}: group {g} score {} vs threshold {thr}", s[*g]);
                             }
                         }
                         sel_diff += 1;
@@ -119,7 +123,8 @@ fn qsa_matches_reference() {
                 rows_sparse += 1;
             }
             worst = worst.max(rel);
-            assert!(rel < 1e-4, "pos {p}: attention rel L2 {rel}");
+            // C3: f16 KV storage is the default; WM_KV=f32 is exact to 1e-4
+            assert!(rel < if kv16() != 0 { 1e-3 } else { 1e-4 }, "pos {p}: attention rel L2 {rel}");
         }
         if keep < t {
             kv.truncate(pos + keep);

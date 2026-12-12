@@ -1,7 +1,7 @@
 binary: fc57462a9f9b325de617ccdacce369250fb1dd9cb91e4ae38d5a244f2c7f2dbc  target/q6f-n/release/strata-wm
 K: 256
-configs: prod exact kv32 qsa32 act32
-### src-8k (8192 tokens)
+configs: prod exact kv32 qsa32 act32 a32kv16 a32qs16 x2 x3
+### src-8k (8192 tokens) [configs: prod exact kv32 qsa32 act32 a32kv16 a32qs16 x2 x3]
 -- ref exact vs prod
 reference src-8k/exact: 256 positions
 src-8k/prod: n=256 KL mean 1.310e-02 p50 2.326e-04 max 3.927e-01; top-1 96.48%  top-5 overlap 90.78%
@@ -23,7 +23,19 @@ src-8k/prod: n=256 KL mean 8.473e-03 p50 1.196e-04 max 3.863e-01; top-1 96.88%  
 -- ref act32 vs prod
 reference src-8k/act32: 256 positions
 src-8k/prod: n=256 KL mean 1.185e-02 p50 1.754e-04 max 4.513e-01; top-1 97.66%  top-5 overlap 90.78%
-### src-32k (32768 tokens)
+-- ref exact vs a32kv16
+reference src-8k/exact: 256 positions
+src-8k/a32kv16: n=256 KL mean 3.758e-03 p50 6.074e-05 max 1.542e-01; top-1 98.44%  top-5 overlap 95.08%
+-- ref exact vs a32qs16
+reference src-8k/exact: 256 positions
+src-8k/a32qs16: n=256 KL mean 2.281e-03 p50 4.920e-05 max 7.345e-02; top-1 99.22%  top-5 overlap 94.84%
+-- ref exact vs x2
+reference src-8k/exact: 256 positions
+src-8k/x2: n=256 KL mean 5.335e-03 p50 1.276e-04 max 1.659e-01; top-1 98.05%  top-5 overlap 93.36%
+-- ref exact vs x3
+reference src-8k/exact: 256 positions
+src-8k/x3: n=256 KL mean 2.937e-03 p50 5.939e-05 max 6.849e-02; top-1 98.83%  top-5 overlap 94.06%
+### src-32k (32768 tokens) [configs: prod exact kv32 qsa32 act32 a32kv16 a32qs16 x2 x3]
 -- ref exact vs prod
 reference src-32k/exact: 256 positions
 src-32k/prod: n=256 KL mean 2.218e-02 p50 1.045e-02 max 6.438e-01; top-1 92.58%  top-5 overlap 91.09%
@@ -45,7 +57,19 @@ src-32k/prod: n=256 KL mean 1.440e-02 p50 9.069e-03 max 1.448e-01; top-1 91.80% 
 -- ref act32 vs prod
 reference src-32k/act32: 256 positions
 src-32k/prod: n=256 KL mean 1.989e-02 p50 1.016e-02 max 3.967e-01; top-1 93.36%  top-5 overlap 91.56%
-### src-64k (65536 tokens)
+-- ref exact vs a32kv16
+reference src-32k/exact: 256 positions
+src-32k/a32kv16: n=256 KL mean 5.563e-03 p50 2.197e-03 max 1.278e-01; top-1 96.48%  top-5 overlap 95.63%
+-- ref exact vs a32qs16
+reference src-32k/exact: 256 positions
+src-32k/a32qs16: n=256 KL mean 6.095e-03 p50 2.567e-03 max 1.630e-01; top-1 96.09%  top-5 overlap 95.86%
+-- ref exact vs x2
+reference src-32k/exact: 256 positions
+src-32k/x2: n=256 KL mean 7.626e-03 p50 3.769e-03 max 1.180e-01; top-1 96.09%  top-5 overlap 94.53%
+-- ref exact vs x3
+reference src-32k/exact: 256 positions
+src-32k/x3: n=256 KL mean 6.415e-03 p50 2.287e-03 max 1.680e-01; top-1 94.53%  top-5 overlap 95.47%
+### src-64k (65536 tokens) [configs: prod exact kv32 qsa32 act32 a32kv16 a32qs16 x2 x3]
 -- ref exact vs prod
 reference src-64k/exact: 256 positions
 src-64k/prod: n=256 KL mean 3.519e-02 p50 6.171e-04 max 1.680e+00; top-1 99.22%  top-5 overlap 79.06%
@@ -67,7 +91,19 @@ src-64k/prod: n=256 KL mean 3.729e-03 p50 4.802e-06 max 1.893e-01; top-1 99.22% 
 -- ref act32 vs prod
 reference src-64k/act32: 256 positions
 src-64k/prod: n=256 KL mean 3.946e-02 p50 6.198e-04 max 1.625e+00; top-1 98.44%  top-5 overlap 78.75%
-### src-96k (98304 tokens)
+-- ref exact vs a32kv16
+reference src-64k/exact: 256 positions
+src-64k/a32kv16: n=256 KL mean 2.451e-03 p50 1.071e-05 max 1.710e-01; top-1 99.22%  top-5 overlap 94.30%
+-- ref exact vs a32qs16
+reference src-64k/exact: 256 positions
+src-64k/a32qs16: n=256 KL mean 2.120e-03 p50 8.512e-06 max 1.369e-01; top-1 98.83%  top-5 overlap 94.77%
+-- ref exact vs x2
+reference src-64k/exact: 256 positions
+src-64k/x2: n=256 KL mean 2.291e-03 p50 1.299e-05 max 1.267e-01; top-1 99.61%  top-5 overlap 94.45%
+-- ref exact vs x3
+reference src-64k/exact: 256 positions
+src-64k/x3: n=256 KL mean 2.987e-03 p50 1.022e-05 max 3.272e-01; top-1 98.83%  top-5 overlap 94.84%
+### src-96k (98304 tokens) [configs: prod exact kv32 qsa32 act32 a32kv16 a32qs16 x2 x3]
 -- ref exact vs prod
 reference src-96k/exact: 256 positions
 src-96k/prod: n=256 KL mean 6.514e-02 p50 1.998e-03 max 1.626e+00; top-1 93.75%  top-5 overlap 77.89%
@@ -89,7 +125,19 @@ src-96k/prod: n=256 KL mean 9.964e-03 p50 2.847e-05 max 4.965e-01; top-1 97.66% 
 -- ref act32 vs prod
 reference src-96k/act32: 256 positions
 src-96k/prod: n=256 KL mean 6.262e-02 p50 2.477e-03 max 1.750e+00; top-1 93.75%  top-5 overlap 77.58%
-### src-128k (131072 tokens)
+-- ref exact vs a32kv16
+reference src-96k/exact: 256 positions
+src-96k/a32kv16: n=256 KL mean 6.343e-03 p50 2.906e-05 max 4.031e-01; top-1 98.05%  top-5 overlap 95.47%
+-- ref exact vs a32qs16
+reference src-96k/exact: 256 positions
+src-96k/a32qs16: n=256 KL mean 1.199e-02 p50 3.873e-05 max 7.007e-01; top-1 98.44%  top-5 overlap 94.30%
+-- ref exact vs x2
+reference src-96k/exact: 256 positions
+src-96k/x2: n=256 KL mean 1.080e-02 p50 3.189e-05 max 9.941e-01; top-1 97.66%  top-5 overlap 93.59%
+-- ref exact vs x3
+reference src-96k/exact: 256 positions
+src-96k/x3: n=256 KL mean 9.597e-03 p50 2.980e-05 max 7.643e-01; top-1 98.05%  top-5 overlap 94.92%
+### src-128k (131072 tokens) [configs: prod exact kv32 qsa32 act32 a32kv16 a32qs16 x2 x3]
 -- ref exact vs prod
 reference src-128k/exact: 256 positions
 src-128k/prod: n=256 KL mean 9.906e-02 p50 3.300e-03 max 2.896e+00; top-1 95.70%  top-5 overlap 80.16%
@@ -111,3 +159,15 @@ src-128k/prod: n=256 KL mean 5.232e-03 p50 2.666e-05 max 1.013e-01; top-1 98.44%
 -- ref act32 vs prod
 reference src-128k/act32: 256 positions
 src-128k/prod: n=256 KL mean 9.738e-02 p50 3.070e-03 max 2.766e+00; top-1 94.92%  top-5 overlap 79.69%
+-- ref exact vs a32kv16
+reference src-128k/exact: 256 positions
+src-128k/a32kv16: n=256 KL mean 3.055e-03 p50 3.107e-05 max 1.206e-01; top-1 98.44%  top-5 overlap 96.80%
+-- ref exact vs a32qs16
+reference src-128k/exact: 256 positions
+src-128k/a32qs16: n=256 KL mean 3.170e-03 p50 5.558e-05 max 1.053e-01; top-1 98.83%  top-5 overlap 94.84%
+-- ref exact vs x2
+reference src-128k/exact: 256 positions
+src-128k/x2: n=256 KL mean 7.379e-03 p50 5.855e-05 max 4.497e-01; top-1 98.83%  top-5 overlap 95.86%
+-- ref exact vs x3
+reference src-128k/exact: 256 positions
+src-128k/x3: n=256 KL mean 2.895e-03 p50 4.790e-05 max 7.996e-02; top-1 98.05%  top-5 overlap 95.39%

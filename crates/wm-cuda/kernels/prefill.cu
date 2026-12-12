@@ -133,6 +133,89 @@ __global__ void __launch_bounds__(256, MINB) mmq_q8p_k(const uint8_t* __restrict
         }
 }
 
+// Q6R-5 (WM_MMQ_R8, default on): the same GEMM with 8 weight rows per thread streamed through the block's activations
+// held in registers (4 tokens x 32 bytes), 128 rows x 64 tokens per CTA, token tiles fastest in the grid. Per 32-block
+// 8 + 16 LDS.128 for 256 DP4A (production 8 + 8 for 128); the 2-row weight reads of a warp cost a broadcast
+// (bench/kern/hwpeak2.cu). Each output is the same float sequence as mmq_q8p_k (bitwise, bench/kern/mmq_bench.cu).
+__global__ void __launch_bounds__(256, 2) mmq_r8_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                                  float* __restrict__ y, int rows, int k, int t) {
+    constexpr int SP = KS / 4 + 4, MR = 128, RI = 8;
+    __shared__ __align__(16) int ws[MR][SP];
+    __shared__ __align__(16) int xs[NBT][SP];
+    __shared__ float wds[2][MR], xds[2][NBT];  // transposed scales: conflict-free reads
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int r0 = blockIdx.y * MR, t0 = blockIdx.x * NBT;
+    const int nb = k / 32;
+    const __half* wd = (const __half*) (w + (size_t) rows * k);
+    float acc[RI][4] = {};
+    const int lr = tid >> 2, lc = tid & 3;
+    int4 pv[2], px;
+    float pwd[2], pxd = 0.f;
+    auto fetch = [&](int kk) {
+        px = make_int4(0, 0, 0, 0);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int r = r0 + lr + 64 * h;
+            pv[h] = r < rows ? __ldg((const int4*) (w + (size_t) r * k + kk) + lc) : make_int4(0, 0, 0, 0);
+        }
+        if (t0 + lr < t) px = __ldg((const int4*) (xq + (size_t) (t0 + lr) * k + kk) + lc);
+        if (tid < 128) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int r = r0 + (tid >> 1) + 64 * h;
+                pwd[h] = r < rows ? __half2float(wd[(size_t) r * nb + kk / 32 + (tid & 1)]) : 0.f;
+            }
+        } else {
+            const int ii = tid - 128, r = ii >> 1, b = ii & 1;
+            pxd = t0 + r < t ? xd[(size_t) (t0 + r) * nb + kk / 32 + b] : 0.f;
+        }
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < k; k0 += KS) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) *(int4*) &ws[lr + 64 * h][4 * lc] = pv[h];
+        *(int4*) &xs[lr][4 * lc] = px;
+        if (tid < 128) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) wds[tid & 1][(tid >> 1) + 64 * h] = pwd[h];
+        } else {
+            xds[tid & 1][(tid - 128) >> 1] = pxd;
+        }
+        __syncthreads();
+        if (k0 + KS < k) fetch(k0 + KS);
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            int4 xa[4], xb[4];
+            float dx[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                xa[j] = *(const int4*) &xs[tx + 16 * j][8 * b];
+                xb[j] = *(const int4*) &xs[tx + 16 * j][8 * b + 4];
+                dx[j] = xds[b][tx + 16 * j];
+            }
+#pragma unroll
+            for (int i = 0; i < RI; ++i) {
+                const int4 wa = *(const int4*) &ws[ty + 16 * i][8 * b], wb = *(const int4*) &ws[ty + 16 * i][8 * b + 4];
+                const float wdv = wds[b][ty + 16 * i];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    int s = __dp4a(wa.w, xa[j].w, __dp4a(wa.z, xa[j].z, __dp4a(wa.y, xa[j].y, __dp4a(wa.x, xa[j].x, 0))));
+                    s = __dp4a(wb.w, xb[j].w, __dp4a(wb.z, xb[j].z, __dp4a(wb.y, xb[j].y, __dp4a(wb.x, xb[j].x, s))));
+                    acc[i][j] += wdv * dx[j] * i2f(s);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < RI; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = r0 + ty + 16 * i, tt = t0 + tx + 16 * j;
+            if (r < rows && tt < t) y[(size_t) tt * rows + r] = acc[i][j];
+        }
+}
+
 // ---- MoE grouping. One CTA of 256 threads = experts; pairs <= 8192.
 __global__ void __launch_bounds__(256) moe_sort_k(const int* __restrict__ ids, int np, int* __restrict__ offs, int* __restrict__ perm) {
     extern __shared__ int sids[];
@@ -596,8 +679,12 @@ __global__ void __launch_bounds__(256) moe_dp4a_k(const uint8_t* __restrict__ w1
                 v1 = __ldg((const int*) (xq1 + (size_t) r * k + kb * QKK) + w);
                 v2 = __ldg((const int*) (xq2 + (size_t) r * k + kb * QKK) + w);
             }
-            x1s[j][w] = v1;
-            x2s[j][w] = v2;
+            // Q6R-2: transposed tile, the four q-groups of one sub-block r contiguous (word 32h + 8r + 4lq + e at
+            // 16r + 8h + 4lq + e). The production layout put groups h = 0 and h = 1 32 words apart, on the same banks:
+            // every LDS.128 below was a 2-way bank conflict (11.0 vs 4.8 SM cycles, bench/kern/hwpeak2.cu)
+            const int sw = ((w & 24) << 1) | ((w & 32) >> 2) | (w & 7);
+            x1s[j][sw] = v1;
+            x2s[j][sw] = v2;
         }
         if (tid < NT * 8) {
             const int j = tid >> 3, b = tid & 7, r = xr[j];
@@ -655,7 +742,7 @@ __global__ void __launch_bounds__(256) moe_dp4a_k(const uint8_t* __restrict__ w1
             if (j >= n) break;
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                const int xo = 32 * h + 8 * r + (l0 >> 2);
+                const int xo = 16 * r + 8 * h + (l0 >> 2);  // Q6R-2 transposed tile (see the staging loop)
                 const int4 x1 = *(const int4*) &x1s[j][xo], x2 = *(const int4*) &x2s[j][xo];
                 const float s1 = d1s[j][4 * h + r], s2 = d2s[j][4 * h + r];
 #pragma unroll
@@ -691,11 +778,247 @@ __global__ void __launch_bounds__(256) moe_dp4a_k(const uint8_t* __restrict__ w1
         }
     }
 }
+
+// ---- Q6R-3/Q6R-4 (WM_MOE_R, default on): register-pipelined variants of the FUSED Q6_K path above, bitwise equal to
+// it (each output is the same float sequence; checked in bench/kern/moe_bench.cu MOE_R=1 on real layer-20 weights).
+// Shared pieces: the transposed activation tile (Q6R-2); one LDG.128 each for ql (A, B) and qh (H) and one LDG.64 for
+// the scales; the decode 4 (q - 32) = ((q ^ 32) << 2) as int8 (bits 6, 7 of q ^ 32 are zero, so no carry between
+// bytes) with the 4 taken back exactly from the scale (power of two: float(4 ii) = 4 float(ii), (ws / 4) s2 exact).
+struct Q6Raw {
+    int4 A, B, H;
+    uint2 S;
+    unsigned short D;
+};
+__device__ __forceinline__ void q6r_fetch(Q6Raw& R, const uint8_t* base, size_t gi, int h, int l0) {
+    const uint8_t* blk = q6s_blk(base, gi);
+    R.A = __ldg((const int4*) (blk + 64 * h + l0));
+    R.B = __ldg((const int4*) (blk + 64 * h + 32 + l0));
+    R.H = __ldg((const int4*) (blk + 128 + 32 * h + l0));
+    R.S = __ldg((const uint2*) (blk + 192 + 8 * h));
+    R.D = __ldg((const unsigned short*) (base + (gi >> 3) * GB8 + 1664) + (gi & 7));
+}
+__device__ __forceinline__ void q6r_decode(const Q6Raw& R, int l0, int (&W)[4][4], float (&ws)[4]) {
+    const float d = __half2float(__ushort_as_half(R.D));
+    const int lq = l0 >> 4;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) ws[r] = d * (float) (int8_t) ((r < 2 ? R.S.x : R.S.y) >> (8 * (lq + 2 * (r & 1)))) * 0.25f;
+    const uint32_t Av[4] = {(uint32_t) R.A.x, (uint32_t) R.A.y, (uint32_t) R.A.z, (uint32_t) R.A.w};
+    const uint32_t Bv[4] = {(uint32_t) R.B.x, (uint32_t) R.B.y, (uint32_t) R.B.z, (uint32_t) R.B.w};
+    const uint32_t Hv[4] = {(uint32_t) R.H.x, (uint32_t) R.H.y, (uint32_t) R.H.z, (uint32_t) R.H.w};
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const uint32_t A = Av[c], B = Bv[c], H = Hv[c];
+        W[0][c] = (int) ((((A & 0x0F0F0F0Fu) | ((H << 4) & 0x30303030u)) ^ 0x20202020u) << 2);
+        W[1][c] = (int) ((((B & 0x0F0F0F0Fu) | ((H << 2) & 0x30303030u)) ^ 0x20202020u) << 2);
+        W[2][c] = (int) (((((A >> 4) & 0x0F0F0F0Fu) | (H & 0x30303030u)) ^ 0x20202020u) << 2);
+        W[3][c] = (int) (((((B >> 4) & 0x0F0F0F0Fu) | ((H >> 2) & 0x30303030u)) ^ 0x20202020u) << 2);
+    }
+}
+__device__ __forceinline__ int q6r_st(int w) { return ((w & 24) << 1) | ((w & 32) >> 2) | (w & 7); }  // tile store
+// activation words of NT pairs for one K block into registers (word i = tid + 256 u of the tile), prefetched
+template <int NT, bool GATE> struct XPre {
+    static constexpr int NI = NT * 64 / 256;
+    int v1[NI], v2[NI];
+    float d = 0.f;
+    __device__ __forceinline__ void fetch(const int* xr, const int8_t* xq1, const int8_t* xq2, const float* xd2, int k, int kb, int tid) {
+#pragma unroll
+        for (int u = 0; u < NI; ++u) {
+            const int i = tid + 256 * u, j = i >> 6, w = i & 63, r = xr[j];
+            v1[u] = r >= 0 ? __ldg((const int*) (xq1 + (size_t) r * k + kb * QKK) + w) : 0;
+            v2[u] = r >= 0 ? __ldg((const int*) (xq2 + (size_t) r * k + kb * QKK) + w) : 0;
+        }
+        if (tid < NT * 8) {
+            const int r = xr[tid >> 3];
+            d = r >= 0 ? xd2[(size_t) r * (k / 32) + kb * 8 + (tid & 7)] : 0.f;
+        }
+    }
+    __device__ __forceinline__ void store(int (*x1s)[64], int (*x2s)[64], float (*d2s)[8], int tid) const {
+#pragma unroll
+        for (int u = 0; u < NI; ++u) {
+            const int i = tid + 256 * u;
+            x1s[i >> 6][q6r_st(i & 63)] = v1[u];
+            x2s[i >> 6][q6r_st(i & 63)] = v2[u];
+        }
+        if (tid < NT * 8) d2s[tid >> 3][tid & 7] = d;
+    }
+};
+// one K block of products for the thread's two weight rows and n <= NT pairs (the production FUSED combine)
+template <int NT>
+__device__ __forceinline__ void q6r_block(const int (*x1s)[64], const int (*x2s)[64], const float (*d2s)[8], const int (&W)[2][4][4],
+                                          const float (&ws)[2][4], int n, int h, int l0, float (&acc)[2][NT]) {
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        if (j >= n) break;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int xo = 16 * r + 8 * h + (l0 >> 2);
+            const int4 x1 = *(const int4*) &x1s[j][xo], x2 = *(const int4*) &x2s[j][xo];
+            const float s2 = d2s[j][4 * h + r];
+#pragma unroll
+            for (int a = 0; a < 2; ++a) {
+                const int i1 = __dp4a(W[a][r][3], x1.w, __dp4a(W[a][r][2], x1.z, __dp4a(W[a][r][1], x1.y, __dp4a(W[a][r][0], x1.x, 0))));
+                const int ii = __dp4a(W[a][r][3], x2.w, __dp4a(W[a][r][2], x2.z, __dp4a(W[a][r][1], x2.y, __dp4a(W[a][r][0], x2.x, i1 << 8))));
+                acc[a][j] = fmaf(ws[a][r] * s2, (float) ii, acc[a][j]);
+            }
+        }
+    }
+}
+// Q6R-3: tiles of NT pairs (8: the prefetch registers fit 2 CTAs/SM without spills), the next K block's weight and
+// activation words loaded while the current one is computed. gate_up, and down when ff > 256 per card.
+template <bool GATE, int NT>
+__global__ void __launch_bounds__(256, 2) moe_q6pf_k(const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2, const int* __restrict__ offs,
+                                                     const int* __restrict__ perm, const int2* __restrict__ tiles, const int* __restrict__ ntiles,
+                                                     const int8_t* __restrict__ xq1, const int8_t* __restrict__ xq2, const float* __restrict__ xd2,
+                                                     float* __restrict__ out, int m, int k) {
+    if ((int) blockIdx.y >= *ntiles) return;
+    const int2 tl = tiles[blockIdx.y];
+    const int e = tl.x, base = tl.y, n = min(NT, offs[e + 1] - base);
+    __shared__ __align__(16) int x1s[NT][64], x2s[NT][64];
+    __shared__ __align__(16) float d2s[NT][8];
+    __shared__ int xr[NT], pr[NT];
+    const int tid = threadIdx.x, slot = tid >> 2, q = tid & 3, h = q >> 1, l0 = (q & 1) * 16;
+    if (tid < NT) {
+        const int p = tid < n ? perm[base + tid] : -1;
+        pr[tid] = p;
+        xr[tid] = p < 0 ? -1 : (GATE ? p >> 3 : p);
+    }
+    const int nb = k / QKK;
+    const int row0 = blockIdx.x * (GATE ? 64 : 128) + slot;
+    const uint8_t* wb[2];
+    size_t gw[2];
+    bool ok[2];
+    if constexpr (GATE) {
+        wb[0] = w1, wb[1] = w2;
+        gw[0] = gw[1] = ((size_t) e * m + row0) * nb;
+        ok[0] = ok[1] = row0 < m;
+    } else {
+        wb[0] = wb[1] = w1;
+        gw[0] = ((size_t) e * m + row0) * nb;
+        gw[1] = ((size_t) e * m + row0 + 64) * nb;
+        ok[0] = row0 < m;
+        ok[1] = row0 + 64 < m;
+    }
+    Q6Raw R[2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a) {
+        R[a].A = R[a].B = R[a].H = make_int4(0, 0, 0, 0), R[a].S = make_uint2(0, 0), R[a].D = 0;
+        if (ok[a]) q6r_fetch(R[a], wb[a], gw[a], h, l0);
+    }
+    __syncthreads();  // xr
+    XPre<NT, GATE> X;
+    X.fetch(xr, xq1, xq2, xd2, k, 0, tid);
+    float acc[2][NT];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int j = 0; j < NT; ++j) acc[a][j] = 0.f;
+    for (int kb = 0; kb < nb; ++kb) {
+        __syncthreads();
+        X.store(x1s, x2s, d2s, tid);
+        int W[2][4][4];
+        float ws[2][4];
+#pragma unroll
+        for (int a = 0; a < 2; ++a) q6r_decode(R[a], l0, W[a], ws[a]);
+        if (kb + 1 < nb) {
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+                if (ok[a]) q6r_fetch(R[a], wb[a], gw[a] + kb + 1, h, l0);
+            X.fetch(xr, xq1, xq2, xd2, k, kb + 1, tid);
+        }
+        __syncthreads();
+        q6r_block<NT>(x1s, x2s, d2s, W, ws, n, h, l0, acc);
+    }
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        float v[2];
+#pragma unroll
+        for (int a = 0; a < 2; ++a) {
+            v[a] = acc[a][j];
+            v[a] += __shfl_xor_sync(0xffffffffu, v[a], 1);
+            v[a] += __shfl_xor_sync(0xffffffffu, v[a], 2);
+        }
+        if (q == 0 && j < n) {
+            if constexpr (GATE) {
+                if (ok[0]) out[(size_t) pr[j] * m + row0] = silu(v[0]) * v[1];
+            } else {
+                if (ok[0]) out[(size_t) pr[j] * m + row0] = v[0];
+                if (ok[1]) out[(size_t) pr[j] * m + row0 + 64] = v[1];
+            }
+        }
+    }
+}
+// Q6R-4: expert-major down for one Q6_K block per row (ff = 256 per card): a CTA takes a super-tile (up to Q6R_S pairs
+// of one expert) for 128 rows, decodes its weights once and runs the pairs in chunks of NT, the next chunk's
+// activations prefetched into registers.
+constexpr int Q6R_S = 128;
+template <int NT>
+__global__ void __launch_bounds__(256, 2) moe_q6em_k(const uint8_t* __restrict__ w1, const int* __restrict__ offs, const int* __restrict__ perm,
+                                                     const int2* __restrict__ stl, const int* __restrict__ nst, const int8_t* __restrict__ xq1,
+                                                     const int8_t* __restrict__ xq2, const float* __restrict__ xd2, float* __restrict__ out, int m, int k) {
+    if ((int) blockIdx.y >= *nst) return;
+    const int2 tl = stl[blockIdx.y];
+    const int e = tl.x, p0 = tl.y, p1 = min(tl.y + Q6R_S, offs[e + 1]);
+    __shared__ __align__(16) int x1s[NT][64], x2s[NT][64];
+    __shared__ __align__(16) float d2s[NT][8];
+    __shared__ int xr[2][NT];
+    const int tid = threadIdx.x, slot = tid >> 2, q = tid & 3, h = q >> 1, l0 = (q & 1) * 16;
+    const int row0 = blockIdx.x * 128 + slot;
+    const bool ok[2] = {row0 < m, row0 + 64 < m};
+    int W[2][4][4];
+    float ws[2][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a) {
+        Q6Raw R;
+        R.A = R.B = R.H = make_int4(0, 0, 0, 0), R.S = make_uint2(0, 0), R.D = 0;
+        if (ok[a]) q6r_fetch(R, w1, (size_t) e * m + row0 + 64 * a, h, l0);
+        q6r_decode(R, l0, W[a], ws[a]);
+    }
+    if (tid < NT) xr[0][tid] = p0 + tid < p1 ? perm[p0 + tid] : -1;
+    __syncthreads();
+    XPre<NT, false> X;
+    X.fetch(xr[0], xq1, xq2, xd2, k, 0, tid);
+    int buf = 0;
+    for (int base = p0; base < p1; base += NT, buf ^= 1) {
+        const int n = min(NT, p1 - base);
+        __syncthreads();  // the previous chunk's tile and pair list are no longer read
+        X.store(x1s, x2s, d2s, tid);
+        if (tid < NT) xr[buf ^ 1][tid] = base + NT + tid < p1 ? perm[base + NT + tid] : -1;
+        __syncthreads();
+        if (base + NT < p1) X.fetch(xr[buf ^ 1], xq1, xq2, xd2, k, 0, tid);
+        // one pair at a time: two accumulators live (one K block, so each pair's sum is complete here)
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            if (j >= n) break;
+            float acc[2] = {0.f, 0.f};
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int xo = 16 * r + 8 * h + (l0 >> 2);
+                const int4 x1 = *(const int4*) &x1s[j][xo], x2 = *(const int4*) &x2s[j][xo];
+                const float s2 = d2s[j][4 * h + r];
+#pragma unroll
+                for (int a = 0; a < 2; ++a) {
+                    const int i1 = __dp4a(W[a][r][3], x1.w, __dp4a(W[a][r][2], x1.z, __dp4a(W[a][r][1], x1.y, __dp4a(W[a][r][0], x1.x, 0))));
+                    const int ii = __dp4a(W[a][r][3], x2.w, __dp4a(W[a][r][2], x2.z, __dp4a(W[a][r][1], x2.y, __dp4a(W[a][r][0], x2.x, i1 << 8))));
+                    acc[a] = fmaf(ws[a][r] * s2, (float) ii, acc[a]);
+                }
+            }
+#pragma unroll
+            for (int a = 0; a < 2; ++a) {
+                float v = acc[a];
+                v += __shfl_xor_sync(0xffffffffu, v, 1);
+                v += __shfl_xor_sync(0xffffffffu, v, 2);
+                if (q == 0 && ok[a]) out[(size_t) xr[buf][j] * m + row0 + 64 * a] = v;
+            }
+        }
+    }
+}
 struct DpScratch {
     int8_t *q1 = nullptr, *q2 = nullptr;
     float *d1 = nullptr, *d2 = nullptr;
     int2* tiles = nullptr;
     int* nt = nullptr;
+    int2* stiles = nullptr;  // Q6R-4 down super-tiles
+    int* nst = nullptr;
     size_t cap = 0, tcap = 0;
 };
 static DpScratch g_dp[8];
@@ -709,11 +1032,22 @@ static int dp_grow(size_t elems, size_t ntiles) {
         s.cap = elems;
     }
     if (ntiles > s.tcap) {
-        cudaFree(s.tiles); cudaFree(s.nt);
-        if (cudaMalloc(&s.tiles, ntiles * sizeof(int2)) || cudaMalloc(&s.nt, sizeof(int))) return 2;
+        cudaFree(s.tiles); cudaFree(s.nt); cudaFree(s.stiles); cudaFree(s.nst);
+        if (cudaMalloc(&s.tiles, ntiles * sizeof(int2)) || cudaMalloc(&s.nt, sizeof(int)) || cudaMalloc(&s.stiles, ntiles * sizeof(int2)) ||
+            cudaMalloc(&s.nst, sizeof(int)))
+            return 2;
         s.tcap = ntiles;
     }
     return 0;
+}
+// Q6R-3/4: the register-pipelined FUSED Q6_K expert kernels (WM_MOE_R=0: the tiled kernels above). Bitwise equal.
+static int moe_r_on() {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("WM_MOE_R");
+        on = !(v && v[0] == '0');
+    }
+    return on;
 }
 static int moe_fused2() {
     static int on = -1;
@@ -741,8 +1075,15 @@ int wm_mmq_q8p(const uint8_t* w, const int8_t* xq, const float* xd, float* y, in
         const char* e = getenv("WM_MMQ128");  // E098: 128-row tile measured slower (0.85 vs 0.63 ms); opt-in
         m128 = e && e[0] == '1';
     }
+    static int r8 = -1;
+    if (r8 < 0) {
+        const char* e = getenv("WM_MMQ_R8");  // Q6R-5: 8 rows per thread (bitwise); 0 = the 4 x 4 tile
+        r8 = !(e && e[0] == '0');
+    }
     if (m128 && rows >= 1024)
         mmq_q8p_k<false, 128><<<dim3((rows + 127) / 128, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
+    else if (r8)
+        mmq_r8_k<<<dim3((t + NBT - 1) / NBT, (rows + 127) / 128), 256, 0, (cudaStream_t) s>>>(w, xq, xd, y, rows, k, t);
     else
         mmq_q8p_k<false><<<dim3((rows + MB - 1) / MB, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
     return (int) cudaGetLastError();
@@ -846,7 +1187,8 @@ int wm_moe_dp4a_on() { return moe_dp4a_mode(); }
 int wm_moe_gate_up_dp(const void* gate, const void* up, const int* offs, const int* perm, const float* x, float* a, int ff, int dim, int t, void* s) {
     if (dim % QKK || ff % 64) return 1;
     cudaStream_t st = (cudaStream_t) s;
-    const int nt = t * 8 / 256 >= 12 ? 16 : 8;
+    const int fr = moe_fused2() && moe_r_on();
+    const int nt = fr ? 8 : t * 8 / 256 >= 12 ? 16 : 8;  // Q6R-3: tiles of 8 at every size (the down kernel's own tiles)
     const size_t mt = (size_t) t * 8 / nt + 256;
     if (dp_grow((size_t) t * 8 * ff > (size_t) t * dim ? (size_t) t * 8 * ff : (size_t) t * dim, mt)) return 2;
     int dev = 0;
@@ -857,7 +1199,9 @@ int wm_moe_gate_up_dp(const void* gate, const void* up, const int* offs, const i
     const int fu = moe_fused2();
     quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(x, n32, d.q1, d.q2, d.d1, d.d2, fu);
     const uint8_t *g8 = (const uint8_t*) gate, *u8 = (const uint8_t*) up;
-    if (nt == 8 && fu)
+    if (fr)
+        moe_q6pf_k<true, 8><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim);
+    else if (nt == 8 && fu)
         moe_dp4a_k<true, 8, false, true><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, a, ff, dim);
     else if (nt == 8)
         moe_dp4a_k<true, 8><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, a, ff, dim);
@@ -870,7 +1214,8 @@ int wm_moe_gate_up_dp(const void* gate, const void* up, const int* offs, const i
 int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const float* a, float* yp, int ff, int dim, int t, void* s) {
     if (ff % QKK || dim % 128) return 1;
     cudaStream_t st = (cudaStream_t) s;
-    const int nt = t * 8 / 256 >= 12 ? 16 : 8;
+    const int fr = moe_fused2() && moe_r_on();
+    const int nt = fr ? 8 : t * 8 / 256 >= 12 ? 16 : 8;
     const size_t mt = (size_t) t * 8 / nt + 256;
     if (dp_grow((size_t) t * 8 * ff > (size_t) t * dim ? (size_t) t * 8 * ff : (size_t) t * dim, mt)) return 2;
     int dev = 0;
@@ -881,7 +1226,17 @@ int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const flo
     const int fu = moe_fused2();
     quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(a, n32, d.q1, d.q2, d.d1, d.d2, fu);
     const uint8_t* d8 = (const uint8_t*) down;
-    if (nt == 8 && fu)
+    if (fr && ff == QKK) {
+        // Q6R-4: expert-major super-tiles; pairs per chunk as the tiled kernel chose them (16 from 12 per expert)
+        moe_tiles_k<<<1, 256, 0, st>>>(offs, Q6R_S, d.stiles, d.nst);
+        const size_t ms = (size_t) t * 8 / Q6R_S + 256;
+        if (t * 8 / 256 >= 12)
+            moe_q6em_k<16><<<dim3(dim / 128, ms), 256, 0, st>>>(d8, offs, perm, d.stiles, d.nst, d.q1, d.q2, d.d2, yp, dim, ff);
+        else
+            moe_q6em_k<8><<<dim3(dim / 128, ms), 256, 0, st>>>(d8, offs, perm, d.stiles, d.nst, d.q1, d.q2, d.d2, yp, dim, ff);
+    } else if (fr)
+        moe_q6pf_k<false, 8><<<dim3(dim / 128, mt), 256, 0, st>>>(d8, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, yp, dim, ff);
+    else if (nt == 8 && fu)
         moe_dp4a_k<false, 8, false, true><<<dim3(dim / 128, mt), 256, 0, st>>>(d8, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);
     else if (nt == 8)
         moe_dp4a_k<false, 8><<<dim3(dim / 128, mt), 256, 0, st>>>(d8, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);

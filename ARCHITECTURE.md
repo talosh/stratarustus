@@ -30,8 +30,11 @@ The engine runs Qwen4-35B-A3B Q6 (UD-Q6_K_XL) on two P5000s. It is written in Ru
 
 - **Chunks.** Chunks are up to 2048 rows (planned from free VRAM). Each chunk runs as two pipelined halves, so one half's exchange overlaps the other half's compute (E101).
 - **Kernels.**
-  - Dense projections: DP4A GEMMs over Q8 planes (`mmq_q8p`).
-  - Routed experts: grouped Q6_K × two-plane int8 DP4A (`moe_dp4a_k`, near-exact).
+  - Dense projections: DP4A GEMMs over Q8 planes. `mmq_r8_k` (8 weight rows per thread, Q6R-5) for plain projections; `mmq_q8p_k` for SwiGLU.
+  - Routed experts: grouped Q6_K × two-plane int8 DP4A (near-exact). The fused path uses a transposed activation tile (Q6R-2).
+    - gate_up: `moe_q6pf_k`, register-pipelined over K, 8-pair tiles (Q6R-3).
+    - down: `moe_q6em_k`, expert-major with ≤ 128 pairs per CTA (Q6R-4).
+    - `moe_dp4a_k` remains for the unfused and Q8 drafter paths.
   - GDN: a chunk recurrence.
   - Attention: dense up to 2K, sparse (QSA) past it, with an indexer over f16 compressed keys and top-k selection.
 - **Drafter.** The drafter's rows for the last 2052 prompt positions run as a batched pass (E096).
@@ -51,7 +54,7 @@ Decode is verify windows of up to 4 rows: the last token plus up to 3 drafts.
   - Up to 64K capacity it is resident. Past 64K the host copy is authoritative: pinned, device-mapped, in 16K segments.
   - Decode then reads through a per-card page pool: the first 2048 positions fixed, the rest by CLOCK.
 - **Promotion.** After each prompt, a paged state is promoted to resident buffers when it fits with a margin (C8): GDN banks + 64 MiB per card.
-  - The buffers are sized to occupancy + 16K positions (C10), or + 1K when only that fits, not to the context ceiling. A 256K ceiling therefore promotes at 128K like a 128K ceiling does.
+  - The buffers are sized to occupancy + 16K positions (C10), or the largest of + 8K / 4K / 2K / 1K that fits (Q2), not to the context ceiling. The QSA compressed indexer keys are sized and grown the same way (Q1). A 256K ceiling therefore promotes at 128K like a 128K ceiling does.
   - Resident KV grows in 4K steps at prefill entry and during decode, keeping 32 MiB free. When growth does not fit, the state demotes back to paged KV from the retained host copies (C10b). All three moves are exact copies.
   - The host copies are kept after promotion, so demotion only copies the rows written since.
 - **Weights.** Weights live in a VMM arena; scratch is released after each prompt. A guest, the embedder, returns its memory when the engine is short.

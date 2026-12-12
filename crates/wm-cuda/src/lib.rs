@@ -1297,6 +1297,13 @@ impl QsaCache {
     pub fn bytes(&self) -> usize {
         4 * (self.raw.len() + self.comp.len())
     }
+    /// Q6F-Q1: a compressed-key buffer for `rows` positions (the kernels index it by group, so it can be grown by
+    /// copying the prefix into a larger one).
+    pub fn comp_buffer(rows: usize) -> Result<DeviceBuffer<f32>> {
+        let _m = mem::scope(mem::Tag::QsaComp);
+        let words = rows.div_ceil(QSA_GROUP) * QSA_HD;
+        DeviceBuffer::new(if qsa_comp16() { words / 2 } else { words })
+    }
 }
 /// Per-card scratch of the selection and the sparse attention, for up to `rows` rows (shared by the layers).
 pub struct QsaScratch {

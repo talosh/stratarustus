@@ -4,6 +4,7 @@
 // build: nvcc -O3 -std=c++17 -arch=sm_61 -Xcompiler -mno-avx -o target/q6f/mmq_bench bench/kern/mmq_bench.cu
 // usage: mmq_bench [t=1024]
 #include "../../crates/wm-cuda/kernels/prefill.cu"
+#include "mmq_r.cuh"
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -24,7 +25,7 @@ __global__ void __launch_bounds__(256, MINB) mmq_cand(const uint8_t* __restrict_
     __shared__ __align__(16) int xs[NBT][SP];
     __shared__ float wds[MBT][2], uds[SWIGLU ? MBT : 1][2], xds[NBT][2];
     const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
-    const int r0 = blockIdx.x * MBT, t0 = blockIdx.y * NBT;
+    const int r0 = ((ABL & 32) ? blockIdx.y : blockIdx.x) * MBT, t0 = ((ABL & 32) ? blockIdx.x : blockIdx.y) * NBT;  // 32: token tiles fastest
     const int nb = k / 32;
     const __half* wd = (const __half*) (w + (size_t) rows * k);
     const __half* ud = SWIGLU ? (const __half*) (u + (size_t) rows * k) : nullptr;
@@ -251,6 +252,87 @@ __global__ void __launch_bounds__(256, MINB) mmq_v2(const uint8_t* __restrict__ 
         }
 }
 
+
+// Q6F-B3 candidate: x2 activations (two int8 planes, E107 fixed: plane-2 scale = plane-1 scale / 256) in the dense
+// GEMM: per block dot = 256 dot(w, q1) + dot(w, q2) in integers, acc += dw * (d1 / 256) * float(dot). Quality mode
+// (category 3), not bitwise to int8.
+template <int MINB>
+__global__ void __launch_bounds__(256, MINB) mmq_x2(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq1, const int8_t* __restrict__ xq2,
+                                                 const float* __restrict__ xd2, float* __restrict__ y, int rows, int k, int t) {
+    constexpr int SP = KS / 4 + 4;
+    __shared__ __align__(16) int ws[64][SP];
+    __shared__ __align__(16) int xs1[64][SP];
+    __shared__ __align__(16) int xs2[64][SP];
+    __shared__ float wds[64][2], xds[64][2];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int r0 = blockIdx.x * 64, t0 = blockIdx.y * 64;
+    const int nb = k / 32;
+    const __half* wd = (const __half*) (w + (size_t) rows * k);
+    float acc[4][4] = {};
+    const int lr = tid >> 2, lc = tid & 3;
+    int4 pv, px1, px2;
+    float pwd = 0.f, pxd = 0.f;
+    auto fetch = [&](int kk) {
+        pv = r0 + lr < rows ? __ldg((const int4*) (w + (size_t) (r0 + lr) * k + kk) + lc) : make_int4(0, 0, 0, 0);
+        px1 = px2 = make_int4(0, 0, 0, 0);
+        if (t0 + lr < t) {
+            px1 = __ldg((const int4*) (xq1 + (size_t) (t0 + lr) * k + kk) + lc);
+            px2 = __ldg((const int4*) (xq2 + (size_t) (t0 + lr) * k + kk) + lc);
+        }
+        if (tid < 128) {
+            const int r = tid >> 1, b = tid & 1;
+            pwd = r0 + r < rows ? __half2float(wd[(size_t) (r0 + r) * nb + kk / 32 + b]) : 0.f;
+        } else {
+            const int r = (tid - 128) >> 1, b = tid & 1;
+            pxd = t0 + r < t ? xd2[(size_t) (t0 + r) * nb + kk / 32 + b] : 0.f;
+        }
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < k; k0 += KS) {
+        *(int4*) &ws[lr][4 * lc] = pv;
+        *(int4*) &xs1[lr][4 * lc] = px1;
+        *(int4*) &xs2[lr][4 * lc] = px2;
+        if (tid < 128) wds[tid >> 1][tid & 1] = pwd;
+        else xds[(tid - 128) >> 1][tid & 1] = pxd;
+        __syncthreads();
+        if (k0 + KS < k) fetch(k0 + KS);
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            int s1[4][4] = {}, s2[4][4] = {};
+#pragma unroll
+            for (int q = 0; q < 8; q += 4) {
+                int4 xa[4], xb[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    xa[j] = *(const int4*) &xs1[tx + 16 * j][8 * b + q];
+                    xb[j] = *(const int4*) &xs2[tx + 16 * j][8 * b + q];
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int4 wv = *(const int4*) &ws[ty + 16 * i][8 * b + q];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        s1[i][j] = __dp4a(wv.w, xa[j].w, __dp4a(wv.z, xa[j].z, __dp4a(wv.y, xa[j].y, __dp4a(wv.x, xa[j].x, s1[i][j]))));
+                        s2[i][j] = __dp4a(wv.w, xb[j].w, __dp4a(wv.z, xb[j].z, __dp4a(wv.y, xb[j].y, __dp4a(wv.x, xb[j].x, s2[i][j]))));
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] += wds[ty + 16 * i][b] * xds[tx + 16 * j][b] * (float) (s1[i][j] * 256 + s2[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = r0 + ty + 16 * i, tt = t0 + tx + 16 * j;
+            if (r < rows && tt < t) y[(size_t) tt * rows + r] = acc[i][j];
+        }
+}
+
 struct Ops {
     int rows, k, t;
     uint8_t *w, *u;
@@ -272,7 +354,10 @@ static float time_ms(cudaEvent_t a, cudaEvent_t b, int reps, const std::function
 
 template <bool SW, int ABL, int MBT = 64, int MINB = (SW ? 2 : 1)>
 static void cand(const Ops& o) {
-    mmq_cand<SW, ABL, MBT, MINB><<<dim3((o.rows + MBT - 1) / MBT, (o.t + NBT - 1) / NBT), 256>>>(o.w, o.u, o.xq, o.xd, o.y, o.rows, o.k, o.t);
+    if (ABL & 32)
+        mmq_cand<SW, ABL, MBT, MINB><<<dim3((o.t + NBT - 1) / NBT, (o.rows + MBT - 1) / MBT), 256>>>(o.w, o.u, o.xq, o.xd, o.y, o.rows, o.k, o.t);
+    else
+        mmq_cand<SW, ABL, MBT, MINB><<<dim3((o.rows + MBT - 1) / MBT, (o.t + NBT - 1) / NBT), 256>>>(o.w, o.u, o.xq, o.xd, o.y, o.rows, o.k, o.t);
 }
 
 int main(int argc, char** argv) {
@@ -335,6 +420,12 @@ int main(int argc, char** argv) {
         V2("v2 KSB4 DB", 4, true, 2)
         V2("v2 KSB4 DB 1CTA", 4, true, 1)
         V2("v2 KSB2 DB 3CTA", 2, true, 3)
+        {
+            // x2: plane 2 = the same random bytes (timing only), scales d1 / 256
+            float m1 = time_ms(a, b, reps, [&] { mmq_x2<1><<<dim3((o.rows + 63) / 64, (o.t + 63) / 64), 256>>>(o.w, o.xq, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+            float m2 = time_ms(a, b, reps, [&] { mmq_x2<2><<<dim3((o.rows + 63) / 64, (o.t + 63) / 64), 256>>>(o.w, o.xq, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+            printf("   %-28s %.3f ms (%.2f x)\n   %-28s %.3f ms (%.2f x)\n", "x2 planes, 1 CTA/SM min", m1, m1 / mp, "x2 planes, 2 CTA/SM", m2, m2 / mp);
+        }
         RUN("no scale epilogue (1)", false, 1)
         RUN("no inner LDS (2)", false, 2)
         RUN("no global fetch (4)", false, 4)
@@ -344,9 +435,33 @@ int main(int argc, char** argv) {
         RUN("no LDS/fetch/scale (7)", false, 7)
         RUN("copy, 2 CTA/SM", false, 0, 64, 2)
         RUN("HW I2F, 2 CTA/SM", false, 8, 64, 2)
+        RUN("Q6R-5 swap grid (tok fastest)", false, 32)
+        RUN("Q6R-5 swap grid, 2 CTA/SM", false, 32, 64, 2)
+        {
+            float m3 = time_ms(a, b, reps, [&] { mmq_r8<2, false, true><<<dim3((o.t + NBT - 1) / NBT, (o.rows + 127) / 128), 256>>>(o.w, nullptr, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+            printf("   %-28s %.3f ms (%.2f x)  %s\n", "Q6R-5 R8 + swap grid", m3, m3 / mp, same("r8s"));
+        }
+        {
+            float m2 = time_ms(a, b, reps, [&] { mmq_r8<2><<<dim3((o.rows + 127) / 128, (o.t + NBT - 1) / NBT), 256>>>(o.w, nullptr, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+            printf("   %-28s %.3f ms (%.2f x)  %s\n", "Q6R-5 R8 x-held, 2 CTA/SM", m2, m2 / mp, same("r8"));
+            float m1 = time_ms(a, b, reps, [&] { mmq_r8<1><<<dim3((o.rows + 127) / 128, (o.t + NBT - 1) / NBT), 256>>>(o.w, nullptr, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+            printf("   %-28s %.3f ms (%.2f x)  %s\n", "Q6R-5 R8 x-held, 1 CTA/SM", m1, m1 / mp, same("r8"));
+        }
         if (o.k == 2048 && o.rows <= 1024) {
             float ms = time_ms(a, b, reps, prod_sw);
             printf("   swiglu production %.3f ms = %.2f TOPS\n", ms, 2 * gop / ms);
+            {
+                std::vector<float> ref((size_t) t * o.rows), got((size_t) t * o.rows);
+                CK(cudaMemcpy(ref.data(), o.y, ref.size() * 4, cudaMemcpyDeviceToHost));
+                float m2 = time_ms(a, b, reps, [&] { mmq_r8<2, true><<<dim3((o.rows + 63) / 64, (o.t + NBT - 1) / NBT), 256>>>(o.w, o.u, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+                CK(cudaMemcpy(got.data(), o.y, got.size() * 4, cudaMemcpyDeviceToHost));
+                printf("   %-28s %.3f ms (%.2f x sw)  %s\n", "Q6R-5 R8 swiglu, 2 CTA/SM", m2, m2 / ms,
+                       memcmp(ref.data(), got.data(), ref.size() * 4) == 0 ? "bitwise" : "DIFF");
+                float m3 = time_ms(a, b, reps, [&] { mmq_r8<2, true, true><<<dim3((o.t + NBT - 1) / NBT, (o.rows + 63) / 64), 256>>>(o.w, o.u, o.xq, o.xd, o.y, o.rows, o.k, o.t); });
+                CK(cudaMemcpy(got.data(), o.y, got.size() * 4, cudaMemcpyDeviceToHost));
+                printf("   %-28s %.3f ms (%.2f x sw)  %s\n", "Q6R-5 R8 swiglu + swap grid", m3, m3 / ms,
+                       memcmp(ref.data(), got.data(), ref.size() * 4) == 0 ? "bitwise" : "DIFF");
+            }
             RUN("swiglu HW I2F", true, 8)
         }
         CK(cudaFree(o.w)); CK(cudaFree(o.u)); CK(cudaFree(o.xq)); CK(cudaFree(o.xd)); CK(cudaFree(o.y));

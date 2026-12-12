@@ -1,4 +1,4 @@
-# STATUS — 2026-12-11 (final Q6 campaign, Q6F)
+# STATUS — 2026-12-12 (final Q6 campaign Q6F, Pascal research Q6R)
 
 ## Where things are
 
@@ -11,13 +11,29 @@
   - prefill 1,012 t/s at 2K, 1,040 at 8K–32K, 1,003 at 64K, 981 at 96K and 957 at 128K;
   - plain greedy decode 69.7 t/s at 8K and 66.3 at 128K;
   - MTP decode varies with the text: 77–113 t/s.
+- **Final, main 7fd1479** (`bench/runs/q6r-final-7fd1479`, same method):
+  - prefill 1,113 t/s at 2K, 1,173–1,187 at 8K–48K, 1,142 at 64K, 1,110 at 96K, 1,079 at 128K, 1,019 at 192K and 967 at 252K: +11% to +16% at every size, bitwise;
+  - decode unchanged (greedy 69.7 at 8K, 66.2 at 128K);
+  - MTP and greedy id streams identical at every size.
 - **New this campaign:**
+  - **Pascal operand-delivery research (Q6R, [docs/Q6R_PASCAL_RESEARCH.md](docs/Q6R_PASCAL_RESEARCH.md)).**
+    - The routed-expert GEMM's activation tile was a 2-way shared-memory bank conflict; the tile is now transposed.
+    - gate_up is register-pipelined and down is expert-major; dense projections use 8 rows per thread.
+    - All bitwise: production logits are byte-identical to the previous main (e06c1c6).
+    - Routed-expert time −32% and 64K prefill +14%.
+    - Rejected, with measurements: SHFL register caches, `__ldg` bypass, per-bucket dispatch, CTA sizes 128 and 512.
   - **Prompt-end checkpoints (Q6F-I1).** A chat turn that rewrites the previous assistant message no longer re-reads the conversation: at 98K, TTFT drops from 101 s to 0.43 s, with ids identical to a cold run.
   - **Serve robustness suite (`bench/serve/robust_test.py`).** It covers tiny prompts, STOP/resume, shorter or changed suffixes, checkpoint restore, STOP during decode and seeded sampling.
   - **Kernel study tools (`bench/kern/`).**
   - **Occupancy-sized KV promotion with growth and demotion (C10/C10b).** At the 256K ceiling, 128K decode is 66.2 greedy / 68.6 MTP t/s (was 58.3 / 62.1), 96K 67.3 / 77.0 (was 62.3 / 71.4); ids unchanged.
   - **MTP chain cut 0.5 → 0.8 (D2).** +4.3% geomean decode over 8 chat workloads, exact.
-  - **Release candidate qualification.** API smoke 19/19 at the 256K ceiling, agent tool-use tasks 12/12, robustness and embedding suites pass, KL vs exact mode to 128K. Staging soak running. Deployment and rollback: [docs/Q6_DEPLOYMENT.md](docs/Q6_DEPLOYMENT.md).
+  - **Release candidate `q6-rc1` = main after the Q6R merge; qualified on the final build.**
+    - Gates: [docs/Q6_PRODUCTION_QUALIFICATION.md](docs/Q6_PRODUCTION_QUALIFICATION.md).
+    - API smoke 19/19 at the 256K ceiling; agent tool-use tasks 12/12, greedy and sampled.
+    - Robustness S1–S6 pass, resident and paged + promotion.
+    - 2 h staging soak: 873 requests, 0 errors, no restart; 3589 embeddings, 0 failures.
+    - CUDA, workspace and ISA gates pass. KL vs exact mode to 128K is unchanged: logits byte-identical to the RC.
+    - Deployment and rollback: [docs/Q6_DEPLOYMENT.md](docs/Q6_DEPLOYMENT.md).
 
 ## Open owner decisions
 

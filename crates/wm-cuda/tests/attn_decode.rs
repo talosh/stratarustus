@@ -35,7 +35,9 @@ fn attn_decode_matches_reference() {
         }
         let rel = (e2 / n2).sqrt();
         worst = worst.max(rel);
-        assert!(rel < 1e-4, "pos {pos}: rel L2 {rel}");
+        // C3: f16 KV storage is the default (relative rounding 2^-11 per stored value); WM_KV=f32 is exact to 1e-4
+        let tol = if kv16() != 0 { 1e-3 } else { 1e-4 };
+        assert!(rel < tol, "pos {pos}: rel L2 {rel}");
     }
     eprintln!("attention decode, 40 positions: worst rel L2 {worst:.2e}");
 }

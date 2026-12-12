@@ -57,10 +57,27 @@ pub(crate) fn kv_rows_for(upto: usize, cap: usize) -> usize {
     (upto + grow).div_ceil(4096).saturating_mul(4096).min(cap)
 }
 
+/// Q6F-Q1: initial QSA compressed-key capacity: occupancy-sized (grown by `qsa_grow`); `WM_QSA_FULL=1` sizes it to the
+/// context ceiling as before.
+fn qsa_rows0(cap: usize) -> usize {
+    if std::env::var("WM_QSA_FULL").as_deref() == Ok("1") { cap } else { kv_rows_for(0, cap) }
+}
+
 /// C10: the minimal headroom when `kv_rows_for` does not fit: `upto` + 1024 positions in 1024-position steps.
 pub(crate) fn kv_rows_min(upto: usize, cap: usize) -> usize {
-    (upto + 1024).div_ceil(1024).saturating_mul(1024).min(cap)
+    kv_rows_h(upto, cap, 1024)
 }
+
+/// Q6F-Q2: `upto` + `h` positions in 1024-position steps (`h` = 0: `kv_rows_for`).
+pub(crate) fn kv_rows_h(upto: usize, cap: usize, h: usize) -> usize {
+    if h == 0 {
+        return kv_rows_for(upto, cap);
+    }
+    (upto + h).div_ceil(1024).saturating_mul(1024).min(cap)
+}
+
+/// Q6F-Q2: headroom candidates for promotion and growth, largest first (0: `kv_rows_for`); the last is `kv_rows_min`.
+pub(crate) const KV_HEADROOMS: [usize; 5] = [0, 8192, 4096, 2048, 1024];
 
 /// Q6F-I1: a host copy of a state's recurrent and ring buffers at position `pos` (`TpEngine::checkpoint`).
 pub struct TpCheckpoint {
@@ -504,7 +521,7 @@ impl<'a> TpEngine<'a> {
                         Mixer::Attn { .. } | Mixer::AttnPacked { .. } => MixState::Attn(cu::AttnDevState::with_heads_ctx(8, 1, cap).map_err(e)?),
                     },
                     ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
-                    qsa: if qsa_on && l.qsa.is_some() { Some(cu::QsaCache::new(cap).map_err(e)?) } else { None },
+                    qsa: if qsa_on && l.qsa.is_some() { Some(cu::QsaCache::new(qsa_rows0(cap)).map_err(e)?) } else { None },
                 });
             }
             let s1 = st.pop().unwrap();
@@ -650,6 +667,7 @@ impl<'a> TpEngine<'a> {
     /// C10: a promoted (resident) KV sized to its occupancy grows to hold positions < `upto`; when even the minimal
     /// growth does not fit, the state goes back to paged KV (`kv_demote`) instead of failing.
     pub(super) fn kv_grow(&self, st: &mut TpState, upto: usize) -> R<()> {
+        self.qsa_grow(st, upto)?;
         // C10 test hook: WM_KV_DEMOTE_AT=<pos> forces the demotion path once a promoted state reaches pos
         if st.kv_promoted_at > 0 && std::env::var("WM_KV_DEMOTE_AT").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|p| upto > p) {
             self.kv_demote(st)?;
@@ -689,6 +707,54 @@ impl<'a> TpEngine<'a> {
         Ok(())
     }
 
+    /// Q6F-Q1: compressed indexer keys sized to occupancy like the promoted KV (`kv_rows_for`, else `kv_rows_min`, else
+    /// that after the guests release memory), grown by a device copy of the prefix. Exact: same keys, larger buffer.
+    fn qsa_grow(&self, st: &mut TpState, upto: usize) -> R<()> {
+        let cap = st.cap;
+        let upto = upto.min(cap);
+        let mut grown = false;
+        for pair in st.layers.iter_mut() {
+            for (c, ls) in pair.iter_mut().enumerate() {
+                let Some(q) = ls.qsa.as_mut() else { continue };
+                if q.groups * cu::QSA_GROUP >= upto {
+                    continue;
+                }
+                cu::set_device(self.devs[c]).map_err(e)?;
+                cu::synchronize().map_err(e)?;
+                let tries = [kv_rows_for(upto, cap), kv_rows_min(upto, cap)];
+                let mut nb = None;
+                for (i, &rows) in tries.iter().chain(tries[1..].iter()).enumerate() {
+                    if i == 2 && cu::guest_release(self.devs[c]) == 0 {
+                        break;
+                    }
+                    if let Ok(b) = cu::QsaCache::comp_buffer(rows) {
+                        nb = Some((b, rows));
+                        break;
+                    }
+                }
+                let Some((mut b, rows)) = nb else {
+                    return Err(format!("QSA keys for {upto} positions: out of device memory on card {c}"));
+                };
+                cu::copy_d2d_async(&mut b, &q.comp).map_err(e)?;
+                cu::stream_synchronize().map_err(e)?;
+                q.comp = b;
+                q.groups = rows.div_ceil(cu::QSA_GROUP);
+                grown = true;
+            }
+        }
+        if grown {
+            st.graph = None;
+            st.graph_nohead = None;
+            if let Some(w) = st.win.as_mut() {
+                w.drop_graphs();
+            }
+            if std::env::var("WM_MEM_LOG").is_ok() {
+                eprintln!("[mem] Q1: QSA keys grown for {upto} positions");
+            }
+        }
+        Ok(())
+    }
+
     /// C10: grow every resident attention layer short of `upto` positions, one buffer at a time (rows copied on the
     /// device): `kv_rows_for` headroom, else `upto` + 1024, else the same after the in-process guests release their
     /// memory. False when that does not fit (the caller demotes).
@@ -703,11 +769,13 @@ impl<'a> TpEngine<'a> {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 cu::synchronize().map_err(e)?;
                 let _m = cu::mem::scope(cu::mem::Tag::KvMain);
-                let tries = [kv_rows_for(upto, a.cap), kv_rows_min(upto, a.cap)];
+                // Q6F-Q2: the largest headroom that fits, the minimal one again after the guests release memory
+                let tries = KV_HEADROOMS.map(|h| kv_rows_h(upto, a.cap, h));
+                let last = tries.len() - 1;
                 for (buf, row) in [(&mut a.k, rb.0), (&mut a.v, rb.1)] {
                     let mut nb = None;
-                    for (i, &rows) in tries.iter().chain(tries[1..].iter()).enumerate() {
-                        if i == 2 && cu::guest_release(self.devs[c]) == 0 {
+                    for (i, &rows) in tries.iter().chain(tries[last..].iter()).enumerate() {
+                        if i == last + 1 && cu::guest_release(self.devs[c]) == 0 {
                             break;
                         }
                         // keep a floor free for the decode state allocated later (window scratch, graphs)
