@@ -23,9 +23,9 @@ These apply to any agent or person working here. Read this file first, then `STA
    - raw data plus the resolved config under `bench/runs/`.
    Results that don't meet this go in as "unverified".
 3. **Leave production alone.** These are read-only for this project:
-   - `/home/agent/strata-0222`, `/home/agent/strata-0229`;
-   - `/home/agent/Strata-data*`, `/mnt/ssd_cache/Strata-data-0229`;
-   - `/home/agent/strata-sweep`;
+   - `$PROD_0222`, `$PROD_0229`;
+   - `$PROD_DATA*`, `$SSD_DATA`;
+   - `$SWEEP`;
    - `/usr/local/bin/{llama-ctl,trainctl}`, systemd units, `/etc/agentctl`.
    Read them and link to them, but never modify them.
 4. **GPUs are shared.**

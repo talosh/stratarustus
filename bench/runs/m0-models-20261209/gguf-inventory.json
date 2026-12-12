@@ -1,6 +1,6 @@
 [
  {
-  "file": "/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q6_K_XL.gguf",
+  "file": "$SSD_DATA/models/qwen4-35b-a3b/trunk40-UD-Q6_K_XL.gguf",
   "gguf_version": 3,
   "size": 29535837312,
   "tensor_count": 1021,
@@ -10278,7 +10278,7 @@
   ]
  },
  {
-  "file": "/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf",
+  "file": "$SSD_DATA/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf",
   "gguf_version": 3,
   "size": 38811802752,
   "tensor_count": 1021,
@@ -20556,7 +20556,7 @@
   ]
  },
  {
-  "file": "/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+  "file": "$SSD_DATA/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
   "gguf_version": 3,
   "size": 21760487616,
   "tensor_count": 1,
@@ -20579,7 +20579,7 @@
   ]
  },
  {
-  "file": "/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q8_0.gguf",
+  "file": "$SSD_DATA/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q8_0.gguf",
   "gguf_version": 3,
   "size": 21760423792,
   "tensor_count": 1,

@@ -10,7 +10,7 @@ for current checkpoints and see [STATUS.md](STATUS.md) for their validation.
 
 ## Machine and access
 
-- Host `macpro`, user `agent`. The repo is at `/mnt/StorageMedia/dev/stratarustus`; origin is `git@github.com:talosh/stratarustus.git` (SSH key already authorised).
+- Host-specific paths are written as placeholders (`$REPO`, `$STRATA_DATA`, `$PROD_0229`, `$WORK`, ...); their values on this host are in `local/HOST_PATHS.md` (gitignored, not in the public repo). The repo is at `$REPO`; origin is `git@github.com:talosh/stratarustus.git` (SSH key already authorised).
 - Privileged commands: only for things the owner has approved (AGENTS.md rules 4–5).
 - CUDA 12.9 is at `/usr/local/cuda-12.9`. Rust 1.99 is on PATH.
 
@@ -18,19 +18,19 @@ for current checkpoints and see [STATUS.md](STATUS.md) for their validation.
 
 | What | Path |
 |---|---|
-| All Qwen4 downloads + prepared trunk views | `/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/` |
-| Packs (tokenizer, pack metadata) | `/mnt/ssd_cache/Strata-data-0229/packs/qwen4-35b-a3b-ud-q{4,5,6,8}_k_xl/` |
+| All Qwen4 downloads + prepared trunk views | `$SSD_DATA/models/qwen4-35b-a3b/` |
+| Packs (tokenizer, pack metadata) | `$SSD_DATA/packs/qwen4-35b-a3b-ud-q{4,5,6,8}_k_xl/` |
 | MTP runtime for GGUF path (+ `draft_vocab.bin` = English vocab) | `…/models/qwen4-35b-a3b/mtp-rt/` |
 | Expert profile | `…/models/qwen4-35b-a3b/expert-profile-40x256.bin` |
-| Q6 copy on system SSD (used by production) | `/home/agent/Strata-data-qwen4/` |
+| Q6 copy on system SSD (used by production) | `$STRATA_DATA/` |
 
 Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf`) from Unsloth shard 1. Shard 2 carries the PLE table and is passed to the engine as `--ple-gguf`.
 
 ## Running the reference engine
 
-- Working 2x arguments: `/home/agent/strata-0229/terminal/strata-qwen4-q6-2x.json` (production config). Read it; don't edit it.
-- The sweep harness `/home/agent/strata-sweep/bin/run_arm.sh` serves on :8090 and runs `bench.py`. Reuse it read-only or copy the parts you need into `bench/`.
-- The `.strata` host is single-GPU (`--device`). For Ultra arguments see `/home/agent/strata-sweep/cfg/q4/ultra-1x.json`.
+- Working 2x arguments: `$PROD_0229/terminal/strata-qwen4-q6-2x.json` (production config). Read it; don't edit it.
+- The sweep harness `$SWEEP/bin/run_arm.sh` serves on :8090 and runs `bench.py`. Reuse it read-only or copy the parts you need into `bench/`.
+- The `.strata` host is single-GPU (`--device`). For Ultra arguments see `$SWEEP/cfg/q4/ultra-1x.json`.
 
 ## GPU etiquette
 
@@ -144,4 +144,4 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - `pkill -f <pattern>` can match your own shell command line. Use PIDs, or bracket the pattern (`[s]trata`).
 - The prebuilt upstream engines exit on this CPU (no AVX2). Use only `tools/upstream.sh build` outputs.
 - Only one NUMA node is visible, so `numactl --membind` is meaningless here (HARDWARE.md).
-- `/mnt/ssd_cache` has about 54 GB free. Ask before downloading anything large.
+- The cache SSD (`$SSD_DATA`'s volume) has about 54 GB free. Ask before downloading anything large.

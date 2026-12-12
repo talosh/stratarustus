@@ -16,8 +16,8 @@
   "--out",
   "bench/runs/m0-baseline-20261209/q6-2x-profile"
  ],
- "config": "/mnt/StorageMedia/dev/stratarustus/bench/runs/m0-baseline-20261209/q6-2x-profile/config.json",
- "exe": "/mnt/StorageMedia/dev/stratarustus/upstream/build/gguf/strata",
+ "config": "$REPO/bench/runs/m0-baseline-20261209/q6-2x-profile/config.json",
+ "exe": "$REPO/upstream/build/gguf/strata",
  "suite": "suite",
  "reps": 1,
  "started": 1796827730.2021203,

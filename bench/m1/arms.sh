@@ -14,7 +14,7 @@ for a in "$@"; do
   name=${a%%=*}; patch=${a#*=}
   $PY - "$BASE" "$patch" > $R/configs/$name.json <<'PYEOF'
 import json, sys
-c = json.load(open(sys.argv[1])); p = json.loads(sys.argv[2])
+import os; c = json.loads(os.path.expandvars(open(sys.argv[1]).read())); p = json.loads(sys.argv[2])
 for k, v in p.pop("args_set", {}).items():
     a = c["args"]
     if k in a:

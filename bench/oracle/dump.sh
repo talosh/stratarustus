@@ -7,11 +7,12 @@ cd "$(dirname "$0")/../.."
 NAME=$1; CFG=$2; GPU=$3; NEW=$4; TEXT=$5; shift 5
 PY=upstream/.venv/bin/python
 O=bench/oracle/out/$NAME; mkdir -p $O
-TOKDIR=$($PY -c "import json,sys;print(json.load(open(sys.argv[1]))['tokenizer'])" $CFG)
-EXE=$($PY -c "import json,sys;print(json.load(open(sys.argv[1]))['exe'])" $CFG)
+TOKDIR=$($PY -c "import json,os,sys;print(json.loads(os.path.expandvars(open(sys.argv[1]).read()))['tokenizer'])" $CFG)
+EXE=$($PY -c "import json,os,sys;print(json.loads(os.path.expandvars(open(sys.argv[1]).read()))['exe'])" $CFG)
 mapfile -t ARGS < <($PY - "$CFG" <<'PYEOF'
 import json, sys
-a = json.load(open(sys.argv[1]))["args"]
+import os
+a = json.loads(os.path.expandvars(open(sys.argv[1]).read()))["args"]
 # generate mode: drop serve-only and multi-window flags
 drop = {"--pipeline-windows": 1, "--conversation-cache-mib": 1, "--layer-split": 1, "--kv-resident": 1, "--mtp": 1, "--prefill": 1}   # a native pack needs --spec T>=2: kept
 out, i = [], 0

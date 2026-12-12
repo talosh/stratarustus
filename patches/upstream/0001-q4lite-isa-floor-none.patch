@@ -17,7 +17,7 @@ index 99c2cb75b..c5462336c 100644
  target_include_directories(q4lite_core PUBLIC ${engine_root}/include ${_zstd_inc})
  target_link_libraries(q4lite_core PUBLIC ${_zstd_link} Threads::Threads)
 -if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
-+# local patch (macpro, 2026-12-09): Q4LITE_ISA_FLOOR_NONE builds the host for a CPU without AVX2 (Xeon X5680, SSE4.2): sk_codecs.cpp takes its
++# local patch (host, 2026-12-09): Q4LITE_ISA_FLOOR_NONE builds the host for a CPU without AVX2 (Xeon X5680, SSE4.2): sk_codecs.cpp takes its
 +# plain C++ path (no __AVX2__) and the AVX-512 worker is left out.  OFF = upstream behaviour.
 +option(Q4LITE_ISA_FLOOR_NONE "Build without AVX2/FMA/F16C (SSE4.2 CPUs)" OFF)
 +if(Q4LITE_ISA_FLOOR_NONE)

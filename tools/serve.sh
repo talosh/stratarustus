@@ -16,7 +16,7 @@ set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 D=${STRATA_WM_SERVE_DIR:?set STRATA_WM_SERVE_DIR to the (non-Git) serve directory holding serve.env}
 [ -f "$D/serve.env" ] || { echo "missing $D/serve.env (copy config/serve/serve.env.template)" >&2; exit 2; }
-EXE=$REPO/target/release/strata-wm
+EXE=${STRATA_WM_EXE:-$REPO/target/release/strata-wm}   # RC2: STRATA_WM_EXE selects another binary
 UPSTREAM_TERMINAL=$REPO/upstream/strata/terminal
 PORT=8097
 HOST=127.0.0.1

@@ -115,7 +115,7 @@ DETERMINISTIC_ARGS = ["--prompt-cache", "0", "--adapt-swaps", "0", "--pcie-frac"
 
 
 def resolved_config(base, out, exe=None, env=(), args=(), deterministic=False):
-    c = json.load(open(base))
+    c = json.loads(os.path.expandvars(open(base).read()))  # configs use $REPO / $STRATA_DATA / $SSD_DATA placeholders
     c.setdefault("env", {})
     if deterministic:
         c["env"].update(DETERMINISTIC_ENV)

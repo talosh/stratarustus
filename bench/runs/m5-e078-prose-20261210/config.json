@@ -40,7 +40,7 @@
     {
       "name": "d1",
       "env": {
-        "WM_MTP": "/home/agent/Strata-data-qwen4/models/qwen4-35b-a3b/mtp-rt",
+        "WM_MTP": "$STRATA_DATA/models/qwen4-35b-a3b/mtp-rt",
         "WM_SPEC": "mtp",
         "WM_MTP_DEPTH": "1"
       },
@@ -50,7 +50,7 @@
     {
       "name": "d2",
       "env": {
-        "WM_MTP": "/home/agent/Strata-data-qwen4/models/qwen4-35b-a3b/mtp-rt",
+        "WM_MTP": "$STRATA_DATA/models/qwen4-35b-a3b/mtp-rt",
         "WM_SPEC": "mtp",
         "WM_MTP_DEPTH": "2"
       },

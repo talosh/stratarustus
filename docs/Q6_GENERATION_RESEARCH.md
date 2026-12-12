@@ -82,3 +82,11 @@ Verify windows (MTP, depth 3, cut 0.8): window wall time by width, from `WM_SPEC
 - `q6k_block_dot16` (decode and verify routed experts) multiplies f32 activations by the Q6_K codes and accumulates in f32. `WM_ACT` does not affect it.
 - Q6_FINAL_OPTIMISATION.md, Q6_PRODUCTION_QUALIFICATION.md, CORRECTNESS.md and ARCHITECTURE.md said these experts used int8 activations. All four are corrected.
 - The int8 error in decode therefore comes from the dense projections and the GatedResidual inputs, not from the experts.
+
+## RC2 qualification: serve robustness of the new paths
+
+- **Checkpoint rewind below the promotion position, suffix rewrite, then forced demotion** (`bench/serve/ckpt_test.py --env WM_KV_STORAGE=paged --demote-in-turn2 40`, src-32k, candidate binary 9597090 with all RC2 paths on):
+  - turn 1 is 32,813 tokens, prefilled into paged KV and promoted after the prompt;
+  - turn 2 rewrites the assistant turn, restores the checkpoint at 32,803 (below the promotion position) and feeds the difference;
+  - `WM_KV_DEMOTE_AT` forces a demotion to paged KV 40 tokens into turn 2's decode, in both the restored and the cold run (2 demotions logged);
+  - restored ids == cold ids (48 tokens). TTFT 0.41 s restored vs 28.75 s cold. Run: `rc2-runs/ckdemote` (local).

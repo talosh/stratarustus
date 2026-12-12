@@ -4,7 +4,7 @@ Each row names its run and its config. "Baseline" means the **compatibility-patc
 
 ## Baseline B0 — pre-project sweep, 2026-12-09
 
-- **Source:** `/home/agent/strata-sweep/QWEN4-REPORT-20261209.md`; arms in `/home/agent/strata-sweep/arms/q4-*-20261209/` (outside this repo, read-only).
+- **Source:** `$SWEEP/QWEN4-REPORT-20261209.md`; arms in `$SWEEP/arms/q4-*-20261209/` (outside this repo, read-only).
 - **Engine:** upstream v0.2.29 (q4_lite engine 0.1.77), built with `ISA_FLOOR=none`, sm_61, CUDA 12.9 (same flags as `tools/upstream.sh build`, but a different build directory).
 - **2x config:**
   - layer split over GPU 0+1;
@@ -107,7 +107,7 @@ load 262.1 s; peak VRAM MiB {'0': 15721, '1': 15559}; engine peak RSS 65.3 GiB; 
 
 ### q6-2x (B2)
 
-load 38.0 s; peak VRAM MiB {'0': 15719, '1': 15555}; engine peak RSS 58.08 GiB; exe `/mnt/StorageMedia/dev/stratarustus/upstream/build/gguf/strata`
+load 38.0 s; peak VRAM MiB {'0': 15719, '1': 15555}; engine peak RSS 58.08 GiB; exe `$REPO/upstream/build/gguf/strata`
 
 | case | n | prompt tok | prefill t/s | decode t/s | TTFT s | window gap p50 ms | p99 ms | gen tok |
 |---|---|---|---|---|---|---|---|---|
@@ -289,7 +289,7 @@ Interleaved rounds; medians. Not yet measured on the P5000s.
 
 Idle: 0 MiB of arena or context after `idle_release_secs` (3 MiB driver bookkeeping); cold request 232 ms over HTTP.
 Unverified comparison: llama.cpp CPU service on the production host, query 36 ms, 8 × 500 tokens 8.45 s (4 threads,
-`/home/agent/ext/embed-bench/results-contention.jsonl`).
+`$EXT/embed-bench/results-contention.jsonl`).
 
 ## Planned (after M0.5)
 

@@ -6,7 +6,7 @@ set -e
 cd "$(dirname "$0")/../.."
 NAME=$1 GPU=$2 NEW=$3 TEXT=$4
 CFG=bench/configs/ref-q6-2x.json
-M=/home/agent/Strata-data-qwen4/models/qwen4-35b-a3b
+M=${MD:?set MD to the model directory}
 bench/oracle/dump.sh "$NAME" "$CFG" "$GPU" "$NEW" "$TEXT" > /dev/null
 O=bench/oracle/out/$NAME
 upstream/.venv/bin/python - "$O" > "$O/seq.txt" <<'PY'

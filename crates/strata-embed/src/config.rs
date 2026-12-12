@@ -82,7 +82,7 @@ impl Default for Server {
 impl Default for ModelCfg {
     fn default() -> Self {
         ModelCfg {
-            path: "/home/agent/ext/embed-models/bge-small-en-v1.5-q8_0.gguf".into(),
+            path: "embed-models/bge-small-en-v1.5-q8_0.gguf".into(),
             pooling: "auto".into(),
             normalize: true,
             truncate: true,

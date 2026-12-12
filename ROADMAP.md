@@ -11,7 +11,7 @@ Milestone IDs follow brief section 22. The **order** below is changed according 
 | Qwen4 **UD-Q8_K_XL** | `trunk40-UD-Q8_K_XL.gguf` 38.8 GB + the same PLE shard as Q6 (identical file, docs/MODELS.md) | 98.6% of routed mass on the GPUs | small CPU spill; exercises the hybrid path |
 | **Ultra.strata** + PLE-Q8_0 | `Qwen4-35B-A3B-Ultra.strata` 28.1 GB, `…PLE-Q8_0.gguf` 21.8 GB, `…MTP.strata` 0.4 GB | upstream `.strata` host uses one GPU only: 59% of experts on the CPU | biggest gap between what we measure and what the hardware should allow |
 
-Files live in `/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/`, with a Q6 runtime copy in `/home/agent/Strata-data-qwen4/`.
+Files live in `$SSD_DATA/models/qwen4-35b-a3b/`, with a Q6 runtime copy in `$STRATA_DATA/`.
 Which target comes first is the owner's decision; it is still open (STATUS.md).
 
 ## Hypotheses that drive the order

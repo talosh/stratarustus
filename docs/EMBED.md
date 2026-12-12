@@ -90,7 +90,7 @@ Speed and VRAM (`strata-embed bench`, interleaved rounds; run `embed-e003-202612
 - 2048-row plan (`embed-e002-20261211`): +8 MiB for 13–16% faster chunk batches.
 - Cold start: 0.20–0.23 s (context + 22 MiB upload), 0.46 s for the first load in a process. Over HTTP: 3.3 ms warm,
   232 ms right after an idle release.
-- Before: llama.cpp CPU, 2 threads, on the production host (`/home/agent/ext/embed-bench`, unverified comparison):
+- Before: llama.cpp CPU, 2 threads, on the production host (`$EXT/embed-bench`, unverified comparison):
   query 36 ms, 8 × 500 tokens 8.45 s at 4 threads under load. CPU fallback here: ~75 ms per query at 2 threads.
 
 ## Running

@@ -19,3 +19,4 @@ __pycache__/
 /continuation.bundle
 # local prompt fixtures whose source text is not cleared for this public repo (Q6F spec: keep outside Git)
 /bench/ctx/mix-*.tokens
+/local/

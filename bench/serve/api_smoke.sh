@@ -5,7 +5,7 @@
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 D=${STRATA_WM_SERVE_DIR:?set STRATA_WM_SERVE_DIR (see tools/serve.sh)}
-EXE=$REPO/target/release/strata-wm
+EXE=${STRATA_WM_EXE:-$REPO/target/release/strata-wm}   # RC2: STRATA_WM_EXE selects another binary
 . "$D/serve.env"
 OUT=${1:-$D/runs/smoke-$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$OUT"

@@ -18,7 +18,7 @@ Snapshot taken 2026-12-09 with the commands shown; this is not yet a `bench/runs
 | PCIe link | max Gen2 x16; at idle **Gen1** x16 (power saving). Under load: *unmeasured* | `nvidia-smi --query-gpu=pcie.*` |
 | Driver / CUDA | 580.178.04; nvcc 12.9.86 at `/usr/local/cuda-12.9` | `nvidia-smi`, `nvcc --version` |
 | Toolchain | rustc/cargo 1.99.0, cmake 3.28.3; `perf`, `nsys` present; **`ncu` absent** | `--version` |
-| Storage | `/` 457 GB (137 GB free); `/mnt/ssd_cache` 477 GB (54 GB free); `/mnt/StorageMedia` 11 TB (network/array, `storage`) | `df -h` |
+| Storage | system SSD 457 GB (137 GB free); cache SSD 477 GB (54 GB free); network array 11 TB | `df -h` |
 
 ## Implications already known
 
