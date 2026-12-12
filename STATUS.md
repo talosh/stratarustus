@@ -27,7 +27,13 @@
   - **Kernel study tools (`bench/kern/`).**
   - **Occupancy-sized KV promotion with growth and demotion (C10/C10b).** At the 256K ceiling, 128K decode is 66.2 greedy / 68.6 MTP t/s (was 58.3 / 62.1), 96K 67.3 / 77.0 (was 62.3 / 71.4); ids unchanged.
   - **MTP chain cut 0.5 → 0.8 (D2).** +4.3% geomean decode over 8 chat workloads, exact.
-  - **Release candidate qualification.** API smoke 19/19 at the 256K ceiling, agent tool-use tasks 12/12, robustness and embedding suites pass, KL vs exact mode to 128K. Staging soak running. Deployment and rollback: [docs/Q6_DEPLOYMENT.md](docs/Q6_DEPLOYMENT.md).
+  - **Release candidate `q6-rc1` = main after the Q6R merge; qualified on the final build.**
+    - Gates: [docs/Q6_PRODUCTION_QUALIFICATION.md](docs/Q6_PRODUCTION_QUALIFICATION.md).
+    - API smoke 19/19 at the 256K ceiling; agent tool-use tasks 12/12, greedy and sampled.
+    - Robustness S1–S6 pass, resident and paged + promotion.
+    - 2 h staging soak: 873 requests, 0 errors, no restart; 3589 embeddings, 0 failures.
+    - CUDA, workspace and ISA gates pass. KL vs exact mode to 128K is unchanged: logits byte-identical to the RC.
+    - Deployment and rollback: [docs/Q6_DEPLOYMENT.md](docs/Q6_DEPLOYMENT.md).
 
 ## Open owner decisions
 

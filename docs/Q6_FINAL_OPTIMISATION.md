@@ -3,6 +3,27 @@
 This campaign starts from commit `364f0bc`. Each experiment has a Q6F row in `EXPERIMENTS.md`. Release gates are in
 [Q6_PRODUCTION_QUALIFICATION.md](Q6_PRODUCTION_QUALIFICATION.md). This file holds the current state; Git keeps the history.
 
+## Result: release candidate `q6-rc1` (main 7fd1479 + docs), 2026-12-12
+
+Same fixtures and method as the baseline below; means of 2 reps (`bench/runs/q6r-final-7fd1479`).
+
+| Context | Prefill t/s, baseline → final | Greedy decode t/s | MTP emitted t/s, baseline → final |
+|---|---|---|---|
+| 8K | 1,021 → **1,173** (+14.9%) | 69.7 → 69.7 | 112.9 → 114.7 |
+| 32K | 1,033 → **1,186** (+14.8%) | 69.1 → 69.2 | 83.9 → 83.1 |
+| 64K | 1,001 → **1,142** (+14.1%) | 68.3 → 68.2 | 94.0 → 95.1 |
+| 96K | 981 → **1,110** (+13.2%) | 67.3 → 67.2 | 77.1 → 77.8 |
+| 128K | 957 → **1,079** (+12.8%) | 66.3 → 66.2 | 68.7 → 71.3 |
+| 252K | 869 → **967** (+11.3%) | 59.8 → 60.0 | 72.5 → 75.0 |
+
+- At the 256K ceiling, 128K now decodes at 66.2 greedy / 72.0 MTP, against 58.3 / 62.1 before C10.
+- The prefill gain is the Q6R kernels (bitwise; [Q6R_PASCAL_RESEARCH.md](Q6R_PASCAL_RESEARCH.md)). The decode and long-context gains are C10/C10b, D2 and Q6F-Q1/Q2.
+- Quality is unchanged from the baseline:
+  - no accepted change alters arithmetic;
+  - KL vs exact mode is in the qualification report;
+  - MTP and greedy ids are identical at every size.
+- Every release gate passes on the final build ([Q6_PRODUCTION_QUALIFICATION.md](Q6_PRODUCTION_QUALIFICATION.md)).
+
 ## Precision configuration (unchanged in this campaign)
 
 | Part | Production arithmetic | Exact mode |
