@@ -18,13 +18,29 @@ Research branch `q6r-smem`, starting from main `e06c1c6`.
 | Routed experts total incl. quantisation and combine, 1024 rows | 10.09 ms | **6.36 ms** | −37% |
 | Expert gate_up / down, 256 rows | 1.59 / 1.11 ms | 0.99 / 0.67 ms | −38% / −40% |
 | Dense GEMM, largest shape (4096 × 2048, t = 1024) | 1.565 ms (11.0 TOPS) | 1.403 ms (12.3 TOPS) | Q6R-5; other shapes −2 to −5% |
-| Prefill 64K, greedy | 1003.0 t/s | PENDING-FINAL64 | ABBA, ids identical |
+| Prefill 64K, greedy | 1003.0 t/s | **1144.1 t/s (+14.1%)** | medians of chained ABBAs (8 + 8, 8 + 8, 6 + 6 runs); ids identical in all |
 | Prefill 128K | 957.7 t/s | PENDING-FINAL128 | ids identical |
 
 Every kernel change is bitwise. Evidence:
 - the research harness compares each candidate with production on real layer-20 weights and routing, and with the engine's own dump (`check act/y vs dump: 0 differing`);
 - full-model greedy and MTP ids are identical in every ABBA run;
-- production-config logits are compared byte for byte (PENDING-KLCMP).
+- production-config logits (`ref-forward --score-tail 256` after a chunked prefill, 8K and 32K fixtures, 254 MB each) are byte-identical between main e06c1c6 and the Q6R binary.
+
+## Profile: 64K prefill (nsys, card 0)
+
+| Kernel family | Before (main, 2026-12-11) | After (Q6R) | Change |
+|---|---|---|---|
+| Routed experts (incl. routing, combine) | 24,488 ms (38.8%) | 16,706 ms (30.6%) | −31.8% |
+| Dense GEMM (`mmq_*`, `sgemm`, bf16) | 17,687 ms (28.0%) | 17,048 ms (31.2%) | −3.6% |
+| Attention + QSA | 9,719 ms (15.4%) | 9,676 ms (17.7%) | −0.4% |
+| GDN | 5,132 ms (8.1%) | 5,148 ms (9.4%) | +0.3% |
+| Hyper-connection rows | 3,982 ms (6.3%) | 3,977 ms (7.3%) | −0.1% |
+| Activation quantisation and other | 2,058 ms (3.3%) | 2,050 ms (3.8%) | −0.4% |
+| **Kernel time / span** | 63,065 / 67,509 ms (93.4% busy) | 54,605 / 57,931 ms (94.3% busy) | −13.4% / −14.2% |
+
+- The other families are within ±0.5%, so the speed-up comes only from the two GEMM families.
+- Experts and dense GEMM are now even, at 31% each.
+- Within dense, `mmq_r8_k` (plain projections) takes 14.2% and the SwiGLU GEMM (`mmq_q8p_k`, unchanged) 13.0%.
 
 ## By spec section
 
@@ -63,7 +79,7 @@ Every kernel change is bitwise. Evidence:
      - The conflict-free kernel still feeds 8 DP4A per LDS.128 (44.5% cap). The next step is splitting the K range of a row across threads.
      - That changes the float summation order, so it needs a new KL qualification rather than a bitwise check.
    - Dense reached ~35% of peak. The 45–60% target needs non-bitwise scaling or a different accumulation, for the same reason.
-   - Verify windows use the grouped decode kernels (unchanged). The MTP drafter's prompt pass uses the new expert kernels; MTP ids are identical (PENDING-MTP).
+   - Verify windows use the grouped decode kernels (unchanged). The MTP drafter's prompt pass uses the new expert kernels. MTP ids at 128K are identical in every arm and equal to greedy.
 
 ## Switches
 

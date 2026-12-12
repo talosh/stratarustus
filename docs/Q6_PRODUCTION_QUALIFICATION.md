@@ -9,6 +9,7 @@ Each gate is **passed**, **failed** or **untested**, with its evidence. Untested
 |---|---|---|
 | CUDA kernel tests (`WM_GPU_TESTS`) | passed (after test fixes) | `WM_GPU_TESTS=1 cargo test --release -p wm-cuda`, default and `WM_KV=f32`: all pass. Two tests were stale, not the kernels: `qsa` never set the kernels' f16-key flag (the engine does at load), so the kernels wrote f32 keys into the half-size buffer; `attn_decode`/`qsa` held f16 KV (the C3 default) to the f32 tolerance. Fixed in the tests; f32 modes keep the exact tolerances |
 | Rust workspace tests | passed (27 suites) | `cargo test --release`, 2026-12-11, after Q6F-I1 |
+| Q6R kernels (2026-12-12): no arithmetic change | passed | CUDA kernel tests, default and `WM_KV=f32`: 15 suites pass, incl. real-weight expert tests. Production-config logits byte-identical to main at 8K and 32K. Ids identical in all 50 full-model ABBA runs (`bench/runs/q6r-*-abba`): 44 at 64K greedy, and 6 at 128K, greedy and MTP |
 | Westmere ISA audit | passed | `tools/check_isa.sh`: 0 VEX/EVEX in `strata-wm` |
 | Pascal compatibility | passed | sm_61 build; all runs on the P5000s |
 | No additional quality loss | passed for the changes so far | no arithmetic changed: C10 (KV sizing), I1 (checkpoints), D2 (MTP cut) all give ids identical to the baseline / greedy; long-context KL vs exact mode measured (Q6F-N, below) |
@@ -33,15 +34,15 @@ Each gate is **passed**, **failed** or **untested**, with its evidence. Untested
 
 Teacher-forced decode rows (256 positions) after a chunked prefill of source-code fixtures, KL(reference || config), against the engine's exact mode (f32 activations, f32 KV, f32 QSA keys). CPU wm-ref is out of reach at these lengths. Values are filled in as the runs finish.
 
-| Context | Production KL / top-1 | f16 KV + f16 QSA at f32 activations |
-|---|---|---|
-| 8K | 1.3e-2 / 96.5% | 3.3e-3 |
-| 32K | 2.2e-2 / 92.6% | 7.1e-3 |
-| 64K | 3.5e-2 / 99.2% | 3.3e-3 |
-| 96K | 6.5e-2 / 93.8% | 8.5e-3 |
-| 128K | 9.9e-2 / 95.7% | 5.1e-3 |
+| Context | Production KL / top-1 | f32 activations (f16 KV + f16 QSA keys) | f16 KV alone | f16 QSA keys alone | `WM_ACT=x2` KL / top-1 | `WM_ACT=x3` KL / top-1 |
+|---|---|---|---|---|---|---|
+| 8K | 1.3e-2 / 96.5% | 3.3e-3 | 3.8e-3 | 2.3e-3 | 5.3e-3 / 98.0% | 2.9e-3 / 98.8% |
+| 32K | 2.2e-2 / 92.6% | 7.1e-3 | 5.6e-3 | 6.1e-3 | 7.6e-3 / 96.1% | 6.4e-3 / 94.5% |
+| 64K | 3.5e-2 / 99.2% | 3.3e-3 | 2.5e-3 | 2.1e-3 | 2.3e-3 / 99.6% | 3.0e-3 / 98.8% |
+| 96K | 6.5e-2 / 93.8% | 8.5e-3 | 6.3e-3 | 1.2e-2 | 1.1e-2 / 97.7% | 9.6e-3 / 98.0% |
+| 128K | 9.9e-2 / 95.7% | 5.1e-3 | 3.1e-3 | 3.2e-3 | 7.4e-3 / 98.8% | 2.9e-3 / 98.0% |
 
-At 128K, single switches against production: f32 KV alone 6.3e-3, f32 QSA keys alone 5.2e-3, f32 activations alone 9.7e-2 (the whole gap). The production gap is the int8 activations, the owner-accepted lossy default (CORRECTNESS.md); it grows with context (1.3e-2 at 8K to 9.9e-2 at 128K) while top-1 agreement stays 93-97%. The f16 storage choices cost an order of magnitude less. Isolated f16 KV and f16 QSA keys at f32 activations, and the two-plane paths (`WM_ACT=x2|x3`), are queued after the soak.
+At 128K, single switches against production: f32 KV alone 6.3e-3, f32 QSA keys alone 5.2e-3, f32 activations alone 9.7e-2 (the whole gap). The production gap is the int8 activations, the owner-accepted lossy default (CORRECTNESS.md); it grows with context (1.3e-2 at 8K to 9.9e-2 at 128K) while top-1 agreement stays 93-97%. The f16 storage choices cost an order of magnitude less. Isolated, each f16 store costs 2e-3 to 1.2e-2 at f32 activations, with no trend in context. The two-plane activation paths bring the production gap down by 2.5-34× (x2 2.3e-3 to 1.1e-2, top-1 96-100%; x3 2.9e-3 to 9.6e-3). They are the quality opt-in; x2 still runs the chunked prefill as windows (Q6F-B3). The Q6R kernels (2026-12-12) change no arithmetic: production-config logits (chunked prefill + 256 teacher-forced rows, 8K and 32K) are byte-identical to main e06c1c6, so the table holds for the Q6R binary.
 
 ## Known behaviours (not defects)
 

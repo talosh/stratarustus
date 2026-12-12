@@ -52,7 +52,7 @@ Fixtures are source-code needle prompts (`bench/ctx/make_fixture.py`). Capacity 
 | Q6F-D2 | MTP chain cut 0.5 → 0.8 (depth 3); per-request `mtp_depth` / `mtp_min` serve keys | Geomean emitted t/s over 8 chat workloads 100.5 → **104.8** (+4.3%), better in all 4 interleaved reps; 576 runs identical to greedy |
 | Q6R-2 | Expert activation tile transposed: the inner LDS.128 of `moe_dp4a_k` was a 2-way bank conflict (11.0 vs 4.8 SM cycles) | Expert kernels at 1024 rows: gate_up −29%, down −22%. 64K prefill median 1003.0 → **1100.0** t/s (+9.7%, 8 runs per arm), ids identical. 128K 957.7 → 1042.6 (+8.9%) |
 | Q6R-3/4 | Expert gate_up register pipeline: the next K block's weights and activations are loaded during compute; 8-pair tiles; cheaper Q6 decode (`moe_q6pf_k`). Expert-major down: one weight decode per up to 128 pairs, with activation prefetch (`moe_q6em_k`). `WM_MOE_R=0` restores the tiled kernels | Routed experts at 1024 rows, incl. quantisation and combine: 10.09 ms → **6.36 ms** (all of Q6R-2..4). Bitwise. Full model, 64K: 1100.8 → 1132.2 t/s (+2.9%; 8 + 8 runs, ids identical). 128K with MTP: 1040.6 → 1069.9 (+2.8%) |
-| Q6R-5 | Dense GEMM, 8 weight rows per thread streamed through the block's activations held in registers (`mmq_r8_k`; `WM_MMQ_R8=0` restores the 4 × 4 tile) | Dense kernel −2 to −10% (largest shape 4096 × 2048: −10%). Bitwise. Full model PENDING-R5 |
+| Q6R-5 | Dense GEMM, 8 weight rows per thread streamed through the block's activations held in registers (`mmq_r8_k`; `WM_MMQ_R8=0` restores the 4 × 4 tile) | Dense kernel −2 to −10% (largest shape 4096 × 2048: −10%). Bitwise. Full model, 64K: 1133.6 → 1144.1 t/s (+0.9%; 6 + 6 runs, ids identical). 128K with MTP: 1064.5 → 1076.5 (+1.1%) |
 
 ## Rejected
 
@@ -85,4 +85,5 @@ Fixtures are source-code needle prompts (`bench/ctx/make_fixture.py`). Capacity 
 - **64K prefill profile** (nsys, 972 t/s):
   - GPUs 93.4% busy;
   - experts 36.9%, dense 24.6%, attention (sparse selection, QSA) ~14%, GDN recurrence 6.5%, hyper-connection rows ~6%.
+- **64K prefill profile after Q6R** (nsys, final binary): kernel time 63.1 → 54.6 s. Experts −31.8% (now 30.6% of kernel time), dense GEMM −3.6% (31.2%); every other family within ±0.5%. Like-for-like table: [Q6R_PASCAL_RESEARCH.md](Q6R_PASCAL_RESEARCH.md).
 - **Capacity matters for decode.** A state sized for a 256K ceiling could not promote its KV at 96K–128K before C10: −7 to −12% decode.
