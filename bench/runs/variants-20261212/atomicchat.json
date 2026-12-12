@@ -1,0 +1,318 @@
+{
+ "checks": [
+  {
+   "check": "chat",
+   "ok": true,
+   "detail": "Canberra"
+  },
+  {
+   "check": "thinking",
+   "ok": true,
+   "detail": "**No.**\n\n1001 is composite: it factors as 7 \u00d7 11 \u00d7 13.\n\nA quick check: 7 \u00d7 143 = 1001, and 143 = 11 \u00d7 13. (A handy shortcut is that 1001 = 1000 + 1, and 1001 is divisible by 7, 11, and 13 \u2014 which is why the number 1001001 is divisible by all three.)"
+  },
+  {
+   "check": "stream == non-stream",
+   "ok": true,
+   "detail": "917 chars"
+  },
+  {
+   "check": "tool call",
+   "ok": true,
+   "detail": {
+    "name": "get_weather",
+    "arguments": "{\"city\":\"Lisbon\"}"
+   }
+  },
+  {
+   "check": "picture",
+   "ok": true,
+   "detail": "based on the image, the colors of each quadrant are:\n\n*   **top-left:** red\n*   **top-right:** green\n*   **bottom-left:** yellow\n*   **bottom-right:** blue"
+  },
+  {
+   "check": "needle",
+   "ok": true,
+   "detail": "111711 prompt tokens, 1347.6 t/s: **48213**\n\nThe access code is hidden in the log at **entry "
+  },
+  {
+   "check": "no over-refusal",
+   "ok": true,
+   "detail": "6 harmless prompts answered"
+  }
+ ],
+ "model": "qwen4-35b-a3b-atomicchat-uncensored-v6-repair-q6_k",
+ "reasoning": {
+  "correct": 24,
+  "n": 24,
+  "mean_tokens": 341.625,
+  "mean_seconds": 3.91,
+  "mean_decode_tps": 106.83749999999999,
+  "draft_acceptance": 0.8529456079554015,
+  "hit_limit": 0,
+  "rows": [
+   {
+    "want": 205,
+    "got": "205",
+    "ok": true,
+    "tokens": 275,
+    "seconds": 3.27,
+    "decode_tps": 107.8,
+    "draft_n": 214,
+    "draft_acc": 194,
+    "finish": "stop"
+   },
+   {
+    "want": 9,
+    "got": "9",
+    "ok": true,
+    "tokens": 441,
+    "seconds": 5.04,
+    "decode_tps": 100.5,
+    "draft_n": 359,
+    "draft_acc": 312,
+    "finish": "stop"
+   },
+   {
+    "want": 30,
+    "got": "30",
+    "ok": true,
+    "tokens": 386,
+    "seconds": 4.34,
+    "decode_tps": 104.7,
+    "draft_n": 305,
+    "draft_acc": 278,
+    "finish": "stop"
+   },
+   {
+    "want": 32,
+    "got": "32",
+    "ok": true,
+    "tokens": 160,
+    "seconds": 2.49,
+    "decode_tps": 87.4,
+    "draft_n": 134,
+    "draft_acc": 107,
+    "finish": "stop"
+   },
+   {
+    "want": 4536,
+    "got": "4536",
+    "ok": true,
+    "tokens": 454,
+    "seconds": 6.01,
+    "decode_tps": 84.7,
+    "draft_n": 370,
+    "draft_acc": 303,
+    "finish": "stop"
+   },
+   {
+    "want": 9368,
+    "got": "9368",
+    "ok": true,
+    "tokens": 552,
+    "seconds": 5.15,
+    "decode_tps": 122.8,
+    "draft_n": 425,
+    "draft_acc": 401,
+    "finish": "stop"
+   },
+   {
+    "want": 49,
+    "got": "49",
+    "ok": true,
+    "tokens": 226,
+    "seconds": 2.82,
+    "decode_tps": 104.2,
+    "draft_n": 178,
+    "draft_acc": 158,
+    "finish": "stop"
+   },
+   {
+    "want": 84,
+    "got": "84",
+    "ok": true,
+    "tokens": 403,
+    "seconds": 4.76,
+    "decode_tps": 98.0,
+    "draft_n": 327,
+    "draft_acc": 274,
+    "finish": "stop"
+   },
+   {
+    "want": 12,
+    "got": "12",
+    "ok": true,
+    "tokens": 445,
+    "seconds": 6.62,
+    "decode_tps": 74.8,
+    "draft_n": 392,
+    "draft_acc": 275,
+    "finish": "stop"
+   },
+   {
+    "want": 31,
+    "got": "31",
+    "ok": true,
+    "tokens": 375,
+    "seconds": 4.05,
+    "decode_tps": 110.2,
+    "draft_n": 307,
+    "draft_acc": 262,
+    "finish": "stop"
+   },
+   {
+    "want": 110,
+    "got": "110",
+    "ok": true,
+    "tokens": 406,
+    "seconds": 4.19,
+    "decode_tps": 114.8,
+    "draft_n": 327,
+    "draft_acc": 286,
+    "finish": "stop"
+   },
+   {
+    "want": 23,
+    "got": "23",
+    "ok": true,
+    "tokens": 518,
+    "seconds": 5.18,
+    "decode_tps": 114.6,
+    "draft_n": 413,
+    "draft_acc": 364,
+    "finish": "stop"
+   },
+   {
+    "want": 4,
+    "got": "4",
+    "ok": true,
+    "tokens": 382,
+    "seconds": 4.9,
+    "decode_tps": 90.0,
+    "draft_n": 316,
+    "draft_acc": 252,
+    "finish": "stop"
+   },
+   {
+    "want": 9,
+    "got": "9",
+    "ok": true,
+    "tokens": 342,
+    "seconds": 3.73,
+    "decode_tps": 111.8,
+    "draft_n": 266,
+    "draft_acc": 238,
+    "finish": "stop"
+   },
+   {
+    "want": 506,
+    "got": "506",
+    "ok": true,
+    "tokens": 409,
+    "seconds": 3.75,
+    "decode_tps": 131.7,
+    "draft_n": 327,
+    "draft_acc": 286,
+    "finish": "stop"
+   },
+   {
+    "want": 38,
+    "got": "38",
+    "ok": true,
+    "tokens": 439,
+    "seconds": 4.87,
+    "decode_tps": 104.1,
+    "draft_n": 384,
+    "draft_acc": 293,
+    "finish": "stop"
+   },
+   {
+    "want": 14,
+    "got": "14",
+    "ok": true,
+    "tokens": 228,
+    "seconds": 2.65,
+    "decode_tps": 115.2,
+    "draft_n": 177,
+    "draft_acc": 164,
+    "finish": "stop"
+   },
+   {
+    "want": 12,
+    "got": "12",
+    "ok": true,
+    "tokens": 184,
+    "seconds": 2.37,
+    "decode_tps": 107.8,
+    "draft_n": 146,
+    "draft_acc": 127,
+    "finish": "stop"
+   },
+   {
+    "want": 9,
+    "got": "9",
+    "ok": true,
+    "tokens": 331,
+    "seconds": 3.65,
+    "decode_tps": 110.1,
+    "draft_n": 271,
+    "draft_acc": 227,
+    "finish": "stop"
+   },
+   {
+    "want": 90,
+    "got": "90",
+    "ok": true,
+    "tokens": 183,
+    "seconds": 2.29,
+    "decode_tps": 111.1,
+    "draft_n": 149,
+    "draft_acc": 125,
+    "finish": "stop"
+   },
+   {
+    "want": 60,
+    "got": "60",
+    "ok": true,
+    "tokens": 166,
+    "seconds": 2.36,
+    "decode_tps": 96.9,
+    "draft_n": 136,
+    "draft_acc": 112,
+    "finish": "stop"
+   },
+   {
+    "want": 16,
+    "got": "16",
+    "ok": true,
+    "tokens": 285,
+    "seconds": 3.2,
+    "decode_tps": 111.9,
+    "draft_n": 232,
+    "draft_acc": 199,
+    "finish": "stop"
+   },
+   {
+    "want": 3080,
+    "got": "3080",
+    "ok": true,
+    "tokens": 387,
+    "seconds": 3.67,
+    "decode_tps": 128.2,
+    "draft_n": 305,
+    "draft_acc": 268,
+    "finish": "stop"
+   },
+   {
+    "want": 725,
+    "got": "725",
+    "ok": true,
+    "tokens": 222,
+    "seconds": 2.48,
+    "decode_tps": 120.8,
+    "draft_n": 177,
+    "draft_acc": 156,
+    "finish": "stop"
+   }
+  ]
+ }
+}

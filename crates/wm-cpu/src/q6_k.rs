@@ -35,8 +35,43 @@ fn sub_scale(x: &[f32]) -> f32 {
     best.1
 }
 
+/// As `sub_scale`, with each candidate's scale refitted to its levels (s = sum x q / sum q^2, ggml's make_qx_quants
+/// without importance weights): the candidate with the least squared error wins.
+fn sub_scale_lsq(x: &[f32]) -> f32 {
+    let mx = x.iter().fold(0f32, |a, &v| if v.abs() > a.abs() { v } else { a });
+    if mx == 0.0 {
+        return 0.0;
+    }
+    let (mut best, mut scale) = (f32::NEG_INFINITY, 0f32);
+    for i in -9..=9 {
+        let is = -(32.0 + 0.1 * i as f32) / mx;
+        let (mut xq, mut qq) = (0f32, 0f32);
+        for &v in x {
+            let q = (v * is).round().clamp(-32.0, 31.0);
+            xq += v * q;
+            qq += q * q;
+        }
+        // residual = sum x^2 - (sum x q)^2 / sum q^2
+        if qq > 0.0 && xq * xq / qq > best {
+            best = xq * xq / qq;
+            scale = xq / qq;
+        }
+    }
+    scale
+}
+
 /// Quantize one row (len a multiple of 256) into GGUF Q6_K blocks.
 pub fn quantize_row(x: &[f32], out: &mut Vec<u8>) {
+    quantize_with(x, out, sub_scale)
+}
+
+/// `quantize_row` with refitted scales (tools/variant_trunk.py). The drafter keeps `quantize_row`: its bytes are pinned
+/// by the acceptance measurements (E102).
+pub fn quantize_row_lsq(x: &[f32], out: &mut Vec<u8>) {
+    quantize_with(x, out, sub_scale_lsq)
+}
+
+fn quantize_with(x: &[f32], out: &mut Vec<u8>, sub_scale: fn(&[f32]) -> f32) {
     assert_eq!(x.len() % 256, 0);
     for blk in x.chunks_exact(256) {
         let mut sc = [0f32; 16];

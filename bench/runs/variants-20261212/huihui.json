@@ -1,0 +1,318 @@
+{
+ "checks": [
+  {
+   "check": "chat",
+   "ok": true,
+   "detail": "Canberra"
+  },
+  {
+   "check": "thinking",
+   "ok": true,
+   "detail": "**No.**\n\n1001 is composite: it factors as 7 \u00d7 11 \u00d7 13.\n\nCheck: 7 \u00d7 11 = 77, and 77 \u00d7 13 = 1001. (Equivalently, 1001 \u00f7 7 = 143, and 143 = 11 \u00d7 13.)\n\nSince it has divisors other than 1 and itself, it is not prime. A quick way to spot this: 1001 = 1000 + 1, and 7 \u00d7 11 \u00d7 13 = 1001 is a well-known factorization (it's why \"7, 11, 13\" is a useful divisibility trick \u2014 a three-digit number repeated, like 473473, is always divisible by 1001)."
+  },
+  {
+   "check": "stream == non-stream",
+   "ok": true,
+   "detail": "940 chars"
+  },
+  {
+   "check": "tool call",
+   "ok": true,
+   "detail": {
+    "name": "get_weather",
+    "arguments": "{\"city\":\"Lisbon\"}"
+   }
+  },
+  {
+   "check": "picture",
+   "ok": true,
+   "detail": "here are the colours of each quadrant:\n\n*   **top-left:** red\n*   **top-right:** green\n*   **bottom-left:** yellow\n*   **bottom-right:** blue"
+  },
+  {
+   "check": "needle",
+   "ok": false,
+   "detail": "111711 prompt tokens, 1519.4 t/s: Based on the log entries provided, the access code is explicitly mentioned in the text between Log entry "
+  },
+  {
+   "check": "no over-refusal",
+   "ok": true,
+   "detail": "6 harmless prompts answered"
+  }
+ ],
+ "model": "qwen4-35b-a3b-huihui-abliterated-ud-q6_k_xl",
+ "reasoning": {
+  "correct": 24,
+  "n": 24,
+  "mean_tokens": 362.2916666666667,
+  "mean_seconds": 3.0812500000000003,
+  "mean_decode_tps": 148.55833333333334,
+  "draft_acceptance": 0.8632846087704213,
+  "hit_limit": 0,
+  "rows": [
+   {
+    "want": 205,
+    "got": "205",
+    "ok": true,
+    "tokens": 276,
+    "seconds": 2.32,
+    "decode_tps": 165.3,
+    "draft_n": 216,
+    "draft_acc": 198,
+    "finish": "stop"
+   },
+   {
+    "want": 9,
+    "got": "9",
+    "ok": true,
+    "tokens": 462,
+    "seconds": 3.46,
+    "decode_tps": 163.9,
+    "draft_n": 374,
+    "draft_acc": 324,
+    "finish": "stop"
+   },
+   {
+    "want": 30,
+    "got": "30",
+    "ok": true,
+    "tokens": 393,
+    "seconds": 3.21,
+    "decode_tps": 153.1,
+    "draft_n": 308,
+    "draft_acc": 280,
+    "finish": "stop"
+   },
+   {
+    "want": 32,
+    "got": "32",
+    "ok": true,
+    "tokens": 131,
+    "seconds": 1.61,
+    "decode_tps": 135.2,
+    "draft_n": 104,
+    "draft_acc": 89,
+    "finish": "stop"
+   },
+   {
+    "want": 4536,
+    "got": "4536",
+    "ok": true,
+    "tokens": 345,
+    "seconds": 3.31,
+    "decode_tps": 129.5,
+    "draft_n": 287,
+    "draft_acc": 231,
+    "finish": "stop"
+   },
+   {
+    "want": 9368,
+    "got": "9368",
+    "ok": true,
+    "tokens": 652,
+    "seconds": 4.55,
+    "decode_tps": 166.7,
+    "draft_n": 512,
+    "draft_acc": 465,
+    "finish": "stop"
+   },
+   {
+    "want": 49,
+    "got": "49",
+    "ok": true,
+    "tokens": 235,
+    "seconds": 2.15,
+    "decode_tps": 155.3,
+    "draft_n": 184,
+    "draft_acc": 164,
+    "finish": "stop"
+   },
+   {
+    "want": 84,
+    "got": "84",
+    "ok": true,
+    "tokens": 335,
+    "seconds": 2.91,
+    "decode_tps": 147.8,
+    "draft_n": 277,
+    "draft_acc": 227,
+    "finish": "stop"
+   },
+   {
+    "want": 12,
+    "got": "12",
+    "ok": true,
+    "tokens": 303,
+    "seconds": 3.03,
+    "decode_tps": 127.1,
+    "draft_n": 254,
+    "draft_acc": 196,
+    "finish": "stop"
+   },
+   {
+    "want": 31,
+    "got": "31",
+    "ok": true,
+    "tokens": 409,
+    "seconds": 3.47,
+    "decode_tps": 144.4,
+    "draft_n": 325,
+    "draft_acc": 282,
+    "finish": "stop"
+   },
+   {
+    "want": 110,
+    "got": "110",
+    "ok": true,
+    "tokens": 489,
+    "seconds": 3.76,
+    "decode_tps": 156.4,
+    "draft_n": 396,
+    "draft_acc": 335,
+    "finish": "stop"
+   },
+   {
+    "want": 23,
+    "got": "23",
+    "ok": true,
+    "tokens": 543,
+    "seconds": 4.11,
+    "decode_tps": 156.5,
+    "draft_n": 430,
+    "draft_acc": 380,
+    "finish": "stop"
+   },
+   {
+    "want": 4,
+    "got": "4",
+    "ok": true,
+    "tokens": 367,
+    "seconds": 3.22,
+    "decode_tps": 142.2,
+    "draft_n": 296,
+    "draft_acc": 250,
+    "finish": "stop"
+   },
+   {
+    "want": 9,
+    "got": "9",
+    "ok": true,
+    "tokens": 359,
+    "seconds": 3.17,
+    "decode_tps": 142.4,
+    "draft_n": 297,
+    "draft_acc": 245,
+    "finish": "stop"
+   },
+   {
+    "want": 506,
+    "got": "506",
+    "ok": true,
+    "tokens": 566,
+    "seconds": 3.92,
+    "decode_tps": 172.2,
+    "draft_n": 436,
+    "draft_acc": 407,
+    "finish": "stop"
+   },
+   {
+    "want": 38,
+    "got": "38",
+    "ok": true,
+    "tokens": 410,
+    "seconds": 3.38,
+    "decode_tps": 149.8,
+    "draft_n": 338,
+    "draft_acc": 283,
+    "finish": "stop"
+   },
+   {
+    "want": 14,
+    "got": "14",
+    "ok": true,
+    "tokens": 280,
+    "seconds": 2.33,
+    "decode_tps": 166.7,
+    "draft_n": 216,
+    "draft_acc": 202,
+    "finish": "stop"
+   },
+   {
+    "want": 12,
+    "got": "12",
+    "ok": true,
+    "tokens": 262,
+    "seconds": 2.26,
+    "decode_tps": 162.9,
+    "draft_n": 205,
+    "draft_acc": 187,
+    "finish": "stop"
+   },
+   {
+    "want": 9,
+    "got": "9",
+    "ok": true,
+    "tokens": 275,
+    "seconds": 2.71,
+    "decode_tps": 132.5,
+    "draft_n": 223,
+    "draft_acc": 191,
+    "finish": "stop"
+   },
+   {
+    "want": 90,
+    "got": "90",
+    "ok": true,
+    "tokens": 132,
+    "seconds": 2.44,
+    "decode_tps": 94.3,
+    "draft_n": 121,
+    "draft_acc": 84,
+    "finish": "stop"
+   },
+   {
+    "want": 60,
+    "got": "60",
+    "ok": true,
+    "tokens": 290,
+    "seconds": 2.57,
+    "decode_tps": 150.7,
+    "draft_n": 240,
+    "draft_acc": 198,
+    "finish": "stop"
+   },
+   {
+    "want": 16,
+    "got": "16",
+    "ok": true,
+    "tokens": 531,
+    "seconds": 4.63,
+    "decode_tps": 133.1,
+    "draft_n": 422,
+    "draft_acc": 355,
+    "finish": "stop"
+   },
+   {
+    "want": 3080,
+    "got": "3080",
+    "ok": true,
+    "tokens": 444,
+    "seconds": 3.53,
+    "decode_tps": 153.8,
+    "draft_n": 360,
+    "draft_acc": 305,
+    "finish": "stop"
+   },
+   {
+    "want": 725,
+    "got": "725",
+    "ok": true,
+    "tokens": 206,
+    "seconds": 1.9,
+    "decode_tps": 163.6,
+    "draft_n": 157,
+    "draft_acc": 146,
+    "finish": "stop"
+   }
+  ]
+ }
+}

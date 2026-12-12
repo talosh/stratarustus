@@ -1,0 +1,14 @@
+{
+ "engine": "00459b0 (strata-wm sha256 64104235...)",
+ "cards": "2x Quadro RTX 6000, shared with transcription jobs",
+ "args": "--serve --max-context 147456",
+ "env": {
+  "WM_Q8_PLANES": "1",
+  "WM_GRAPH": "1"
+ },
+ "sources": {
+  "huihui": "huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF@c0b990558da4a93e491669adda91a94dd202ee28 unsloth/UD-Q6_K_XL shard 1, sha256 4b6db01c...",
+  "atomicchat": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF@dbc6fe05b1d4f517c2a7f166f092b7ff91c844fd AD-Q6_K shard 1, sha256 1567876b...; Repair-LoRA 3b7dcd44...; bf16/ lm_head.weight"
+ },
+ "note": "huihui needle FAIL in huihui.json: answer cut at max_tokens 20; 6/6 found with 200 tokens (speed.jsonl). Speeds unverified: shared cards."
+}

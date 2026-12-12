@@ -51,3 +51,29 @@ What this means:
 - **Q8 keeps attention and SSM in BF16.** Pascal has no BF16 arithmetic, so M0.3 must check how upstream handles it: convert at load, or per use.
 - **The reference engine serves Q8's BF16 dense tensors as Q8_0** (re-quantised at load, `core/native_dense.cpp:204`; E011). Its Q8 dense traffic is therefore about the same as Q6's; the 3.24 GB column above is the file's own precision.
 - All bounds use theoretical bandwidth. M0.2 replaces 288 GB/s with the measured figure.
+
+## Variants
+
+`tools/variant_trunk.py` turns shard 1 of a llama.cpp-layout fine-tune into a trunk file for the two-card engine. The PLE shard is the same
+file as ours (sha256 `537fac73…`) for both variants; tokenizer, picture projector and MTP drafter (`mtp-rt/`) are the base model's.
+
+| Variant | Source | Conversion |
+|---|---|---|
+| huihui | `huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF`, UD-Q6_K_XL | trunk view only, every weight byte-exact (edits in layers 3-31) |
+| atomicchat | `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` v6, AD-Q6_K + Repair LoRA | routed experts of layers 0-2 and 33-39 Q8_0 -> Q6_K (**lossy**, below); LoRA merged into `output.weight` from the BF16 head; `ple_key` / `ple_value` widened Q8_0 -> F32 (exact: as Q8_0 they silently disable the chunked prefill) |
+
+Checks (VAR1, `bench/runs/variants-20261212`; l2-code1, 202 positions):
+
+| | q6 | huihui | atomicchat |
+|---|---|---|---|
+| Engine vs its own wm-ref, mean KL / top-1 | 4.4e-3 / 98.5% | 4.5e-3 / 99.0% | 5.7e-3 / 97.5% |
+| wm-ref vs the base model, mean KL / top-1 | - | 1.2e-2 / 97.5% | 5.0e-2 / 94.6% |
+| 24 reasoning problems: correct, mean tokens | 24, 365 | 24, 362 | 24, 342 |
+| MTP acceptance on them | 85.1% | 86.3% | 85.3% |
+| Needle, 30K / 33K / 124K, two rounds | 6/6 | 6/6 | 6/6 |
+
+- Requantised vs native Q8_0 experts (wm-ref): mean KL 3.3e-3, top-1 96.5%.
+- AtomicChat reports 21% fewer tokens for AD-Q6_K against **its previous release**; our set is too small and easy to confirm or refute it.
+- Speeds are unverified: other jobs used the cards (the unchanged q6 ranged 36-118 t/s on one prompt).
+- **Open: native Q8_0 experts** (owner, 2026-12-12: converted for now, revisit later). Needs mixed Q6_K / Q8_0 layers in loader, decode,
+  verify windows and chunked prefill (decode kernels exist on `rtx6000-t1`); about +0.93 GiB per card and +1.8% bytes per token (estimates).
