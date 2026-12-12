@@ -7,7 +7,7 @@ Each gate is **passed**, **failed** or **untested**, with its evidence. Untested
 
 | Gate | Status | Evidence |
 |---|---|---|
-| CUDA kernel tests (`WM_GPU_TESTS`) | untested this campaign | |
+| CUDA kernel tests (`WM_GPU_TESTS`) | passed (after test fixes) | `WM_GPU_TESTS=1 cargo test --release -p wm-cuda`, default and `WM_KV=f32`: all pass. Two tests were stale, not the kernels: `qsa` never set the kernels' f16-key flag (the engine does at load), so the kernels wrote f32 keys into the half-size buffer; `attn_decode`/`qsa` held f16 KV (the C3 default) to the f32 tolerance. Fixed in the tests; f32 modes keep the exact tolerances |
 | Rust workspace tests | passed (27 suites) | `cargo test --release`, 2026-12-11, after Q6F-I1 |
 | Westmere ISA audit | passed | `tools/check_isa.sh`: 0 VEX/EVEX in `strata-wm` |
 | Pascal compatibility | passed | sm_61 build; all runs on the P5000s |
@@ -18,7 +18,7 @@ Each gate is **passed**, **failed** or **untested**, with its evidence. Untested
 | No OOM in validated conditions | passed | staging soak (below) incl. 59 long-document requests to 120K at the 256K ceiling, plus the API smoke's 261881-token request: no CUDA errors |
 | Incremental context reuse | passed | RESUME extension; Q6F-I1 checkpoint restore at 16K and 98K, ids equal to cold |
 | Cancellation and resume | passed at 32K (resident) | `robust_test.py` S2/S3/S5 |
-| Cancellation and resume, paged KV | passed | `bench/runs/q6f-j-robust`: paged without promotion, and with promotion + growth (`WM_KV_GROW=0` and default): S1-S6 all pass |
+| Cancellation and resume, paged KV | passed (also re-run on the RC binary: resident and paged + promotion, S1-S6 all pass, `bench/runs/q6f-q12-robust`) | `bench/runs/q6f-j-robust`: paged without promotion, and with promotion + growth (`WM_KV_GROW=0` and default): S1-S6 all pass |
 | Embedding service stable | passed (in-process, staging binary) | `bench/runs/q6f-e-embed`: 1-cos 3e-9 vs the CPU reference; 2673 requests during a 32K prefill, 0 failures, p50 8.8 ms, LLM ids unchanged (prefill +6% under that load); released for a 128K prompt and reloaded exactly (first request 5.5 s) |
 | API functionality | passed (RC binary, 256K ceiling) | `bench/runs/q6f-rc-api/smoke.json`: 19/19 checks: health, models, chat, stream == non-stream, thinking on/off, tool call + tool result, RESUME, disconnect -> STOP, over-context 400, max_tokens shortened at 131K + 3431, 261881-token prompt decoded to the end of the context, logprobs, logit_bias, greedy API == `generate` |
 | Short-context performance | passed | 8K prefill 1,040 t/s, greedy 69.7 t/s (baseline) |
