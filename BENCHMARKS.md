@@ -273,6 +273,22 @@ At the 256K ceiling (capacity 262,144, `bench/runs/q6r-final-7fd1479-cap256k`, 2
 - Prefill is within 0.6% of the capacity = prompt + 512 runs. Decode is the same, because the KV is sized to occupancy (C10).
 - The ids are identical to the prompt + 512 runs.
 
+## Q6 RC2 final candidate (rc2-gen d7a9eb0: G1-G4, G7, G11-G14 default on), 2026-12-12
+
+`bench/ctx/sweep.sh`, 400 new tokens, capacity n + 512; RC2 1 rep (time budget), RC1 reference `bench/runs/q6r-final-7fd1479` (2 reps). Run: `bench/runs/rc2-final-d7a9eb0`. Proposal: docs/Q6_RC2_PROPOSAL.md.
+
+| Context | Prefill t/s RC1 → RC2 | Greedy t/s RC1 → RC2 | MTP t/s RC1 → RC2 | free MiB during decode (card 0 / card 1) | KV | Needle | ids == RC1 |
+|---|---|---|---|---|---|---|---|
+| 8K | 1172.8 → 1157.1 (-1.3%) | 69.7 → 70.8 (+1.6%) | 114.7 → 134.5 (+17.3%) | 1416/1408 (RC1 1408/1438) | resident | ok | 2/2 full; accepted 282→282 |
+| 32K | 1186.0 → 1186.6 (+0.1%) | 69.2 → 70.1 (+1.3%) | 83.1 → 93.1 (+12.0%) | 1140/1134 (RC1 1132/1164) | resident | ok | 2/2 full; accepted 184→184 |
+| 128K | 1079.0 → 1076.2 (-0.3%) | 66.2 → 67.3 (+1.7%) | 71.3 → 82.2 (+15.2%) | 114/106 (RC1 104/134) | promoted | ok | 2/2 full; accepted 183→183 |
+
+- MTP decode +12 to +17% over RC1 (+4 to +6% over the 9597090 candidate below); greedy +1.3 to +1.7%.
+- Output ids identical to RC1 in full (`raw/*.ids`), MTP acceptance identical.
+- Prefill unchanged. The 8K MTP row (1,157) was noise: four alternating 8K MTP runs with G13 / G14 off and on gave 1,170-1,173 t/s, equal to RC1's 1,173. Greedy 8K prefill 1,198 vs 1,199.
+- At the release ceiling (capacity 262,144), 128K MTP: 81.8 t/s vs RC1 72.0, needle ok, ids identical, KV promoted; card 1 free during decode 64 MiB (RC1 92). Run: `bench/runs/rc2-final-d7a9eb0-cap256k`.
+- Card 1 free memory at the 128K + MTP edge 106 MiB (RC1 134): G13's 37 MiB draft-head copy. KV still promoted.
+
 ## Q6 RC2 candidate (rc2-gen 9597090: G1 + G2 + G3 + G3b + G4 default on), 2026-12-12
 
 Same sweep as the Q6R final (`bench/ctx/sweep.sh`, 400 new tokens, 2 reps, capacity n + 512, ids identical across reps); the RC1 reference is `bench/runs/q6r-final-7fd1479` (q6-rc1's engine source). Run: `bench/runs/rc2-cand-9597090`. All changes exact: greedy ids and MTP acceptance counts are unchanged; only speed differs.

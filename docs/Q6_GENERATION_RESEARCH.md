@@ -115,7 +115,14 @@ Verify windows (MTP, depth 3, cut 0.8): window wall time by width, from `WM_SPEC
     - Agent tests: 6/6 greedy and 6/6 sampled, 0 bad tool calls (up to 68K-token conversations).
     - Robustness: resident and paged + promotion, all scenarios pass.
     - Checkpoint restore == cold, and with a forced demotion == cold.
-  - Still to run at the final freeze: the full sweep and 2 h soak on the final candidate.
+  - Final candidate rc2-gen d7a9eb0 (G1-G4, G7, G11-G14 default on), shortened qualification (owner time budget about 1 h), exclusive GPU:
+    - CUDA kernel tests (default and f32 KV) and workspace tests pass; ISA 0 VEX.
+    - Sweep 8K / 32K / 128K, MTP + greedy, 1 rep: all needles; ids identical to RC1 in full; MTP +12 to +17% vs RC1.
+    - API smoke 18/18; agent tests 6/6 greedy and 6/6 sampled; robustness resident and paged + promotion pass; checkpoint == cold, also with a forced demotion.
+    - 128K at the release ceiling (262,144), MTP: 81.8 t/s vs RC1 72.0, needle ok, ids identical, promoted; card 1 free 64 MiB (RC1 92).
+    - 8K MTP prefill re-check, G13 / G14 off / on alternating: 1,170-1,173 t/s, equal to RC1 (no prefill regression).
+    - Not run: 2 h soak (no RC2 build has had one), full 512-252K sweep, 256K-ceiling runs at 64K / 96K.
+    - Proposal: docs/Q6_RC2_PROPOSAL.md.
 
 - **Decode routed experts: what bounds them (RC2-G9 / G10, 2026-12-12):**
   - Per token, gate/up 44.8 µs + down 23.2 µs per layer (40 layers), about 19% of a greedy token.

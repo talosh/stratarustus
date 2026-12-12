@@ -108,6 +108,7 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
   - `WM_MOE_R=0` restores the tiled expert kernels (Q6R-3/4 pipelined gate_up `moe_q6pf_k`, expert-major down `moe_q6em_k`).
   - `WM_MMQ_R8=0` restores the 4 × 4 dense tile (Q6R-5 `mmq_r8_k`).
   - The Q6R-2 transposed expert tile has no switch.
+- RC2 final candidate: rc2-gen d7a9eb0, proposal and qualification in docs/Q6_RC2_PROPOSAL.md (cutover = owner; the 2 h soak is still to run). Frozen binary `target/rc2-d7a9eb0/strata-wm` (local).
 - RC2 generation research (branch `rc2-gen`, docs/Q6_GENERATION_RESEARCH.md; default on in `rc2-gen`, `=0` reverts each; q6-rc1 / main unchanged):
   - `WM_MTP_KVONLY=0` reverts (RC2-G1): the drafter's catch-up rows stop after their K/V write (bitwise).
   - `WM_WIN_ROWK=0` reverts (RC2-G3): T-row route / inject / gated-add and the T-row shared-expert SwiGLU in verify windows (bitwise).
