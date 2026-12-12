@@ -2585,3 +2585,58 @@ mod sys_dev {
         pub fn cudaGetDeviceCount(n: *mut i32) -> i32;
     }
 }
+
+/// V1 (vision): one device's interleaved M-RoPE table, int32 [cells][3] (t, h, w), read by the rotary kernels
+/// (attn_decode.cu `attn_prep_k`, qsa.cu `norm_rope128`) in place of the cell index. While no table is active the
+/// kernels rotate by the cell exactly as before. Dropping the table clears the kernels' pointer first.
+pub struct MropeTable {
+    dev: i32,
+    buf: DeviceBuffer<i32>,
+    active: bool,
+}
+extern "C" {
+    fn wm_mrope_set_attn(tab: *const i32) -> c_int;
+    fn wm_mrope_set_qsa(tab: *const i32) -> c_int;
+}
+fn mrope_point(dev: i32, tab: *const i32) -> Result<()> {
+    set_device(dev)?;
+    // SAFETY: sets this device's __device__ pointer (cudaMemcpyToSymbol on the legacy stream: ordered after the
+    // kernels already queued on the blocking streams); `tab` is null or a live device buffer on `dev`
+    ck(unsafe { wm_mrope_set_attn(tab) })?;
+    ck(unsafe { wm_mrope_set_qsa(tab) })
+}
+impl MropeTable {
+    pub fn new(dev: i32, cells: usize) -> Result<Self> {
+        set_device(dev)?;
+        let _m = mem::scope(mem::Tag::ScratchDecode);
+        Ok(MropeTable { dev, buf: DeviceBuffer::new(cells * 3)?, active: false })
+    }
+    pub fn cells(&self) -> usize {
+        self.buf.len() / 3
+    }
+    /// Uploads `tab` (at most `cells()` rows of (t, h, w)) and points this device's kernels at it.
+    pub fn activate(&mut self, tab: &[i32]) -> Result<()> {
+        assert!(tab.len() % 3 == 0 && tab.len() <= self.buf.len());
+        set_device(self.dev)?;
+        self.buf.copy_from(tab)?;
+        mrope_point(self.dev, self.buf.as_ptr())?;
+        self.active = true;
+        Ok(())
+    }
+    /// Back to the identity (the kernels rotate by the cell index).
+    pub fn deactivate(&mut self) -> Result<()> {
+        if self.active {
+            mrope_point(self.dev, std::ptr::null())?;
+            self.active = false;
+        }
+        Ok(())
+    }
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+}
+impl Drop for MropeTable {
+    fn drop(&mut self) {
+        let _ = self.deactivate();
+    }
+}

@@ -9,7 +9,9 @@
 //!   stdout, per request: [RESUME n] PP <done> <total> <ms> <tok/s> (per prefill chunk), T <id> (per token), STAT ...,
 //!                        DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel> <accepted> <drafted> <reused> 0 0
 //!   stdin, any time:     STOP (ends the running request: DONE ... cancel), QUIT or EOF (exit)
-//!   errors:              ERR <text> (bad request: the engine stays up); refused keys: image, img_keys, hold
+//!   with --vision (V1):  GENI <max_new> [key=value ... img_keys=HEX,...] <embeddings file> <id,id,...>: pictures as
+//!                        strata-vision SVE1 records on their <|image_pad|> runs (src/vision.rs, upstream generate.cpp)
+//!   errors:              ERR <text> (bad request: the engine stays up); refused keys: image, hold
 //!   with logprobs=K:     after each `T <id>` an `LP <logprob> [id:logprob ...]` line (upstream emit_lp_line: raw logits,
 //!                        before bias, penalties and temperature; such a request runs the host-logits path)
 //!
@@ -62,6 +64,8 @@ struct Req {
     allowed: Vec<u32>,       // allowed=a,b,...: the LP line lists these ids instead of the top K
     mtp_depth: Option<usize>, // Q6F-D: mtp_depth=N (0 = no drafts) for this request (default: the engine's)
     mtp_min: Option<f32>,     // Q6F-D: mtp_min=F chain cut for this request
+    emb_file: Option<String>, // V1: GENI's embeddings file (pictures)
+    img_keys: Vec<u64>,       // V1: img_keys=HEX,...: the server's key of each picture (prompt order)
     ids: Vec<u32>,
 }
 
@@ -130,9 +134,12 @@ fn lp_line(row: &[f32], token: u32, k: i64, allowed: &[u32]) -> String {
 
 fn parse_gen(line: &str) -> Result<Req, String> {
     let w: Vec<&str> = line.split_whitespace().collect();
-    if w.len() < 3 || w[0] != "GEN" {
-        return Err("expected: GEN <max_new> [key=value ...] <ids>".into());
+    let geni = w.first() == Some(&"GENI");
+    if w.len() < if geni { 4 } else { 3 } || !(w[0] == "GEN" || geni) {
+        return Err("expected: GEN <max_new> [key=value ...] <ids> or GENI <max_new> [key=value ...] <file> <ids>".into());
     }
+    // GENI: the embeddings file is the token before the ids (upstream: the first token without '=')
+    let keys_end = if geni { w.len() - 2 } else { w.len() - 1 };
     let mut r = Req {
         max_new: w[1].parse().map_err(|_| "bad max_new")?,
         temperature: 0.0,
@@ -151,9 +158,11 @@ fn parse_gen(line: &str) -> Result<Req, String> {
         allowed: vec![],
         mtp_depth: None,
         mtp_min: None,
+        emb_file: if geni { Some(w[w.len() - 2].to_string()) } else { None },
+        img_keys: vec![],
         ids: vec![],
     };
-    for kv in &w[2..w.len() - 1] {
+    for kv in &w[2..keys_end] {
         let (k, v) = kv.split_once('=').ok_or(format!("bad key {kv}"))?;
         let f = || v.parse::<f64>().map_err(|_| format!("bad value {kv}"));
         match k {
@@ -171,7 +180,12 @@ fn parse_gen(line: &str) -> Result<Req, String> {
             "penalty_last_n" => r.pen_last_n = f()? as i64,
             "pen_from" => r.pen_from = f()? as i64,
             "prefill" => r.prefill_only = f()? != 0.0,
-            "image" | "img_keys" => return Err("image: this engine has no picture reader".into()),
+            "image" => return Err("image: this engine takes pictures as GENI embeddings (strata-vision), not image= paths".into()),
+            "img_keys" => {
+                for h in v.split(',').filter(|h| !h.is_empty()) {
+                    r.img_keys.push(u64::from_str_radix(h, 16).map_err(|_| format!("bad value {kv}"))?);
+                }
+            }
             "logprobs" => {
                 let k = v.parse().map_err(|_| "logprobs: expected an integer in 0..20")?;
                 if !(0..=20).contains(&k) {
@@ -384,6 +398,11 @@ struct Server<'a> {
     en: AnyEngine<'a>,
     st: Option<AnyState>,
     resident: Vec<u32>, // tokens fed into `st`
+    /// V1: the pictures among `resident` (a picture's cells all hold the pad id: the prefix reuse compares these too)
+    spans: Vec<crate::vision::Span>,
+    /// V1: --vision given and the engine takes pictures
+    vision: bool,
+    pad: u32,
     /// Q6F-I1: prompt-end checkpoints of `st` (oldest first, at most 2), each valid while `resident` keeps its prefix
     ckpts: Vec<wm_engine::TpCheckpoint>,
     max_ctx: usize,
@@ -406,6 +425,7 @@ impl Server<'_> {
         self.st = None; // free the old state's buffers first
         self.st = Some(self.en.new_state_ctx(self.max_ctx)?);
         self.resident.clear();
+        self.spans.clear();
         self.ckpts.clear();
         Ok(())
     }
@@ -417,9 +437,30 @@ impl Server<'_> {
             self.out.line(&format!("ERR context: the prompt has {n} tokens, the context holds {}", self.max_ctx));
             return Ok(());
         }
-        // prefix reuse: continue when the prompt extends what the state holds
-        let reuse = !self.resident.is_empty() && n > self.resident.len() && q.ids[..self.resident.len()] == self.resident[..];
+        // V1: the request's pictures on their pad runs (rows, spans, the M-RoPE table of every reachable cell)
+        let placed = match &q.emb_file {
+            None => None,
+            Some(_) if !self.vision => {
+                self.out.line("ERR this engine was started without --vision");
+                return Ok(());
+            }
+            Some(f) => {
+                let cells = self.max_ctx.div_ceil(4) * 4;
+                match crate::vision::read_sve(f).and_then(|p| crate::vision::place(&q.ids, self.pad, p, &q.img_keys, cells)) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        self.out.line(&format!("ERR {e}"));
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        let no_spans = vec![];
+        let req_spans = placed.as_ref().map_or(&no_spans, |p| &p.spans);
+        // prefix reuse: continue when the prompt extends what the state holds (V1: pictures compare by key)
         let common = self.resident.iter().zip(&q.ids).take_while(|(a, b)| a == b).count();
+        let common = crate::vision::common_cells(common, &self.spans, req_spans);
+        let reuse = !self.resident.is_empty() && n > self.resident.len() && common == self.resident.len();
         // Q6F-I1: a prompt that leaves the fed tokens after a checkpoint rewinds to the latest checkpoint at or before
         // the divergence (at least one prompt row must follow it: the prompt pass rebuilds a paged state's pool)
         let ck = if reuse || self.st.is_none() || ckpt_off() {
@@ -446,6 +487,7 @@ impl Server<'_> {
             self.en.restore(self.st.as_mut().unwrap(), &self.ckpts[i])?;
             self.ckpts.truncate(i + 1);
             self.resident.truncate(p);
+            crate::vision::truncate(&mut self.spans, p);
             eprintln!("[serve] checkpoint restored at {p} (common {common}) in {:.1} ms", t_r.elapsed().as_secs_f64() * 1e3);
         } else if !reuse || self.st.is_none() {
             self.fresh_state()?;
@@ -454,6 +496,17 @@ impl Server<'_> {
         if start > 0 {
             self.out.line(&format!("RESUME {start}"));
         }
+        // V1: the positions (pictures: the request's table; text: the identity) and the picture rows of this prompt
+        let req_spans = req_spans.clone();
+        match placed {
+            Some(p) => {
+                eprintln!("[serve] GENI: {} picture(s), {} picture rows", p.spans.len(), p.rows.rows.len() / crate::vision::D);
+                self.en.set_mrope(self.st.as_mut().unwrap(), Some(&p.table))?;
+                self.en.set_images(self.st.as_mut().unwrap(), Some(p.rows))?;
+            }
+            None => self.en.set_mrope(self.st.as_mut().unwrap(), None)?,
+        }
+        let has_img = !req_spans.is_empty();
         // prefill: everything but the last prompt token in one engine call (C8c), PP lines and STOP between the
         // engine's chunks
         let mut st = self.st.take().unwrap();
@@ -496,6 +549,12 @@ impl Server<'_> {
                     eprintln!("[serve] checkpoint at {fed} in {:.1} ms", t_c.elapsed().as_secs_f64() * 1e3);
                 }
             }
+        }
+        // V1: the rows are in the KV now; the state holds the request's pictures up to what was fed
+        if has_img {
+            self.en.set_images(&mut st, None)?;
+            self.spans = req_spans;
+            crate::vision::truncate(&mut self.spans, self.resident.len());
         }
         if fed > start {
             let ms = t_req.elapsed().as_secs_f64() * 1e3;
@@ -562,7 +621,8 @@ impl Server<'_> {
             finish = "stop";
         }
         let mut next_drafts: Vec<(u32, f32)> = vec![];
-        let depth = q.mtp_depth.unwrap_or(self.depth);
+        // V1: WM_VISION_MTP=0 decodes picture requests without drafts (MTP stays exact either way: drafts are verified)
+        let depth = if has_img && std::env::var("WM_VISION_MTP").as_deref() == Ok("0") { 0 } else { q.mtp_depth.unwrap_or(self.depth) };
         let chain_min = q.mtp_min.unwrap_or(self.chain_min);
         let use_mtp = self.mtp && depth > 0;
         if finish != "stop" && made < max_new && use_mtp {
@@ -720,6 +780,8 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     let mut embed_on = std::env::var("WM_EMBED").as_deref() != Ok("off");
     let mut embed_cfg_path: Option<String> = None;
     let mut embed_args: Vec<String> = vec![];
+    // V1: --vision (the Python server adds it for a config with a "vision" section): GENI requests carry pictures
+    let mut vision = false;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -736,6 +798,10 @@ pub fn serve(args: &[String]) -> Result<(), String> {
             "--max-context" => {
                 max_ctx = v.parse::<usize>().map_err(|_| "--max-context")?;
                 i += 2;
+            }
+            "--vision" => {
+                vision = true;
+                i += 1;
             }
             "--no-embed" => {
                 embed_on = false;
@@ -846,10 +912,18 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         }
         let _ = tx.send(Ctl::Eof);
     });
+    let vision = vision && en.images_ok();
+    let pad = crate::vision::image_pad(&ggufs);
+    if vision {
+        eprintln!("[strata-wm] pictures on: GENI embeddings (strata-vision SVE1), image pad {pad}, M-RoPE");
+    }
     let mut s = Server {
         en,
         st: None,
         resident: vec![],
+        spans: vec![],
+        vision,
+        pad,
         ckpts: vec![],
         max_ctx,
         mtp,
@@ -862,8 +936,9 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     };
     s.fresh_state()?;
     s.out.line(&format!(
-        "INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model={model_name} layers=40 vocab={VOCAB} chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec={} images=0 loop=0",
-        if mtp { "mtp" } else { "off" }
+        "INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model={model_name} layers=40 vocab={VOCAB} chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec={} images={} loop=0",
+        if mtp { "mtp" } else { "off" },
+        vision as u8
     ));
     s.out.line(&format!("READY {max_ctx} stop"));
     while !s.quit {
@@ -878,7 +953,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         match l {
             "" | "STOP" => continue,
             "QUIT" => break,
-            _ if l.starts_with("GEN ") => match parse_gen(l) {
+            _ if l.starts_with("GEN ") || l.starts_with("GENI ") => match parse_gen(l) {
                 Ok(q) => {
                     if let Err(e) = s.run(q) {
                         s.out.line(&format!("ERR forward: {e}"));

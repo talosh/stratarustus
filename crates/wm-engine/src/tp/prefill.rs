@@ -508,11 +508,15 @@ impl<'a> TpEngine<'a> {
             st.ple.push_token(tok);
         }
         st.ple.pos = pos0 + t - 1;
-        let TpState { pf, ple, .. } = st;
+        let TpState { pf, ple, img, .. } = st;
         let p = pf.as_mut().unwrap();
         p.stage_x.clear();
-        for &tok in tokens {
-            p.stage_x.extend_from_slice(&self.reference.embedding(tok));
+        for (j, &tok) in tokens.iter().enumerate() {
+            // V1: a picture cell takes its row from the reader instead of the pad token's embedding
+            match img.as_ref().and_then(|m| m.row(pos0 + j)) {
+                Some(r) => p.stage_x.extend_from_slice(r),
+                None => p.stage_x.extend_from_slice(&self.reference.embedding(tok)),
+            }
         }
         p.stage_e.clear();
         p.stage_e.resize(t * D, 0.0);
@@ -1021,7 +1025,7 @@ impl<'a> TpEngine<'a> {
         let m = self.mtp.as_ref().ok_or("no MTP drafter")?;
         cu::set_device(self.devs[0]).map_err(e)?;
         let n = next.len();
-        let TpState { pf, mtp, .. } = st;
+        let TpState { pf, mtp, img, .. } = st;
         let p = pf.as_mut().unwrap();
         let ms = mtp.as_mut().ok_or("no MTP state")?;
         if ms.side_pending {
@@ -1046,8 +1050,12 @@ impl<'a> TpEngine<'a> {
         }
         // inputs: next-token embeddings
         let mut emb = Vec::with_capacity(n * D);
-        for &tk in next {
-            emb.extend_from_slice(&self.reference.embedding(tk));
+        for (i, &tk) in next.iter().enumerate() {
+            // V1: row i's next token is cell pos0 + i + 1; a picture cell gives its reader row
+            match img.as_ref().and_then(|m| m.row(pos0 + i + 1)) {
+                Some(r) => emb.extend_from_slice(r),
+                None => emb.extend_from_slice(&self.reference.embedding(tk)),
+            }
         }
         sc.emb.slice_mut(0, n * D).copy_from(&emb).map_err(e)?;
         {

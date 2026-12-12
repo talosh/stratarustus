@@ -35,6 +35,10 @@
     - CUDA, workspace and ISA gates pass. KL vs exact mode to 128K is unchanged: logits byte-identical to the RC.
     - Deployment and rollback: [docs/Q6_DEPLOYMENT.md](docs/Q6_DEPLOYMENT.md).
 
+- **Vision (V1, branch `vision`, [docs/VISION.md](docs/VISION.md)).** Pictures through upstream's own path: the frontend and `strata-vision` (CUDA, mmproj-BF16) unchanged, `GENI` + M-RoPE + picture rows in the engine.
+  - Text bitwise unchanged (475 protocol lines vs 0da87d9); acceptance 10/10; MTP on = off; 7/10 token-identical to upstream's engine on the same GENI lines, the rest same content.
+  - ikuri's MCP `vision_frame` returns the webcam frame as a picture and chatus forwards tool pictures, so the model looks when it wants.
+
 ## Open owner decisions
 
 - **Production cutover.** `strata-wm --serve` replacing upstream Strata on :8080, and a unit to run it, which would also put the embedder on :8095. Not done: services are the owner's.

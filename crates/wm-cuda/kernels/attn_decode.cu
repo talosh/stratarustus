@@ -9,6 +9,15 @@
 
 namespace {
 constexpr int HD = 256, MAXCTX = 2048;
+// V1 (vision): interleaved M-RoPE (upstream engine/include/strata/kernels/mrope.hpp at the pin, ggml IMROPE, sections
+// 11/11/10): null (the default) = the rotary position is the cell, exactly as before. Set, it is this device's int32
+// [cells][3] (t, h, w) table and rotary pair i (0 .. rope_dims/2-1) turns by tab[cell * 3 + i % 3]. Only the angle
+// reads it: KV rows, paging and the causal limit stay cell indices.
+__device__ const int* g_mrope = nullptr;
+__device__ __forceinline__ int mrope_pos(int cell, int pair) {
+    const int* t = g_mrope;
+    return t ? __ldg(t + (size_t) cell * 3 + pair % 3) : cell;
+}
 // head counts are runtime (a card of the H2 split holds 8 q / 1 kv head)
 
 
@@ -74,7 +83,7 @@ __global__ void __launch_bounds__(256) attn_prep_k(const float* __restrict__ qg,
     const int half = rope_dims / 2;
     if (d < rope_dims) {
         const int i = d < half ? d : d - half;
-        const double ang = (double) pos * pow((double) base, -2.0 * i / rope_dims);
+        const double ang = (double) mrope_pos(pos, i) * pow((double) base, -2.0 * i / rope_dims);
         const float c = (float) cos(ang), s = (float) sin(ang);
         y = d < half ? buf[d] * c - buf[d + half] * s : buf[d] * c + buf[d - half] * s;
     }
@@ -552,4 +561,9 @@ __global__ void ring_sel_k(const int* __restrict__ posp, int ring, int* __restri
 extern "C" int wm_ring_sel(const int* pos, int t, int ring, int* sel, void* stream) {
     ring_sel_k<<<dim3((NSEL + 255) / 256, t), 256, 0, (cudaStream_t) stream>>>(pos, ring, sel);
     return (int) cudaGetLastError();
+}
+
+// V1: this device's M-RoPE table for attn_prep_k (null: identity). Call with the device current.
+extern "C" int wm_mrope_set_attn(const int* tab) {
+    return (int) cudaMemcpyToSymbol(g_mrope, &tab, sizeof(tab));
 }

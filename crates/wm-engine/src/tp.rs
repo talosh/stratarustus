@@ -85,8 +85,28 @@ pub struct TpCheckpoint {
     bufs: Vec<Vec<f32>>,
 }
 
+/// V1 (vision): picture rows for prompt cells (strata-vision SVE1 records, already projected to the model width). A
+/// cell listed here takes its row in place of its token's embedding in the prompt pass, and the MTP drafter takes it
+/// as that cell's "next token" input. The token id stays the image pad (the PLE n-gram hash reads it, as upstream).
+#[derive(Default)]
+pub struct ImgRows {
+    /// absolute cell -> row index into `rows`
+    pub cells: std::collections::HashMap<usize, usize>,
+    /// [rows][D]
+    pub rows: Vec<f32>,
+}
+impl ImgRows {
+    pub fn row(&self, cell: usize) -> Option<&[f32]> {
+        self.cells.get(&cell).map(|&r| &self.rows[r * D..(r + 1) * D])
+    }
+}
+
 pub struct TpState {
     layers: Vec<[LayerState; 2]>,
+    /// V1: picture rows of the prompt being fed (None: text only)
+    pub img: Option<ImgRows>,
+    /// V1: the M-RoPE tables (one per card; the drafter shares card 0's), created at the first picture
+    mrope: Vec<cu::MropeTable>,
     ple: wm_ref::State,
     sc: Vec<Scratch>,
     ar: cu::Allreduce2,
@@ -549,7 +569,34 @@ impl<'a> TpEngine<'a> {
             }
             None => None,
         };
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, img: None, mrope: vec![], ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+    }
+
+    /// V1: the rotary positions of cells 0 .. tab.len() / 3 (t, h, w), or None for the identity (text). The table is
+    /// sized to the state's capacity at the first call; rows past `tab` keep what was there last (callers pass every
+    /// cell a request can reach).
+    pub fn set_mrope(&self, st: &mut TpState, tab: Option<&[i32]>) -> R<()> {
+        match tab {
+            None => {
+                for t in &mut st.mrope {
+                    t.deactivate().map_err(e)?;
+                }
+            }
+            Some(tab) => {
+                if tab.len() / 3 > st.cap {
+                    return Err(format!("M-RoPE table of {} cells for a state of {}", tab.len() / 3, st.cap));
+                }
+                if st.mrope.is_empty() {
+                    for c in 0..2 {
+                        st.mrope.push(cu::MropeTable::new(self.devs[c], st.cap).map_err(e)?);
+                    }
+                }
+                for t in &mut st.mrope {
+                    t.activate(tab).map_err(e)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).
