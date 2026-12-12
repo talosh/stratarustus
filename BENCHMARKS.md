@@ -273,6 +273,30 @@ At the 256K ceiling (capacity 262,144, `bench/runs/q6r-final-7fd1479-cap256k`, 2
 - Prefill is within 0.6% of the capacity = prompt + 512 runs. Decode is the same, because the KV is sized to occupancy (C10).
 - The ids are identical to the prompt + 512 runs.
 
+## Q6 RC2 candidate (rc2-gen 9597090: G1 + G2 + G3 + G3b + G4 default on), 2026-12-12
+
+Same sweep as the Q6R final (`bench/ctx/sweep.sh`, 400 new tokens, 2 reps, capacity n + 512, ids identical across reps); the RC1 reference is `bench/runs/q6r-final-7fd1479` (q6-rc1's engine source). Run: `bench/runs/rc2-cand-9597090`. All changes exact: greedy ids and MTP acceptance counts are unchanged; only speed differs.
+
+| Context | Prefill t/s | vs RC1 | Greedy decode t/s | MTP emitted t/s | KV during decode | Needle |
+|---|---|---|---|---|---|---|
+| 512 | 867 | -4.9% | 75.0 | 97.8 | resident | ok |
+| 2K | 1,106 | -0.6% | 70.4 | 114.2 | resident | ok |
+| 8K | 1,173 | +0.0% | 70.6 | 126.8 | resident | ok |
+| 16K | 1,187 | +0.0% | 70.2 | 94.7 | resident | ok |
+| 32K | 1,186 | -0.0% | 70.0 | 89.3 | resident | ok |
+| 48K | 1,179 | +0.1% | 69.7 | 104.8 | resident | ok |
+| 64K | 1,142 | -0.0% | 69.0 | 104.1 | promoted | ok |
+| 80K | 1,126 | -0.0% | 68.4 | 125.2 | promoted | ok |
+| 96K | 1,112 | +0.2% | 68.1 | 84.0 | promoted | ok |
+| 112K | 1,096 | +0.1% | 67.6 | 95.3 | promoted | ok |
+| 128K | 1,080 | +0.1% | 67.1 | 77.8 | promoted | ok |
+| 192K | 1,023 | +0.4% | 60.2 | 83.9 | paged | ok |
+| 252K | 967 | +0.0% | 60.5 | 80.3 | paged | ok |
+
+- MTP decode +6 to +11% at every context (8K 114.8 → 126.8, 64K 94.9 → 104.1, 96K 77.8 → 84.0, 128K 70.7 → 77.8); greedy +0.3 to +1.5% (G4).
+- Prefill unchanged from 2K to 252K. At 512 the first rep ran cold (832 t/s MTP); the second rep is within 1% of RC1 (902 vs 911).
+- Sampled serving (G2, not in this table): seeded ids identical; sampled MTP +11 to +15%, sampled plain +6 to +9%.
+
 ## Embeddings: strata-embed, bge-small-en-v1.5 Q8_0 (RTX 6000 host, GPU 1), 2026-12-11
 
 Same model, GGUF and normalisation in every arm; inputs fixed by a seeded generator (config in each run directory).
