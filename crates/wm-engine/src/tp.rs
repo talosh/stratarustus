@@ -551,7 +551,7 @@ impl<'a> TpEngine<'a> {
         let paged = match std::env::var("WM_KV_STORAGE").as_deref() {
             Ok("paged") => qsa_on,
             Ok("resident") => false,
-            _ => cap > 65536 && !self.kv_fits(cap)?,
+            _ => cap > 65536 && !(cu::compute_capability() >= 70 && self.kv_fits(cap)?),
         };
         let resident = std::env::var("WM_KV_RESIDENT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16384).max(4 * 514);
         let n_slots = cu::KV_FIXED + resident.div_ceil(4);

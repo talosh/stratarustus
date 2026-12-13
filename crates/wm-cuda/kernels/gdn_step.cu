@@ -5,6 +5,7 @@
 //              o <- o * rsqrt(mean(o^2) + eps) * norm * sigmoid(z)
 // State S is [32 heads][128 k][128 v] f32 in global memory; conv state [3][8192].
 #include <cstdint>
+#include "cc.cuh"
 
 namespace {
 constexpr int DK = 128, DV = 128;   // head counts are runtime (a card of the H2 split holds 8 K / 16 V heads)
@@ -368,7 +369,7 @@ extern "C" int wm_gdn_seq(const float* raw, const float* z, const float* b, cons
         if (cudaMalloc(&sc.c, need * 4) || cudaMalloc(&sc.qk, (size_t) t * nk * 2 * DK * 4) || cudaMalloc(&sc.oraw, (size_t) t * nv * DV * 4)) return 2;
         sc.cap = need;
     }
-    static const bool conv_rows = [] { const char* e = getenv("WM_GDN_CONV"); return !(e && e[0] == '0'); }();
+    static const bool conv_rows = wm_turing("WM_GDN_CONV");  // T017
     if (conv_rows && t >= 16) {
         gdn_conv_rows_k<8><<<dim3(C / 256, (t + 7) / 8), 256, 0, s>>>(raw, ld, conv_w, conv_state, sc.c, C, t);
         gdn_conv_state_k<<<C / 256, 256, 0, s>>>(raw, ld, conv_state, C, t);
@@ -378,9 +379,7 @@ extern "C" int wm_gdn_seq(const float* raw, const float* z, const float* b, cons
     gdn_qk_seq_k<<<dim3(t, nk), 128, 0, s>>>(sc.c, C, sc.qk, nk);
     // T015: WM_GDN_REC = 0 one warp per column set, 1 four (bitwise the same; default on compute capability 7.0+)
     static const int rec = [] { const char* e = getenv("WM_GDN_REC"); return e ? atoi(e) : -1; }();
-    static int cc[8] = {};
-    if (!cc[dev]) cudaDeviceGetAttribute(&cc[dev], cudaDevAttrComputeCapabilityMajor, dev);
-    const int mode = t < 16 ? 0 : rec >= 0 ? rec : cc[dev] >= 7 ? 1 : 0;
+    const int mode = t < 16 ? 0 : rec >= 0 ? rec : wm_cc() >= 70 ? 1 : 0;
     const dim3 g(nv, DV / 32);
     if (mode == 1) gdn_rec_pipe_k<<<g, 128, 0, s>>>(sc.c, C, sc.qk, b, a, ld, A, dt_bias, S, sc.oraw, nk, nv, t);
     else gdn_rec_seq_k<<<g, 32, 0, s>>>(sc.c, C, sc.qk, b, a, ld, A, dt_bias, S, sc.oraw, nk, nv, t);

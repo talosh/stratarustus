@@ -22,8 +22,9 @@ Every default is bitwise: draft probabilities hash the same as RC2's, with resid
   the Turing work (`prefill.cu` `g_dp`, `set_side`), with a test that fails without it.
 
 ## Not done
-- Nothing here was run on a P5000. T016–T020, T022 and T023 change its path too (T023 only adds a memory check: 16 GB cards keep
-  paging). Needed before a merge: L0, window-test, `bench/qual/determinism.sh`, one A/B.
+- Nothing here was run on a P5000. Since T024 every change is off there by default (RC2's kernels and launch order, checked by
+  machine code and, with `WM_CC=61`, by launches); only the T022 (b) fix applies. T014, T015b and T018–T020 may help it: see
+  "Switches" in HANDOVER.md.
 - The Q8 trunk was not measured; its experts take other kernels, so do not carry the numbers over.
 - Production still runs RC2.
 

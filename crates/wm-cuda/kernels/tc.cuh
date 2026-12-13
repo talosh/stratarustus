@@ -5,6 +5,7 @@
 // order and with the same expression as the DP4A kernels, so the results are bitwise equal to mmq_q8p_k / mmq_r8_k.
 // Built for every architecture of the fat binary; on sm_61 the bodies are empty and the dispatch never selects them.
 #pragma once
+#include "cc.cuh"
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
 #define WM_TC_BODY 1
 #else
@@ -16,22 +17,12 @@
 static int tc_force = -1;  // bench hook
 static bool tc_on() {
     if (tc_force >= 0) return tc_force != 0;
-    static int cc[16] = {};
     static int on = -1;
     if (on < 0) {
         const char* v = getenv("WM_TC");
         on = !(v && v[0] == '0');
     }
-    int d = 0;
-    cudaGetDevice(&d);
-    if (d >= 16) return false;
-    if (!cc[d]) {
-        int a = 0, b = 0;
-        cudaDeviceGetAttribute(&a, cudaDevAttrComputeCapabilityMajor, d);
-        cudaDeviceGetAttribute(&b, cudaDevAttrComputeCapabilityMinor, d);
-        cc[d] = a * 10 + b;
-    }
-    return on && cc[d] >= 75;
+    return on && wm_cc() >= 75;
 }
 
 #if WM_TC_BODY
