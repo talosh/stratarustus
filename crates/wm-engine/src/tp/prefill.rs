@@ -81,7 +81,7 @@ impl StageSlot {
 /// gathered and copied synchronously at each chunk's start, with both cards idle).
 fn ahead_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| cu::turing("WM_PF_AHEAD"))
+    *ON.get_or_init(|| cu::on("WM_PF_AHEAD"))
 }
 
 pub(crate) struct PfState {
@@ -1148,7 +1148,7 @@ fn moe_dump(l: &TpLayer, sc: &PrefillScratch, t: usize, ff: usize) -> R<()> {
 /// T018: the PLE block over all rows of a half in three launches (bitwise); `WM_PLE_ROWS=0`: two per row.
 fn ple_rows_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| cu::turing("WM_PLE_ROWS"))
+    *ON.get_or_init(|| cu::on("WM_PLE_ROWS"))
 }
 
 /// Routed + shared experts over the chunk.

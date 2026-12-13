@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(32) gdn_rec_seq_k(const float* __restrict__ c,
 #pragma unroll
     for (int kk = 0; kk < DK; ++kk) Sj[kk * DV + col] = s[kk];
 }
-// T015 (`WM_GDN_REC=0/1` forces; default on sm_70+): gdn_rec_seq_k is one warp per 32 columns (64 warps on the whole
+// T015 (`WM_GDN_REC=0` reverts; default on, all architectures): gdn_rec_seq_k is one warp per 32 columns (64 warps on the whole
 // card) carrying two 128-long dependent sums, so one warp's issue rate bounds it. Here 4 warps share a column set: warp w
 // owns kk in [32 w, 32 w + 32) in registers. All update their part at once, then extend the two running sums (this row's
 // output, the NEXT row's s . k) one after the other, so every term is added in gdn_rec_seq_k's order: bitwise equal.
@@ -369,7 +369,7 @@ extern "C" int wm_gdn_seq(const float* raw, const float* z, const float* b, cons
         if (cudaMalloc(&sc.c, need * 4) || cudaMalloc(&sc.qk, (size_t) t * nk * 2 * DK * 4) || cudaMalloc(&sc.oraw, (size_t) t * nv * DV * 4)) return 2;
         sc.cap = need;
     }
-    static const bool conv_rows = wm_turing("WM_GDN_CONV");  // T017
+    static const bool conv_rows = wm_on("WM_GDN_CONV");  // T017
     if (conv_rows && t >= 16) {
         gdn_conv_rows_k<8><<<dim3(C / 256, (t + 7) / 8), 256, 0, s>>>(raw, ld, conv_w, conv_state, sc.c, C, t);
         gdn_conv_state_k<<<C / 256, 256, 0, s>>>(raw, ld, conv_state, C, t);
@@ -377,9 +377,10 @@ extern "C" int wm_gdn_seq(const float* raw, const float* z, const float* b, cons
         gdn_conv_seq_k<<<C / 256, 256, 0, s>>>(raw, ld, conv_w, conv_state, sc.c, C, t);
     }
     gdn_qk_seq_k<<<dim3(t, nk), 128, 0, s>>>(sc.c, C, sc.qk, nk);
-    // T015: WM_GDN_REC = 0 one warp per column set, 1 four (bitwise the same; default on compute capability 7.0+)
-    static const int rec = [] { const char* e = getenv("WM_GDN_REC"); return e ? atoi(e) : -1; }();
-    const int mode = t < 16 ? 0 : rec >= 0 ? rec : wm_cc() >= 70 ? 1 : 0;
+    // T015: WM_GDN_REC = 0 one warp per column set, 1 four (bitwise the same; default 1 on all architectures, S2P-2: +1.9% at
+    // 32K on sm_61)
+    static const int rec = [] { const char* e = getenv("WM_GDN_REC"); return e ? atoi(e) : 1; }();
+    const int mode = t < 16 ? 0 : rec;
     const dim3 g(nv, DV / 32);
     if (mode == 1) gdn_rec_pipe_k<<<g, 128, 0, s>>>(sc.c, C, sc.qk, b, a, ld, A, dt_bias, S, sc.oraw, nk, nv, t);
     else gdn_rec_seq_k<<<g, 32, 0, s>>>(sc.c, C, sc.qk, b, a, ld, A, dt_bias, S, sc.oraw, nk, nv, t);

@@ -1,0 +1,66 @@
+  off — both GPUs free (a boot while off stays off)
+selected:  off (no model loaded)
+model:     q6 (Qwen4-35B-A3B UD-Q6_K_XL)
+  stratarustus@96k.service   active=failed     enabled=disabled
+  stratarustus@128k.service  active=inactive   enabled=disabled
+  stratarustus@144k.service  active=failed     enabled=disabled
+  stratarustus@252k.service  active=inactive   enabled=disabled
+server:    :8080 down (as expected)
+  gpu0: Quadro RTX 6000, VRAM 1 MiB / 24576 MiB
+  gpu1: Quadro RTX 6000, VRAM 1 MiB / 24576 MiB
+  ram: 3349 MiB used / 125450 MiB available
+1 MiB
+1 MiB
+== turns1 16:02:31
+   rc 1
+median time to the first token, ms (decode of the rest, t/s)
+                                       old                 new
+first 30K                  8074.8 ( 109.1)     7967.2 ( 111.6)
+turn +4 greedy              218.7 ( 285.7)       80.6 ( 279.8)
+turn +4 sampled             219.2 ( 283.8)       62.4 ( 276.9)
+turn +8 greedy              205.7 ( 285.2)       74.8 ( 280.5)
+turn +8 sampled             202.9 ( 282.0)       52.7 ( 276.1)
+turn +12 greedy             204.1 ( 285.5)       58.0 ( 279.6)
+turn +12 sampled            206.2 ( 283.3)       58.1 ( 277.1)
+turn +20 greedy             213.0 ( 286.6)       77.0 ( 261.2)
+turn +20 sampled            210.9 ( 283.3)       77.3 ( 277.3)
+turn +40 greedy             220.6 ( 286.1)      126.5 ( 280.1)
+turn +40 sampled            221.9 ( 284.5)      126.6 ( 277.9)
+turn +64 greedy             230.4 ( 287.1)      132.5 ( 281.5)
+turn +64 sampled            228.8 ( 281.9)      130.6 ( 275.8)
+turn +100 greedy            245.1 ( 286.8)      148.8 ( 280.3)
+turn +200 greedy            279.5 ( 273.4)      181.2 ( 280.0)
+turn +400 greedy            337.6 ( 285.5)      239.2 ( 278.8)
+turn +12 logprobs           211.2 ( 107.2)       71.1 ( 106.1)
+fresh 40                    362.2 ( 134.9)      109.0 ( 196.4)
+fresh 400                   471.7 ( 143.2)      209.2 ( 188.2)
+fresh 40 logprobs           367.0 (  80.4)      120.7 ( 100.2)
+VRAM at the end, MiB: {'old': [[16212, 16220]], 'new': [[16410, 16418]]}
+old run 0: ids differ from old run 0 in none; logprob lines in none
+new run 0: ids differ from old run 0 in ['first 30K', 'fresh 40', 'fresh 40', 'fresh 400', 'fresh 40', 'fresh 400']; logprob lines in ['turn +12 logprobs', 'fresh 40 logprobs']
+== sweep 16:04:15
+   rc 1
+median time to the first token, ms (decode of the rest, t/s)
+                                       win                pass
+first 30K                  8018.1 ( 111.7)     8096.4 ( 107.7)
+turn +4 greedy               80.3 ( 279.3)      192.1 ( 283.4)
+turn +4 sampled              62.3 ( 276.4)      191.5 ( 281.3)
+turn +8 greedy               75.0 ( 279.0)      172.1 ( 283.3)
+turn +8 sampled              52.6 ( 275.9)      171.6 ( 280.5)
+turn +12 greedy              57.9 ( 279.5)      174.0 ( 283.3)
+turn +12 sampled             58.1 ( 276.9)      174.3 ( 281.5)
+turn +20 greedy              77.0 ( 279.1)      182.2 ( 285.0)
+turn +20 sampled             77.4 ( 276.3)      180.5 ( 281.5)
+turn +40 greedy             127.0 ( 279.3)      190.2 ( 284.1)
+turn +40 sampled            127.1 ( 277.4)      193.4 ( 282.9)
+turn +64 greedy             181.7 ( 280.0)      200.4 ( 285.0)
+turn +64 sampled            181.9 ( 275.0)      199.9 ( 280.0)
+turn +100 greedy            260.7 ( 279.0)      214.7 ( 284.7)
+turn +200 greedy            490.6 ( 278.1)      249.9 ( 271.1)
+turn +400 greedy            950.0 ( 278.1)      309.8 ( 282.7)
+turn +12 logprobs            72.0 ( 105.0)      181.9 ( 106.3)
+fresh 40                    109.7 ( 195.9)      177.3 ( 198.1)
+fresh 400                   869.3 ( 207.0)      279.4 ( 197.6)
+fresh 40 logprobs           122.2 ( 101.1)      181.3 ( 102.4)
+VRAM at the end, MiB: {'win': [[16410, 16418]], 'pass': [[16242, 16250]]}
+win run 0: ids differ from win run 0 in none; logprob lines in none

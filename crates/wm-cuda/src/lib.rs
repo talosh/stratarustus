@@ -395,6 +395,10 @@ pub fn capturing() -> bool {
 pub fn turing(var: &str) -> bool {
     std::env::var(var).map_or_else(|_| compute_capability() >= 70, |v| v != "0")
 }
+/// A change that gains on every card (measured on sm_61 too): on unless `var` is 0.
+pub fn on(var: &str) -> bool {
+    std::env::var(var).map_or(true, |v| v != "0")
+}
 /// Compute capability of the current device as major * 10 + minor (cached per device).
 pub fn compute_capability() -> i32 {
     // T024: WM_CC=61 runs the Pascal path on any card (kernels/cc.cuh reads it too)
@@ -520,6 +524,14 @@ impl<T: Copy> DeviceBuffer<T> {
     pub fn copy_from(&mut self, h: &[T]) -> Result<()> {
         assert!(h.len() <= self.len);
         ck(unsafe { sys::cudaMemcpy(self.ptr, h.as_ptr() as *const c_void, std::mem::size_of_val(h), 1) })
+    }
+    /// All bytes zero, on the current device's default stream.
+    pub fn zero_async(&mut self) -> Result<()> {
+        extern "C" {
+            fn cudaMemsetAsync(p: *mut c_void, v: c_int, n: usize, s: *mut c_void) -> c_int;
+        }
+        // SAFETY: the allocation holds len elements of T; T is Copy (POD by contract)
+        ck(unsafe { cudaMemsetAsync(self.ptr, 0, self.len * std::mem::size_of::<T>(), cur_stream()) })
     }
     pub fn len(&self) -> usize {
         self.len
@@ -971,7 +983,7 @@ impl Allreduce2 {
 /// `finish(h, ..)` before its consumers: x_c += x_peer on the main stream (same sum as `Allreduce2::run`).
 /// T019: a call goes in up to `PIPE_PIECES` pieces, downloads on the side stream and uploads on a stream of their own, so
 /// the upload of piece i overlaps the peer's download of piece i + 1 (PCIe is full duplex) instead of waiting for the
-/// whole half. Default on sm_70+; `WM_PF_XPIECES=1`: RC2's exchange (whole, one stream both ways), N > 1 forces pieces.
+/// whole half. Default on every card (S2P-1); `WM_PF_XPIECES=1`: RC2's exchange (whole, one stream both ways), N > 1 forces pieces.
 /// Slot safety: card c writes slot k % NS only after the peer's uploads of the previous call of the same half (`recvd`,
 /// at least two calls back as the halves alternate, on the peer's serial upload stream) are done; NS = 4 > 2. A half's
 /// receive buffer is rewritten only after the main stream's `used` record of the previous `finish` on it. `finish` writes
@@ -987,7 +999,7 @@ pub struct PipeXchg {
     cap: usize,
     calls: usize,
     pieces: usize,
-    /// T019, sm_70+: uploads on a stream of their own; else, as in RC2, behind the downloads on the side stream
+    /// T019: uploads on a stream of their own; else, as in RC2, behind the downloads on the side stream
     own_up: bool,
     /// per half: the last piece of its latest `start`
     last: [usize; 2],
@@ -1000,7 +1012,7 @@ impl PipeXchg {
         let _m = mem::scope(mem::Tag::Xchg);
         set_device(devs[0])?;
         let set: Option<usize> = std::env::var("WM_PF_XPIECES").ok().and_then(|v| v.parse().ok());
-        let own_up = set.map_or_else(|| compute_capability() >= 70, |p| p > 1);
+        let own_up = set.is_none_or(|p| p > 1);
         let pieces = set.unwrap_or(if own_up { PIPE_PIECES } else { 1 }).clamp(1, 16);
         let ev = |d: i32| -> Result<([[Event; 2]; 3], [Vec<Event>; 2])> {
             set_device(d)?;
@@ -2586,10 +2598,10 @@ pub fn moe_route_rows(logits: &DeviceBuffer<f32>, rr: usize, n_exp: usize, k: us
     assert!(logits.len() >= t * rr && ids.len() >= t * 8 && w.len() >= t * 8);
     ck(unsafe { sys_pf::wm_moe_route_rows(logits.as_ptr(), rr as c_int, n_exp as c_int, k as c_int, ids.as_mut_ptr(), w.as_mut_ptr(), t as c_int, cur_stream()) })
 }
-/// T016: the whole-card sort, default on sm_70+; `WM_MOE_SORT=1` keeps the one-CTA kernel, `=3` forces the new one.
+/// T016: the whole-card sort, default on every card (S2P-1); `WM_MOE_SORT=1` keeps the one-CTA kernel.
 pub fn moe_sort3_on() -> bool {
-    static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    V.get_or_init(|| std::env::var("WM_MOE_SORT").ok().map(|v| v != "1")).unwrap_or_else(|| compute_capability() >= 70)
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_MOE_SORT").map_or(true, |v| v != "1"))
 }
 /// Length of `moe_sort`'s `perm` for up to t rows, its scratch included.
 pub fn moe_perm_len(t: usize) -> usize {

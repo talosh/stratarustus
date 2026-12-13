@@ -79,7 +79,43 @@ pub(crate) struct MtpState {
     /// T005: captured passes, one per (rows, ring lists used, head); every buffer they touch lives in this state or in
     /// the drafter's weights, so they stay valid as long as the state does (the trunk's KV growth does not matter)
     pub(super) graphs: Vec<((usize, bool, bool), cu::Graph)>,
+    /// T035: the draft head's top-k over card 0's rows (created at the first sampled request), and the last merged list
+    pub(super) tk: Option<HeadTopk>,
+    pub(super) top: Vec<(f32, u32)>,
 }
+
+/// T035: one card's part of the draft head reduced to its k largest logits, read back through pinned memory.
+pub(super) struct HeadTopk {
+    val: DeviceBuffer<f32>,
+    idx: DeviceBuffer<i32>,
+    flag: DeviceBuffer<i32>,
+    ws: DeviceBuffer<i32>,
+    hv: cu::PinnedHost<f32>,
+    hi: cu::PinnedHost<i32>,
+}
+const HK: usize = 64;
+impl HeadTopk {
+    /// On the current device.
+    fn new() -> R<Self> {
+        Ok(HeadTopk {
+            val: DeviceBuffer::new(HK).map_err(e)?,
+            idx: DeviceBuffer::new(HK).map_err(e)?,
+            flag: DeviceBuffer::new(1).map_err(e)?,
+            ws: DeviceBuffer::new(cu::topk_ws_len(1)).map_err(e)?,
+            hv: cu::PinnedHost::new(HK).map_err(e)?,
+            hi: cu::PinnedHost::new(HK).map_err(e)?,
+        })
+    }
+    /// Enqueue the selection and its copies on the current stream.
+    fn run(&mut self, lg: &DeviceBuffer<f32>, n: usize, k: usize) -> R<()> {
+        cu::topk_rows(lg, n, k, 1, &mut self.val, &mut self.idx, &mut self.flag, &mut self.ws).map_err(e)?;
+        cu::copy_d2h_async(&self.hv, 0, &self.val, k).map_err(e)?;
+        cu::copy_d2h_async(&self.hi, 0, &self.idx, k).map_err(e)
+    }
+}
+
+/// T035: chooses the draft token from the drafter's top-k logits (largest first, real token ids).
+pub type Pick<'p> = &'p mut dyn FnMut(&[(f32, u32)]) -> u32;
 
 /// T005 (`WM_MTP_GRAPH=1`, opt-in: no gain measured): drafter passes replayed as CUDA graphs when the trunk's windows are.
 fn mtp_graph_on() -> bool {
@@ -329,6 +365,8 @@ impl MtpState {
             qs: if ring_on() { Some(cu::QsaScratch::new(4, ROWS, 16).map_err(e)?) } else { None },
             am_h: cu::PinnedHost::new(4).map_err(e)?,
             graphs: vec![],
+            tk: None,
+            top: vec![],
             hs: match &m.head_b {
                 Some((d1, hb, _)) => Some(HeadSplit1::new(*d1, hb.rows())?),
                 None => None,
@@ -349,13 +387,11 @@ impl<'a> TpEngine<'a> {
     /// except for causal attention among them, as in verify windows). Row j reads the residual of `src` row j
     /// and the next token `tokens[j]`. `head`: return the draft from the last row. Ends with a stream sync (the
     /// next host uploads reuse the inputs).
-    pub(crate) fn mtp_rows(&self, st: &mut TpState, src: Src, tokens: &[u32], pos0: usize, head: bool) -> R<Option<(u32, f32)>> {
-        self.mtp_rows_on(st, src, tokens, pos0, head, false)
-    }
-
     /// `side`: E087, run the pass (no head) on card 0's side stream, overlapping the trunk's next prompt window;
     /// the main stream only copies the input rows. Any later pass waits for it.
-    fn mtp_rows_on(&self, st: &mut TpState, src: Src, tokens: &[u32], pos0: usize, head: bool, side: bool) -> R<Option<(u32, f32)>> {
+    /// `topk` > 0 (with `head`): also leave the draft head's top-k in the state's `top` (T035).
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_rows_on(&self, st: &mut TpState, src: Src, tokens: &[u32], pos0: usize, head: bool, side: bool, topk: usize) -> R<Option<(u32, f32)>> {
         assert!(!(side && head));
         let m = self.mtp.as_ref().ok_or("no MTP drafter (WM_MTP)")?;
         // A3: without the ring the drafter's cache holds ATTN_MAX_CTX positions; rows past it are not drafted from
@@ -367,7 +403,7 @@ impl<'a> TpEngine<'a> {
         let t = tokens.len();
         assert!((1..=ROWS).contains(&t));
         cu::set_device(self.devs[0]).map_err(e)?;
-        let graphed = st.use_graph && mtp_graph_on() && !side && window::pin_read();
+        let graphed = st.use_graph && mtp_graph_on() && !side && window::pin_read() && topk == 0;
         let TpState { sc, win, mtp, .. } = st;
         let ms = mtp.as_mut().ok_or("no MTP state")?;
         if ms.side_pending {
@@ -386,7 +422,7 @@ impl<'a> TpEngine<'a> {
             cu::set_side(true);
             ms.ev_ready.wait().map_err(e)?;
         }
-        let r = Self::mtp_pass(self, m, ms, tokens, pos0, head, graphed);
+        let r = Self::mtp_pass(self, m, ms, tokens, pos0, head, graphed, topk.min(HK));
         if side {
             let rec = ms.ev_done.record().map_err(e);
             cu::set_side(false);
@@ -397,8 +433,10 @@ impl<'a> TpEngine<'a> {
     }
 
     /// The pass itself on the current stream (inputs in `ms.hin`).
-    fn mtp_pass(&self, m: &Mtp, ms: &mut MtpState, tokens: &[u32], pos0: usize, head: bool, graphed: bool) -> R<Option<(u32, f32)>> {
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_pass(&self, m: &Mtp, ms: &mut MtpState, tokens: &[u32], pos0: usize, head: bool, graphed: bool, topk: usize) -> R<Option<(u32, f32)>> {
         let t = tokens.len();
+        let mut lap = Lap::new();
         // E087: inputs through pinned staging (async; a synchronous copy would serialise with the other stream)
         let si = ms.next_stage;
         ms.next_stage ^= 1;
@@ -420,9 +458,16 @@ impl<'a> TpEngine<'a> {
             ev.record().map_err(e)?;
             *used = true;
         }
+        lap.to(4);
         let ring = ms.qs.is_some() && pos0 + t > cu::ATTN_MAX_CTX;
         ms.last = t - 1;
         let split = self.head_split(m);
+        if head && topk > 0 && ms.tk.is_none() {
+            ms.tk = Some(HeadTopk::new()?);
+        }
+        if let Some(hs) = ms.hs.as_mut() {
+            hs.topk = if head { topk } else { 0 };
+        }
         if graphed {
             let key = (t, ring, head);
             let i = match ms.graphs.iter().position(|(k, _)| *k == key) {
@@ -444,6 +489,13 @@ impl<'a> TpEngine<'a> {
             return Ok(None);
         }
         let n = m.dvocab.len();
+        // card 0's rows of the draft head: all, or (split) its shared rows and those past its vocabulary share
+        let n0 = split.map_or(n, |(n_b, na)| n_b + n - na);
+        if let (true, Some(tk)) = (topk > 0, ms.tk.as_mut()) {
+            tk.run(ms.sc.logits.as_ref().unwrap(), n0, topk)?;
+        }
+        lap.to(5);
+        STEPS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let v = if window::pin_read() {
             if !graphed {
                 cu::copy_d2h_async(&ms.am_h, 0, &ms.sc.am, 4).map_err(e)?;
@@ -455,16 +507,26 @@ impl<'a> TpEngine<'a> {
             ms.sc.am.to_vec().map_err(e)?
         };
         if let (Some((n_b, na)), Some(hs)) = (split, ms.hs.as_ref()) {
-            let n0 = n_b + n - na;
             // the draft = argmax over both parts; its probability = 1 / (S0 e^(m0 - M) + S1 e^(m1 - M)), M = max(m0, m1)
             // (a graphed pass joins card 1's part: the stream wait above covers it)
             let v1 = if graphed { hs.read() } else { hs.wait()? };
+            lap.to(6);
+            let local = |g: usize| if g < n_b { g } else if g < n0 { na + (g - n_b) } else { n_b + (g - n0) };
+            if let (true, Some(t0), Some(t1)) = (topk > 0, ms.tk.as_ref(), hs.tk.as_ref()) {
+                let (k0, k1) = (topk.min(n0), topk.min(hs.rows));
+                ms.top = cu::topk_merge(&[(&t0.hv.as_slice()[..k0], &t0.hi.as_slice()[..k0], 0), (&t1.hv.as_slice()[..k1], &t1.hi.as_slice()[..k1], n0)], topk);
+                ms.top.iter_mut().for_each(|x| x.1 = m.dvocab[local(x.1 as usize)]);
+            }
             let g = cu::argmax_combine(&[([v[0], v[1], v[2]], 0), ([v1[0], v1[1], v1[2]], n0)]);
-            let di = if g < n_b { g } else if g < n0 { na + (g - n_b) } else { n_b + (g - n0) };
+            let di = local(g);
             let (m0, m1) = (v[0] as f64, v1[0] as f64);
             let mx = m0.max(m1);
             let p = 1.0 / (v[3] as f64 * (m0 - mx).exp() + v1[3] as f64 * (m1 - mx).exp());
             return Ok(Some((m.dvocab[di], p as f32)));
+        }
+        if let (true, Some(t0)) = (topk > 0, ms.tk.as_ref()) {
+            let k0 = topk.min(n);
+            ms.top = (0..k0).map(|i| (t0.hv.as_slice()[i], m.dvocab[t0.hi.as_slice()[i] as usize])).collect();
         }
         Ok(Some((m.dvocab[cu::argmax_combine(&[([v[0], v[1], v[2]], 0)])], v[3])))
     }
@@ -592,18 +654,18 @@ impl<'a> TpEngine<'a> {
     /// with `WM_MTP_ROWS=0` (E079 revert).
     /// A4: drafter rows from the window residual buffer (staged by the chunked prefill).
     pub(super) fn mtp_window_rows_pub(&self, st: &mut TpState, next: &[u32], pos0: usize) -> R<()> {
-        self.mtp_window_rows(st, next, pos0, false).map(|_| ())
+        self.mtp_window_rows(st, next, pos0, false, 0).map(|_| ())
     }
-    fn mtp_window_rows(&self, st: &mut TpState, next: &[u32], pos0: usize, head: bool) -> R<Option<(u32, f32)>> {
+    fn mtp_window_rows(&self, st: &mut TpState, next: &[u32], pos0: usize, head: bool, topk: usize) -> R<Option<(u32, f32)>> {
         let t = next.len();
         if std::env::var("WM_MTP_ROWS").as_deref() == Ok("0") {
             let mut d = None;
             for j in 0..t {
-                d = self.mtp_rows(st, Src::Win(j), &next[j..j + 1], pos0 + j, head && j + 1 == t)?;
+                d = self.mtp_rows_on(st, Src::Win(j), &next[j..j + 1], pos0 + j, head && j + 1 == t, false, topk)?;
             }
             return Ok(d);
         }
-        self.mtp_rows(st, Src::Win(0), next, pos0, head)
+        self.mtp_rows_on(st, Src::Win(0), next, pos0, head, false, topk)
     }
 
     /// After `prefill_window` of `tokens` (rows at st.pos - t ..): the drafter's cache entries for those rows;
@@ -614,9 +676,9 @@ impl<'a> TpEngine<'a> {
         // E087: side-stream prompt passes are opt-in (`WM_MTP_SIDE=1`): overlapping the trunk's windows made TTFT
         // worse (512 tokens 2.41 -> 2.58 s, also with stream priorities): card 0's idle time is exchange waits
         if std::env::var("WM_MTP_SIDE").as_deref() == Ok("1") && std::env::var("WM_MTP_ROWS").as_deref() != Ok("0") {
-            return self.mtp_rows_on(st, Src::Win(0), &nt, st.pos - t, false, true).map(|_| ());
+            return self.mtp_rows_on(st, Src::Win(0), &nt, st.pos - t, false, true, 0).map(|_| ());
         }
-        self.mtp_window_rows(st, &nt, st.pos - t, false).map(|_| ())
+        self.mtp_window_rows(st, &nt, st.pos - t, false, 0).map(|_| ())
     }
 
     /// Drafts for the next window, after the trunk accepted `keep` rows of a window starting with `toks` (or, with
@@ -629,6 +691,19 @@ impl<'a> TpEngine<'a> {
     }
 
     pub fn mtp_drafts(&self, st: &mut TpState, toks: &[u32], keep: usize, next: u32, depth: usize, min_p: f32) -> R<Vec<(u32, f32)>> {
+        self.mtp_drafts_by(st, toks, keep, next, depth, min_p, None)
+    }
+    /// T035: as `mtp_drafts`; with `pick` = (k, f), f chooses each draft from the drafter's k largest logits (else the argmax).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_drafts_by(&self, st: &mut TpState, toks: &[u32], keep: usize, next: u32, depth: usize, min_p: f32, mut pick: Option<(usize, Pick)>) -> R<Vec<(u32, f32)>> {
+        let topk = pick.as_ref().map_or(0, |p| p.0);
+        let mut choose = |st: &TpState, d: Option<(u32, f32)>| {
+            let d = d.unwrap();
+            match (pick.as_mut(), st.mtp.as_ref()) {
+                (Some((_, f)), Some(ms)) if !ms.top.is_empty() => (f(&ms.top), d.1),
+                _ => d,
+            }
+        };
         let mut d = vec![];
         let last = st.pos - 1;
         let lim = if ring_on() { usize::MAX } else { cu::ATTN_MAX_CTX };
@@ -637,16 +712,16 @@ impl<'a> TpEngine<'a> {
         }
         let t0 = std::time::Instant::now();
         let first = if keep == 0 {
-            self.mtp_rows(st, Src::Single, &[next], last, true)?
+            self.mtp_rows_on(st, Src::Single, &[next], last, true, false, topk)?
         } else {
             let nt: Vec<u32> = (0..keep).map(|i| if i + 1 < keep { toks[i + 1] } else { next }).collect();
-            self.mtp_window_rows(st, &nt, st.pos - keep, true)?
+            self.mtp_window_rows(st, &nt, st.pos - keep, true, topk)?
         };
         let t1 = std::time::Instant::now();
-        d.push(first.unwrap());
+        d.push(choose(st, first));
         while d.len() < depth && d.iter().map(|x| x.1).product::<f32>() >= min_p && last + d.len() + 1 < lim {
-            let p = self.mtp_rows(st, Src::Chain, &[d.last().unwrap().0], last + d.len(), true)?;
-            d.push(p.unwrap());
+            let p = self.mtp_rows_on(st, Src::Chain, &[d.last().unwrap().0], last + d.len(), true, false, topk)?;
+            d.push(choose(st, p));
         }
         // head passes end with a host read, so wall times are the passes' times
         *TIMES.lock().unwrap() = [(t1 - t0).as_secs_f64() * 1e3, keep.max(1) as f64, t1.elapsed().as_secs_f64() * 1e3, (d.len() - 1) as f64];
@@ -717,6 +792,9 @@ pub(super) struct HeadSplit1 {
     ev0: cu::Event,
     ev1: cu::Event,
     rows: usize,
+    /// T035: top-k wanted from the next `start`, and its buffers on this card
+    topk: usize,
+    tk: Option<HeadTopk>,
 }
 impl HeadSplit1 {
     /// Called with card 0 current.
@@ -736,6 +814,8 @@ impl HeadSplit1 {
                 ev0,
                 ev1: cu::Event::new().map_err(e)?,
                 rows,
+                topk: 0,
+                tk: None,
             })
         })();
         cu::set_device(d0).map_err(e)?;
@@ -763,6 +843,12 @@ impl HeadSplit1 {
             cu::argmax_shard(&self.lg, self.rows, &mut self.am).map_err(e)?;
             cu::mtp_top_sum(&self.lg, self.rows, &mut self.am).map_err(e)?;
             cu::copy_d2h_async(&self.ham, 0, &self.am, 4).map_err(e)?;
+            if self.topk > 0 {
+                if self.tk.is_none() {
+                    self.tk = Some(HeadTopk::new()?);
+                }
+                self.tk.as_mut().unwrap().run(&self.lg, self.rows, self.topk.min(self.rows))?;
+            }
             self.ev1.record_on(cu::cur_stream()).map_err(e)
         })();
         cu::set_side(side);

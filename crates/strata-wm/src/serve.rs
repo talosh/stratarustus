@@ -40,6 +40,17 @@ const VOCAB: usize = 248320;
 const IM_START: u32 = 248045;
 /// Q6F-I1: rows a request must feed before its checkpoint position for a checkpoint to be taken.
 const CKPT_MIN: usize = 0;
+/// T028: prompt pieces of up to this many tokens go through decode's windows (`WM_SHORT_ROWS`; 0: always the prompt pass,
+/// which sets up and releases its scratch around every piece).
+fn short_rows() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_SHORT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(40))
+}
+/// T028c: the prompt's last tokens and the first answer token in one window (`WM_TAIL_WIN=0` reverts).
+fn tail_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_TAIL_WIN").as_deref() != Ok("0"))
+}
 /// Q6F-I1: `WM_CKPT=0` disables prompt-end checkpoints.
 fn ckpt_off() -> bool {
     std::env::var("WM_CKPT").as_deref() == Ok("0")
@@ -66,6 +77,8 @@ struct Req {
     allowed: Vec<u32>,       // allowed=a,b,...: the LP line lists these ids instead of the top K
     mtp_depth: Option<usize>, // Q6F-D: mtp_depth=N (0 = no drafts) for this request (default: the engine's)
     mtp_min: Option<f32>,     // Q6F-D: mtp_min=F chain cut for this request
+    spec: Option<bool>,       // T035: spec=0/1 drafts drawn from the drafter's distribution (sampled requests)
+    draft_t: Option<f32>,     // T035: draft_t=F temperature factor of that distribution
     emb_file: Option<String>, // V1: GENI's embeddings file (pictures)
     img_keys: Vec<u64>,       // V1: img_keys=HEX,...: the server's key of each picture (prompt order)
     ids: Vec<u32>,
@@ -162,6 +175,8 @@ fn parse_gen(line: &str) -> Result<Req, String> {
         allowed: vec![],
         mtp_depth: None,
         mtp_min: None,
+        spec: None,
+        draft_t: None,
         emb_file: if geni { Some(w[w.len() - 2].to_string()) } else { None },
         img_keys: vec![],
         ids: vec![],
@@ -210,6 +225,8 @@ fn parse_gen(line: &str) -> Result<Req, String> {
             "logit_bias" => r.bias = parse_bias(v)?,
             "mtp_depth" => r.mtp_depth = Some((f()? as usize).min(7)),
             "mtp_min" => r.mtp_min = Some(f()? as f32),
+            "spec" => r.spec = Some(f()? != 0.0),
+            "draft_t" => r.draft_t = Some((f()? as f32).max(0.05)),
             "hold" => return Err("hold: not supported by strata-wm (READY does not offer it)".into()),
             // hints only (the conversation checkpoint, the shared-prefix pin, the speed-projection vector): no effect on
             // what is computed here, so accepted and ignored
@@ -457,6 +474,50 @@ fn draw(d: &[(u32, f64)], rng: &mut Rng, without: Option<u32>) -> u32 {
     last
 }
 
+/// T035: a draft drawn from `qd` was refused: the token comes from max(p - q, 0), so accepted and redrawn tokens together
+/// follow p exactly (speculative sampling).
+fn draw_rest(p: &[(u32, f64)], qd: &[(u32, f64)], rng: &mut Rng) -> u32 {
+    let rest: Vec<(u32, f64)> = p.iter().map(|&(t, a)| (t, (a - qd.iter().find(|x| x.0 == t).map_or(0.0, |x| x.1)).max(0.0))).filter(|x| x.1 > 0.0).collect();
+    draw(if rest.is_empty() { p } else { &rest }, rng, None)
+}
+/// T035: sampled requests draw their drafts from the drafter's own distribution, cut as the request cuts the model's
+/// instead of always proposing its most likely token (accepted with the model's probability of it). Exact either way. On from
+/// temperature 0.95 (T036: +3% there, nothing at 0.7); `WM_SPEC_SAMPLE=0` / `1`: never / always.
+fn spec_sample(temperature: f32) -> bool {
+    static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("WM_SPEC_SAMPLE").ok().map(|v| v != "0")).unwrap_or(temperature >= 0.95)
+}
+fn envf_once(v: &'static std::sync::OnceLock<f32>, name: &str, d: f32) -> f32 {
+    *v.get_or_init(|| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d))
+}
+/// The next window's drafts; for a sampled request also the distribution each was drawn from.
+#[derive(Default)]
+struct Drafts {
+    toks: Vec<(u32, f32)>,
+    qd: Vec<Vec<(u32, f64)>>,
+}
+impl Drafts {
+    /// `by`: the request when its drafts are drawn (T035), else the most likely tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn next(&mut self, en: &AnyEngine, st: &mut AnyState, win: &[u32], keep: usize, cur: u32, depth: usize, min_p: f32, by: Option<&Req>, rng: &mut Rng) -> Result<(), String> {
+        self.qd.clear();
+        self.toks = match by {
+            None => en.mtp_drafts(st, win, keep, cur, depth, min_p)?,
+            Some(q) => {
+                let qd = &mut self.qd;
+                let mut f = |top: &[(f32, u32)]| {
+                    let d = dist_top(top, q);
+                    let t = draw(&d, rng, None);
+                    qd.push(d);
+                    t
+                };
+                en.mtp_drafts_by(st, win, keep, cur, depth, min_p, Some((q.top_k.clamp(1, 64), &mut f)))?
+            }
+        };
+        Ok(())
+    }
+}
+
 enum Ctl {
     Line(String),
     Eof,
@@ -530,8 +591,14 @@ impl Server<'_> {
     }
 
     fn fresh_state(&mut self) -> Result<(), String> {
-        self.st = None; // free the old state's buffers first
-        self.st = Some(self.en.new_state_ctx(self.max_ctx)?);
+        let kept = match self.st.as_mut() {
+            Some(st) => self.en.reset(st)?, // T029
+            None => false,
+        };
+        if !kept {
+            self.st = None; // free the old state's buffers first
+            self.st = Some(self.en.new_state_ctx(self.max_ctx)?);
+        }
         self.resident.clear();
         self.spans.clear();
         self.ckpts.clear();
@@ -645,9 +712,36 @@ impl Server<'_> {
                 None => pieces.push((fed, n - 1, false)),
             }
         }
+        // T028: no picture cell among a..b (windows read token embeddings only)
+        let pad = self.pad;
+        let text_only = |a: usize, b: usize| !has_img || !q.ids[a..b].contains(&pad);
+        // T028c: tokens held back for the window that also gives the first answer token
+        let mut tail = 0usize;
         for (a, b, take_ck) in pieces {
             if cancelled {
                 break;
+            }
+            let win = if b - a <= short_rows() && text_only(a, b) && q.feed == 0 { self.en.short_window(&st) } else { None };
+            if let Some(w) = win {
+                let held = if b == n - 1 && tail_on() && q.logprobs < 0 && !q.prefill_only && q.max_new > 0 { (b - a).min(w - 1) } else { 0 };
+                if b - held > a {
+                    self.en.feed_rows(&mut st, &q.ids[a..b - held], q.ids[b - held], w)?;
+                    self.resident.extend_from_slice(&q.ids[a..b - held]);
+                }
+                fed = b - held;
+                tail = held;
+                if take_ck {
+                    let t_c = Instant::now();
+                    if let Some(c) = self.en.checkpoint(&mut st)? {
+                        if self.ckpts.len() == 2 {
+                            self.ckpts.remove(0);
+                        }
+                        self.ckpts.push(c);
+                        eprintln!("[serve] checkpoint at {fed} in {:.1} ms", t_c.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                cancelled = self.poll_stop();
+                continue;
             }
             if reuse && q.feed >= b - a && !has_img {
                 self.en.feed(&mut st, &q.ids[a..b], q.ids[b])?;
@@ -720,7 +814,22 @@ impl Server<'_> {
         // G0: `WM_SERVE_PROF=1`: decode time split into engine calls returning logits (incl. the download) and host
         // sampling, written to stderr at the end of the request
         let mut prof = [0f64; 4]; // forward+download ms, host dist/draw ms, drafter ms, logits rows
-        let first = if fast {
+        // the window that ends the prompt (its rows go to the drafter with the first draft)
+        let head: Vec<u32> = q.ids[n - 1 - tail..].to_vec();
+        let first = if tail > 0 {
+            let t = if fast {
+                *self.en.forward_window_greedy(&mut st, &head)?.last().unwrap()
+            } else if dev_top {
+                let r = self.en.forward_window_topk(&mut st, &head, dev_k(&q, &seq))?;
+                draw(&pick(&self.en, &mut st, &r[tail], true, tail, &seq)?, &mut rng, None)
+            } else {
+                let r = self.en.forward_window_pending(&mut st, &head)?;
+                draw(&dist(&r[tail], &q, &seq), &mut rng, None)
+            };
+            self.en.window_accept(&mut st, head.len())?;
+            self.resident.extend_from_slice(&head[..tail]);
+            t
+        } else if fast {
             self.en.forward_greedy(&mut st, last)?
         } else if dev_top {
             let r = self.en.forward_topk(&mut st, last, dev_k(&q, &seq))?;
@@ -765,13 +874,19 @@ impl Server<'_> {
         if emit(self, &[cur], &mut made, &mut seq, &mut rows_lp) {
             finish = "stop";
         }
-        let mut next_drafts: Vec<(u32, f32)> = vec![];
+        let mut nd = Drafts::default();
+        // T035: the request the drafts are drawn for: its temperature and cuts, the temperature scaled by WM_DRAFT_T
+        static DT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        static MS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let dq = (!q.greedy() && q.spec.unwrap_or_else(|| spec_sample(q.temperature))).then(|| Req { temperature: q.temperature * q.draft_t.unwrap_or_else(|| envf_once(&DT, "WM_DRAFT_T", 1.0)), ..q.clone() });
+        let mut spec_log = std::env::var("WM_SPEC_LOG").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
         // V1: WM_VISION_MTP=0 decodes picture requests without drafts (MTP stays exact either way: drafts are verified)
         let depth = if has_img && std::env::var("WM_VISION_MTP").as_deref() == Ok("0") { 0 } else { q.mtp_depth.unwrap_or(self.depth) };
-        let chain_min = q.mtp_min.unwrap_or(self.chain_min);
+        let chain_min = q.mtp_min.unwrap_or(if dq.is_some() { envf_once(&MS, "WM_MTP_MIN_S", 0.9) } else { self.chain_min });
         let use_mtp = self.mtp && depth > 0;
         if finish != "stop" && made < max_new && use_mtp {
-            next_drafts = self.en.mtp_drafts(&mut st, &[], 0, cur, depth, chain_min)?;
+            let (w, keep): (&[u32], usize) = if tail > 0 { (&head, head.len()) } else { (&[], 0) };
+            nd.next(&self.en, &mut st, w, keep, cur, depth, chain_min, dq.as_ref(), &mut rng)?;
         }
         while finish != "stop" && made < max_new {
             if self.poll_stop() {
@@ -779,7 +894,7 @@ impl Server<'_> {
                 break;
             }
             let room = max_new - made; // tokens still allowed; a window of d drafts emits up to d + 1
-            let mut drafts: Vec<u32> = std::mem::take(&mut next_drafts).into_iter().map(|x| x.0).collect();
+            let mut drafts: Vec<u32> = std::mem::take(&mut nd.toks).into_iter().map(|x| x.0).collect();
             drafts.truncate(room.saturating_sub(1).min(depth));
             if drafts.is_empty() {
                 // single token
@@ -815,7 +930,7 @@ impl Server<'_> {
                 }
                 if use_mtp && made < max_new {
                     let td = Instant::now();
-                    next_drafts = self.en.mtp_drafts(&mut st, &[], 0, cur, depth, chain_min)?;
+                    nd.next(&self.en, &mut st, &[], 0, cur, depth, chain_min, dq.as_ref(), &mut rng)?;
                     prof[2] += td.elapsed().as_secs_f64() * 1e3;
                 }
                 continue;
@@ -844,12 +959,24 @@ impl Server<'_> {
                     let d = if dev_top { pick(&self.en, &mut st, &trows[i], true, i, &s2)? } else { dist(&rows[i], &q, &s2) };
                     if i < drafts.len() {
                         let pd = d.iter().find(|x| x.0 == drafts[i]).map_or(0.0, |x| x.1);
-                        if rng.uniform() < pd {
+                        let qd = nd.qd.get(i);
+                        let qx = qd.map_or(1.0, |q| q.iter().find(|x| x.0 == drafts[i]).map_or(1.0, |x| x.1));
+                        let ok = rng.uniform() * qx < pd;
+                        if let (Some(f), Some(q)) = (spec_log.as_mut(), qd) {
+                            let both: f64 = d.iter().map(|&(t, a)| a.min(q.iter().find(|x| x.0 == t).map_or(0.0, |x| x.1))).sum();
+                            let top = q.first().map_or(0, |x| x.0);
+                            let ptop = d.iter().find(|x| x.0 == top).map_or(0.0, |x| x.1);
+                            let _ = writeln!(f, "{i} {} {qx:.4} {:.4} {pd:.4} {both:.4} {ptop:.4} {} {:.3}", drafts.len(), q[0].1, ok as u8, dq.as_ref().map_or(0.0, |r| r.temperature));
+                        }
+                        if ok {
                             toks.push(drafts[i]);
                             s2.push(drafts[i]);
                             continue;
                         }
-                        toks.push(draw(&d, &mut rng, Some(drafts[i])));
+                        toks.push(match qd {
+                            Some(q) => draw_rest(&d, q, &mut rng),
+                            None => draw(&d, &mut rng, Some(drafts[i])),
+                        });
                         break;
                     }
                     toks.push(draw(&d, &mut rng, None));
@@ -874,11 +1001,17 @@ impl Server<'_> {
             }
             if use_mtp && made < max_new {
                 let td = Instant::now();
-                next_drafts = self.en.mtp_drafts(&mut st, &win, keep, cur, depth, chain_min)?;
+                nd.next(&self.en, &mut st, &win, keep, cur, depth, chain_min, dq.as_ref(), &mut rng)?;
                 prof[2] += td.elapsed().as_secs_f64() * 1e3;
             }
         }
         if std::env::var("WM_SERVE_PROF").as_deref() == Ok("1") {
+            let s: Vec<f64> = wm_engine::STEPS.iter().map(|x| x.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 10.0).collect();
+            let (w, d) = ((s[7] * 10.0).max(1.0), (s[8] * 10.0).max(1.0));
+            eprintln!(
+                "[serve] steps: {made} tokens in {:.1} ms; {w} windows, us each: stage {:.0} launch {:.0} wait {:.0} accept {:.0}; {d} drafter passes: stage {:.0} launch {:.0} wait {:.0}",
+                t_dec.elapsed().as_secs_f64() * 1e3, s[0] / w, s[1] / w, s[2] / w, s[3] / w, s[4] / d, s[5] / d, s[6] / d
+            );
             eprintln!("[serve] prof logits_fwd_ms={:.1} host_sample_ms={:.1} drafter_ms={:.1} logits_rows={}", prof[0], prof[1], prof[2], prof[3]);
         }
         self.st = Some(st);
@@ -1210,6 +1343,26 @@ mod tests {
         }
         for (i, &(_, p)) in d.iter().enumerate() {
             assert!((c[i] as f64 / n as f64 - p).abs() < 0.005, "{c:?}");
+        }
+    }
+
+    /// T035: drafts drawn from q (tokens p lacks, and the other way round), accepted with min(1, p / q), else redrawn from
+    /// the rest: the result follows p.
+    #[test]
+    fn spec_sample_exact() {
+        let p = vec![(0u32, 0.5), (1, 0.3), (2, 0.2)];
+        let mut rng = Rng(7);
+        for q in [vec![(1u32, 0.6), (3, 0.3), (0, 0.1)], vec![(0, 0.5), (1, 0.3), (2, 0.2)], vec![(2, 1.0)], vec![(9, 1.0)]] {
+            let (mut c, n) = ([0usize; 3], 200_000);
+            for _ in 0..n {
+                let x = draw(&q, &mut rng, None);
+                let (px, qx) = (p.iter().find(|v| v.0 == x).map_or(0.0, |v| v.1), q.iter().find(|v| v.0 == x).unwrap().1);
+                let t = if rng.uniform() * qx < px { x } else { draw_rest(&p, &q, &mut rng) };
+                c[t as usize] += 1;
+            }
+            for (i, &(_, a)) in p.iter().enumerate() {
+                assert!((c[i] as f64 / n as f64 - a).abs() < 0.005, "{q:?}: {c:?}");
+            }
         }
     }
 

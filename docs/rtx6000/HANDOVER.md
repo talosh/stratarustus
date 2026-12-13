@@ -9,16 +9,14 @@ The general guide is `HANDOVER.md` at the top of the repository. This page holds
 - No NVLink; the cards exchange through pinned host memory. Do not enable PCIe peer copies without measuring: they were
   pathological on the P5000 machine.
 
-## The P5000 keeps RC2's path (T024)
-`kernels/cc.cuh` (`wm_cc`, `wm_turing`) and `cu::turing` / `cu::compute_capability` are the only places that tell the two
-cards apart. On sm_61 every change below is off, so a P5000 runs RC2's kernels in RC2's order. The exception is the T022 (b)
-race fix, which applies to every card: a second expert scratch for card 1's side stream (about 3 MB during a prompt).
-- `bench/qual/pascal_code.py <RC2 binary> <binary>`: the sm_61 machine code of every RC2 kernel is unchanged.
-- `WM_CC=61` runs the Pascal path on any card; `bench/qual/launch_compare.py` compares its launches with RC2's.
-- A new Turing change goes behind `wm_turing` / `cu::turing`; both checks must still pass.
+## Which card runs what
+`kernels/cc.cuh` (`wm_cc`, `wm_turing`, `wm_on`) and `cu::turing` / `cu::on` / `cu::compute_capability` are the only places that
+tell the cards apart. The P5000 path is the default. Changes that were measured to gain on the P5000 too (S2P-1, S2P-2 in
+EXPERIMENTS.md at the root: T014–T020, T023) are on for every card; what only gains on Turing stays behind `wm_turing` or the
+tensor-core check. `WM_CC=61` runs the Pascal path on any card; the draft hash must be the same both ways.
 
 ## Switches
-Bitwise, all of them: output ids do not depend on any. "Force" turns a change on for a P5000 test.
+Bitwise unless the row says otherwise: output ids do not depend on them. "Force" turns a change on for a P5000 test.
 
 | Switch | Default | Force | Change |
 |---|---|---|---|
@@ -28,20 +26,22 @@ Bitwise, all of them: output ids do not depend on any. "Force" turns a change on
 | `WM_MOE_CONC=0` | on, sm_70+ | `=1` | T009: shared expert as a parallel graph branch |
 | `WM_QFUSE=0` | on, sm_70+ | - | T012: activation quantise inside the matvec (`WM_QFUSE_W`: warps per CTA, 16) |
 | `WM_QSA_CONC=0` | on, sm_70+ | `=1` | T013: QSA keys and selection as a parallel graph branch |
-| `WM_ATTN_SCMP=0` | on, sm_70+ | `=1` | T014: 6 positions per thread in the prompt's attention scores |
-| `WM_GDN_REC=0` | on, sm_70+ | `=1` | T015b: pipelined GDN recurrence |
-| `WM_MOE_SORT=1` | on, sm_70+ | `=3` | T016: whole-card expert sort |
-| `WM_GDN_CONV=0` | on, sm_70+ | `=1` | T017: GDN conv over 8 rows per CTA |
-| `WM_PLE_ROWS=0` | on, sm_70+ | `=1` | T018: PLE rows of a half chunk in one pass |
-| `WM_PF_XPIECES=1` | 4, sm_70+ | `=4` | T019: prompt exchange in pieces, uploads on their own stream; 1 = whole, one stream |
-| `WM_PF_AHEAD=0` | on, sm_70+ | `=1` | T020: prompt staging by a worker, one chunk ahead |
+| `WM_ATTN_SCMP=0` | on, all | - | T014: 6 positions per thread in the prompt's attention scores |
+| `WM_GDN_REC=0` | on, all | - | T015b: pipelined GDN recurrence |
+| `WM_MOE_SORT=1` | on, all | - | T016: whole-card expert sort |
+| `WM_GDN_CONV=0` | on, all | - | T017: GDN conv over 8 rows per CTA |
+| `WM_PLE_ROWS=0` | on, all | - | T018: PLE rows of a half chunk in one pass |
+| `WM_PF_XPIECES=1` | 4, all | - | T019: prompt exchange in pieces, uploads on their own stream; 1 = whole, one stream |
+| `WM_PF_AHEAD=0` | on, all | - | T020: prompt staging by a worker, one chunk ahead |
 | `WM_MTP_GRAPH=1` | **off** | `=1` | T005: graphed drafter passes; no gain measured |
-| `WM_KV_STORAGE=paged` | auto | `=resident` | T023, sm_70+: past 64K, resident if the whole KV fits and leaves `WM_KV_RESERVE` MiB (4096) free per card |
+| `WM_KV_STORAGE=paged` | auto | `=resident` | T023, all: past 64K, resident if the whole KV fits and leaves `WM_KV_RESERVE` MiB (4096) free per card |
+| `WM_SHORT_ROWS=0` | 40, all | `=N` | T028: prompt pieces up to N tokens through decode's windows (not bitwise: decode's rounding) |
+| `WM_TAIL_WIN=0` | on, all | - | T028c: the prompt's last tokens and the first answer token in one window |
+| `WM_CK_PIN=0` | on, all | - | T028b: checkpoints in reused pinned memory |
+| `WM_STATE_KEEP=0` | on, all | - | T029: a new conversation empties the state in place |
+| `WM_TOPK_PIN=0` | on, all | - | T034: sampled read-back behind the head, through pinned memory |
+| `WM_SPEC_SAMPLE=0` | T >= 0.95, all | `=1` | T035/T036: drafts drawn from the drafter's distribution (`WM_MTP_MIN_S` 0.9: their chain cut); same distribution, other text per seed |
 | `WM_PREFILL_CHUNK=N` | 2048 | | T010: rows per prompt chunk, up to 8192 (sm_61: 2048); larger is not faster |
-
-Worth one A/B session on a P5000 (untested guess, 5-15% of the prompt, little in decode): T014 and T015b fix thread-level
-bottlenecks that are not Turing's alone; T018-T020 save host and transfer time. The rest needs Turing hardware or a
-latency-bound decode.
 
 Kernel scratch is per card and per stream slot (`set_side`). A new grow-on-demand buffer used by a kernel that can run on
 the side stream needs both slots.

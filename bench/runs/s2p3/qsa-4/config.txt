@@ -1,0 +1,5 @@
+extra: WM_QSA_CONC=1 WM_RUN_ARM=qsa
+binary: a6985c5ff46632115ad11bd31678b45ec2b14aa769df86288eeb496cc3175fe0  target/s2/release/strata-wm
+index, clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], temperature.gpu
+0, 1733 MHz, 4513 MHz, 180.00 W, 54
+1, 1733 MHz, 4513 MHz, 180.00 W, 61

@@ -12,6 +12,16 @@ pub struct TopkBuf {
     idx: DeviceBuffer<i32>,
     flag: DeviceBuffer<i32>,
     ws: DeviceBuffer<i32>,
+    /// T034: the three lists read back through pinned memory ([rows * k] values; [rows * k] indices, then [rows] flags)
+    hv: cu::PinnedHost<f32>,
+    hi: cu::PinnedHost<i32>,
+}
+
+/// T034: the selection is enqueued right behind the head (no wait in between) and read back with async copies, as the greedy
+/// path does (RC2-G14); `WM_TOPK_PIN=0`: wait for both cards, select, wait, three pageable copies per card.
+fn topk_pin() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_TOPK_PIN").as_deref() != Ok("0"))
 }
 
 /// One row's selection: its top-k (merged over both cards), or the full logits (the row holds a NaN).
@@ -30,14 +40,16 @@ impl<'a> TpEngine<'a> {
                     idx: DeviceBuffer::new(ROWS * TOPK_MAX).map_err(e)?,
                     flag: DeviceBuffer::new(ROWS).map_err(e)?,
                     ws: DeviceBuffer::new(cu::topk_ws_len(ROWS)).map_err(e)?,
+                    hv: cu::PinnedHost::new(ROWS * TOPK_MAX).map_err(e)?,
+                    hi: cu::PinnedHost::new(ROWS * (TOPK_MAX + 1)).map_err(e)?,
                 });
             }
         }
         Ok(())
     }
 
-    /// The device work producing `rows` rows of logits has completed (both cards synchronised). `win`: the window
-    /// scratch holds them, else the single-token scratch.
+    /// The work producing `rows` rows of logits is enqueued on each card's stream, or (`WM_TOPK_PIN=0`) done. `win`: the
+    /// window scratch holds them, else the single-token scratch.
     fn topk_collect(&self, st: &mut TpState, rows: usize, k: usize, win: bool) -> R<Vec<TopRow>> {
         assert!((1..=ROWS).contains(&rows) && (1..=TOPK_MAX).contains(&k));
         self.topk_bufs(st)?;
@@ -47,12 +59,22 @@ impl<'a> TpEngine<'a> {
             let lg = if win { st.win.as_ref().unwrap().sc[c].logits.as_ref().unwrap() } else { st.sc[c].logits.as_ref().unwrap() };
             let b = &mut st.topk[c];
             cu::topk_rows(lg, ns[c], k, rows, &mut b.val, &mut b.idx, &mut b.flag, &mut b.ws).map_err(e)?;
+            if topk_pin() {
+                cu::copy_d2h_async(&b.hv, 0, &b.val, rows * k).map_err(e)?;
+                cu::copy_d2h_async(&b.hi, 0, &b.idx, rows * k).map_err(e)?;
+                cu::copy_d2h_async(&b.hi, rows * k, &b.flag, rows).map_err(e)?;
+            }
         }
         let mut got = vec![];
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
             cu::stream_synchronize().map_err(e)?;
             let b = &st.topk[c];
+            if topk_pin() {
+                let (v, i) = (b.hv.as_slice(), b.hi.as_slice());
+                got.push((v[..rows * k].to_vec(), i[..rows * k].to_vec(), i[rows * k..rows * k + rows].to_vec()));
+                continue;
+            }
             got.push((b.val.slice(0, rows * k).to_vec().map_err(e)?, b.idx.slice(0, rows * k).to_vec().map_err(e)?, b.flag.slice(0, rows).to_vec().map_err(e)?));
         }
         let mut out = Vec::with_capacity(rows);
@@ -92,7 +114,12 @@ impl<'a> TpEngine<'a> {
         let t_enq = std::time::Instant::now();
         self.launch(st, token, true)?;
         st.enqueue_us = t_enq.elapsed().as_secs_f64() * 1e6;
-        for c in 0..2 {
+        if topk_pin() {
+            // the graph runs on card 0's stream and joins card 1's part: without this wait card 1 could select too early
+            cu::set_device(self.devs[0]).map_err(e)?;
+            cu::stream_synchronize().map_err(e)?;
+        }
+        for c in 0..if topk_pin() { 0 } else { 2 } {
             cu::set_device(self.devs[c]).map_err(e)?;
             cu::stream_synchronize().map_err(e)?;
         }
@@ -105,12 +132,18 @@ impl<'a> TpEngine<'a> {
     pub fn forward_window_topk(&self, st: &mut TpState, tokens: &[u32], k: usize) -> R<Vec<TopRow>> {
         let t = tokens.len();
         self.win_state(st)?;
+        let mut lap = Lap::new();
         self.prepare_window(st, tokens)?;
+        lap.to(0);
         self.run_window_body(st, t, true)?;
-        for c in 0..2 {
+        lap.to(1);
+        for c in 0..if topk_pin() { 0 } else { 2 } {
             cu::set_device(self.devs[c]).map_err(e)?;
             cu::stream_synchronize().map_err(e)?;
         }
-        self.topk_collect(st, t, k, true)
+        let r = self.topk_collect(st, t, k, true);
+        lap.to(2);
+        STEPS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        r
     }
 }

@@ -448,6 +448,25 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
         eprintln!("score-tail: {k} positions in {:.1} s", t0.elapsed().as_secs_f64());
         return logits.flush().map_err(|e| e.to_string());
     }
+    if let Ok(v) = std::env::var("WM_FEED_STEP") {
+        // T028: the prompt in short turns: `S[:window]` = S tokens through the prompt pass (or decode's windows), then one
+        // decoded row, scored; and so on over one state
+        let en = engine.as_ref().ok_or("WM_FEED_STEP needs a GPU engine")?;
+        let (s, win) = v.split_once(':').map_or((v.as_str(), false), |(s, m)| (s, m == "window"));
+        let s: usize = s.parse().map_err(|_| "WM_FEED_STEP=<tokens>[:window]")?;
+        let (mut state, mut p) = (en.new_state()?, 0);
+        while p + s < tokens.len() {
+            if win {
+                en.feed(&mut state, &tokens[p..p + s], tokens[p + s])?;
+            } else {
+                en.prefill(&mut state, &tokens[p..p + s], tokens[p + s])?;
+            }
+            let row = en.forward(&mut state, tokens[p + s])?.logits;
+            write_logit_row(&mut logits, p + s, &row).map_err(|e| e.to_string())?;
+            p += s + 1;
+        }
+        return logits.flush().map_err(|e| e.to_string());
+    }
     if let Some(prefixes) = prefill_prefixes {
         let en = engine.as_ref().ok_or("prefill probe needs a GPU engine")?;
         for n in prefixes {

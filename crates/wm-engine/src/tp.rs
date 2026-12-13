@@ -9,6 +9,7 @@ mod mtp;
 mod prefill;
 mod topk;
 mod window;
+pub use mtp::Pick;
 pub use topk::{TopRow, TOPK_MAX};
 
 struct TpLayer {
@@ -81,10 +82,42 @@ pub(crate) fn kv_rows_h(upto: usize, cap: usize, h: usize) -> usize {
 /// Q6F-Q2: headroom candidates for promotion and growth, largest first (0: `kv_rows_for`); the last is `kv_rows_min`.
 pub(crate) const KV_HEADROOMS: [usize; 5] = [0, 8192, 4096, 2048, 1024];
 
+/// T031: host time of the decode steps in µs, summed (`WM_SERVE_PROF=1` prints them per request): window: staging, launch,
+/// wait, accept; drafter: staging, launch, wait; counts of windows and passes.
+pub static STEPS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+pub(crate) struct Lap(std::time::Instant);
+impl Lap {
+    pub(crate) fn new() -> Self {
+        Lap(std::time::Instant::now())
+    }
+    /// Time since the last lap goes to step `i`.
+    pub(crate) fn to(&mut self, i: usize) {
+        let n = std::time::Instant::now();
+        STEPS[i].fetch_add((n - self.0).as_nanos() as u64 / 100, std::sync::atomic::Ordering::Relaxed);
+        self.0 = n;
+    }
+}
+
 /// Q6F-I1: a host copy of a state's recurrent and ring buffers at position `pos` (`TpEngine::checkpoint`).
 pub struct TpCheckpoint {
     pub pos: usize,
     bufs: Vec<Vec<f32>>,
+    /// T028b: one pinned block per card instead (the buffers back to back, in `ck_bufs` order)
+    pin: Option<[cu::PinnedHost<f32>; 2]>,
+}
+/// T028b: blocks of dropped checkpoints, for the next ones (a server keeps two checkpoints and replaces one per turn).
+struct CkPin([cu::PinnedHost<f32>; 2]);
+// SAFETY: pinned host memory belongs to the process, not to a thread; a pooled block has one owner and no pending copies
+unsafe impl Send for CkPin {}
+static CK_POOL: std::sync::Mutex<Vec<CkPin>> = std::sync::Mutex::new(vec![]);
+impl Drop for TpCheckpoint {
+    fn drop(&mut self) {
+        if let (Some(p), Ok(mut pool)) = (self.pin.take(), CK_POOL.lock()) {
+            if pool.len() < 3 {
+                pool.push(CkPin(p));
+            }
+        }
+    }
 }
 
 /// V1 (vision): picture rows for prompt cells (strata-vision SVE1 records, already projected to the model width). A
@@ -501,11 +534,79 @@ impl<'a> TpEngine<'a> {
         let pos = st.pos;
         let devs = self.devs;
         let mut bufs = vec![];
+        if std::env::var("WM_CK_PIN").as_deref() != Ok("0") {
+            // T028b: async copies into pinned blocks, both cards at once; done before this returns (later prompt passes
+            // write these buffers from other streams)
+            let v = Self::ck_bufs(st);
+            let need = |c: usize| v.iter().filter(|(d, _)| *d == c).map(|(_, b)| b.len()).sum::<usize>();
+            let n = [need(0), need(1)];
+            let old = {
+                let mut pool = CK_POOL.lock().map_err(|_| "checkpoint pool")?;
+                pool.retain(|CkPin(p)| p[0].as_slice().len() == n[0] && p[1].as_slice().len() == n[1]);
+                pool.pop()
+            };
+            let pin = match old {
+                Some(CkPin(p)) => p,
+                None => [cu::PinnedHost::new(n[0]).map_err(e)?, cu::PinnedHost::new(n[1]).map_err(e)?],
+            };
+            let mut off = [0usize; 2];
+            for (c, b) in v {
+                cu::set_device(devs[c]).map_err(e)?;
+                cu::copy_d2h_async(&pin[c], off[c], b, b.len()).map_err(e)?;
+                off[c] += b.len();
+            }
+            for &d in &devs {
+                cu::set_device(d).map_err(e)?;
+                cu::stream_synchronize().map_err(e)?;
+            }
+            return Ok(TpCheckpoint { pos, bufs, pin: Some(pin) });
+        }
         for (c, b) in Self::ck_bufs(st) {
             cu::set_device(devs[c]).map_err(e)?;
             bufs.push(b.to_vec().map_err(e)?);
         }
-        Ok(TpCheckpoint { pos, bufs })
+        Ok(TpCheckpoint { pos, bufs, pin: None })
+    }
+    /// T029: back to an empty state in place: every buffer, and with them the captured graphs, stays. What a checkpoint
+    /// covers is zeroed, as in a new state; everything else is written before it is read (KV rows and compressed keys in
+    /// order of position, scratch by each step). False: the state must be built anew (paged or promoted KV: its storage is
+    /// chosen again for every conversation).
+    pub fn reset(&self, st: &mut TpState) -> R<bool> {
+        if std::env::var("WM_STATE_KEEP").as_deref() == Ok("0") || Self::kv_paged(st) || st.kv_promoted_at > 0 || !st.kv_stage.is_empty() {
+            return Ok(false);
+        }
+        let devs = self.devs;
+        for &d in &devs {
+            cu::set_device(d).map_err(e)?;
+            cu::synchronize().map_err(e)?;
+        }
+        for (c, b) in Self::ck_bufs(st) {
+            cu::set_device(devs[c]).map_err(e)?;
+            b.zero_async().map_err(e)?;
+        }
+        for &d in &devs {
+            cu::set_device(d).map_err(e)?;
+            cu::stream_synchronize().map_err(e)?;
+        }
+        self.set_mrope(st, None)?;
+        st.img = None;
+        st.pf = None;
+        if let Some(w) = st.win.as_mut() {
+            w.drop_pending();
+        }
+        st.pos = 0;
+        st.ple.truncate_tokens(0);
+        st.ple.pos = 0;
+        Ok(true)
+    }
+    /// T028: rows per decode window for feeding a short piece of prompt (None: the state needs the prompt pass: paged KV
+    /// rebuilds its pool there). 8-row windows need 7 GDN banks (about 30 MiB each per card): only where memory is plenty.
+    pub fn short_window(&self, st: &TpState) -> Option<usize> {
+        if Self::kv_paged(st) || !self.chunked_prefill_on() {
+            return None;
+        }
+        let roomy = self.devs.iter().all(|&d| cu::set_device(d).is_ok() && cu::mem_info().0 >= 1 << 30);
+        Some(if roomy { window::WMAX } else { 4 })
     }
     /// Q6F-I1: rewind the state to a checkpoint taken from it (same capacity). The tokens fed after the checkpoint are
     /// forgotten; the caller must feed at least one prompt row before decoding (a paged state rebuilds its page pool
@@ -519,6 +620,28 @@ impl<'a> TpEngine<'a> {
             cu::synchronize().map_err(e)?;
         }
         let devs = self.devs;
+        if let Some(pin) = &ck.pin {
+            let bufs = Self::ck_bufs(st);
+            let sum = |c: usize| bufs.iter().filter(|(d, _)| *d == c).map(|(_, b)| b.len()).sum::<usize>();
+            if (0..2).any(|c| sum(c) != pin[c].as_slice().len()) {
+                return Err("checkpoint from a different state layout".into());
+            }
+            let mut off = [0usize; 2];
+            for (c, b) in bufs {
+                cu::set_device(devs[c]).map_err(e)?;
+                let n = b.len();
+                cu::copy_h2d_async(b, &pin[c], off[c], n).map_err(e)?;
+                off[c] += n;
+            }
+            for &d in &devs {
+                cu::set_device(d).map_err(e)?;
+                cu::stream_synchronize().map_err(e)?;
+            }
+            st.pos = ck.pos;
+            st.ple.truncate_tokens(ck.pos);
+            st.ple.pos = ck.pos.saturating_sub(1);
+            return Ok(());
+        }
         let bufs = Self::ck_bufs(st);
         if bufs.len() != ck.bufs.len() {
             return Err("checkpoint from a different state layout".into());
@@ -571,7 +694,7 @@ impl<'a> TpEngine<'a> {
         let paged = match std::env::var("WM_KV_STORAGE").as_deref() {
             Ok("paged") => qsa_on,
             Ok("resident") => false,
-            _ => cap > 65536 && !(cu::compute_capability() >= 70 && self.kv_fits(cap)?),
+            _ => cap > 65536 && !self.kv_fits(cap)?,
         };
         let resident = std::env::var("WM_KV_RESIDENT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16384).max(4 * 514);
         let n_slots = cu::KV_FIXED + resident.div_ceil(4);

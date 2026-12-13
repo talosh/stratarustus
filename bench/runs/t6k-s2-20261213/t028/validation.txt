@@ -1,0 +1,65 @@
+== det 16:45:47
+   rc 0
+      4 eb830047 82c6d9d5
+deterministic over 4 runs
+== det61 16:48:03
+   rc 0
+      2 eb830047 82c6d9d5
+deterministic over 2 runs
+== st_old 16:49:13
+   rc 0
+fresh 8k again: prompt 8192 resumed 0 end length made 48 crc 452f5071
+== st_new 16:50:03
+   rc 0
+fresh 8k again: prompt 8192 resumed 0 end length made 48 crc 452f5071
+serve_turns equal (windows for short pieces off, state reuse and pinned checkpoints on)
+== st_win 16:50:52
+   rc 0
+fresh 8k: prompt 8192 resumed 0 end length made 48 crc 452f5071
+resume +6000: prompt 14240 resumed 8239 end length made 48 crc 853694fa
+resume +3: prompt 14291 resumed 14287 end length made 48 crc d514b716
+resume +2049: prompt 16388 resumed 14338 end length made 48 crc cde6cf51
+cancelled 32k: prompt 32768 resumed 0 end cancel made 0 crc 00000000
+32k after cancel: prompt 32768 resumed 8192 end length made 48 crc 5cfb102d
+fresh 8k again: prompt 8192 resumed 0 end length made 48 crc 452f5071
+== feed 16:51:41
+   rc 0
+old vs new: 235 / 235 lines, IDENTICAL
+old: 11 requests; foreign feed refused: True; answer after the feed equals one go: True (48 tokens)
+new: 11 requests; foreign feed refused: True; answer after the feed equals one go: True (48 tokens)
+== feedwin 16:52:50
+   rc 0
+old vs new: 235 / 235 lines, IDENTICAL
+old: 11 requests; foreign feed refused: True; answer after the feed equals one go: True (48 tokens)
+new: 11 requests; foreign feed refused: True; answer after the feed equals one go: True (48 tokens)
+== text 16:53:59
+   rc 0
+old: INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model=qwen4-35b-a3b layers=40 vocab=248320 chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec=mtp
+new: INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model=qwen4-35b-a3b layers=40 vocab=248320 chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec=mtp
+475 lines old (7.2 s), 475 new (6.0 s): IDENTICAL
+== p32_old1 16:55:12
+   rc 0
+greedy decode wall: 2.324561 s for 400 tokens (includes argmax)
+prompt 32768 tokens in 8.61 s (3805.1 t/s, token by token); decode 400 tokens: median 9.28 ms/token (107.8 t/s
+== p32_new1 16:55:56
+   rc 0
+greedy decode wall: 2.325578 s for 400 tokens (includes argmax)
+prompt 32768 tokens in 8.64 s (3790.6 t/s, token by token); decode 400 tokens: median 9.28 ms/token (107.8 t/s
+== p32_old2 16:56:38
+   rc 0
+greedy decode wall: 2.324886 s for 400 tokens (includes argmax)
+prompt 32768 tokens in 8.65 s (3789.9 t/s, token by token); decode 400 tokens: median 9.28 ms/token (107.8 t/s
+== p32_new2 16:57:22
+   rc 0
+greedy decode wall: 2.321107 s for 400 tokens (includes argmax)
+prompt 32768 tokens in 8.66 s (3785.2 t/s, token by token); decode 400 tokens: median 9.28 ms/token (107.8 t/s
+== p32_old3 16:58:04
+   rc 0
+greedy decode wall: 2.324635 s for 400 tokens (includes argmax)
+prompt 32768 tokens in 8.66 s (3784.9 t/s, token by token); decode 400 tokens: median 9.29 ms/token (107.7 t/s
+== p32_new3 16:58:47
+   rc 0
+greedy decode wall: 2.320584 s for 400 tokens (includes argmax)
+prompt 32768 tokens in 8.67 s (3781.1 t/s, token by token); decode 400 tokens: median 9.29 ms/token (107.7 t/s
+15b3ceaf7b49b72e3aadeaca0b93817f  -
+      6 a679984c

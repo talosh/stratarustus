@@ -13,7 +13,7 @@ use wm_cuda as cu;
 use wm_cuda::DeviceBuffer;
 
 mod tp;
-pub use tp::{ImgRows, TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
+pub use tp::{ImgRows, STEPS, TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
 
 const D: usize = 2048;
 const H: usize = 8192;
@@ -976,6 +976,14 @@ impl<'a> AnyEngine<'a> {
             _ => Err("the MTP drafter needs --tp".into()),
         }
     }
+    /// T035: drafts chosen by `f` from the drafter's k largest logits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mtp_drafts_by(&self, st: &mut AnyState, toks: &[u32], keep: usize, next: u32, depth: usize, min_p: f32, pick: Option<(usize, tp::Pick)>) -> R<Vec<(u32, f32)>> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.mtp_drafts_by(s, toks, keep, next, depth, min_p, pick),
+            _ => Err("the MTP drafter needs --tp".into()),
+        }
+    }
     /// Feed `tokens` without logits. H2 uses A4 chunks when supported, or the E066
     /// windows of up to `WM_PREFILL_T` (default 8) rows, bitwise equal to per-token advances.
     /// `next`: the token after `tokens` (the MTP drafter, E078, fills its cache from every prefill row).
@@ -986,6 +994,20 @@ impl<'a> AnyEngine<'a> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.checkpoint(s).map(Some),
             _ => Ok(None),
+        }
+    }
+    /// T029: empty the state in place (false: build a new one).
+    pub fn reset(&self, st: &mut AnyState) -> R<bool> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.reset(s),
+            _ => Ok(false),
+        }
+    }
+    /// T028: whether (and in windows of how many rows) a short piece of prompt can go through decode's windows.
+    pub fn short_window(&self, st: &AnyState) -> Option<usize> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.short_window(s),
+            _ => None,
         }
     }
     /// Q6F-I1: rewind to a checkpoint taken from this state.
@@ -1052,10 +1074,14 @@ impl<'a> AnyEngine<'a> {
     /// Live text (speech) of a few tokens: windows of up to 8 rows on decode's kernels and buffers. `prefill` in chunks costs 0.1-0.2 s per call
     /// before the first row (scratch, KV stage, release), whatever the length.
     pub fn feed(&self, st: &mut AnyState, tokens: &[u32], next: u32) -> R<()> {
+        self.feed_rows(st, tokens, next, 8)
+    }
+    /// `feed` in windows of up to `w` rows (1..=8).
+    pub fn feed_rows(&self, st: &mut AnyState, tokens: &[u32], next: u32, w: usize) -> R<()> {
         match (self, &mut *st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => {
                 let mut off = 0;
-                for c in tokens.chunks(8) {
+                for c in tokens.chunks(w.clamp(1, 8)) {
                     en.prefill_window(s, c)?;
                     off += c.len();
                     if en.has_mtp() {

@@ -68,6 +68,10 @@ pub(super) fn win_h(w: &WinState) -> &DeviceBuffer<f32> {
 }
 
 impl WinState {
+    /// T029: forget a window nobody accepted (its request was stopped).
+    pub(super) fn drop_pending(&mut self) {
+        self.pending = None;
+    }
     /// C2: captured window graphs hold KV pool pointers; drop them when the pool is reallocated.
     pub(crate) fn drop_graphs(&mut self) {
         self.graphs.clear();
@@ -266,6 +270,7 @@ impl<'a> TpEngine<'a> {
     /// move to just after row keep - 1. Rows beyond it leave only KV / PLE-ring entries that are rewritten before
     /// any later read (E057).
     pub fn window_accept(&self, st: &mut TpState, keep: usize) -> R<()> {
+        let mut lap = Lap::new();
         let w = st.win.as_mut().ok_or("no window")?;
         let (pos0, ple0, t) = w.pending.take().ok_or("no pending window")?;
         assert!((1..=t).contains(&keep));
@@ -297,6 +302,7 @@ impl<'a> TpEngine<'a> {
         st.pos = pos0 + keep;
         st.ple.truncate_tokens(ple0 + keep);
         st.ple.pos = st.pos.saturating_sub(1);
+        lap.to(3);
         Ok(())
     }
 
@@ -305,8 +311,11 @@ impl<'a> TpEngine<'a> {
     pub fn forward_window_greedy(&self, st: &mut TpState, tokens: &[u32]) -> R<Vec<u32>> {
         let t = tokens.len();
         self.win_state(st)?;
+        let mut lap = Lap::new();
         self.prepare_window(st, tokens)?;
+        lap.to(0);
         self.run_window_body(st, t, true)?;
+        lap.to(1);
         let w = st.win.as_mut().unwrap();
         let mut am = vec![];
         if pin_read() {
@@ -330,6 +339,8 @@ impl<'a> TpEngine<'a> {
                 am.push(w.sc[c].am.slice(0, 4 * t).to_vec().map_err(e)?);
             }
         }
+        lap.to(2);
+        STEPS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let n0 = self.head[0].rows();
         Ok((0..t)
             .map(|j| {
