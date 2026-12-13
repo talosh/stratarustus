@@ -572,6 +572,22 @@ impl<'a> TpEngine<'a> {
         // E059: router over all rows in one launch, experts grouped across rows (each expert's weights read once)
         let grouped = std::env::var("WM_WIN_GROUPED").as_deref() != Ok("0") && k == 8 && (ff == 256 || ff == 512);
         sc.qx.set(&sc.x, t * D)?;
+        // RC2-G3: the shared expert's gate/up + SwiGLU over all rows in one launch
+        let sh_rows = rowk() && grouped && matches!((&l.sh_gate, &l.sh_up), (DevMat::Q8Planes(..), DevMat::Q8Planes(..)));
+        // T009: with one launch for the shared expert's rows, it runs as a parallel branch of the captured graph (it shares
+        // only x and its quantised rows with the router and the routed experts; the f32 router reads x itself)
+        let branch = sh_rows && matches!(l.router, DevMat::F32(..));
+        let br = if branch {
+            sc.moe_branch(|sc| {
+                if let (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) = (&l.sh_gate, &l.sh_up) {
+                    gate.swiglu_t(up, &sc.qx.q, &sc.qx.d, &mut sc.a, *rows, *kk, t).map_err(e)?;
+                }
+                sc.qx.set(&sc.a, t * sff)?;
+                l.sh_down.mvq_t(&sc.a, &sc.qx, &mut sc.o, t)
+            })?
+        } else {
+            false
+        };
         if grouped {
             l.router.mvq_t(&sc.x, &sc.qx, &mut sc.logits_r, t)?;
             if rowk() {
@@ -584,34 +600,35 @@ impl<'a> TpEngine<'a> {
             cu::moe_gate_up_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
             cu::moe_down_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t).map_err(e)?;
         }
-        // RC2-G3: the shared expert's gate/up + SwiGLU over all rows in one launch
-        let sh_rows = rowk() && grouped && matches!((&l.sh_gate, &l.sh_up), (DevMat::Q8Planes(..), DevMat::Q8Planes(..)));
-        if sh_rows {
-            if let (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) = (&l.sh_gate, &l.sh_up) {
-                gate.swiglu_t(up, &sc.qx.q, &sc.qx.d, &mut sc.a, *rows, *kk, t).map_err(e)?;
-            }
-        }
-        for j in 0..t {
+        if !branch {
             if sh_rows {
-                break;
+                if let (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) = (&l.sh_gate, &l.sh_up) {
+                    gate.swiglu_t(up, &sc.qx.q, &sc.qx.d, &mut sc.a, *rows, *kk, t).map_err(e)?;
+                }
             }
-            let x = sc.x.slice(j * D, D);
-            if !grouped {
-                l.router.mv(&x, &mut sc.logits_r.slice_mut(j * rr, rr))?;
-                cu::moe_route(&sc.logits_r.slice(j * rr, rr), ne, k, &mut sc.ids.slice_mut(j * 8, k), &mut sc.wts.slice_mut(j * 8, k)).map_err(e)?;
-                cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids.slice(j * 8, k), &x, &mut sc.act.slice_mut(j * k * ff, k * ff), ff, D, k).map_err(e)?;
-                cu::moe_down_q6k_p(&l.down_exps, &sc.ids.slice(j * 8, k), &sc.wts.slice(j * 8, k), &sc.act.slice(j * k * ff, k * ff), &mut sc.y.slice_mut(j * D, D), ff, D, k)
-                    .map_err(e)?;
+            for j in 0..t {
+                if sh_rows {
+                    break;
+                }
+                let x = sc.x.slice(j * D, D);
+                if !grouped {
+                    l.router.mv(&x, &mut sc.logits_r.slice_mut(j * rr, rr))?;
+                    cu::moe_route(&sc.logits_r.slice(j * rr, rr), ne, k, &mut sc.ids.slice_mut(j * 8, k), &mut sc.wts.slice_mut(j * 8, k)).map_err(e)?;
+                    cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids.slice(j * 8, k), &x, &mut sc.act.slice_mut(j * k * ff, k * ff), ff, D, k).map_err(e)?;
+                    cu::moe_down_q6k_p(&l.down_exps, &sc.ids.slice(j * 8, k), &sc.wts.slice(j * 8, k), &sc.act.slice(j * k * ff, k * ff), &mut sc.y.slice_mut(j * D, D), ff, D, k)
+                        .map_err(e)?;
+                }
+                match (&l.sh_gate, &l.sh_up) {
+                    (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) => gate
+                        .swiglu(up, &sc.qx.q.slice(j * D, D), &sc.qx.d.slice(j * D / 32, D / 32), &mut sc.a.slice_mut(j * sff, sff), *rows, *kk)
+                        .map_err(e)?,
+                    _ => return Err("verify windows need planar shared experts (WM_Q8_PLANES=1)".into()),
+                }
             }
-            match (&l.sh_gate, &l.sh_up) {
-                (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) => gate
-                    .swiglu(up, &sc.qx.q.slice(j * D, D), &sc.qx.d.slice(j * D / 32, D / 32), &mut sc.a.slice_mut(j * sff, sff), *rows, *kk)
-                    .map_err(e)?,
-                _ => return Err("verify windows need planar shared experts (WM_Q8_PLANES=1)".into()),
-            }
+            sc.qx.set(&sc.a, t * sff)?;
+            l.sh_down.mvq_t(&sc.a, &sc.qx, &mut sc.o, t)?;
         }
-        sc.qx.set(&sc.a, t * sff)?;
-        l.sh_down.mvq_t(&sc.a, &sc.qx, &mut sc.o, t)?;
+        sc.moe_join(br)?;
         if rowk() {
             cu::gated_add_rows(&mut sc.y, &sc.o, &sc.logits_r, rr, ne, t).map_err(e)?;
         } else {

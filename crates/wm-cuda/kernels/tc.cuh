@@ -1,0 +1,367 @@
+// T006 (docs/rtx6000/EXPERIMENTS.md): INT8 tensor-core GEMMs for sm_75 and later. The m8n8k16 inline assembly follows
+// upstream Strata v0.2.29 (3f72fa2) engine/src/kernels/cuda/dense_i8_tc.cu, mma_s8_m16n8k16 (MIT, see
+// THIRD_PARTY_NOTICES.md); the kernels are ours, on our planar Q8 layout.
+// Each 32-weight block's integer dot is exact, and every output accumulates wd * dx * dot over the blocks in the same
+// order and with the same expression as the DP4A kernels, so the results are bitwise equal to mmq_q8p_k / mmq_r8_k.
+// Built for every architecture of the fat binary; on sm_61 the bodies are empty and the dispatch never selects them.
+#pragma once
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+#define WM_TC_BODY 1
+#else
+#define WM_TC_BODY 0
+#endif
+
+// (included inside prefill.cu's anonymous namespace)
+// compute capability of the current device (cached), and the switch: WM_TC=0 reverts to DP4A everywhere
+static int tc_force = -1;  // bench hook
+static bool tc_on() {
+    if (tc_force >= 0) return tc_force != 0;
+    static int cc[16] = {};
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("WM_TC");
+        on = !(v && v[0] == '0');
+    }
+    int d = 0;
+    cudaGetDevice(&d);
+    if (d >= 16) return false;
+    if (!cc[d]) {
+        int a = 0, b = 0;
+        cudaDeviceGetAttribute(&a, cudaDevAttrComputeCapabilityMajor, d);
+        cudaDeviceGetAttribute(&b, cudaDevAttrComputeCapabilityMinor, d);
+        cc[d] = a * 10 + b;
+    }
+    return on && cc[d] >= 75;
+}
+
+#if WM_TC_BODY
+// c [8 rows][8 columns] += a [8 rows][16] . b [16][8 columns]; lane = 4 g + q holds a[g][4 q .. 4 q + 3],
+// b[..][g] (same bytes) and c[g][2 q], c[g][2 q + 1]
+__device__ __forceinline__ void mma8(int (&c)[2], uint32_t a, uint32_t b) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};\n" : "+r"(c[0]), "+r"(c[1]) : "r"(a), "r"(b));
+}
+#endif
+
+// y[t][r] (or silu(gate) * up): CTA tile 128 rows (SwiGLU: 64 gate + 64 up) x 64 tokens, K step 64. A warp owns 16 weight
+// rows, read straight from global memory one K step ahead; the activations go through shared memory once per K step.
+constexpr int TNT = 8;  // token tiles of 8 per warp
+template <bool SWIGLU>
+__global__ void __launch_bounds__(256, 2) mmq_tc_k(const uint8_t* __restrict__ w, const uint8_t* __restrict__ u, const int8_t* __restrict__ xq,
+                                                  const float* __restrict__ xd, float* __restrict__ y, int rows, int k, int t) {
+#if WM_TC_BODY
+    __shared__ __align__(16) int xs[2][64][8];
+    __shared__ __align__(16) float xds[2][64];
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, g = lane >> 2, q = lane & 3;
+    const int t0 = blockIdx.x * 64, r0 = blockIdx.y * (SWIGLU ? 64 : 128);
+    const int nb = k / 32;
+    const uint8_t* wb[2] = {w, SWIGLU ? u : w};
+    int row[2];
+    row[0] = r0 + (SWIGLU ? 8 * wid : 16 * wid) + g;
+    row[1] = SWIGLU ? row[0] : row[0] + 8;
+    const bool ok[2] = {row[0] < rows, row[1] < rows};
+    float acc[2][TNT][2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int j = 0; j < TNT; ++j) acc[a][j][0] = acc[a][j][1] = 0.f;
+    int2 pw[2][2];
+    float pwd[2][2];
+    int4 px;
+    float pxd = 0.f;
+    const int lr = tid >> 2, lc = tid & 3;
+    auto fetch = [&](int kk) {
+#pragma unroll
+        for (int a = 0; a < 2; ++a) {
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                pw[a][b] = ok[a] ? __ldg((const int2*) (wb[a] + (size_t) row[a] * k + kk + 32 * b) + q) : make_int2(0, 0);
+                pwd[a][b] = ok[a] ? __half2float(((const __half*) (wb[a] + (size_t) rows * k))[(size_t) row[a] * nb + kk / 32 + b]) : 0.f;
+            }
+        }
+        px = t0 + lr < t ? __ldg((const int4*) (xq + (size_t) (t0 + lr) * k + kk) + lc) : make_int4(0, 0, 0, 0);
+        if (tid < 128) pxd = t0 + (tid >> 1) < t ? xd[(size_t) (t0 + (tid >> 1)) * nb + kk / 32 + (tid & 1)] : 0.f;
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < k; k0 += 64) {
+        *(int4*) &xs[lc >> 1][lr][4 * (lc & 1)] = px;
+        if (tid < 128) xds[tid & 1][tid >> 1] = pxd;
+        int2 cw[2][2];
+        float cwd[2][2];
+#pragma unroll
+        for (int a = 0; a < 2; ++a)
+#pragma unroll
+            for (int b = 0; b < 2; ++b) cw[a][b] = pw[a][b], cwd[a][b] = pwd[a][b];
+        __syncthreads();
+        if (k0 + 64 < k) fetch(k0 + 64);
+#pragma unroll
+        for (int b = 0; b < 2; ++b)
+#pragma unroll
+            for (int j = 0; j < TNT; ++j) {
+                const int2 xv = *(const int2*) &xs[b][8 * j + g][2 * q];
+                const float2 dx = *(const float2*) &xds[b][8 * j + 2 * q];
+#pragma unroll
+                for (int a = 0; a < 2; ++a) {
+                    int c[2] = {0, 0};
+                    mma8(c, (uint32_t) cw[a][b].x, (uint32_t) xv.x);
+                    mma8(c, (uint32_t) cw[a][b].y, (uint32_t) xv.y);
+                    acc[a][j][0] += cwd[a][b] * dx.x * i2f(c[0]);
+                    acc[a][j][1] += cwd[a][b] * dx.y * i2f(c[1]);
+                }
+            }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < TNT; ++j)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int tt = t0 + 8 * j + 2 * q + i;
+            if (tt >= t) continue;
+            if constexpr (SWIGLU) {
+                if (ok[0]) y[(size_t) tt * rows + row[0]] = silu(acc[0][j][i]) * acc[1][j][i];
+            } else {
+                if (ok[0]) y[(size_t) tt * rows + row[0]] = acc[0][j][i];
+                if (ok[1]) y[(size_t) tt * rows + row[1]] = acc[1][j][i];
+            }
+        }
+#endif
+}
+
+// ---- routed experts (split padded Q6_K, two-plane int8 activations): one Q6_K sub-block (16 weights of one scale) is
+// exactly the K extent of one m8n8k16. The DP4A kernels (moe_q6pf_k / moe_q6em_k) spread an output over 4 lanes, lane
+// 2 h + lq accumulating the sub-blocks (h, lq, r = 0..3) of every block, then sum the lanes as (0 + 1) + (2 + 3). Here a
+// thread keeps those 4 partial sums itself for each of its outputs: the same float sequences, bitwise.
+#if WM_TC_BODY
+struct TcQ6 {
+    uint32_t A[4], B[4], H[4];  // [2 h + lq]: this lane's word of the sub-block's low / low / high bits
+    uint4 S;                    // 16 scales, byte 8 h + 2 r + lq
+    unsigned short D;
+};
+__device__ __forceinline__ void tc_q6_fetch(TcQ6& R, const uint8_t* base, size_t gi, int q, bool ok) {
+    if (!ok) {
+        R = TcQ6{};
+        return;
+    }
+    const uint8_t* blk = q6s_blk(base, gi);
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int h = c >> 1, o = (c & 1) * 16 + 4 * q;
+        R.A[c] = __ldg((const uint32_t*) (blk + 64 * h + o));
+        R.B[c] = __ldg((const uint32_t*) (blk + 64 * h + 32 + o));
+        R.H[c] = __ldg((const uint32_t*) (blk + 128 + 32 * h + o));
+    }
+    R.S = __ldg((const uint4*) (blk + 192));
+    R.D = __ldg((const unsigned short*) (base + (gi >> 3) * GB8 + 1664) + (gi & 7));
+}
+// sub-block (c, r) of a fetched block: this lane's 4 weights as 4 (q - 32) and the scale / 4
+__device__ __forceinline__ uint32_t tc_q6_w(const TcQ6& R, int c, int r) {
+    const uint32_t H = R.H[c], L = (r & 1) ? R.B[c] : R.A[c];
+    const uint32_t lo = r < 2 ? (L & 0x0F0F0F0Fu) : ((L >> 4) & 0x0F0F0F0Fu);
+    const uint32_t hi = r == 0 ? (H << 4) : r == 1 ? (H << 2) : r == 2 ? H : (H >> 2);
+    return ((lo | (hi & 0x30303030u)) ^ 0x20202020u) << 2;
+}
+__device__ __forceinline__ float tc_q6_s(const TcQ6& R, float d, int c, int r) {
+    const int i = 8 * (c >> 1) + 2 * r + (c & 1);
+    const uint32_t v = i < 4 ? R.S.x : i < 8 ? R.S.y : i < 12 ? R.S.z : R.S.w;
+    return d * (float) (int8_t) (v >> (8 * (i & 3))) * 0.25f;
+}
+#endif
+constexpr int TCP = 16;  // pairs per tile
+
+// gate_up (a = silu(gate . x) * (up . x)) and down with more than one block per row: the grid of moe_q6pf_k
+template <bool GATE>
+__global__ void __launch_bounds__(256, 2) moe_tc_k(const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2, const int* __restrict__ offs,
+                                                  const int* __restrict__ perm, const int2* __restrict__ tiles, const int* __restrict__ ntiles,
+                                                  const int8_t* __restrict__ xq1, const int8_t* __restrict__ xq2, const float* __restrict__ xd2,
+                                                  float* __restrict__ out, int m, int k) {
+#if WM_TC_BODY
+    if ((int) blockIdx.y >= *ntiles) return;
+    const int2 tl = tiles[blockIdx.y];
+    const int e = tl.x, base = tl.y, n = min(TCP, offs[e + 1] - base);
+    __shared__ __align__(16) int2 xs[16][TCP][4];  // [sub-block 8 h + 2 r + lq][pair][word]: (plane 1, plane 2)
+    __shared__ __align__(16) float ds[8][TCP];
+    __shared__ int xr[TCP], pr[TCP];
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, g = lane >> 2, q = lane & 3;
+    if (tid < TCP) {
+        const int p = tid < n ? perm[base + tid] : -1;
+        pr[tid] = p;
+        xr[tid] = p < 0 ? -1 : (GATE ? p >> 3 : p);
+    }
+    const int nb = k / QKK;
+    const int row0 = blockIdx.x * (GATE ? 64 : 128) + (GATE ? 8 : 16) * wid + g, row1 = GATE ? row0 : row0 + 8;
+    const bool ok[2] = {row0 < m, row1 < m};
+    const uint8_t* wb[2] = {w1, GATE ? w2 : w1};
+    const size_t gw[2] = {((size_t) e * m + row0) * nb, ((size_t) e * m + row1) * nb};
+    TcQ6 R[2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a) tc_q6_fetch(R[a], wb[a], gw[a], q, ok[a]);
+    __syncthreads();  // xr
+    constexpr int NI = TCP * 64 / 256;
+    int v1[NI], v2[NI];
+    float dv = 0.f;
+    auto xfetch = [&](int kb) {
+#pragma unroll
+        for (int u = 0; u < NI; ++u) {
+            const int i = tid + 256 * u, r = xr[i >> 6], w = i & 63;
+            v1[u] = r >= 0 ? __ldg((const int*) (xq1 + (size_t) r * k + kb * QKK) + w) : 0;
+            v2[u] = r >= 0 ? __ldg((const int*) (xq2 + (size_t) r * k + kb * QKK) + w) : 0;
+        }
+        if (tid < TCP * 8) {
+            const int r = xr[tid >> 3];
+            dv = r >= 0 ? xd2[(size_t) r * (k / 32) + kb * 8 + (tid & 7)] : 0.f;
+        }
+    };
+    xfetch(0);
+    float acc[2][TCP / 8][2][4];
+#pragma unroll
+    for (int i = 0; i < 2 * (TCP / 8) * 2 * 4; ++i) (&acc[0][0][0][0])[i] = 0.f;
+    const int nj = (n + 7) >> 3;
+    for (int kb = 0; kb < nb; ++kb) {
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < NI; ++u) {
+            const int i = tid + 256 * u, w = i & 63;
+            xs[w >> 2][i >> 6][w & 3] = make_int2(v1[u], v2[u]);  // word w = 32 h + 8 r + 4 lq + c
+        }
+        if (tid < TCP * 8) ds[tid & 7][tid >> 3] = dv;
+        const TcQ6 C0 = R[0], C1 = R[1];
+        if (kb + 1 < nb) {
+#pragma unroll
+            for (int a = 0; a < 2; ++a) tc_q6_fetch(R[a], wb[a], gw[a] + kb + 1, q, ok[a]);
+            xfetch(kb + 1);
+        }
+        __syncthreads();
+        const float d0 = __half2float(__ushort_as_half(C0.D)), d1 = __half2float(__ushort_as_half(C1.D));
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const uint32_t W0 = tc_q6_w(C0, c, r), W1 = tc_q6_w(C1, c, r);
+                const float s0 = tc_q6_s(C0, d0, c, r), s1 = tc_q6_s(C1, d1, c, r);
+                const int sb = 8 * (c >> 1) + 2 * r + (c & 1);
+#pragma unroll
+                for (int j = 0; j < TCP / 8; ++j) {
+                    if (j >= nj) break;
+                    const int2 x = xs[sb][8 * j + g][q];
+                    const float2 s2 = *(const float2*) &ds[4 * (c >> 1) + r][8 * j + 2 * q];
+                    int i0[2] = {0, 0}, i1[2] = {0, 0};
+                    mma8(i0, W0, (uint32_t) x.x);
+                    mma8(i1, W1, (uint32_t) x.x);
+                    i0[0] <<= 8, i0[1] <<= 8, i1[0] <<= 8, i1[1] <<= 8;
+                    mma8(i0, W0, (uint32_t) x.y);
+                    mma8(i1, W1, (uint32_t) x.y);
+                    acc[0][j][0][c] = fmaf(s0 * s2.x, (float) i0[0], acc[0][j][0][c]);
+                    acc[0][j][1][c] = fmaf(s0 * s2.y, (float) i0[1], acc[0][j][1][c]);
+                    acc[1][j][0][c] = fmaf(s1 * s2.x, (float) i1[0], acc[1][j][0][c]);
+                    acc[1][j][1][c] = fmaf(s1 * s2.y, (float) i1[1], acc[1][j][1][c]);
+                }
+            }
+    }
+#pragma unroll
+    for (int j = 0; j < TCP / 8; ++j)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int p = 8 * j + 2 * q + i;
+            if (p >= n) continue;
+            const float v0 = (acc[0][j][i][0] + acc[0][j][i][1]) + (acc[0][j][i][2] + acc[0][j][i][3]);
+            const float u0 = (acc[1][j][i][0] + acc[1][j][i][1]) + (acc[1][j][i][2] + acc[1][j][i][3]);
+            if constexpr (GATE) {
+                if (ok[0]) out[(size_t) pr[p] * m + row0] = silu(v0) * u0;
+            } else {
+                if (ok[0]) out[(size_t) pr[p] * m + row0] = v0;
+                if (ok[1]) out[(size_t) pr[p] * m + row1] = u0;
+            }
+        }
+#endif
+}
+
+// down with one Q6_K block per row (ff = 256 per card): expert-major super-tiles as moe_q6em_k
+__global__ void __launch_bounds__(256, 2) moe_tc_em_k(const uint8_t* __restrict__ w1, const int* __restrict__ offs, const int* __restrict__ perm,
+                                                     const int2* __restrict__ stl, const int* __restrict__ nst, const int8_t* __restrict__ xq1,
+                                                     const int8_t* __restrict__ xq2, const float* __restrict__ xd2, float* __restrict__ out, int m, int k) {
+#if WM_TC_BODY
+    if ((int) blockIdx.y >= *nst) return;
+    const int2 tl = stl[blockIdx.y];
+    const int e = tl.x, p0 = tl.y, p1 = min(tl.y + Q6R_S, offs[e + 1]);
+    __shared__ __align__(16) int2 xs[16][TCP][4];
+    __shared__ __align__(16) float ds[8][TCP];
+    __shared__ int xr[2][TCP];
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, g = lane >> 2, q = lane & 3;
+    const int row0 = blockIdx.x * 128 + 16 * wid + g;
+    const bool ok[2] = {row0 < m, row0 + 8 < m};
+    uint32_t W[2][4][4];
+    float ws[2][4][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a) {
+        TcQ6 R;
+        tc_q6_fetch(R, w1, (size_t) e * m + row0 + 8 * a, q, ok[a]);
+        const float d = __half2float(__ushort_as_half(R.D));
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+#pragma unroll
+            for (int r = 0; r < 4; ++r) W[a][c][r] = tc_q6_w(R, c, r), ws[a][c][r] = tc_q6_s(R, d, c, r);
+    }
+    if (tid < TCP) xr[0][tid] = p0 + tid < p1 ? perm[p0 + tid] : -1;
+    __syncthreads();
+    constexpr int NI = TCP * 64 / 256;
+    int v1[NI], v2[NI];
+    float dv = 0.f;
+    auto xfetch = [&](const int* rr) {
+#pragma unroll
+        for (int u = 0; u < NI; ++u) {
+            const int i = tid + 256 * u, r = rr[i >> 6], w = i & 63;
+            v1[u] = r >= 0 ? __ldg((const int*) (xq1 + (size_t) r * k) + w) : 0;
+            v2[u] = r >= 0 ? __ldg((const int*) (xq2 + (size_t) r * k) + w) : 0;
+        }
+        if (tid < TCP * 8) {
+            const int r = rr[tid >> 3];
+            dv = r >= 0 ? xd2[(size_t) r * (k / 32) + (tid & 7)] : 0.f;
+        }
+    };
+    xfetch(xr[0]);
+    int buf = 0;
+    for (int base = p0; base < p1; base += TCP, buf ^= 1) {
+        const int n = min(TCP, p1 - base);
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < NI; ++u) {
+            const int i = tid + 256 * u, w = i & 63;
+            xs[w >> 2][i >> 6][w & 3] = make_int2(v1[u], v2[u]);
+        }
+        if (tid < TCP * 8) ds[tid & 7][tid >> 3] = dv;
+        if (tid < TCP) xr[buf ^ 1][tid] = base + TCP + tid < p1 ? perm[base + TCP + tid] : -1;
+        __syncthreads();
+        if (base + TCP < p1) xfetch(xr[buf ^ 1]);
+#pragma unroll
+        for (int j = 0; j < TCP / 8; ++j) {
+            if (8 * j >= n) break;
+            float acc[2][2][4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                acc[0][0][c] = acc[0][1][c] = acc[1][0][c] = acc[1][1][c] = 0.f;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const int2 x = xs[8 * (c >> 1) + 2 * r + (c & 1)][8 * j + g][q];
+                    const float2 s2 = *(const float2*) &ds[4 * (c >> 1) + r][8 * j + 2 * q];
+#pragma unroll
+                    for (int a = 0; a < 2; ++a) {
+                        int v[2] = {0, 0};
+                        mma8(v, W[a][c][r], (uint32_t) x.x);
+                        v[0] <<= 8, v[1] <<= 8;
+                        mma8(v, W[a][c][r], (uint32_t) x.y);
+                        acc[a][0][c] = fmaf(ws[a][c][r] * s2.x, (float) v[0], acc[a][0][c]);
+                        acc[a][1][c] = fmaf(ws[a][c][r] * s2.y, (float) v[1], acc[a][1][c]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int p = 8 * j + 2 * q + i;
+                if (p >= n) continue;
+#pragma unroll
+                for (int a = 0; a < 2; ++a)
+                    if (ok[a]) out[(size_t) xr[buf][p] * m + row0 + 8 * a] = (acc[a][i][0] + acc[a][i][1]) + (acc[a][i][2] + acc[a][i][3]);
+            }
+        }
+    }
+#endif
+}

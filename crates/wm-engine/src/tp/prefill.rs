@@ -113,7 +113,7 @@ impl PrefillScratch {
 }
 
 pub(super) fn chunk_rows() -> usize {
-    std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).map_or(0, |c| c.clamp(8, 2048))
+    std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).map_or(0, |c| c.clamp(8, 8192))
 }
 
 impl<'a> TpEngine<'a> {
@@ -472,7 +472,7 @@ impl<'a> TpEngine<'a> {
     /// over 1024 at 32K (expert tiles fill better); the scratch is released after the prompt (E097).
     fn plan_chunk(&self, st: &TpState) -> usize {
         if let Some(c) = std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()) {
-            return c.clamp(8, 2048);
+            return c.clamp(8, 8192);
         }
         if let Some(p) = &st.pf {
             return if p.half.is_some() { 2 * p.cap } else { p.cap };

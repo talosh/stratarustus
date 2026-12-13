@@ -379,10 +379,37 @@ pub struct Graph {
 unsafe impl Send for Graph {}
 /// Start capturing the current device's wrapper stream (relaxed mode: other host threads / cudaSetDevice allowed).
 pub fn capture_begin() -> Result<()> {
-    ck(unsafe { sys::cudaStreamBeginCapture(cur_stream(), 2) })
+    ck(unsafe { sys::cudaStreamBeginCapture(cur_stream(), 2) })?;
+    CAPTURING.with(|c| c.set(true));
+    Ok(())
+}
+thread_local!(static CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+/// T009: whether this thread is between `capture_begin` and `capture_end`.
+pub fn capturing() -> bool {
+    CAPTURING.with(|c| c.get())
+}
+/// Compute capability of the current device as major * 10 + minor (cached per device).
+pub fn compute_capability() -> i32 {
+    static CC: std::sync::Mutex<[i32; 64]> = std::sync::Mutex::new([0; 64]);
+    let d = cur_device().clamp(0, 63);
+    let mut v = CC.lock().unwrap();
+    if v[d as usize] == 0 {
+        extern "C" {
+            fn cudaDeviceGetAttribute(v: *mut c_int, attr: c_int, dev: c_int) -> c_int;
+        }
+        let (mut a, mut b) = (0, 0);
+        // SAFETY: plain attribute queries (75 / 76: compute capability major / minor)
+        unsafe {
+            cudaDeviceGetAttribute(&mut a, 75, d);
+            cudaDeviceGetAttribute(&mut b, 76, d);
+        }
+        v[d as usize] = a * 10 + b;
+    }
+    v[d as usize]
 }
 /// End the capture started on the current device's stream and instantiate it.
 pub fn capture_end() -> Result<Graph> {
+    CAPTURING.with(|c| c.set(false));
     let mut g = std::ptr::null_mut();
     ck(unsafe { sys::cudaStreamEndCapture(cur_stream(), &mut g) })?;
     let mut exec = std::ptr::null_mut();

@@ -216,15 +216,22 @@ __global__ void __launch_bounds__(256, 2) mmq_r8_k(const uint8_t* __restrict__ w
         }
 }
 
-// ---- MoE grouping. One CTA of 256 threads = experts; pairs <= 8192.
+// ---- MoE grouping. One CTA of 256 threads = experts; pairs <= 32768. T010: ids staged as bytes and compared four at a
+// time (one word per 4 pairs, broadcast reads), so larger chunks fit shared memory; same output as the int version.
 __global__ void __launch_bounds__(256) moe_sort_k(const int* __restrict__ ids, int np, int* __restrict__ offs, int* __restrict__ perm) {
-    extern __shared__ int sids[];
+    extern __shared__ uint32_t sw[];   // np / 4 words (np is a multiple of 8)
     __shared__ int cnt[257];
-    const int e = threadIdx.x;
-    for (int i = e; i < np; i += 256) sids[i] = ids[i];
+    const int e = threadIdx.x, nw = np / 4;
+    for (int i = e; i < nw; i += 256) {
+        const int4 v = *(const int4*) (ids + 4 * i);
+        sw[i] = (uint32_t) (v.x & 255) | (uint32_t) (v.y & 255) << 8 | (uint32_t) (v.z & 255) << 16 | (uint32_t) v.w << 24;
+    }
     __syncthreads();
+    const uint32_t pat = (uint32_t) e * 0x01010101u;
+    // high bit of every byte equal to e (exact: no borrow between bytes)
+    auto eq = [&](uint32_t w) { const uint32_t x = w ^ pat; return ~(((x & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | x | 0x7F7F7F7Fu); };
     int c = 0;
-    for (int i = 0; i < np; ++i) c += sids[i] == e;
+    for (int i = 0; i < nw; ++i) c += __popc(eq(sw[i]));
     cnt[e + 1] = c;
     if (e == 0) cnt[0] = 0;
     __syncthreads();
@@ -234,8 +241,8 @@ __global__ void __launch_bounds__(256) moe_sort_k(const int* __restrict__ ids, i
     offs[e] = cnt[e];
     if (e == 255) offs[256] = cnt[256];
     int o = cnt[e];
-    for (int i = 0; i < np; ++i)
-        if (sids[i] == e) perm[o++] = i;
+    for (int i = 0; i < nw; ++i)
+        for (uint32_t m = eq(sw[i]); m; m &= m - 1) perm[o++] = 4 * i + ((__ffs(m) - 1) >> 3);
 }
 
 // ---- grouped Q6_K x f32 GEMM. CTA: one expert, GM weight rows x GN pairs, K step GK; 256 threads.
@@ -1012,6 +1019,7 @@ __global__ void __launch_bounds__(256, 2) moe_q6em_k(const uint8_t* __restrict__
         }
     }
 }
+#include "tc.cuh"
 struct DpScratch {
     int8_t *q1 = nullptr, *q2 = nullptr;
     float *d1 = nullptr, *d2 = nullptr;
@@ -1070,6 +1078,10 @@ static int moe_dp4a_mode() {
 extern "C" {
 int wm_mmq_q8p(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, void* s) {
     if (k % KS) return 1;
+    if (tc_on()) {  // T006: INT8 tensor cores (sm_75+, bitwise)
+        mmq_tc_k<false><<<dim3((t + 63) / 64, (rows + 127) / 128), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
+        return (int) cudaGetLastError();
+    }
     static int m128 = -1;
     if (m128 < 0) {
         const char* e = getenv("WM_MMQ128");  // E098: 128-row tile measured slower (0.85 vs 0.63 ms); opt-in
@@ -1090,6 +1102,10 @@ int wm_mmq_q8p(const uint8_t* w, const int8_t* xq, const float* xd, float* y, in
 }
 int wm_mmq_q8p_swiglu(const uint8_t* gate, const uint8_t* up, const int8_t* xq, const float* xd, float* a, int rows, int k, int t, void* s) {
     if (k % KS) return 1;
+    if (tc_on()) {
+        mmq_tc_k<true><<<dim3((t + 63) / 64, (rows + 63) / 64), 256, 0, (cudaStream_t) s>>>(gate, up, xq, xd, a, rows, k, t);
+        return (int) cudaGetLastError();
+    }
     static int sw2 = -1;
     if (sw2 < 0) {
         const char* e = getenv("WM_MMQ_SW2");  // E110: 2 blocks per SM (168 -> 128 registers): 5.25 -> 3.88 ms at T=1024
@@ -1104,8 +1120,8 @@ int wm_mmq_q8p_swiglu(const uint8_t* gate, const uint8_t* up, const int8_t* xq, 
 // ids [t][8] -> offs [257], perm [t * k] (pairs p = row * 8 + slot; k must be 8)
 int wm_moe_sort(const int* ids, int t, int* offs, int* perm, void* s) {
     const int np = t * 8;
-    if (np > 8192) return 1;
-    moe_sort_k<<<1, 256, np * sizeof(int), (cudaStream_t) s>>>(ids, np, offs, perm);
+    if (np > 32768) return 1;
+    moe_sort_k<<<1, 256, np, (cudaStream_t) s>>>(ids, np, offs, perm);
     return (int) cudaGetLastError();
 }
 // a [t * 8][ff] = silu(gate . x) * (up . x) per pair; max_pairs bounds the pairs of one expert (<= t)
@@ -1170,10 +1186,13 @@ int wm_gr_chunk_inj(float* h, const float* o, const float* nw, const uint8_t* wd
                     float* rstd, float* pre, int8_t* tq, float* td, float* gl, float* x, float* inj, int t, float eps, void* s) {
     cudaStream_t st = (cudaStream_t) s;
     gr_norm_rows_k<<<dim3(HC, t), 256, 0, st>>>(h, nw, rstd, eps, xq, xd, o, inj);
-    mmq_q8p_k<false><<<dim3(R / MB, (t + NBT - 1) / NBT), 256, 0, st>>>(wd, nullptr, xq, xd, pre, R, H, t);
+    const bool tc = tc_on();
+    if (tc) mmq_tc_k<false><<<dim3((t + 63) / 64, (R + 127) / 128), 256, 0, st>>>(wd, nullptr, xq, xd, pre, R, H, t);
+    else mmq_q8p_k<false><<<dim3(R / MB, (t + NBT - 1) / NBT), 256, 0, st>>>(wd, nullptr, xq, xd, pre, R, H, t);
     if (wi != nullptr) gr_inj_rows_k<<<t, 128, 0, st>>>(wi, xq, xd, inj);
     gr_mid_rows_k<<<t, 256, 0, st>>>(pre, tq, td);
-    mmq_q8p_k<false><<<dim3(H / MB, (t + NBT - 1) / NBT), 256, 0, st>>>(wu, nullptr, tq, td, gl, H, R, t);
+    if (tc) mmq_tc_k<false><<<dim3((t + 63) / 64, (H + 127) / 128), 256, 0, st>>>(wu, nullptr, tq, td, gl, H, R, t);
+    else mmq_q8p_k<false><<<dim3(H / MB, (t + NBT - 1) / NBT), 256, 0, st>>>(wu, nullptr, tq, td, gl, H, R, t);
     gr_comb_rows_k<<<dim3(D / 256, t), 256, 0, st>>>(gl, h, rstd, nw, x);
     return (int) cudaGetLastError();
 }
@@ -1188,7 +1207,8 @@ int wm_moe_gate_up_dp(const void* gate, const void* up, const int* offs, const i
     if (dim % QKK || ff % 64) return 1;
     cudaStream_t st = (cudaStream_t) s;
     const int fr = moe_fused2() && moe_r_on();
-    const int nt = fr ? 8 : t * 8 / 256 >= 12 ? 16 : 8;  // Q6R-3: tiles of 8 at every size (the down kernel's own tiles)
+    const bool tc = moe_fused2() && tc_on();  // T007: INT8 tensor cores (sm_75+, bitwise), tiles of 16
+    const int nt = tc ? TCP : fr ? 8 : t * 8 / 256 >= 12 ? 16 : 8;  // Q6R-3: tiles of 8 at every size (the down kernel's own tiles)
     const size_t mt = (size_t) t * 8 / nt + 256;
     if (dp_grow((size_t) t * 8 * ff > (size_t) t * dim ? (size_t) t * 8 * ff : (size_t) t * dim, mt)) return 2;
     int dev = 0;
@@ -1199,7 +1219,9 @@ int wm_moe_gate_up_dp(const void* gate, const void* up, const int* offs, const i
     const int fu = moe_fused2();
     quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(x, n32, d.q1, d.q2, d.d1, d.d2, fu);
     const uint8_t *g8 = (const uint8_t*) gate, *u8 = (const uint8_t*) up;
-    if (fr)
+    if (tc)
+        moe_tc_k<true><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim);
+    else if (fr)
         moe_q6pf_k<true, 8><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim);
     else if (nt == 8 && fu)
         moe_dp4a_k<true, 8, false, true><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, a, ff, dim);
@@ -1215,7 +1237,8 @@ int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const flo
     if (ff % QKK || dim % 128) return 1;
     cudaStream_t st = (cudaStream_t) s;
     const int fr = moe_fused2() && moe_r_on();
-    const int nt = fr ? 8 : t * 8 / 256 >= 12 ? 16 : 8;
+    const bool tc = moe_fused2() && tc_on();
+    const int nt = tc ? TCP : fr ? 8 : t * 8 / 256 >= 12 ? 16 : 8;
     const size_t mt = (size_t) t * 8 / nt + 256;
     if (dp_grow((size_t) t * 8 * ff > (size_t) t * dim ? (size_t) t * 8 * ff : (size_t) t * dim, mt)) return 2;
     int dev = 0;
@@ -1226,7 +1249,12 @@ int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const flo
     const int fu = moe_fused2();
     quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(a, n32, d.q1, d.q2, d.d1, d.d2, fu);
     const uint8_t* d8 = (const uint8_t*) down;
-    if (fr && ff == QKK) {
+    if (tc && ff == QKK) {
+        moe_tiles_k<<<1, 256, 0, st>>>(offs, Q6R_S, d.stiles, d.nst);
+        moe_tc_em_k<<<dim3(dim / 128, (size_t) t * 8 / Q6R_S + 256), 256, 0, st>>>(d8, offs, perm, d.stiles, d.nst, d.q1, d.q2, d.d2, yp, dim, ff);
+    } else if (tc)
+        moe_tc_k<false><<<dim3(dim / 128, mt), 256, 0, st>>>(d8, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, yp, dim, ff);
+    else if (fr && ff == QKK) {
         // Q6R-4: expert-major super-tiles; pairs per chunk as the tiled kernel chose them (16 from 12 per expert)
         moe_tiles_k<<<1, 256, 0, st>>>(offs, Q6R_S, d.stiles, d.nst);
         const size_t ms = (size_t) t * 8 / Q6R_S + 256;

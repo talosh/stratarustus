@@ -76,6 +76,15 @@ pub(crate) struct MtpState {
     pub(super) hs: Option<HeadSplit1>,
     /// RC2-G14: the head's [max, index bits, isnan, top prob | sum] read back through pinned memory
     pub(super) am_h: cu::PinnedHost<f32>,
+    /// T005: captured passes, one per (rows, ring lists used, head); every buffer they touch lives in this state or in
+    /// the drafter's weights, so they stay valid as long as the state does (the trunk's KV growth does not matter)
+    pub(super) graphs: Vec<((usize, bool, bool), cu::Graph)>,
+}
+
+/// T005 (`WM_MTP_GRAPH=1`, opt-in: no gain measured): drafter passes replayed as CUDA graphs when the trunk's windows are.
+fn mtp_graph_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WM_MTP_GRAPH").as_deref() == Ok("1"))
 }
 
 /// C5: the drafter's KV is a ring of RING slots (`WM_MTP_RING=0`: the old 2048-position cache, no drafts past it).
@@ -319,6 +328,7 @@ impl MtpState {
             side_pending: false,
             qs: if ring_on() { Some(cu::QsaScratch::new(4, ROWS, 16).map_err(e)?) } else { None },
             am_h: cu::PinnedHost::new(4).map_err(e)?,
+            graphs: vec![],
             hs: match &m.head_b {
                 Some((d1, hb, _)) => Some(HeadSplit1::new(*d1, hb.rows())?),
                 None => None,
@@ -357,6 +367,7 @@ impl<'a> TpEngine<'a> {
         let t = tokens.len();
         assert!((1..=ROWS).contains(&t));
         cu::set_device(self.devs[0]).map_err(e)?;
+        let graphed = st.use_graph && mtp_graph_on() && !side && window::pin_read();
         let TpState { sc, win, mtp, .. } = st;
         let ms = mtp.as_mut().ok_or("no MTP state")?;
         if ms.side_pending {
@@ -375,7 +386,7 @@ impl<'a> TpEngine<'a> {
             cu::set_side(true);
             ms.ev_ready.wait().map_err(e)?;
         }
-        let r = Self::mtp_pass(self, m, ms, tokens, pos0, head);
+        let r = Self::mtp_pass(self, m, ms, tokens, pos0, head, graphed);
         if side {
             let rec = ms.ev_done.record().map_err(e);
             cu::set_side(false);
@@ -386,7 +397,7 @@ impl<'a> TpEngine<'a> {
     }
 
     /// The pass itself on the current stream (inputs in `ms.hin`).
-    fn mtp_pass(&self, m: &Mtp, ms: &mut MtpState, tokens: &[u32], pos0: usize, head: bool) -> R<Option<(u32, f32)>> {
+    fn mtp_pass(&self, m: &Mtp, ms: &mut MtpState, tokens: &[u32], pos0: usize, head: bool, graphed: bool) -> R<Option<(u32, f32)>> {
         let t = tokens.len();
         // E087: inputs through pinned staging (async; a synchronous copy would serialise with the other stream)
         let si = ms.next_stage;
@@ -409,6 +420,67 @@ impl<'a> TpEngine<'a> {
             ev.record().map_err(e)?;
             *used = true;
         }
+        let ring = ms.qs.is_some() && pos0 + t > cu::ATTN_MAX_CTX;
+        ms.last = t - 1;
+        let split = self.head_split(m);
+        if graphed {
+            let key = (t, ring, head);
+            let i = match ms.graphs.iter().position(|(k, _)| *k == key) {
+                Some(i) => i,
+                None => {
+                    cu::capture_begin().map_err(e)?;
+                    let r = self.mtp_body(m, ms, t, ring, head, true);
+                    let g = cu::capture_end().map_err(e);
+                    r?;
+                    ms.graphs.push((key, g?));
+                    ms.graphs.len() - 1
+                }
+            };
+            ms.graphs[i].1.launch().map_err(e)?;
+        } else {
+            self.mtp_body(m, ms, t, ring, head, false)?;
+        }
+        if !head {
+            return Ok(None);
+        }
+        let n = m.dvocab.len();
+        let v = if window::pin_read() {
+            if !graphed {
+                cu::copy_d2h_async(&ms.am_h, 0, &ms.sc.am, 4).map_err(e)?;
+            }
+            cu::stream_synchronize().map_err(e)?;
+            ms.am_h.as_slice().to_vec()
+        } else {
+            cu::stream_synchronize().map_err(e)?;
+            ms.sc.am.to_vec().map_err(e)?
+        };
+        if let (Some((n_b, na)), Some(hs)) = (split, ms.hs.as_ref()) {
+            let n0 = n_b + n - na;
+            // the draft = argmax over both parts; its probability = 1 / (S0 e^(m0 - M) + S1 e^(m1 - M)), M = max(m0, m1)
+            // (a graphed pass joins card 1's part: the stream wait above covers it)
+            let v1 = if graphed { hs.read() } else { hs.wait()? };
+            let g = cu::argmax_combine(&[([v[0], v[1], v[2]], 0), ([v1[0], v1[1], v1[2]], n0)]);
+            let di = if g < n_b { g } else if g < n0 { na + (g - n_b) } else { n_b + (g - n0) };
+            let (m0, m1) = (v[0] as f64, v1[0] as f64);
+            let mx = m0.max(m1);
+            let p = 1.0 / (v[3] as f64 * (m0 - mx).exp() + v1[3] as f64 * (m1 - mx).exp());
+            return Ok(Some((m.dvocab[di], p as f32)));
+        }
+        Ok(Some((m.dvocab[cu::argmax_combine(&[([v[0], v[1], v[2]], 0)])], v[3])))
+    }
+
+    /// RC2-G13: (first row on card 1, shared rows) when the draft head is split across the cards.
+    fn head_split(&self, m: &Mtp) -> Option<(usize, usize)> {
+        match (&m.head_share, &self.head[0], &m.head_b) {
+            (Some((_, na)), DevMat::Q8Planes(..), Some((_, _, n_b))) => Some((*n_b, *na)),
+            _ => None,
+        }
+    }
+
+    /// T005: every device operation of a pass after the input staging (captured once per (t, ring, head)). Only the
+    /// contents of `sc.pos` and the inputs change between replays. `cap`: under capture, card 1's head part joins the
+    /// graph and the result goes to pinned memory inside it.
+    fn mtp_body(&self, m: &Mtp, ms: &mut MtpState, t: usize, ring: bool, head: bool, cap: bool) -> R<()> {
         let s = &mut ms.sc;
         let (k, ff, ne) = (m.n_used, m.ff, m.n_exp);
         // inputs: fc_hidden(rms(h) * w_h) per stream (4t rows, 8 per launch) + fc_emb(rms(emb) * w_e)
@@ -429,16 +501,15 @@ impl<'a> TpEngine<'a> {
         let qr = m.qkv.rows();
         m.qkv.mvq_t(&s.x, &s.qx, &mut ms.qkv, t)?;
         cu::attn_decode_rows(&ms.qkv, 8192, 8704, qr, &m.q_norm, &m.k_norm, &mut ms.kv, &mut s.mid, 4096, &s.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
-        if let Some(qs) = ms.qs.as_mut().filter(|_| pos0 + t > cu::ATTN_MAX_CTX) {
+        if let Some(qs) = ms.qs.as_mut().filter(|_| ring) {
             // C5: rows past 2048 over their ring lists (the dense kernels skipped them)
             cu::ring_sel(&s.pos, t, RING, qs).map_err(e)?;
             cu::attn_sel_rows(&ms.qkv, 8192, 8704, qr, &m.q_norm, &m.k_norm, &mut ms.kv, qs, &mut s.mid, 4096, &s.pos, t, self.rope_dims, self.rope_base, EPS, false, true).map_err(e)?;
         }
-        ms.last = t - 1;
         // G1 (`WM_MTP_KVONLY=1`): only the last row's residual is ever read (the head, or the next chained pass), and
         // a row's K/V depend only on its own input projections, so the earlier rows stop once their K/V are written
         // and a head-less pass stops here altogether. The rows carried on (r0..t) run the same kernels as before.
-        let r0 = if kv_only() { if !head { return Ok(None); } t - 1 } else { 0 };
+        let r0 = if kv_only() { if !head { return Ok(()); } t - 1 } else { 0 };
         let tr = t - r0;
         s.qx.set(&s.mid.slice(r0 * 4096, tr * 4096), tr * 4096)?;
         m.o.mvq_t(&s.mid.slice(r0 * 4096, tr * 4096), &s.qx, &mut s.o, tr)?;
@@ -479,7 +550,7 @@ impl<'a> TpEngine<'a> {
             cu::gated_add(&mut s.y.slice_mut(j * D, D), &s.o.slice(j * D, D), &s.gl.slice(j, 1), D).map_err(e)?;
             cu::hc_inject(&mut s.h.slice_mut((r0 + j) * H, H), &s.y.slice(j * D, D), &s.hc.inj.slice(j * 4, 4)).map_err(e)?;
         }
-        let mut split: Option<(usize, usize, usize)> = None;
+        let mut split = false;
         if head {
             let g = &m.mix_gr;
             cu::hc_gated_residual_p(&s.h.slice(ms.last * H, H), &g.norm, &g.down, &g.up, None, &mut s.hc, &mut s.x, 1, EPS, g.planes).map_err(e)?;
@@ -495,7 +566,7 @@ impl<'a> TpEngine<'a> {
                     let n0 = *n_b + n - *na;
                     cu::argmax_shard(lg, n0, &mut s.am).map_err(e)?;
                     cu::mtp_top_sum(lg, n0, &mut s.am).map_err(e)?;
-                    split = Some((*n_b, *na, n0));
+                    split = true;
                 }
                 (Some((ix, na)), DevMat::Q8Planes(w, wr, k), ..) => {
                     w.gather(ix, &s.qx.q, &s.qx.d, &mut lg.slice_mut(0, *na), *na, *wr, *k).map_err(e)?;
@@ -503,33 +574,18 @@ impl<'a> TpEngine<'a> {
                 }
                 _ => m.head.mvq(&s.x, &s.qx, lg)?,
             }
-            if split.is_none() {
+            if !split {
                 cu::argmax_shard(lg, n, &mut s.am).map_err(e)?;
                 cu::mtp_top_prob(lg, n, &mut s.am).map_err(e)?;
             }
         }
-        if !head {
-            return Ok(None);
-        }
-        let v = if window::pin_read() {
+        if head && cap {
             cu::copy_d2h_async(&ms.am_h, 0, &s.am, 4).map_err(e)?;
-            cu::stream_synchronize().map_err(e)?;
-            ms.am_h.as_slice().to_vec()
-        } else {
-            cu::stream_synchronize().map_err(e)?;
-            s.am.to_vec().map_err(e)?
-        };
-        if let (Some((n_b, na, n0)), Some(hs)) = (split, ms.hs.as_ref()) {
-            // the draft = argmax over both parts; its probability = 1 / (S0 e^(m0 - M) + S1 e^(m1 - M)), M = max(m0, m1)
-            let v1 = hs.wait()?;
-            let g = cu::argmax_combine(&[([v[0], v[1], v[2]], 0), ([v1[0], v1[1], v1[2]], n0)]);
-            let di = if g < n_b { g } else if g < n0 { na + (g - n_b) } else { n_b + (g - n0) };
-            let (m0, m1) = (v[0] as f64, v1[0] as f64);
-            let mx = m0.max(m1);
-            let p = 1.0 / (v[3] as f64 * (m0 - mx).exp() + v1[3] as f64 * (m1 - mx).exp());
-            return Ok(Some((m.dvocab[di], p as f32)));
+            if let (true, Some(hs)) = (split, ms.hs.as_ref()) {
+                hs.ev1.wait_on(cu::cur_stream()).map_err(e)?;
+            }
         }
-        Ok(Some((m.dvocab[cu::argmax_combine(&[([v[0], v[1], v[2]], 0)])], v[3])))
+        Ok(())
     }
 
     /// Rows 0..t of the last window, next tokens `next[j]`, cache indices pos0 + j; one pass, or one per row
@@ -716,8 +772,12 @@ impl HeadSplit1 {
     /// Host: card 1's [max, index bits, isnan(x[0]), sum exp(x - max)].
     fn wait(&self) -> R<[f32; 4]> {
         self.ev1.synchronize().map_err(e)?;
+        Ok(self.read())
+    }
+    /// The same values once the caller knows card 1's part is done.
+    fn read(&self) -> [f32; 4] {
         let v = self.ham.as_slice();
-        Ok([v[0], v[1], v[2], v[3]])
+        [v[0], v[1], v[2], v[3]]
     }
 }
 

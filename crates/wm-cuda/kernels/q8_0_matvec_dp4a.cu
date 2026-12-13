@@ -218,6 +218,78 @@ __global__ void __launch_bounds__(256) q8p_t_smem_k(const uint8_t* __restrict__ 
     }
 }
 
+// T008 (sm_70+, `WM_Q8T_TU=0` reverts): q8p_t_smem_k for SMs of 32 warps. The launch holds what fits on the cards at once
+// (Pascal runs 64 warps per SM, so the E085 grid of 8 CTAs per SM ran in two waves here), and the weights of the next
+// AH block groups are requested before the current one is computed. Same arithmetic per lane: bit-identical.
+template <int T, int AH>
+__global__ void __launch_bounds__(256) q8p_t_tu_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                                 float* __restrict__ y, int rows, int k) {
+    extern __shared__ int4 smem4[];
+    int8_t* xs = (int8_t*) smem4;
+    const int nb = k / QK;
+    float* ds = (float*) (xs + (size_t) T * k);
+    const int tid = threadIdx.y * 32 + threadIdx.x, nth = blockDim.x * blockDim.y;
+    const int lane = threadIdx.x, sub = lane & 3, b0 = lane >> 2;
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int step = gridDim.x * blockDim.y;
+    // ring of AH + 1 requested groups
+    int2 wv[AH + 1];
+    unsigned short sv[AH + 1];
+    auto req = [&](int slot, int r, int b) {
+        if (r < rows) {
+            const size_t block = (size_t) r * nb + b;
+            sv[slot] = __ldg((const unsigned short*) (w + (size_t) rows * k) + block);
+            wv[slot] = __ldg((const int2*) (w + block * QK) + sub);
+        }
+    };
+#pragma unroll
+    for (int a = 0; a < AH; ++a) req(a, row, b0 + 8 * a);  // before the staging
+    for (int i = tid; i < T * k / 16; i += nth) smem4[i] = __ldg((const int4*) xq + i);
+    for (int i = tid; i < T * nb; i += nth) ds[i] = __ldg(xd + i);
+    __syncthreads();
+    const int ng = nb / 8;
+    for (; row < rows; row += step) {
+        float acc[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) acc[t] = 0.f;
+        for (int g = 0; g < ng; ++g) {
+            const int b = b0 + 8 * g;
+            // the group AH ahead (wrapping into this warp's next row)
+            if (g + AH < ng) req(AH, row, b + 8 * AH);
+            else req(AH, row + step, b0 + 8 * (g + AH - ng));
+            const int2 weights = wv[0];
+            const float dw = __half2float(__ushort_as_half(sv[0]));
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const int2 xv = *(const int2*) (xs + (size_t) t * k + (size_t) b * QK + 8 * sub);
+                int s = __dp4a(weights.x, xv.x, 0);
+                s = __dp4a(weights.y, xv.y, s);
+                acc[t] += dw * ds[t * nb + b] * (float) s;
+            }
+#pragma unroll
+            for (int a = 0; a < AH; ++a) wv[a] = wv[a + 1], sv[a] = sv[a + 1];
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = acc[t];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) y[(size_t) t * rows + row] = v;
+        }
+    }
+}
+// 32-warp SMs (compute capability 7.0+)
+bool sm32() {
+    static int v = -1;
+    if (v < 0) {
+        int d = 0, m = 0;
+        cudaGetDevice(&d);
+        cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d);
+        v = m >= 7;
+    }
+    return v;
+}
+
 // E089 registry: the f32 copy of each activation buffer (registered by the engine's Qx), found from the int8 pointer
 // the wrappers already receive (also at an offset into it).
 struct QxF {
@@ -497,6 +569,18 @@ extern "C" int wm_q8_planes_matvec_t(const uint8_t* w, const int8_t* xq, const f
     const size_t smem = (size_t) t * k + (size_t) t * (k / QK) * 4;
     if (t >= 2 && q8t_smem_on() && smem <= 48 * 1024 && k % 16 == 0) {
         const dim3 b2(32, 8);
+        static int tu = -1;
+        if (tu < 0) {
+            const char* v = getenv("WM_Q8T_TU");
+            tu = !(v && v[0] == '0');
+        }
+        if (tu && sm32() && k % 256 == 0 && k >= 512) {  // T008
+            const int g4 = min((rows + 7) / 8, sm_count() * 4);
+#define QT(TT) case TT: q8p_t_tu_k<TT, 2><<<g4, b2, smem, s>>>(w, xq, xd, y, rows, k); break;
+            switch (t) { QT(2) QT(3) QT(4) QT(5) QT(6) QT(7) QT(8) default: return 1; }
+#undef QT
+            return (int) cudaGetLastError();
+        }
         const int g2 = min((rows + 7) / 8, sm_count() * 8);
         switch (t) {
             case 2: q8p_t_smem_k<2><<<g2, b2, smem, s>>>(w, xq, xd, y, rows, k); break;

@@ -362,6 +362,8 @@ struct LayerState {
 
 /// Scratch buffers for one token, one set per device.
 struct Scratch {
+    /// T009: fork / join events of the shared-expert branch (this card), created on first use
+    fork: Option<[cu::Event; 2]>,
     h: DeviceBuffer<f32>,
     x: DeviceBuffer<f32>,
     o: DeviceBuffer<f32>,
@@ -398,10 +400,35 @@ impl Scratch {
         Scratch::new_rows(router_rows, act, stage, logits, 1)
     }
     /// Room for t token rows in every per-token buffer (verify windows); rows are contiguous.
+    /// T009 (`WM_MOE_CONC`: 1 / 0 forces; default on sm_70+): inside a captured graph, run `f` (work independent of what
+    /// the main stream launches until `moe_join`) as a parallel branch on this card's side stream. Elsewhere: in line.
+    fn moe_branch(&mut self, f: impl FnOnce(&mut Self) -> R<()>) -> R<bool> {
+        static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let on = ON.get_or_init(|| std::env::var("WM_MOE_CONC").ok().map(|v| v != "0")).unwrap_or_else(|| cu::compute_capability() >= 70);
+        if !on || !cu::capturing() || cu::side() {
+            return f(self).map(|_| false);
+        }
+        if self.fork.is_none() {
+            self.fork = Some([cu::Event::new().map_err(e)?, cu::Event::new().map_err(e)?]);
+        }
+        self.fork.as_ref().unwrap()[0].record().map_err(e)?;
+        cu::set_side(true);
+        let r = (|| -> R<()> {
+            self.fork.as_ref().unwrap()[0].wait().map_err(e)?;
+            f(self)?;
+            self.fork.as_ref().unwrap()[1].record().map_err(e)
+        })();
+        cu::set_side(false);
+        r.map(|_| true)
+    }
+    fn moe_join(&self, branched: bool) -> R<()> {
+        if branched { self.fork.as_ref().unwrap()[1].wait().map_err(e) } else { Ok(()) }
+    }
     fn new_rows(router_rows: usize, act: usize, stage: [usize; 3], logits: Option<usize>, t: usize) -> R<Self> {
         let nb = |n: usize| DeviceBuffer::<f32>::new(t * n).map_err(e);
         let sb = |n| DeviceBuffer::<u8>::new(n).map_err(e);
         Ok(Scratch {
+            fork: None,
             h: nb(H)?,
             x: nb(D)?,
             o: nb(D)?,

@@ -867,6 +867,23 @@ impl<'a> TpEngine<'a> {
     /// This card's half of the MoE output (routed ff half + shared ff half) into sc.y.
     fn moe(&self, l: &TpLayer, sc: &mut Scratch) -> R<()> {
         let k = self.reference.n_used();
+        // the shared expert (T009: a parallel branch of the captured graph; it shares only x with the routed experts)
+        let br = sc.moe_branch(|sc| {
+            sc.qx.set(&sc.x, D)?;
+            let sff = l.sh_gate.rows();
+            match (&l.sh_gate, &l.sh_up) {
+                (DevMat::Q8Planes(gate, rows, k), DevMat::Q8Planes(up, ur, uk)) if (rows, k) == (ur, uk) => {
+                    gate.swiglu(up, &sc.qx.q, &sc.qx.d, &mut sc.a, *rows, *k).map_err(e)?; // E038
+                }
+                _ => {
+                    l.sh_gate.mvq(&sc.x, &sc.qx, &mut sc.g)?;
+                    l.sh_up.mvq(&sc.x, &sc.qx, &mut sc.u)?;
+                    cu::swiglu(&sc.g, &sc.u, &mut sc.a, sff).map_err(e)?;
+                }
+            }
+            sc.qx.set(&sc.a, sff)?;
+            l.sh_down.mvq(&sc.a, &sc.qx, &mut sc.o)
+        })?;
         l.router.mv(&sc.x, &mut sc.logits_r)?; // rows: experts (+ the shared-expert gate when merged)
         let merged = l.router.rows() == self.reference.n_expert() + 1;
         cu::moe_route(&sc.logits_r, self.reference.n_expert(), k, &mut sc.ids, &mut sc.wts).map_err(e)?;
@@ -880,20 +897,7 @@ impl<'a> TpEngine<'a> {
         if !merged {
             l.sh_inp.mv(&sc.x, &mut sc.gl)?;
         }
-        sc.qx.set(&sc.x, D)?;
-        let sff = l.sh_gate.rows();
-        match (&l.sh_gate, &l.sh_up) {
-            (DevMat::Q8Planes(gate, rows, k), DevMat::Q8Planes(up, ur, uk)) if (rows, k) == (ur, uk) => {
-                gate.swiglu(up, &sc.qx.q, &sc.qx.d, &mut sc.a, *rows, *k).map_err(e)?; // E038
-            }
-            _ => {
-                l.sh_gate.mvq(&sc.x, &sc.qx, &mut sc.g)?;
-                l.sh_up.mvq(&sc.x, &sc.qx, &mut sc.u)?;
-                cu::swiglu(&sc.g, &sc.u, &mut sc.a, sff).map_err(e)?;
-            }
-        }
-        sc.qx.set(&sc.a, sff)?;
-        l.sh_down.mvq(&sc.a, &sc.qx, &mut sc.o)?;
+        sc.moe_join(br)?;
         if merged {
             cu::gated_add_at(&mut sc.y, &sc.o, &sc.logits_r, self.reference.n_expert(), D).map_err(e)
         } else {
