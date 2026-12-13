@@ -390,8 +390,18 @@ thread_local!(static CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell:
 pub fn capturing() -> bool {
     CAPTURING.with(|c| c.get())
 }
+/// T024: a change made for the RTX 6000: `var` forces it on (anything but 0) or off (0); unset, it is on from compute
+/// capability 7.0, so the P5000 keeps RC2's path.
+pub fn turing(var: &str) -> bool {
+    std::env::var(var).map_or_else(|_| compute_capability() >= 70, |v| v != "0")
+}
 /// Compute capability of the current device as major * 10 + minor (cached per device).
 pub fn compute_capability() -> i32 {
+    // T024: WM_CC=61 runs the Pascal path on any card (kernels/cc.cuh reads it too)
+    static FORCE: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    if let Some(v) = *FORCE.get_or_init(|| std::env::var("WM_CC").ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0)) {
+        return v;
+    }
     static CC: std::sync::Mutex<[i32; 64]> = std::sync::Mutex::new([0; 64]);
     let d = cur_device().clamp(0, 63);
     let mut v = CC.lock().unwrap();
@@ -961,7 +971,7 @@ impl Allreduce2 {
 /// `finish(h, ..)` before its consumers: x_c += x_peer on the main stream (same sum as `Allreduce2::run`).
 /// T019: a call goes in up to `PIPE_PIECES` pieces, downloads on the side stream and uploads on a stream of their own, so
 /// the upload of piece i overlaps the peer's download of piece i + 1 (PCIe is full duplex) instead of waiting for the
-/// whole half. `WM_PF_XPIECES=1` sends it whole.
+/// whole half. Default on sm_70+; `WM_PF_XPIECES=1`: RC2's exchange (whole, one stream both ways), N > 1 forces pieces.
 /// Slot safety: card c writes slot k % NS only after the peer's uploads of the previous call of the same half (`recvd`,
 /// at least two calls back as the halves alternate, on the peer's serial upload stream) are done; NS = 4 > 2. A half's
 /// receive buffer is rewritten only after the main stream's `used` record of the previous `finish` on it. `finish` writes
@@ -977,6 +987,8 @@ pub struct PipeXchg {
     cap: usize,
     calls: usize,
     pieces: usize,
+    /// T019, sm_70+: uploads on a stream of their own; else, as in RC2, behind the downloads on the side stream
+    own_up: bool,
     /// per half: the last piece of its latest `start`
     last: [usize; 2],
 }
@@ -986,7 +998,10 @@ impl PipeXchg {
     /// cap: floats per half (rows of a half x 2048).
     pub fn new(devs: [i32; 2], cap: usize) -> Result<Self> {
         let _m = mem::scope(mem::Tag::Xchg);
-        let pieces = std::env::var("WM_PF_XPIECES").ok().and_then(|v| v.parse().ok()).unwrap_or(PIPE_PIECES).clamp(1, 16);
+        set_device(devs[0])?;
+        let set: Option<usize> = std::env::var("WM_PF_XPIECES").ok().and_then(|v| v.parse().ok());
+        let own_up = set.map_or_else(|| compute_capability() >= 70, |p| p > 1);
+        let pieces = set.unwrap_or(if own_up { PIPE_PIECES } else { 1 }).clamp(1, 16);
         let ev = |d: i32| -> Result<([[Event; 2]; 3], [Vec<Event>; 2])> {
             set_device(d)?;
             let many = || (0..pieces).map(|_| Event::new()).collect::<Result<Vec<_>>>();
@@ -1009,6 +1024,7 @@ impl PipeXchg {
             cap,
             calls: 0,
             pieces,
+            own_up,
             last: [0; 2],
         })
     }
@@ -1037,7 +1053,14 @@ impl PipeXchg {
         }
         for c in 0..2 {
             set_device(self.devs[c])?;
-            let up = aux_stream(0)?;
+            let up = if self.own_up {
+                aux_stream(0)?
+            } else {
+                set_side(true);
+                let s = cur_stream();
+                set_side(false);
+                s
+            };
             self.used[c][h].wait_on(up)?;
             for (i, &(a, b)) in parts.iter().enumerate() {
                 self.sent[1 - c][h][i].wait_on(up)?;
@@ -1056,7 +1079,9 @@ impl PipeXchg {
             self.recvd[c][h].wait()?;
             // T022: x changes in place, so this card's own copy of it must have left too (the uploads' own stream no
             // longer implies that); the downloads are serial, the last piece covers all
-            self.sent[c][h][self.last[h]].wait()?;
+            if self.own_up {
+                self.sent[c][h][self.last[h]].wait()?;
+            }
             axpy(x, &self.recv[c][h], 1.0, n)?;
             self.used[c][h].record()?;
         }
@@ -2561,6 +2586,11 @@ pub fn moe_route_rows(logits: &DeviceBuffer<f32>, rr: usize, n_exp: usize, k: us
     assert!(logits.len() >= t * rr && ids.len() >= t * 8 && w.len() >= t * 8);
     ck(unsafe { sys_pf::wm_moe_route_rows(logits.as_ptr(), rr as c_int, n_exp as c_int, k as c_int, ids.as_mut_ptr(), w.as_mut_ptr(), t as c_int, cur_stream()) })
 }
+/// T016: the whole-card sort, default on sm_70+; `WM_MOE_SORT=1` keeps the one-CTA kernel, `=3` forces the new one.
+pub fn moe_sort3_on() -> bool {
+    static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("WM_MOE_SORT").ok().map(|v| v != "1")).unwrap_or_else(|| compute_capability() >= 70)
+}
 /// Length of `moe_sort`'s `perm` for up to t rows, its scratch included.
 pub fn moe_perm_len(t: usize) -> usize {
     t * 8 + (t * 8).next_multiple_of(256)
@@ -2568,10 +2598,8 @@ pub fn moe_perm_len(t: usize) -> usize {
 /// A4: (row, slot) pairs grouped by expert: offs [257], perm [t * 8].
 pub fn moe_sort(ids: &DeviceBuffer<i32>, t: usize, offs: &mut DeviceBuffer<i32>, perm: &mut DeviceBuffer<i32>) -> Result<()> {
     assert!(ids.len() >= t * 8 && offs.len() >= 257 && perm.len() >= t * 8);
-    // T016: past a few blocks, the whole-card sort with the second half of a `moe_perm_len` buffer as scratch
-    // (WM_MOE_SORT=1 keeps the one-CTA kernel); same output
-    static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if t >= 128 && perm.len() >= moe_perm_len(t) && !*ONE.get_or_init(|| std::env::var("WM_MOE_SORT").as_deref() == Ok("1")) {
+    // T016: past a few blocks, the whole-card sort with the second half of a `moe_perm_len` buffer as scratch; same output
+    if t >= 128 && moe_sort3_on() && perm.len() >= moe_perm_len(t) {
         let p = perm.as_mut_ptr();
         // SAFETY: the scratch starts past the t * 8 outputs and fits (checked above).
         return ck(unsafe { sys_pf::wm_moe_sort3(ids.as_ptr(), t as c_int, offs.as_mut_ptr(), p, p.add(t * 8), cur_stream()) });

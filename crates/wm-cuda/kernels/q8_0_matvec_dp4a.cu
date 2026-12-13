@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include "cc.cuh"
 
 namespace {
 constexpr int QK = 32, BB = 34, WARPS = 4;
@@ -379,13 +380,7 @@ __global__ void __launch_bounds__(1024) q8p_tq_k(const uint8_t* __restrict__ w, 
 }
 // 32-warp SMs (compute capability 7.0+)
 bool sm32() {
-    static int v = -1;
-    if (v < 0) {
-        int d = 0, m = 0;
-        cudaGetDevice(&d);
-        cudaDeviceGetAttribute(&m, cudaDevAttrComputeCapabilityMajor, d);
-        v = m >= 7;
-    }
+    static const bool v = wm_cc() >= 70;
     return v;
 }
 

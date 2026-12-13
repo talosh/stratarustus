@@ -81,7 +81,7 @@ impl StageSlot {
 /// gathered and copied synchronously at each chunk's start, with both cards idle).
 fn ahead_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("WM_PF_AHEAD").as_deref() != Ok("0"))
+    *ON.get_or_init(|| cu::turing("WM_PF_AHEAD"))
 }
 
 pub(crate) struct PfState {
@@ -173,7 +173,7 @@ impl PrefillScratch {
 }
 
 pub(super) fn chunk_rows() -> usize {
-    std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).map_or(0, |c| c.clamp(8, 8192))
+    std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).map_or(0, |c| c.clamp(8, if cu::compute_capability() >= 70 { 8192 } else { 2048 }))
 }
 
 impl<'a> TpEngine<'a> {
@@ -211,7 +211,7 @@ impl<'a> TpEngine<'a> {
             cu::set_device(self.devs[c]).map_err(e)?;
             sc.push(PrefillScratch::new(&self.layers[0][c], cap)?);
             offs.push(DeviceBuffer::new(257).map_err(e)?);
-            perm.push(DeviceBuffer::new(cu::moe_perm_len(cap)).map_err(e)?);
+            perm.push(DeviceBuffer::new(if cu::moe_sort3_on() { cu::moe_perm_len(cap) } else { cap * 8 }).map_err(e)?);
             inj.push(DeviceBuffer::new(cap * 4).map_err(e)?);
             gr.push(cu::GrChunk::new(cap).map_err(e)?);
             dense.push(if std::env::var("WM_ATTN_DENSE").as_deref() != Ok("0") { Some(cu::QsaScratch::new(cu::ATTN_MAX_CTX, QSA_ROWS, 8).map_err(e)?) } else { None });
@@ -625,7 +625,7 @@ impl<'a> TpEngine<'a> {
     /// over 1024 at 32K (expert tiles fill better); the scratch is released after the prompt (E097).
     fn plan_chunk(&self, st: &TpState) -> usize {
         if let Some(c) = std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()) {
-            return c.clamp(8, 8192);
+            return c.clamp(8, if cu::compute_capability() >= 70 { 8192 } else { 2048 });
         }
         if let Some(p) = &st.pf {
             return if p.half.is_some() { 2 * p.cap } else { p.cap };
@@ -1148,7 +1148,7 @@ fn moe_dump(l: &TpLayer, sc: &PrefillScratch, t: usize, ff: usize) -> R<()> {
 /// T018: the PLE block over all rows of a half in three launches (bitwise); `WM_PLE_ROWS=0`: two per row.
 fn ple_rows_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("WM_PLE_ROWS").as_deref() != Ok("0"))
+    *ON.get_or_init(|| cu::turing("WM_PLE_ROWS"))
 }
 
 /// Routed + shared experts over the chunk.

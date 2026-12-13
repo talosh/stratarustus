@@ -216,9 +216,31 @@ __global__ void __launch_bounds__(256, 2) mmq_r8_k(const uint8_t* __restrict__ w
         }
 }
 
-// ---- MoE grouping. One CTA of 256 threads = experts; pairs <= 32768. T010: ids staged as bytes and compared four at a
-// time (one word per 4 pairs, broadcast reads), so larger chunks fit shared memory; same output as the int version.
+// ---- MoE grouping. One CTA of 256 threads = experts; pairs <= 8192.
 __global__ void __launch_bounds__(256) moe_sort_k(const int* __restrict__ ids, int np, int* __restrict__ offs, int* __restrict__ perm) {
+    extern __shared__ int sids[];
+    __shared__ int cnt[257];
+    const int e = threadIdx.x;
+    for (int i = e; i < np; i += 256) sids[i] = ids[i];
+    __syncthreads();
+    int c = 0;
+    for (int i = 0; i < np; ++i) c += sids[i] == e;
+    cnt[e + 1] = c;
+    if (e == 0) cnt[0] = 0;
+    __syncthreads();
+    if (e == 0)
+        for (int i = 1; i <= 256; ++i) cnt[i] += cnt[i - 1];
+    __syncthreads();
+    offs[e] = cnt[e];
+    if (e == 255) offs[256] = cnt[256];
+    int o = cnt[e];
+    for (int i = 0; i < np; ++i)
+        if (sids[i] == e) perm[o++] = i;
+}
+
+// T010 (sm_70+): the same with pairs <= 32768: ids staged as bytes and compared four at a time (one word per 4 pairs,
+// broadcast reads), so larger chunks fit shared memory; same output as moe_sort_k.
+__global__ void __launch_bounds__(256) moe_sort8_k(const int* __restrict__ ids, int np, int* __restrict__ offs, int* __restrict__ perm) {
     extern __shared__ uint32_t sw[];   // np / 4 words (np is a multiple of 8)
     __shared__ int cnt[257];
     const int e = threadIdx.x, nw = np / 4;
@@ -1179,8 +1201,13 @@ int wm_moe_sort3(const int* ids, int t, int* offs, int* perm, int* scratch, void
 // ids [t][8] -> offs [257], perm [t * k] (pairs p = row * 8 + slot; k must be 8)
 int wm_moe_sort(const int* ids, int t, int* offs, int* perm, void* s) {
     const int np = t * 8;
-    if (np > 32768) return 1;
-    moe_sort_k<<<1, 256, np, (cudaStream_t) s>>>(ids, np, offs, perm);
+    if (wm_cc() < 70) {
+        if (np > 8192) return 1;
+        moe_sort_k<<<1, 256, np * sizeof(int), (cudaStream_t) s>>>(ids, np, offs, perm);
+    } else {
+        if (np > 32768) return 1;
+        moe_sort8_k<<<1, 256, np, (cudaStream_t) s>>>(ids, np, offs, perm);
+    }
     return (int) cudaGetLastError();
 }
 // a [t * 8][ff] = silu(gate . x) * (up . x) per pair; max_pairs bounds the pairs of one expert (<= t)

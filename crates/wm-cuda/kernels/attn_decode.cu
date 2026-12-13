@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cuda_fp16.h>
+#include "cc.cuh"
 
 namespace {
 constexpr int HD = 256, MAXCTX = 2048;
@@ -740,11 +741,7 @@ extern "C" int wm_attn_sel_rows(const float* qg, const float* k, const float* v,
     // T014: 6 positions per thread (default on compute capability 7.0+, WM_ATTN_SCMP=0/1 forces)
     static const int mp = [] {
         const char* e = getenv("WM_ATTN_SCMP");
-        if (e) return atoi(e);
-        int d = 0, c = 0;
-        cudaGetDevice(&d);
-        cudaDeviceGetAttribute(&c, cudaDevAttrComputeCapabilityMajor, d);
-        return c >= 7 ? 1 : 0;
+        return e ? atoi(e) : wm_cc() >= 70 ? 1 : 0;
     }();
     constexpr int MT = 128, MU = 6, MB = MT / 4 * MU;
     if ((dense || (s64 && t >= 32)) && rf && mp) { if (kh()) attn_sel_score_mp_k<__half, MT, MU><<<dim3(t, (NSEL + MB - 1) / MB, nkv), MT, 0, s>>>(q, (__half*) kc, sel, scs, pos, nh, nkv, dense_skip); else attn_sel_score_mp_k<float, MT, MU><<<dim3(t, (NSEL + MB - 1) / MB, nkv), MT, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip); }
