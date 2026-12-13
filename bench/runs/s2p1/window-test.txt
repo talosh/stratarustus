@@ -1,0 +1,6 @@
+T=3: window 18.63 ms vs 3 serial 38.93 ms (6.21 ms/row)
+T=4: window 21.07 ms vs 4 serial 52.06 ms (5.27 ms/row)
+T=5: window 24.23 ms vs 5 serial 65.34 ms (4.85 ms/row)
+T=6: window 27.28 ms vs 6 serial 78.87 ms (4.55 ms/row)
+T=7: window 30.17 ms vs 7 serial 92.71 ms (4.31 ms/row)
+T=8: window 33.42 ms vs 8 serial 106.67 ms (4.18 ms/row)

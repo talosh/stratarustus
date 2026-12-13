@@ -1,0 +1,5 @@
+extra: WM_KV_STORAGE=resident
+binary: 066fbd25e91c736454c0dd812d4e089667997d29f1573154863498e6de56df17  target/rc2-d7a9eb0/strata-wm
+index, clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], temperature.gpu
+0, 1607 MHz, 4513 MHz, 180.00 W, 65
+1, 1139 MHz, 4513 MHz, 180.00 W, 70

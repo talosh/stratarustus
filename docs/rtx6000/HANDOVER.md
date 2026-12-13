@@ -19,8 +19,8 @@ Each reverts one change. All defaults are bitwise: output ids do not depend on a
 | `WM_MOE_CONC=0` | on, sm_70+ | T009: shared expert as a parallel graph branch |
 | `WM_QFUSE=0` | on, sm_70+ | T012: activation quantise inside the matvec (`WM_QFUSE_W`: warps per CTA, 16) |
 | `WM_QSA_CONC=0` | on, sm_70+ | T013: QSA keys and selection as a parallel graph branch |
-| `WM_ATTN_SCMP=0` | on, sm_70+ | T014: 6 positions per thread in the prompt's attention scores |
-| `WM_GDN_REC=0` | on, sm_70+ | T015b: pipelined GDN recurrence |
+| `WM_ATTN_SCMP=0` | on, all | T014: 6 positions per thread in the prompt's attention scores |
+| `WM_GDN_REC=0` | on, all | T015b: pipelined GDN recurrence |
 | `WM_MOE_SORT=1` | off | T016: 1 brings back the single-CTA expert sort |
 | `WM_GDN_CONV=0` | on, all | T017: GDN conv over 8 rows per CTA |
 | `WM_PLE_ROWS=0` | on, all | T018: PLE rows of a half chunk in one pass |

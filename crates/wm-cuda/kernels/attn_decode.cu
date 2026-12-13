@@ -728,14 +728,10 @@ extern "C" int wm_attn_sel_rows(const float* qg, const float* k, const float* v,
         s64 = !(e && e[0] == '0');
     }
     static const int rf = [] { const char* e = getenv("WM_ATTN_RF"); return !(e && e[0] == '0'); }();
-    // T014: 6 positions per thread (default on compute capability 7.0+, WM_ATTN_SCMP=0/1 forces)
+    // T014: 6 positions per thread (default on, all architectures: S2P-2 measured +2.2% at 32K on sm_61; WM_ATTN_SCMP=0 reverts)
     static const int mp = [] {
         const char* e = getenv("WM_ATTN_SCMP");
-        if (e) return atoi(e);
-        int d = 0, c = 0;
-        cudaGetDevice(&d);
-        cudaDeviceGetAttribute(&c, cudaDevAttrComputeCapabilityMajor, d);
-        return c >= 7 ? 1 : 0;
+        return e ? atoi(e) : 1;
     }();
     constexpr int MT = 128, MU = 6, MB = MT / 4 * MU;
     if ((dense || (s64 && t >= 32)) && rf && mp) { if (kh()) attn_sel_score_mp_k<__half, MT, MU><<<dim3(t, (NSEL + MB - 1) / MB, nkv), MT, 0, s>>>(q, (__half*) kc, sel, scs, pos, nh, nkv, dense_skip); else attn_sel_score_mp_k<float, MT, MU><<<dim3(t, (NSEL + MB - 1) / MB, nkv), MT, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip); }

@@ -1,0 +1,7 @@
+fresh 8k: prompt 8192 resumed 0 end length made 48 crc 452f5071
+resume +6000: prompt 14240 resumed 8239 end length made 48 crc 853694fa
+resume +3: prompt 14291 resumed 14287 end length made 48 crc d514b716
+resume +2049: prompt 16388 resumed 14338 end length made 48 crc cde6cf51
+cancelled 32k: prompt 32768 resumed 0 end cancel made 0 crc 00000000
+32k after cancel: prompt 32768 resumed 8192 end length made 48 crc 5cfb102d
+fresh 8k again: prompt 8192 resumed 0 end length made 48 crc 452f5071
