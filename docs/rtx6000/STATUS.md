@@ -1,6 +1,6 @@
 # STATUS — branch `rtx6000-s2` (2x Quadro RTX 6000) — 2026-12-13
 
-Ledger: `docs/rtx6000/EXPERIMENTS.md` (T005–T023). Switches, measuring and gates: `docs/rtx6000/HANDOVER.md`.
+Ledger: `docs/rtx6000/EXPERIMENTS.md` (T005–T025). Switches, measuring and gates: `docs/rtx6000/HANDOVER.md`.
 Based on `main` 206f1ff (RC2).
 
 ## Result (Q6, source-code prompts with a needle, 400 new tokens, RC2 → this branch)
@@ -26,7 +26,8 @@ Every default is bitwise: draft probabilities hash the same as RC2's, with resid
   machine code and, with `WM_CC=61`, by launches); only the T022 (b) fix applies. T014, T015b and T018–T020 may help it: see
   "Switches" in HANDOVER.md.
 - The Q8 trunk was not measured; its experts take other kernels, so do not carry the numbers over.
-- Production still runs RC2.
+- `main` and the P5000 machine still run RC2. The RTX 6000 machine has run this engine, merged with the picture and live-feed work,
+  since 2026-12-13.
 
 ## Largest remaining opportunities on Turing, by measurement
 1. **Tensor-core GEMMs, 40% of prompt GPU time** (dense 19.7%, experts 14.3 + 5.7%). The dense kernel reaches 18–25 TMAC/s; a
@@ -35,6 +36,6 @@ Every default is bitwise: draft probabilities hash the same as RC2's, with resid
 2. **Idle time in decode, 30–34% of each card with MTP.** Kernels are short and serial, about 1000 launches per token and card.
    Overlapping independent work gave +7.8% (T009) and +0.9 / +1.6% (T013). Next: fuse the GatedResidual norm / combine pair
    (13% of MTP decode kernel time), feed the token back on the card (host gap about 0.24 ms per greedy token, 3%).
-3. **MTP draft policy, tuned on Pascal.** One more verified row costs 1.3–1.6 ms against 6.6 ms for a token, so drafts should
-   pay from an acceptance of about 0.25 (estimate); the chain is cut at 0.8. Next: `bench/mtp/mtp_sweep.py`, depths 2–5, cuts
-   0.3–0.8, on the 8 chat workloads. Gain unknown until measured.
+3. **An adaptive MTP draft policy.** Fixed policies are exhausted: the sweep (T025) is flat around depth 3 / cut 0.8, and the best
+   alternative (5 / 0.65, +0.9%) gains 5–6% on tool calls and math but loses 4% on JSON. Choosing by the running acceptance rate
+   might keep the gains only. Estimated ceiling 2–3%.

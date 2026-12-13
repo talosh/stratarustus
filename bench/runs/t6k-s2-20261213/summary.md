@@ -16,3 +16,9 @@ fixtures `src-{8k,32k,96k,128k}` (source code with a needle). Prompt column: the
   8K / 32K come from the build before T023, which only changes contexts past 64K.
 - Output ids identical across all runs of a fixture and mode; needle found in every run.
 - Binary of the final build: sha256 d4a8bb29...
+
+## T024 and T025
+- `t024/`: checks of the P5000 gating (`window.txt`: determinism, launches, kernel tests, server turns, 32K speed; `rc3` = this branch
+  merged with the picture and feed work; `pascal_code.txt`: sm_61 machine code). At 32K with `WM_CC=61`: 2293 / 2286 t/s prompt and
+  160.7 / 159.9 t/s decode, against RC2's 2305 / 2293 and 160.7 / 158.9.
+- `t025/`: draft policy sweep, per run (`rows.tsv`) and medians (`summary.json`).
