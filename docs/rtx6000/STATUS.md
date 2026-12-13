@@ -17,18 +17,15 @@ before T018) and about 66–70% of MTP decode.
 
 Every default is bitwise: draft probabilities hash the same as RC2's, with resident and with paged KV.
 
-## Must reach `main`
-- **T022 (b), latent race in `main`, `embed` and RC2:** the grouped-expert scratch is shared by card 1's main and side streams.
-  Not observed there, but only timing prevents it, and any prompt speed-up makes it likelier. The fix is small and separate from
-  the Turing work (`prefill.cu` `g_dp`, `set_side`), with a test that fails without it.
+## `main` and the P5000
+- `main` (4eb5d29) holds this branch up to T023, with the T022 race fixes, and the P5000 machine runs it (db3b305): prompt +8.3% at 32K over
+  RC2, bitwise. T014 / T015b are on for every card there. T024–T027 are only on this branch, and `main` is not merged back yet.
 
 ## Not done
-- Nothing here was run on a P5000. Since T024 every change is off there by default (RC2's kernels and launch order, checked by
-  machine code and, with `WM_CC=61`, by launches); only the T022 (b) fix applies. T014, T015b and T018–T020 may help it: see
-  "Switches" in HANDOVER.md.
+- T024–T027 were not run on a P5000 (the earlier changes were: S2P-1 to 4 in `main`'s EXPERIMENTS.md). T024 gates more than it needs to:
+  T014, T015b and T016–T020 gain on Pascal too.
 - The Q8 trunk was not measured; its experts take other kernels, so do not carry the numbers over.
-- `main` and the P5000 machine still run RC2. The RTX 6000 machine has run this engine, merged with the picture and live-feed work,
-  since 2026-12-13.
+- Next steps, in order: [PLAN.md](PLAN.md).
 
 ## Largest remaining opportunities on Turing, by measurement
 1. **Tensor-core GEMMs, 40% of prompt GPU time before T027** (dense 19.7%, experts 14.3 + 5.7%). They are bound by the bytes read
