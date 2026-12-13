@@ -246,6 +246,22 @@ int act_passes() {
     }
     return n;
 }
+// X2P-4 (`WM_X2_ONLY=<families>`, WM_ACT=x2 only): x2 for the registered weight ranges, one plane elsewhere. Activation
+// buffers still get both planes (quantize_x_q8); a one-plane consumer reads pass 1, bit-identical to the int8 default.
+struct WRange {
+    const char* p;
+    size_t n;
+};
+WRange g_x2w[8192];
+int g_nx2w = 0, g_x2filter = 0;
+int act_np(const void* w) {
+    const int np = act_passes();
+    if (np == 1 || !g_x2filter) return np;
+    const char* c = (const char*) w;
+    for (int i = 0; i < g_nx2w; ++i)
+        if (c >= g_x2w[i].p && c < g_x2w[i].p + g_x2w[i].n) return np;
+    return 1;
+}
 // the residual planes for the pass-1 pointers q (int8) at any offset into a registered buffer
 MP qx_mp(const int8_t* q) {
     MP m{};
@@ -299,6 +315,23 @@ extern "C" int wm_qx_register(const int8_t* q, size_t cap) {
     return 0;
 }
 extern "C" int wm_act_f32() { return act_f32(); }
+// X2P-3: the activation passes and the residual plane of a registered pass-1 buffer (for the chunk kernels)
+extern "C" int wm_act_passes() { return act_passes(); }
+extern "C" int wm_act_np(const void* w) { return act_np(w); }
+// X2P-4: turn the weight filter on (p = null) or add a range
+extern "C" int wm_x2_weights(const void* p, size_t n) {
+    g_x2filter = 1;
+    if (p == nullptr) return 0;
+    if (g_nx2w >= 8192) return 1;
+    g_x2w[g_nx2w++] = WRange{(const char*) p, n};
+    return 0;
+}
+extern "C" int wm_qx_plane2(const int8_t* q, const int8_t** q2, const float** d2) {
+    const MP m = qx_mp(q);
+    *q2 = m.q[0];
+    *d2 = m.d[0];
+    return m.q[0] == nullptr;
+}
 
 extern "C" int wm_quantize_x_q8(const float* x, int8_t* xq, float* xd, int n, void* stream) {
     if (n % QK != 0) return 1;
@@ -325,8 +358,8 @@ extern "C" int wm_q8_planes_matvec(const uint8_t* w, const int8_t* xq, const flo
         q8_0_matvec_dp4a_k<1, true, WARPS, false, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, qx_f32(xq));
         return (int) cudaGetLastError();
     }
-    if (act_passes() == 2) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, qx_mp(xq));
-    else if (act_passes() == 3) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, qx_mp(xq));
+    if (act_np(w) == 2) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, qx_mp(xq));
+    else if (act_np(w) == 3) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, qx_mp(xq));
     else q8_0_matvec_dp4a_k<1, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k);
     return (int) cudaGetLastError();
 }
@@ -336,8 +369,8 @@ extern "C" int wm_q8_planes_swiglu(const uint8_t* gate, const uint8_t* up, const
         q8_0_matvec_dp4a_k<1, true, WARPS, true, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, qx_f32(xq));
         return (int) cudaGetLastError();
     }
-    if (act_passes() == 2) q8_0_matvec_dp4a_k<1, true, WARPS, true, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, nullptr, qx_mp(xq));
-    else if (act_passes() == 3) q8_0_matvec_dp4a_k<1, true, WARPS, true, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, nullptr, qx_mp(xq));
+    if (act_np(gate) == 2) q8_0_matvec_dp4a_k<1, true, WARPS, true, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, nullptr, qx_mp(xq));
+    else if (act_np(gate) == 3) q8_0_matvec_dp4a_k<1, true, WARPS, true, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, nullptr, qx_mp(xq));
     else q8_0_matvec_dp4a_k<1, true, WARPS, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate);
     return (int) cudaGetLastError();
 }
@@ -383,7 +416,7 @@ __global__ void q8p_swiglu_t_k(const uint8_t* __restrict__ up, const uint8_t* __
 
 extern "C" int wm_q8_planes_swiglu_t(const uint8_t* gate, const uint8_t* up, const int8_t* xq, const float* xd, float* a, int rows, int k, int t, void* stream) {
     if (t < 1 || t > 8) return 1;
-    if (act_f32() || act_passes() != 1) {   // other activation modes: the per-row kernel
+    if (act_f32() || act_np(gate) != 1) {   // other activation modes: the per-row kernel
         for (int j = 0; j < t; ++j) {
             const int r = wm_q8_planes_swiglu(gate, up, xq + (size_t) j * k, xd + (size_t) j * (k / QK), a + (size_t) j * rows, rows, k, stream);
             if (r) return r;
@@ -420,10 +453,10 @@ extern "C" int wm_q8_0_matvec_dp4a(const void* w, const int8_t* xq, const float*
         }
         return (int) cudaGetLastError();
     }
-    if (act_passes() > 1) {
+    if (act_np(w) > 1) {
         const MP m = qx_mp(xq);
 #define QN(TT, NP) q8_0_matvec_dp4a_k<TT, false, WARPS, false, false, NP><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k, nullptr, nullptr, nullptr, m)
-        if (act_passes() == 2) {
+        if (act_np(w) == 2) {
             switch (t) { case 1: QN(1, 2); break; case 2: QN(2, 2); break; case 3: QN(3, 2); break; case 4: QN(4, 2); break; }
         } else {
             switch (t) { case 1: QN(1, 3); break; case 2: QN(2, 3); break; case 3: QN(3, 3); break; case 4: QN(4, 3); break; }
@@ -446,8 +479,8 @@ extern "C" int wm_q8_planes_matvec2(const uint8_t* w, const int8_t* xq, const fl
         q8_0_matvec_dp4a_k<1, true, WARPS, false, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, qx_f32(xq));
         return (int) cudaGetLastError();
     }
-    if (act_passes() == 2) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, nullptr, qx_mp(xq));
-    else if (act_passes() == 3) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, nullptr, qx_mp(xq));
+    if (act_np(w) == 2) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, nullptr, qx_mp(xq));
+    else if (act_np(w) == 3) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, nullptr, qx_mp(xq));
     else q8_0_matvec_dp4a_k<1, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2);
     return (int) cudaGetLastError();
 }
@@ -474,8 +507,8 @@ extern "C" int wm_q8_planes_matvec_t(const uint8_t* w, const int8_t* xq, const f
 #undef QF
         return (int) cudaGetLastError();
     }
-    if (act_passes() > 1) {
-        const int np = act_passes();
+    if (act_np(w) > 1) {
+        const int np = act_np(w);
         const MP m = qx_mp(xq);
         const size_t sm = (size_t) np * ((size_t) t * k + (size_t) t * (k / QK) * 4);
         if (t >= 2 && q8t_smem_on() && sm <= 48 * 1024 && k % 16 == 0) {
@@ -528,8 +561,10 @@ extern "C" int wm_q8_planes_matvec_t(const uint8_t* w, const int8_t* xq, const f
 // The same lanes, block order and reduction as q8_0_matvec_dp4a_k<1, true> (int8 activations, one pass), so each
 // output is bit-identical to the native Q8_0 kernel on a copy of that row.
 namespace {
+// X2P-2: NP = 2 (WM_ACT=x2) adds the residual plane exactly as q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2>.
+template <int NP = 1>
 __global__ void q8_planes_gather_k(const uint8_t* __restrict__ w, const int* __restrict__ idx, const int8_t* __restrict__ xq,
-                                   const float* __restrict__ xd, float* __restrict__ y, int n, int wrows, int k) {
+                                   const float* __restrict__ xd, float* __restrict__ y, int n, int wrows, int k, MP mp = MP{}) {
     const int i = blockIdx.x * WARPS + threadIdx.y;
     if (i >= n) return;
     const int row = __ldg(idx + i);
@@ -544,7 +579,17 @@ __global__ void q8_planes_gather_k(const uint8_t* __restrict__ w, const int* __r
         int s = __dp4a(weights.x, xv.x, 0);
         s = __dp4a(weights.y, xv.y, s);
         const float dx = __ldg(xd + b);
-        acc += dw * dx * (float) s;
+        if constexpr (NP == 1) {
+            acc += dw * dx * (float) s;
+        } else {
+            float part = dx * (float) s;
+#pragma unroll
+            for (int p = 0; p < NP - 1; ++p) {
+                const int2 xp = __ldg((const int2*) (mp.q[p] + (size_t) b * QK + 8 * sub));
+                part += __ldg(mp.d[p] + b) * (float) __dp4a(weights.y, xp.y, __dp4a(weights.x, xp.x, 0));
+            }
+            acc += dw * part;
+        }
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
@@ -552,7 +597,13 @@ __global__ void q8_planes_gather_k(const uint8_t* __restrict__ w, const int* __r
 }
 }  // namespace
 extern "C" int wm_q8_planes_gather(const uint8_t* w, const int* idx, const int8_t* xq, const float* xd, float* y, int n, int wrows, int k, void* stream) {
-    if (act_f32() || act_passes() != 1) return 2;  // the subset path is for the default int8 activations only
+    if (act_f32() || act_np(w) > 2) return 2;  // int8 (default) and x2 (X2P-2) only
+    if (act_np(w) == 2) {
+        const MP m = qx_mp(xq);
+        if (m.q[0] == nullptr) return 2;
+        q8_planes_gather_k<2><<<(n + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, idx, xq, xd, y, n, wrows, k, m);
+        return (int) cudaGetLastError();
+    }
     q8_planes_gather_k<<<(n + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, idx, xq, xd, y, n, wrows, k);
     return (int) cudaGetLastError();
 }

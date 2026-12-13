@@ -404,6 +404,7 @@ impl<'a> TpEngine<'a> {
             cu::attn_set_score8(score8).map_err(e)?;
             cu::qsa_comp_init().map_err(e)?;
         }
+        x2_filter(&layers, &[&o0, &o1], &[&h0, &h1], devs)?;
         Ok(TpEngine {
             devs,
             layers,
@@ -1248,4 +1249,94 @@ impl<'a> TpEngine<'a> {
     fn gr(g: &Gr, sc: &mut Scratch) -> R<()> {
         Engine::gr(g, sc)
     }
+}
+
+/// X2P-4 (`WM_ACT=x2 WM_X2_ONLY=<families>`): x2 only for the listed weight families, one plane (the int8 path)
+/// elsewhere. Families: attn (attention projections in + out), gdn (GDN projections in + out), shexp (shared expert:
+/// gate, up, down, gate logit), gr (GatedResidual down / up / inject, incl. the output one), head, ple (key / value).
+/// The drafter's own weights are never listed (drafts only steer verify windows).
+fn x2_filter(layers: &[[TpLayer; 2]], out_hc: &[&Gr; 2], head: &[&DevMat; 2], devs: [i32; 2]) -> R<()> {
+    if std::env::var("WM_ACT").as_deref() != Ok("x2") {
+        return Ok(());
+    }
+    let Ok(list) = std::env::var("WM_X2_ONLY") else { return Ok(()) };
+    let fam: Vec<&str> = list.split(',').map(|f| f.trim()).filter(|f| !f.is_empty()).collect();
+    for f in &fam {
+        if !["attn", "gdn", "shexp", "gr", "head", "ple", "none"].contains(f) {
+            return Err(format!("WM_X2_ONLY: unknown family {f} (attn gdn shexp gr head ple none)"));
+        }
+    }
+    let on = |f: &str| fam.contains(&f);
+    let mut n = 0usize;
+    let mut reg = |m: &DevMat| -> R<()> {
+        match m {
+            DevMat::Q8Planes(w, ..) => cu::x2_weights(Some(w.buf())).map_err(e)?,
+            DevMat::Q8(w, ..) => cu::x2_weights(Some(w)).map_err(e)?,
+            _ => return Ok(()),
+        }
+        n += 1;
+        Ok(())
+    };
+    let gr = |g: &Gr| -> R<usize> {
+        cu::x2_weights(Some(&g.down)).map_err(e)?;
+        cu::x2_weights(Some(&g.up)).map_err(e)?;
+        if let Some(i) = &g.inject {
+            cu::x2_weights(Some(i)).map_err(e)?;
+        }
+        Ok(3)
+    };
+    cu::x2_weights::<u8>(None).map_err(e)?;
+    let mut ng = 0;
+    for pair in layers {
+        for l in pair {
+            match &l.mixer {
+                Mixer::Gdn { qkv, z, beta, alpha, out, .. } if on("gdn") => {
+                    for m in [qkv, z, beta, alpha, out] {
+                        reg(m)?;
+                    }
+                }
+                Mixer::GdnPacked { proj, out, .. } if on("gdn") => {
+                    reg(proj)?;
+                    reg(out)?;
+                }
+                Mixer::AttnPacked { proj, out, .. } if on("attn") => {
+                    reg(proj)?;
+                    reg(out)?;
+                }
+                Mixer::Attn { q, k, v, out, .. } if on("attn") => {
+                    for m in [q, k, v, out] {
+                        reg(m)?;
+                    }
+                }
+                _ => {}
+            }
+            if on("shexp") {
+                for m in [&l.sh_inp, &l.sh_gate, &l.sh_up, &l.sh_down] {
+                    reg(m)?;
+                }
+            }
+            if on("ple") {
+                if let Some(p) = &l.ple {
+                    reg(&p.key)?;
+                    reg(&p.value)?;
+                }
+            }
+            if on("gr") {
+                ng += gr(&l.attn_hc)? + gr(&l.ffn_hc)?;
+            }
+        }
+    }
+    if on("gr") {
+        for g in out_hc {
+            ng += gr(g)?;
+        }
+    }
+    if on("head") {
+        for h in head {
+            reg(h)?;
+        }
+    }
+    let _ = devs;
+    eprintln!("x2 filter (WM_X2_ONLY={list}): {n} projection buffers, {ng} GatedResidual buffers in x2");
+    Ok(())
 }

@@ -25,7 +25,7 @@ __device__ __forceinline__ float i2f(int v) { return __int_as_float(0x4B400000 +
 
 // ---- mmq_q8p: CTA tile 64 rows x 64 tokens, K step 64 (two Q8_0 blocks); 256 threads, 4 x 4 outputs each
 constexpr int MB = 64, NBT = 64, KS = 64;
-template <bool SWIGLU, int MBT = MB, int MINB = 1>
+template <bool SWIGLU, int MBT = MB, int MINB = 1, bool ACC = false>
 __global__ void __launch_bounds__(256, MINB) mmq_q8p_k(const uint8_t* __restrict__ w, const uint8_t* __restrict__ u, const int8_t* __restrict__ xq,
                                                  const float* __restrict__ xd, float* __restrict__ y, int rows, int k, int t) {
     // E098: rows padded to 20 words (16-byte aligned) for 128-bit shared loads
@@ -128,6 +128,7 @@ __global__ void __launch_bounds__(256, MINB) mmq_q8p_k(const uint8_t* __restrict
             const int r = r0 + ty + 16 * i, tt = t0 + tx + 16 * j;
             if (r < rows && tt < t) {
                 if constexpr (SWIGLU) y[(size_t) tt * rows + r] = silu(acc[i][j]) * accu[i][j];
+                else if constexpr (ACC) y[(size_t) tt * rows + r] += acc[i][j];   // X2P-3: second activation plane
                 else y[(size_t) tt * rows + r] = acc[i][j];
             }
         }
@@ -137,6 +138,7 @@ __global__ void __launch_bounds__(256, MINB) mmq_q8p_k(const uint8_t* __restrict
 // held in registers (4 tokens x 32 bytes), 128 rows x 64 tokens per CTA, token tiles fastest in the grid. Per 32-block
 // 8 + 16 LDS.128 for 256 DP4A (production 8 + 8 for 128); the 2-row weight reads of a warp cost a broadcast
 // (bench/kern/hwpeak2.cu). Each output is the same float sequence as mmq_q8p_k (bitwise, bench/kern/mmq_bench.cu).
+template <bool ACC = false>
 __global__ void __launch_bounds__(256, 2) mmq_r8_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
                                                   float* __restrict__ y, int rows, int k, int t) {
     constexpr int SP = KS / 4 + 4, MR = 128, RI = 8;
@@ -212,7 +214,7 @@ __global__ void __launch_bounds__(256, 2) mmq_r8_k(const uint8_t* __restrict__ w
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int r = r0 + ty + 16 * i, tt = t0 + tx + 16 * j;
-            if (r < rows && tt < t) y[(size_t) tt * rows + r] = acc[i][j];
+            if (r < rows && tt < t) { if constexpr (ACC) y[(size_t) tt * rows + r] += acc[i][j]; else y[(size_t) tt * rows + r] = acc[i][j]; }
         }
 }
 
@@ -1067,9 +1069,59 @@ static int moe_dp4a_mode() {
 }
 }  // namespace
 
+extern "C" int wm_act_passes();
+extern "C" int wm_act_np(const void* w);
+extern "C" int wm_qx_plane2(const int8_t* q, const int8_t** q2, const float** d2);
+namespace {
+// X2P-3 (WM_ACT=x2): the chunk GEMMs read both activation planes that quantize_x_q8 wrote into the registered buffer
+// (E091: x = d1 q1 + d2 q2, plane-2 scale adaptive): y = W (d1 q1) + W (d2 q2), the second GEMM accumulating.
+// Same planes and products as the window kernels; the float summation order differs (not bitwise to windows).
+bool chunk_x2() {
+    static int on = -1;
+    if (on < 0) on = wm_act_passes() == 2;
+    return on;
+}
+// one [t][rows] f32 scratch per device for the SwiGLU up projection under x2
+struct X2Scratch {
+    float* p = nullptr;
+    size_t n = 0;
+};
+X2Scratch g_x2s[8];
+float* x2_scratch(size_t n) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    X2Scratch& b = g_x2s[dev & 7];
+    if (b.n < n) {
+        if (b.p) cudaFree(b.p);
+        b.p = nullptr;
+        b.n = 0;
+        if (cudaMalloc(&b.p, n * sizeof(float))) return nullptr;
+        b.n = n;
+    }
+    return b.p;
+}
+__global__ void x2_swiglu_k(float* __restrict__ a, const float* __restrict__ u, size_t n) {
+    const size_t i = (size_t) blockIdx.x * 256 + threadIdx.x;
+    if (i < n) a[i] = silu(a[i]) * u[i];
+}
+int mmq_x2(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, cudaStream_t s) {
+    const dim3 g((t + NBT - 1) / NBT, (rows + 127) / 128);
+    if (wm_act_np(w) == 1) {   // X2P-4: a weight outside the WM_X2_ONLY families: the int8 GEMM on pass 1
+        mmq_r8_k<false><<<g, 256, 0, s>>>(w, xq, xd, y, rows, k, t);
+        return (int) cudaGetLastError();
+    }
+    const int8_t* q2;
+    const float* d2;
+    if (wm_qx_plane2(xq, &q2, &d2)) return 2;   // not a registered Qx buffer: refuse rather than drop plane 2
+    mmq_r8_k<false><<<g, 256, 0, s>>>(w, xq, xd, y, rows, k, t);
+    mmq_r8_k<true><<<g, 256, 0, s>>>(w, q2, d2, y, rows, k, t);
+    return (int) cudaGetLastError();
+}
+}  // namespace
 extern "C" {
 int wm_mmq_q8p(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, void* s) {
     if (k % KS) return 1;
+    if (chunk_x2()) return mmq_x2(w, xq, xd, y, rows, k, t, (cudaStream_t) s);
     static int m128 = -1;
     if (m128 < 0) {
         const char* e = getenv("WM_MMQ128");  // E098: 128-row tile measured slower (0.85 vs 0.63 ms); opt-in
@@ -1083,13 +1135,23 @@ int wm_mmq_q8p(const uint8_t* w, const int8_t* xq, const float* xd, float* y, in
     if (m128 && rows >= 1024)
         mmq_q8p_k<false, 128><<<dim3((rows + 127) / 128, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
     else if (r8)
-        mmq_r8_k<<<dim3((t + NBT - 1) / NBT, (rows + 127) / 128), 256, 0, (cudaStream_t) s>>>(w, xq, xd, y, rows, k, t);
+        mmq_r8_k<false><<<dim3((t + NBT - 1) / NBT, (rows + 127) / 128), 256, 0, (cudaStream_t) s>>>(w, xq, xd, y, rows, k, t);
     else
         mmq_q8p_k<false><<<dim3((rows + MB - 1) / MB, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
     return (int) cudaGetLastError();
 }
 int wm_mmq_q8p_swiglu(const uint8_t* gate, const uint8_t* up, const int8_t* xq, const float* xd, float* a, int rows, int k, int t, void* s) {
     if (k % KS) return 1;
+    if (chunk_x2()) {
+        const size_t n = (size_t) t * rows;
+        float* u = x2_scratch(n);
+        if (u == nullptr) return 2;
+        int r = mmq_x2(gate, xq, xd, a, rows, k, t, (cudaStream_t) s);
+        if (!r) r = mmq_x2(up, xq, xd, u, rows, k, t, (cudaStream_t) s);
+        if (r) return r;
+        x2_swiglu_k<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) s>>>(a, u, n);
+        return (int) cudaGetLastError();
+    }
     static int sw2 = -1;
     if (sw2 < 0) {
         const char* e = getenv("WM_MMQ_SW2");  // E110: 2 blocks per SM (168 -> 128 registers): 5.25 -> 3.88 ms at T=1024

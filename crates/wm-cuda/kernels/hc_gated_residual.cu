@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 
+extern "C" int wm_act_np(const void* w);
 namespace {
 constexpr int D = 2048, HC = 4, H = HC * D, R = 256, QK = 32, BB = 34;
 constexpr int NB_H = H / QK;   // 256 blocks per H-row
@@ -410,6 +411,8 @@ int gr_passes() {
     }
     return n;
 }
+// X2P-4: the per-weight pass count (WM_X2_ONLY filter, q8_0_matvec_dp4a.cu)
+int gr_np(const void* w) { return gr_passes() == 1 ? 1 : wm_act_np(w); }
 bool gr_pre_on(int t) {
     static int on = -1;
     if (on < 0) {
@@ -452,7 +455,7 @@ extern "C" int wm_hc_gr_a(const float* h, const float* norm_w, const void* w_dow
     const dim3 grid(R / 8 + (w_inj != nullptr ? 1 : 0), HC);
     cudaStream_t s = (cudaStream_t) stream;
     const uint8_t *wd = (const uint8_t*) w_down, *wi = (const uint8_t*) w_inj;
-    if (gr_passes() > 1) {
+    if (gr_np(wd) > 1) {
         GrPre* g = gr_pre_scratch();
         const int8_t *q2 = g->xq + 8 * H, *q3 = g->xq + 16 * H;
         const float *d2 = g->xd + 8 * NB_H, *d3 = g->xd + 16 * NB_H;
@@ -460,7 +463,7 @@ extern "C" int wm_hc_gr_a(const float* h, const float* norm_w, const void* w_dow
     gr_norm_k<TT, false, NP><<<HC, 256, 0, s>>>(h, norm_w, rstd, eps, g->xq, g->xd);                                                   \
     planes ? gr_a<TT, true, true, false, NP><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps, g->xq, g->xd, nullptr, q2, d2, q3, d3) \
            : gr_a<TT, false, true, false, NP><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps, g->xq, g->xd, nullptr, q2, d2, q3, d3);
-#define GRAP(TT) if (gr_passes() == 2) { GRAM(TT, 2) } else { GRAM(TT, 3) } break;
+#define GRAP(TT) if (gr_np(wd) == 2) { GRAM(TT, 2) } else { GRAM(TT, 3) } break;
         switch (t) {
             case 1: GRAP(1)
             case 2: GRAP(2)
@@ -535,13 +538,13 @@ extern "C" int wm_hc_gr_b(const float* h, const float* norm_w, const float* rstd
                           const void* w_up, float* x, int t, int planes, void* stream) {
     cudaStream_t s = (cudaStream_t) stream;
     const uint8_t* wu = (const uint8_t*) w_up;
-    if (gr_passes() > 1) {
+    if (gr_np(wu) > 1) {
         GrPre* g = gr_pre_scratch();
 #define GRBM(TT, NP)                                                                                                                  \
     gr_mid_k<TT, false, NP><<<1, 256, 0, s>>>(pre_p, inj_p, inj, g->tq, g->td);                                                         \
     planes ? gr_b<TT, true, true, false, NP><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x, g->tq, g->td)             \
            : gr_b<TT, false, true, false, NP><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x, g->tq, g->td);
-#define GRBP(TT) if (gr_passes() == 2) { GRBM(TT, 2) } else { GRBM(TT, 3) } break;
+#define GRBP(TT) if (gr_np(wu) == 2) { GRBM(TT, 2) } else { GRBM(TT, 3) } break;
         switch (t) {
             case 1: GRBP(1)
             case 2: GRBP(2)

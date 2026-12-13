@@ -1,0 +1,5 @@
+extra: WM_ACT=x2
+binary: 4f69aa6f0cdc0b130b51b53581473ef372cae600aa0d9877c43ac2cb8b3ff1ef  target/q6f/release/strata-wm
+index, clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], temperature.gpu
+0, 1607 MHz, 4513 MHz, 180.00 W, 61
+1, 1607 MHz, 4513 MHz, 180.00 W, 67

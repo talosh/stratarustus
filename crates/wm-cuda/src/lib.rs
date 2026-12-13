@@ -58,6 +58,7 @@ mod sys {
         pub fn wm_ring_sel(pos: *const i32, t: c_int, ring: c_int, sel: *mut i32, s: *mut c_void) -> c_int;
         pub fn wm_qx_register(q: *const i8, cap: usize) -> c_int;
         pub fn wm_act_f32() -> c_int;
+        pub fn wm_x2_weights(p: *const c_void, n: usize) -> c_int;
         pub fn wm_gr_scratch_slot(slot: c_int);
         pub fn wm_mtp_rms_norm(x: *const f32, w: *const f32, y: *mut f32, n: c_int, rows: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn wm_mtp_bcast_add(r: *mut f32, h2: *const f32, e: *const f32, rows: c_int, s: *mut c_void) -> c_int;
@@ -1828,6 +1829,11 @@ pub fn q6_k_matvec_f32(
 pub fn qx_register(q: &DeviceBuffer<i8>) -> Result<()> {
     ck(unsafe { sys::wm_qx_register(q.as_ptr(), q.len()) })
 }
+/// X2P-4 (`WM_X2_ONLY`): turn the per-weight x2 filter on (`None`) or add a weight buffer to the x2 set.
+pub fn x2_weights<T: Copy>(b: Option<&DeviceBuffer<T>>) -> Result<()> {
+    let (p, n) = b.map_or((std::ptr::null(), 0), |b| (b.ptr as *const c_void, b.len * std::mem::size_of::<T>()));
+    ck(unsafe { sys::wm_x2_weights(p, n) })
+}
 pub fn act_f32() -> bool {
     unsafe { sys::wm_act_f32() != 0 }
 }
@@ -1884,6 +1890,10 @@ pub fn q8_0_matvec_dp4a(
 pub struct Q8Planes(DeviceBuffer<u8>);
 
 impl Q8Planes {
+    /// The packed planes (X2P-4: weight-range registration).
+    pub fn buf(&self) -> &DeviceBuffer<u8> {
+        &self.0
+    }
     pub fn from_gguf(blocks: &[u8]) -> Result<Self> {
         Ok(Self(DeviceBuffer::from_slice(&q8_planes_pack(blocks))?))
     }

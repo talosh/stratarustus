@@ -119,7 +119,7 @@ pub(super) fn chunk_rows() -> usize {
 impl<'a> TpEngine<'a> {
     pub(crate) fn chunked_prefill_on(&self) -> bool {
         if std::env::var("WM_PREFILL").as_deref() == Ok("window")
-            || matches!(std::env::var("WM_ACT").as_deref(), Ok("f32" | "x2" | "x3"))
+            || matches!(std::env::var("WM_ACT").as_deref(), Ok("f32" | "x3"))
             || self.reference.n_used() != 8
             || self.reference.n_expert() != 256
         {
@@ -905,7 +905,7 @@ fn gr_fuse() -> bool {
     *FUSE.get_or_init(|| std::env::var("WM_GR_FUSE").as_deref() != Ok("0"))
 }
 fn gr_chunk_inj(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffer<f32>, t: usize, from_y: bool) -> R<()> {
-    if !gr_fuse() || !g.planes || std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows") {
+    if !gr_fuse() || !g.planes || gr_rows_on() {
         cu::hc_inject_rows(&mut sc.h, if from_y { &sc.y } else { &sc.o }, inj, t).map_err(e)?;
         return gr_chunk(g, sc, s, inj, t);
     }
@@ -913,10 +913,17 @@ fn gr_chunk_inj(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut 
     cu::gr_chunk_inj(&mut sc.h, o, &g.norm, &g.down, &g.up, g.inject.as_ref(), s, &mut sc.x, inj, t, EPS).map_err(e)
 }
 fn gr_chunk(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffer<f32>, t: usize) -> R<()> {
-    if !g.planes || std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows") {
+    if !g.planes || gr_rows_on() {
         return gr_rows(g, sc, inj, t);
     }
     cu::gr_chunk(&sc.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), s, &mut sc.x, inj, t, EPS).map_err(e)
+}
+
+/// `WM_PREFILL_GR=rows`, and X2P-3: under `WM_ACT=x2` the chunk GatedResidual runs the window kernels, which carry
+/// both activation planes (the GEMM-form chunk kernels quantise to one plane).
+fn gr_rows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows") || std::env::var("WM_ACT").as_deref() == Ok("x2"))
 }
 
 /// GatedResidual over t rows in sub-batches of 8 (the window kernels); keeps each row's inject weights in `inj`.
