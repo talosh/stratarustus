@@ -2,6 +2,7 @@
 
 ## In production
 
+- **Engine binary updated 2026-12-13 12:10 (owner-approved): branch `p5k-s2` db3b305** in the q6-rc2 install (same unit, profiles, config). It is rtx6000-s2 (two data-race fixes, T022; prompt work T016–T020) with T014 / T015b on for all architectures. Against RC2 on the P5000: bitwise (draft hash eb830047, ids equal 8K–96K, server turns equal), prompt 32K 1183 → 1281 t/s (+8.3%), decode unchanged, +2 MiB VRAM. Ledger S2P-1..4, runs `bench/runs/s2p*`; rollback in docs/Q6_DEPLOYMENT.md. The Turing-only switches (T008, T009, T012, T013) gave nothing on Pascal (S2P-3, S2P-4) and stay sm_70+.
 - **q6-rc2 serves :8080 and embeddings on :8095 since 2026-12-13** (owner-approved cutover). Tag `q6-rc2` (engine source rc2-gen d7a9eb0); `main` = rc2-gen. Deployment, profiles and rollback: [docs/Q6_DEPLOYMENT.md](docs/Q6_DEPLOYMENT.md).
   - `llama-ctl` choices: **`rc2-96k`** (default; 98,304 context, KV fully resident), `rc2-112k` and `rc2-128k` (KV auto: paged during the prompt, promoted to resident when it fits). Units `strata-rc2@<ctx>.service`.
   - Embeddings: `bge-small-en-v1.5` inside the engine (EM6), the API llama-chat already uses; vectors match llama-chat's stored ones (cos 0.9998).
