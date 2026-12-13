@@ -1151,7 +1151,10 @@ extern "C" {
 int wm_mmq_q8p(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, void* s) {
     if (k % KS) return 1;
     if (tc_on()) {  // T006: INT8 tensor cores (sm_75+, bitwise)
-        mmq_tc_k<false><<<dim3((t + 63) / 64, (rows + 127) / 128), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
+        if (tc_wide(rows, k, t))
+            mmq_wr_k<4, 8, 128, 2><<<dim3((t + 63) / 64, (rows + 127) / 128), wr_th<4, 8, 128>, 0, (cudaStream_t) s>>>(w, xq, xd, y, rows, k, t);
+        else
+            mmq_tc_k<false><<<dim3((t + 63) / 64, (rows + 127) / 128), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
         return (int) cudaGetLastError();
     }
     static int m128 = -1;

@@ -1,0 +1,60 @@
+T 1000 proj 4608x2048    copy of base           base   0.377 /   0.376  this   0.375 ms  x1.004  bitwise
+T 1000 proj 4608x2048    dx 128-bit             base   0.376 /   0.376  this   0.374 ms  x1.004  bitwise
+T 1000 proj 4608x2048    x 128-bit              base   0.376 /   0.376  this   0.377 ms  x0.998  bitwise
+T 1000 proj 4608x2048    both 128-bit           base   0.375 /   0.375  this   0.372 ms  x1.007  bitwise
+T 1000 proj 4608x2048    P1 no dx reads         base   0.374 /   0.375  this   0.292 ms  x1.284  probe
+T 1000 proj 4608x2048    P2 integer sums        base   0.373 /   0.374  this   0.298 ms  x1.255  probe
+T 1000 qkv 8704x2048     copy of base           base   0.731 /   0.760  this   0.733 ms  x1.017  bitwise
+T 1000 qkv 8704x2048     dx 128-bit             base   0.761 /   0.760  this   0.757 ms  x1.004  bitwise
+T 1000 qkv 8704x2048     x 128-bit              base   0.751 /   0.760  this   0.760 ms  x0.994  bitwise
+T 1000 qkv 8704x2048     both 128-bit           base   0.761 /   0.760  this   0.743 ms  x1.023  bitwise
+T 1000 qkv 8704x2048     P1 no dx reads         base   0.756 /   0.739  this   0.567 ms  x1.318  probe
+T 1000 qkv 8704x2048     P2 integer sums        base   0.729 /   0.734  this   0.585 ms  x1.251  probe
+T 1000 out 2048x4096     copy of base           base   0.365 /   0.365  this   0.365 ms  x1.001  bitwise
+T 1000 out 2048x4096     dx 128-bit             base   0.365 /   0.364  this   0.362 ms  x1.007  bitwise
+T 1000 out 2048x4096     x 128-bit              base   0.366 /   0.366  this   0.365 ms  x1.004  bitwise
+T 1000 out 2048x4096     both 128-bit           base   0.367 /   0.366  this   0.363 ms  x1.010  bitwise
+T 1000 out 2048x4096     P1 no dx reads         base   0.366 /   0.366  this   0.282 ms  x1.300  probe
+T 1000 out 2048x4096     P2 integer sums        base   0.366 /   0.365  this   0.291 ms  x1.257  probe
+T 1000 gr down 256x8192  copy of base           base   0.141 /   0.141  this   0.139 ms  x1.013  bitwise
+T 1000 gr down 256x8192  dx 128-bit             base   0.141 /   0.141  this   0.151 ms  x0.934  bitwise
+T 1000 gr down 256x8192  x 128-bit              base   0.141 /   0.141  this   0.148 ms  x0.955  bitwise
+T 1000 gr down 256x8192  both 128-bit           base   0.141 /   0.141  this   0.147 ms  x0.957  bitwise
+T 1000 gr down 256x8192  P1 no dx reads         base   0.141 /   0.141  this   0.131 ms  x1.076  probe
+T 1000 gr down 256x8192  P2 integer sums        base   0.141 /   0.141  this   0.108 ms  x1.306  probe
+T 1000 gr up 8192x256    copy of base           base   0.091 /   0.090  this   0.091 ms  x0.997  bitwise
+T 1000 gr up 8192x256    dx 128-bit             base   0.091 /   0.091  this   0.090 ms  x1.010  bitwise
+T 1000 gr up 8192x256    x 128-bit              base   0.092 /   0.091  this   0.090 ms  x1.015  bitwise
+T 1000 gr up 8192x256    both 128-bit           base   0.092 /   0.090  this   0.090 ms  x1.011  bitwise
+T 1000 gr up 8192x256    P1 no dx reads         base   0.092 /   0.090  this   0.080 ms  x1.141  probe
+T 1000 gr up 8192x256    P2 integer sums        base   0.090 /   0.090  this   0.085 ms  x1.058  probe
+T 1024 proj 4608x2048    copy of base           base   0.377 /   0.378  this   0.377 ms  x1.001  bitwise
+T 1024 proj 4608x2048    dx 128-bit             base   0.377 /   0.377  this   0.376 ms  x1.004  bitwise
+T 1024 proj 4608x2048    x 128-bit              base   0.377 /   0.377  this   0.377 ms  x1.001  bitwise
+T 1024 proj 4608x2048    both 128-bit           base   0.377 /   0.376  this   0.373 ms  x1.011  bitwise
+T 1024 proj 4608x2048    P1 no dx reads         base   0.376 /   0.376  this   0.293 ms  x1.285  probe
+T 1024 proj 4608x2048    P2 integer sums        base   0.375 /   0.375  this   0.301 ms  x1.246  probe
+T 1024 qkv 8704x2048     copy of base           base   0.735 /   0.737  this   0.737 ms  x0.999  bitwise
+T 1024 qkv 8704x2048     dx 128-bit             base   0.740 /   0.726  this   0.728 ms  x1.007  bitwise
+T 1024 qkv 8704x2048     x 128-bit              base   0.731 /   0.740  this   0.742 ms  x0.992  bitwise
+T 1024 qkv 8704x2048     both 128-bit           base   0.739 /   0.742  this   0.723 ms  x1.024  bitwise
+T 1024 qkv 8704x2048     P1 no dx reads         base   0.739 /   0.764  this   0.566 ms  x1.327  probe
+T 1024 qkv 8704x2048     P2 integer sums        base   0.738 /   0.734  this   0.586 ms  x1.256  probe
+T 1024 out 2048x4096     copy of base           base   0.367 /   0.367  this   0.367 ms  x1.001  bitwise
+T 1024 out 2048x4096     dx 128-bit             base   0.368 /   0.368  this   0.365 ms  x1.008  bitwise
+T 1024 out 2048x4096     x 128-bit              base   0.368 /   0.368  this   0.367 ms  x1.004  bitwise
+T 1024 out 2048x4096     both 128-bit           base   0.367 /   0.367  this   0.364 ms  x1.008  bitwise
+T 1024 out 2048x4096     P1 no dx reads         base   0.367 /   0.366  this   0.282 ms  x1.301  probe
+T 1024 out 2048x4096     P2 integer sums        base   0.368 /   0.367  this   0.291 ms  x1.263  probe
+T 1024 gr down 256x8192  copy of base           base   0.143 /   0.143  this   0.141 ms  x1.014  bitwise
+T 1024 gr down 256x8192  dx 128-bit             base   0.143 /   0.142  this   0.153 ms  x0.929  bitwise
+T 1024 gr down 256x8192  x 128-bit              base   0.142 /   0.142  this   0.150 ms  x0.950  bitwise
+T 1024 gr down 256x8192  both 128-bit           base   0.142 /   0.143  this   0.149 ms  x0.954  bitwise
+T 1024 gr down 256x8192  P1 no dx reads         base   0.142 /   0.142  this   0.133 ms  x1.072  probe
+T 1024 gr down 256x8192  P2 integer sums        base   0.142 /   0.143  this   0.109 ms  x1.310  probe
+T 1024 gr up 8192x256    copy of base           base   0.094 /   0.094  this   0.093 ms  x1.009  bitwise
+T 1024 gr up 8192x256    dx 128-bit             base   0.094 /   0.094  this   0.092 ms  x1.023  bitwise
+T 1024 gr up 8192x256    x 128-bit              base   0.094 /   0.095  this   0.092 ms  x1.024  bitwise
+T 1024 gr up 8192x256    both 128-bit           base   0.094 /   0.094  this   0.092 ms  x1.028  bitwise
+T 1024 gr up 8192x256    P1 no dx reads         base   0.094 /   0.093  this   0.081 ms  x1.148  probe
+T 1024 gr up 8192x256    P2 integer sums        base   0.094 /   0.094  this   0.087 ms  x1.080  probe
