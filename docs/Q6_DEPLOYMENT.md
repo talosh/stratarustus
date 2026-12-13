@@ -59,7 +59,9 @@ There is no persistent state to migrate:
   - auto (paged, then promoted): TTFT 85.2 s, free VRAM 514 / 506 MiB;
   - decode equal within noise (91-96 t/s over ~75 tokens).
 - The host's control scripts (`llama-ctl`, `trainctl`, `llama-guard.sh`) know the profile; their previous versions are kept as `.bak-20261212`. The running trainctl driver picks up the profile at its next restart; until then a training job that needs RC2's VRAM waits in the queue instead of evicting it.
-- Embeddings are not served: the engine's embedding model is not at its default relative path (as in the staging qualification). Enabling it needs `STRATA_EMBED_CONFIG` or the model at `embed-models/` in the serve directory.
+- **Embeddings are served** on 127.0.0.1:8095 (EM6, model `bge-small-en-v1.5`, no key, the API llama-chat already uses): `embed-models/bge-small-en-v1.5-q8_0.gguf` in the serve directory, the engine's default relative path (2026-12-13; the first start lacked it, as did the staging qualification).
+  - 384 dimensions, unit norm; cos 0.9998 against the vectors llama.cpp stored in llama-chat's memory (int8 storage), so existing memories need no re-embedding.
+  - During a 94,019-token prompt plus decode: 196 / 196 embedding requests answered (p50 10.7 ms, max 37 ms; 2.2 ms idle); the LLM's TTFT and decode unchanged; free VRAM at the prefill peak 182 / 166 MiB (the embedder's 32 MiB on card 1), no errors.
 - Rollback: `llama-ctl use qwen4-q6-2x` (the previous upstream profile, untouched).
 
 ## Known limits of this release
