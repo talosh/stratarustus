@@ -1076,11 +1076,14 @@ struct DpScratch {
     int* nst = nullptr;
     size_t cap = 0, tcap = 0;
 };
-static DpScratch g_dp[8];
+// T022: two slots per device (main stream, side stream), selected by wm_dp_scratch_slot: the drafter's split experts run on
+// card 1's side stream while the trunk's next prompt chunk runs on its main stream
+static DpScratch g_dp[8][2];
+static int g_dp_slot = 0;
 static int dp_grow(size_t elems, size_t ntiles) {
     int dev = 0;
     cudaGetDevice(&dev);
-    DpScratch& s = g_dp[dev];
+    DpScratch& s = g_dp[dev][g_dp_slot];
     if (elems > s.cap) {
         cudaFree(s.q1); cudaFree(s.q2); cudaFree(s.d1); cudaFree(s.d2);
         if (cudaMalloc(&s.q1, elems) || cudaMalloc(&s.q2, elems) || cudaMalloc(&s.d1, elems / 8) || cudaMalloc(&s.d2, elems / 8)) return 2;
@@ -1269,7 +1272,7 @@ int wm_moe_gate_up_dp(const void* gate, const void* up, const int* offs, const i
     if (dp_grow((size_t) t * 8 * ff > (size_t) t * dim ? (size_t) t * 8 * ff : (size_t) t * dim, mt)) return 2;
     int dev = 0;
     cudaGetDevice(&dev);
-    DpScratch& d = g_dp[dev];
+    DpScratch& d = g_dp[dev][g_dp_slot];
     moe_tiles_k<<<1, 256, 0, st>>>(offs, nt, d.tiles, d.nt);
     const int n32 = t * dim / 32;
     const int fu = moe_fused2();
@@ -1299,7 +1302,7 @@ int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const flo
     if (dp_grow((size_t) t * 8 * ff > (size_t) t * dim ? (size_t) t * 8 * ff : (size_t) t * dim, mt)) return 2;
     int dev = 0;
     cudaGetDevice(&dev);
-    DpScratch& d = g_dp[dev];
+    DpScratch& d = g_dp[dev][g_dp_slot];
     // the tile list from gate_up (same offs, same nt) is still valid
     const int n32 = t * 8 * ff / 32;
     const int fu = moe_fused2();
@@ -1340,7 +1343,7 @@ int wm_moe_q8_gate_up_dp(const void* ex, size_t blob, const int* offs, const int
     if (dp_grow((size_t) t * 8 * ff > (size_t) t * dim ? (size_t) t * 8 * ff : (size_t) t * dim, mt)) return 2;
     int dev = 0;
     cudaGetDevice(&dev);
-    DpScratch& d = g_dp[dev];
+    DpScratch& d = g_dp[dev][g_dp_slot];
     moe_tiles_k<<<1, 256, 0, st>>>(offs, nt, d.tiles, d.nt);
     const int n32 = t * dim / 32;
     quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(x, n32, d.q1, d.q2, d.d1, d.d2);
@@ -1359,7 +1362,7 @@ int wm_moe_q8_down_dp(const void* ex, size_t blob, const int* offs, const int* p
     if (dp_grow((size_t) t * 8 * ff > (size_t) t * dim ? (size_t) t * 8 * ff : (size_t) t * dim, mt)) return 2;
     int dev = 0;
     cudaGetDevice(&dev);
-    DpScratch& d = g_dp[dev];
+    DpScratch& d = g_dp[dev][g_dp_slot];
     const int n32 = t * 8 * ff / 32;
     quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(a, n32, d.q1, d.q2, d.d1, d.d2);
     const uint8_t* w = (const uint8_t*) ex + 2 * (size_t) ff * (dim / 32) * 34;
@@ -1369,12 +1372,14 @@ int wm_moe_q8_down_dp(const void* ex, size_t blob, const int* offs, const int* p
         moe_dp4a_k<false, 16, true><<<dim3(dim / 128, mt), 256, 0, st>>>(w, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff, blob);
     return (int) cudaGetLastError();
 }
+void wm_dp_scratch_slot(int slot) { g_dp_slot = slot ? 1 : 0; }
 // E097: free the DP4A expert scratch of the current device (re-grown by the next prefill)
 void wm_dp_release() {
     int dev = 0;
     cudaGetDevice(&dev);
-    DpScratch& s = g_dp[dev];
-    cudaFree(s.q1); cudaFree(s.q2); cudaFree(s.d1); cudaFree(s.d2); cudaFree(s.tiles); cudaFree(s.nt);
-    s = DpScratch{};
+    for (DpScratch& s : g_dp[dev]) {
+        cudaFree(s.q1); cudaFree(s.q2); cudaFree(s.d1); cudaFree(s.d2); cudaFree(s.tiles); cudaFree(s.nt); cudaFree(s.stiles); cudaFree(s.nst);
+        s = DpScratch{};
+    }
 }
 }

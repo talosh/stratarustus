@@ -302,7 +302,7 @@ static STREAMS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new())
 static SIDE_STREAMS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 /// E087: launch on the current device's side stream (`true`) or its main stream (`false`). The side stream also
-/// selects the second slot of the per-device kernel scratch (attention scores, GatedResidual prepasses), so work on
+/// selects the second slot of the per-device kernel scratch (attention scores, GatedResidual prepasses, grouped experts), so work on
 /// the two streams can overlap.
 /// cudaProfilerStart (`on`) / cudaProfilerStop, for nsys capture ranges.
 pub fn profiler(on: bool) {
@@ -327,6 +327,7 @@ pub fn set_side(on: bool) {
     unsafe {
         sys::wm_attn_scratch_slot(on as c_int);
         sys::wm_gr_scratch_slot(on as c_int);
+        sys_rel::wm_dp_scratch_slot(on as c_int);
     }
 }
 
@@ -963,7 +964,8 @@ impl Allreduce2 {
 /// whole half. `WM_PF_XPIECES=1` sends it whole.
 /// Slot safety: card c writes slot k % NS only after the peer's uploads of the previous call of the same half (`recvd`,
 /// at least two calls back as the halves alternate, on the peer's serial upload stream) are done; NS = 4 > 2. A half's
-/// receive buffer is rewritten only after the main stream's `used` record of the previous `finish` on it.
+/// receive buffer is rewritten only after the main stream's `used` record of the previous `finish` on it. `finish` writes
+/// x only after both the peer's partial has arrived and this card's own x has left.
 pub struct PipeXchg {
     devs: [i32; 2],
     host: [PinnedHost<f32>; 2],
@@ -975,6 +977,8 @@ pub struct PipeXchg {
     cap: usize,
     calls: usize,
     pieces: usize,
+    /// per half: the last piece of its latest `start`
+    last: [usize; 2],
 }
 const PIPE_NS: usize = 4;
 const PIPE_PIECES: usize = 4;
@@ -1005,6 +1009,7 @@ impl PipeXchg {
             cap,
             calls: 0,
             pieces,
+            last: [0; 2],
         })
     }
     pub fn start(&mut self, h: usize, x0: &DeviceBuffer<f32>, x1: &DeviceBuffer<f32>, n: usize) -> Result<()> {
@@ -1014,6 +1019,7 @@ impl PipeXchg {
         // piece boundaries on 4 Ki elements
         let step = n.div_ceil(self.pieces).next_multiple_of(4096);
         let parts: Vec<(usize, usize)> = (0..self.pieces).map(|i| (i * step, n.min((i + 1) * step))).filter(|(a, b)| a < b).collect();
+        self.last[h] = parts.len().saturating_sub(1);
         let xs = [x0, x1];
         for c in 0..2 {
             set_device(self.devs[c])?;
@@ -1048,6 +1054,9 @@ impl PipeXchg {
         for (c, x) in xs.into_iter().enumerate() {
             set_device(self.devs[c])?;
             self.recvd[c][h].wait()?;
+            // T022: x changes in place, so this card's own copy of it must have left too (the uploads' own stream no
+            // longer implies that); the downloads are serial, the last piece covers all
+            self.sent[c][h][self.last[h]].wait()?;
             axpy(x, &self.recv[c][h], 1.0, n)?;
             self.used[c][h].record()?;
         }
@@ -1106,6 +1115,11 @@ pub fn q8_0_matvec_f32(
             cur_stream(),
         )
     })
+}
+
+/// Bytes of one position's K and V with `nkv` heads, as `AttnDevState` stores them.
+pub fn kv_row_bytes(nkv: usize) -> usize {
+    nkv * (kv_words() + kv_vwords()) * 4
 }
 
 /// Attention layer state on the device: f32 KV cache [cap][nkv][256] each, plus scratch.
@@ -2751,6 +2765,7 @@ mod sys_rel {
     use std::os::raw::{c_int, c_void};
     extern "C" {
         pub fn wm_dp_release();
+        pub fn wm_dp_scratch_slot(slot: c_int);
         pub fn wm_moe_q8_gate_up_dp(ex: *const c_void, blob: usize, offs: *const i32, perm: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_moe_q8_down_dp(ex: *const c_void, blob: usize, offs: *const i32, perm: *const i32, a: *const f32, yp: *mut f32, ff: c_int, dim: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_gdn_seq_release();

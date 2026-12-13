@@ -172,3 +172,45 @@ fn xchg2_two_threads() {
     let bad = got[0].iter().zip(&want).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
     assert_eq!(bad, 0, "{bad} values differ from the host reference");
 }
+
+/// T022: `PipeXchg` with one card's side stream held up (as KV paging or the drafter's split experts do): `finish` adds the
+/// peer's partial into x in place, so it must also wait until this card's own copy of x has left.
+#[test]
+fn pipe_xchg_waits_for_its_own_send() {
+    let _g = TWO_CARDS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some([d0, d1]) = devs() else {
+        return;
+    };
+    let n = 1024 * 2048usize;
+    let mk = |d: i32, f: &dyn Fn(usize) -> f32| -> DeviceBuffer<f32> {
+        set_device(d).unwrap();
+        DeviceBuffer::from_slice(&(0..n).map(f).collect::<Vec<_>>()).unwrap()
+    };
+    let (a, b): (&dyn Fn(usize) -> f32, &dyn Fn(usize) -> f32) = (&|i| (i % 4093) as f32, &|i| (i % 8191) as f32 * 2.0);
+    let want: Vec<f32> = (0..n).map(|i| a(i) + b(i)).collect();
+    let mut x = PipeXchg::new([d0, d1], n).unwrap();
+    let mut bad = vec![];
+    for slow in [0usize, 1] {
+        let d = [d0, d1][slow];
+        set_device(d).unwrap();
+        let (big, host) = (DeviceBuffer::<f32>::new(64 << 20).unwrap(), PinnedHost::<f32>::new(64 << 20).unwrap());
+        for h in 0..2 {
+            let (mut x0, mut x1) = (mk(d0, a), mk(d1, b));
+            set_device(d).unwrap();
+            set_side(true);
+            copy_d2h_async(&host, 0, &big, 64 << 20).unwrap(); // ~40 ms ahead of x on this card's download engine; its uploads run freely
+            set_side(false);
+            x.start(h, &x0, &x1, n).unwrap();
+            x.finish(h, &mut x0, &mut x1, n).unwrap();
+            for (c, v) in [&x0, &x1].into_iter().enumerate() {
+                set_device([d0, d1][c]).unwrap();
+                synchronize().unwrap();
+                let wrong = v.to_vec().unwrap().iter().zip(&want).filter(|(p, q)| p != q).count();
+                if wrong > 0 {
+                    bad.push((slow, h, c, wrong));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "(slow card, half, card, wrong values): {bad:?}");
+}

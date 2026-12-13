@@ -300,3 +300,81 @@ fn ple_rows_bitwise() {
         p0 += t;
     }
 }
+
+/// T022: the grouped experts on a card's main and side streams at the same time (the trunk's next chunk and the drafter's
+/// split experts on card 1) give what each gives alone: their scratch must not be shared.
+#[test]
+fn grouped_experts_on_two_streams() {
+    let Some(dev) = gpu_tests_enabled() else {
+        return;
+    };
+    set_device(dev).unwrap();
+    let mut s = 11u64;
+    let mut rnd = move || {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (s >> 33) as u32
+    };
+    let (ff, dim, k, ne) = (256usize, 2048usize, 8usize, 256usize);
+    // random Q6_K blocks (128 low, 64 high, 16 scales, f16 d)
+    let mut q6 = |blocks: usize| -> DeviceBuffer<u8> {
+        let mut b: Vec<u8> = (0..blocks * 210).map(|_| rnd() as u8).collect();
+        for x in b.chunks_exact_mut(210) {
+            let d = 0x1000u16 + x[208] as u16;
+            x[208..].copy_from_slice(&d.to_le_bytes());
+        }
+        DeviceBuffer::from_slice(&q6k_split8(&b)).unwrap()
+    };
+    let (gate, up, down) = (q6(ne * ff * dim / 256), q6(ne * ff * dim / 256), q6(ne * dim * ff / 256));
+    struct Job {
+        t: usize,
+        x: DeviceBuffer<f32>,
+        w: DeviceBuffer<f32>,
+        offs: DeviceBuffer<i32>,
+        perm: DeviceBuffer<i32>,
+        a: DeviceBuffer<f32>,
+        yp: DeviceBuffer<f32>,
+        y: DeviceBuffer<f32>,
+    }
+    let mut r = 77u64;
+    let mut job = |t: usize| {
+        let mut n = || {
+            r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (r >> 33) as u32
+        };
+        let ids: Vec<i32> = (0..t).flat_map(|_| { let b = n(); (0..8).map(move |i| ((b as usize + i * 37) % 256) as i32) }).collect();
+        let x: Vec<f32> = (0..t * dim).map(|_| n() as f32 / (1u32 << 30) as f32 - 1.0).collect();
+        let (mut offs, mut perm) = (DeviceBuffer::new(257).unwrap(), DeviceBuffer::new(moe_perm_len(t)).unwrap());
+        moe_sort(&DeviceBuffer::from_slice(&ids).unwrap(), t, &mut offs, &mut perm).unwrap();
+        synchronize().unwrap();
+        Job { t, x: DeviceBuffer::from_slice(&x).unwrap(), w: DeviceBuffer::from_slice(&vec![0.125f32; t * 8]).unwrap(), offs, perm, a: DeviceBuffer::new(t * 8 * ff).unwrap(), yp: DeviceBuffer::new(t * 8 * dim).unwrap(), y: DeviceBuffer::new(t * dim).unwrap() }
+    };
+    let run = |j: &mut Job| {
+        moe_gate_up_g(&gate, &up, &j.offs, &j.perm, &j.x, &mut j.a, ff, dim, j.t).unwrap();
+        moe_down_g(&down, &j.offs, &j.perm, &j.w, &j.a, &mut j.yp, &mut j.y, ff, dim, k, j.t).unwrap();
+    };
+    let (mut main, mut side) = (job(1024), job(512));
+    run(&mut main);
+    let want_m = bits(&main.y.to_vec().unwrap());
+    set_side(true);
+    run(&mut side);
+    let want_s = bits(&side.y.to_vec().unwrap());
+    set_side(false);
+    let mut bad = (0, 0);
+    for _ in 0..20 {
+        for _ in 0..4 {
+            run(&mut main);
+            set_side(true);
+            run(&mut side);
+            set_side(false);
+        }
+        set_side(true);
+        synchronize().unwrap();
+        let s = bits(&side.y.to_vec().unwrap());
+        set_side(false);
+        synchronize().unwrap();
+        let m = bits(&main.y.to_vec().unwrap());
+        bad.0 += (m != want_m) as usize;
+        bad.1 += (s != want_s) as usize;
+    }
+    assert_eq!(bad, (0, 0), "rounds of 20 with a wrong (main, side) result");
+}
