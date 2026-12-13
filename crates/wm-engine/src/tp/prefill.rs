@@ -878,6 +878,7 @@ impl<'a> TpEngine<'a> {
                 st.layers
                     .iter()
                     .map(|p| match &p[c].mix {
+                        MixState::Gdn(g) if cu::gdn_win() => if g.log.is_some() { 0 } else { 4 * cu::GdnLog::values(g.nk, g.nv) },
                         MixState::Gdn(g) => (if cu::gdn_live_last() { 3usize } else { 4 }).saturating_sub(g.bank.len()) * 4 * (g.conv.len() + g.s.len()),
                         _ => 0,
                     })

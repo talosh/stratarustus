@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include "cc.cuh"
 
 namespace {
 constexpr int D = 2048, HC = 4, H = HC * D, R = 256, QK = 32, BB = 34;
@@ -394,6 +395,179 @@ __global__ void __launch_bounds__(256) gr_mid_k(const float* __restrict__ pre_p,
     }
 }
 
+// ---- T032 (sm_70+, `WM_GR_FUSE=0` reverts): two launches instead of four for T = 2..4, and a faster down kernel for T = 1.
+// Same expressions in the same order: bitwise. Past 4 rows they run out of registers; the prepass kernels stay.
+// the normalised, quantised slice g of every token into shared memory (gr_norm_k's expressions); writes rstd when `out`
+template <int T>
+__device__ __forceinline__ void norm_slice(const float* h, const float* nw, float eps, int g, int tid, int8_t (*xq)[D], float (*xd)[D / QK], float (*ssw)[8], float* rstd, bool out) {
+    const int warp = tid >> 5, lane = tid & 31, off = g * D + tid * 8;
+    const float4 nw0 = __ldg((const float4*) (nw + off)), nw1 = __ldg((const float4*) (nw + off + 4));
+    float n[T][8];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float4 a = __ldg((const float4*) (h + (size_t) t * H + off)), b = __ldg((const float4*) (h + (size_t) t * H + off + 4));
+        n[t][0] = a.x; n[t][1] = a.y; n[t][2] = a.z; n[t][3] = a.w; n[t][4] = b.x; n[t][5] = b.y; n[t][6] = b.z; n[t][7] = b.w;
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float ss = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) ss += n[t][j] * n[t][j];
+        ss = warp_sum(ss);
+        if (lane == 0) ssw[t][warp] = ss;
+    }
+    __syncthreads();
+    const float w8[8] = {nw0.x, nw0.y, nw0.z, nw0.w, nw1.x, nw1.y, nw1.z, nw1.w};
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float ss = 0.f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) ss += ssw[t][w];
+        const float r = rsqrtf(ss / (float) D + eps);
+        if (out && tid == 0) rstd[t * HC + g] = r;
+        float amax = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { n[t][j] *= r * w8[j]; amax = fmaxf(amax, fabsf(n[t][j])); }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const float d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+        int q[2];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int b0 = __float2int_rn(n[t][4 * k] * id) & 0xff, b1 = __float2int_rn(n[t][4 * k + 1] * id) & 0xff;
+            const int b2 = __float2int_rn(n[t][4 * k + 2] * id) & 0xff, b3 = __float2int_rn(n[t][4 * k + 3] * id) & 0xff;
+            q[k] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+        *(int2*) &xq[t][tid * 8] = make_int2(q[0], q[1]);
+        if ((tid & 3) == 0) xd[t][tid >> 2] = d;
+    }
+}
+// gr_a (planar W_down) with the norm in it and AH weight groups requested ahead
+template <int T, int AH>
+__global__ void __launch_bounds__(256) gr_a2(const float* __restrict__ h, const float* __restrict__ nw, const uint8_t* __restrict__ wd,
+                                             const uint8_t* __restrict__ wi, float* __restrict__ pre_p, float* __restrict__ inj_p, float* __restrict__ rstd, float eps) {
+    constexpr int NB_G = D / QK;
+    __shared__ __align__(16) int8_t xq[T][D];
+    __shared__ float xd[T][NB_G];
+    __shared__ float ssw[T][8];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, rg = blockIdx.x, g = blockIdx.y, sub = lane & 3;
+    const bool is_inj = rg == R / 8;
+    const int row = is_inj ? warp : rg * 8 + warp;
+    const bool active = !is_inj || warp < HC;
+    const uint8_t* wr = wi + (size_t) row * NB_H * BB + (size_t) g * NB_G * BB;
+    const size_t pblk = (size_t) row * NB_H + (size_t) g * NB_G, pn = (size_t) R * NB_H;
+    int w0[8], w1[8];
+    float dw[8];
+    auto req = [&](int i) {
+        const int b = (lane >> 2) + 8 * i;
+        if (!is_inj) load_w8p(wd, pblk + b, pn, sub, w0[i], w1[i], dw[i]);
+        else load_w8(wr + (size_t) b * BB, sub, w0[i], w1[i], dw[i]);
+    };
+    if (active) {
+#pragma unroll
+        for (int i = 0; i < AH; ++i) req(i);
+    }
+    norm_slice<T>(h, nw, eps, g, tid, xq, xd, ssw, rstd, rg == 0);
+    __syncthreads();
+    if (!active) return;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int b = (lane >> 2) + 8 * i;
+        if (AH < 8 && i + AH < 8) req(i + AH);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const int2 xv = *(const int2*) &xq[t][b * QK + 8 * sub];
+            acc[t] += dw[i] * xd[t][b] * (float) __dp4a(w1[i], xv.y, __dp4a(w0[i], xv.x, 0));
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) {
+            if (is_inj) inj_p[(g * T + t) * HC + row] = v;
+            else pre_p[(g * T + t) * R + row] = v;
+        }
+    }
+}
+// M values per lane summed over the warp at once: each step halves the values a lane carries (the lane's bit picks the half it
+// keeps), so M sums cost M - 1 + (5 - log2 M) shuffles instead of 5 M. Every sum is warp_sum's tree (o = 16, 8, 4, 2, 1; only the
+// order inside a single addition differs): bitwise. Lane l ends with value index = its top log2(M) bits.
+template <int M>
+__device__ __forceinline__ float pack_sum(float* v, int lane) {
+    int o = 16;
+#pragma unroll
+    for (int m = M / 2; m > 0; m >>= 1, o >>= 1) {
+        const bool hi = lane & o;
+#pragma unroll
+        for (int i = 0; i < m; ++i) {
+            const float keep = hi ? v[i + m] : v[i], send = hi ? v[i] : v[i + m];
+            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+        }
+    }
+    float r = v[0];
+#pragma unroll
+    for (int q = 16 / M; q > 0; q >>= 1) r += __shfl_xor_sync(0xffffffffu, r, q);
+    return r;
+}
+// gr_b (planar W_up) that quantises its own t (CTA 0 writes inj) and sums its 4 T products packed
+template <int T>
+__global__ void __launch_bounds__(256) gr_b3(const float* __restrict__ h, const float* __restrict__ nw, const float* __restrict__ rstd,
+                                             const float* __restrict__ pre_p, const float* __restrict__ inj_p, float* __restrict__ inj, const uint8_t* __restrict__ wu,
+                                             float* __restrict__ x) {
+    constexpr int TT = T > 4 ? 8 : T > 2 ? 4 : T, M = 4 * TT, SO = 32 / M;   // SO: lanes between the values of s and s + 1
+    __shared__ __align__(16) int8_t tq[T][R];
+    __shared__ float td[T][NB_R];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, col = blockIdx.x * 8 + warp, b = lane >> 2, sub = lane & 3;
+    int w0[HC], w1[HC];
+    float dw[HC];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) load_w8p(wu, (size_t) (s * D + col) * NB_R + b, (size_t) H * NB_R, sub, w0[s], w1[s], dw[s]);
+    if (inj_p != nullptr && blockIdx.x == 0 && tid < T * HC) {
+        const float v = inj_p[tid] + inj_p[T * HC + tid] + inj_p[2 * T * HC + tid] + inj_p[3 * T * HC + tid];
+        inj[tid] = 2.f * sigmoidf_(v / (float) HC);
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float* p = pre_p + t * R + tid;
+        const float a = (__ldg(p) + __ldg(p + T * R) + __ldg(p + 2 * T * R) + __ldg(p + 3 * T * R)) / (float) HC, v = a * sigmoidf_(a);
+        const float amax = warp_max(fabsf(v)), d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+        tq[t][tid] = (int8_t) __float2int_rn(v * id);
+        if (lane == 0) td[t][warp] = d;
+    }
+    __syncthreads();
+    float v[M];
+#pragma unroll
+    for (int t = 0; t < TT; ++t)
+#pragma unroll
+        for (int s = 0; s < HC; ++s) {
+            if (t >= T) { v[t * HC + s] = 0.f; continue; }
+            const int2 xv = *(const int2*) &tq[t][b * QK + 8 * sub];
+            v[t * HC + s] = dw[s] * td[t][b] * (float) __dp4a(w1[s], xv.y, __dp4a(w0[s], xv.x, 0));
+        }
+    const float sg = sigmoidf_(pack_sum<M>(v, lane));
+    float sv[HC];
+    sv[0] = sg;
+#pragma unroll
+    for (int s = 1; s < HC; ++s) sv[s] = __shfl_xor_sync(0xffffffffu, sg, s * SO);
+    const int t = lane / (4 * SO);
+    if (lane % (4 * SO) || t >= T) return;
+    float acc = 0.f;
+#pragma unroll
+    for (int s = 0; s < HC; ++s) {
+        const int row = s * D + col;
+        const float n = __ldg(h + (size_t) t * H + row) * __ldg(rstd + t * HC + s) * __ldg(nw + row);
+        acc += sv[s] * n;
+    }
+    x[(size_t) t * D + col] = acc / (float) HC;
+}
+
+bool gr_fuse() {
+    static const bool on = wm_turing("WM_GR_FUSE");
+    return on;
+}
 bool gr_f32() {
     static int on = -1;
     if (on < 0) {
@@ -497,6 +671,12 @@ extern "C" int wm_hc_gr_a(const float* h, const float* norm_w, const void* w_dow
 #undef GRAF
         return (int) cudaGetLastError();
     }
+    if (gr_fuse() && planes && t <= 4) {
+#define GRA2(TT) case TT: gr_a2<TT, 4><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
+        switch (t) { GRA2(1) GRA2(2) GRA2(3) GRA2(4) }
+#undef GRA2
+        return (int) cudaGetLastError();
+    }
     if (gr_pre_on(t)) {
         GrPre* g = gr_pre_scratch();
 #define GRA(TT)                                                                                                                       \
@@ -576,6 +756,12 @@ extern "C" int wm_hc_gr_b(const float* h, const float* norm_w, const float* rstd
             default: return 1;
         }
 #undef GRBF
+        return (int) cudaGetLastError();
+    }
+    if (gr_fuse() && planes && t >= 2 && t <= 4) {
+#define GRB3(TT) case TT: gr_b3<TT><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
+        switch (t) { GRB3(2) GRB3(3) GRB3(4) }
+#undef GRB3
         return (int) cudaGetLastError();
     }
     if (gr_pre_on(t)) {

@@ -394,3 +394,177 @@ extern "C" void wm_gdn_seq_release() {
     cudaFree(sc.c); cudaFree(sc.qk); cudaFree(sc.oraw);
     sc = SeqScratch{};
 }
+
+namespace {
+// ---- T038: the recurrent core of a verify window of T = 1..8 rows in two launches (conv, recurrence) instead of 2 T. Every
+// thread holds its v column of the state (128 values) in registers and applies the rows in gdn_rule_k's order: bitwise. The new
+// state goes to the live buffers; the old one and each row's k, delta and decay go to the log, from which gdn_replay_k rebuilds
+// the state after a partly accepted window (the same operations on the same values: bitwise too).
+// Per-layer log of the pending window: hist [3 + T][C]: the conv inputs (old state, then the rows); k [T][NK][128]; d [T][NV][128];
+// dc [T][NV]; S0: the state before the window.
+struct WinLog { float *hist, *k, *d, *dc, *S0; };
+// conv over the window's rows, its new state in place, hist for the replay
+template <int T>
+__global__ void __launch_bounds__(256) gdn_wconv_k(const float* __restrict__ raw, int ld, const float* __restrict__ w, float* __restrict__ st, float* __restrict__ c,
+                                                   float* __restrict__ hist, int C) {
+    const int ch = blockIdx.x * 256 + threadIdx.x;
+    const float4 wv = __ldg((const float4*) (w + 4 * ch));
+    float r[3 + T];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) r[i] = st[i * C + ch];
+#pragma unroll
+    for (int i = 0; i < T; ++i) r[3 + i] = __ldg(raw + (size_t) i * ld + ch);
+#pragma unroll
+    for (int i = 0; i < T; ++i) {
+        const float v = wv.x * r[i] + wv.y * r[i + 1] + wv.z * r[i + 2] + wv.w * r[i + 3];
+        c[(size_t) i * C + ch] = v * sigm(v);
+    }
+#pragma unroll
+    for (int i = 0; i < 3; ++i) st[i * C + ch] = r[T + i];
+    if (T > 1)
+#pragma unroll
+        for (int i = 0; i < 3 + T; ++i) hist[(size_t) i * C + ch] = r[i];
+}
+struct Tri { float4 k, q, n; };
+// One CTA per V head; thread = v column, its state column in registers. PF: shared-memory operands fetched PF groups of four ahead.
+template <int T, int PF>
+__global__ void __launch_bounds__(128) gdn_win_k(const float* __restrict__ c, int ld, const float* __restrict__ z, const float* __restrict__ bv,
+                                                 const float* __restrict__ av, const float* __restrict__ A, const float* __restrict__ dt_bias, const float* __restrict__ norm,
+                                                 float* __restrict__ S, float* __restrict__ o, int ldo, float eps, int NK, int NV, WinLog lg) {
+    __shared__ __align__(16) float q[T][DK], k[T][DK];
+    __shared__ float dec[T], bet[T], sh[2][T][4];
+    const int t = threadIdx.x, lane = t & 31, wp = t >> 5, j = blockIdx.x, kh = j % NK, C = DK * 2 * NK + DV * NV;
+    float* Sj = S + (size_t) j * DK * DV + t;
+    float s[DK], qv[T], kv[T], vv[T];
+#pragma unroll
+    for (int kk = 0; kk < DK; ++kk) s[kk] = Sj[kk * DV];
+#pragma unroll
+    for (int i = 0; i < T; ++i) {
+        const float* cr = c + (size_t) i * C;
+        qv[i] = __ldg(cr + kh * DK + t), kv[i] = __ldg(cr + NK * DK + kh * DK + t), vv[i] = __ldg(cr + 2 * NK * DK + j * DV + t);
+    }
+    if (t < T) {
+        const float a = av[(size_t) t * ld + j] + dt_bias[j];
+        const float g = A[j] * (a > 20.f ? a : log1pf(__expf(a)));
+        const float dy = __expf(g);
+        dec[t] = dy;
+        bet[t] = sigm(bv[(size_t) t * ld + j]);
+        if (T > 1) lg.dc[t * NV + j] = dy;
+    }
+    auto wsum = [&](float v) {
+#pragma unroll
+        for (int x = 16; x > 0; x >>= 1) v += __shfl_xor_sync(0xffffffffu, v, x);
+        return v;
+    };
+#pragma unroll
+    for (int i = 0; i < T; ++i) {
+        const float a = wsum(qv[i] * qv[i]), b = wsum(kv[i] * kv[i]);
+        if (lane == 0) sh[0][i][wp] = a, sh[1][i][wp] = b;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < T; ++i) {
+        q[i][t] = qv[i] * rsqrtf(sh[0][i][0] + sh[0][i][1] + sh[0][i][2] + sh[0][i][3] + 1e-6f) * rsqrtf((float) DK);
+        const float kn = kv[i] * rsqrtf(sh[1][i][0] + sh[1][i][1] + sh[1][i][2] + sh[1][i][3] + 1e-6f);
+        k[i][t] = kn;
+        if (T > 1 && j < NK) lg.k[((size_t) i * NK + kh) * DK + t] = kn;
+    }
+    __syncthreads();
+    if (T > 1) {
+        float* S0 = lg.S0 + (size_t) j * DK * DV + t;
+#pragma unroll
+        for (int kk = 0; kk < DK; ++kk) S0[kk * DV] = s[kk];
+    }
+    float skv = 0.f, out[T];
+#pragma unroll
+    for (int kk = 0; kk < DK; kk += 8) {
+        const float4 n = *(const float4*) &k[0][kk], m = *(const float4*) &k[0][kk + 4];
+        skv = fmaf(s[kk], n.x, skv); skv = fmaf(s[kk + 1], n.y, skv); skv = fmaf(s[kk + 2], n.z, skv); skv = fmaf(s[kk + 3], n.w, skv);
+        skv = fmaf(s[kk + 4], m.x, skv); skv = fmaf(s[kk + 5], m.y, skv); skv = fmaf(s[kk + 6], m.z, skv); skv = fmaf(s[kk + 7], m.w, skv);
+    }
+#pragma unroll 1   // unrolled, 3 to 6 rows spill registers
+    for (int i = 0; i < T; ++i) {
+        const float decay = dec[i], delta = (vv[i] - decay * skv) * bet[i];
+        if (T > 1) lg.d[((size_t) i * NV + j) * DV + t] = delta;
+        float ov = 0.f;
+        skv = 0.f;
+        const int nx = i + 1 < T ? i + 1 : i;   // the last row's s . k is not used
+        auto get = [&](int g) { Tri r; r.k = *(const float4*) &k[i][4 * g], r.q = *(const float4*) &q[i][4 * g], r.n = *(const float4*) &k[nx][4 * g]; return r; };
+        Tri b[PF + 1];
+#pragma unroll
+        for (int g = 0; g < PF; ++g) b[g] = get(g);
+#pragma unroll
+        for (int g = 0; g < DK / 4; ++g) {
+            if (g + PF < DK / 4) b[PF] = get(g + PF);
+            const float kq[4] = {b[0].k.x, b[0].k.y, b[0].k.z, b[0].k.w}, qq[4] = {b[0].q.x, b[0].q.y, b[0].q.z, b[0].q.w}, nq[4] = {b[0].n.x, b[0].n.y, b[0].n.z, b[0].n.w};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float v = fmaf(s[4 * g + e], decay, kq[e] * delta);
+                s[4 * g + e] = v;
+                ov = fmaf(v, qq[e], ov);
+                if (T > 1) skv = fmaf(v, nq[e], skv);
+            }
+#pragma unroll
+            for (int p = 0; p < PF; ++p) b[p] = b[p + 1];
+        }
+        out[i] = ov;
+    }
+#pragma unroll
+    for (int kk = 0; kk < DK; ++kk) Sj[kk * DV] = s[kk];
+#pragma unroll
+    for (int i = 0; i < T; ++i) { const float v = wsum(out[i] * out[i]); if (lane == 0) sh[0][i][wp] = v; }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < T; ++i) {
+        const float ms = (sh[0][i][0] + sh[0][i][1] + sh[0][i][2] + sh[0][i][3]) / (float) DV;
+        o[(size_t) i * ldo + j * DV + t] = out[i] * rsqrtf(ms + eps) * norm[t] * sigm(z[(size_t) i * ld + j * DV + t]);
+    }
+}
+// the state after the first `keep` rows of the logged window
+template <int KP>
+__global__ void __launch_bounds__(128) gdn_replay_k(float* __restrict__ S, float* __restrict__ cst, int NK, int NV, WinLog lg) {
+    __shared__ float k[KP][DK];
+    const int j = blockIdx.x, kh = j % NK, t = threadIdx.x, C = DK * 2 * NK + DV * NV;
+    const float* S0 = lg.S0 + (size_t) j * DK * DV + t;
+    float s[DK], d[KP], dc[KP];
+#pragma unroll
+    for (int kk = 0; kk < DK; ++kk) s[kk] = __ldg(S0 + kk * DV);
+#pragma unroll
+    for (int i = 0; i < KP; ++i) d[i] = __ldg(lg.d + ((size_t) i * NV + j) * DV + t), dc[i] = __ldg(lg.dc + i * NV + j), k[i][t] = __ldg(lg.k + ((size_t) i * NK + kh) * DK + t);
+    for (int ch = j * 128 + t; ch < C; ch += NV * 128)
+#pragma unroll
+        for (int i = 0; i < 3; ++i) cst[i * C + ch] = __ldg(lg.hist + (size_t) (KP + i) * C + ch);
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < KP; ++i)
+#pragma unroll
+        for (int kk = 0; kk < DK; ++kk) s[kk] = fmaf(s[kk], dc[i], k[i][kk] * d[i]);
+#pragma unroll
+    for (int kk = 0; kk < DK; ++kk) S[(size_t) j * DK * DV + kk * DV + t] = s[kk];
+}
+}  // namespace
+
+// The window's rows at stride ld in the packed projection (raw at 0, z / b / a at their offsets), o at stride ldo; c [t][C] scratch.
+extern "C" int wm_gdn_window(const float* p, int ld, int zo, int bo, int ao, const float* conv_w, float* conv, float* c, const float* A, const float* dt_bias, const float* norm,
+                             float* S, float* o, int ldo, float eps, int nk, int nv, int t, float* hist, float* lk, float* ld_, float* ldc, float* S0, void* stream) {
+    cudaStream_t s = (cudaStream_t) stream;
+    const int C = DK * 2 * nk + DV * nv;
+    if (nv % nk || C % 256 || (t > 1 && !S0)) return 1;
+    const WinLog lg{hist, lk, ld_, ldc, S0};
+#define GW(T) case T:                                                                                                                       \
+        gdn_wconv_k<T><<<C / 256, 256, 0, s>>>(p, ld, conv_w, conv, c, hist, C);                                                              \
+        gdn_win_k<T, 1><<<nv, 128, 0, s>>>(c, ld, p + zo, p + bo, p + ao, A, dt_bias, norm, S, o, ldo, eps, nk, nv, lg);                       \
+        break;
+    switch (t) { GW(1) GW(2) GW(3) GW(4) GW(5) GW(6) GW(7) GW(8) default: return 1; }
+#undef GW
+    return (int) cudaGetLastError();
+}
+// Live state <- the state after the first `keep` rows of the logged window.
+extern "C" int wm_gdn_replay(float* S, float* conv, int nk, int nv, int keep, float* hist, float* lk, float* ld_, float* ldc, float* S0, void* stream) {
+    cudaStream_t s = (cudaStream_t) stream;
+    const WinLog lg{hist, lk, ld_, ldc, S0};
+#define GR(K) case K: gdn_replay_k<K><<<nv, 128, 0, s>>>(S, conv, nk, nv, lg); break;
+    switch (keep) { GR(1) GR(2) GR(3) GR(4) GR(5) GR(6) GR(7) default: return 1; }
+#undef GR
+    return (int) cudaGetLastError();
+}

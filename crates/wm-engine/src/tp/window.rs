@@ -149,7 +149,12 @@ impl<'a> TpEngine<'a> {
         for pair in st.layers.iter_mut() {
             for (c, ls) in pair.iter_mut().enumerate() {
                 if let MixState::Gdn(g) = &mut ls.mix {
-                    if g.bank.len() < nb {
+                    if cu::gdn_win() {
+                        if t >= 2 && g.log.is_none() {
+                            cu::set_device(self.devs[c]).map_err(e)?;
+                            g.ensure_log().map_err(e)?;
+                        }
+                    } else if g.bank.len() < nb {
                         cu::set_device(self.devs[c]).map_err(e)?;
                         g.ensure_banks(nb).map_err(e)?;
                     }
@@ -274,8 +279,8 @@ impl<'a> TpEngine<'a> {
         let w = st.win.as_mut().ok_or("no window")?;
         let (pos0, ple0, t) = w.pending.take().ok_or("no pending window")?;
         assert!((1..=t).contains(&keep));
-        if keep == t && t >= 2 && cu::gdn_live_last() {
-            // V12: every row kept: the last row already wrote the live state
+        if keep == t && (cu::gdn_win() || t >= 2 && cu::gdn_live_last()) {
+            // V12 / T038: every row kept: the last row already wrote the live state
         } else if self.win_graphed(st) {
             // T004: copy bank keep - 1 into the fixed live buffers (one captured graph per keep): every captured
             // graph, the single-token ones included, keeps valid pointers
@@ -286,6 +291,8 @@ impl<'a> TpEngine<'a> {
             };
             self.launch_two_card(st, &g)?;
             st.win.as_mut().unwrap().commits.push((keep, g));
+        } else if cu::gdn_win() {
+            self.commit_copies(st, keep - 1)?;
         } else {
             for pair in st.layers.iter_mut() {
                 for ls in pair.iter_mut() {
@@ -370,13 +377,13 @@ impl<'a> TpEngine<'a> {
         Ok(())
     }
 
-    /// Bank `i` -> live state on every GDN layer and both cards (device copies).
+    /// The state after row `i` -> live state on every GDN layer and both cards (bank copies, or T038's replay).
     fn commit_copies(&self, st: &mut TpState, i: usize) -> R<()> {
         for pair in st.layers.iter_mut() {
             for (c, ls) in pair.iter_mut().enumerate() {
                 if let MixState::Gdn(g) = &mut ls.mix {
                     cu::set_device(self.devs[c]).map_err(e)?;
-                    g.commit_bank_copy(i).map_err(e)?;
+                    if cu::gdn_win() { g.replay(i + 1) } else { g.commit_bank_copy(i) }.map_err(e)?;
                 }
             }
         }
@@ -536,6 +543,10 @@ impl<'a> TpEngine<'a> {
                 proj.mvx_t(&sc.x, &mut sc.qx, &mut sc.big, t)?;
                 let [r0, r1, r2, r3] = *rows;
                 let ok = out.k();
+                if cu::gdn_win() {
+                    cu::gdn_window(w, gs, &sc.big, pr, r0, r0 + r1, r0 + r1 + r2, &mut sc.core, ok, t, EPS).map_err(e)?;
+                    return out.mvx_t(&sc.core, &mut sc.qx, &mut sc.o, t);
+                }
                 for j in 0..t {
                     let b = j * pr;
                     let (raw, z) = (sc.big.slice(b, r0), sc.big.slice(b + r0, r1));

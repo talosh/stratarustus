@@ -797,7 +797,11 @@ impl<'a> TpEngine<'a> {
                 let [r0, r1, r2, r3] = *rows;
                 let (raw, z) = (sc.big.slice(0, r0), sc.big.slice(r0, r1));
                 let (bt, al) = (sc.big.slice(r0 + r1, r2), sc.big.slice(r0 + r1 + r2, r3));
-                cu::gdn_step(w, gs, &raw, &z, &bt, &al, &mut sc.core, EPS).map_err(e)?;
+                if cu::gdn_win() {
+                    cu::gdn_window(w, gs, &sc.big, proj.rows(), r0, r0 + r1, r0 + r1 + r2, &mut sc.core, out.k(), 1, EPS).map_err(e)?;
+                } else {
+                    cu::gdn_step(w, gs, &raw, &z, &bt, &al, &mut sc.core, EPS).map_err(e)?;
+                }
                 outp(out, &sc.core, &mut sc.qx, &mut sc.o)
             }
             (Mixer::AttnPacked { proj, rows, q_norm, k_norm, out }, MixState::Attn(ast)) => {

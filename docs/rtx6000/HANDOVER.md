@@ -35,6 +35,8 @@ Bitwise unless the row says otherwise: output ids do not depend on them. "Force"
 | `WM_PF_AHEAD=0` | on, all | - | T020: prompt staging by a worker, one chunk ahead |
 | `WM_MTP_GRAPH=1` | **off** | `=1` | T005: graphed drafter passes; no gain measured |
 | `WM_KV_STORAGE=paged` | auto | `=resident` | T023, all: past 64K, resident if the whole KV fits and leaves `WM_KV_RESERVE` MiB (4096) free per card |
+| `WM_GR_FUSE=0` | on, sm_70+ | `=1` | T032: GatedResidual of 1–4 rows in two launches |
+| `WM_GDN_WIN=0` | on, sm_70+ | `=1` | T038: the recurrent core of a window in one pass, rollback by replay |
 | `WM_SHORT_ROWS=0` | 40, all | `=N` | T028: prompt pieces up to N tokens through decode's windows (not bitwise: decode's rounding) |
 | `WM_TAIL_WIN=0` | on, all | - | T028c: the prompt's last tokens and the first answer token in one window |
 | `WM_CK_PIN=0` | on, all | - | T028b: checkpoints in reused pinned memory |

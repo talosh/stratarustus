@@ -1780,6 +1780,32 @@ pub struct GdnDevState {
     pub nv: usize,
     /// E057: per-row (conv, S) banks for verify windows, allocated on first use.
     pub bank: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
+    /// T038: the pending window's log instead of banks.
+    pub log: Option<GdnLog>,
+}
+/// T038: what a partly accepted window is replayed from: the state before it and, per row, the conv inputs (`hist`, after
+/// the old conv state), k, delta and decay; `c`: scratch for the rows' conv outputs.
+pub struct GdnLog {
+    c: DeviceBuffer<f32>,
+    hist: DeviceBuffer<f32>,
+    k: DeviceBuffer<f32>,
+    d: DeviceBuffer<f32>,
+    dc: DeviceBuffer<f32>,
+    s0: DeviceBuffer<f32>,
+}
+impl GdnLog {
+    const ROWS: usize = 8;
+    /// f32 values of the log of a layer with `nk` K and `nv` V heads.
+    pub fn values(nk: usize, nv: usize) -> usize {
+        let (c, t) = (128 * (2 * nk + nv), Self::ROWS);
+        (2 * t + 3) * c + t * (nk * 128 + nv * 128 + nv) + nv * 128 * 128
+    }
+}
+/// T038: verify windows run the recurrent core in one pass (`WM_GDN_WIN=0`: row by row through banks). On from sm_70, not
+/// measured on the P5000.
+pub fn gdn_win() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| turing("WM_GDN_WIN"))
 }
 impl GdnDevState {
     /// The whole layer: 16 K heads, 32 V heads.
@@ -1797,6 +1823,33 @@ impl GdnDevState {
             nk,
             nv,
             bank: vec![],
+            log: None,
+        })
+    }
+    /// T038: make sure the window log exists.
+    pub fn ensure_log(&mut self) -> Result<()> {
+        if self.log.is_none() {
+            let _m = mem::scope(mem::Tag::GdnBank);
+            let (c, t) = (128 * (2 * self.nk + self.nv), GdnLog::ROWS);
+            self.log = Some(GdnLog {
+                c: DeviceBuffer::new(t * c)?,
+                hist: DeviceBuffer::new((t + 3) * c)?,
+                k: DeviceBuffer::new(t * self.nk * 128)?,
+                d: DeviceBuffer::new(t * self.nv * 128)?,
+                dc: DeviceBuffer::new(t * self.nv)?,
+                s0: DeviceBuffer::new(self.s.len())?,
+            });
+        }
+        Ok(())
+    }
+    /// T038: the live state becomes the one after the first `keep` rows of the logged window.
+    pub fn replay(&mut self, keep: usize) -> Result<()> {
+        let l = self.log.as_mut().expect("no window log");
+        ck(unsafe {
+            sys_gseq::wm_gdn_replay(
+                self.s.as_mut_ptr(), self.conv.as_mut_ptr(), self.nk as c_int, self.nv as c_int, keep as c_int, l.hist.as_mut_ptr(), l.k.as_mut_ptr(), l.d.as_mut_ptr(), l.dc.as_mut_ptr(),
+                l.s0.as_mut_ptr(), cur_stream(),
+            )
         })
     }
     /// Make sure `n` (conv, S) banks exist (E057).
@@ -2744,7 +2797,33 @@ mod sys_gseq {
             raw: *const f32, z: *const f32, b: *const f32, a: *const f32, ld: c_int, conv_w: *const f32, conv_state: *mut f32, aa: *const f32, dt_bias: *const f32,
             norm: *const f32, s: *mut f32, o: *mut f32, ldo: c_int, eps: f32, nk: c_int, nv: c_int, t: c_int, stream: *mut c_void,
         ) -> c_int;
+        pub fn wm_gdn_window(
+            p: *const f32, ld: c_int, zo: c_int, bo: c_int, ao: c_int, conv_w: *const f32, conv: *mut f32, c: *mut f32, a: *const f32, dt_bias: *const f32, norm: *const f32, s: *mut f32, o: *mut f32,
+            ldo: c_int, eps: f32, nk: c_int, nv: c_int, t: c_int, hist: *mut f32, lk: *mut f32, lgd: *mut f32, ldc: *mut f32, s0: *mut f32, stream: *mut c_void,
+        ) -> c_int;
+        pub fn wm_gdn_replay(
+            s: *mut f32, conv: *mut f32, nk: c_int, nv: c_int, keep: c_int, hist: *mut f32, lk: *mut f32, lgd: *mut f32, ldc: *mut f32, s0: *mut f32, stream: *mut c_void,
+        ) -> c_int;
     }
+}
+/// T038: the recurrent core over a verify window's `t` rows (packed projection as in `gdn_seq`); the live state becomes the one
+/// after row t - 1 and the log (t >= 2, `ensure_log`) can take it back to any earlier row. Bitwise equal to t `gdn_step` calls.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_window(w: &GdnWeights, st: &mut GdnDevState, proj: &DeviceBuffer<f32>, ld: usize, z_off: usize, b_off: usize, a_off: usize, o: &mut DeviceBuffer<f32>, ldo: usize, t: usize, eps: f32) -> Result<()> {
+    let (nk, nv) = (st.nk, st.nv);
+    assert!((1..=GdnLog::ROWS).contains(&t) && proj.len() >= (t - 1) * ld + a_off + nv && o.len() >= (t - 1) * ldo + nv * 128 && w.conv_w.len() >= 4 * 128 * (2 * nk + nv));
+    let null = std::ptr::null_mut();
+    let (c, lg) = match (t, st.log.as_mut()) {
+        (1, _) => (st.c.as_mut_ptr(), [null; 5]),
+        (_, Some(l)) => (l.c.as_mut_ptr(), [l.hist.as_mut_ptr(), l.k.as_mut_ptr(), l.d.as_mut_ptr(), l.dc.as_mut_ptr(), l.s0.as_mut_ptr()]),
+        _ => panic!("gdn_window: no log"),
+    };
+    ck(unsafe {
+        sys_gseq::wm_gdn_window(
+            proj.as_ptr(), ld as c_int, z_off as c_int, b_off as c_int, a_off as c_int, w.conv_w.as_ptr(), st.conv.as_mut_ptr(), c, w.a.as_ptr(), w.dt_bias.as_ptr(), w.norm.as_ptr(), st.s.as_mut_ptr(),
+            o.as_mut_ptr(), ldo as c_int, eps, nk as c_int, nv as c_int, t as c_int, lg[0], lg[1], lg[2], lg[3], lg[4], cur_stream(),
+        )
+    })
 }
 /// E094: GDN over t consecutive rows of a packed projection `proj` [t][ld] (raw at 0, z at `z_off`, b at `b_off`,
 /// a at `a_off`) into o [t][ldo]; bitwise equal to t `gdn_step` calls.
