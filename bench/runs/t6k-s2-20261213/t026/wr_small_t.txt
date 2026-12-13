@@ -1,0 +1,80 @@
+T   16 proj 4608x2048    4,8,256 x1             base   0.049 /   0.049  this   0.085 ms  x0.578  bitwise
+T   16 proj 4608x2048    4,8,128 x2             base   0.049 /   0.049  this   0.052 ms  x0.953  bitwise
+T   16 qkv 8704x2048     4,8,256 x1             base   0.068 /   0.067  this   0.091 ms  x0.736  bitwise
+T   16 qkv 8704x2048     4,8,128 x2             base   0.066 /   0.066  this   0.060 ms  x1.091  bitwise
+T   16 out 2048x4096     4,8,256 x1             base   0.087 /   0.087  this   0.152 ms  x0.572  bitwise
+T   16 out 2048x4096     4,8,128 x2             base   0.087 /   0.087  this   0.090 ms  x0.961  bitwise
+T   16 2304x2048         4,8,256 x1             base   0.048 /   0.048  this   0.078 ms  x0.620  bitwise
+T   16 2304x2048         4,8,128 x2             base   0.049 /   0.048  this   0.047 ms  x1.030  bitwise
+T   64 proj 4608x2048    4,8,256 x1             base   0.053 /   0.053  this   0.087 ms  x0.606  bitwise
+T   64 proj 4608x2048    4,8,128 x2             base   0.053 /   0.053  this   0.055 ms  x0.961  bitwise
+T   64 qkv 8704x2048     4,8,256 x1             base   0.072 /   0.072  this   0.094 ms  x0.766  bitwise
+T   64 qkv 8704x2048     4,8,128 x2             base   0.073 /   0.072  this   0.069 ms  x1.049  bitwise
+T   64 out 2048x4096     4,8,256 x1             base   0.095 /   0.094  this   0.157 ms  x0.602  bitwise
+T   64 out 2048x4096     4,8,128 x2             base   0.094 /   0.094  this   0.097 ms  x0.969  bitwise
+T   64 2304x2048         4,8,256 x1             base   0.051 /   0.051  this   0.082 ms  x0.618  bitwise
+T   64 2304x2048         4,8,128 x2             base   0.050 /   0.051  this   0.051 ms  x0.989  bitwise
+T  100 proj 4608x2048    4,8,256 x1             base   0.068 /   0.069  this   0.086 ms  x0.801  bitwise
+T  100 proj 4608x2048    4,8,128 x2             base   0.069 /   0.068  this   0.062 ms  x1.100  bitwise
+T  100 qkv 8704x2048     4,8,256 x1             base   0.124 /   0.125  this   0.105 ms  x1.182  bitwise
+T  100 qkv 8704x2048     4,8,128 x2             base   0.125 /   0.124  this   0.101 ms  x1.231  bitwise
+T  100 out 2048x4096     4,8,256 x1             base   0.094 /   0.094  this   0.155 ms  x0.605  bitwise
+T  100 out 2048x4096     4,8,128 x2             base   0.094 /   0.094  this   0.096 ms  x0.983  bitwise
+T  100 2304x2048         4,8,256 x1             base   0.051 /   0.051  this   0.082 ms  x0.622  bitwise
+T  100 2304x2048         4,8,128 x2             base   0.051 /   0.051  this   0.051 ms  x0.992  bitwise
+T  128 proj 4608x2048    4,8,256 x1             base   0.070 /   0.070  this   0.087 ms  x0.801  bitwise
+T  128 proj 4608x2048    4,8,128 x2             base   0.070 /   0.070  this   0.063 ms  x1.103  bitwise
+T  128 qkv 8704x2048     4,8,256 x1             base   0.127 /   0.126  this   0.107 ms  x1.176  bitwise
+T  128 qkv 8704x2048     4,8,128 x2             base   0.125 /   0.126  this   0.103 ms  x1.220  bitwise
+T  128 out 2048x4096     4,8,256 x1             base   0.096 /   0.095  this   0.156 ms  x0.613  bitwise
+T  128 out 2048x4096     4,8,128 x2             base   0.095 /   0.096  this   0.098 ms  x0.975  bitwise
+T  128 2304x2048         4,8,256 x1             base   0.052 /   0.052  this   0.083 ms  x0.624  bitwise
+T  128 2304x2048         4,8,128 x2             base   0.052 /   0.051  this   0.052 ms  x0.988  bitwise
+T  192 proj 4608x2048    4,8,256 x1             base   0.107 /   0.106  this   0.101 ms  x1.055  bitwise
+T  192 proj 4608x2048    4,8,128 x2             base   0.107 /   0.107  this   0.089 ms  x1.195  bitwise
+T  192 qkv 8704x2048     4,8,256 x1             base   0.184 /   0.183  this   0.191 ms  x0.963  bitwise
+T  192 qkv 8704x2048     4,8,128 x2             base   0.184 /   0.184  this   0.155 ms  x1.186  bitwise
+T  192 out 2048x4096     4,8,256 x1             base   0.127 /   0.127  this   0.158 ms  x0.806  bitwise
+T  192 out 2048x4096     4,8,128 x2             base   0.127 /   0.127  this   0.116 ms  x1.095  bitwise
+T  192 2304x2048         4,8,256 x1             base   0.069 /   0.070  this   0.084 ms  x0.825  bitwise
+T  192 2304x2048         4,8,128 x2             base   0.069 /   0.069  this   0.063 ms  x1.084  bitwise
+T  256 proj 4608x2048    4,8,256 x1             base   0.126 /   0.125  this   0.102 ms  x1.229  bitwise
+T  256 proj 4608x2048    4,8,128 x2             base   0.126 /   0.125  this   0.103 ms  x1.223  bitwise
+T  256 qkv 8704x2048     4,8,256 x1             base   0.239 /   0.238  this   0.195 ms  x1.225  bitwise
+T  256 qkv 8704x2048     4,8,128 x2             base   0.239 /   0.239  this   0.194 ms  x1.234  bitwise
+T  256 out 2048x4096     4,8,256 x1             base   0.128 /   0.127  this   0.157 ms  x0.811  bitwise
+T  256 out 2048x4096     4,8,128 x2             base   0.127 /   0.127  this   0.116 ms  x1.098  bitwise
+T  256 2304x2048         4,8,256 x1             base   0.070 /   0.070  this   0.084 ms  x0.826  bitwise
+T  256 2304x2048         4,8,128 x2             base   0.070 /   0.069  this   0.065 ms  x1.069  bitwise
+T  384 proj 4608x2048    4,8,256 x1             base   0.184 /   0.184  this   0.189 ms  x0.975  bitwise
+T  384 proj 4608x2048    4,8,128 x2             base   0.184 /   0.184  this   0.155 ms  x1.186  bitwise
+T  384 qkv 8704x2048     4,8,256 x1             base   0.352 /   0.350  this   0.283 ms  x1.242  bitwise
+T  384 qkv 8704x2048     4,8,128 x2             base   0.351 /   0.351  this   0.284 ms  x1.237  bitwise
+T  384 out 2048x4096     4,8,256 x1             base   0.203 /   0.203  this   0.188 ms  x1.078  bitwise
+T  384 out 2048x4096     4,8,128 x2             base   0.203 /   0.202  this   0.168 ms  x1.208  bitwise
+T  384 2304x2048         4,8,256 x1             base   0.106 /   0.106  this   0.102 ms  x1.045  bitwise
+T  384 2304x2048         4,8,128 x2             base   0.106 /   0.106  this   0.088 ms  x1.202  bitwise
+T  512 proj 4608x2048    4,8,256 x1             base   0.242 /   0.240  this   0.195 ms  x1.239  bitwise
+T  512 proj 4608x2048    4,8,128 x2             base   0.242 /   0.241  this   0.196 ms  x1.228  bitwise
+T  512 qkv 8704x2048     4,8,256 x1             base   0.464 /   0.463  this   0.368 ms  x1.258  bitwise
+T  512 qkv 8704x2048     4,8,128 x2             base   0.465 /   0.464  this   0.375 ms  x1.239  bitwise
+T  512 out 2048x4096     4,8,256 x1             base   0.240 /   0.239  this   0.190 ms  x1.260  bitwise
+T  512 out 2048x4096     4,8,128 x2             base   0.240 /   0.239  this   0.193 ms  x1.240  bitwise
+T  512 2304x2048         4,8,256 x1             base   0.125 /   0.125  this   0.102 ms  x1.226  bitwise
+T  512 2304x2048         4,8,128 x2             base   0.125 /   0.125  this   0.102 ms  x1.222  bitwise
+T  768 proj 4608x2048    4,8,256 x1             base   0.356 /   0.356  this   0.284 ms  x1.251  bitwise
+T  768 proj 4608x2048    4,8,128 x2             base   0.356 /   0.356  this   0.289 ms  x1.231  bitwise
+T  768 qkv 8704x2048     4,8,256 x1             base   0.690 /   0.689  this   0.545 ms  x1.266  bitwise
+T  768 qkv 8704x2048     4,8,128 x2             base   0.690 /   0.689  this   0.555 ms  x1.241  bitwise
+T  768 out 2048x4096     4,8,256 x1             base   0.350 /   0.350  this   0.359 ms  x0.976  bitwise
+T  768 out 2048x4096     4,8,128 x2             base   0.350 /   0.350  this   0.293 ms  x1.196  bitwise
+T  768 2304x2048         4,8,256 x1             base   0.184 /   0.184  this   0.189 ms  x0.973  bitwise
+T  768 2304x2048         4,8,128 x2             base   0.184 /   0.184  this   0.153 ms  x1.204  bitwise
+T 1024 proj 4608x2048    4,8,256 x1             base   0.470 /   0.469  this   0.372 ms  x1.263  bitwise
+T 1024 proj 4608x2048    4,8,128 x2             base   0.470 /   0.470  this   0.382 ms  x1.231  bitwise
+T 1024 qkv 8704x2048     4,8,256 x1             base   0.914 /   0.898  this   0.724 ms  x1.252  bitwise
+T 1024 qkv 8704x2048     4,8,128 x2             base   0.914 /   0.911  this   0.725 ms  x1.258  bitwise
+T 1024 out 2048x4096     4,8,256 x1             base   0.461 /   0.434  this   0.342 ms  x1.308  bitwise
+T 1024 out 2048x4096     4,8,128 x2             base   0.434 /   0.434  this   0.350 ms  x1.239  bitwise
+T 1024 2304x2048         4,8,256 x1             base   0.228 /   0.228  this   0.184 ms  x1.240  bitwise
+T 1024 2304x2048         4,8,128 x2             base   0.229 /   0.228  this   0.185 ms  x1.235  bitwise

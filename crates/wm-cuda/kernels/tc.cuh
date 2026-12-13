@@ -117,6 +117,98 @@ __global__ void __launch_bounds__(256, 2) mmq_tc_k(const uint8_t* __restrict__ w
 #endif
 }
 
+// T027: the same GEMM with 8 NA weight rows x 8 NJ tokens per warp and RT rows x 64 tokens per CTA. Shared-memory bytes per MMA
+// bound mmq_tc_k (T026); NA = 4 uses each x / dx read for four MMA groups instead of two. Same float operations per output in
+// the same order: bitwise. <4, 8, 128, 2>: x1.08-1.26 on the large matrices from 192 tokens up; fewer tokens, short (256 rows) or
+// narrow (k = 256) matrices gain nothing or lose. <4, 8, 256, 1> is up to 5% better at 1024 tokens but loses 20-40% at 64-128.
+template <int NA, int NJ, int RT> constexpr int wr_th = 32 * (RT / (8 * NA)) * (8 / NJ);
+template <int NA, int NJ, int RT, int CT>
+__global__ void __launch_bounds__((wr_th<NA, NJ, RT>), CT) mmq_wr_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq,
+                                                  const float* __restrict__ xd, float* __restrict__ y, int rows, int k, int t) {
+#if WM_TC_BODY
+    constexpr int TH = wr_th<NA, NJ, RT>, WR = RT / (8 * NA), NP = TH >= 256 ? 1 : 256 / TH;
+    __shared__ __align__(16) int xs[2][64][8];
+    __shared__ __align__(16) float xds[2][64];
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, g = lane >> 2, q = lane & 3;
+    const int t0 = blockIdx.x * 64, r0 = blockIdx.y * RT + 8 * NA * (wid % WR) + g, j0 = NJ * (wid / WR), nb = k / 32;
+    float acc[NA][NJ][2];
+#pragma unroll
+    for (int a = 0; a < NA; ++a)
+#pragma unroll
+        for (int j = 0; j < NJ; ++j) acc[a][j][0] = acc[a][j][1] = 0.f;
+    int2 pw[NA][2];
+    float pwd[NA][2];
+    int4 px[NP];
+    float pxd = 0.f;
+    auto fetch = [&](int kk) {
+#pragma unroll
+        for (int a = 0; a < NA; ++a) {
+            const int row = r0 + 8 * a;
+            const bool ok = row < rows;
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                pw[a][b] = ok ? __ldg((const int2*) (w + (size_t) row * k + kk + 32 * b) + q) : make_int2(0, 0);
+                pwd[a][b] = ok ? __half2float(((const __half*) (w + (size_t) rows * k))[(size_t) row * nb + kk / 32 + b]) : 0.f;
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < NP; ++u) {
+            const int i = tid + TH * u, lr = i >> 2;
+            px[u] = i < 256 && t0 + lr < t ? __ldg((const int4*) (xq + (size_t) (t0 + lr) * k + kk) + (i & 3)) : make_int4(0, 0, 0, 0);
+        }
+        if (tid < 128) pxd = t0 + (tid >> 1) < t ? xd[(size_t) (t0 + (tid >> 1)) * nb + kk / 32 + (tid & 1)] : 0.f;
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < k; k0 += 64) {
+#pragma unroll
+        for (int u = 0; u < NP; ++u) {
+            const int i = tid + TH * u, lc = i & 3;
+            if (i < 256) *(int4*) &xs[lc >> 1][i >> 2][4 * (lc & 1)] = px[u];
+        }
+        if (tid < 128) xds[tid & 1][tid >> 1] = pxd;
+        int2 cw[NA][2];
+        float cwd[NA][2];
+#pragma unroll
+        for (int a = 0; a < NA; ++a)
+#pragma unroll
+            for (int b = 0; b < 2; ++b) cw[a][b] = pw[a][b], cwd[a][b] = pwd[a][b];
+        __syncthreads();
+        if (k0 + 64 < k) fetch(k0 + 64);
+#pragma unroll
+        for (int b = 0; b < 2; ++b)
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                const int2 xv = *(const int2*) &xs[b][8 * (j0 + j) + g][2 * q];
+                const float2 dx = *(const float2*) &xds[b][8 * (j0 + j) + 2 * q];
+#pragma unroll
+                for (int a = 0; a < NA; ++a) {
+                    int c[2] = {0, 0};
+                    mma8(c, (uint32_t) cw[a][b].x, (uint32_t) xv.x);
+                    mma8(c, (uint32_t) cw[a][b].y, (uint32_t) xv.y);
+                    acc[a][j][0] += cwd[a][b] * dx.x * i2f(c[0]);
+                    acc[a][j][1] += cwd[a][b] * dx.y * i2f(c[1]);
+                }
+            }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < NJ; ++j)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int tt = t0 + 8 * (j0 + j) + 2 * q + i;
+            if (tt >= t) continue;
+#pragma unroll
+            for (int a = 0; a < NA; ++a)
+                if (r0 + 8 * a < rows) y[(size_t) tt * rows + r0 + 8 * a] = acc[a][j][i];
+        }
+#endif
+}
+// T027: WM_TC_WIDE=0 reverts
+static bool tc_wide(int rows, int k, int t) {
+    static const bool on = [] { const char* e = getenv("WM_TC_WIDE"); return !(e && e[0] == '0'); }();
+    return on && rows >= 2048 && k >= 2048 && t > 128;
+}
+
 // ---- routed experts (split padded Q6_K, two-plane int8 activations): one Q6_K sub-block (16 weights of one scale) is
 // exactly the K extent of one m8n8k16. The DP4A kernels (moe_q6pf_k / moe_q6em_k) spread an output over 4 lanes, lane
 // 2 h + lq accumulating the sub-blocks (h, lq, r = 0..3) of every block, then sum the lanes as (0 + 1) + (2 + 3). Here a
