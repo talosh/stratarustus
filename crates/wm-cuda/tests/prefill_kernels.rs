@@ -246,7 +246,9 @@ fn moe_sort_is_stable_by_expert() {
         return;
     };
     set_device(dev).unwrap();
-    for (n, t) in [1usize, 7, 127, 128, 129, 200, 1000, 1024, 2048].into_iter().enumerate() {
+    // the Pascal kernel (RC2's) takes up to 1024 rows, the largest half chunk there
+    let max = if compute_capability() >= 70 { 2048 } else { 1024 };
+    for (n, t) in [1usize, 7, 127, 128, 129, 200, 1000, 1024, 2048].into_iter().filter(|&t| t <= max).enumerate() {
         let mut s = 0x9e37_79b9u32.wrapping_add(n as u32);
         let mut rnd = || {
             s ^= s << 13;
