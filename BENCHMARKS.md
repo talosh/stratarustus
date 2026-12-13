@@ -353,3 +353,14 @@ Unverified comparison: llama.cpp CPU service on the production host, query 36 ms
   - TTFT, p50/p99 inter-token latency;
   - peak RAM/VRAM; GPU clocks, temperature and power.
 - Each measured 3 or more times, interleaved, with raw data in `bench/runs/<run-id>/`.
+
+## 2x Quadro RTX 6000, branch `rtx6000-s2`: RC2 vs T005–T023, 2026-12-13
+
+Q6, `WM_Q8_PLANES=1 WM_GRAPH=1`, 400 new tokens, source-code fixtures; run `t6k-s2-20261213`. Ids identical. Not measured on P5000.
+
+| Context | Prompt t/s | Greedy t/s | MTP t/s | Peak VRAM per card |
+|---|---|---|---|---|
+| 8K | 2211 → **3465** (+56.7%) | 126.5 → **136.2** (+7.7%) | 235.6 → **250.8** (+6.4%) | 14.9 → 14.9 GiB |
+| 32K | 2285 → **3722** (+62.9%) | 124.8 → **134.3** (+7.7%) | 161.7 → **172.5** (+6.7%) | 15.1 → 15.1 GiB |
+| 96K | 2023 → **3593** (+77.6%) | 119.8 → **129.8** (+8.3%) | 166.6 → **176.6** (+6.0%) | 15.5 → 15.8 GiB |
+| 128K | 1939 → **3500** (+80.5%) | 118.5 → **127.5** (+7.6%) | 143.9 → **152.1** (+5.7%) | 15.8 → 16.1 GiB |

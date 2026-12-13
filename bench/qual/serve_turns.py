@@ -1,10 +1,10 @@
 """T020: prompt state that lives across requests, through the engine's line protocol: fresh, resume, short resume, cancel in
 mid-prompt, resume after the cancel, fresh again. Prints every reply's ids; compare the output of two settings.
-usage: serve_turns.py <strata-wm> <trunk.gguf> <ple.gguf> <8k tokens> <32k tokens>   (environment passed on)"""
-import subprocess, sys, zlib
+usage: serve_turns.py <strata-wm> <trunk.gguf> <ple.gguf> <8k tokens> <32k tokens>   (environment passed on; CTX = context, 40960)"""
+import os, subprocess, sys, zlib
 b, tr, pl, f8, f32 = sys.argv[1:6]
 t8 = open(f8).read().strip().split(","); t32 = open(f32).read().strip().split(",")
-p = subprocess.Popen([b, "--serve", "--gpus", "0,1", "--max-context", "40960", tr, pl], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+p = subprocess.Popen([b, "--serve", "--gpus", "0,1", "--max-context", os.environ.get("CTX", "40960"), tr, pl], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 def line():
     l = p.stdout.readline()
     if not l: sys.exit("engine ended")

@@ -520,17 +520,38 @@ impl<'a> TpEngine<'a> {
         Self::ck_bufs(st).iter().map(|(_, b)| b.len() * 4).sum()
     }
 
+    /// T023: whether each card holds the whole KV of `cap` positions and keeps `WM_KV_RESERVE` MiB free (default 4096: the
+    /// prompt scratch, verify banks, graphs and guests such as vision and embeddings). A 16 GB card never does with this
+    /// model, so it keeps paging.
+    fn kv_fits(&self, cap: usize) -> R<bool> {
+        let reserve = std::env::var("WM_KV_RESERVE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4096) << 20;
+        let cur = cu::cur_device();
+        let mut fits = true;
+        for c in 0..2 {
+            let n = self.layers.iter().filter(|p| matches!(p[c].mixer, Mixer::Attn { .. } | Mixer::AttnPacked { .. })).count();
+            let need = n * cap * cu::kv_row_bytes(1);
+            cu::set_device(self.devs[c]).map_err(e)?;
+            let free = cu::mem_info().0;
+            fits &= free >= need + reserve;
+            if std::env::var("WM_MEM_LOG").is_ok() {
+                eprintln!("[mem] T023 card {c}: whole KV of {cap} positions {} MiB, free {} MiB, reserve {} MiB", need >> 20, free >> 20, reserve >> 20);
+            }
+        }
+        cu::set_device(cur).map_err(e)?;
+        Ok(fits)
+    }
+
     /// A3: a state holding up to `cap` tokens (rounded up to a multiple of 4). Past ATTN_MAX_CTX the QSA indexer runs
     /// on every token (key caches) and selects the attended tokens once a query sees more than 2048 + 3.
     pub fn new_state_ctx(&self, cap: usize) -> R<TpState> {
         let cap = cap.max(1).div_ceil(4) * 4;
         let qsa_on = cap > cu::ATTN_MAX_CTX;
-        // C2: KV storage. `WM_KV_STORAGE=resident|paged|auto` (auto: paged past 64K); `WM_KV_RESIDENT` = pool positions
-        // per layer and card beyond the fixed first 2048 (default 16384)
+        // C2: KV storage. `WM_KV_STORAGE=resident|paged|auto` (auto: paged past 64K unless the whole KV fits, T023);
+        // `WM_KV_RESIDENT` = pool positions per layer and card beyond the fixed first 2048 (default 16384)
         let paged = match std::env::var("WM_KV_STORAGE").as_deref() {
             Ok("paged") => qsa_on,
             Ok("resident") => false,
-            _ => cap > 65536,
+            _ => cap > 65536 && !self.kv_fits(cap)?,
         };
         let resident = std::env::var("WM_KV_RESIDENT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16384).max(4 * 514);
         let n_slots = cu::KV_FIXED + resident.div_ceil(4);
