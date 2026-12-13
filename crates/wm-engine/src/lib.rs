@@ -14,6 +14,10 @@ use wm_cuda::DeviceBuffer;
 
 mod tp;
 pub use tp::{ImgRows, STEPS, TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
+/// T041: drafts per window: 5 where a window row is cheap (sm_70+), 3 on Pascal (T025, Q6F-D2).
+pub fn mtp_depth_default() -> usize {
+    if wm_cuda::compute_capability() >= 70 { 5 } else { 3 }
+}
 
 const D: usize = 2048;
 const H: usize = 8192;

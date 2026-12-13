@@ -542,10 +542,13 @@ __global__ void hc_inject_rows_k(float* __restrict__ h, const float* __restrict_
     h[i] += o[(size_t) tt * D + j % D] * inj[tt * 4 + j / D];
 }
 // y[t] += sigmoid(lg[t][ne]) * x[t]   (the merged router's shared-expert gate row)
-__global__ void gated_add_rows_k(float* __restrict__ y, const float* __restrict__ x, const float* __restrict__ lg, int rr, int ne, int t) {
+// T040: `put` (mapped host memory, or null) gets the sums too: the exchange's staging copy in the same launch
+__global__ void gated_add_rows_k(float* __restrict__ y, const float* __restrict__ x, const float* __restrict__ lg, int rr, int ne, int t, float* __restrict__ put) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= t * D) return;
-    y[i] += sigm(lg[(size_t) (i / D) * rr + ne]) * x[i];
+    const float v = y[i] + sigm(lg[(size_t) (i / D) * rr + ne]) * x[i];
+    y[i] = v;
+    if (put) put[i] = v;
 }
 
 // ---- GatedResidual over a chunk (A4). Same per-row math as hc_gated_residual.cu (norm / quantise identical to
@@ -1265,8 +1268,8 @@ int wm_hc_inject_rows(float* h, const float* o, const float* inj, int t, void* s
     hc_inject_rows_k<<<(t * HC * D + 255) / 256, 256, 0, (cudaStream_t) s>>>(h, o, inj, t);
     return (int) cudaGetLastError();
 }
-int wm_gated_add_rows(float* y, const float* x, const float* lg, int rr, int ne, int t, void* s) {
-    gated_add_rows_k<<<(t * D + 255) / 256, 256, 0, (cudaStream_t) s>>>(y, x, lg, rr, ne, t);
+int wm_gated_add_rows(float* y, const float* x, const float* lg, int rr, int ne, int t, float* put, void* s) {
+    gated_add_rows_k<<<(t * D + 255) / 256, 256, 0, (cudaStream_t) s>>>(y, x, lg, rr, ne, t, put);
     return (int) cudaGetLastError();
 }
 // A4 GatedResidual over t rows. Scratch: xq [t][H] int8, xd [t][NB_H], rstd [t][4], pre [t][256], tq [t][256],

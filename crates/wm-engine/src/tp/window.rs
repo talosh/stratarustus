@@ -178,17 +178,17 @@ impl<'a> TpEngine<'a> {
         {
             let fs = f.as_mut_slice();
             let ps = p.as_mut_slice();
+            let pre = st.mtp.as_ref().map(|m| &m.pre).filter(|p| p.fits(st.ple.tokens()));
             for (j, &tok) in tokens.iter().enumerate() {
                 st.ple.push_token(tok);
-                st.ple.pos = st.pos + j;
-                fs[j * D..(j + 1) * D].copy_from_slice(&self.reference.embedding(tok));
-                let pr = &mut fs[(WMAX + j) * D..(WMAX + j + 1) * D];
-                match (0..self.layers.len()).find_map(|li| wm_ref::ple_embedding(&self.reference, li, &st.ple)) {
-                    Some(em) => {
-                        pr[..em.len()].copy_from_slice(&em);
-                        pr[em.len()..].fill(0.0);
-                    }
-                    None => pr.fill(0.0),
+                let (em, pr) = fs.split_at_mut(WMAX * D);
+                let (em, pr) = (&mut em[j * D..(j + 1) * D], &mut pr[j * D..(j + 1) * D]);
+                if let Some((e0, p0)) = pre.and_then(|p| p.get(tokens, j)) {
+                    em.copy_from_slice(e0);
+                    pr.copy_from_slice(p0);
+                    st.ple.pos = st.pos + j;
+                } else {
+                    mtp::host_row(&self.reference, &mut st.ple, st.pos + j, tok, em, pr);
                 }
                 ps[j] = (st.pos + j) as i32;
             }
@@ -473,11 +473,13 @@ impl<'a> TpEngine<'a> {
                 let (a, b) = w.sc.split_at_mut(1);
                 if xinj() {
                     let (sa, sb) = (&mut a[0], &mut b[0]);
-                    w.ar.run_inject_rows(&mut sa.o, &mut sb.o, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t).map_err(e)?;
+                    w.ar.run_inject_rows(&mut sa.o, &mut sb.o, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t, false).map_err(e)?;
                 } else {
                     w.ar.run(&mut a[0].o, &mut b[0].o, t * D).map_err(e)?;
                 }
             }
+            // T040: the expert block writes its partial into the exchange slot
+            let put = cu::ar_put() && xinj() && rowk() && w.ar.is_mapped();
             for c in 0..2 {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc) = (&pair[c], &mut w.sc[c]);
@@ -491,13 +493,14 @@ impl<'a> TpEngine<'a> {
                     }
                 }
                 Engine::gr_t(&l.ffn_hc, sc, t)?;
-                self.moe_rows(l, sc, t, k, ne)?;
+                let slot = if put { w.ar.next_slot(c, t * D) } else { std::ptr::null_mut() };
+                self.moe_rows(l, &mut w.sc[c], t, k, ne, slot)?;
             }
             {
                 let (a, b) = w.sc.split_at_mut(1);
                 if xinj() {
                     let (sa, sb) = (&mut a[0], &mut b[0]);
-                    w.ar.run_inject_rows(&mut sa.y, &mut sb.y, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t).map_err(e)?;
+                    w.ar.run_inject_rows(&mut sa.y, &mut sb.y, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t, put).map_err(e)?;
                 } else {
                     w.ar.run(&mut a[0].y, &mut b[0].y, t * D).map_err(e)?;
                 }
@@ -584,7 +587,7 @@ impl<'a> TpEngine<'a> {
     }
 
     /// Routed + shared experts over t rows (row by row for now; grouping across rows is the next step).
-    fn moe_rows(&self, l: &TpLayer, sc: &mut Scratch, t: usize, k: usize, ne: usize) -> R<()> {
+    fn moe_rows(&self, l: &TpLayer, sc: &mut Scratch, t: usize, k: usize, ne: usize, put: *mut f32) -> R<()> {
         let rr = l.router.rows();
         if rr != ne + 1 || !l.padded {
             return Err("verify windows need the merged router and padded experts (defaults)".into());
@@ -655,7 +658,7 @@ impl<'a> TpEngine<'a> {
         }
         sc.moe_join(br)?;
         if rowk() {
-            cu::gated_add_rows(&mut sc.y, &sc.o, &sc.logits_r, rr, ne, t).map_err(e)?;
+            cu::gated_add_rows_put(&mut sc.y, &sc.o, &sc.logits_r, rr, ne, t, put).map_err(e)?;
         } else {
             for j in 0..t {
                 cu::gated_add_at(&mut sc.y.slice_mut(j * D, D), &sc.o.slice(j * D, D), &sc.logits_r.slice(j * rr, rr), ne, D).map_err(e)?;

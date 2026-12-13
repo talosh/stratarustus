@@ -841,6 +841,9 @@ impl Allreduce2 {
     /// E051 (mapped mode): card c's host slot for the next `run_staged` call. A producer that writes its partial
     /// there (as well as to its own buffer) replaces the staging copy; it must run on card c's stream right where
     /// that copy would have run, so the two-slot ordering argument of `run` is unchanged.
+    pub fn is_mapped(&self) -> bool {
+        self.mapped
+    }
     pub fn next_slot(&self, c: usize, n: usize) -> *mut f32 {
         assert!(self.mapped && n <= self.cap);
         let off = (self.n_calls % 2) * self.cap;
@@ -901,7 +904,8 @@ impl Allreduce2 {
         self.ready[0].wait()?;
         ck(unsafe { sys::wm_add_inject(h1.as_mut_ptr(), o1.as_ptr(), slot(&self.host[0]), inj1.as_ptr(), cur_stream()) })
     }
-    /// RC2-G3: `run_inject` for t rows (o [t][2048], h [t][4][2048], inj [t][4]); same operations per row.
+    /// RC2-G3: `run_inject` for t rows (o [t][2048], h [t][4][2048], inj [t][4]); same operations per row. `staged` (mapped
+    /// mode): the producers already wrote their partials to `next_slot`.
     #[allow(clippy::too_many_arguments)]
     pub fn run_inject_rows(
         &mut self,
@@ -912,6 +916,7 @@ impl Allreduce2 {
         inj0: &DeviceBuffer<f32>,
         inj1: &DeviceBuffer<f32>,
         t: usize,
+        staged: bool,
     ) -> Result<()> {
         const N: usize = 2048;
         let n = t * N;
@@ -927,10 +932,14 @@ impl Allreduce2 {
         self.n_calls += 1;
         let slot = |h: &PinnedHost<f32>| unsafe { (h.ptr as *mut f32).add(off) };
         set_device(self.devs[0])?;
-        ck(unsafe { sys::wm_copy_f32(slot(&self.host[0]), o0.as_ptr(), n as c_int, cur_stream()) })?;
+        if !staged {
+            ck(unsafe { sys::wm_copy_f32(slot(&self.host[0]), o0.as_ptr(), n as c_int, cur_stream()) })?;
+        }
         self.ready[0].record()?;
         set_device(self.devs[1])?;
-        ck(unsafe { sys::wm_copy_f32(slot(&self.host[1]), o1.as_ptr(), n as c_int, cur_stream()) })?;
+        if !staged {
+            ck(unsafe { sys::wm_copy_f32(slot(&self.host[1]), o1.as_ptr(), n as c_int, cur_stream()) })?;
+        }
         self.ready[1].record()?;
         set_device(self.devs[0])?;
         self.ready[1].wait()?;
@@ -2626,7 +2635,7 @@ mod sys_pf {
         pub fn wm_moe_combine(yp: *const f32, w: *const f32, y: *mut f32, t: c_int, dim: c_int, k: c_int, s: *mut c_void) -> c_int;
         pub fn wm_sgemm_f32(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_hc_inject_rows(h: *mut f32, o: *const f32, inj: *const f32, t: c_int, s: *mut c_void) -> c_int;
-        pub fn wm_gated_add_rows(y: *mut f32, x: *const f32, lg: *const f32, rr: c_int, ne: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_gated_add_rows(y: *mut f32, x: *const f32, lg: *const f32, rr: c_int, ne: c_int, t: c_int, put: *mut f32, s: *mut c_void) -> c_int;
     }
 }
 
@@ -2714,8 +2723,18 @@ pub fn hc_inject_rows(h: &mut DeviceBuffer<f32>, o: &DeviceBuffer<f32>, inj: &De
 }
 /// A4: y [t][2048] += sigmoid(lg[t][ne]) * x [t] (bitwise `gated_add_at` per row).
 pub fn gated_add_rows(y: &mut DeviceBuffer<f32>, x: &DeviceBuffer<f32>, lg: &DeviceBuffer<f32>, rr: usize, ne: usize, t: usize) -> Result<()> {
+    gated_add_rows_put(y, x, lg, rr, ne, t, std::ptr::null_mut())
+}
+/// T040: whether a window's expert block writes its partial into the exchange slot itself (`WM_AR_PUT=0` reverts).
+pub fn ar_put() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| turing("WM_AR_PUT"))
+}
+/// T040: `gated_add_rows` that also stores the sums at `put` (an `Allreduce2::next_slot`, or null).
+#[allow(clippy::too_many_arguments)]
+pub fn gated_add_rows_put(y: &mut DeviceBuffer<f32>, x: &DeviceBuffer<f32>, lg: &DeviceBuffer<f32>, rr: usize, ne: usize, t: usize, put: *mut f32) -> Result<()> {
     assert!(y.len() >= t * 2048 && x.len() >= t * 2048 && lg.len() >= t * rr && ne < rr);
-    ck(unsafe { sys_pf::wm_gated_add_rows(y.as_mut_ptr(), x.as_ptr(), lg.as_ptr(), rr as c_int, ne as c_int, t as c_int, cur_stream()) })
+    ck(unsafe { sys_pf::wm_gated_add_rows(y.as_mut_ptr(), x.as_ptr(), lg.as_ptr(), rr as c_int, ne as c_int, t as c_int, put, cur_stream()) })
 }
 
 mod sys_gr {

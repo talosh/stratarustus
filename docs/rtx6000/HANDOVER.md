@@ -37,6 +37,10 @@ Bitwise unless the row says otherwise: output ids do not depend on them. "Force"
 | `WM_KV_STORAGE=paged` | auto | `=resident` | T023, all: past 64K, resident if the whole KV fits and leaves `WM_KV_RESERVE` MiB (4096) free per card |
 | `WM_GR_FUSE=0` | on, sm_70+ | `=1` | T032: GatedResidual of 1–4 rows in two launches |
 | `WM_GDN_WIN=0` | on, sm_70+ | `=1` | T038: the recurrent core of a window in one pass, rollback by replay |
+| `WM_AR_PUT=0` | on, sm_70+ | `=1` | T040: a window's expert block writes its own exchange slot |
+| `WM_MTP_DEPTH=3` | 5 on sm_70+, 3 on Pascal | `=N` | T041: drafts per window |
+| `WM_MV_AHEAD=1` | **off** | `=1` | T039: router loads issued ahead; +0.1% |
+| `WM_PRE_ROWS=1` | **off** | `=1` | T031: window rows gathered while the drafter runs; not measured |
 | `WM_SHORT_ROWS=0` | 40, all | `=N` | T028: prompt pieces up to N tokens through decode's windows (not bitwise: decode's rounding) |
 | `WM_TAIL_WIN=0` | on, all | - | T028c: the prompt's last tokens and the first answer token in one window |
 | `WM_CK_PIN=0` | on, all | - | T028b: checkpoints in reused pinned memory |

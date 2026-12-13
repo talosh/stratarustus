@@ -49,7 +49,72 @@ pub(crate) struct Mtp {
     pub bytes: usize,
 }
 
+/// T031 (opt-in, `WM_PRE_ROWS=1`; not measured yet): the next window's host rows, gathered while the drafter runs.
+pub(super) fn pre_rows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WM_PRE_ROWS").as_deref() == Ok("1"))
+}
+/// One window row of token `tok` at position `pos` (history in `ple`, which ends with `tok`): embedding, then the PLE row.
+pub(super) fn host_row(m: &wm_ref::Model, ple: &mut wm_ref::State, pos: usize, tok: u32, em: &mut [f32], pr: &mut [f32]) {
+    ple.pos = pos;
+    em.copy_from_slice(&m.embedding(tok));
+    match (0..m.n_layers()).find_map(|li| wm_ref::ple_embedding(m, li, ple)) {
+        Some(v) => {
+            pr[..v.len()].copy_from_slice(&v);
+            pr[v.len()..].fill(0.0);
+        }
+        None => pr.fill(0.0),
+    }
+}
+#[derive(Default)]
+pub(crate) struct PreRows {
+    /// The history the rows follow (its length and last `TAIL` tokens: a row depends on its n-gram only), and their tokens.
+    base: usize,
+    tail: Vec<i64>,
+    toks: Vec<u32>,
+    /// [rows][2][D]: embedding, PLE row
+    v: Vec<f32>,
+}
+impl PreRows {
+    const TAIL: usize = 16;
+    fn tail(h: &[i64]) -> &[i64] {
+        &h[h.len().saturating_sub(Self::TAIL)..]
+    }
+    /// Forget the rows (a new window starts after the next accepted token).
+    pub(super) fn clear(&mut self) {
+        self.toks.clear();
+        self.v.clear();
+    }
+    /// Add the row of `tok`, which follows the rows so far; `ple` and its position are left as they were.
+    fn add(&mut self, m: &wm_ref::Model, ple: &mut wm_ref::State, spos: usize, tok: u32) {
+        let (n, p) = (ple.n_tokens(), ple.pos);
+        if self.toks.is_empty() {
+            self.base = n;
+            self.tail = Self::tail(ple.tokens()).to_vec();
+        }
+        if self.base != n || self.toks.len() >= ROWS || m.ple_ngram() > Self::TAIL {
+            return;
+        }
+        self.toks.iter().for_each(|&t| ple.push_token(t));
+        ple.push_token(tok);
+        let j = self.toks.len();
+        self.v.resize((j + 1) * 2 * D, 0.0);
+        let (em, pr) = self.v[j * 2 * D..].split_at_mut(D);
+        host_row(m, ple, spos + j, tok, em, pr);
+        self.toks.push(tok);
+        ple.truncate_tokens(n);
+        ple.pos = p;
+    }
+    pub(super) fn fits(&self, history: &[i64]) -> bool {
+        self.base == history.len() && !self.toks.is_empty() && self.tail == Self::tail(history)
+    }
+    /// Row j of a window of `tokens`, once `fits` holds for the history before it.
+    pub(super) fn get(&self, tokens: &[u32], j: usize) -> Option<(&[f32], &[f32])> {
+        (j < self.toks.len() && self.toks[..=j] == tokens[..=j]).then(|| self.v[j * 2 * D..(j + 1) * 2 * D].split_at(D))
+    }
+}
 pub(crate) struct MtpState {
+    pub(super) pre: PreRows,
     pub(super) sc: Scratch,
     pub(super) kv: cu::AttnDevState,
     pub(super) hin: DeviceBuffer<f32>,
@@ -330,6 +395,7 @@ impl MtpState {
     pub(crate) fn new(m: &Mtp) -> R<Self> {
         let nb = |n: usize| DeviceBuffer::<f32>::new(n).map_err(e);
         Ok(MtpState {
+            pre: PreRows::default(),
             sc: Scratch::new_rows(m.n_exp, 8 * m.ff, [1, 1, 1], Some(m.dvocab.len()), ROWS)?,
             kv: if ring_on() {
                 let mut kv = cu::AttnDevState::with_heads_ctx(16, 2, RING).map_err(e)?;
@@ -404,7 +470,8 @@ impl<'a> TpEngine<'a> {
         assert!((1..=ROWS).contains(&t));
         cu::set_device(self.devs[0]).map_err(e)?;
         let graphed = st.use_graph && mtp_graph_on() && !side && window::pin_read() && topk == 0;
-        let TpState { sc, win, mtp, .. } = st;
+        let spos = st.pos;
+        let TpState { sc, win, mtp, ple, .. } = st;
         let ms = mtp.as_mut().ok_or("no MTP state")?;
         if ms.side_pending {
             ms.ev_done.wait().map_err(e)?; // main stream: the previous side pass (it reads hin, writes the scratch)
@@ -422,7 +489,7 @@ impl<'a> TpEngine<'a> {
             cu::set_side(true);
             ms.ev_ready.wait().map_err(e)?;
         }
-        let r = Self::mtp_pass(self, m, ms, tokens, pos0, head, graphed, topk.min(HK));
+        let r = Self::mtp_pass(self, m, ms, tokens, pos0, head, graphed, topk.min(HK), (ple, spos));
         if side {
             let rec = ms.ev_done.record().map_err(e);
             cu::set_side(false);
@@ -434,7 +501,7 @@ impl<'a> TpEngine<'a> {
 
     /// The pass itself on the current stream (inputs in `ms.hin`).
     #[allow(clippy::too_many_arguments)]
-    fn mtp_pass(&self, m: &Mtp, ms: &mut MtpState, tokens: &[u32], pos0: usize, head: bool, graphed: bool, topk: usize) -> R<Option<(u32, f32)>> {
+    fn mtp_pass(&self, m: &Mtp, ms: &mut MtpState, tokens: &[u32], pos0: usize, head: bool, graphed: bool, topk: usize, (ple, spos): (&mut wm_ref::State, usize)) -> R<Option<(u32, f32)>> {
         let t = tokens.len();
         let mut lap = Lap::new();
         // E087: inputs through pinned staging (async; a synchronous copy would serialise with the other stream)
@@ -493,6 +560,10 @@ impl<'a> TpEngine<'a> {
         let n0 = split.map_or(n, |(n_b, na)| n_b + n - na);
         if let (true, Some(tk)) = (topk > 0, ms.tk.as_mut()) {
             tk.run(ms.sc.logits.as_ref().unwrap(), n0, topk)?;
+        }
+        // T031: while the cards run this pass, the host gathers the next window's row for the token it consumes
+        if pre_rows_on() {
+            ms.pre.add(&self.reference, ple, spos, tokens[t - 1]);
         }
         lap.to(5);
         STEPS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -711,6 +782,9 @@ impl<'a> TpEngine<'a> {
             return Ok(d);
         }
         let t0 = std::time::Instant::now();
+        if let Some(ms) = st.mtp.as_mut() {
+            ms.pre.clear();
+        }
         let first = if keep == 0 {
             self.mtp_rows_on(st, Src::Single, &[next], last, true, false, topk)?
         } else {

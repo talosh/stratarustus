@@ -1,6 +1,7 @@
 #include <cstdlib>
 // Small ops for the M3 v0 decode loop (docs/QWEN4_MATH.md). f32 throughout.
 #include <cstdint>
+#include "cc.cuh"
 
 namespace {
 constexpr int D = 2048, HC = 4;
@@ -100,6 +101,37 @@ __global__ void __launch_bounds__(256) f32_matvec_ts_k(const float* __restrict__
         if (threadIdx.x == 0) y[(size_t) t * rows + row] = s[t];
     }
 }
+// T039 (opt-in, `WM_MV_AHEAD=1`: faster alone, +0.1% in the engine): k = 2048, T = 1..6; a warp per row, 4 rows share x [T][k] in shared memory. Half of a
+// lane's 64 weights are requested before the staging, the rest 32 ahead. Same fma chain and shuffle tree: bitwise.
+template <int T, typename W>
+__global__ void __launch_bounds__(128) f32_matvec_ah_k(const W* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows) {
+    constexpr int K = 2048, N = K / 32, PF = 32;
+    __shared__ __align__(16) float xs[T][K];
+    const int lane = threadIdx.x, tid = threadIdx.y * 32 + lane, row = blockIdx.x * 4 + threadIdx.y;
+    const bool on = row < rows;
+    const W* wr = w + (size_t) row * K + lane;
+    float v[N], s[T];
+    if (on)
+#pragma unroll
+        for (int i = 0; i < PF; ++i) v[i] = ldw(wr + 32 * i);
+    for (int i = tid; i < T * K / 4; i += 128) ((float4*) xs)[i] = __ldg((const float4*) x + i);
+    __syncthreads();
+    if (!on) return;
+#pragma unroll
+    for (int t = 0; t < T; ++t) s[t] = 0.f;
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        if (i + PF < N) v[i + PF] = ldw(wr + 32 * (i + PF));
+#pragma unroll
+        for (int t = 0; t < T; ++t) s[t] += v[i] * xs[t][32 * i + lane];
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s[t] += __shfl_xor_sync(0xffffffffu, s[t], o);
+        if (lane == 0) y[(size_t) t * rows + row] = s[t];
+    }
+}
 // E061: exchange receive fused with the hyper-connection inject: h [4][D] += (o [D] + r [D]) * inj [4], where r is the
 // peer's partial (read once per d, from mapped host memory). Same operations as axpy (o + 1 * r) then hc_inject.
 __global__ void add_inject_k(float* __restrict__ h, const float* __restrict__ o, const float* r, const float* __restrict__ inj) {
@@ -156,7 +188,19 @@ extern "C" int wm_add_inject_rows(float* h, const float* o, const float* r, cons
 }
 extern "C++" {
 template <typename W>
+static bool matvec_ahead(const W* w, const float* x, float* y, int rows, int k, int t, void* st) {
+    static const bool on = [] { const char* e = getenv("WM_MV_AHEAD"); return e && e[0] == '1'; }();
+    if (!on || k != 2048 || t < 1 || t > 6) return false;  // 48 KB of shared memory hold 6 rows
+    const dim3 g((rows + 3) / 4), b(32, 4);
+    cudaStream_t s = (cudaStream_t) st;
+#define AH(TT) case TT: f32_matvec_ah_k<TT, W><<<g, b, 0, s>>>(w, x, y, rows); break;
+    switch (t) { AH(1) AH(2) AH(3) AH(4) AH(5) AH(6) }
+#undef AH
+    return true;
+}
+template <typename W>
 static int matvec_t_any(const W* w, const float* x, float* y, int rows, int k, int t, void* st) {
+    if (matvec_ahead(w, x, y, rows, k, t, st)) return (int) cudaGetLastError();
     const dim3 g((rows + 3) / 4), b(32, 4);
     cudaStream_t s = (cudaStream_t) st;
     switch (t) {
@@ -199,6 +243,7 @@ int wm_f32_matvec(const float* w, const float* x, float* y, int rows, int k, voi
 extern "C++" {
 template <typename W>
 static int matvec_any(const W* w, const float* x, float* y, int rows, int k, int v, void* s) {
+    if (matvec_ahead(w, x, y, rows, k, 1, s)) return (int) cudaGetLastError();
     if (k == 2048 && v == 1) {
         f32_matvec_2048_k<4, W><<<(rows + 3) / 4, dim3(32, 4), 0, (cudaStream_t) s>>>(w, x, y, rows);
         return (int) cudaGetLastError();

@@ -370,6 +370,10 @@ impl<'a> Model<'a> {
         })
     }
 
+    /// Tokens a PLE row depends on (0: no PLE).
+    pub fn ple_ngram(&self) -> usize {
+        self.layers.iter().find_map(|l| l.ple.as_ref()).map_or(0, |p| p.ngram)
+    }
     pub fn n_layers(&self) -> usize {
         self.layers.len()
     }

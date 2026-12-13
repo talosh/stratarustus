@@ -46,15 +46,16 @@ def main():
     rows = []
     env = dict(x.split("=", 1) for x in a.env.split(",") if x)
     with proto.Engine(exe=a.exe, max_context=a.max_context, extra_args=["--no-embed"], env=env, log=os.path.join(a.out, "engine.log")) as en:
-        for s in range(a.seeds):
-            for w in wls:
-                for name, opts in cfgs if s % 2 == 0 else cfgs[::-1]:
-                    samp = a.sample if a.sample != "greedy" else ""
-                    r = en.gen(pre + ids[w], a.new, f"{samp} seed={BASE + s} {opts}")
-                    if r["done"] is None:
-                        sys.exit(f"ERR {w} {name} {r['err']}")
-                    d = r["done"]
-                    rows.append(dict(wl=w, cfg=name, seed=s, made=int(d[0]), ms=float(d[3]), acc=int(d[5]), drafted=int(d[6])))
+        # behind a long text the workload changes last: each change reads the text again
+        cells = [(s, w) for w in wls for s in range(a.seeds)] if a.deep else [(s, w) for s in range(a.seeds) for w in wls]
+        for s, w in cells:
+            for name, opts in cfgs if s % 2 == 0 else cfgs[::-1]:
+                samp = a.sample if a.sample != "greedy" else ""
+                r = en.gen(pre + ids[w], a.new, f"{samp} seed={BASE + s} {opts}")
+                if r["done"] is None:
+                    sys.exit(f"ERR {w} {name} {r['err']}")
+                d = r["done"]
+                rows.append(dict(wl=w, cfg=name, seed=s, made=int(d[0]), ms=float(d[3]), acc=int(d[5]), drafted=int(d[6])))
     json.dump(dict(args=vars(a), rows=rows), open(os.path.join(a.out, "rows.json"), "w"))
     names = [c[0] for c in cfgs]
     print(f"{'t/s (kept/drafted)':18}" + "".join(f"{n:>20}" for n in names))

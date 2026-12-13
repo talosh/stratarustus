@@ -679,7 +679,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     if en.has_mtp() && prompt.len() > 1 && !win_prefill {
         return Err("the MTP drafter needs window prefill (WM_WIN_PREFILL=1, WM_PROMPT_SKIP_HEAD=1)".into());
     }
-    let mtp_depth: usize = std::env::var("WM_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(3).clamp(1, 7);
+    let mtp_depth: usize = std::env::var("WM_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or_else(wm_engine::mtp_depth_default).clamp(1, 7);
     // E080: confidence gates (drafter top probability): first draft below WM_MTP_MIN1 -> plain single-token step;
     // the chain ends once the product of draft probabilities falls below WM_MTP_MIN. WM_MTP_LOG=<file>: per draft "j prob accepted reached".
     let envf = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
