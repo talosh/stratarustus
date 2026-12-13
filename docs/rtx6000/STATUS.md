@@ -1,6 +1,6 @@
 # STATUS — branch `rtx6000-s2` (2x Quadro RTX 6000) — 2026-12-13
 
-Ledger: `docs/rtx6000/EXPERIMENTS.md` (T005–T025). Switches, measuring and gates: `docs/rtx6000/HANDOVER.md`.
+Ledger: `docs/rtx6000/EXPERIMENTS.md` (T005–T027). Switches, measuring and gates: `docs/rtx6000/HANDOVER.md`.
 Based on `main` 206f1ff (RC2).
 
 ## Result (Q6, source-code prompts with a needle, 400 new tokens, RC2 → this branch)
@@ -11,6 +11,7 @@ Based on `main` 206f1ff (RC2).
 | 96K | 2023 → **3593** (+77.6%) | 119.8 → **129.8** (+8.3%) | 166.6 → **176.6** (+6.0%) | 15.5 → 15.8 GiB |
 | 128K | 1939 → **3500** (+80.5%) | 118.5 → **127.5** (+7.6%) | 143.9 → **152.1** (+5.7%) | 15.8 → 16.1 GiB |
 Medians of 2–4 runs per cell; output ids identical to RC2 in every run. Raw rows: `bench/runs/t6k-s2-20261213/`.
+The table predates T027, which adds about 1.6% to the prompt at 32K (3 pairs) and nothing to decode.
 Verify window (window-test, ms): T1 6.6, T2 8.2, T3 9.6, T4 10.9, T8 16.9. Both cards are busy 95–97% of a 32K prompt (83–85%
 before T018) and about 66–70% of MTP decode.
 
@@ -30,9 +31,9 @@ Every default is bitwise: draft probabilities hash the same as RC2's, with resid
   since 2026-12-13.
 
 ## Largest remaining opportunities on Turing, by measurement
-1. **Tensor-core GEMMs, 40% of prompt GPU time** (dense 19.7%, experts 14.3 + 5.7%). The dense kernel reaches 18–25 TMAC/s; a
-   probe without the float accumulation and its scale loads runs about 1.8x faster. MMA order and int → float conversion are not
-   the bound (T021). Next: separate the two with a probe that keeps the scale loads, then cut the shared-memory reads of dx.
+1. **Tensor-core GEMMs, 40% of prompt GPU time before T027** (dense 19.7%, experts 14.3 + 5.7%). They are bound by the bytes read
+   from shared memory per MMA and by the float accumulation (T026). Using each read for twice the weight rows gave ×1.2 on the
+   large dense matrices (T027). Next: the same in the SwiGLU and expert kernels.
 2. **Idle time in decode, 30–34% of each card with MTP.** Kernels are short and serial, about 1000 launches per token and card.
    Overlapping independent work gave +7.8% (T009) and +0.9 / +1.6% (T013). Next: fuse the GatedResidual norm / combine pair
    (13% of MTP decode kernel time), feed the token back on the card (host gap about 0.24 ms per greedy token, 3%).
