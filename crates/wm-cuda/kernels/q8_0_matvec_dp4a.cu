@@ -278,6 +278,105 @@ __global__ void __launch_bounds__(256) q8p_t_tu_k(const uint8_t* __restrict__ w,
         }
     }
 }
+// T012 (sm_70+, `WM_QFUSE=0` reverts): the matvec quantises its own activations. Every CTA turns the T rows of f32 x into
+// the int8 codes and scales of quantize_x_k in its shared memory (the same per-block expressions), so the separate
+// quantise launch disappears (about 160 per token and card, each ~2-3 us of mostly fixed cost on Turing). The product
+// part is q8p_t_tu_k's (or, SWI, q8p_swiglu_t_k's: y = silu(gate . x) * (up . x)): bit-identical to the two launches.
+template <int T, int AH, bool SWI>
+__global__ void __launch_bounds__(1024) q8p_tq_k(const uint8_t* __restrict__ w, const uint8_t* __restrict__ wg, const float* __restrict__ x,
+                                               float* __restrict__ y, int rows, int k) {
+    extern __shared__ int4 smem4[];
+    int* xs = (int*) smem4;
+    const int nb = k / QK;
+    float* ds = (float*) (xs + (size_t) T * k / 4);
+    const int tid = threadIdx.y * 32 + threadIdx.x, nth = blockDim.x * blockDim.y;
+    const int lane = threadIdx.x, sub = lane & 3, b0 = lane >> 2;
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    const int step = gridDim.x * blockDim.y;
+    int2 wv[AH + 1], gv[SWI ? AH + 1 : 1];
+    unsigned short sv[AH + 1], hv[SWI ? AH + 1 : 1];
+    auto req = [&](int slot, int r, int b) {
+        if (r < rows) {
+            const size_t block = (size_t) r * nb + b;
+            sv[slot] = __ldg((const unsigned short*) (w + (size_t) rows * k) + block);
+            wv[slot] = __ldg((const int2*) (w + block * QK) + sub);
+            if constexpr (SWI) {
+                hv[slot] = __ldg((const unsigned short*) (wg + (size_t) rows * k) + block);
+                gv[slot] = __ldg((const int2*) (wg + block * QK) + sub);
+            }
+        }
+    };
+#pragma unroll
+    for (int a = 0; a < AH; ++a) req(a, row, b0 + 8 * a);
+    // quantise: 8 threads per 32-value block, 4 values each; the loads of up to LU blocks are issued together
+    constexpr int LU = 4;
+    for (int i0 = tid; i0 < T * k / 4; i0 += LU * nth) {
+        float4 v[LU];
+#pragma unroll
+        for (int u = 0; u < LU; ++u) {
+            const int i = i0 + u * nth;
+            v[u] = i < T * k / 4 ? __ldg((const float4*) x + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+#pragma unroll
+        for (int u = 0; u < LU; ++u) {
+            const int i = i0 + u * nth;
+            if (i >= T * k / 4) break;
+            float a = fmaxf(fmaxf(fabsf(v[u].x), fabsf(v[u].y)), fmaxf(fabsf(v[u].z), fabsf(v[u].w)));
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            const float d = a / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+            // round to nearest even by adding 1.5 * 2^23 (|v id| <= 127: the low byte is __float2int_rn's; F2I is quarter rate)
+            auto q8 = [&](float f) { return (uint32_t) __float_as_int(__fadd_rn(__fmul_rn(f, id), 12582912.f)) & 255u; };
+            xs[i] = (int) (q8(v[u].x) | q8(v[u].y) << 8 | q8(v[u].z) << 16 | q8(v[u].w) << 24);
+            if ((lane & 7) == 0) ds[i >> 3] = d;
+        }
+    }
+    __syncthreads();
+    const int ng = nb / 8;
+    for (; row < rows; row += step) {
+        float acc[T], gacc[SWI ? T : 1];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            acc[t] = 0.f;
+            if constexpr (SWI) gacc[t] = 0.f;
+        }
+        for (int g = 0; g < ng; ++g) {
+            const int b = b0 + 8 * g;
+            if (g + AH < ng) req(AH, row, b + 8 * AH);
+            else req(AH, row + step, b0 + 8 * (g + AH - ng));
+            const int2 weights = wv[0];
+            const float dw = __half2float(__ushort_as_half(sv[0]));
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const int2 xv = *(const int2*) (xs + (size_t) t * (k / 4) + (size_t) b * (QK / 4) + 2 * sub);
+                const float dx = ds[t * nb + b];
+                int s = __dp4a(weights.x, xv.x, 0);
+                s = __dp4a(weights.y, xv.y, s);
+                acc[t] += dw * dx * (float) s;
+                if constexpr (SWI) gacc[t] += __half2float(__ushort_as_half(hv[0])) * dx * (float) __dp4a(gv[0].y, xv.y, __dp4a(gv[0].x, xv.x, 0));
+            }
+#pragma unroll
+            for (int a = 0; a < AH; ++a) {
+                wv[a] = wv[a + 1], sv[a] = sv[a + 1];
+                if constexpr (SWI) gv[a] = gv[a + 1], hv[a] = hv[a + 1];
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = acc[t];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if constexpr (SWI) {
+                float ga = gacc[t];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) ga += __shfl_xor_sync(0xffffffffu, ga, o);
+                if (lane == 0) y[(size_t) t * rows + row] = ga * (1.f / (1.f + __expf(-ga))) * v;
+            } else if (lane == 0) {
+                y[(size_t) t * rows + row] = v;
+            }
+        }
+    }
+}
 // 32-warp SMs (compute capability 7.0+)
 bool sm32() {
     static int v = -1;
@@ -474,6 +573,36 @@ extern "C" int wm_q8_planes_swiglu_t(const uint8_t* gate, const uint8_t* up, con
         case 7: q8p_swiglu_t_k<7><<<g, b, 0, s>>>(up, gate, xq, xd, a, rows, k); break;
         default: q8p_swiglu_t_k<8><<<g, b, 0, s>>>(up, gate, xq, xd, a, rows, k); break;
     }
+    return (int) cudaGetLastError();
+}
+
+// T012: y [t][rows] from f32 x [t][k], planar weights (gate != nullptr: silu(gate . x) * (w . x)). Returns 100 when this
+// device / mode keeps the separate quantise launch (the caller then runs the two-launch path).
+extern "C" int wm_q8_planes_matvec_x(const uint8_t* w, const uint8_t* gate, const float* x, float* y, int rows, int k, int t, void* stream) {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("WM_QFUSE");
+        on = v ? atoi(v) : 1;
+    }
+    const size_t sm = (size_t) t * k + (size_t) t * (k / QK) * 4;
+    if (!on || !sm32() || act_f32() || act_passes() != 1 || k % 256 || t < 1 || t > 8 || sm > 40 * 1024) return 100;
+    // where the fused kernel measured faster (bench/kern/qf_bench.cu): past T = 2 the CTAs' f32 reads of x cost more than
+    // the launch saved, except for short rows and the SwiGLU
+    if (on < 2 && gate == nullptr && t > 2 && k > 512) return 100;
+    static int vw = 0;  // warps per CTA: every CTA stages x once, so fewer, larger CTAs read it less often
+    if (!vw) {
+        const char* v = getenv("WM_QFUSE_W");
+        vw = v ? atoi(v) : 16;
+    }
+    const dim3 b(32, vw);
+    const int g = min((rows + vw - 1) / vw, sm_count() * 32 / vw);
+    cudaStream_t s = (cudaStream_t) stream;
+#define QX(TT) case TT: \
+        if (gate != nullptr) { if (k >= 512) q8p_tq_k<TT, 2, true><<<g, b, sm, s>>>(w, gate, x, y, rows, k); else q8p_tq_k<TT, 1, true><<<g, b, sm, s>>>(w, gate, x, y, rows, k); } \
+        else { if (k >= 512) q8p_tq_k<TT, 2, false><<<g, b, sm, s>>>(w, nullptr, x, y, rows, k); else q8p_tq_k<TT, 1, false><<<g, b, sm, s>>>(w, nullptr, x, y, rows, k); } \
+        break;
+    switch (t) { QX(1) QX(2) QX(3) QX(4) QX(5) QX(6) QX(7) QX(8) default: return 1; }
+#undef QX
     return (int) cudaGetLastError();
 }
 

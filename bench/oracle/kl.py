@@ -50,4 +50,5 @@ def main():
         print(f"{d}: n={r['n']} KL mean {r['kl_mean']:.3e} p50 {r['kl_p50']:.3e} max {r['kl_max']:.3e}; "
               f"top-1 {100*r['top1']:.2f}%  top-5 overlap {100*r['top5']:.2f}%" + (f"  ({r['nonfinite']} non-finite)" if r['nonfinite'] else ''))
 
-main()
+if __name__ == "__main__":
+    main()

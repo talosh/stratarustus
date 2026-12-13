@@ -155,6 +155,34 @@ __global__ void __launch_bounds__(256) gdn_conv_seq_k(const float* __restrict__ 
     st[C + ch] = s1;
     st[2 * C + ch] = s2;
 }
+// T017: the conv is a 4-tap filter, not a recurrence: R rows per block instead of one block walking all t rows. Same
+// expression on the same four inputs: bitwise. gdn_conv_state_k then leaves the new state.
+template <int R>
+__global__ void __launch_bounds__(256) gdn_conv_rows_k(const float* __restrict__ raw, int ld, const float* __restrict__ w, const float* __restrict__ st,
+                                                       float* __restrict__ c, int C, int t) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x, i0 = blockIdx.y * R;
+    if (ch >= C) return;
+    const float4 wv = *(const float4*) (w + 4 * ch);
+    float r[R + 3];   // rows i0 - 3 .. i0 + R - 1; rows before 0 are the state
+#pragma unroll
+    for (int u = 0; u < R + 3; ++u) {
+        const int i = i0 - 3 + u;
+        r[u] = i < 0 ? st[(size_t) (i + 3) * C + ch] : i < t ? raw[(size_t) i * ld + ch] : 0.f;
+    }
+#pragma unroll
+    for (int u = 0; u < R; ++u) {
+        if (i0 + u >= t) break;
+        const float v = wv.x * r[u] + wv.y * r[u + 1] + wv.z * r[u + 2] + wv.w * r[u + 3];
+        c[(size_t) (i0 + u) * C + ch] = v * sigm(v);
+    }
+}
+// the state after t >= 3 rows: the last three
+__global__ void __launch_bounds__(256) gdn_conv_state_k(const float* __restrict__ raw, int ld, float* __restrict__ st, int C, int t) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= C) return;
+#pragma unroll
+    for (int u = 0; u < 3; ++u) st[(size_t) u * C + ch] = raw[(size_t) (t - 3 + u) * ld + ch];
+}
 __global__ void __launch_bounds__(128) gdn_qk_seq_k(const float* __restrict__ c, int C, float* __restrict__ qk, int NK) {
     __shared__ float sh[4];
     const int i = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
@@ -204,6 +232,112 @@ __global__ void __launch_bounds__(32) gdn_rec_seq_k(const float* __restrict__ c,
 #pragma unroll
     for (int kk = 0; kk < DK; ++kk) Sj[kk * DV + col] = s[kk];
 }
+// T015 (`WM_GDN_REC=0/1` forces; default on sm_70+): gdn_rec_seq_k is one warp per 32 columns (64 warps on the whole
+// card) carrying two 128-long dependent sums, so one warp's issue rate bounds it. Here 4 warps share a column set: warp w
+// owns kk in [32 w, 32 w + 32) in registers. All update their part at once, then extend the two running sums (this row's
+// output, the NEXT row's s . k) one after the other, so every term is added in gdn_rec_seq_k's order: bitwise equal.
+// Row i + 2 is requested while row i computes; decay / beta are computed 128 rows at a time.
+// (Four independent partial sums were faster still, but failed the KL gate: docs/rtx6000/EXPERIMENTS.md, T015.)
+__global__ void __launch_bounds__(128) gdn_rec_pipe_k(const float* __restrict__ c, int C, const float* __restrict__ qk, const float* __restrict__ bv,
+                                                      const float* __restrict__ av, int ld, const float* __restrict__ A, const float* __restrict__ dt_bias,
+                                                      float* __restrict__ S, float* __restrict__ oraw, int NK, int NV, int t) {
+    constexpr int P = 4, KP = DK / P;
+    __shared__ __align__(16) float q[3][DK], k[3][DK];  // rows i, i + 1 in use, i + 2 arriving
+    __shared__ float dec[2][128], bet[2][128], cs[32], co[32];  // the two running sums, handed from warp to warp
+    const int j = blockIdx.x, kh = j % NK, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, col = blockIdx.y * 32 + lane, k0 = w * KP;
+    float* Sj = S + (size_t) j * DK * DV + (size_t) k0 * DV + col;
+    float s[KP];
+#pragma unroll
+    for (int kk = 0; kk < KP; ++kk) s[kk] = Sj[kk * DV];
+    const float Aj = A[j], dtb = dt_bias[j];
+    const float* qkb = qk + (size_t) kh * 2 * DK + tid;
+    const size_t qs = (size_t) NK * 2 * DK;
+    const float* cv = c + 2 * NK * DK + j * DV + col;
+    float qn, kn;
+    auto req = [&](int i) {
+        const float* p = qkb + (size_t) min(i, t - 1) * qs;
+        qn = __ldg(p), kn = __ldg(p + DK);
+    };
+    auto scal = [&](int i) {
+        const int r = i + tid;
+        if (r < t) {
+            const float a = av[(size_t) r * ld + j] + dtb;
+            const float g = Aj * (a > 20.f ? a : log1pf(__expf(a)));
+            dec[(i >> 7) & 1][tid] = __expf(g);
+            bet[(i >> 7) & 1][tid] = sigm(bv[(size_t) r * ld + j]);
+        }
+    };
+    req(0);
+    q[0][tid] = qn, k[0][tid] = kn;
+    req(1);
+    q[1][tid] = qn, k[1][tid] = kn;
+    req(2);
+    scal(0);
+    float vn = __ldg(cv);
+    __syncthreads();
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        if (w == p) {
+            float a = p ? cs[lane] : 0.f;
+#pragma unroll
+            for (int kk = 0; kk < KP; kk += 4) {
+                const float4 n4 = *(const float4*) &k[0][k0 + kk];
+                a = fmaf(s[kk], n4.x, a);
+                a = fmaf(s[kk + 1], n4.y, a);
+                a = fmaf(s[kk + 2], n4.z, a);
+                a = fmaf(s[kk + 3], n4.w, a);
+            }
+            cs[lane] = a;
+        }
+        __syncthreads();
+    }
+    int cur = 0, nxt = 1, arr = 2;
+    for (int i = 0; i < t; ++i) {
+        const float vv = vn, beta = bet[(i >> 7) & 1][i & 127], decay = dec[(i >> 7) & 1][i & 127];
+        vn = __ldg(cv + (size_t) min(i + 1, t - 1) * C);
+        const float qa = qn, ka = kn;  // row i + 2, requested one row ago
+        req(i + 3);
+        const float delta = (vv - decay * cs[lane]) * beta;
+        if (i > 0 && w == 0) oraw[(size_t) (i - 1) * NV * DV + j * DV + col] = co[lane];  // the last row's output
+#pragma unroll
+        for (int kk = 0; kk < KP; kk += 4) {
+            const float4 k4 = *(const float4*) &k[cur][k0 + kk];
+            s[kk] = fmaf(s[kk], decay, k4.x * delta);
+            s[kk + 1] = fmaf(s[kk + 1], decay, k4.y * delta);
+            s[kk + 2] = fmaf(s[kk + 2], decay, k4.z * delta);
+            s[kk + 3] = fmaf(s[kk + 3], decay, k4.w * delta);
+        }
+        float4 q4[KP / 4], n4[KP / 4];
+#pragma unroll
+        for (int u = 0; u < KP / 4; ++u) q4[u] = *(const float4*) &q[cur][k0 + 4 * u], n4[u] = *(const float4*) &k[nxt][k0 + 4 * u];
+        __syncthreads();  // every warp has read cs / co of the last row
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+            if (w == p) {
+                float out = p ? co[lane] : 0.f, skv = p ? cs[lane] : 0.f;
+#pragma unroll
+                for (int u = 0; u < KP / 4; ++u) {
+                    const float qv[4] = {q4[u].x, q4[u].y, q4[u].z, q4[u].w}, nv[4] = {n4[u].x, n4[u].y, n4[u].z, n4[u].w};
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        out = fmaf(s[4 * u + v], qv[v], out);
+                        skv = fmaf(s[4 * u + v], nv[v], skv);
+                    }
+                }
+                co[lane] = out, cs[lane] = skv;
+            }
+            if (p + 1 < P) __syncthreads();
+        }
+        q[arr][tid] = qa, k[arr][tid] = ka;
+        if (((i + 1) & 127) == 0) scal(i + 1);
+        __syncthreads();
+        const int x = cur;
+        cur = nxt, nxt = arr, arr = x;
+    }
+    if (w == 0) oraw[(size_t) (t - 1) * NV * DV + j * DV + col] = co[lane];
+#pragma unroll
+    for (int kk = 0; kk < KP; ++kk) Sj[kk * DV] = s[kk];
+}
 __global__ void __launch_bounds__(128) gdn_out_seq_k(const float* __restrict__ oraw, const float* __restrict__ z, int ld, const float* __restrict__ norm,
                                                      float* __restrict__ o, int ldo, float eps, int NV) {
     __shared__ float sh[4];
@@ -234,9 +368,22 @@ extern "C" int wm_gdn_seq(const float* raw, const float* z, const float* b, cons
         if (cudaMalloc(&sc.c, need * 4) || cudaMalloc(&sc.qk, (size_t) t * nk * 2 * DK * 4) || cudaMalloc(&sc.oraw, (size_t) t * nv * DV * 4)) return 2;
         sc.cap = need;
     }
-    gdn_conv_seq_k<<<C / 256, 256, 0, s>>>(raw, ld, conv_w, conv_state, sc.c, C, t);
+    static const bool conv_rows = [] { const char* e = getenv("WM_GDN_CONV"); return !(e && e[0] == '0'); }();
+    if (conv_rows && t >= 16) {
+        gdn_conv_rows_k<8><<<dim3(C / 256, (t + 7) / 8), 256, 0, s>>>(raw, ld, conv_w, conv_state, sc.c, C, t);
+        gdn_conv_state_k<<<C / 256, 256, 0, s>>>(raw, ld, conv_state, C, t);
+    } else {
+        gdn_conv_seq_k<<<C / 256, 256, 0, s>>>(raw, ld, conv_w, conv_state, sc.c, C, t);
+    }
     gdn_qk_seq_k<<<dim3(t, nk), 128, 0, s>>>(sc.c, C, sc.qk, nk);
-    gdn_rec_seq_k<<<dim3(nv, DV / 32), 32, 0, s>>>(sc.c, C, sc.qk, b, a, ld, A, dt_bias, S, sc.oraw, nk, nv, t);
+    // T015: WM_GDN_REC = 0 one warp per column set, 1 four (bitwise the same; default on compute capability 7.0+)
+    static const int rec = [] { const char* e = getenv("WM_GDN_REC"); return e ? atoi(e) : -1; }();
+    static int cc[8] = {};
+    if (!cc[dev]) cudaDeviceGetAttribute(&cc[dev], cudaDevAttrComputeCapabilityMajor, dev);
+    const int mode = t < 16 ? 0 : rec >= 0 ? rec : cc[dev] >= 7 ? 1 : 0;
+    const dim3 g(nv, DV / 32);
+    if (mode == 1) gdn_rec_pipe_k<<<g, 128, 0, s>>>(sc.c, C, sc.qk, b, a, ld, A, dt_bias, S, sc.oraw, nk, nv, t);
+    else gdn_rec_seq_k<<<g, 32, 0, s>>>(sc.c, C, sc.qk, b, a, ld, A, dt_bias, S, sc.oraw, nk, nv, t);
     gdn_out_seq_k<<<dim3(t, nv), 128, 0, s>>>(sc.oraw, z, ld, norm, o, ldo, eps, nv);
     return (int) cudaGetLastError();
 }

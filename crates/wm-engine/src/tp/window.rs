@@ -519,11 +519,10 @@ impl<'a> TpEngine<'a> {
 
     /// The mixer over t rows: one projection launch for all rows, the recurrent / causal core row by row.
     fn mixer_rows(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, t: usize) -> R<()> {
-        sc.qx.set(&sc.x, t * D)?;
         match (&l.mixer, &mut ls.mix) {
             (Mixer::GdnPacked { proj, rows, w, out }, MixState::Gdn(gs)) => {
                 let pr = proj.rows();
-                proj.mvq_t(&sc.x, &sc.qx, &mut sc.big, t)?;
+                proj.mvx_t(&sc.x, &mut sc.qx, &mut sc.big, t)?;
                 let [r0, r1, r2, r3] = *rows;
                 let ok = out.k();
                 for j in 0..t {
@@ -535,12 +534,12 @@ impl<'a> TpEngine<'a> {
                     let dst = if j + 1 == t && t >= 2 && cu::gdn_live_last() { None } else { Some(j) };
                     cu::gdn_step_bank(w, gs, src, dst, &raw, &z, &bt, &al, &mut sc.core.slice_mut(j * ok, ok), EPS).map_err(e)?;
                 }
-                sc.qx.set(&sc.core, t * ok)?;
-                out.mvq_t(&sc.core, &sc.qx, &mut sc.o, t)
+                out.mvx_t(&sc.core, &mut sc.qx, &mut sc.o, t)
             }
             (Mixer::AttnPacked { proj, rows, q_norm, k_norm, out }, MixState::Attn(ast)) => {
                 let pr = proj.rows();
-                proj.mvq_t(&sc.x, &sc.qx, &mut sc.big, t)?;
+                let sel = self.qsa_branch(l, &mut ls.qsa, sc, t)?;
+                proj.mvx_t(&sc.x, &mut sc.qx, &mut sc.big, t)?;
                 let [r0, r1, r2] = *rows;
                 let ok = out.k();
                 if std::env::var("WM_ATTN_ROWS").as_deref() != Ok("0") {
@@ -554,9 +553,9 @@ impl<'a> TpEngine<'a> {
                             .map_err(e)?;
                     }
                 }
-                self.qsa_rows(l, ls, sc, t, &sc.big as *const _, pr, ok, 0)?;
-                sc.qx.set(&sc.mid, t * ok)?;
-                out.mvq_t(&sc.mid, &sc.qx, &mut sc.o, t)
+                sc.moe_join(sel)?;
+                self.qsa_rows(l, ls, sc, t, &sc.big as *const _, pr, ok, sel)?;
+                out.mvx_t(&sc.mid, &mut sc.qx, &mut sc.o, t)
             }
             _ => Err("verify windows need the packed planar mixers (WM_Q8_PLANES=1, WM_GDN_PACK / WM_ATTN_PACK on)".into()),
         }
@@ -571,19 +570,23 @@ impl<'a> TpEngine<'a> {
         let (ff, sff) = (l.ff, l.sh_gate.rows());
         // E059: router over all rows in one launch, experts grouped across rows (each expert's weights read once)
         let grouped = std::env::var("WM_WIN_GROUPED").as_deref() != Ok("0") && k == 8 && (ff == 256 || ff == 512);
-        sc.qx.set(&sc.x, t * D)?;
         // RC2-G3: the shared expert's gate/up + SwiGLU over all rows in one launch
         let sh_rows = rowk() && grouped && matches!((&l.sh_gate, &l.sh_up), (DevMat::Q8Planes(..), DevMat::Q8Planes(..)));
         // T009: with one launch for the shared expert's rows, it runs as a parallel branch of the captured graph (it shares
         // only x and its quantised rows with the router and the routed experts; the f32 router reads x itself)
         let branch = sh_rows && matches!(l.router, DevMat::F32(..));
+        if !branch {
+            sc.qx.set(&sc.x, t * D)?;
+        }
         let br = if branch {
             sc.moe_branch(|sc| {
                 if let (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) = (&l.sh_gate, &l.sh_up) {
-                    gate.swiglu_t(up, &sc.qx.q, &sc.qx.d, &mut sc.a, *rows, *kk, t).map_err(e)?;
+                    if !up.matvec_x(Some(gate), &sc.x, &mut sc.a, *rows, *kk, t).map_err(e)? {
+                        sc.qx.set(&sc.x, t * D)?;
+                        gate.swiglu_t(up, &sc.qx.q, &sc.qx.d, &mut sc.a, *rows, *kk, t).map_err(e)?;
+                    }
                 }
-                sc.qx.set(&sc.a, t * sff)?;
-                l.sh_down.mvq_t(&sc.a, &sc.qx, &mut sc.o, t)
+                l.sh_down.mvx_t(&sc.a, &mut sc.qx, &mut sc.o, t)
             })?
         } else {
             false

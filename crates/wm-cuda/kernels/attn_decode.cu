@@ -464,6 +464,72 @@ __global__ void __launch_bounds__(256) attn_sel_score64_k(const float* __restric
         if (qt == 0 && jj < ns) scs[((size_t) row * NH + g * 8 + h) * SEL_STRIDE + jj] = v * scale;
     }
 }
+// T014: attn_sel_score64_k (RF order) with U positions per thread: the q rows are read from shared memory once for the U
+// positions (there they are the bottleneck: 8 float4 loads for every float4 of K). THR threads = THR / 4 positions x 4
+// quarters, a block covers THR / 4 * U positions. Each (position, quarter, head) sum takes the same products in the same
+// order and the quarters reduce by the same shuffles: bitwise equal. grid (t, ceil(NSEL / (THR / 4 * U)), nkv)
+__device__ __forceinline__ void kvld8(const float* p, float4* o) { o[0] = __ldg((const float4*) p), o[1] = __ldg((const float4*) p + 1); }
+__device__ __forceinline__ void kvld8(const __half* p, float4* o) {
+    const uint4 u = __ldg((const uint4*) p);
+    const float2 a = __half22float2(*(const __half2*) &u.x), b = __half22float2(*(const __half2*) &u.y);
+    const float2 c = __half22float2(*(const __half2*) &u.z), d = __half22float2(*(const __half2*) &u.w);
+    o[0] = make_float4(a.x, a.y, b.x, b.y), o[1] = make_float4(c.x, c.y, d.x, d.y);
+}
+template <typename KT, int THR, int U>
+__global__ void __launch_bounds__(THR) attn_sel_score_mp_k(const float* __restrict__ q, const KT* __restrict__ kc, const int* __restrict__ sel,
+                                                           float* __restrict__ scs, const int* __restrict__ posp, int NH, int NKV, int dense_skip) {
+    constexpr int QS = HD / 4 + 4, PB = THR / 4;
+    const int row = blockIdx.x, g = blockIdx.z, t = threadIdx.x;
+    const int n_ctx = posp[row] + 1, j0 = blockIdx.y * PB * U;
+    if (dense_skip > 0 && n_ctx <= MAXCTX) return;
+    if (sel == nullptr && n_ctx > MAXCTX) return;
+    const int ns = n_sel(n_ctx);
+    if (j0 >= ns) return;
+    __shared__ __align__(16) float qs[8][4 * QS];
+#pragma unroll 4
+    for (int i = t; i < 8 * HD / 4; i += THR) {
+        const int h = i / (HD / 4), d = i % (HD / 4);  // float4 d of head h
+        *(float4*) &qs[h][(d / (HD / 16)) * QS + (d % (HD / 16)) * 4] = __ldg((const float4*) (q + ((size_t) row * NH + g * 8 + h) * HD) + d);
+    }
+    __syncthreads();
+    const int jl = t >> 2, qt = t & 3;
+    float acc[U][8];
+    const KT* kr[U];
+    bool ok[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+        const int jj = j0 + u * PB + jl;
+        ok[u] = jj < ns;
+        // positions past the list read the row of the block's first position; their sums are dropped
+        const int jr = ok[u] ? jj : j0;
+        kr[u] = kc + ((size_t) (sel ? sel[(size_t) row * NSEL + jr] : jr) * NKV + g) * HD + qt * (HD / 4);
+#pragma unroll
+        for (int h = 0; h < 8; ++h) acc[u][h] = 0.f;
+    }
+    for (int d = 0; d < HD / 4; d += 8) {
+        float4 kv[U][2];
+#pragma unroll
+        for (int u = 0; u < U; ++u) kvld8(kr[u] + d, kv[u]);
+#pragma unroll
+        for (int e = 0; e < 2; ++e)
+#pragma unroll
+            for (int h = 0; h < 8; ++h) {
+                const float4 qv = *(const float4*) &qs[h][qt * QS + d + 4 * e];
+#pragma unroll
+                for (int u = 0; u < U; ++u) acc[u][h] += qv.x * kv[u][e].x + qv.y * kv[u][e].y + qv.z * kv[u][e].z + qv.w * kv[u][e].w;
+            }
+    }
+    const float scale = rsqrtf((float) HD);
+#pragma unroll
+    for (int u = 0; u < U; ++u)
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            float v = acc[u][h];
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            if (qt == 0 && ok[u]) scs[((size_t) row * NH + g * 8 + h) * SEL_STRIDE + j0 + u * PB + jl] = v * scale;
+        }
+}
 // E093: the same partials with all 8 q heads of a kv head in one block: each V row is loaded once for the 8 heads
 // (attn_sel_pv_k loads it per head). grid (t, NSPLIT, nkv), 256 threads (d). Max / sum per head by one warp.
 template <typename VT = float>
@@ -662,7 +728,18 @@ extern "C" int wm_attn_sel_rows(const float* qg, const float* k, const float* v,
         s64 = !(e && e[0] == '0');
     }
     static const int rf = [] { const char* e = getenv("WM_ATTN_RF"); return !(e && e[0] == '0'); }();
-    if ((dense || (s64 && t >= 32)) && rf) { if (kh()) attn_sel_score64_k<__half, true><<<dim3(t, (NSEL + 63) / 64, nkv), 256, 0, s>>>(q, (__half*) kc, sel, scs, pos, nh, nkv, dense_skip); else attn_sel_score64_k<float, true><<<dim3(t, (NSEL + 63) / 64, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip); }
+    // T014: 6 positions per thread (default on compute capability 7.0+, WM_ATTN_SCMP=0/1 forces)
+    static const int mp = [] {
+        const char* e = getenv("WM_ATTN_SCMP");
+        if (e) return atoi(e);
+        int d = 0, c = 0;
+        cudaGetDevice(&d);
+        cudaDeviceGetAttribute(&c, cudaDevAttrComputeCapabilityMajor, d);
+        return c >= 7 ? 1 : 0;
+    }();
+    constexpr int MT = 128, MU = 6, MB = MT / 4 * MU;
+    if ((dense || (s64 && t >= 32)) && rf && mp) { if (kh()) attn_sel_score_mp_k<__half, MT, MU><<<dim3(t, (NSEL + MB - 1) / MB, nkv), MT, 0, s>>>(q, (__half*) kc, sel, scs, pos, nh, nkv, dense_skip); else attn_sel_score_mp_k<float, MT, MU><<<dim3(t, (NSEL + MB - 1) / MB, nkv), MT, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip); }
+    else if ((dense || (s64 && t >= 32)) && rf) { if (kh()) attn_sel_score64_k<__half, true><<<dim3(t, (NSEL + 63) / 64, nkv), 256, 0, s>>>(q, (__half*) kc, sel, scs, pos, nh, nkv, dense_skip); else attn_sel_score64_k<float, true><<<dim3(t, (NSEL + 63) / 64, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip); }
     else if (dense || (s64 && t >= 32)) { if (kh()) attn_sel_score64_k<__half><<<dim3((NSEL + 63) / 64, t, nkv), 256, 0, s>>>(q, (__half*) kc, sel, scs, pos, nh, nkv, dense_skip); else attn_sel_score64_k<float><<<dim3((NSEL + 63) / 64, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip); }
     else if (lat()) { if (kh()) attn_sel_score_l_k<__half><<<dim3((NSEL + 31) / 32, t, nkv), 256, 0, s>>>(q, (__half*) kc, sel, scs, pos, nh, nkv, dense_skip); else attn_sel_score_l_k<float><<<dim3((NSEL + 31) / 32, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip); }
     else { if (kh()) attn_sel_score_k<__half><<<dim3((NSEL + 31) / 32, t, nkv), 256, 0, s>>>(q, (__half*) kc, sel, scs, pos, nh, nkv, dense_skip); else attn_sel_score_k<float><<<dim3((NSEL + 31) / 32, t, nkv), 256, 0, s>>>(q, kc, sel, scs, pos, nh, nkv, dense_skip); }

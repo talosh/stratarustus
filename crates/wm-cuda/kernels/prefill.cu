@@ -245,6 +245,53 @@ __global__ void __launch_bounds__(256) moe_sort_k(const int* __restrict__ ids, i
         for (uint32_t m = eq(sw[i]); m; m &= m - 1) perm[o++] = 4 * i + ((__ffs(m) - 1) >> 3);
 }
 
+// T016: the same stable grouping over the whole card (moe_sort_k is one CTA on one SM): histograms of 256-pair blocks,
+// one scan per expert over the blocks, then each block places its pairs. hist [ceil(np / 256)][256].
+__global__ void __launch_bounds__(256) moe_hist_k(const int* __restrict__ ids, int np, int* __restrict__ hist) {
+    __shared__ int cnt[256];
+    const int t = threadIdx.x, p = blockIdx.x * 256 + t;
+    cnt[t] = 0;
+    __syncthreads();
+    if (p < np) atomicAdd(&cnt[ids[p] & 255], 1);
+    __syncthreads();
+    hist[p] = cnt[t];
+}
+__global__ void __launch_bounds__(256) moe_scan_k(int* __restrict__ hist, int nb, int* __restrict__ offs) {
+    __shared__ int c[2][256];
+    const int e = threadIdx.x;
+    int run = 0;
+#pragma unroll 4
+    for (int b = 0; b < nb; ++b) {
+        const int h = hist[b * 256 + e];
+        hist[b * 256 + e] = run;
+        run += h;
+    }
+    c[0][e] = run;
+    int a = 0;
+    for (int d = 1; d < 256; d <<= 1, a ^= 1) {   // inclusive scan over the experts
+        __syncthreads();
+        c[a ^ 1][e] = c[a][e] + (e >= d ? c[a][e - d] : 0);
+    }
+    __syncthreads();
+    offs[e] = c[a][e] - run;
+    if (e == 255) offs[256] = c[a][e];
+}
+__global__ void __launch_bounds__(256) moe_place_k(const int* __restrict__ ids, int np, const int* __restrict__ hist, const int* __restrict__ offs, int* __restrict__ perm) {
+    __shared__ uint32_t sw[64];
+    const int t = threadIdx.x, p = blockIdx.x * 256 + t;
+    if (t < 64) {
+        const int4 v = blockIdx.x * 256 + 4 * t < np ? *(const int4*) (ids + blockIdx.x * 256 + 4 * t) : make_int4(0, 0, 0, 0);
+        sw[t] = (uint32_t) (v.x & 255) | (uint32_t) (v.y & 255) << 8 | (uint32_t) (v.z & 255) << 16 | (uint32_t) v.w << 24;
+    }
+    __syncthreads();
+    if (p >= np) return;
+    const uint32_t e = (sw[t >> 2] >> (8 * (t & 3))) & 255, pat = e * 0x01010101u;
+    auto eq = [&](uint32_t w) { const uint32_t x = w ^ pat; return ~(((x & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | x | 0x7F7F7F7Fu); };
+    int r = __popc(eq(sw[t >> 2]) & ((1u << (8 * (t & 3))) - 1));   // equal ids before t in this block
+    for (int i = 0; i < (t >> 2); ++i) r += __popc(eq(sw[i]));
+    perm[offs[e] + hist[blockIdx.x * 256 + e] + r] = p;
+}
+
 // ---- grouped Q6_K x f32 GEMM. CTA: one expert, GM weight rows x GN pairs, K step GK; 256 threads.
 // Weights are decoded 16 values per thread (one quad run: 4 x 32-bit loads of ql and of qh, one scale, one d).
 constexpr int QKK = 256;
@@ -1115,6 +1162,15 @@ int wm_mmq_q8p_swiglu(const uint8_t* gate, const uint8_t* up, const int8_t* xq, 
         mmq_q8p_k<true, MB, 2><<<dim3((rows + MB - 1) / MB, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(gate, up, xq, xd, a, rows, k, t);
     else
         mmq_q8p_k<true><<<dim3((rows + MB - 1) / MB, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(gate, up, xq, xd, a, rows, k, t);
+    return (int) cudaGetLastError();
+}
+// T016: scratch [ceil(t * 8 / 256) * 256] ints; same output as wm_moe_sort
+int wm_moe_sort3(const int* ids, int t, int* offs, int* perm, int* scratch, void* s) {
+    const int np = t * 8, nb = (np + 255) / 256;
+    cudaStream_t st = (cudaStream_t) s;
+    moe_hist_k<<<nb, 256, 0, st>>>(ids, np, scratch);
+    moe_scan_k<<<1, 256, 0, st>>>(scratch, nb, offs);
+    moe_place_k<<<nb, 256, 0, st>>>(ids, np, scratch, offs, perm);
     return (int) cudaGetLastError();
 }
 // ids [t][8] -> offs [257], perm [t * k] (pairs p = row * 8 + slot; k must be 8)

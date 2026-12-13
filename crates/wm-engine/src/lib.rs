@@ -195,6 +195,21 @@ impl DevMat {
             }
         }
     }
+    /// t rows of f32 x [t][k], quantised here: one launch where the fused kernel applies (T012, sm_70+), else `Qx::set` +
+    /// `mvq_t`. Bit-identical either way; `xq` holds x's codes afterwards only in the second case.
+    fn mvx_t(&self, x: &DeviceBuffer<f32>, xq: &mut Qx, y: &mut DeviceBuffer<f32>, t: usize) -> R<()> {
+        if let DevMat::Q8Planes(w, r, k) = self {
+            if w.matvec_x(None, x, y, *r, *k, t).map_err(e)? {
+                return Ok(());
+            }
+        }
+        xq.set(x, t * self.k())?;
+        if t == 1 {
+            self.mvq(x, xq, y)
+        } else {
+            self.mvq_t(x, xq, y, t)
+        }
+    }
     /// y = W x (one token).
     fn mv(&self, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>) -> R<()> {
         match self {
@@ -405,6 +420,11 @@ impl Scratch {
     fn moe_branch(&mut self, f: impl FnOnce(&mut Self) -> R<()>) -> R<bool> {
         static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
         let on = ON.get_or_init(|| std::env::var("WM_MOE_CONC").ok().map(|v| v != "0")).unwrap_or_else(|| cu::compute_capability() >= 70);
+        self.branch(on, f)
+    }
+    /// Runs `f` on the side stream, forked from here, when `on` and a graph is being captured (true: the caller joins with
+    /// `moe_join` before it uses f's outputs); else in line (false).
+    fn branch(&mut self, on: bool, f: impl FnOnce(&mut Self) -> R<()>) -> R<bool> {
         if !on || !cu::capturing() || cu::side() {
             return f(self).map(|_| false);
         }

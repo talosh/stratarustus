@@ -151,7 +151,7 @@ impl<'a> TpEngine<'a> {
             cu::set_device(self.devs[c]).map_err(e)?;
             sc.push(PrefillScratch::new(&self.layers[0][c], cap)?);
             offs.push(DeviceBuffer::new(257).map_err(e)?);
-            perm.push(DeviceBuffer::new(cap * 8).map_err(e)?);
+            perm.push(DeviceBuffer::new(cu::moe_perm_len(cap)).map_err(e)?);
             inj.push(DeviceBuffer::new(cap * 4).map_err(e)?);
             gr.push(cu::GrChunk::new(cap).map_err(e)?);
             dense.push(if std::env::var("WM_ATTN_DENSE").as_deref() != Ok("0") { Some(cu::QsaScratch::new(cu::ATTN_MAX_CTX, QSA_ROWS, 8).map_err(e)?) } else { None });

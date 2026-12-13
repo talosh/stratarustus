@@ -578,11 +578,15 @@ impl<'a> TpEngine<'a> {
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).
     fn mixer(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, slot: Option<*mut f32>) -> R<()> {
-        let outp = |out: &DevMat, x: &DeviceBuffer<f32>, qx: &Qx, y: &mut DeviceBuffer<f32>| -> R<()> {
+        // quantises x itself (T012)
+        let outp = |out: &DevMat, x: &DeviceBuffer<f32>, qx: &mut Qx, y: &mut DeviceBuffer<f32>| -> R<()> {
             match (slot, out) {
-                (Some(p), DevMat::Q8Planes(w, r, k)) => w.matvec2(&qx.q, &qx.d, y, p, *r, *k).map_err(e),
+                (Some(p), DevMat::Q8Planes(w, r, k)) => {
+                    qx.set(x, *k)?;
+                    w.matvec2(&qx.q, &qx.d, y, p, *r, *k).map_err(e)
+                }
                 (Some(_), _) => Err("E051 needs planar output projections".into()),
-                (None, _) => out.mvq(x, qx, y),
+                (None, _) => out.mvx_t(x, qx, y, 1),
             }
         };
         match (&l.mixer, &mut ls.mix) {
@@ -593,28 +597,25 @@ impl<'a> TpEngine<'a> {
                 beta.mvq(&sc.x, &sc.qx, &mut sc.k)?;
                 alpha.mvq(&sc.x, &sc.qx, &mut sc.v)?;
                 cu::gdn_step(w, gs, &sc.big, &sc.mid, &sc.k, &sc.v, &mut sc.core, EPS).map_err(e)?;
-                sc.qx.set(&sc.core, out.k())?;
-                outp(out, &sc.core, &sc.qx, &mut sc.o)
+                outp(out, &sc.core, &mut sc.qx, &mut sc.o)
             }
             (Mixer::GdnPacked { proj, rows, w, out }, MixState::Gdn(gs)) => {
-                sc.qx.set(&sc.x, D)?;
-                proj.mvq(&sc.x, &sc.qx, &mut sc.big)?;
+                proj.mvx_t(&sc.x, &mut sc.qx, &mut sc.big, 1)?;
                 let [r0, r1, r2, r3] = *rows;
                 let (raw, z) = (sc.big.slice(0, r0), sc.big.slice(r0, r1));
                 let (bt, al) = (sc.big.slice(r0 + r1, r2), sc.big.slice(r0 + r1 + r2, r3));
                 cu::gdn_step(w, gs, &raw, &z, &bt, &al, &mut sc.core, EPS).map_err(e)?;
-                sc.qx.set(&sc.core, out.k())?;
-                outp(out, &sc.core, &sc.qx, &mut sc.o)
+                outp(out, &sc.core, &mut sc.qx, &mut sc.o)
             }
             (Mixer::AttnPacked { proj, rows, q_norm, k_norm, out }, MixState::Attn(ast)) => {
-                sc.qx.set(&sc.x, D)?;
-                proj.mvq(&sc.x, &sc.qx, &mut sc.big)?;
+                let sel = self.qsa_branch(l, &mut ls.qsa, sc, 1)?;
+                proj.mvx_t(&sc.x, &mut sc.qx, &mut sc.big, 1)?;
                 let [r0, r1, r2] = *rows;
                 let (qg, kk, vv) = (sc.big.slice(0, r0), sc.big.slice(r0, r1), sc.big.slice(r0 + r1, r2));
                 cu::attn_decode_at(&qg, &kk, &vv, q_norm, k_norm, ast, &mut sc.mid, &sc.pos, self.rope_dims, self.rope_base, EPS).map_err(e)?;
-                self.qsa_rows(l, ls, sc, 1, &sc.big as *const _, 0, 0, 0)?;
-                sc.qx.set(&sc.mid, out.k())?;
-                outp(out, &sc.mid, &sc.qx, &mut sc.o)
+                sc.moe_join(sel)?;
+                self.qsa_rows(l, ls, sc, 1, &sc.big as *const _, 0, 0, sel)?;
+                outp(out, &sc.mid, &mut sc.qx, &mut sc.o)
             }
             (Mixer::Attn { q, k, v, q_norm, k_norm, out }, MixState::Attn(ast)) => {
                 sc.qx.set(&sc.x, D)?;
@@ -622,9 +623,8 @@ impl<'a> TpEngine<'a> {
                 k.mvq(&sc.x, &sc.qx, &mut sc.k)?;
                 v.mvq(&sc.x, &sc.qx, &mut sc.v)?;
                 cu::attn_decode_at(&sc.big, &sc.k, &sc.v, q_norm, k_norm, ast, &mut sc.mid, &sc.pos, self.rope_dims, self.rope_base, EPS).map_err(e)?;
-                self.qsa_rows(l, ls, sc, 1, &sc.big as *const _, 0, 0, 0)?;
-                sc.qx.set(&sc.mid, out.k())?;
-                outp(out, &sc.mid, &sc.qx, &mut sc.o)
+                self.qsa_rows(l, ls, sc, 1, &sc.big as *const _, 0, 0, false)?;
+                outp(out, &sc.mid, &mut sc.qx, &mut sc.o)
             }
             _ => unreachable!(),
         }
@@ -634,7 +634,7 @@ impl<'a> TpEngine<'a> {
     /// the selection, and the sparse attention of the rows past ATTN_MAX_CTX into sc.mid (row stride `o_stride`, the
     /// q|gate rows at `qkv` + j * `in_stride`). No-op when the state has no QSA caches (capacity <= ATTN_MAX_CTX).
     #[allow(clippy::too_many_arguments)]
-    fn qsa_rows(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, t: usize, qkv: *const DeviceBuffer<f32>, in_stride: usize, o_stride: usize, _r: usize) -> R<()> {
+    fn qsa_rows(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, t: usize, qkv: *const DeviceBuffer<f32>, in_stride: usize, o_stride: usize, selected: bool) -> R<()> {
         let Some(qs) = sc.qsa.as_mut() else {
             return Ok(());
         };
@@ -644,7 +644,26 @@ impl<'a> TpEngine<'a> {
         let MixState::Attn(ast) = &mut ls.mix else {
             return Ok(());
         };
-        self.qsa_attn(l, &mut ls.qsa, ast, qs, &sc.x, &sc.pos, qkv, in_stride, &mut sc.mid, o_stride, t, false)
+        self.qsa_attn(l, &mut ls.qsa, ast, qs, &sc.x, &sc.pos, qkv, in_stride, &mut sc.mid, o_stride, t, false, selected)
+    }
+
+    /// T013 (sm_70+, `WM_QSA_CONC=0/1` forces): inside a captured graph, the QSA indexer keys and the selection of t rows
+    /// (they read only sc.x, sc.pos and the layer's QSA cache) run as a parallel branch beside the attention projection and
+    /// prep. True: the caller joins (`Scratch::moe_join`) before `qsa_rows(.., selected = true)`. Same kernels, same bits.
+    fn qsa_branch(&self, l: &TpLayer, cache: &mut Option<cu::QsaCache>, sc: &mut Scratch, t: usize) -> R<bool> {
+        static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let on = ON.get_or_init(|| std::env::var("WM_QSA_CONC").ok().map(|v| v != "0")).unwrap_or_else(|| cu::compute_capability() >= 70);
+        let (Some(w), Some(cache)) = (&l.qsa, cache.as_mut()) else {
+            return Ok(false);
+        };
+        if !on || !cu::capturing() || cu::side() || sc.qsa.is_none() {
+            return Ok(false);
+        }
+        sc.branch(true, |sc| {
+            let qs = sc.qsa.as_mut().unwrap();
+            cu::qsa_keys(w, cache, &sc.x, D, &sc.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+            cu::qsa_select(w, cache, qs, &sc.x, D, &sc.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)
+        })
     }
 
     /// A3: QSA keys, selection and sparse attention of t consecutive rows (x [t][D], positions `pos`, q|gate rows of
@@ -653,13 +672,15 @@ impl<'a> TpEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn qsa_attn(
         &self, l: &TpLayer, cache: &mut Option<cu::QsaCache>, ast: &mut cu::AttnDevState, qs: &mut cu::QsaScratch, x: &DeviceBuffer<f32>, pos: &DeviceBuffer<i32>, qkv: &DeviceBuffer<f32>, in_stride: usize,
-        o: &mut DeviceBuffer<f32>, o_stride: usize, t: usize, prep: bool,
+        o: &mut DeviceBuffer<f32>, o_stride: usize, t: usize, prep: bool, selected: bool,
     ) -> R<()> {
         let (Some(w), Some(cache)) = (&l.qsa, cache.as_mut()) else {
             return Ok(());
         };
-        cu::qsa_keys(w, cache, x, D, pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
-        cu::qsa_select(w, cache, qs, x, D, pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+        if !selected {
+            cu::qsa_keys(w, cache, x, D, pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+            cu::qsa_select(w, cache, qs, x, D, pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+        }
         let (qn, kn, k_off, v_off) = match &l.mixer {
             Mixer::AttnPacked { q_norm, k_norm, rows, .. } => (q_norm, k_norm, rows[0], rows[0] + rows[1]),
             Mixer::Attn { q_norm, k_norm, .. } if !prep => (q_norm, k_norm, 0, 0),
@@ -869,20 +890,23 @@ impl<'a> TpEngine<'a> {
         let k = self.reference.n_used();
         // the shared expert (T009: a parallel branch of the captured graph; it shares only x with the routed experts)
         let br = sc.moe_branch(|sc| {
-            sc.qx.set(&sc.x, D)?;
             let sff = l.sh_gate.rows();
             match (&l.sh_gate, &l.sh_up) {
                 (DevMat::Q8Planes(gate, rows, k), DevMat::Q8Planes(up, ur, uk)) if (rows, k) == (ur, uk) => {
+                    if up.matvec_x(Some(gate), &sc.x, &mut sc.a, *rows, *k, 1).map_err(e)? {
+                        return l.sh_down.mvx_t(&sc.a, &mut sc.qx, &mut sc.o, 1); // T012
+                    }
+                    sc.qx.set(&sc.x, D)?;
                     gate.swiglu(up, &sc.qx.q, &sc.qx.d, &mut sc.a, *rows, *k).map_err(e)?; // E038
                 }
                 _ => {
+                    sc.qx.set(&sc.x, D)?;
                     l.sh_gate.mvq(&sc.x, &sc.qx, &mut sc.g)?;
                     l.sh_up.mvq(&sc.x, &sc.qx, &mut sc.u)?;
                     cu::swiglu(&sc.g, &sc.u, &mut sc.a, sff).map_err(e)?;
                 }
             }
-            sc.qx.set(&sc.a, sff)?;
-            l.sh_down.mvq(&sc.a, &sc.qx, &mut sc.o)
+            l.sh_down.mvx_t(&sc.a, &mut sc.qx, &mut sc.o, 1)
         })?;
         l.router.mv(&sc.x, &mut sc.logits_r)?; // rows: experts (+ the shared-expert gate when merged)
         let merged = l.router.rows() == self.reference.n_expert() + 1;

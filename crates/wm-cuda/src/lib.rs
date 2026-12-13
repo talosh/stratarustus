@@ -99,6 +99,7 @@ mod sys {
             gate: *const u8, up: *const u8, xq: *const i8, xd: *const f32, a: *mut f32,
             rows: c_int, k: c_int, stream: *mut c_void,
         ) -> c_int;
+        pub fn wm_q8_planes_matvec_x(w: *const u8, gate: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_q8_planes_swiglu_t(gate: *const u8, up: *const u8, xq: *const i8, xd: *const f32, a: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_hc_gr_a(
             h: *const f32,
@@ -1937,6 +1938,18 @@ impl Q8Planes {
         })
     }
 
+    /// T012: quantise x [t][k] and multiply in one launch, y [t][rows] (`gate`: silu(gate . x) * (self . x)), bit-identical
+    /// to `quantize_x_q8` + `matvec_t` / `swiglu_t`. Ok(false): not for this device, mode or shape; nothing was launched.
+    pub fn matvec_x(&self, gate: Option<&Self>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<bool> {
+        assert!(k % 32 == 0 && self.0.len() == rows * (k / 32) * 34 && x.len() >= t * k && y.len() >= t * rows);
+        assert!(gate.is_none_or(|g| g.0.len() == self.0.len()));
+        let g = gate.map_or(std::ptr::null(), |g| g.0.as_ptr());
+        match unsafe { sys::wm_q8_planes_matvec_x(self.0.as_ptr(), g, x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream()) } {
+            100 => Ok(false),
+            r => ck(r).map(|_| true),
+        }
+    }
+
     /// V5: y[i] = row idx[i] . x for i < n (rows = this matrix's row count); bit-identical to the native Q8_0
     /// kernel on a copy of those rows. Default int8 activations only (errors otherwise).
     pub fn gather(&self, idx: &DeviceBuffer<i32>, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, n: usize, rows: usize, k: usize) -> Result<()> {
@@ -2441,6 +2454,7 @@ mod sys_pf {
         pub fn wm_mmq_q8p(w: *const u8, xq: *const i8, xd: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_mmq_q8p_swiglu(g: *const u8, u: *const u8, xq: *const i8, xd: *const f32, a: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_moe_route_rows(logits: *const f32, rr: c_int, n_exp: c_int, k: c_int, ids: *mut i32, w: *mut f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_sort3(ids: *const i32, t: c_int, offs: *mut i32, perm: *mut i32, scratch: *mut i32, s: *mut c_void) -> c_int;
         pub fn wm_moe_sort(ids: *const i32, t: c_int, offs: *mut i32, perm: *mut i32, s: *mut c_void) -> c_int;
         pub fn wm_moe_gate_up_g(g: *const c_void, u: *const c_void, offs: *const i32, perm: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, max_pairs: c_int, s: *mut c_void) -> c_int;
         pub fn wm_moe_down_g(d: *const c_void, offs: *const i32, perm: *const i32, a: *const f32, yp: *mut f32, ff: c_int, dim: c_int, max_pairs: c_int, s: *mut c_void) -> c_int;
@@ -2472,9 +2486,21 @@ pub fn moe_route_rows(logits: &DeviceBuffer<f32>, rr: usize, n_exp: usize, k: us
     assert!(logits.len() >= t * rr && ids.len() >= t * 8 && w.len() >= t * 8);
     ck(unsafe { sys_pf::wm_moe_route_rows(logits.as_ptr(), rr as c_int, n_exp as c_int, k as c_int, ids.as_mut_ptr(), w.as_mut_ptr(), t as c_int, cur_stream()) })
 }
+/// Length of `moe_sort`'s `perm` for up to t rows, its scratch included.
+pub fn moe_perm_len(t: usize) -> usize {
+    t * 8 + (t * 8).next_multiple_of(256)
+}
 /// A4: (row, slot) pairs grouped by expert: offs [257], perm [t * 8].
 pub fn moe_sort(ids: &DeviceBuffer<i32>, t: usize, offs: &mut DeviceBuffer<i32>, perm: &mut DeviceBuffer<i32>) -> Result<()> {
     assert!(ids.len() >= t * 8 && offs.len() >= 257 && perm.len() >= t * 8);
+    // T016: past a few blocks, the whole-card sort with the second half of a `moe_perm_len` buffer as scratch
+    // (WM_MOE_SORT=1 keeps the one-CTA kernel); same output
+    static ONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if t >= 128 && perm.len() >= moe_perm_len(t) && !*ONE.get_or_init(|| std::env::var("WM_MOE_SORT").as_deref() == Ok("1")) {
+        let p = perm.as_mut_ptr();
+        // SAFETY: the scratch starts past the t * 8 outputs and fits (checked above).
+        return ck(unsafe { sys_pf::wm_moe_sort3(ids.as_ptr(), t as c_int, offs.as_mut_ptr(), p, p.add(t * 8), cur_stream()) });
+    }
     ck(unsafe { sys_pf::wm_moe_sort(ids.as_ptr(), t as c_int, offs.as_mut_ptr(), perm.as_mut_ptr(), cur_stream()) })
 }
 /// A4: a [t * 8][ff] per pair (grouped by expert).

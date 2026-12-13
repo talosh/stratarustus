@@ -238,3 +238,31 @@ fn prefill_kernels_match_and_time() {
         }
     }
 }
+
+/// T016: the whole-card grouping sort gives the stable sort by expert, as the one-CTA kernel does.
+#[test]
+fn moe_sort_is_stable_by_expert() {
+    let Some(dev) = gpu_tests_enabled() else {
+        return;
+    };
+    set_device(dev).unwrap();
+    for (n, t) in [1usize, 7, 127, 128, 129, 200, 1000, 1024, 2048].into_iter().enumerate() {
+        let mut s = 0x9e37_79b9u32.wrapping_add(n as u32);
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+        // skewed routing: half of the pairs go to 16 experts; the extremes 0 and 255 occur
+        let ids: Vec<i32> = (0..t * 8).map(|_| if rnd() & 1 == 0 { (rnd() % 16 * 17) as i32 } else { (rnd() % 256) as i32 }).collect();
+        let di = DeviceBuffer::from_slice(&ids).unwrap();
+        let (mut offs, mut perm) = (DeviceBuffer::<i32>::new(257).unwrap(), DeviceBuffer::<i32>::new(moe_perm_len(t)).unwrap());
+        moe_sort(&di, t, &mut offs, &mut perm).unwrap();
+        let mut want: Vec<i32> = (0..(t * 8) as i32).collect();
+        want.sort_by_key(|&p| ids[p as usize]);
+        assert_eq!(&perm.to_vec().unwrap()[..t * 8], &want[..], "t {t}");
+        let o: Vec<i32> = (0..=256).map(|e| ids.iter().filter(|&&i| i < e).count() as i32).collect();
+        assert_eq!(offs.to_vec().unwrap(), o, "t {t}");
+    }
+}
