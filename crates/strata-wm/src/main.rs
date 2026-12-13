@@ -1,5 +1,6 @@
 //! strata-wm: the stratarustus CLI (M2). Subcommands: inspect-model, tensor-stats, doctor, oracle-compare.
 mod serve;
+mod vision;
 use std::process::ExitCode;
 use wm_core::gguf::GgufFile;
 use wm_core::model::{Census, Qwen4Params};

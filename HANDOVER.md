@@ -152,6 +152,10 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - The binary links `libcudart.so.12` dynamically (like `strata-wm`), so the unit sets `LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64`.
 - The kernels must keep 0-byte stack frames (check with `nvcc -Xptxas -v`): the context sets the stack limit to 0 (EM2).
 
+## Pictures (V1)
+
+See docs/VISION.md: reader build, the run config's `vision` section, the projector's source and hash, tests. The webcam's MJPG frames need the standard Huffman tables inserted before the reader sees them (ikuri `/frame` does it).
+
 ## Gotchas
 
 - `train-driver.service` keeps an old in-memory copy of `trainctl` until restarted. That copy once revived a removed LLM unit (2026-12-09). Since the RC2 cutover it does not know the rc2 profiles until the owner restarts it (training jobs then wait instead of evicting RC2).

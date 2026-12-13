@@ -13,7 +13,7 @@ use wm_cuda as cu;
 use wm_cuda::DeviceBuffer;
 
 mod tp;
-pub use tp::{TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
+pub use tp::{ImgRows, TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
 
 const D: usize = 2048;
 const H: usize = 8192;
@@ -946,6 +946,30 @@ impl<'a> AnyEngine<'a> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.restore(s, ck),
             _ => Err("checkpoints need the H2 engine".into()),
+        }
+    }
+    /// V1: whether this engine can take pictures (the H2 engine with chunked prefill: the prompt rows are staged on
+    /// the host, where picture rows replace token embeddings)
+    pub fn images_ok(&self) -> bool {
+        matches!(self, AnyEngine::Tp(en) if en.chunked_prefill_on())
+    }
+    /// V1: picture rows for the next prompt pass (None: text only)
+    pub fn set_images(&self, st: &mut AnyState, img: Option<ImgRows>) -> R<()> {
+        match st {
+            AnyState::Tp(s) => {
+                s.img = img;
+                Ok(())
+            }
+            _ if img.is_none() => Ok(()),
+            _ => Err("pictures need the H2 engine".into()),
+        }
+    }
+    /// V1: the M-RoPE (t, h, w) table of cells 0.. (None: the identity, text)
+    pub fn set_mrope(&self, st: &mut AnyState, tab: Option<&[i32]>) -> R<()> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.set_mrope(s, tab),
+            _ if tab.is_none() => Ok(()),
+            _ => Err("pictures need the H2 engine".into()),
         }
     }
     pub fn prefill_progress(&self, st: &mut AnyState, tokens: &[u32], next: u32, cb: &mut dyn FnMut(usize) -> bool) -> R<usize> {
