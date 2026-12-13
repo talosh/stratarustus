@@ -664,6 +664,20 @@ pub fn stream_new() -> Result<*mut c_void> {
     ck(unsafe { sys::cudaStreamCreate(&mut st) })?;
     Ok(st)
 }
+/// Streams of their own on the current device, created once: 0 = `PipeXchg` uploads (T019), 1 = prompt staging (T020).
+pub fn aux_stream(k: usize) -> Result<*mut c_void> {
+    static AS: std::sync::Mutex<[Vec<usize>; 2]> = std::sync::Mutex::new([Vec::new(), Vec::new()]);
+    let d = CUR_DEV.with(|c| c.get()) as usize;
+    let mut g = AS.lock().unwrap();
+    let v = &mut g[k];
+    if v.len() <= d {
+        v.resize(d + 1, 0);
+    }
+    if v[d] == 0 {
+        v[d] = stream_new()? as usize;
+    }
+    Ok(v[d] as *mut c_void)
+}
 /// The current device's KV copy stream (created once).
 pub fn kv_copy_stream() -> Result<*mut c_void> {
     static CS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -694,6 +708,13 @@ pub fn copy_h2d_async<T: Copy>(dst: &mut DeviceBuffer<T>, src: &PinnedHost<T>, o
     assert!(off + n <= src.len && n <= dst.len);
     let sz = std::mem::size_of::<T>();
     ck(unsafe { sys::cudaMemcpyAsync(dst.ptr, (src.ptr as *const u8).add(off * sz) as *const c_void, n * sz, 1, cur_stream()) })
+}
+
+/// `copy_h2d_async` on stream `s`.
+pub fn copy_h2d_on<T: Copy>(s: *mut c_void, dst: &mut DeviceBuffer<T>, src: &PinnedHost<T>, off: usize, n: usize) -> Result<()> {
+    assert!(off + n <= src.len && n <= dst.len);
+    let sz = std::mem::size_of::<T>();
+    ck(unsafe { sys::cudaMemcpyAsync(dst.ptr, (src.ptr as *const u8).add(off * sz) as *const c_void, n * sz, 1, s) })
 }
 
 /// Async device -> device copy of `src` (whole buffer) into `dst`, on the default stream (capturable).
@@ -937,31 +958,38 @@ impl Allreduce2 {
 /// slots as DMA copies on each card's side stream (copy engines, no SMs), ordered by events, so one half's exchange
 /// overlaps the other half's compute. `start(h, ..)` after the main stream enqueued the producers of half h;
 /// `finish(h, ..)` before its consumers: x_c += x_peer on the main stream (same sum as `Allreduce2::run`).
-/// Slot safety: card c's copy into slot k % NS is behind (on its serial side stream) its read of the peer's call
-/// k - 1, which is behind the peer's read of call k - 2; NS = 4 > 2. A half's receive buffer is rewritten only after
-/// the main stream's `used` record of the previous `finish` on it.
+/// T019: a call goes in up to `PIPE_PIECES` pieces, downloads on the side stream and uploads on a stream of their own, so
+/// the upload of piece i overlaps the peer's download of piece i + 1 (PCIe is full duplex) instead of waiting for the
+/// whole half. `WM_PF_XPIECES=1` sends it whole.
+/// Slot safety: card c writes slot k % NS only after the peer's uploads of the previous call of the same half (`recvd`,
+/// at least two calls back as the halves alternate, on the peer's serial upload stream) are done; NS = 4 > 2. A half's
+/// receive buffer is rewritten only after the main stream's `used` record of the previous `finish` on it.
 pub struct PipeXchg {
     devs: [i32; 2],
     host: [PinnedHost<f32>; 2],
     recv: [[DeviceBuffer<f32>; 2]; 2],
     prod: [[Event; 2]; 2],
-    sent: [[Event; 2]; 2],
+    sent: [[Vec<Event>; 2]; 2],
     recvd: [[Event; 2]; 2],
     used: [[Event; 2]; 2],
     cap: usize,
     calls: usize,
+    pieces: usize,
 }
 const PIPE_NS: usize = 4;
+const PIPE_PIECES: usize = 4;
 impl PipeXchg {
     /// cap: floats per half (rows of a half x 2048).
     pub fn new(devs: [i32; 2], cap: usize) -> Result<Self> {
         let _m = mem::scope(mem::Tag::Xchg);
-        let ev = |d: i32| -> Result<[[Event; 2]; 4]> {
+        let pieces = std::env::var("WM_PF_XPIECES").ok().and_then(|v| v.parse().ok()).unwrap_or(PIPE_PIECES).clamp(1, 16);
+        let ev = |d: i32| -> Result<([[Event; 2]; 3], [Vec<Event>; 2])> {
             set_device(d)?;
-            Ok([[Event::new()?, Event::new()?], [Event::new()?, Event::new()?], [Event::new()?, Event::new()?], [Event::new()?, Event::new()?]])
+            let many = || (0..pieces).map(|_| Event::new()).collect::<Result<Vec<_>>>();
+            Ok(([[Event::new()?, Event::new()?], [Event::new()?, Event::new()?], [Event::new()?, Event::new()?]], [many()?, many()?]))
         };
-        let [p0, s0, r0, u0] = ev(devs[0])?;
-        let [p1, s1, r1, u1] = ev(devs[1])?;
+        let ([p0, r0, u0], s0) = ev(devs[0])?;
+        let ([p1, r1, u1], s1) = ev(devs[1])?;
         set_device(devs[0])?;
         let rv0 = [DeviceBuffer::new(cap)?, DeviceBuffer::new(cap)?];
         set_device(devs[1])?;
@@ -976,30 +1004,41 @@ impl PipeXchg {
             used: [u0, u1],
             cap,
             calls: 0,
+            pieces,
         })
     }
     pub fn start(&mut self, h: usize, x0: &DeviceBuffer<f32>, x1: &DeviceBuffer<f32>, n: usize) -> Result<()> {
         assert!(h < 2 && n <= self.cap && x0.len() >= n && x1.len() >= n);
         let off = (self.calls % PIPE_NS) * self.cap;
         self.calls += 1;
+        // piece boundaries on 4 Ki elements
+        let step = n.div_ceil(self.pieces).next_multiple_of(4096);
+        let parts: Vec<(usize, usize)> = (0..self.pieces).map(|i| (i * step, n.min((i + 1) * step))).filter(|(a, b)| a < b).collect();
         let xs = [x0, x1];
         for c in 0..2 {
             set_device(self.devs[c])?;
             self.prod[c][h].record()?;
             set_side(true);
-            self.prod[c][h].wait()?;
-            copy_d2h_async(&self.host[c], off, xs[c], n)?;
-            self.sent[c][h].record()?;
+            let down = cur_stream();
             set_side(false);
+            self.prod[c][h].wait_on(down)?;
+            self.recvd[1 - c][h].wait_on(down)?;
+            for (i, &(a, b)) in parts.iter().enumerate() {
+                // SAFETY: a < b <= n, within x (checked above) and the slot (n <= cap); ordered by the events.
+                ck(unsafe { sys::cudaMemcpyAsync(self.host[c].ptr.cast::<f32>().add(off + a) as *mut c_void, xs[c].ptr.cast::<f32>().add(a) as *const c_void, (b - a) * 4, 2, down) })?;
+                self.sent[c][h][i].record_on(down)?;
+            }
         }
         for c in 0..2 {
             set_device(self.devs[c])?;
-            set_side(true);
-            self.sent[1 - c][h].wait()?;
-            self.used[c][h].wait()?;
-            copy_h2d_async(&mut self.recv[c][h], &self.host[1 - c], off, n)?;
-            self.recvd[c][h].record()?;
-            set_side(false);
+            let up = aux_stream(0)?;
+            self.used[c][h].wait_on(up)?;
+            for (i, &(a, b)) in parts.iter().enumerate() {
+                self.sent[1 - c][h][i].wait_on(up)?;
+                // SAFETY: as above; recv holds cap >= n elements.
+                ck(unsafe { sys::cudaMemcpyAsync(self.recv[c][h].ptr.cast::<f32>().add(a) as *mut c_void, self.host[1 - c].ptr.cast::<f32>().add(off + a) as *const c_void, (b - a) * 4, 1, up) })?;
+            }
+            self.recvd[c][h].record_on(up)?;
         }
         Ok(())
     }
@@ -2170,6 +2209,28 @@ pub fn ple_at(w: &PleWeights, st: &mut PleDevState, key: &DeviceBuffer<f32>, val
             h.as_mut_ptr(),
             pos.as_ptr(),
             eps,
+            cur_stream(),
+        )
+    })
+}
+
+mod sys_ple {
+    use std::os::raw::{c_int, c_void};
+    extern "C" {
+        #[allow(clippy::too_many_arguments)]
+        pub fn wm_ple_rows(
+            key: *const f32, value: *const f32, gk: *const f32, gq: *const f32, gc: *const f32, conv_w: *const f32, ring: *mut f32, h: *mut f32, pos: *const i32, eps: f32, t: c_int, s: *mut c_void,
+        ) -> c_int;
+    }
+}
+/// T018: `ple_at` over t consecutive rows (key [t][8192], value [t][2048], h [t][8192], pos: the first row's position)
+/// in three launches; bitwise equal to t `ple_at` calls.
+#[allow(clippy::too_many_arguments)]
+pub fn ple_rows(w: &PleWeights, st: &mut PleDevState, key: &DeviceBuffer<f32>, value: &DeviceBuffer<f32>, h: &mut DeviceBuffer<f32>, pos: &DeviceBuffer<i32>, t: usize, eps: f32) -> Result<()> {
+    assert!(t >= 1 && key.len() >= t * 8192 && value.len() >= t * 2048 && h.len() >= t * 8192 && pos.len() >= 1);
+    ck(unsafe {
+        sys_ple::wm_ple_rows(
+            key.as_ptr(), value.as_ptr(), w.norm_key.as_ptr(), w.norm_query.as_ptr(), w.norm_conv.as_ptr(), w.conv.as_ptr(), st.ring.as_mut_ptr(), h.as_mut_ptr(), pos.as_ptr(), eps, t as c_int,
             cur_stream(),
         )
     })

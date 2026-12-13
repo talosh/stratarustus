@@ -20,7 +20,7 @@ int main() {
     std::mt19937 g(1);
     struct S { const char* n; int rows, k; bool sw; } sh[] = {{"proj 4608x2048", 4608, 2048, false}, {"qkv 8704x2048", 8704, 2048, false}, {"out 2048x4096", 2048, 4096, false},
         {"gr down 256x8192", 256, 8192, false}, {"gr up 8192x256", 8192, 256, false}, {"shared swiglu 1024x2048", 1024, 2048, true}, {"small 320x2048", 320, 2048, false}};
-    for (int t : {100, 512, 1024, 2048}) for (auto& s : sh) {
+    const char* only = getenv("T"); for (int t : {100, 512, 1024, 2048}) for (auto& s : sh) { if (only && atoi(only) != t) continue;
         const int nb = s.k / 32; const size_t wb = (size_t) s.rows * s.k + (size_t) s.rows * nb * 2;
         auto mkw = [&]() { std::vector<uint8_t> w(wb); for (size_t i = 0; i < (size_t) s.rows * s.k; ++i) w[i] = (uint8_t) (int8_t) ((int) (g() % 255) - 127);
             auto* d = (uint16_t*) (w.data() + (size_t) s.rows * s.k); for (size_t i = 0; i < (size_t) s.rows * nb; ++i) d[i] = 0x1000 + g() % 0x0800; 
@@ -44,7 +44,7 @@ int main() {
         cudaFree(w); cudaFree(u); cudaFree(dx); cudaFree(dd); cudaFree(y0); cudaFree(y1);
     }
     // routed experts: 256 experts of split padded Q6_K (random codes / scales), a skewed routing, real entry points
-    for (int t : {128, 512, 1024, 2048}) {
+    for (int t : {128, 512, 1024, 2048}) { if (only && atoi(only) != t) continue;
         const int ff = 256, dim = 2048, ne = 256;
         auto mk = [&](size_t blocks) { std::vector<uint8_t> w((blocks + 7) / 8 * GB8); for (auto& v : w) v = g();
             for (size_t b = 0; b < (blocks + 7) / 8; ++b) for (int i = 0; i < 8; ++i) ((uint16_t*) (w.data() + b * GB8 + 1664))[i] = 0x1000 + g() % 0x0800;

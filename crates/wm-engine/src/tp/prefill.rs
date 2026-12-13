@@ -33,6 +33,53 @@ pub(crate) struct KvStage {
     hosts: Vec<Option<(Vec<usize>, Vec<usize>)>>,
 }
 
+/// T020: one chunk's host rows in pinned memory: token embeddings, PLE rows, positions. `done`: each card's uploads.
+pub(crate) struct StageSlot {
+    x: cu::PinnedHost<f32>,
+    e: cu::PinnedHost<f32>,
+    pos: cu::PinnedHost<i32>,
+    done: [cu::Event; 2],
+    rows: usize,
+}
+// SAFETY: pinned host memory and event handles, owned by one thread at a time (moved through channels).
+unsafe impl Send for StageSlot {}
+impl StageSlot {
+    fn new(rows: usize, devs: [i32; 2]) -> R<Self> {
+        let ev = |d: i32| -> R<cu::Event> {
+            cu::set_device(d).map_err(e)?;
+            cu::Event::new().map_err(e)
+        };
+        Ok(StageSlot {
+            x: cu::PinnedHost::new(rows * D).map_err(e)?,
+            e: cu::PinnedHost::new(rows * D).map_err(e)?,
+            pos: cu::PinnedHost::new(rows).map_err(e)?,
+            done: [ev(devs[0])?, ev(devs[1])?],
+            rows,
+        })
+    }
+    /// The rows pos0 .. pos0 + t of `hist` (all tokens, the prompt included), once the slot's last uploads are done.
+    fn fill(&mut self, m: &wm_ref::Model, hist: &[i64], pos0: usize, t: usize, nth: usize) -> R<()> {
+        self.done[0].synchronize().map_err(e)?;
+        self.done[1].synchronize().map_err(e)?;
+        for (row, &tok) in self.x.as_mut_slice()[..t * D].chunks_exact_mut(D).zip(&hist[pos0..pos0 + t]) {
+            row.copy_from_slice(&m.embedding(tok as u32));
+        }
+        let pe = &mut self.e.as_mut_slice()[..t * D];
+        pe.fill(0.0);
+        wm_ref::ple_embeddings(m, &hist[..pos0 + t], pos0, pe, nth);
+        for (j, p) in self.pos.as_mut_slice()[..t].iter_mut().enumerate() {
+            *p = (pos0 + j) as i32;
+        }
+        Ok(())
+    }
+}
+/// T020: chunks are staged by a worker, one ahead of the launches, and uploaded on a stream of their own (`WM_PF_AHEAD=0`:
+/// gathered and copied synchronously at each chunk's start, with both cards idle).
+fn ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WM_PF_AHEAD").as_deref() != Ok("0"))
+}
+
 pub(crate) struct PfState {
     cap: usize,
     sc: Vec<PrefillScratch>,
@@ -56,7 +103,16 @@ pub(crate) struct PfState {
     half: Option<Half>,
 }
 
+/// T020: per card the order of a chunk's uploads: `free` = the previous chunk's launches (main stream), then per half the
+/// embeddings + positions (`x`) and the PLE rows (`e`) on the staging stream.
+struct StageEv {
+    free: cu::Event,
+    x: [cu::Event; 2],
+    e: [cu::Event; 2],
+}
+
 struct Half {
+    ev: Vec<StageEv>,
     sc: Vec<PrefillScratch>,
     inj: Vec<DeviceBuffer<f32>>,
     gr: Vec<cu::GrChunk>,
@@ -158,14 +214,16 @@ impl<'a> TpEngine<'a> {
             qsa.push(if st.cap > cu::ATTN_MAX_CTX { Some(cu::QsaScratch::new(st.cap, QSA_ROWS, 8).map_err(e)?) } else { None });
         }
         let half = if pipe_on() {
-            let (mut hs, mut hi, mut hg) = (vec![], vec![], vec![]);
+            let (mut hs, mut hi, mut hg, mut ev) = (vec![], vec![], vec![], vec![]);
             for c in 0..2 {
                 cu::set_device(self.devs[c]).map_err(e)?;
+                let n = || cu::Event::new().map_err(e);
+                ev.push(StageEv { free: n()?, x: [n()?, n()?], e: [n()?, n()?] });
                 hs.push(PrefillScratch::new(&self.layers[0][c], cap)?);
                 hi.push(DeviceBuffer::new(cap * 4).map_err(e)?);
                 hg.push(cu::GrChunk::new(cap).map_err(e)?);
             }
-            Some(Half { sc: hs, inj: hi, gr: hg, x: cu::PipeXchg::new(self.devs, cap * D).map_err(e)? })
+            Some(Half { ev, sc: hs, inj: hi, gr: hg, x: cu::PipeXchg::new(self.devs, cap * D).map_err(e)? })
         } else {
             None
         };
@@ -216,24 +274,74 @@ impl<'a> TpEngine<'a> {
             if nth > 0 && tokens.len() > 1 {
                 sc.spawn(|| wm_ref::ple_prefetch(reference, &hist, tokens, nth));
             }
+            // T020: the staging worker (full: filled slots in chunk order; empty: slots whose uploads are enqueued)
+            // (the history must end at this prompt's first position, as `stage_host` also needs)
+            let ahead = ahead_on() && pipe_on() && tokens.len() >= 2 && st.ple.tokens().len() == st.pos;
+            let (full_tx, full_rx) = std::sync::mpsc::channel::<R<StageSlot>>();
+            let (empty_tx, empty_rx) = std::sync::mpsc::channel::<StageSlot>();
+            let p0 = st.pos;
+            let worker = if ahead {
+                let mut slots = std::mem::take(&mut st.stage_slots);
+                slots.retain(|s| s.rows >= cap);
+                while slots.len() < if tokens.len() > cap { 2 } else { 1 } {
+                    slots.push(StageSlot::new(cap, self.devs)?);
+                }
+                for s in slots {
+                    let _ = empty_tx.send(s);
+                }
+                let mut hist = st.ple.tokens().to_vec();
+                hist.extend(tokens.iter().map(|&t| t as i64));
+                let nth = std::env::var("WM_PLE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12usize);
+                Some(sc.spawn(move || -> Vec<StageSlot> {
+                    let mut off = 0;
+                    let n_tok = hist.len() - p0;
+                    while off < n_tok {
+                        let n = (n_tok - off).min(cap);
+                        let Ok(mut s) = empty_rx.recv() else { return vec![] };
+                        let r = s.fill(reference, &hist, p0 + off, n, nth);
+                        let bad = r.is_err();
+                        if full_tx.send(r.map(|_| s)).is_err() || bad {
+                            return vec![];
+                        }
+                        off += n;
+                    }
+                    empty_rx.into_iter().collect()
+                }))
+            } else {
+                None
+            };
             let mut off = 0;
-            while off < tokens.len() {
-                let n = (tokens.len() - off).min(cap);
-                let c = &tokens[off..off + n];
-                let nx = tokens.get(off + n).copied().unwrap_or(next);
-                if pipe_on() && n >= 2 {
-                    self.prefill_chunk_pipe(st, c, nx)?;
-                } else {
-                    self.prefill_chunk(st, c, nx)?;
+            let run = (|| -> R<()> {
+                while off < tokens.len() {
+                    let n = (tokens.len() - off).min(cap);
+                    let c = &tokens[off..off + n];
+                    let nx = tokens.get(off + n).copied().unwrap_or(next);
+                    if pipe_on() && n >= 2 {
+                        let slot = if ahead { Some(full_rx.recv().map_err(|_| "prompt staging worker stopped")??) } else { None };
+                        self.prefill_chunk_pipe(st, c, nx, slot.as_ref())?;
+                        if let Some(s) = slot {
+                            let _ = empty_tx.send(s);
+                        }
+                    } else {
+                        self.prefill_chunk(st, c, nx)?;
+                    }
+                    if off == 0 {
+                        cu::mem_log("after first chunk", &self.devs);
+                    }
+                    off += n;
+                    if off < tokens.len() && !cb(off) {
+                        break;
+                    }
                 }
-                if off == 0 {
-                    cu::mem_log("after first chunk", &self.devs);
-                }
-                off += n;
-                if off < tokens.len() && !cb(off) {
-                    break;
-                }
+                Ok(())
+            })();
+            // both ends closed: the worker stops, and hands back the slots for the next prompt
+            drop(full_rx);
+            drop(empty_tx);
+            if let Some(w) = worker {
+                st.stage_slots = w.join().map_err(|_| "prompt staging worker panicked")?;
             }
+            run?;
             Ok(off)
         })?;
         // E097: the chunk scratch is released after the prompt (decode's verify-window state allocates next;
@@ -289,8 +397,12 @@ impl<'a> TpEngine<'a> {
                     let mut key = sc.work.slice_mut(0, t * kr);
                     gemm_any(&pb.key, &sc.emb, &mut sc.qx, &mut key, t, false)?;
                     gemm_any(&pb.value, &sc.emb, &mut sc.qx, &mut sc.o, t, false)?;
-                    for j in 0..t {
-                        cu::ple_at(&pb.w, ps, &key.slice(j * kr, kr), &sc.o.slice(j * vr, vr), &mut sc.h.slice_mut(j * H, H), &sc.pos.slice(j, 1), EPS).map_err(e)?;
+                    if ple_rows_on() && kr == H && vr == D {
+                        cu::ple_rows(&pb.w, ps, &key, &sc.o, &mut sc.h, &sc.pos, t, EPS).map_err(e)?;
+                    } else {
+                        for j in 0..t {
+                            cu::ple_at(&pb.w, ps, &key.slice(j * kr, kr), &sc.o.slice(j * vr, vr), &mut sc.h.slice_mut(j * H, H), &sc.pos.slice(j, 1), EPS).map_err(e)?;
+                        }
                     }
                 }
                 gr_chunk(&l.attn_hc, sc, &mut p.gr[c], &mut p.inj[c], t)?;
@@ -353,13 +465,38 @@ impl<'a> TpEngine<'a> {
     /// own scratch. Per layer: mixer A, exchange A starts; mixer B, exchange B starts; MoE A after A's exchange
     /// lands, its exchange starts; MoE B; the y exchanges land at the next layer's start of each half. Every
     /// row's arithmetic is the plain path's at chunk size ceil(t / 2) (bitwise).
-    fn prefill_chunk_pipe(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
+    fn prefill_chunk_pipe(&self, st: &mut TpState, tokens: &[u32], next: u32, staged: Option<&StageSlot>) -> R<()> {
         let t = tokens.len();
         let pos0 = st.pos;
         let ta = t.div_ceil(2);
         let rows = [(0usize, ta), (ta, t - ta)];
         let t_stage = std::time::Instant::now();
-        {
+        if let Some(slot) = staged {
+            for &tok in tokens {
+                st.ple.push_token(tok);
+            }
+            st.ple.pos = pos0 + t - 1;
+            let PfState { sc, half, .. } = st.pf.as_mut().unwrap();
+            let hf = half.as_mut().ok_or("E101: no half state")?;
+            for c in 0..2 {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                let (up, ev) = (cu::aux_stream(1).map_err(e)?, &hf.ev[c]);
+                ev.free.record().map_err(e)?;
+                ev.free.wait_on(up).map_err(e)?;
+                for (h, &(r0, n)) in rows.iter().enumerate() {
+                    let s = if h == 0 { &mut sc[c] } else { &mut hf.sc[c] };
+                    cu::copy_h2d_on(up, &mut s.x, &slot.x, r0 * D, n * D).map_err(e)?;
+                    cu::copy_h2d_on(up, &mut s.pos, &slot.pos, r0, n).map_err(e)?;
+                    ev.x[h].record_on(up).map_err(e)?;
+                }
+                for (h, &(r0, n)) in rows.iter().enumerate() {
+                    let s = if h == 0 { &mut sc[c] } else { &mut hf.sc[c] };
+                    cu::copy_h2d_on(up, &mut s.emb, &slot.e, r0 * D, n * D).map_err(e)?;
+                    ev.e[h].record_on(up).map_err(e)?;
+                }
+                slot.done[c].record_on(up).map_err(e)?;
+            }
+        } else {
             let pv = self.stage_host(st, tokens, pos0);
             let p = st.pf.as_mut().unwrap();
             let PfState { sc, half, stage_x, stage_e, .. } = p;
@@ -407,13 +544,24 @@ impl<'a> TpEngine<'a> {
                     cu::set_device(self.devs[c]).map_err(e)?;
                     let (l, ls) = (&self.layers[li][c], &mut st.layers[li][c]);
                     let (s, ij, g) = if h == 0 { (&mut sc[c], &mut inj[c], &mut gr[c]) } else { (&mut hf.sc[c], &mut hf.inj[c], &mut hf.gr[c]) };
+                    if staged.is_some() && li == 0 {
+                        hf.ev[c].x[h].wait().map_err(e)?;
+                        cu::expand_streams(&mut s.h, &s.x, n).map_err(e)?;
+                    }
                     if let (Some(pb), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
+                        if staged.is_some() {
+                            hf.ev[c].e[h].wait().map_err(e)?;
+                        }
                         let (kr, vr) = (pb.key.rows(), pb.value.rows());
                         let mut key = s.work.slice_mut(0, n * kr);
                         gemm_any(&pb.key, &s.emb, &mut s.qx, &mut key, n, false)?;
                         gemm_any(&pb.value, &s.emb, &mut s.qx, &mut s.o, n, false)?;
-                        for j in 0..n {
-                            cu::ple_at(&pb.w, ps, &key.slice(j * kr, kr), &s.o.slice(j * vr, vr), &mut s.h.slice_mut(j * H, H), &s.pos.slice(j, 1), EPS).map_err(e)?;
+                        if ple_rows_on() && kr == H && vr == D {
+                            cu::ple_rows(&pb.w, ps, &key, &s.o, &mut s.h, &s.pos, n, EPS).map_err(e)?;
+                        } else {
+                            for j in 0..n {
+                                cu::ple_at(&pb.w, ps, &key.slice(j * kr, kr), &s.o.slice(j * vr, vr), &mut s.h.slice_mut(j * H, H), &s.pos.slice(j, 1), EPS).map_err(e)?;
+                            }
                         }
                     }
                     if li > 0 && l.ple.is_none() && gr_fuse() {
@@ -986,6 +1134,12 @@ fn moe_dump(l: &TpLayer, sc: &PrefillScratch, t: usize, ff: usize) -> R<()> {
     w("meta.txt", format!("t {t}\nff {ff}\ndim {D}\n").as_bytes())?;
     eprintln!("[dump] routed-expert call {want}: t = {t}, ff = {ff} -> {dir}");
     Ok(())
+}
+
+/// T018: the PLE block over all rows of a half in three launches (bitwise); `WM_PLE_ROWS=0`: two per row.
+fn ple_rows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WM_PLE_ROWS").as_deref() != Ok("0"))
 }
 
 /// Routed + shared experts over the chunk.

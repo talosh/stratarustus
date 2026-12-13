@@ -266,3 +266,37 @@ fn moe_sort_is_stable_by_expert() {
         assert_eq!(offs.to_vec().unwrap(), o, "t {t}");
     }
 }
+
+/// T018: `ple_rows` = one `ple_at` per row, bitwise, over chunks of every alignment to the ring (state carried).
+#[test]
+fn ple_rows_bitwise() {
+    let Some(dev) = gpu_tests_enabled() else {
+        return;
+    };
+    set_device(dev).unwrap();
+    let mut seed = 5u64;
+    let mut vec = |n: usize, s: f32| -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0) * s
+            })
+            .collect()
+    };
+    let up = |v: &[f32]| DeviceBuffer::from_slice(v).unwrap();
+    let w = PleWeights { norm_key: up(&vec(8192, 1.5)), norm_query: up(&vec(8192, 1.5)), norm_conv: up(&vec(8192, 1.5)), conv: up(&vec(8192 * 4, 0.7)) };
+    let (mut sa, mut sb) = (PleDevState::new().unwrap(), PleDevState::new().unwrap());
+    let mut p0 = 0usize;
+    for t in [1usize, 2, 5, 9, 17, 100, 3, 16, 64] {
+        let (key, value, h) = (up(&vec(t * 8192, 1.0)), up(&vec(t * 2048, 1.0)), vec(t * 8192, 2.0));
+        let pos = DeviceBuffer::from_slice(&(p0 as i32..(p0 + t) as i32).collect::<Vec<_>>()).unwrap();
+        let (mut ha, mut hb) = (up(&h), up(&h));
+        for j in 0..t {
+            ple_at(&w, &mut sa, &key.slice(j * 8192, 8192), &value.slice(j * 2048, 2048), &mut ha.slice_mut(j * 8192, 8192), &pos.slice(j, 1), 1e-6).unwrap();
+        }
+        ple_rows(&w, &mut sb, &key, &value, &mut hb, &pos, t, 1e-6).unwrap();
+        assert!(bits(&ha.to_vec().unwrap()) == bits(&hb.to_vec().unwrap()), "h at t {t}");
+        assert!(bits(&sa.ring.to_vec().unwrap()) == bits(&sb.ring.to_vec().unwrap()), "ring at t {t}");
+        p0 += t;
+    }
+}

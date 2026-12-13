@@ -104,6 +104,8 @@ pub struct TpState {
     win: Option<window::WinState>,
     /// A4: chunked-prefill scratch, created on first use.
     pf: Option<prefill::PfState>,
+    /// T020: pinned host slots of the prompt staging, kept between prompts
+    stage_slots: Vec<prefill::StageSlot>,
     /// C2: per-card whole-layer KV staging while a prompt runs over paged KV (empty otherwise).
     kv_stage: Vec<prefill::KvStage>,
     /// C8: host copies of promoted layers, freed with the state (freeing pinned memory synchronises the device)
@@ -573,7 +575,7 @@ impl<'a> TpEngine<'a> {
             }
             None => None,
         };
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], tok: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], tok: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).
