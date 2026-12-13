@@ -273,6 +273,20 @@ At the 256K ceiling (capacity 262,144, `bench/runs/q6r-final-7fd1479-cap256k`, 2
 - Prefill is within 0.6% of the capacity = prompt + 512 runs. Decode is the same, because the KV is sized to occupancy (C10).
 - The ids are identical to the prompt + 512 runs.
 
+## Q6 RC2 in production (q6-rc2, profile rc2-96k), 2026-12-13
+
+Through the production API (upstream front end, key auth), 94,019-token prompt (`src-94k`, the C7 fixture builder), `reasoning_effort` off, 71–77 completion tokens. Embeddings served by the same engine. Details: docs/Q6_DEPLOYMENT.md.
+
+| Setting | TTFT | Decode t/s | Lowest free VRAM, card 0 / 1 |
+|---|---|---|---|
+| 96K ceiling, KV auto (paged, then promoted) | 85.2 s | 93.0 | 514 / 506 MiB |
+| 96K ceiling, KV resident | 83.1 s | 91.1 | 182 / 198 MiB (prefill peak) |
+| same, with embedding requests every 0.5 s | 82.8 s | 90.7 | 182 / 166 MiB |
+| same prompt again, sampled (checkpoint restore) | 0.3 s | 95.8 | 518 / 508 MiB |
+
+- Decode differences are within noise at 71–77 tokens.
+- Embeddings during the prompt: 196 / 196, p50 10.7 ms, max 37 ms; idle 2.2–2.9 ms.
+
 ## Q6 RC2 final candidate (rc2-gen d7a9eb0: G1-G4, G7, G11-G14 default on), 2026-12-12
 
 `bench/ctx/sweep.sh`, 400 new tokens, capacity n + 512; RC2 1 rep (time budget), RC1 reference `bench/runs/q6r-final-7fd1479` (2 reps). Run: `bench/runs/rc2-final-d7a9eb0`. Proposal: docs/Q6_RC2_PROPOSAL.md.

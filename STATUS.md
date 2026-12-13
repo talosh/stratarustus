@@ -1,6 +1,15 @@
-# STATUS — 2026-12-12 (final Q6 campaign Q6F, Pascal research Q6R)
+# STATUS — 2026-12-13 (q6-rc2 in production, with embeddings)
 
-## Where things are
+## In production
+
+- **q6-rc2 serves :8080 and embeddings on :8095 since 2026-12-13** (owner-approved cutover). Tag `q6-rc2` (engine source rc2-gen d7a9eb0); `main` = rc2-gen. Deployment, profiles and rollback: [docs/Q6_DEPLOYMENT.md](docs/Q6_DEPLOYMENT.md).
+  - `llama-ctl` choices: **`rc2-96k`** (default; 98,304 context, KV fully resident), `rc2-112k` and `rc2-128k` (KV auto: paged during the prompt, promoted to resident when it fits). Units `strata-rc2@<ctx>.service`.
+  - Embeddings: `bge-small-en-v1.5` inside the engine (EM6), the API llama-chat already uses; vectors match llama-chat's stored ones (cos 0.9998).
+  - Measured on production at 96K with a 94K prompt: TTFT 83 s, decode 91–96 t/s; follow-up turn 0.3 s from the checkpoint; embeddings p50 10.7 ms during that prompt, 2.2 ms idle.
+- **What RC2 brought ([docs/Q6_RC2_PROPOSAL.md](docs/Q6_RC2_PROPOSAL.md), [docs/Q6_GENERATION_RESEARCH.md](docs/Q6_GENERATION_RESEARCH.md)):** MTP decode +12% to +17% over q6-rc1 at 8K / 32K / 128K, greedy +1.3% to +1.7%, sampled MTP +11% to +15%; prefill unchanged. Output ids identical to RC1. Every change has a run-time switch.
+- **RC2 qualification (shortened to about 1 h by the owner):** CUDA, workspace and ISA gates; sweep 8K / 32K / 128K plus 128K at the 262K ceiling; API smoke 18/18; agent tests 6/6 greedy and sampled; robustness resident and paged + promotion; checkpoint == cold (also with forced demotion). Not run: the 2 h soak (production testing instead), the full 512–252K sweep on the final build.
+
+## Engine and earlier campaigns (Q6F, Q6R, RC1)
 
 - **Engine.** Q6 (UD-Q6_K_XL) on both P5000s, every layer split over the two cards (H2), all weights resident.
   - Context to 262,144: f16 KV, host-backed paged KV past 64K, promoted to resident after the prompt when it fits (to about 128K), sized to occupancy so the 256K ceiling costs no decode speed (C10).
@@ -35,11 +44,12 @@
     - CUDA, workspace and ISA gates pass. KL vs exact mode to 128K is unchanged: logits byte-identical to the RC.
     - Deployment and rollback: [docs/Q6_DEPLOYMENT.md](docs/Q6_DEPLOYMENT.md).
 
-## Open owner decisions
+## Open owner items
 
-- **Production cutover.** `strata-wm --serve` replacing upstream Strata on :8080, and a unit to run it, which would also put the embedder on :8095. Not done: services are the owner's.
-- **llama-embed.service is masked** (owner, 2026-12-11). Until a `strata-wm --serve` unit runs, nothing answers on :8095. The rollback is to unmask and start `llama-embed.service`.
+- **Restart `train-driver.service`** (its queue was empty at cutover). Until then the driver keeps its old copy of `trainctl`: a training job that needs RC2's VRAM waits instead of evicting RC2.
+- **rc2-112k and rc2-128k have not run in production yet** (installed; the mode is the one qualified at those sizes). Check each with a long prompt when the GPUs are free.
+- **Rollback has no embeddings.** `llama-ctl use qwen4-q6-2x` restores the previous upstream profile, but `llama-embed.service` is masked (since 2026-12-11), so :8095 would be silent unless it is unmasked.
 
 ## Blockers
 
-- None for development. GPU work needs both cards free: production (`llama-ctl status`) has been off throughout this campaign.
+- GPU development needs both cards, which production now holds. Experiments need the owner to switch the LLM off (`llama-ctl use off`) or a window agreed with them; staging (`tools/serve.sh`) refuses to start while a profile is active.

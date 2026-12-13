@@ -1,10 +1,10 @@
 # Q6 RC2 proposal: faster generation, same output as RC1
 
-**Status: proposal. Cutover is the owner's decision.** q6-rc1 (0da87d9) stays the production reference. Nothing here changes a service, the production installation or any system setting.
+**Status: adopted and deployed.** The owner approved the cutover on 2026-12-12; q6-rc2 (tag, engine source d7a9eb0) serves production with embeddings since 2026-12-13, at the owner's settings: context choices 96K (default, KV fully resident), 112K and 128K (KV auto). Deployment, production measurements and rollback: [Q6_DEPLOYMENT.md](Q6_DEPLOYMENT.md). The text below is the proposal as written before the cutover.
 
 ## Recommendation
 
-Adopt rc2-gen **d7a9eb0** as Q6 RC2, after the owner's 2 h soak decision (below). It produces the same tokens as RC1 and is faster where most serving time goes:
+Adopt rc2-gen **d7a9eb0** as Q6 RC2, after the owner's 2 h soak decision (below; the owner chose production testing instead). It produces the same tokens as RC1 and is faster where most serving time goes:
 - MTP decode **+12% to +17%** over RC1 at 8K / 32K / 128K;
 - greedy decode +1.3% to +1.7%;
 - sampled MTP +11% to +15% and sampled plain +6% to +9% (G2, measured on the 9597090 candidate);

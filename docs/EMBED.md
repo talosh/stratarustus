@@ -5,7 +5,9 @@ CPU, 2 threads, `127.0.0.1:8095`) with our own Rust service and CUDA kernels. It
 OpenAI-compatible API, so llama-chat needs no change (`[servers.embed] url = "http://127.0.0.1:8095/v1"`,
 `embedding_model = "bge-small-en-v1.5"`, 384 dimensions as stored in `memory.db`).
 
-Status (2026-12-11): merged into main and **hosted inside the engine** (`strata-wm --serve`, on by default; EM6).
+Status (2026-12-13): **in production** inside the q6-rc2 engine on 127.0.0.1:8095 (every rc2 profile; docs/Q6_DEPLOYMENT.md). Its vectors match the ones llama.cpp stored in llama-chat's memory at cos 0.9998, so existing memories need no re-embedding. During a 94K-token prompt it answered 196 / 196 requests (p50 10.7 ms; 2.2 ms idle). The model file must be at `embed-models/bge-small-en-v1.5-q8_0.gguf` in the engine's working directory or be given with `--embed-model` (staging: `EMBED_MODEL` in `serve.env`); otherwise the engine logs `[embed] not started`.
+
+Earlier (2026-12-11): merged into main and **hosted inside the engine** (`strata-wm --serve`, on by default; EM6).
 The standalone binary remains for `check` / `bench` and for running without the engine. The owner retired
 llama.cpp's `llama-embed.service` on 2026-12-11 (stopped and masked; unit backed up outside /etc): embeddings on
 127.0.0.1:8095 are now the engine's job and exist while `strata-wm --serve` runs.

@@ -3,7 +3,7 @@
 An inference engine for Qwen4-35B-A3B, written mainly in Rust and built for one machine: a Mac Pro 5,1 with 2x Xeon X5680 (SSE4.2) and 2x Quadro P5000 (sm_61).
 It is derived from [Strata](https://github.com/Niko1221/Strata) (MIT, see `THIRD_PARTY_NOTICES.md`).
 
-**Status:** M0 done; first target Q6 on two cards. M1 (reference-engine flags) and M2 (Rust workspace, oracle, first kernels) in progress. See `STATUS.md`.
+**Status:** in production on that machine since 2026-12-13: release `q6-rc2` (Qwen4-35B-A3B UD-Q6_K_XL on both P5000s, exact MTP decode, 96K / 112K / 128K context choices) with the llama-chat embedding service on :8095. See `STATUS.md` and `docs/Q6_DEPLOYMENT.md`.
 
 Start with `AGENTS.md` (rules), then `STATUS.md` (where things stand), then `HANDOVER.md` (how to resume).
 The plan is in `ROADMAP.md`; the spec is in `docs/BRIEF.md`. The model math is in `docs/QWEN4_MATH.md`, model files in `docs/MODELS.md`, the reference engine in `docs/UPSTREAM_AUDIT.md`, the next milestone in `docs/M3_PLAN.md`.

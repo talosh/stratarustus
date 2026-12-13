@@ -1,0 +1,26 @@
+# Production unit for q6-rc2 as installed on 2026-12-13 (docs/Q6_DEPLOYMENT.md), with host paths as @...@ placeholders.
+# One template, one instance per context choice: strata-rc2@96k / @112k / @128k.service (llama-ctl profiles rc2-96k / rc2-112k / rc2-128k).
+# Install only with the owner's approval; llama-ctl enables exactly one LLM unit at a time.
+[Unit]
+Description=StrataRustus q6-rc2 (%i context) — Qwen4-35B-A3B UD-Q6_K_XL, strata-wm --serve behind upstream server.py, BOTH P5000s (:8080, embeddings :8095)
+After=network.target
+# every other unit that serves :8080 or uses both cards
+Conflicts=@OTHER_LLM_UNITS@
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+WorkingDirectory=@PROD_DIR@/terminal
+Environment=PATH=@PATH@
+Environment=CUDA_VISIBLE_DEVICES=0,1
+LimitMEMLOCK=infinity
+ExecStart=@PROD_DIR@/run-rc2.sh %i
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

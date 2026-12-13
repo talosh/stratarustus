@@ -1,0 +1,16 @@
+#!/bin/sh
+# Production launcher for q6-rc2 (docs/Q6_DEPLOYMENT.md), host paths as @...@ placeholders.
+# $1 = context choice (96k | 112k | 128k; default 96k) -> @PROD_DIR@/serve/strata-rc2-$1.json.
+# The API key is read from the host's existing key file at start and passed as STRATA_API_KEY: it is never written anywhere new.
+set -eu
+D=@PROD_DIR@
+ctx=${1:-96k}
+cfg="$D/serve/strata-rc2-$ctx.json"
+[ -f "$cfg" ] || { echo "run-rc2: no config $cfg (choices: 96k 112k 128k)" >&2; exit 1; }
+key=$(awk -F= '$1=="@KEY_VAR@"{print $2; exit}' @KEY_FILE@)
+[ -n "$key" ] || { echo "run-rc2: no @KEY_VAR@ in @KEY_FILE@" >&2; exit 1; }
+export STRATA_API_KEY="$key"
+export HOME="$D/serve/home" XDG_CONFIG_HOME="$D/serve/home/.config"
+export STRATA_KEEP_LEFTOVERS=1 STRATA_OOMD_ROOM=0 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 CUDA_DEVICE_ORDER=PCI_BUS_ID
+cd "$D/terminal"
+exec @PY@ serve/server.py --engine strata --config "$cfg" --port 8080

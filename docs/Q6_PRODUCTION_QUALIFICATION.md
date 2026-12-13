@@ -1,5 +1,7 @@
 # Q6 production qualification (release gates)
 
+This is the q6-rc1 record. Production runs q6-rc2 since 2026-12-13: its qualification is in Q6_RC2_PROPOSAL.md, its deployment in Q6_DEPLOYMENT.md.
+
 The candidate is `strata-wm --serve` (Q6 UD-Q6_K_XL, two P5000s, H2, MTP) behind upstream's Python API server, plus the in-process embedder.
 Each gate is **passed**, **failed** or **untested**, with its evidence. Untested means not production-ready.
 

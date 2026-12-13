@@ -8,7 +8,7 @@
 #   tools/serve.sh run CMD ...      start, run CMD (SERVE_URL set), stop - the GPU is held only for CMD
 #
 # Host specifics live OUTSIDE Git, in $STRATA_WM_SERVE_DIR/serve.env (sourced; see config/serve/serve.env.template):
-#   EXE MODEL_DIR TOKENIZER PY UPSTREAM_TERMINAL GPU_LOCK PORT HOST
+#   EXE MODEL_DIR TOKENIZER PY UPSTREAM_TERMINAL GPU_LOCK PORT HOST EMBED_MODEL
 # The run config is rendered from config/serve/strata-wm-q6.json.template into $STRATA_WM_SERVE_DIR/strata-wm-q6.json.
 # The server runs with HOME / XDG_CONFIG_HOME inside $STRATA_WM_SERVE_DIR, so it writes no state anywhere else
 # (no shared profiles, no leftover-engine sweep: STRATA_KEEP_LEFTOVERS=1, no page-cache drop: STRATA_OOMD_ROOM=0).
@@ -32,17 +32,19 @@ URL=http://$HOST:$PORT
 mkdir -p "$D/logs" "$D/home/.config"
 
 render() {
-    "$PY" - "$REPO/config/serve/strata-wm-q6.json.template" "$D" "$EXE" "$MODEL_DIR" "$TOKENIZER" "$PORT" "$MAX_CONTEXT" "$EMBED_PORT" <<'PY'
+    "$PY" - "$REPO/config/serve/strata-wm-q6.json.template" "$D" "$EXE" "$MODEL_DIR" "$TOKENIZER" "$PORT" "$MAX_CONTEXT" "$EMBED_PORT" "${EMBED_MODEL:-}" <<'PY'
 import json
 from pathlib import Path
 import sys
 
-template, workdir, engine, model, tokenizer, port, max_context, embed_port = sys.argv[1:]
+template, workdir, engine, model, tokenizer, port, max_context, embed_port, embed_model = sys.argv[1:]
 config = json.loads(Path(template).read_text())
 config.update(exe=engine, cwd=workdir, tokenizer=tokenizer,
               log=str(Path(workdir) / "logs/engine.log"), port=int(port))
 config["args"] = [arg.replace("@MODEL_DIR@", model).replace("@MAX_CONTEXT@", max_context).replace("@EMBED_PORT@", embed_port)
                   for arg in config["args"]]
+if embed_model:   # the embedding model (EM6); without it the engine logs "[embed] not started" and serves no embeddings
+    config["args"][0:0] = ["--embed-model", embed_model]
 Path(workdir, "strata-wm-q6.json").write_text(json.dumps(config, indent=2) + "\n")
 PY
 }

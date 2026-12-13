@@ -27,9 +27,9 @@ These apply to any agent or person working here. Read this file first, then `STA
    - `$PROD_DATA*`, `$SSD_DATA`;
    - `$SWEEP`;
    - `/usr/local/bin/{llama-ctl,trainctl}`, systemd units, `/etc/agentctl`.
-   Read them and link to them, but never modify them.
+   Read them and link to them, but never modify them unless the owner directs it (the RC2 cutover changes of 2026-12-12/13 are recorded in docs/Q6_DEPLOYMENT.md).
 4. **GPUs are shared.**
-   - Production uses `llama-ctl`; its profile `qwen4-q6-2x` holds both cards. Training uses `trainctl`.
+   - Production uses `llama-ctl`: since 2026-12-13 the profile `rc2-96k` (q6-rc2; also `rc2-112k`, `rc2-128k`) holds both cards and serves embeddings on :8095. Training uses `trainctl`.
    - Before any GPU run, check `nvidia-smi` and `llama-ctl status`.
    - Never stop production or a training job unless the owner has said so for that session.
 5. **Ask the owner first** before changing clocks, power limits, fans, kernel parameters, hugepage reservations, services, firmware or boot settings.

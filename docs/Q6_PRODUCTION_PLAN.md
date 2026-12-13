@@ -1,5 +1,7 @@
 # Q6 production plan (2026-12-10, overnight run until 10:00)
 
+Historical plan. Outcome: q6-rc1, then q6-rc2 in production since 2026-12-13 (Q6_DEPLOYMENT.md).
+
 **Goal.** Q6 (UD-Q6_K_XL) on 2x P5000 as a production replacement for upstream Strata:
 - context up to the model maximum (262,144, as production is configured);
 - prompt reading at or above production at every length;

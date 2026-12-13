@@ -1,7 +1,7 @@
 # Q6-RC2: generation acceleration and quality research (started 2026-12-12)
 
-Research branch `rc2-gen`, starting from `q6-rc1` (0da87d9).
-- q6-rc1 stays the protected production reference. Its binary is kept unchanged as `target/rc1-0da87d9/strata-wm`, and every A/B runs against it.
+Research branch `rc2-gen`, starting from `q6-rc1` (0da87d9). **Outcome: released as `q6-rc2` (engine source d7a9eb0) and in production since 2026-12-13, with embeddings** (docs/Q6_DEPLOYMENT.md, docs/Q6_RC2_PROPOSAL.md). `main` now equals `rc2-gen`.
+- During the research, q6-rc1 was the protected production reference. Its binary is kept unchanged as `target/rc1-0da87d9/strata-wm`, and every A/B ran against it.
 - Scope: generation at 96K–128K (ceiling 262,144). That covers greedy, speculative verification, the MTP drafter and sampled inference.
 - Prefill, resident experts, long-context capacity and the release gates must not regress.
 - Experiment rows are `RC2-G*` in `EXPERIMENTS.md`.

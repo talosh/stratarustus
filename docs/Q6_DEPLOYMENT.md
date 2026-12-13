@@ -1,74 +1,90 @@
-# Q6 deployment and rollback (release candidate)
+# Q6 deployment and rollback (q6-rc2 in production)
 
-This describes how the Q6 release candidate is deployed and rolled back. **Cutover is the owner's decision.** Nothing in this repository installs a service, changes a running service, or touches the production installation. The staging runs in Q6_PRODUCTION_QUALIFICATION.md used only `tools/serve.sh`, under the GPU lock, on a separate port.
+**Production runs q6-rc2 with embeddings since 2026-12-13** (owner-approved cutover). It replaces nothing: the previous profiles and the upstream installation are untouched and stay available as rollback. Changes to services, units and the host's control scripts remain the owner's decision; nothing in this repository installs or changes them by itself. Qualification: [Q6_RC2_PROPOSAL.md](Q6_RC2_PROPOSAL.md) (RC2) and [Q6_PRODUCTION_QUALIFICATION.md](Q6_PRODUCTION_QUALIFICATION.md) (RC1). Host paths are placeholders; `$PROD_RC2` is the install directory.
 
 ## What is deployed
 
-- **Engine:** `strata-wm --serve`, built with `cargo build --release --offline` from the tagged commit. Check the binary with `tools/check_isa.sh`: it must report 0 VEX/EVEX instructions (the Westmere host has no AVX).
-- **Front end:** upstream `serve/server.py` from the pinned clone (`UPSTREAM.lock`). It provides the tokenizer, chat template, thinking, tool calls and streaming, and drives the engine over the line protocol.
-- **Model:** Qwen4-35B-A3B UD-Q6_K_XL.
-  - `trunk40-UD-Q6_K_XL.gguf` and the PLE shard.
-  - `mtp-rt/` (the drafter) in the model directory.
-  - Weights are never copied into the repository.
-- **Embeddings:** the in-process embedding service (EM6) on `EMBED_PORT`, released automatically when the engine needs the memory.
+- **Engine:** `strata-wm --serve` from tag `q6-rc2` (engine source rc2-gen d7a9eb0). The installed binary is the one that passed qualification (sha256 `066fbd25e91c7364…`). `tools/check_isa.sh` must report 0 VEX/EVEX instructions (the Westmere host has no AVX).
+- **Front end:** upstream `serve/server.py` from the pinned clone (`UPSTREAM.lock`), copied into the install as `terminal/` (`git archive` of the pinned commit). It provides the tokenizer, chat template, thinking, tool calls and streaming, and drives the engine over the line protocol. Python: the existing upstream virtualenv.
+- **Model:** Qwen4-35B-A3B UD-Q6_K_XL: `trunk40-UD-Q6_K_XL.gguf`, the PLE shard, and `mtp-rt/` (the drafter) in the model directory. Weights are never copied into the repository.
+- **Embeddings:** the engine's embedding service (EM6, [EMBED.md](EMBED.md)) on 127.0.0.1:8095: model `bge-small-en-v1.5` (Q8_0), OpenAI `/v1/embeddings`, no key. This is the API llama-chat uses, so llama-chat needs no change. The model file must be at `embed-models/bge-small-en-v1.5-q8_0.gguf` in the serve directory (the engine's default relative path) or be passed with `--embed-model`; without it the engine logs `[embed] not started` and runs without embeddings.
 
-## Configuration
+## Profiles
 
-`config/serve/strata-wm-q6.json.template`, rendered by `tools/serve.sh` from `serve.env`. The host-specific `serve.env` lives outside Git.
+Switch with `sudo llama-ctl use <profile>`. Exactly one LLM unit runs and is enabled at boot.
 
-| Setting | Release value | Notes |
-|---|---|---|
-| `MAX_CONTEXT` | 262144 | KV promotion is sized to occupancy (C10), so a large ceiling no longer costs decode speed at 96K–128K |
-| `EMBED_PORT` | the production embedding port at cutover; 8098 on staging | |
-| `WM_Q8_PLANES=1 WM_GRAPH=1` | set by the template | |
-| MTP | on (engine default) | depth 3, chain cut 0.8 (Q6F-D2) |
-| KV | f16 storage, auto paged past 64K, promoted to resident when it fits | |
-| Activations | int8 (DP4A) | the owner-accepted default. `WM_ACT=x2` is the near-exact opt-in (slower; CORRECTNESS.md, E091) |
+| Profile | Aliases | Unit | Context | KV | Notes |
+|---|---|---|---|---|---|
+| **`rc2-96k`** (default) | `rc2`, `wm`, `wm-q6-2x`, `q6-rc2`, `96k` | `strata-rc2@96k.service` | 98,304 | fully resident (`WM_KV_STORAGE=resident`) | fastest; measured below |
+| `rc2-112k` | `112k` | `strata-rc2@112k.service` | 114,688 | auto | not yet started in production |
+| `rc2-128k` | `128k` | `strata-rc2@128k.service` | 131,072 | auto | tightest VRAM; not yet started in production |
 
-The API binds 127.0.0.1 without a key on staging. A production front end must keep its existing authentication. The API key lives in the production configuration, never in this repository.
+- **Why the larger choices are not resident.** Resident KV at 96K already leaves only 166 MiB free on card 1 at the peak of a full prompt (with the embedder loaded). Each 16K tokens of KV costs about 125 MiB more, so resident KV would leave about 40 MiB at 112K and does not fit at 128K.
+- **Auto mode** pages KV during the prompt and promotes it to resident buffers when it fits, so decode runs resident; past the headroom it demotes to paged (exact, about 5% slower decode) instead of failing. This is the mode qualified at those sizes: the 128K sweep promoted with 106–114 MiB free per card, and 128K under the 262,144 ceiling with 64–70 MiB.
+- **Embeddings at 128K.** The embedder loads onto the GPU only while 384 MiB stays free and releases when the engine needs the memory, so near the 128K edge embeddings run on the CPU (about 75 ms per query) instead of the GPU (2–3 ms).
 
-## Cutover (owner-run)
+## Install layout (`$PROD_RC2`)
 
-1. Build and audit the tagged commit: `cargo build --release --offline`, then `tools/check_isa.sh`, then `cargo test --release`.
-2. Render the configuration for the production port and embedding port. Keep the existing API-key setup.
-3. Stop the current production service through the host's own service manager or profile switch, so both cards are free.
-4. Start the new service. `config/serve/strata-wm-q6.service.template` is a starting point; fill in the paths and install it only with the owner's approval.
-5. Wait for `/health` to report `loaded: true` (about 35–45 s load).
-6. Run `bench/serve/api_smoke.py` against the production URL (it needs `WM_SERVE_TRACE=ids` only for its trace check). Run one embedding request on the embedding port.
-7. Watch the engine log for `cuda error` or `[serve] ERR`, and `nvidia-smi` for memory, during the first hour.
+| Path | What |
+|---|---|
+| `bin/strata-wm` | the qualified engine binary |
+| `terminal/` | upstream front end at the pinned commit |
+| `run-rc2.sh` | launcher; `$1` = 96k / 112k / 128k. From `config/serve/run-rc2.sh.template` |
+| `serve/strata-rc2-{96k,112k,128k}.json` | run configs, rendered from `config/serve/strata-wm-q6.json.template` (exe, cwd, tokenizer, log, port 8080, `--max-context`, `--embed-port 8095`; `WM_KV_STORAGE=resident` in the 96K config's `env`) |
+| `serve/embed-models/bge-small-en-v1.5-q8_0.gguf` | the embedding model |
+| `serve/home/`, `serve/logs/` | front-end state; `logs/engine.log` |
+| `VERSION` | tag, engine commit, binary hash, upstream commit |
+
+The unit is `/etc/systemd/system/strata-rc2@.service`, from `config/serve/strata-rc2@.service.template`.
+
+- The launcher reads the API key from the host's existing key file at start and passes it as `STRATA_API_KEY`. The key is never written anywhere new.
+- The front end runs with `STRATA_KEEP_LEFTOVERS=1` and `STRATA_OOMD_ROOM=0` (as in staging); systemd cleans up the engine with the unit.
+- The API binds 127.0.0.1 (the upstream default), as before.
+
+## Host integration
+
+The host's `llama-ctl`, `trainctl` and `llama-guard.sh` know the three profiles: their units, both GPUs, a 54 GiB RAM need (peak host RSS 52.9 GiB at 252K), and the unit lists they stop on every switch. The versions before RC2 are kept as `.bak-20261212`, and the single-profile versions of 2026-12-12 as `.bak-20261213`.
+
+- **Training eviction needs a driver restart.** The running trainctl driver keeps the copy of `trainctl` it started with. Until `train-driver.service` is restarted, a training job that needs RC2's VRAM waits in the queue instead of evicting RC2; nothing launches on top of it, because the driver gates on actual free VRAM.
+- **The coding console has no model-map entry for the rc2 profiles** (like `qwen4-q6-2x` before). Switching models from the console therefore does not select RC2, and `llama-model-sync` leaves an rc2 profile alone. Use `llama-ctl` directly.
+- `strata-wm-q6-2x.service` (the single rc2 profile of 2026-12-12) is retired; switches still stop it if present.
+
+## Measurements on production (2026-12-13)
+
+94,019-token prompt through the API, `reasoning_effort` off, 71–77 completion tokens:
+
+| KV mode at the 96K ceiling | TTFT | Decode | Lowest free VRAM, card 0 / card 1 |
+|---|---|---|---|
+| auto (paged, then promoted) | 85.2 s | 93.0 t/s | 514 / 506 MiB |
+| **resident** | **83.1 s** | 91.1 t/s | 182 / 198 MiB at the prefill peak; 518 / 508 MiB in decode |
+| resident, while embedding requests run every 0.5 s | 82.8 s | 90.7 t/s | 182 / 166 MiB |
+| resident, same prompt again, sampled (checkpoint restore) | 0.3 s | 95.8 t/s | 518 / 508 MiB |
+
+- Decode differences are within noise at this length.
+- Embeddings during that prompt: 196 / 196 answered, p50 10.7 ms, max 37 ms (2.2 ms idle).
+- Embedding vectors: 384 dimensions, unit norm. They match the vectors llama.cpp stored in llama-chat's memory at cos 0.9998 (the int8 storage), so existing memories need no re-embedding.
+- No `cuda error` or `[serve] ERR` lines in the engine log.
+
+## Install or upgrade (owner-approved changes only)
+
+1. Build the tag (`cargo build --release --offline`), run `tools/check_isa.sh` and the gates; install the binary that was qualified.
+2. Create `$PROD_RC2`: `bin/`, `terminal/` (`git -C upstream/strata archive HEAD terminal`), `serve/home`, `serve/logs`, `serve/embed-models/` with the embedding model.
+3. Render the three configs and the launcher from the templates; set `WM_KV_STORAGE=resident` only in the 96K config.
+4. Install `strata-rc2@.service`, add the profiles to `llama-ctl`, `trainctl` and `llama-guard.sh` (keep backups; replace files atomically: the trainctl driver is a long-running bash process), `systemctl daemon-reload`.
+5. `sudo llama-ctl use rc2-96k`: stops the current LLM unit, enables only the new one, waits for `/health` (about 40–50 s load).
+6. Check `/health` and `/v1/models` with the key, a request without the key (401), one chat request, `curl 127.0.0.1:8095/v1/models` and one embedding, and `[embed] listening` in the engine log.
+7. Restart `train-driver.service` while its queue is empty, so training jobs can evict the LLM again.
 
 ## Rollback
 
-The previous production installation is not modified by any of this, so rollback is a service switch:
+- `sudo llama-ctl use qwen4-q6-2x` starts the previous upstream profile (untouched). No state needs migrating: clients re-send conversations, engine checkpoints live in process memory, and the embedding service has no index.
+- **The previous profile serves no embeddings**: `llama-embed.service` (llama.cpp, CPU) is masked since 2026-12-11. Embeddings on :8095 exist only while an rc2 profile runs. To keep them during a rollback the owner would unmask and start `llama-embed.service`.
+- For a suspected RC2-specific fault, each RC2 change has a run-time switch (Q6_RC2_PROPOSAL.md), set in the profile config's `env`.
 
-1. Stop the strata-wm service (the server sends QUIT to the engine; the GPU lock and both cards are released).
-2. Start the previous production service or profile.
-3. Check its `/health` and one chat request.
-
-There is no persistent state to migrate:
-- Conversations are re-sent by clients.
-- Engine checkpoints live in process memory.
-- The embedding service has no index.
-
-## Production deployment of q6-rc2 (owner-approved, 2026-12-12/13)
-
-- Installed as its own profile beside the previous ones: `llama-ctl use wm-q6-2x` (aliases `wm`, `rc2`, `q6-rc2`), unit `strata-wm-q6-2x.service`, the only LLM unit enabled at boot. Install directory `$PROD_RC2`: the qualified binary (sha256 066fbd25e91c7364...), the pinned upstream `terminal/`, the rendered config and the launcher.
-- The launcher reads the API key from the host's existing key file at start and passes it as `STRATA_API_KEY`; the key is stored nowhere new.
-- **Owner settings:** `--max-context 98304` (96K) and `WM_KV_STORAGE=resident` (KV for the whole ceiling allocated at load: no paging, no promotion upload). Measured on production with a 94,019-token prompt:
-  - resident: TTFT 83.1 s, free VRAM 182 / 198 MiB at the prefill peak and 518 / 508 MiB during decode;
-  - auto (paged, then promoted): TTFT 85.2 s, free VRAM 514 / 506 MiB;
-  - decode equal within noise (91-96 t/s over ~75 tokens).
-- The host's control scripts (`llama-ctl`, `trainctl`, `llama-guard.sh`) know the profile; their previous versions are kept as `.bak-20261212`. The running trainctl driver picks up the profile at its next restart; until then a training job that needs RC2's VRAM waits in the queue instead of evicting it.
-- **Embeddings are served** on 127.0.0.1:8095 (EM6, model `bge-small-en-v1.5`, no key, the API llama-chat already uses): `embed-models/bge-small-en-v1.5-q8_0.gguf` in the serve directory, the engine's default relative path (2026-12-13; the first start lacked it, as did the staging qualification).
-  - 384 dimensions, unit norm; cos 0.9998 against the vectors llama.cpp stored in llama-chat's memory (int8 storage), so existing memories need no re-embedding.
-  - During a 94,019-token prompt plus decode: 196 / 196 embedding requests answered (p50 10.7 ms, max 37 ms; 2.2 ms idle); the LLM's TTFT and decode unchanged; free VRAM at the prefill peak 182 / 166 MiB (the embedder's 32 MiB on card 1), no errors.
-- Rollback: `llama-ctl use qwen4-q6-2x` (the previous upstream profile, untouched).
-
-## Known limits of this release
+## Known limits
 
 - **One sequence at a time.** Requests queue in the front end.
 - **No picture input** (`image` requests get a clean error).
-- **Free memory at the 128K + MTP edge is tight.**
-  - After promotion with minimal headroom, about 40–70 MiB per card remain.
-  - Long generations past the headroom demote KV to paged (exact, about 5% slower decode) instead of failing.
+- **rc2-112k and rc2-128k have not run in production yet.** Their mode is the one qualified at those sizes; check them with a long prompt when the GPUs are free.
+- **At 128K, free memory is tight** (64–114 MiB per card after promotion). Long generations past the headroom demote KV to paged instead of failing, and embeddings fall back to the CPU.
 - **Decoded history is not bitwise equal to the same tokens prefilled** (CORRECTNESS.md, L6 scope notes). Output stays deterministic.

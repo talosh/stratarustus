@@ -8,6 +8,14 @@ The saved continuation through `0b3a2a4` is integrated into `main` in the worksp
 `continuation.bundle` and temporary checkpoint clone preserve that older tip. Use `git log --oneline`
 for current checkpoints and see [STATUS.md](STATUS.md) for their validation.
 
+## Production (q6-rc2 with embeddings, since 2026-12-13)
+
+- Release `q6-rc2` (tag; `main` = rc2-gen) serves :8080, and its embedding service serves :8095 for llama-chat. Everything about it is in docs/Q6_DEPLOYMENT.md.
+- `sudo llama-ctl use rc2-96k | rc2-112k | rc2-128k` (default `rc2-96k`; aliases `rc2`, `96k`, `112k`, `128k`). Units `strata-rc2@<ctx>.service`; install `$PROD_RC2` (bin, terminal, `run-rc2.sh`, `serve/strata-rc2-<ctx>.json`, `serve/embed-models/`, `serve/logs/engine.log`).
+- Change a profile's settings in its `serve/strata-rc2-<ctx>.json` (`args`, `env`), then `sudo llama-ctl restart`. Restarts take about 40–50 s and interrupt production: only with the owner's OK.
+- Repo templates for the install: `config/serve/strata-rc2@.service.template`, `config/serve/run-rc2.sh.template`, `config/serve/strata-wm-q6.json.template`.
+- Rollback: `sudo llama-ctl use qwen4-q6-2x` (the previous upstream profile; no embeddings, `llama-embed.service` is masked).
+
 ## Machine and access
 
 - Host-specific paths are written as placeholders (`$REPO`, `$STRATA_DATA`, `$PROD_0229`, `$WORK`, ...); their values on this host are in `local/HOST_PATHS.md` (gitignored, not in the public repo). The repo is at `$REPO`; origin is `git@github.com:talosh/stratarustus.git` (SSH key already authorised).
@@ -34,14 +42,14 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 
 ## GPU etiquette
 
-- `llama-ctl status` shows production. The profile `qwen4-q6-2x` holds **both** cards on :8080.
+- `llama-ctl status` shows production. Every rc2 profile (and `qwen4-q6-2x`) holds **both** cards on :8080; the rc2 profiles also serve embeddings on :8095.
 - `trainctl` runs training jobs. It evicts the LLM when it needs VRAM.
-- Benchmarks need both cards free: production off. Only do that with the owner's OK for the session (STATUS.md records whether you have it).
+- Benchmarks need both cards free: production off (`llama-ctl use off`), which also stops embeddings. Only do that with the owner's OK for the session (STATUS.md records whether you have it), and switch back to `rc2-96k` afterwards.
 
 ## API server (A2)
 
 - Upstream `serve/server.py` from the pinned clone drives `strata-wm --serve` on 127.0.0.1:8097. Usage: `tools/serve.sh start|stop|status|run CMD`, with `--mock` for no GPU.
-- Host settings come from `$STRATA_WM_SERVE_DIR/serve.env`, outside Git (template: `config/serve/serve.env.template`). The run config is rendered from `config/serve/strata-wm-q6.json.template`.
+- Host settings come from `$STRATA_WM_SERVE_DIR/serve.env`, outside Git (template: `config/serve/serve.env.template`). The run config is rendered from `config/serve/strata-wm-q6.json.template`. Set `EMBED_MODEL` there so staging serves embeddings like production (rendered as `--embed-model`; without it the engine logs `[embed] not started`).
 - The server holds the GPU lock from start to stop. Never leave it running idle.
 - Smoke: `bench/serve/api_smoke.sh`. Speed: `tools/serve.sh run python3 bench/serve/api_bench.py --out bench/runs/<id>`.
 - Engine log: one `[serve] GEN ... -> resume|fresh` line per request. `WM_SERVE_TRACE=ids` adds each request's ids.
@@ -108,8 +116,8 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
   - `WM_MOE_R=0` restores the tiled expert kernels (Q6R-3/4 pipelined gate_up `moe_q6pf_k`, expert-major down `moe_q6em_k`).
   - `WM_MMQ_R8=0` restores the 4 × 4 dense tile (Q6R-5 `mmq_r8_k`).
   - The Q6R-2 transposed expert tile has no switch.
-- RC2 final candidate: rc2-gen d7a9eb0, proposal and qualification in docs/Q6_RC2_PROPOSAL.md (cutover = owner; the 2 h soak is still to run). Frozen binary `target/rc2-d7a9eb0/strata-wm` (local).
-- RC2 generation research (branch `rc2-gen`, docs/Q6_GENERATION_RESEARCH.md; default on in `rc2-gen`, `=0` reverts each; q6-rc1 / main unchanged):
+- q6-rc2 (engine source rc2-gen d7a9eb0) is in production since 2026-12-13; proposal and qualification in docs/Q6_RC2_PROPOSAL.md. Frozen binary `target/rc2-d7a9eb0/strata-wm` (local) = the installed one.
+- RC2 generation research (branch `rc2-gen` = `main` = tag `q6-rc2`, docs/Q6_GENERATION_RESEARCH.md; default on, `=0` reverts each; set in a profile config's `env` to revert in production):
   - `WM_MTP_KVONLY=0` reverts (RC2-G1): the drafter's catch-up rows stop after their K/V write (bitwise).
   - `WM_WIN_ROWK=0` reverts (RC2-G3): T-row route / inject / gated-add and the T-row shared-expert SwiGLU in verify windows (bitwise).
   - `WM_WIN_XINJ=0` reverts (RC2-G3b): window exchanges fused with the inject (bitwise).
@@ -136,17 +144,17 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - `WM_Q8_PLANES=1`: E035 / E038. `WM_PROMPT_SKIP_HEAD=0`, `WM_GR_PLANES=0`, `WM_GDN_PACK=0`, `WM_ATTN_PACK=0`, `WM_GPU_ARGMAX=0`: revert E047 / E048 / E049 / E052 / E050 (default on since E053; packing needs `WM_Q8_PLANES=1`). `WM_AR_DIRECT=1`: E051 direct slot writes (rejected, slower). `WM_Q6_PAD=0`: disable E041 padded experts (H2; default on since E044). `WM_ROUTE_BLOCK=1` / `WM_MERGE_ROUTER=0`: pre-E044 routing kernel / separate shared-expert gate. `WM_AR_MAPPED=0`: copy-based exchange instead of the default mapped one (E040). `WM_GRAPH=1`: replay each H2 token as one two-card CUDA graph (E043; taps off). `WM_LEGACY_STREAM=1`: wrappers on the legacy default stream (pre-E043).
 - Current best decode: `WM_Q8_PLANES=1 WM_GRAPH=1 strata-wm generate --gpus 0,1 --tp ...` ≈ 76.0 emitted t/s (13.16 ms/token, E053). Paired A/B harness: `bench/m5/ab.py`.
 
-## Embeddings (strata-embed, branch `embed`)
+## Embeddings (strata-embed; served by the production engine on :8095)
 
 - A standalone Cargo workspace like `crates/strata-api`, so `serde_json` stays alloc-only. Build: `WM_CUDA_ARCH=sm_61,sm_75 cargo build --offline --release --manifest-path crates/strata-embed/Cargo.toml --target-dir target/embed`; then `tools/check_isa.sh target/embed/release/strata-embed`.
-- `strata-embed check --gpu 1` checks accuracy against the CPU reference; `bench` gives speed and VRAM; `serve --config crates/strata-embed/strata-embed.toml` runs the service. Test on a spare port (`--listen 127.0.0.1:18095`) while `:8095` belongs to `llama-embed.service`.
+- `strata-embed check --gpu 1` checks accuracy against the CPU reference; `bench` gives speed and VRAM; `serve --config crates/strata-embed/strata-embed.toml` runs the service. Test on a spare port (`--listen 127.0.0.1:18095`): `:8095` belongs to the production engine (rc2 profiles); `llama-embed.service` is masked.
 - The process narrows `CUDA_VISIBLE_DEVICES` to `[device] gpu` itself, so inside the process the card is device 0. Messages and `/health` give the physical index.
 - The binary links `libcudart.so.12` dynamically (like `strata-wm`), so the unit sets `LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64`.
 - The kernels must keep 0-byte stack frames (check with `nvcc -Xptxas -v`): the context sets the stack limit to 0 (EM2).
 
 ## Gotchas
 
-- `train-driver.service` keeps an old in-memory copy of `trainctl` until restarted. That copy once revived a removed LLM unit (2026-12-09). Not ours to edit, but it explains odd :8080 owners.
+- `train-driver.service` keeps an old in-memory copy of `trainctl` until restarted. That copy once revived a removed LLM unit (2026-12-09). Since the RC2 cutover it does not know the rc2 profiles until the owner restarts it (training jobs then wait instead of evicting RC2).
 
 - `pkill -f <pattern>` can match your own shell command line. Use PIDs, or bracket the pattern (`[s]trata`).
 - The prebuilt upstream engines exit on this CPU (no AVX2). Use only `tools/upstream.sh build` outputs.
