@@ -1,0 +1,7 @@
+# 32K prompt, 200 new tokens, MTP; build rc3 c9cee5a; run order as listed; config: WM_Q8_PLANES=1 WM_GRAPH=1 + WM_TC_WIDE
+w0-1	prompt 32768 tokens in 8.65 s (3787.7 t/s, token by token)
+w1-1	prompt 32768 tokens in 8.53 s (3842.5 t/s, token by token)
+w1-2	prompt 32768 tokens in 8.60 s (3812.0 t/s, token by token)
+w0-2	prompt 32768 tokens in 8.75 s (3744.9 t/s, token by token)
+w0-3	prompt 32768 tokens in 8.76 s (3741.0 t/s, token by token)
+w1-3	prompt 32768 tokens in 8.62 s (3801.3 t/s, token by token)

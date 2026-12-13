@@ -22,3 +22,7 @@ fixtures `src-{8k,32k,96k,128k}` (source code with a needle). Prompt column: the
   merged with the picture and feed work; `pascal_code.txt`: sm_61 machine code). At 32K with `WM_CC=61`: 2293 / 2286 t/s prompt and
   160.7 / 159.9 t/s decode, against RC2's 2305 / 2293 and 160.7 / 158.9.
 - `t025/`: draft policy sweep, per run (`rows.tsv`) and medians (`summary.json`).
+
+## T026 and T027
+`t026/`: `ls_bench.txt` (T026), `wr_bench.txt` (T027, all tiles), `wr_small_t.txt` (T027, 16-1024 tokens; `bench/kern/wr_bench.cu` is in
+this state), `ab-32k.txt` (full engine, `WM_TC_WIDE` 0 / 1).

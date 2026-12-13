@@ -23,6 +23,7 @@ Bitwise, all of them: output ids do not depend on any. "Force" turns a change on
 | Switch | Default | Force | Change |
 |---|---|---|---|
 | `WM_TC=0` | on, sm_75 | - | T006/T007: INT8 tensor-core GEMMs of the prompt (dense and experts) |
+| `WM_TC_WIDE=0` | on, sm_75 | - | T027: 32 weight rows per warp in the large dense GEMMs, above 128 tokens |
 | `WM_Q8T_TU=0` | on, sm_70+ | - | T008: verify matvec grid and load-ahead |
 | `WM_MOE_CONC=0` | on, sm_70+ | `=1` | T009: shared expert as a parallel graph branch |
 | `WM_QFUSE=0` | on, sm_70+ | - | T012: activation quantise inside the matvec (`WM_QFUSE_W`: warps per CTA, 16) |
