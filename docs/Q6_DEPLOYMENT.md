@@ -50,6 +50,18 @@ There is no persistent state to migrate:
 - Engine checkpoints live in process memory.
 - The embedding service has no index.
 
+## Production deployment of q6-rc2 (owner-approved, 2026-12-12/13)
+
+- Installed as its own profile beside the previous ones: `llama-ctl use wm-q6-2x` (aliases `wm`, `rc2`, `q6-rc2`), unit `strata-wm-q6-2x.service`, the only LLM unit enabled at boot. Install directory `$PROD_RC2`: the qualified binary (sha256 066fbd25e91c7364...), the pinned upstream `terminal/`, the rendered config and the launcher.
+- The launcher reads the API key from the host's existing key file at start and passes it as `STRATA_API_KEY`; the key is stored nowhere new.
+- **Owner settings:** `--max-context 98304` (96K) and `WM_KV_STORAGE=resident` (KV for the whole ceiling allocated at load: no paging, no promotion upload). Measured on production with a 94,019-token prompt:
+  - resident: TTFT 83.1 s, free VRAM 182 / 198 MiB at the prefill peak and 518 / 508 MiB during decode;
+  - auto (paged, then promoted): TTFT 85.2 s, free VRAM 514 / 506 MiB;
+  - decode equal within noise (91-96 t/s over ~75 tokens).
+- The host's control scripts (`llama-ctl`, `trainctl`, `llama-guard.sh`) know the profile; their previous versions are kept as `.bak-20261212`. The running trainctl driver picks up the profile at its next restart; until then a training job that needs RC2's VRAM waits in the queue instead of evicting it.
+- Embeddings are not served: the engine's embedding model is not at its default relative path (as in the staging qualification). Enabling it needs `STRATA_EMBED_CONFIG` or the model at `embed-models/` in the serve directory.
+- Rollback: `llama-ctl use qwen4-q6-2x` (the previous upstream profile, untouched).
+
 ## Known limits of this release
 
 - **One sequence at a time.** Requests queue in the front end.
