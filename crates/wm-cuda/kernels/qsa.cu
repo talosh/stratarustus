@@ -13,6 +13,13 @@
 
 namespace {
 constexpr int IHD = 128, IH = 4, GRP = 4, BUDGET = 2048, KGR = BUDGET / GRP, NSEL = BUDGET + GRP - 1, RING = 1024;
+// V1 (vision): the M-RoPE table (see attn_decode.cu); here the indexer's keys and queries. A compressed key rotates at
+// its group's first cell (upstream native_qsa_indexer.cu: rope_pos = 4b through the table).
+__device__ const int* g_mrope = nullptr;
+__device__ __forceinline__ int mrope_pos(int cell, int pair) {
+    const int* t = g_mrope;
+    return t ? __ldg(t + (size_t) cell * 3 + pair % 3) : cell;
+}
 
 __device__ __forceinline__ float bf_lo(uint32_t u) { return __uint_as_float(u << 16); }
 __device__ __forceinline__ float bf_hi(uint32_t u) { return __uint_as_float(u & 0xffff0000u); }
@@ -99,7 +106,7 @@ __device__ float norm_rope128(float x, const float* __restrict__ gamma, int p, i
     const int half = rope_dims / 2;
     if (d < rope_dims) {
         const int i = d < half ? d : d - half;
-        const double ang = (double) p * pow((double) base, -2.0 * i / rope_dims);
+        const double ang = (double) mrope_pos(p, i) * pow((double) base, -2.0 * i / rope_dims);
         const float c = (float) cos(ang), s = (float) sin(ang);
         y = d < half ? buf[d] * c - buf[d + half] * s : buf[d] * c + buf[d - half] * s;
     }
@@ -649,4 +656,9 @@ extern "C" int wm_qsa_select(const void* wq, int wf32, const float* qn, const fl
 extern "C" int wm_qsa_set_comp16(int on) {
     h_comp16 = on;
     return (int) cudaMemcpyToSymbol(g_comp16, &on, sizeof(int));
+}
+
+// V1: this device's M-RoPE table for the QSA indexer (null: identity). Call with the device current.
+extern "C" int wm_mrope_set_qsa(const int* tab) {
+    return (int) cudaMemcpyToSymbol(g_mrope, &tab, sizeof(tab));
 }

@@ -58,11 +58,15 @@ impl StageSlot {
         })
     }
     /// The rows pos0 .. pos0 + t of `hist` (all tokens, the prompt included), once the slot's last uploads are done.
-    fn fill(&mut self, m: &wm_ref::Model, hist: &[i64], pos0: usize, t: usize, nth: usize) -> R<()> {
+    /// V1: a picture cell takes its row from `img` instead of the pad token's embedding, as in `stage_host`.
+    fn fill(&mut self, m: &wm_ref::Model, img: Option<&super::ImgRows>, hist: &[i64], pos0: usize, t: usize, nth: usize) -> R<()> {
         self.done[0].synchronize().map_err(e)?;
         self.done[1].synchronize().map_err(e)?;
-        for (row, &tok) in self.x.as_mut_slice()[..t * D].chunks_exact_mut(D).zip(&hist[pos0..pos0 + t]) {
-            row.copy_from_slice(&m.embedding(tok as u32));
+        for (j, (row, &tok)) in self.x.as_mut_slice()[..t * D].chunks_exact_mut(D).zip(&hist[pos0..pos0 + t]).enumerate() {
+            match img.and_then(|g| g.row(pos0 + j)) {
+                Some(r) => row.copy_from_slice(r),
+                None => row.copy_from_slice(&m.embedding(tok as u32)),
+            }
         }
         let pe = &mut self.e.as_mut_slice()[..t * D];
         pe.fill(0.0);
@@ -291,6 +295,7 @@ impl<'a> TpEngine<'a> {
                 }
                 let mut hist = st.ple.tokens().to_vec();
                 hist.extend(tokens.iter().map(|&t| t as i64));
+                let img = st.img.clone();
                 let nth = std::env::var("WM_PLE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12usize);
                 Some(sc.spawn(move || -> Vec<StageSlot> {
                     let mut off = 0;
@@ -298,7 +303,7 @@ impl<'a> TpEngine<'a> {
                     while off < n_tok {
                         let n = (n_tok - off).min(cap);
                         let Ok(mut s) = empty_rx.recv() else { return vec![] };
-                        let r = s.fill(reference, &hist, p0 + off, n, nth);
+                        let r = s.fill(reference, img.as_deref(), &hist, p0 + off, n, nth);
                         let bad = r.is_err();
                         if full_tx.send(r.map(|_| s)).is_err() || bad {
                             return vec![];
@@ -656,11 +661,15 @@ impl<'a> TpEngine<'a> {
             st.ple.push_token(tok);
         }
         st.ple.pos = pos0 + t - 1;
-        let TpState { pf, ple, .. } = st;
+        let TpState { pf, ple, img, .. } = st;
         let p = pf.as_mut().unwrap();
         p.stage_x.clear();
-        for &tok in tokens {
-            p.stage_x.extend_from_slice(&self.reference.embedding(tok));
+        for (j, &tok) in tokens.iter().enumerate() {
+            // V1: a picture cell takes its row from the reader instead of the pad token's embedding
+            match img.as_ref().and_then(|m| m.row(pos0 + j)) {
+                Some(r) => p.stage_x.extend_from_slice(r),
+                None => p.stage_x.extend_from_slice(&self.reference.embedding(tok)),
+            }
         }
         p.stage_e.clear();
         p.stage_e.resize(t * D, 0.0);
@@ -1175,7 +1184,7 @@ impl<'a> TpEngine<'a> {
         let m = self.mtp.as_ref().ok_or("no MTP drafter")?;
         cu::set_device(self.devs[0]).map_err(e)?;
         let n = next.len();
-        let TpState { pf, mtp, .. } = st;
+        let TpState { pf, mtp, img, .. } = st;
         let p = pf.as_mut().unwrap();
         let ms = mtp.as_mut().ok_or("no MTP state")?;
         if ms.side_pending {
@@ -1200,8 +1209,12 @@ impl<'a> TpEngine<'a> {
         }
         // inputs: next-token embeddings
         let mut emb = Vec::with_capacity(n * D);
-        for &tk in next {
-            emb.extend_from_slice(&self.reference.embedding(tk));
+        for (i, &tk) in next.iter().enumerate() {
+            // V1: row i's next token is cell pos0 + i + 1; a picture cell gives its reader row
+            match img.as_ref().and_then(|m| m.row(pos0 + i + 1)) {
+                Some(r) => emb.extend_from_slice(r),
+                None => emb.extend_from_slice(&self.reference.embedding(tk)),
+            }
         }
         sc.emb.slice_mut(0, n * D).copy_from(&emb).map_err(e)?;
         {

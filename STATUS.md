@@ -44,6 +44,10 @@
     - CUDA, workspace and ISA gates pass. KL vs exact mode to 128K is unchanged: logits byte-identical to the RC.
     - Deployment and rollback: [docs/Q6_DEPLOYMENT.md](docs/Q6_DEPLOYMENT.md).
 
+- **Vision (V1, branch `vision`, [docs/VISION.md](docs/VISION.md)).** Pictures through upstream's own path: the frontend and `strata-vision` (CUDA, mmproj-BF16) unchanged, `GENI` + M-RoPE + picture rows in the engine.
+  - Text bitwise unchanged (475 protocol lines vs 0da87d9); acceptance 10/10; MTP on = off; 7/10 token-identical to upstream's engine on the same GENI lines, the rest same content.
+  - ikuri's MCP `vision_frame` returns the webcam frame as a picture and chatus forwards tool pictures, so the model looks when it wants.
+
 ## Open owner items
 
 - **Restart `train-driver.service`** (its queue was empty at cutover). Until then the driver keeps its old copy of `trainctl`: a training job that needs RC2's VRAM waits instead of evicting RC2.

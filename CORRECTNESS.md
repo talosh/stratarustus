@@ -74,6 +74,11 @@ The thresholds are provisional. M2 fixes them by measuring the oracle against it
 - Q6 prefill boundary probes use `strata-wm ref-forward <out> --gpus 0,1 --tp --tokens-file <ids> --prefill-prefixes 256,257,258,512,513,514 <trunk> <ple>`. Each prefix starts with fresh state. The command writes a LOGS row at the last input position, so `bench/oracle/kl.py` can compare the chunk path (`WM_Q8_PLANES=1`) with `WM_PREFILL=window` or a file-native scalar run on the same input IDs. Use the same activation mode for the two prefill paths. L3 still requires the complete 2K fixed sequence against the scalar reference.
 - `strata-wm check <level>`: to be written when our engine produces its first dump.
 
+## Pictures (V1)
+
+- Text path: `bench/serve/vision_text_ab.py <old> <new> --vision` must print IDENTICAL (T, LP, RESUME and DONE lines, greedy + sampled + reuse).
+- Pictures: `bench/serve/vision_test.py` all PASS; the same answers with `WM_VISION_MTP=0`; against upstream, the replay of captured GENI lines (docs/VISION.md) token-identical on the short factual checks.
+
 ## Embeddings (strata-embed)
 
 - **Reference:** the CPU path of `crates/strata-embed` (file-native weights dequantised row by row, f32 activations,

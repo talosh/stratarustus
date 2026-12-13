@@ -1,0 +1,162 @@
+{
+ "quadrants": {
+  "ok": true,
+  "seconds": 2.86,
+  "usage": {
+   "prompt_tokens": 309,
+   "completion_tokens": 20,
+   "total_tokens": 329,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "top-left: red\ntop-right: green\nbottom-left: blue\nbottom-right: yellow"
+ },
+ "ocr": {
+  "ok": true,
+  "seconds": 0.99,
+  "usage": {
+   "prompt_tokens": 259,
+   "completion_tokens": 35,
+   "total_tokens": 294,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "INVOICE 4471-B\nTotal due: 318.25 EUR\nPay by 2026-12-31"
+ },
+ "photo": {
+  "ok": true,
+  "seconds": 1.43,
+  "usage": {
+   "prompt_tokens": 963,
+   "completion_tokens": 13,
+   "total_tokens": 976,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": " two\nin the photo, there are 2 people."
+ },
+ "webcam": {
+  "ok": true,
+  "seconds": 1.59,
+  "usage": {
+   "prompt_tokens": 953,
+   "completion_tokens": 35,
+   "total_tokens": 988,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "A wooden chair sits in front of a closed door, with a white box on top of it. A black towel hangs on the wall to the right of the door."
+ },
+ "multi": {
+  "ok": true,
+  "seconds": 1.28,
+  "usage": {
+   "prompt_tokens": 534,
+   "completion_tokens": 61,
+   "total_tokens": 595,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "Picture A is a square divided into four equal quadrants, each filled with a solid primary or secondary color: red (top-left), green (top-right), blue (bottom-left), and yellow (bottom-right).\nThe total amount in Picture B is 318.25 EUR."
+ },
+ "turn1": {
+  "ok": true,
+  "seconds": 0.74,
+  "usage": {
+   "prompt_tokens": 262,
+   "completion_tokens": 6,
+   "total_tokens": 268,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "4471-B"
+ },
+ "multiturn": {
+  "ok": true,
+  "seconds": 0.32,
+  "usage": {
+   "prompt_tokens": 290,
+   "completion_tokens": 8,
+   "total_tokens": 298,
+   "prompt_tokens_details": {
+    "cached_tokens": 267
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "318.25 EUR"
+ },
+ "sameswap": {
+  "ok": true,
+  "seconds": 0.81,
+  "usage": {
+   "prompt_tokens": 290,
+   "completion_tokens": 7,
+   "total_tokens": 297,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "742.60"
+ },
+ "changed": {
+  "ok": true,
+  "seconds": 0.74,
+  "usage": {
+   "prompt_tokens": 321,
+   "completion_tokens": 2,
+   "total_tokens": 323,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "red"
+ },
+ "text": {
+  "ok": true,
+  "seconds": 0.64,
+  "usage": {
+   "prompt_tokens": 39,
+   "completion_tokens": 4,
+   "total_tokens": 43,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "391"
+ }
+}
