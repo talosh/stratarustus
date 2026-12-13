@@ -1002,6 +1002,24 @@ impl<'a> AnyEngine<'a> {
             }
         }
     }
+    /// Live text (speech) of a few tokens: windows of up to 8 rows on decode's kernels and buffers. `prefill` in chunks costs 0.1-0.2 s per call
+    /// before the first row (scratch, KV stage, release), whatever the length.
+    pub fn feed(&self, st: &mut AnyState, tokens: &[u32], next: u32) -> R<()> {
+        match (self, &mut *st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => {
+                let mut off = 0;
+                for c in tokens.chunks(8) {
+                    en.prefill_window(s, c)?;
+                    off += c.len();
+                    if en.has_mtp() {
+                        en.mtp_prefill_rows(s, c, tokens.get(off).copied().unwrap_or(next))?;
+                    }
+                }
+                Ok(())
+            }
+            _ => self.prefill(st, tokens, next),
+        }
+    }
     pub fn advance(&self, st: &mut AnyState, token: u32) -> R<()> {
         match (self, st) {
             (AnyEngine::Layers(en), AnyState::Layers(s)) => en.forward(s, token).map(|_| ()),

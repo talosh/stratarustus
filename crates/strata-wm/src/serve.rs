@@ -59,6 +59,8 @@ struct Req {
     pen_last_n: i64,
     pen_from: i64,
     prefill_only: bool,
+    feed: usize,             // feed=N: read the prompt without an answer or a checkpoint; up to N new tokens go through decode windows
+    feed_start: bool,        // start=1: a feed may replace the resident conversation (default: it only continues it)
     bias: Vec<(u32, f32)>,   // logit_bias=id:v,...: added to the logits before penalties; -100 bans (upstream parse_logit_bias)
     logprobs: i64,           // logprobs=K (0..20): an `LP` line after each `T` (-1: none)
     allowed: Vec<u32>,       // allowed=a,b,...: the LP line lists these ids instead of the top K
@@ -153,6 +155,8 @@ fn parse_gen(line: &str) -> Result<Req, String> {
         pen_last_n: 64,
         pen_from: -1,
         prefill_only: false,
+        feed: 0,
+        feed_start: false,
         bias: vec![],
         logprobs: -1,
         allowed: vec![],
@@ -180,6 +184,11 @@ fn parse_gen(line: &str) -> Result<Req, String> {
             "penalty_last_n" => r.pen_last_n = f()? as i64,
             "pen_from" => r.pen_from = f()? as i64,
             "prefill" => r.prefill_only = f()? != 0.0,
+            "start" => r.feed_start = f()? != 0.0,
+            "feed" => {
+                r.feed = f()?.max(0.0) as usize;
+                r.prefill_only |= r.feed > 0;
+            }
             "image" => return Err("image: this engine takes pictures as GENI embeddings (strata-vision), not image= paths".into()),
             "img_keys" => {
                 for h in v.split(',').filter(|h| !h.is_empty()) {
@@ -580,6 +589,18 @@ impl Server<'_> {
             eprintln!("[serve]   resident[{lo}..]: {}", w(&self.resident[lo..(common + 12).min(self.resident.len())]));
             eprintln!("[serve]   prompt[{lo}..]:   {}", w(&q.ids[lo..(common + 12).min(n)]));
         }
+        if q.feed > 0 {
+            if common == n && n <= self.resident.len() {
+                // all of it is in the context already
+                self.out.line(&format!("RESUME {n}"));
+                self.out.line(&format!("DONE 0 {n} 0.0 0.0 length 0 0 {n} 0 0"));
+                return Ok(());
+            }
+            if !reuse && ck.is_none() && !self.resident.is_empty() && !q.feed_start {
+                self.out.line("ERR feed: not a continuation of the conversation in the context");
+                return Ok(());
+            }
+        }
         if let Some(i) = ck {
             let t_r = Instant::now();
             let p = self.ckpts[i].pos;
@@ -613,7 +634,7 @@ impl Server<'_> {
         let mut cancelled = false;
         // Q6F-I1: the checkpoint position: just after the prompt's last <|im_start|> (the turn header the next request
         // repeats even when the template rewrites this turn), when it leaves at least one row for a second pass
-        let cpos = if ckpt_off() { None } else { q.ids[..n - 1].iter().rposition(|&t| t == IM_START).map(|i| i + 1).filter(|&p| p > fed + CKPT_MIN && p + 1 < n) };
+        let cpos = if ckpt_off() || q.feed > 0 { None } else { q.ids[..n - 1].iter().rposition(|&t| t == IM_START).map(|i| i + 1).filter(|&p| p > fed + CKPT_MIN && p + 1 < n) };
         let mut pieces = vec![];
         if fed + 1 < n {
             match cpos {
@@ -627,6 +648,12 @@ impl Server<'_> {
         for (a, b, take_ck) in pieces {
             if cancelled {
                 break;
+            }
+            if reuse && q.feed >= b - a && !has_img {
+                self.en.feed(&mut st, &q.ids[a..b], q.ids[b])?;
+                self.resident.extend_from_slice(&q.ids[a..b]);
+                fed = b;
+                continue;
             }
             let (en, out, rx, pending, quit) = (&self.en, &mut self.out, &self.rx, &mut self.pending, &mut self.quit);
             let got = en.prefill_progress(&mut st, &q.ids[a..b], q.ids[b], &mut |k| {
