@@ -59,6 +59,10 @@ PLE table types (GGUF headers, 2026-12-14): IQ4_NL in the Q4 shard, Q5_1 in the 
 
 ## Streamed experts
 
+The engine wants a 40-layer trunk view, made once from shard 1 (byte-exact slices, no requantising; shard 2 is used as is):
+`python <upstream>/terminal/tools/qwen4_split_gguf.py --gguf <Q4 shard 1> --out trunk40.gguf`. The real Q4 trunk passed
+P008 on an RTX 6000; its own PLE shard and the Q5 files have not been run yet.
+
 ```sh
 # what fits where, without a GPU; --trace replays a routing.txt and prints hits and MiB per token
 strata-wm expert-plan --expert-vram 19 --expert-ram 6 trunk40.gguf
