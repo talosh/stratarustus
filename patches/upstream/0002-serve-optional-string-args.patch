@@ -1,0 +1,96 @@
+Subject: serve: keep an optional string parameter's numeric-looking text as text
+
+coerce_value turned the text of a parameter declared anyOf [string, null] (what Pydantic / FastMCP write for
+Optional[str]) into an int / float / bool whenever it parsed as JSON: declared_type (#2371) merges the branches to
+["string", "null"], but only declared == "string" / ["string"] returned the text unchanged, and the json.loads result
+was returned without checking its type against the declaration. MCP servers then refused the call
+("limit_price: Input should be a valid string [input_value=44980, input_type=int]").
+Fix: after json.loads, when the declaration includes string and the parsed value's JSON type is not declared (an
+integer counts under number), return the text. Declared integer / number / null / boolean unions are unchanged;
+test_bool_args (#2371, #5493, #5979) passes. Test: serve/test_optional_string_args.py.
+Reverting the patch restores upstream behaviour (numbers and booleans in optional string parameters sent as JSON).
+Production: the q6-rc2 install's terminal/ is a git archive of the pin; apply this patch there to deploy it.
+
+diff --git a/terminal/serve/frontend.py b/terminal/serve/frontend.py
+index dbfd192cd..b107f8b8f 100644
+--- a/terminal/serve/frontend.py
++++ b/terminal/serve/frontend.py
+@@ -1715,6 +1715,16 @@ def _declares(declared, kind: str) -> bool:
+     return declared == kind or (isinstance(declared, list) and kind in declared)
+ 
+ 
++_JSON_KIND = {bool: "boolean", int: "integer", float: "number", str: "string", list: "array", dict: "object",
++              type(None): "null"}
++
++
++def _allowed(v, declared) -> bool:
++    """The parsed JSON value's type is one the parameter declares (an integer also counts as a declared number)."""
++    k = _JSON_KIND.get(type(v))
++    return _declares(declared, k) or (k == "integer" and _declares(declared, "number"))
++
++
+ def coerce_value(value: str, declared, notes: list | None = None):
+     """A non-string parameter's text -> its value by the tool's declared type: JSON when it parses; else an array or an
+     object read with lenient_json (a note says so in `notes`); else the text itself, as before.  An array or object that
+@@ -1748,6 +1758,10 @@ def coerce_value(value: str, declared, notes: list | None = None):
+         if notes is not None:
+             notes.append("a damaged JSON " + ("array" if isinstance(v, list) else "object") + " argument was read as written")
+         return v
++    if _declares(declared, "string") and not _allowed(v, declared):
++        # a string-or-... parameter (anyOf [string, null] from Optional[str]) whose text parses as an undeclared type
++        # (44980, 44980.0, true) is the text itself: the tool's schema refuses the int / float / bool
++        return value
+     if isinstance(v, str) and (_declares(declared, "array") or _declares(declared, "object")) and v.lstrip().startswith(("[", "{")):
+         try:
+             return json.loads(v)
+diff --git a/terminal/serve/test_optional_string_args.py b/terminal/serve/test_optional_string_args.py
+new file mode 100644
+index 000000000..6203702da
+--- /dev/null
++++ b/terminal/serve/test_optional_string_args.py
+@@ -0,0 +1,45 @@
++"""An optional string parameter (anyOf [string, null], what Pydantic / FastMCP write for Optional[str]) whose text looks
++like a number or a boolean came back as an int / float / bool, which the tool's own schema then refused
++("limit_price: Input should be a valid string [input_value=44980, input_type=int]")."""
++
++import unittest
++
++from serve.frontend import coerce_value, declared_type, parse_tool_call
++
++OPT_STR = declared_type({"anyOf": [{"type": "string"}, {"type": "null"}]})
++TOOL = {"name": "submit_order", "parameters": {"type": "object", "properties": {
++    "symbol": {"type": "string"},
++    "quantity": {"type": "integer"},
++    "limit_price": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
++    "count": {"anyOf": [{"type": "string"}, {"type": "integer"}]}}}}
++
++
++class OptionalStringArguments(unittest.TestCase):
++    def test_the_union_is_string_or_null(self):
++        self.assertEqual(OPT_STR, ["string", "null"])
++
++    def test_numeric_and_boolean_looking_text_stays_text(self):
++        for text in ("44980", "44980.0", "true", "GTD", "-3", "1e5"):
++            got = coerce_value(text, OPT_STR)
++            self.assertEqual(got, text, text)
++            self.assertIsInstance(got, str, text)
++
++    def test_null_is_still_null(self):
++        self.assertIsNone(coerce_value("null", OPT_STR))
++
++    def test_a_declared_integer_or_number_still_wins(self):
++        self.assertEqual(coerce_value("5", ["string", "integer"]), 5)
++        self.assertEqual(coerce_value("5", ["string", "number"]), 5)
++        self.assertEqual(coerce_value("2.5", ["string", "number"]), 2.5)
++        self.assertEqual(coerce_value("2.5", ["string", "integer"]), "2.5", "a float is not a declared integer")
++        self.assertEqual(coerce_value("abc", ["string", "integer"]), "abc")
++
++    def test_a_whole_call(self):
++        body = ("<function=submit_order>\n<parameter=symbol>\nBTC\n</parameter>\n<parameter=quantity>\n2\n</parameter>\n"
++                "<parameter=limit_price>\n44980\n</parameter>\n<parameter=count>\n7\n</parameter>\n</function>")
++        self.assertEqual(parse_tool_call(body, TOOL).arguments,
++                         {"symbol": "BTC", "quantity": 2, "limit_price": "44980", "count": 7})
++
++
++if __name__ == "__main__":
++    unittest.main()
