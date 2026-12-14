@@ -13,8 +13,9 @@ separates what is checked here from what only the P40 host can tell. Ledger: [EX
 | Q4_K blocks are 144 B, Q5_K 176 B: both multiples of 16 | no repacking: RAM holds GGUF bytes, the kernels read them as they arrive | ggml `block_q4_K` / `block_q5_K` |
 | The P40 host has 31.3 GiB RAM; Q4 experts (19.9 GiB) + PLE shard (10.7 GiB) = 30.6 GiB, Q5 36.8 GiB | RAM cannot mirror every expert: tiers must be **exclusive** (an expert that never leaves VRAM has no RAM copy) | HANDOVER.md |
 | 320 expert uses per token (40 layers x 8) | 1% of uses missing = 3.2 uploads = 5.7–8.2 MB per token | arithmetic |
-| Dense tensors outside head and token_embd look the same in Q4 / Q5 / Q6 (2.02 GB each) | only new *dense* types: head Q6_K (kernel exists), token_embd IQ4_NL (host side) | inferred from sizes; **check on the P40 host** (`inspect-model`) |
-| PLE shard: 18 (Q4) and 24 (Q5) bytes per 32 weights | Q4_0 or IQ4_NL, and Q5_1: host-side decode only | inferred from sizes; **check on the P40 host** |
+| Expert types per layer (gate / up / down): Q4 file 4/4/5 in layers 0–15, 4/4/6 in 16–23, 5/5/6 in 24–39; Q5 file 5/5/6 in 0–31, 6/6/6 in 32–39 | three size classes for Q4, two for Q5 | GGUF headers of `unsloth/Qwen4-35B-A3B-GGUF`, read 2026-12-14 |
+| Dense tensors are Q8_0 as in Q6. Exceptions: Q4 head Q6_K and token_embd IQ4_NL, Q5 token_embd Q6_K | no new dense GPU kernel for the trunk | same |
+| PLE table: IQ4_NL (Q4), Q5_1 (Q5) | host-side decode only | same |
 
 ## Design
 

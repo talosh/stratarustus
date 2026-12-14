@@ -12,6 +12,7 @@ use wm_cpu::dequant::{self, dequant_row, row_bytes};
 use wm_cuda as cu;
 use wm_cuda::DeviceBuffer;
 
+pub mod tier;
 mod tp;
 pub use tp::{TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
 
