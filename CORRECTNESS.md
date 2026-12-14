@@ -68,6 +68,20 @@ The thresholds are provisional. M2 fixes them by measuring the oracle against it
 - **Cancellation**: a STOP mid-prefill followed by the same prompt resumes exactly (tested at 15/50/90%). A STOP during decode followed by a replay is deterministic (`bench/serve/robust_test.py` S5).
 - **Drafter after cancel**: the drafter's window start is computed from the intended prompt end. A cancel followed by a shorter or changed suffix can leave drafter rows unwritten. Their ring KV is zeroed at allocation (Q6F-J). This lowers acceptance only; the output stays exact (L5).
 
+### Activation-precision modes (PP campaign, owner note 2026-12-14)
+
+A mode that raises accuracy (`WM_ACT=x2f`, `x2`, `x3`, `f32`) is *expected* to differ from production. It is judged
+against the reference and by task quality, never by identity with production. Only the default int8 path keeps the
+bitwise gates (score-tail logits byte-equal to the production binary, `window-test` 60/60, determinism hash).
+
+| Check | Tool | Pass |
+|---|---|---|
+| Kernel error | `crates/wm-cuda/tests/x2f.rs` (f64 product of dequantised weights and unrounded activations; adversarial blocks) | rel L2 < 3e-4 and >= 30x below int8; plane 1 bitwise = int8; finite |
+| Window == serial | `strata-wm window-test` in the mode | 60/60 bitwise, rollback 60/60 |
+| Logit error | `bench/qual/kl_ctx.sh` + `kl_table.py` vs the exact mode (f32 activations, KV, QSA keys), 256 teacher-forced rows on src-2k / 8k / 32k / prose / json, then 64K / 96K / 128K | KL mean, p99, top-1 / top-5, PPL reported; must beat int8 on the pooled fixtures |
+| Task quality | `bench/qual/tasks.py`: arith, JSON extraction, code with hidden tests, 8-needle retrieval at 32K / 96K, free-text agreement with the exact arm | no task below int8 beyond noise (paired McNemar vs int8); agreement with exact above int8's |
+| MTP | greedy == MTP ids in the mode (L5) | exact |
+
 ## Running
 
 - Oracle round trip: `bench/oracle/dump.sh <name> bench/configs/ref-q6-2x.json <gpu> <max-new> "<text>"`, then `strata-wm oracle-compare bench/oracle/out/<a> bench/oracle/out/<b>`. `NODET=1` dumps with default settings.

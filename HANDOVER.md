@@ -144,6 +144,23 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - `WM_Q8_PLANES=1`: E035 / E038. `WM_PROMPT_SKIP_HEAD=0`, `WM_GR_PLANES=0`, `WM_GDN_PACK=0`, `WM_ATTN_PACK=0`, `WM_GPU_ARGMAX=0`: revert E047 / E048 / E049 / E052 / E050 (default on since E053; packing needs `WM_Q8_PLANES=1`). `WM_AR_DIRECT=1`: E051 direct slot writes (rejected, slower). `WM_Q6_PAD=0`: disable E041 padded experts (H2; default on since E044). `WM_ROUTE_BLOCK=1` / `WM_MERGE_ROUTER=0`: pre-E044 routing kernel / separate shared-expert gate. `WM_AR_MAPPED=0`: copy-based exchange instead of the default mapped one (E040). `WM_GRAPH=1`: replay each H2 token as one two-card CUDA graph (E043; taps off). `WM_LEGACY_STREAM=1`: wrappers on the legacy default stream (pre-E043).
 - Current best decode: `WM_Q8_PLANES=1 WM_GRAPH=1 strata-wm generate --gpus 0,1 --tp ...` ≈ 76.0 emitted t/s (13.16 ms/token, E053). Paired A/B harness: `bench/m5/ab.py`.
 
+## P5000 activation precision (PP campaign, branch `p5k-prec`; docs/P5000_ACTIVATION_PRECISION.md)
+
+- Modes: `WM_ACT=x2f` (fixed plane-2 scale), `WM_ACT=x2` (adaptive). Reverts: `WM_X2_GEMM=two` (x2: X2P-3 two GEMMs
+  + window GR), `WM_X2F_SW=0` (x2f SwiGLU on one chain). `WM_X2_ONLY=<families>` restricts the two-plane set.
+- Diagnostics: `WM_PREC_TRACE=1` (every activation-mode decision: function, weight tag, card, planes, scale mode;
+  untouched tagged weights at exit), `WM_PREC_STRICT=1` (abort on a one-plane trunk weight),
+  `WM_ROUTE_REPLAY=<routing.txt>` (force a reference run's experts; eager decode only, e.g. `ref-forward` with taps;
+  reports overridden choices), CPU emulation `WM_REF_QACT` + `WM_REF_QMODE=x2a|x2f|x2s`, `WM_REF_QSTAT=1`.
+- Drivers in `bench/prec/`: `ppreplay.sh` (flips + replay KL), `pp7.sh` (gates), `ppspeed3.sh` (int8 / x2f / x2
+  speed rotation), `ppprof.sh` (nsys decode kernel profile). KL tables: `upstream/.venv/bin/python
+  bench/qual/kl_table.py <dir> exact <configs> <fixtures...> --per-fixture`. Task quality: `bench/qual/tasks.py`
+  (items outside Git in /mnt/StorageMedia/agent/pp-tasks).
+- L0: `WM_GPU_TESTS=1 cargo test --release -p wm-cuda --test x2f --test x2a` (one binary per mode: the mode is read
+  once per process; without `WM_GPU_TESTS=1` they pass as skipped in 0 s).
+- Single-fixture KL of two-plane modes is dominated by router near-tie flips: compare flip counts and pooled KL.
+- Build experiments into a fresh `--target-dir`: never rebuild a binary a queued run is using.
+
 ## Embeddings (strata-embed; served by the production engine on :8095)
 
 - A standalone Cargo workspace like `crates/strata-api`, so `serde_json` stays alloc-only. Build: `WM_CUDA_ARCH=sm_61,sm_75 cargo build --offline --release --manifest-path crates/strata-embed/Cargo.toml --target-dir target/embed`; then `tools/check_isa.sh target/embed/release/strata-embed`.

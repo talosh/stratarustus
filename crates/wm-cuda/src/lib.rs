@@ -56,8 +56,16 @@ mod sys {
             in_stride: c_int, o_stride: c_int, prep: c_int, dense_skip: c_int, s: *mut c_void, pt: *const i32, hk: *const *mut c_void, hv: *const *mut c_void, ring: c_int,
         ) -> c_int;
         pub fn wm_ring_sel(pos: *const i32, t: c_int, ring: c_int, sel: *mut i32, s: *mut c_void) -> c_int;
-        pub fn wm_qx_register(q: *const i8, cap: usize) -> c_int;
+        pub fn wm_qx_needs(planes: *mut c_int, f32: *mut c_int) -> c_int;
+        pub fn wm_qx_register(q: *const i8, cap: usize, f: *mut f32, q2: *mut i8, d2: *mut f32, q3: *mut i8, d3: *mut f32) -> c_int;
+        pub fn wm_qx_unregister(q: *const i8) -> c_int;
+        pub fn wm_prec_tag(p: *const c_void, n: usize, tag: *const std::os::raw::c_char) -> c_int;
+        pub fn wm_qx_count() -> c_int;
         pub fn wm_act_f32() -> c_int;
+        pub fn wm_act_fixed() -> c_int;
+        pub fn wm_act_passes() -> c_int;
+        pub fn wm_x2_weights(p: *const c_void, n: usize) -> c_int;
+        pub fn wm_x2_reset();
         pub fn wm_gr_scratch_slot(slot: c_int);
         pub fn wm_mtp_rms_norm(x: *const f32, w: *const f32, y: *mut f32, n: c_int, rows: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn wm_mtp_bcast_add(r: *mut f32, h2: *const f32, e: *const f32, rows: c_int, s: *mut c_void) -> c_int;
@@ -1906,8 +1914,64 @@ pub fn q6_k_matvec_f32(
 
 /// Quantize f32 activations (len multiple of 32) to int8 per 32-block + f32 scales, for the DP4A kernels.
 /// E089 (`WM_ACT=f32`): give an int8 activation buffer its f32 copy (the DP4A matvecs then read unrounded x).
-pub fn qx_register(q: &DeviceBuffer<i8>) -> Result<()> {
-    ck(unsafe { sys::wm_qx_register(q.as_ptr(), q.len()) })
+/// PP-4: the buffers the current activation mode adds to an int8 activation buffer (E089 f32 copy, E091 / PP-3
+/// residual planes), owned here and unregistered on drop (before they are freed). Hold it as long as the buffer is used;
+/// declare it before the buffer so it drops first. Allocated on the current device. `None` in the int8 mode.
+pub struct QxReg {
+    q: *const i8,
+    _f: Option<DeviceBuffer<f32>>,
+    _planes: Vec<(DeviceBuffer<i8>, DeviceBuffer<f32>)>,
+}
+// the pointer is only a registry key (the buffers are owned here)
+unsafe impl Send for QxReg {}
+unsafe impl Sync for QxReg {}
+impl Drop for QxReg {
+    fn drop(&mut self) {
+        unsafe { sys::wm_qx_unregister(self.q) };
+    }
+}
+pub fn qx_register(q: &DeviceBuffer<i8>) -> Result<Option<QxReg>> {
+    let (mut np, mut f32) = (0, 0);
+    unsafe { sys::wm_qx_needs(&mut np, &mut f32) };
+    if np == 0 && f32 == 0 {
+        return Ok(None);
+    }
+    let cap = q.len();
+    let f = if f32 != 0 { Some(DeviceBuffer::<f32>::new(cap)?) } else { None };
+    let mut planes = vec![];
+    for _ in 0..np {
+        planes.push((DeviceBuffer::<i8>::new(cap)?, DeviceBuffer::<f32>::new(cap / 32 + 1)?));
+    }
+    let pp = |i: usize| planes.get(i).map_or((std::ptr::null_mut(), std::ptr::null_mut()), |(a, b): &(DeviceBuffer<i8>, DeviceBuffer<f32>)| (a.ptr as *mut i8, b.ptr as *mut f32));
+    let ((q2, d2), (q3, d3)) = (pp(0), pp(1));
+    ck(unsafe { sys::wm_qx_register(q.as_ptr(), cap, f.as_ref().map_or(std::ptr::null_mut(), |b| b.ptr as *mut f32), q2, d2, q3, d3) })?;
+    Ok(Some(QxReg { q: q.as_ptr(), _f: f, _planes: planes }))
+}
+/// PP-3d: name a weight buffer for `WM_PREC_TRACE` / `WM_PREC_STRICT` (family, layer, device).
+pub fn prec_tag<T: Copy>(b: &DeviceBuffer<T>, tag: &str) -> Result<()> {
+    let c = std::ffi::CString::new(tag).unwrap();
+    ck(unsafe { sys::wm_prec_tag(b.ptr as *const c_void, b.len * std::mem::size_of::<T>(), c.as_ptr()) })
+}
+/// PP-4: registered activation buffers (leak check).
+pub fn qx_count() -> usize {
+    unsafe { sys::wm_qx_count() as usize }
+}
+/// PP-Next 1: clear the x2 weight filter (ranges and on / off).
+pub fn x2_reset() {
+    unsafe { sys::wm_x2_reset() }
+}
+/// X2P-4 (`WM_X2_ONLY`): turn the per-weight x2 filter on (`None`) or add a weight buffer to the x2 set.
+pub fn x2_weights<T: Copy>(b: Option<&DeviceBuffer<T>>) -> Result<()> {
+    let (p, n) = b.map_or((std::ptr::null(), 0), |b| (b.ptr as *const c_void, b.len * std::mem::size_of::<T>()));
+    ck(unsafe { sys::wm_x2_weights(p, n) })
+}
+/// PP-3: `WM_ACT=x2f` (two activation planes at the fixed residual scale d1 / 256).
+pub fn act_fixed() -> bool {
+    unsafe { sys::wm_act_fixed() != 0 }
+}
+/// Activation planes of the current mode (1 int8, 2 x2 / x2f, 3 x3).
+pub fn act_passes() -> usize {
+    unsafe { sys::wm_act_passes() as usize }
 }
 pub fn act_f32() -> bool {
     unsafe { sys::wm_act_f32() != 0 }
@@ -1965,6 +2029,10 @@ pub fn q8_0_matvec_dp4a(
 pub struct Q8Planes(DeviceBuffer<u8>);
 
 impl Q8Planes {
+    /// The packed planes (X2P-4: weight-range registration).
+    pub fn buf(&self) -> &DeviceBuffer<u8> {
+        &self.0
+    }
     pub fn from_gguf(blocks: &[u8]) -> Result<Self> {
         Ok(Self(DeviceBuffer::from_slice(&q8_planes_pack(blocks))?))
     }
@@ -2650,13 +2718,17 @@ pub struct GrChunk {
 }
 impl GrChunk {
     pub fn new(t: usize) -> Result<Self> {
+        // PP-3 (`WM_ACT=x2f`): xq and tq hold plane 2 after plane 1's rows (Rust-owned, freed with the scratch);
+        // PP-7 (`WM_ACT=x2`): the adaptive plane-2 scales likewise after plane 1's in xd and td
+        let np = if act_passes() == 2 { 2 } else { 1 };
+        let nd = if np == 2 && !act_fixed() { 2 } else { 1 };
         Ok(GrChunk {
-            xq: DeviceBuffer::new(t * 8192)?,
-            xd: DeviceBuffer::new(t * 256)?,
+            xq: DeviceBuffer::new(np * t * 8192)?,
+            xd: DeviceBuffer::new(nd * t * 256)?,
             rstd: DeviceBuffer::new(t * 4)?,
             pre: DeviceBuffer::new(t * 256)?,
-            tq: DeviceBuffer::new(t * 256)?,
-            td: DeviceBuffer::new(t * 8)?,
+            tq: DeviceBuffer::new(np * t * 256)?,
+            td: DeviceBuffer::new(nd * t * 8)?,
             gl: DeviceBuffer::new(t * 8192)?,
         })
     }

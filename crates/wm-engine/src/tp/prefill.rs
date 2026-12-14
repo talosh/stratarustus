@@ -175,7 +175,7 @@ pub(super) fn chunk_rows() -> usize {
 impl<'a> TpEngine<'a> {
     pub(crate) fn chunked_prefill_on(&self) -> bool {
         if std::env::var("WM_PREFILL").as_deref() == Ok("window")
-            || matches!(std::env::var("WM_ACT").as_deref(), Ok("f32" | "x2" | "x3"))
+            || matches!(std::env::var("WM_ACT").as_deref(), Ok("f32" | "x3"))
             || self.reference.n_used() != 8
             || self.reference.n_expert() != 256
         {
@@ -634,7 +634,17 @@ impl<'a> TpEngine<'a> {
                 })
                 .fold(f64::INFINITY, f64::min)
         };
-        let pick = |free: f64| [2048usize, 1024, 512, 256, 128].into_iter().find(|&c| 0.235 * c as f64 + 96.0 <= free).unwrap_or(64);
+        // PP-4: two activation planes add a plane-2 row to the chunk Qx (4096 + 512 B) and to the chunk GatedResidual
+        // scratch (8192 + 256 B) per row and card (both halves together); PP-7 (x2, fused): also the GR plane-2 scales
+        // (1024 + 32 B); X2P-3 (x2, `WM_X2_GEMM=two`): no chunk GR planes, its 2 KiB SwiGLU scratch instead
+        let per_row = 0.235
+            + match std::env::var("WM_ACT").as_deref() {
+                Ok("x2f") => 0.0125,
+                Ok("x2") if std::env::var("WM_X2_GEMM").as_deref() == Ok("two") => 0.0065,
+                Ok("x2") => 0.0135,
+                _ => 0.0,
+            };
+        let pick = |free: f64| [2048usize, 1024, 512, 256, 128].into_iter().find(|&c| per_row * c as f64 + 96.0 <= free).unwrap_or(64);
         let mut free = min_free();
         let mut c = pick(free);
         // short of the full chunk: in-process guests (the embedding service) give their memory back first
@@ -1053,7 +1063,7 @@ fn gr_fuse() -> bool {
     *FUSE.get_or_init(|| std::env::var("WM_GR_FUSE").as_deref() != Ok("0"))
 }
 fn gr_chunk_inj(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffer<f32>, t: usize, from_y: bool) -> R<()> {
-    if !gr_fuse() || !g.planes || std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows") {
+    if !gr_fuse() || !g.planes || gr_rows_on() {
         cu::hc_inject_rows(&mut sc.h, if from_y { &sc.y } else { &sc.o }, inj, t).map_err(e)?;
         return gr_chunk(g, sc, s, inj, t);
     }
@@ -1061,10 +1071,21 @@ fn gr_chunk_inj(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut 
     cu::gr_chunk_inj(&mut sc.h, o, &g.norm, &g.down, &g.up, g.inject.as_ref(), s, &mut sc.x, inj, t, EPS).map_err(e)
 }
 fn gr_chunk(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffer<f32>, t: usize) -> R<()> {
-    if !g.planes || std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows") {
+    if !g.planes || gr_rows_on() {
         return gr_rows(g, sc, inj, t);
     }
     cu::gr_chunk(&sc.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), s, &mut sc.x, inj, t, EPS).map_err(e)
+}
+
+/// `WM_PREFILL_GR=rows`, and X2P-3: under `WM_ACT=x2` the chunk GatedResidual runs the window kernels, which carry
+/// both activation planes (the GEMM-form chunk kernels quantise to one plane).
+fn gr_rows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // PP-7: adaptive x2 has its own chunk GR on the fused GEMM; the two-pass GEMMs (`WM_X2_GEMM=two`) keep the window GR
+    *ON.get_or_init(|| {
+        std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows")
+            || (std::env::var("WM_ACT").as_deref() == Ok("x2") && std::env::var("WM_X2_GEMM").as_deref() == Ok("two"))
+    })
 }
 
 /// GatedResidual over t rows in sub-batches of 8 (the window kernels); keeps each row's inject weights in `inj`.

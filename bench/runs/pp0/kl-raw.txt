@@ -1,0 +1,83 @@
+binary: 4186337cba64ea80c3196c81635fd6774af18dd3551c28dd2683764b348adf54  target/p5k-db3b305/strata-wm
+K: 256
+configs: prod win x2 x3 act32 exact
+### src-2k (2048 tokens) [configs: prod win x2 x3 act32 exact]
+-- ref exact vs prod
+reference src-2k/exact: 256 positions
+src-2k/prod: n=256 KL mean 2.181e-02 p50 9.957e-03 max 5.678e-01; top-1 92.19%  top-5 overlap 90.63%
+-- ref exact vs act32
+reference src-2k/exact: 256 positions
+src-2k/act32: n=256 KL mean 3.578e-03 p50 1.449e-03 max 3.476e-02; top-1 96.88%  top-5 overlap 95.94%
+-- ref act32 vs prod
+reference src-2k/act32: 256 positions
+src-2k/prod: n=256 KL mean 2.205e-02 p50 9.186e-03 max 5.786e-01; top-1 92.58%  top-5 overlap 90.94%
+-- ref exact vs x2
+reference src-2k/exact: 256 positions
+src-2k/x2: n=256 KL mean 5.821e-03 p50 1.934e-03 max 8.502e-02; top-1 96.09%  top-5 overlap 95.00%
+-- ref exact vs x3
+reference src-2k/exact: 256 positions
+src-2k/x3: n=256 KL mean 3.516e-03 p50 1.073e-03 max 3.808e-02; top-1 97.66%  top-5 overlap 96.64%
+### src-8k (8192 tokens) [configs: prod win x2 x3 act32 exact]
+-- ref exact vs prod
+reference src-8k/exact: 256 positions
+src-8k/prod: n=256 KL mean 1.310e-02 p50 2.326e-04 max 3.927e-01; top-1 96.48%  top-5 overlap 90.78%
+-- ref exact vs act32
+reference src-8k/exact: 256 positions
+src-8k/act32: n=256 KL mean 3.306e-03 p50 7.774e-05 max 9.538e-02; top-1 98.83%  top-5 overlap 93.52%
+-- ref act32 vs prod
+reference src-8k/act32: 256 positions
+src-8k/prod: n=256 KL mean 1.185e-02 p50 1.754e-04 max 4.513e-01; top-1 97.66%  top-5 overlap 90.78%
+-- ref exact vs x2
+reference src-8k/exact: 256 positions
+src-8k/x2: n=256 KL mean 5.335e-03 p50 1.276e-04 max 1.659e-01; top-1 98.05%  top-5 overlap 93.36%
+-- ref exact vs x3
+reference src-8k/exact: 256 positions
+src-8k/x3: n=256 KL mean 2.937e-03 p50 5.939e-05 max 6.849e-02; top-1 98.83%  top-5 overlap 94.06%
+### src-32k (32768 tokens) [configs: prod win x2 x3 act32 exact]
+-- ref exact vs prod
+reference src-32k/exact: 256 positions
+src-32k/prod: n=256 KL mean 2.218e-02 p50 1.045e-02 max 6.438e-01; top-1 92.58%  top-5 overlap 91.09%
+-- ref exact vs act32
+reference src-32k/exact: 256 positions
+src-32k/act32: n=256 KL mean 7.124e-03 p50 2.722e-03 max 1.318e-01; top-1 95.31%  top-5 overlap 94.69%
+-- ref act32 vs prod
+reference src-32k/act32: 256 positions
+src-32k/prod: n=256 KL mean 1.989e-02 p50 1.016e-02 max 3.967e-01; top-1 93.36%  top-5 overlap 91.56%
+-- ref exact vs x2
+reference src-32k/exact: 256 positions
+src-32k/x2: n=256 KL mean 7.626e-03 p50 3.769e-03 max 1.180e-01; top-1 96.09%  top-5 overlap 94.53%
+-- ref exact vs x3
+reference src-32k/exact: 256 positions
+src-32k/x3: n=256 KL mean 6.415e-03 p50 2.287e-03 max 1.680e-01; top-1 94.53%  top-5 overlap 95.47%
+### prose-24k (24576 tokens) [configs: prod win x2 x3 act32 exact]
+-- ref exact vs prod
+reference prose-24k/exact: 256 positions
+prose-24k/prod: n=256 KL mean 1.456e-02 p50 7.201e-03 max 2.622e-01; top-1 91.41%  top-5 overlap 92.97%
+-- ref exact vs act32
+reference prose-24k/exact: 256 positions
+prose-24k/act32: n=256 KL mean 6.500e-03 p50 2.833e-03 max 7.719e-02; top-1 94.14%  top-5 overlap 95.39%
+-- ref act32 vs prod
+reference prose-24k/act32: 256 positions
+prose-24k/prod: n=256 KL mean 1.669e-02 p50 7.897e-03 max 3.826e-01; top-1 91.02%  top-5 overlap 91.80%
+-- ref exact vs x2
+reference prose-24k/exact: 256 positions
+prose-24k/x2: n=256 KL mean 5.258e-03 p50 2.265e-03 max 6.175e-02; top-1 94.53%  top-5 overlap 95.00%
+-- ref exact vs x3
+reference prose-24k/exact: 256 positions
+prose-24k/x3: n=256 KL mean 6.409e-03 p50 2.659e-03 max 7.268e-02; top-1 94.92%  top-5 overlap 95.70%
+### json-24k (24576 tokens) [configs: prod win x2 x3 act32 exact]
+-- ref exact vs prod
+reference json-24k/exact: 256 positions
+json-24k/prod: n=256 KL mean 1.293e-05 p50 6.218e-06 max 1.597e-04; top-1 100.00%  top-5 overlap 80.23%
+-- ref exact vs act32
+reference json-24k/exact: 256 positions
+json-24k/act32: n=256 KL mean 7.967e-06 p50 3.391e-06 max 1.765e-04; top-1 100.00%  top-5 overlap 83.75%
+-- ref act32 vs prod
+reference json-24k/act32: 256 positions
+json-24k/prod: n=256 KL mean 1.183e-05 p50 5.713e-06 max 1.915e-04; top-1 100.00%  top-5 overlap 79.69%
+-- ref exact vs x2
+reference json-24k/exact: 256 positions
+json-24k/x2: n=256 KL mean 6.969e-06 p50 2.898e-06 max 1.722e-04; top-1 100.00%  top-5 overlap 84.61%
+-- ref exact vs x3
+reference json-24k/exact: 256 positions
+json-24k/x3: n=256 KL mean 8.240e-06 p50 3.286e-06 max 1.590e-04; top-1 100.00%  top-5 overlap 82.50%

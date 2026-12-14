@@ -1,4 +1,4 @@
-# STATUS — 2026-12-13 (q6-rc2 in production, with embeddings)
+# STATUS — 2026-12-14 (q6-rc2 install with the p5k-s2 binary in production)
 
 ## In production
 
@@ -44,6 +44,21 @@
     - 2 h staging soak: 873 requests, 0 errors, no restart; 3589 embeddings, 0 failures.
     - CUDA, workspace and ISA gates pass. KL vs exact mode to 128K is unchanged: logits byte-identical to the RC.
     - Deployment and rollback: [docs/Q6_DEPLOYMENT.md](docs/Q6_DEPLOYMENT.md).
+
+## x2 activations for production (2026-12-13, branch `x2-prod`; EXPERIMENTS X2P-1..4)
+
+- **Production runs int8** (`WM_ACT` unset); x2 is an opt-in, not deployed.
+- **RC2 as built:** x2 prompts take 6.2x as long as int8 (window path), decode -5.8% (8K) / -8.2% (32K). 78% of the prompt gap is the window path, 22% the x2 arithmetic (X2P-1).
+- **Built on `x2-prod` (default int8 byte-identical to RC2 at 8K):** chunked prefill under x2 (X2P-3) and the shared / split draft head under x2 (X2P-2). x2 prompts 2.34x int8 at 8K and 32K; decode -2.6% (8K), +2.0% (32K, outputs differ). KL vs exact 4.3e-3 (8K) / 8.7e-3 (32K) vs int8 1.31e-2 / 2.22e-2.
+- **Remaining prompt cost:** the GatedResidual in 8-row window batches is 58% of it (X2P-3d). Next: two-plane GatedResidual chunk kernels (est. ~1.5x int8), then a fused two-plane dense GEMM (Q6F-B3).
+- **x2 on one weight family only does not help** (X2P-4, `WM_X2_ONLY`): the gain needs every family. Leave-one-out untested.
+
+## P5000 activation precision (2026-12-14, branch `p5k-prec`; EXPERIMENTS PP-0..PP-8; docs/P5000_ACTIVATION_PRECISION.md)
+
+- **Production unchanged** (int8; this branch's int8 default byte-equal to the production binary at 2K / 8K). Production was switched off for this session with the owner's leave and is restored at its end.
+- **x2f's quality gap is not a bug** (PP-3d): with the reference's experts forced (`WM_ROUTE_REPLAY`), every two-plane mode is 5e-8..2e-7 KL from exact; the KL that remains is router near-tie flips. Flips at 8K: int8 93878, x2f 984, x2 936, f32 activations 816 (the f16 KV floor). x2f is x2-class.
+- **Built and validated:** adaptive x2 chunk prefill on one-pass fused kernels incl. a chunk GatedResidual (PP-7); x2f SwiGLU on two chains (bitwise); two-plane GR at T = 1 without prepasses (PP-8, bitwise). Decode medians: int8 12.97, x2f 13.27 (97.7%), x2 14.55 ms/token.
+- **Next:** speed A/B int8 / x2f / x2 at 8K / 32K / 96K (PP-9, `bench/prec/ppspeed3.sh`), then 128K; task arms exact / x2; the Pareto table and recommendations in the precision doc. Quality beyond x2 needs KV precision, not activations.
 
 ## Open owner items
 

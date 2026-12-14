@@ -1,0 +1,4 @@
+x2f8 == x2f8t0: byte-identical
+x2n8 == x2n8t0: byte-identical
+x2f8 == x2f7 (prec6): byte-identical
+x2n8 == x2n (prec6): byte-identical

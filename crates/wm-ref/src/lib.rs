@@ -69,6 +69,9 @@ fn qmode() -> u8 {
     *M.get_or_init(|| match std::env::var("WM_REF_QMODE").as_deref() {
         Ok("bf16") => 1,
         Ok("f16") => 2,
+        Ok("x2a") => 3,
+        Ok("x2f") => 4,
+        Ok("x2s") => 5,
         _ => 0,
     })
 }
@@ -76,7 +79,7 @@ pub fn matvec_c(w: &Mat, x: &[f32], class: &str) -> Vec<f32> {
     // WM_REF_QMODE: int8 (default; the DP4A rounding), bf16 / f16 (round each activation to that type: the
     // sensitivity curve), any weight type
     let mode = qmode();
-    if mode != 0 && qact_on(class) {
+    if (mode == 1 || mode == 2) && qact_on(class) {
         // round to nearest even on the mantissa: bf16 keeps 7 bits, f16 10 (mantissa only, f16's range not emulated)
         let drop = if mode == 1 { 16 } else { 13 };
         let q: Vec<f32> = x
@@ -89,6 +92,17 @@ pub fn matvec_c(w: &Mat, x: &[f32], class: &str) -> Vec<f32> {
             .collect();
         return matvec(w, &q);
     }
+    if w.ty != wm_cpu::dequant::F32 && w.ty != wm_cpu::dequant::BF16 && w.ty != wm_cpu::dequant::F16 && qact_on(class) && x.len() % 32 == 0 && mode >= 3 {
+        // PP-3d: two int8 planes as the engines' x2 (adaptive plane-2 scale, E091) or x2f (fixed d1 / 256, clamped)
+        if mode == 5 {
+            return matvec(w, &x2s_round(x));
+        }
+        let (qa, qf) = (x2_round(x, false), x2_round(x, true));
+        if std::env::var("WM_REF_QSTAT").as_deref() == Ok("1") {
+            qstat(class, x, &qa, &qf);
+        }
+        return matvec(w, if mode == 3 { &qa } else { &qf });
+    }
     if w.ty != wm_cpu::dequant::F32 && w.ty != wm_cpu::dequant::BF16 && w.ty != wm_cpu::dequant::F16 && qact_on(class) && x.len() % 32 == 0 {
         let mut q = x.to_vec();
         for b in q.chunks_mut(32) {
@@ -100,6 +114,102 @@ pub fn matvec_c(w: &Mat, x: &[f32], class: &str) -> Vec<f32> {
         return matvec(w, &q);
     }
     matvec(w, x)
+}
+
+/// PP-3d: x rounded to two int8 planes per 32-block, as the GPU quantisers do (f32 arithmetic, round half to even).
+pub fn x2_round(x: &[f32], fixed: bool) -> Vec<f32> {
+    let mut out = x.to_vec();
+    for b in out.chunks_mut(32) {
+        let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let mut r = [0f32; 32];
+        let mut q1 = [0f32; 32];
+        for j in 0..32 {
+            q1[j] = (b[j] * id).round_ties_even();
+            r[j] = b[j] - q1[j] * d;
+        }
+        let (d2, i2) = if fixed {
+            (d * (1.0 / 256.0), id * 256.0)
+        } else {
+            let am = r.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let d2 = am / 127.0;
+            (d2, if d2 != 0.0 { 1.0 / d2 } else { 0.0 })
+        };
+        for j in 0..32 {
+            let mut q2 = (r[j] * i2).round_ties_even();
+            if fixed {
+                q2 = q2.clamp(-128.0, 127.0);
+            }
+            b[j] = q1[j] * d + q2 * d2;
+        }
+    }
+    out
+}
+/// PP-3d `x2s`: plane-2 scale d1 / 2^(8 + s), s in 0..7 the largest shift whose levels stay within +-127 (power-of-two
+/// adaptive: integer combine (s1 << (8 + s)) + s2 still possible; at most 2x coarser than the adaptive scale).
+pub fn x2s_round(x: &[f32]) -> Vec<f32> {
+    let mut out = x.to_vec();
+    for b in out.chunks_mut(32) {
+        let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let mut r = [0f32; 32];
+        let mut q1 = [0f32; 32];
+        for j in 0..32 {
+            q1[j] = (b[j] * id).round_ties_even();
+            r[j] = b[j] - q1[j] * d;
+        }
+        let ar = r.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let mut sh = 0;
+        while sh < 7 && (ar * id * (1u32 << (9 + sh)) as f32).round_ties_even() <= 127.0 {
+            sh += 1;
+        }
+        let f = (1u32 << (8 + sh)) as f32;
+        let (d2, i2) = (d / f, id * f);
+        for j in 0..32 {
+            let q2 = (r[j] * i2).round_ties_even().clamp(-128.0, 127.0);
+            b[j] = q1[j] * d + q2 * d2;
+        }
+    }
+    out
+}
+/// PP-3d (`WM_REF_QSTAT=1`): per op class, the error energy of adaptive vs fixed x2 on the same activations, relative
+/// to the signal, and the share of blocks whose residual range is far below half a step (2 amax_r / d1 < 1/4, < 1/16).
+fn qstat(class: &str, x: &[f32], qa: &[f32], qf: &[f32]) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static S: std::sync::OnceLock<Mutex<HashMap<String, [f64; 7]>>> = std::sync::OnceLock::new();
+    let m = S.get_or_init(|| Mutex::new(HashMap::new()));
+    let (mut ea, mut ef, mut sx, mut nb, mut lo4, mut lo16) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+    for ((b, a), f) in x.chunks(32).zip(qa.chunks(32)).zip(qf.chunks(32)) {
+        let amax = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let ar = b.iter().fold(0f32, |m, &v| m.max((v - (v * id).round_ties_even() * d).abs()));
+        nb += 1.0;
+        if d > 0.0 {
+            let ratio = 2.0 * ar / d;
+            lo4 += (ratio < 0.25) as u8 as f64;
+            lo16 += (ratio < 1.0 / 16.0) as u8 as f64;
+        }
+        for j in 0..32 {
+            sx += (b[j] as f64).powi(2);
+            ea += ((a[j] - b[j]) as f64).powi(2);
+            ef += ((f[j] - b[j]) as f64).powi(2);
+        }
+    }
+    let mut g = m.lock().unwrap();
+    let e = g.entry(class.to_string()).or_insert([0.0; 7]);
+    for (k, v) in [ea, ef, sx, nb, lo4, lo16, 1.0].iter().enumerate() {
+        e[k] += v;
+    }
+    if (e[6] as u64).is_power_of_two() || e[6] as u64 % 4096 == 0 {
+        eprintln!(
+            "[qstat] {class:6} calls {:7} rel err adaptive {:.3e} fixed {:.3e} (fixed/adaptive {:.2}x) blocks {:.0} residual<1/4 step {:.2}% <1/16 {:.3}%",
+            e[6], (e[0] / e[2]).sqrt(), (e[1] / e[2]).sqrt(), (e[1] / e[0]).sqrt(), e[3], 100.0 * e[4] / e[3], 100.0 * e[5] / e[3]
+        );
+    }
 }
 
 /// y = W x, f64 accumulation per row.

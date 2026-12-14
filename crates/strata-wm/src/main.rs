@@ -515,6 +515,9 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
         let am = wm_core::oracle::argmax(&s.logits);
         eprintln!("pos {p:4} token {t:7} -> argmax {am:7}  {:.2} s", t0.elapsed().as_secs_f64());
     }
+    if std::env::var("WM_ROUTE_REPLAY").is_ok() {
+        eprintln!("route replay: {} (position, layer, card) choices overridden", wm_engine::route_flips());
+    }
     Ok(())
 }
 
