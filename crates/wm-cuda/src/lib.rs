@@ -2796,3 +2796,68 @@ mod sys_dev {
         pub fn cudaGetDeviceCount(n: *mut i32) -> i32;
     }
 }
+
+// ---- p40: routed experts of any K-quant mix, addressed slot by slot (kernels/moe_qk.cu)
+mod sys_qk {
+    use super::*;
+    extern "C" {
+        pub fn wm_moe_gate_up_qk(tg: c_int, tu: c_int, gate: *const *const c_void, up: *const *const c_void, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_down_qk(td: c_int, down: *const *const c_void, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_qk_matvec(ty: c_int, w: *const c_void, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+    }
+}
+/// Bytes of `n` weights of ggml type `ty`, for the types of kernels/qk.cuh (Q4_K 12, Q5_K 13, Q6_K 14).
+fn qk_bytes(ty: u32, n: usize) -> Option<usize> {
+    let bb = match ty {
+        12 => 144,
+        13 => 176,
+        14 => 210,
+        _ => return None,
+    };
+    (n % 256 == 0).then_some(n / 256 * bb)
+}
+/// One matrix of a routed expert on the device: `off` bytes into `buf`.
+#[derive(Clone, Copy)]
+pub struct ExpertPart<'a> {
+    pub buf: &'a DeviceBuffer<u8>,
+    pub off: usize,
+}
+/// The parts' addresses, after checking that `n` weights of type `ty` lie inside each buffer.
+fn expert_ptrs(parts: &[ExpertPart], ty: u32, n: usize) -> Vec<*const c_void> {
+    let need = qk_bytes(ty, n).unwrap_or_else(|| panic!("expert type {ty} has no kernel (Q4_K, Q5_K, Q6_K)"));
+    parts
+        .iter()
+        .map(|p| {
+            assert!(p.off + need <= p.buf.len, "expert part {} + {need} of {}", p.off, p.buf.len);
+            unsafe { (p.buf.ptr as *const u8).add(p.off) as *const c_void }
+        })
+        .collect()
+}
+/// a [t k][ff] = silu(gate_j x) * (up_j x) for t rows of k routed slots: `gate[j]` / `up[j]` ([ff][dim], types `tg` /
+/// `tu`) belong to slot j % k of row j / k of x [t][dim].
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_qk(tg: u32, tu: u32, gate: &[ExpertPart], up: &[ExpertPart], x: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
+    assert!(gate.len() == t * k && up.len() == t * k && x.len() >= t * dim && a.len() >= t * k * ff);
+    let (g, u) = (expert_ptrs(gate, tg, ff * dim), expert_ptrs(up, tu, ff * dim));
+    ck(unsafe {
+        sys_qk::wm_moe_gate_up_qk(tg as c_int, tu as c_int, g.as_ptr(), u.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream())
+    })
+}
+/// y [t][dim] = sum_j w[t][j] down_{t k + j} a[t k + j]; `down[j]`: [dim][ff], type `td`.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_qk(td: u32, down: &[ExpertPart], w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
+    assert!(down.len() == t * k && w.len() >= t * k && a.len() >= t * k * ff && y.len() >= t * dim);
+    let d = expert_ptrs(down, td, ff * dim);
+    ck(unsafe {
+        sys_qk::wm_moe_down_qk(td as c_int, d.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream())
+    })
+}
+/// y [t][rows] = W x [t][k], W of type Q4_K or Q5_K at byte `w_off` of `w`, f32 activations.
+#[allow(clippy::too_many_arguments)]
+pub fn qk_matvec_f32(ty: u32, w: &DeviceBuffer<u8>, w_off: usize, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
+    let need = qk_bytes(ty, rows * k).unwrap_or_else(|| panic!("type {ty} has no matvec here (Q4_K, Q5_K)"));
+    assert!(w_off + need <= w.len() && x.len() >= t * k && y.len() >= t * rows);
+    ck(unsafe {
+        sys_qk::wm_qk_matvec(ty as c_int, (w.ptr as *const u8).add(w_off) as *const c_void, x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream())
+    })
+}
