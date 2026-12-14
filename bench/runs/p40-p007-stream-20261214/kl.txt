@@ -1,0 +1,5 @@
+reference ref: 16 positions
+af32: n=16 KL mean 2.453e-04 p50 1.053e-05 max 2.789e-03; top-1 100.00%  top-5 overlap 98.75%
+v0f32: n=16 KL mean 2.858e-08 p50 2.252e-08 max 9.620e-08; top-1 100.00%  top-5 overlap 100.00%
+a: n=16 KL mean 1.016e-01 p50 7.620e-02 max 5.552e-01; top-1 87.50%  top-5 overlap 78.75%
+v0: n=16 KL mean 9.559e-02 p50 7.487e-02 max 4.369e-01; top-1 81.25%  top-5 overlap 77.50%

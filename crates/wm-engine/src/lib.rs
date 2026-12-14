@@ -12,6 +12,7 @@ use wm_cpu::dequant::{self, dequant_row, row_bytes};
 use wm_cuda as cu;
 use wm_cuda::DeviceBuffer;
 
+pub mod stream;
 pub mod tier;
 mod tp;
 pub use tp::{TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
@@ -314,8 +315,8 @@ impl<'a> Experts<'a> {
     fn get(files: &'a [GgufFile], name: &str, resident: bool) -> R<Self> {
         let (b, ty, k, _) = tensor(files, name)?;
         let (_, t) = files.iter().find_map(|f| f.tensor(name).map(|t| (f, t))).unwrap();
-        if ty != dequant::Q6_K && ty != dequant::Q8_0 {
-            return Err(format!("{name}: expert type {ty} not supported (Q6_K, Q8_0)"));
+        if ![dequant::Q4_K, dequant::Q5_K, dequant::Q6_K, dequant::Q8_0].contains(&ty) {
+            return Err(format!("{name}: expert type {ty} not supported (Q4_K, Q5_K, Q6_K, Q8_0)"));
         }
         let dev = if resident { Some(DeviceBuffer::from_slice(b).map_err(e)?) } else { None };
         Ok(Experts { host: b, dev, ty, rows: t.dims[1] as usize, k })
@@ -335,6 +336,8 @@ impl<'a> Experts<'a> {
         };
         if self.ty == dequant::Q6_K {
             cu::q6_k_matvec_f32(w, off, x, y, self.rows, self.k, 1)
+        } else if self.ty == dequant::Q4_K || self.ty == dequant::Q5_K {
+            cu::qk_matvec_f32(self.ty, w, off, x, y, self.rows, self.k, 1)
         } else {
             assert_eq!(off, 0, "resident Q8_0 experts need an offset matvec (not yet)");
             cu::q8_0_matvec_f32(w, x, y, self.rows, self.k, 1)
@@ -488,14 +491,20 @@ impl Scratch {
 pub struct Placement {
     pub split: Vec<(i32, usize)>,
     pub resident_experts: bool,
+    /// p40: routed experts streamed from RAM through a slot pool with these budgets (one card; `stream.rs`)
+    pub stream: Option<tier::TierCfg>,
 }
 impl Placement {
     /// Q6 on two P5000s: upstream's K = 21, all experts resident (13.9 + 13.1 GiB).
     pub fn two_cards(k: usize) -> Self {
-        Placement { split: vec![(0, 0), (1, k)], resident_experts: true }
+        Placement { split: vec![(0, 0), (1, k)], resident_experts: true, stream: None }
     }
     pub fn one_card_host_experts(dev: i32) -> Self {
-        Placement { split: vec![(dev, 0)], resident_experts: false }
+        Placement { split: vec![(dev, 0)], resident_experts: false, stream: None }
+    }
+    /// p40: every layer on `dev`, routed experts streamed from RAM within the budgets of `cfg`.
+    pub fn one_card_streamed(dev: i32, cfg: tier::TierCfg) -> Self {
+        Placement { split: vec![(dev, 0)], resident_experts: false, stream: Some(cfg) }
     }
     fn device_of(&self, layer: usize) -> i32 {
         self.split.iter().rev().find(|(_, first)| layer >= *first).map(|(d, _)| *d).unwrap()
@@ -515,6 +524,8 @@ pub struct Engine<'a> {
     pub resident: Vec<(i32, usize)>,
     /// Collect per-layer taps (a device-to-host copy per layer; off for speed runs).
     pub taps: bool,
+    /// p40: the streamed experts (`Placement::stream`); shared by every state, so one forward at a time
+    store: Option<std::cell::RefCell<stream::ExpertStore<'a>>>,
 }
 
 pub struct EngineState {
@@ -534,6 +545,9 @@ pub struct Step {
 impl<'a> Engine<'a> {
     /// Load: each layer's weights on its device. `files`: the trunk GGUF plus the PLE shard.
     pub fn load(files: &'a [GgufFile], placement: Placement) -> R<Self> {
+        if placement.stream.is_some() && (placement.split.len() != 1 || placement.resident_experts) {
+            return Err("streamed experts need one card without resident experts".into());
+        }
         let reference = wm_ref::Model::load(files)?;
         let pack_q8 = std::env::var("WM_Q8_PLANES").as_deref() == Ok("1");
         // Only projections that use mvq accept planar weights. HC and f32-activation
@@ -635,7 +649,18 @@ impl<'a> Engine<'a> {
             .find_map(|f| f.metadata.get("qwen4exp.rope.freq_base"))
             .and_then(|v| v.as_f64())
             .ok_or("missing rope.freq_base")? as f32;
+        // last, so that a budget too large for the card fails on the slots and not on a dense weight
+        let store = match &placement.stream {
+            Some(cfg) => {
+                let dev = placement.split[0].0;
+                let st = stream::ExpertStore::load(files, dev, n_layer, reference.n_expert(), reference.n_used(), cfg)?;
+                resident[0].1 += st.vram();
+                Some(std::cell::RefCell::new(st))
+            }
+            None => None,
+        };
         Ok(Engine {
+            store,
             layers,
             out_hc,
             head,
@@ -667,9 +692,14 @@ impl<'a> Engine<'a> {
         for &(dev, _) in &self.placement.split {
             cu::set_device(dev).map_err(e)?;
             let ex = &self.layers[0];
-            let stage = |x: &Experts| if x.dev.is_some() { 1 } else { x.per_expert() };
+            // v0 stages one expert of any layer: the largest (Q4 / Q5 files mix types between layers)
+            let mut st = [1usize; 3];
+            for l in self.layers.iter().filter(|_| self.store.is_none()) {
+                for (n, x) in st.iter_mut().zip([&l.gate_exps, &l.up_exps, &l.down_exps]) {
+                    *n = (*n).max(if x.dev.is_some() { 1 } else { x.per_expert() });
+                }
+            }
             let logits = if dev == self.head_dev { Some(self.head.rows()) } else { None };
-            let st = [stage(&ex.gate_exps), stage(&ex.up_exps), stage(&ex.down_exps)];
             sc.push((
                 dev,
                 Scratch::new(ex.router.rows(), 8 * ex.gate_exps.rows, st, logits)?,
@@ -686,8 +716,25 @@ impl<'a> Engine<'a> {
         cu::hc_gated_residual_p(&sc.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut sc.hc, &mut sc.x, 1, EPS, g.planes).map_err(e)
     }
 
-    fn moe(&self, l: &Layer, sc: &mut Scratch) -> R<Vec<(usize, f32)>> {
+    /// p40: the routed experts through the slot pool. Routing runs on the device; the host reads the ids back (the one
+    /// sync of the layer), gives each expert a slot and launches the kernels behind the copies of the missing ones.
+    fn moe_stream(&self, store: &mut stream::ExpertStore<'a>, li: usize, l: &Layer, sc: &mut Scratch) -> R<Vec<(usize, f32)>> {
+        let (k, ff) = (self.reference.n_used(), l.gate_exps.rows);
+        cu::moe_route(&sc.logits_r, self.reference.n_expert(), k, &mut sc.ids, &mut sc.wts).map_err(e)?;
+        let ids = sc.ids.slice(0, k).to_vec().map_err(e)?;
+        let p = store.prepare(li, &ids)?;
+        cu::moe_gate_up_qk(p.ty[0], p.ty[1], &p.gate, &p.up, &sc.x, &mut sc.act, ff, D, k, 1).map_err(e)?;
+        cu::moe_down_qk(p.ty[2], &p.down, &sc.wts, &sc.act, &mut sc.y, ff, D, k, 1).map_err(e)?;
+        self.shared_expert(l, sc)?;
+        let w = if self.taps { sc.wts.slice(0, k).to_vec().map_err(e)? } else { vec![0.0; k] };
+        Ok(ids.iter().zip(&w).map(|(&i, &w)| (i as usize, w)).collect())
+    }
+
+    fn moe(&self, li: usize, l: &Layer, sc: &mut Scratch) -> R<Vec<(usize, f32)>> {
         l.router.mv(&sc.x, &mut sc.logits_r)?;
+        if let Some(st) = &self.store {
+            return self.moe_stream(&mut st.borrow_mut(), li, l, sc);
+        }
         let device_moe = l.gate_exps.dev.is_some() && l.gate_exps.ty == dequant::Q6_K && l.down_exps.ty == dequant::Q6_K;
         if device_moe {
             // routing, experts and their weighted sum on the device: no host sync
@@ -806,7 +853,7 @@ impl<'a> Engine<'a> {
             }
             cu::hc_inject(&mut sc.h, &sc.o, &sc.hc.inj).map_err(e)?;
             Self::gr(&l.ffn_hc, sc)?;
-            routing.push(self.moe(l, sc)?);
+            routing.push(self.moe(li, l, sc)?);
             cu::hc_inject(&mut sc.h, &sc.y, &sc.hc.inj).map_err(e)?;
             if self.taps {
                 cu::stream_mean(&sc.h, &mut sc.tap).map_err(e)?;
@@ -861,7 +908,11 @@ impl<'a> AnyEngine<'a> {
         match self {
             AnyEngine::Layers(en) => {
                 let r: Vec<String> = en.resident.iter().map(|(d, b)| format!("GPU {d} {:.2} GiB", gib(*b))).collect();
-                format!("{:?}; resident {}", en.placement, r.join(", "))
+                let x = match &en.store {
+                    Some(s) => s.borrow().describe(),
+                    None => format!("resident_experts: {}", en.placement.resident_experts),
+                };
+                format!("split {:?}; resident {}; {x}", en.placement.split, r.join(", "))
             }
             AnyEngine::Tp(en) => format!(
                 "H2 split over {:?}; resident {:.2} + {:.2} GiB; settings {}",
@@ -870,6 +921,13 @@ impl<'a> AnyEngine<'a> {
                 gib(en.resident[1]),
                 en.settings()
             ),
+        }
+    }
+    /// p40: the streamed experts' counters and how many misses went through the file mapping.
+    pub fn stream_stats(&self) -> Option<(tier::Stats, u64)> {
+        match self {
+            AnyEngine::Layers(en) => en.store.as_ref().map(|s| s.borrow().stats()),
+            AnyEngine::Tp(_) => None,
         }
     }
     pub fn new_state(&self) -> R<AnyState> {

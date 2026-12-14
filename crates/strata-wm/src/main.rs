@@ -1,4 +1,5 @@
 //! strata-wm: the stratarustus CLI (M2). Subcommands: inspect-model, tensor-stats, doctor, oracle-compare.
+mod experts;
 mod serve;
 use std::process::ExitCode;
 use wm_core::gguf::GgufFile;
@@ -17,6 +18,12 @@ const USAGE: &str = "usage:
       greedy decode on the engine (prompt fed token by token for now); prints the ids and ms per token
   strata-wm --serve [--gpus 0,1] [--max-context N] [--model-name S] <trunk.gguf> <ple-shard.gguf>
       Strata engine line protocol on stdin/stdout (upstream terminal/serve/server.py drives it)
+  strata-wm expert-plan [--expert-* ...] [--trace routing.txt] [--write-profile f] <trunk.gguf>
+      where the routed experts would live for a VRAM and a RAM budget; --trace replays ref-forward's routing.txt through
+      that plan and prints hits and bytes per token. No GPU
+      one-card streaming (ref-forward --gpu <dev>, generate --gpus <dev>): --expert-vram <GiB> turns it on;
+      --expert-ram <GiB> page-locked host memory (default 0: experts come from the file mapping);
+      --expert-profile <file> hot experts, --expert-fixed <0..1> their share of the VRAM (default 0.8)
   strata-wm doctor
   strata-wm oracle-compare <dumpA> <dumpB> [--json]";
 
@@ -329,9 +336,14 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
     let mut prefill_prefixes: Option<Vec<usize>> = None;
     let mut score_tail: Option<usize> = None;
     let mut logits_from = 0usize;
+    let mut xp = experts::Flags::default();
     let mut pos = vec![];
     let mut i = 0;
     while i < args.len() {
+        if xp.take(args, i)? {
+            i += 2;
+            continue;
+        }
         match args[i].as_str() {
             "--tokens" => {
                 toks = args.get(i + 1).cloned();
@@ -401,11 +413,16 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
     let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
     let m = wm_ref::Model::load(&ggufs)?;
     let placement = match (&gpus, gpu) {
-        (Some(g), _) if g.len() == 2 => Some(wm_engine::Placement { split: vec![(g[0], 0), (g[1], split)], resident_experts: true }),
-        (Some(g), _) if g.len() == 1 => Some(wm_engine::Placement { split: vec![(g[0], 0)], resident_experts: true }),
+        (Some(g), _) if g.len() == 2 => Some(wm_engine::Placement { split: vec![(g[0], 0), (g[1], split)], resident_experts: true, stream: None }),
+        (Some(g), _) if g.len() == 1 => Some(wm_engine::Placement { split: vec![(g[0], 0)], resident_experts: true, stream: None }),
         (Some(_), _) => return Err("--gpus takes one or two devices".into()),
         (None, Some(d)) => Some(wm_engine::Placement::one_card_host_experts(d)),
         (None, None) => None,
+    };
+    let placement = match (placement, xp.cfg()?) {
+        (p, None) => p,
+        (Some(p), Some(cfg)) if p.split.len() == 1 => Some(wm_engine::Placement::one_card_streamed(p.split[0].0, cfg)),
+        _ => return Err("--expert-vram needs one card (--gpu <dev>)".into()),
     };
     let engine = match placement {
         Some(pl) => {
@@ -515,6 +532,9 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
         let am = wm_core::oracle::argmax(&s.logits);
         eprintln!("pos {p:4} token {t:7} -> argmax {am:7}  {:.2} s", t0.elapsed().as_secs_f64());
     }
+    if let Some(en) = &engine {
+        experts::report(en, tokens.len());
+    }
     Ok(())
 }
 
@@ -525,9 +545,14 @@ fn generate(args: &[String]) -> Result<(), String> {
     let mut tp = false;
     let mut timings_out: Option<String> = None;
     let mut logits_out: Option<String> = None;
+    let mut xp = experts::Flags::default();
     let mut pos = vec![];
     let mut i = 0;
     while i < args.len() {
+        if xp.take(args, i)? {
+            i += 2;
+            continue;
+        }
         let v = args.get(i + 1).cloned().unwrap_or_default();
         match args[i].as_str() {
             "--tokens" => toks = Some(v),
@@ -569,9 +594,14 @@ fn generate(args: &[String]) -> Result<(), String> {
     }
     let ggufs: Vec<GgufFile> = pos.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
     let pl = if gpus.len() == 2 {
-        wm_engine::Placement { split: vec![(gpus[0], 0), (gpus[1], split)], resident_experts: true }
+        wm_engine::Placement { split: vec![(gpus[0], 0), (gpus[1], split)], resident_experts: true, stream: None }
     } else {
-        wm_engine::Placement { split: vec![(gpus[0], 0)], resident_experts: true }
+        wm_engine::Placement { split: vec![(gpus[0], 0)], resident_experts: true, stream: None }
+    };
+    let pl = match xp.cfg()? {
+        None => pl,
+        Some(cfg) if gpus.len() == 1 && !tp => wm_engine::Placement::one_card_streamed(gpus[0], cfg),
+        Some(_) => return Err("--expert-vram needs one card (--gpus <dev>)".into()),
     };
     let t0 = std::time::Instant::now();
     let tp_devs = if tp {
@@ -812,6 +842,7 @@ fn generate(args: &[String]) -> Result<(), String> {
         std::fs::write(p, serde_json::to_string(&j).unwrap()).map_err(|e| format!("{p}: {e}"))?;
     }
     println!("{}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+    experts::report(&en, prompt.len() + max_new);
     if !enq.is_empty() {
         enq.sort_by(|a, b| a.partial_cmp(b).unwrap());
         eprintln!("host enqueue per token: median {:.2} ms (of the forward time below)", enq[enq.len() / 2]);
@@ -930,7 +961,7 @@ fn mtp_accept(args: &[String]) -> Result<(), String> {
 fn window_test(args: &[String]) -> Result<(), String> {
     let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
-    let pl = wm_engine::Placement { split: vec![(0, 0), (1, 21)], resident_experts: true };
+    let pl = wm_engine::Placement { split: vec![(0, 0), (1, 21)], resident_experts: true, stream: None };
     let mut en = wm_engine::AnyEngine::load(&ggufs, pl, Some([0, 1]))?;
     en.set_taps(false);
     eprintln!("engine: {}", en.describe());
@@ -1103,6 +1134,7 @@ fn main() -> ExitCode {
         Some("mtp-accept") => mtp_accept(&args[1..]),
         Some("generate") => generate(&args[1..]),
         Some("--serve") | Some("serve") => serve::serve(&args[1..]),
+        Some("expert-plan") => experts::plan(&args[1..]),
         Some("doctor") => doctor(),
         Some("oracle-compare") => oracle_compare(&args[1..]),
         _ => Err(USAGE.into()),

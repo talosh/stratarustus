@@ -1,0 +1,40 @@
+== a
+engine: split [(0, 0)]; resident GPU 0 2.49 GiB; experts: 10240, 0 fixed and 46 cache slots in 0.10 GiB VRAM; cold: 0 page-locked in 0.00 GiB RAM, 10240 from the file mapping
+  1.81 MiB x 2 layers: 0 fixed, 8 cache slots for 512 cold
+  2.46 MiB x 35 layers: 0 fixed, 22 cache slots for 8960 cold
+  1.95 MiB x 1 layers: 0 fixed, 8 cache slots for 256 cold
+  2.20 MiB x 2 layers: 0 fixed, 8 cache slots for 512 cold; loaded in 6.4 s
+experts: 5120 expert uses: 0.0% fixed, 1.2% cache hits, 98.8% misses = 316.1 per token, 761.2 MiB per token; 5058 misses read through the file mapping
+50 220 25 11 17 1089 1089 13 13 11 11 220 1167 13 10748 290 
+== b
+engine: split [(0, 0)]; resident GPU 0 2.69 GiB; experts: 10240, 0 fixed and 129 cache slots in 0.30 GiB VRAM; cold: 1705 page-locked in 4.00 GiB RAM, 8535 from the file mapping
+  1.81 MiB x 2 layers: 0 fixed, 8 cache slots for 512 cold
+  2.46 MiB x 35 layers: 0 fixed, 105 cache slots for 8960 cold
+  1.95 MiB x 1 layers: 0 fixed, 8 cache slots for 256 cold
+  2.20 MiB x 2 layers: 0 fixed, 8 cache slots for 512 cold; loaded in 7.3 s
+experts: 5120 expert uses: 0.0% fixed, 1.2% cache hits, 98.8% misses = 316.1 per token, 761.2 MiB per token; 4228 misses read through the file mapping
+50 220 25 11 17 1089 1089 13 13 11 11 220 1167 13 10748 290 
+== c
+engine: split [(0, 0)]; resident GPU 0 2.69 GiB; experts: 10240, 76 fixed and 54 cache slots in 0.30 GiB VRAM; cold: 854 page-locked in 2.00 GiB RAM, 9310 from the file mapping
+  1.81 MiB x 2 layers: 1 fixed, 8 cache slots for 511 cold
+  2.46 MiB x 35 layers: 68 fixed, 30 cache slots for 8892 cold
+  1.95 MiB x 1 layers: 2 fixed, 8 cache slots for 254 cold
+  2.20 MiB x 2 layers: 5 fixed, 8 cache slots for 507 cold; loaded in 3.1 s
+experts: 5120 expert uses: 18.7% fixed, 1.2% cache hits, 80.0% misses = 256.1 per token, 615.7 MiB per token; 990 misses read through the file mapping
+50 220 25 11 17 1089 1089 13 13 11 11 220 1167 13 10748 290 
+== v0
+engine: split [(0, 0)]; resident GPU 0 2.40 GiB; resident_experts: false; loaded in 1.5 s
+50 220 25 13 17 1089 1089 13 13 11 64 220 1167 13 10748 290 
+== af32
+engine: split [(0, 0)]; resident GPU 0 2.49 GiB; experts: 10240, 0 fixed and 46 cache slots in 0.10 GiB VRAM; cold: 0 page-locked in 0.00 GiB RAM, 10240 from the file mapping
+  1.81 MiB x 2 layers: 0 fixed, 8 cache slots for 512 cold
+  2.46 MiB x 35 layers: 0 fixed, 22 cache slots for 8960 cold
+  1.95 MiB x 1 layers: 0 fixed, 8 cache slots for 256 cold
+  2.20 MiB x 2 layers: 0 fixed, 8 cache slots for 512 cold; loaded in 1.4 s
+experts: 5120 expert uses: 0.0% fixed, 1.2% cache hits, 98.8% misses = 316.0 per token, 761.0 MiB per token; 5056 misses read through the file mapping
+50 220 25 11 17 1089 1089 13 13 11 78 220 1167 13 10748 0 
+== v0f32
+engine: split [(0, 0)]; resident GPU 0 2.40 GiB; resident_experts: false; loaded in 1.5 s
+50 220 25 11 17 1089 1089 13 13 11 78 220 1167 13 10748 0 
+== ref
+50 220 25 11 17 1089 1089 13 13 11 78 220 1167 13 10748 0 

@@ -965,7 +965,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let pl = wm_engine::Placement { split: vec![(gpus[0], 0), (gpus[1], 21)], resident_experts: true };
+    let pl = wm_engine::Placement { split: vec![(gpus[0], 0), (gpus[1], 21)], resident_experts: true, stream: None };
     let mut en = AnyEngine::load(&ggufs, pl, Some([gpus[0], gpus[1]]))?;
     en.set_taps(false);
     let mtp = en.has_mtp() && std::env::var("WM_SPEC").as_deref() != Ok("off");

@@ -2816,6 +2816,10 @@ fn qk_bytes(ty: u32, n: usize) -> Option<usize> {
     };
     (n % 256 == 0).then_some(n / 256 * bb)
 }
+/// Whether kernels/moe_qk.cu takes experts of ggml type `ty`.
+pub fn expert_type_ok(ty: u32) -> bool {
+    qk_bytes(ty, 256).is_some()
+}
 /// One matrix of a routed expert on the device: `off` bytes into `buf`.
 #[derive(Clone, Copy)]
 pub struct ExpertPart<'a> {

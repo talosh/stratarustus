@@ -1,0 +1,9 @@
+80b47c15a983d1f2e43315e2b7187b9a  a/logits.bin
+88912dbebd67050bceb9bb66f9659d86  a/taps.bin
+80b47c15a983d1f2e43315e2b7187b9a  b/logits.bin
+88912dbebd67050bceb9bb66f9659d86  b/taps.bin
+80b47c15a983d1f2e43315e2b7187b9a  c/logits.bin
+88912dbebd67050bceb9bb66f9659d86  c/taps.bin
+5309f2732e707c8bf054bd16c0fd5e94  a/routing.txt
+5309f2732e707c8bf054bd16c0fd5e94  b/routing.txt
+5309f2732e707c8bf054bd16c0fd5e94  c/routing.txt
