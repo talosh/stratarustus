@@ -1,4 +1,4 @@
-# STATUS — branch `p40` — 2026-12-14: parked after bring-up
+# STATUS — branch `p40` — 2026-12-14: Q4 / Q5 streaming foundation built, not yet run on the P40
 
 ## Done
 
@@ -8,11 +8,16 @@
 - Q4, Q5 and Q6 trunks, shards and packs copied to the P40 host.
 - P001: the single-card v0 path runs Q6 on the P40 (timings unverified: run was off the pin).
 - llama-ctl on the P40 host cut to one planned profile, `strata-p40-96k` (not installed; state off).
+- **Q4 / Q5 experts streamed from RAM on one card** ([PLAN.md](PLAN.md), P004–P007), written off the P40 host: ggml-exact
+  decoders, `moe_qk` kernels for any Q4_K / Q5_K / Q6_K mix, tier planner and slot cache, RAM tier with a copy stream,
+  `--expert-*` flags, `strata-wm expert-plan`. Results are bit-identical whatever the budgets. **No speed measured.**
 - VRAM budget estimate: even Q4 is ~1.5–2 GB over a fully resident 96K + MTP budget (HANDOVER.md).
 
-## Next actions
+## Next actions (P40 host)
 
-P002 (v0 correctness + pinned timing), P003 (routing mass per budget), then the single-card design: HANDOVER.md, Next steps.
+1. Pull, build, run the GPU tests and one streamed Q4 run: HANDOVER.md, "Streamed experts".
+2. P002 (pinned timing of v0 and of the streamed path) and P003 (routing mass on real prompts -> expert profile).
+3. Then PLAN.md, "Not in this foundation": overlap of hits and copies, fetch-ahead, int8 activations, the one-card H2 engine.
 
 ## Open owner decisions
 
@@ -22,4 +27,4 @@ P002 (v0 correctness + pinned timing), P003 (routing mass per budget), then the 
 
 ## Blockers
 
-None; parked by the owner.
+None. The streaming path has only run on an RTX 6000 (through the driver's translation of the sm_61 code).

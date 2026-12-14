@@ -1,7 +1,6 @@
 # HANDOVER — branch `p40` (single Tesla P40, 96K context)
 
-**Parked 2026-12-14 by the owner after bring-up; resume from here.** Read AGENTS.md, then this file, then
-[STATUS.md](STATUS.md) (this folder). Ledger: [EXPERIMENTS.md](EXPERIMENTS.md); machine facts: [HARDWARE.md](HARDWARE.md).
+Read AGENTS.md, then this file, then [STATUS.md](STATUS.md) (this folder). Design and order of work: [PLAN.md](PLAN.md). Ledger: [EXPERIMENTS.md](EXPERIMENTS.md); machine facts: [HARDWARE.md](HARDWARE.md).
 
 ## Goal (owner, 2026-12-14)
 
@@ -47,15 +46,40 @@ Host paths, the SSH user for the P5000 host, and host-specific installation note
 | `models/qwen4-35b-a3b/mtp-rt/`, `expert-profile-40x256.bin` | 0.9 GB | MTP runtime; upstream expert profile (binary `STRP` v1 layout, not a frequency table) |
 | `packs/qwen4-35b-a3b-ud-q{4,5,6}_k_xl/` | 0.6–0.8 GB each | tokenizer + pack metadata |
 
-The Q4/Q5 shard-2 files are smaller than Q6's, so their PLE table is probably in a different type: not inspected yet.
+PLE table types (GGUF headers, 2026-12-14): IQ4_NL in the Q4 shard, Q5_1 in the Q5 shard, Q8_0 in Q6. All three decode on the host.
 
 ## What exists for one card today
 
 - The fast engine (H2 / `--tp`, windows, MTP, serve) is **two-card only**. The single-card path is the v0 reference
   `ref-forward --gpu <dev>` (experts streamed from host per token). P001: it runs Q6 on the P40 (2.4 GiB resident,
   0.66–4 s per position; timings unverified).
-- The TP loader expects **Q6_K** routed experts (and Q8_0 from the RTX 6000 work). Q4_K and Q5_K expert kernels do
-  not exist yet.
+- The TP loader expects **Q6_K** routed experts (and Q8_0 from the RTX 6000 work).
+- The one-card engine also streams Q4_K / Q5_K / Q6_K experts from RAM (next section). It is still the token-by-token
+  engine: 2,048 tokens of context, no windows, MTP or graphs.
+
+## Streamed experts
+
+```sh
+# what fits where, without a GPU; --trace replays a routing.txt and prints hits and MiB per token
+strata-wm expert-plan --expert-vram 19 --expert-ram 6 trunk40.gguf
+# the run; generate takes the same flags with --gpus <dev>
+strata-wm ref-forward out --tokens-file t.ids --gpu 0 --expert-vram 19 --expert-ram 6 trunk40.gguf <Q4 PLE shard>
+# a profile of hot experts from that run's routing, then fixed in VRAM
+strata-wm expert-plan --trace out/routing.txt --write-profile hot.txt
+strata-wm ref-forward out2 ... --expert-profile hot.txt --expert-fixed 0.8 ...
+```
+
+- `--expert-vram` (GiB) turns streaming on. It covers the expert slots only: leave room for ~2.5 GiB of dense weights and
+  state. Too much fails at load with the size it asked for.
+- `--expert-ram` (GiB) is **page-locked**: the kernel cannot reclaim it. With 31 GiB in this host keep it well below what
+  the PLE table's page cache needs. Cold experts past it are read through the file mapping, which works but costs a
+  host copy, and a disk read when the page is not cached.
+- Code: `crates/wm-engine/src/tier.rs` (who lives where, no GPU), `stream.rs` (memory and copies),
+  `crates/wm-cuda/kernels/moe_qk.cu` + `qk.cuh` (kernels), `crates/wm-cpu/src/q45_k.rs` (reference and layout).
+- Checks: `WM_GPU_TESTS=1 WM_GPU=<dev> cargo test --release -p wm-cuda --test moe_qk` and `... -p wm-engine`. They need no
+  model and under 200 MiB of VRAM.
+- Comparing logits with a reference: set `WM_ACT=f32` on the engine, use real text, and look at `routing.txt` first. A
+  tie between the 8th and 9th expert can fall either way and moves KL from 1e-8 to 1e-3 (P007).
 
 ## VRAM budget (estimate, 2026-12-14)
 
@@ -84,7 +108,7 @@ The real cost is the routed *mass* that misses the card, not the bytes: measure 
 3. **Design the single-card engine:** one-card H2 placement (all layers on one device, no exchanges), resident hot
    experts + host cold tier (CPU SSE4.2 compute vs PCIe fetch of misses; PCIe 3.0 x16 here, not 2.0), KV for 96K,
    PLE in host RAM (watch the 31 GiB limit with the Q6 shard).
-4. **Q4_K / Q5_K expert kernels** (DP4A, Pascal), bitwise checks against wm-ref, then the owner's precision tuning.
+4. **Q4_K / Q5_K experts:** f32-activation kernels done (P005). Open: DP4A versions, then the owner's precision tuning.
 5. **Production:** llama-ctl profile `strata-p40-96k` (unit `strata-p40-96k.service`, config
    `$P40_INSTALL/serve/strata-p40-96k.json`, binary `$P40_INSTALL/bin/strata-wm`); add the console model-map line;
    the unit resets clocks (`nvidia-smi -rac`) at start.
