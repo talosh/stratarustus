@@ -6,8 +6,11 @@ use super::*;
 use std::ops::Range;
 
 mod mtp;
+mod donor;
 mod prefill;
+mod route;
 mod topk;
+pub use route::{calib_flush, replay_header, replay_stats, token_hash, ReplayStats};
 mod window;
 pub use topk::{TopRow, TOPK_MAX};
 
@@ -24,6 +27,8 @@ struct TpLayer {
     gate_exps: DeviceBuffer<u8>,
     up_exps: DeviceBuffer<u8>,
     down_exps: DeviceBuffer<u8>,
+    /// PP-14: donor down rows for listed experts (WM_DOWN_DONOR)
+    down_donor: Option<donor::DonorDown>,
     ff: usize,    // this card's ff per expert
     padded: bool, // experts in 212-byte blocks (E041, `WM_Q6_PAD=1`)
     /// A3: the QSA indexer of an attention layer (replicated on both cards; BF16 as in the GGUF)
@@ -319,6 +324,7 @@ impl<'a> TpEngine<'a> {
                 let gate_exps = q6("ffn_gate_exps.weight", Some(&erows), None)?;
                 let up_exps = q6("ffn_up_exps.weight", Some(&erows), None)?;
                 let down_exps = q6("ffn_down_exps.weight", None, Some(&[r(ff * c, ff)]))?;
+                let down_donor = donor::load(l, c, ff, D)?;
                 lt[3] += t_l.elapsed().as_secs_f64();
                 let t_l = std::time::Instant::now();
                 let sff = tensor(files, &b("ffn_gate_shexp.weight"))?.3 / 2;
@@ -347,11 +353,12 @@ impl<'a> TpEngine<'a> {
                     gate_exps,
                     up_exps,
                     down_exps,
+                    down_donor,
                     ff,
                     padded: pad_q6,
                     qsa: if has("indexer.q_proj.weight") { let _m = cu::mem::scope(cu::mem::Tag::WQsa); Some(qsa_weights(files, l)?) } else { None },
                 };
-                let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len();
+                let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len() + layer.down_donor.as_ref().map_or(0, |d| d.bank.len());
                 bytes += match &layer.mixer {
                     Mixer::Gdn { qkv, z, beta, alpha, out, .. } => mat_bytes(qkv) + mat_bytes(z) + mat_bytes(beta) + mat_bytes(alpha) + mat_bytes(out),
                     Mixer::GdnPacked { proj, out, .. } | Mixer::AttnPacked { proj, out, .. } => mat_bytes(proj) + mat_bytes(out),
@@ -598,7 +605,7 @@ impl<'a> TpEngine<'a> {
             }
             None => None,
         };
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], tok: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], tok: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps && !route::dump_on() && route::replay().is_none() && !route::calib_on() })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).
@@ -911,7 +918,8 @@ impl<'a> TpEngine<'a> {
     }
 
     /// This card's half of the MoE output (routed ff half + shared ff half) into sc.y.
-    fn moe(&self, l: &TpLayer, sc: &mut Scratch, replay: Option<&[i32]>) -> R<()> {
+    /// `li` / `card` / `pos`: the decision's identity for the PP-12 route dump and replay (diagnostics only).
+    fn moe(&self, l: &TpLayer, sc: &mut Scratch, li: usize, card: usize, pos: usize) -> R<()> {
         let k = self.reference.n_used();
         // the shared expert (T009: a parallel branch of the captured graph; it shares only x with the routed experts)
         let br = sc.moe_branch(|sc| {
@@ -936,27 +944,35 @@ impl<'a> TpEngine<'a> {
         l.router.mv(&sc.x, &mut sc.logits_r)?; // rows: experts (+ the shared-expert gate when merged)
         let merged = l.router.rows() == self.reference.n_expert() + 1;
         cu::moe_route(&sc.logits_r, self.reference.n_expert(), k, &mut sc.ids, &mut sc.wts).map_err(e)?;
-        if let Some(ids) = replay {
-            // PP-3d: exact-route replay (diagnostic, eager only): the reference run's experts, weights from this run's
-            // own router logits (softmax restricted to the forced set: softmax then top-k renormalisation)
-            let lg = sc.logits_r.to_vec().map_err(e)?;
-            let own = sc.ids.to_vec().map_err(e)?;
-            let mut o = own.clone();
-            let mut f = ids.to_vec();
-            o.sort_unstable();
-            f.sort_unstable();
-            if o != f {
-                ROUTE_FLIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ne = self.reference.n_expert();
+        if route::dump_on() {
+            route::observe(li, card, pos, 1, &sc.logits_r, l.router.rows(), ne, &sc.ids, &sc.wts)?;
+        }
+        if let Some(f) = route::forced(pos, li, k)? {
+            // PP-12 replay (eager only): the reference run's ordered experts, weights by the native GPU arithmetic
+            cu::synchronize().map_err(e)?;
+            let (own, ow) = (sc.ids.to_vec().map_err(e)?, sc.wts.to_vec().map_err(e)?);
+            route::account(pos, li, card, &own[..k], &ow[..k], f)?;
+            let fd = DeviceBuffer::from_slice(f).map_err(e)?;
+            cu::moe_route_forced(&sc.logits_r, ne, k, &fd, &mut sc.ids, &mut sc.wts).map_err(e)?;
+            cu::synchronize().map_err(e)?;
+            if sc.ids.to_vec().map_err(e)?[..k] != *f {
+                return Err(format!("route replay: forced ids not in place at position {pos} layer {li}"));
             }
-            let m = ids.iter().map(|&i| lg[i as usize]).fold(f32::NEG_INFINITY, f32::max);
-            let ex: Vec<f32> = ids.iter().map(|&i| (lg[i as usize] - m).exp()).collect();
-            let z: f32 = ex.iter().sum();
-            sc.ids.copy_from(ids).map_err(e)?;
-            sc.wts.copy_from(&ex.iter().map(|v| v / z).collect::<Vec<_>>()).map_err(e)?;
+        }
+        if l.down_donor.is_some() && !l.padded {
+            return Err("WM_DOWN_DONOR needs padded experts (WM_Q6_PAD default)".into());
         }
         if l.padded {
             cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
-            cu::moe_down_q6k_p(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+            if let Some(dd) = &l.down_donor {
+                cu::moe_down_mix_p(&l.down_exps, &dd.bank, &dd.map, dd.ty, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+            } else {
+                cu::moe_down_q6k_p(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+            }
+            if route::calib_on() {
+                route::calib_add(self.layers.len(), ne, li, card, k, l.ff, &sc.act, &sc.ids, &sc.wts)?;
+            }
         } else {
             cu::moe_gate_up_q6k(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
             cu::moe_down_q6k(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
@@ -1272,8 +1288,7 @@ impl<'a> TpEngine<'a> {
                     cu::hc_inject(&mut sc.h, &sc.o, &sc.hc.inj).map_err(e)?;
                 }
                 TpEngine::gr(&l.ffn_hc, sc)?;
-                let rp = route_replay().and_then(|m| m.get(&(st.pos, li)));
-                self.moe(l, sc, rp.map(|v| v.as_slice()))?;
+                self.moe(l, sc, li, c, st.pos)?;
             }
             {
                 let (a, b) = st.sc.split_at_mut(1);
@@ -1326,33 +1341,6 @@ impl<'a> TpEngine<'a> {
 /// elsewhere. Families: attn (attention projections in + out), gdn (GDN projections in + out), shexp (shared expert:
 /// gate, up, down, gate logit), gr (GatedResidual down / up / inject, incl. the output one), head, ple (key / value).
 /// The drafter's own weights are never listed (drafts only steer verify windows).
-/// PP-3d: exact-route replay (`WM_ROUTE_REPLAY=<routing.txt>` of a reference run: "pos layer id:w ..."): forces those
-/// experts per (position, layer) in the eager decode path, so a mode's KL can be split into arithmetic and expert-selection
-/// changes. `route_flips()`: how many (position, layer, card) choices the replay overrode.
-static ROUTE_FLIPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-pub fn route_flips() -> usize {
-    ROUTE_FLIPS.load(std::sync::atomic::Ordering::Relaxed)
-}
-fn route_replay() -> Option<&'static std::collections::HashMap<(usize, usize), Vec<i32>>> {
-    static M: std::sync::OnceLock<Option<std::collections::HashMap<(usize, usize), Vec<i32>>>> = std::sync::OnceLock::new();
-    M.get_or_init(|| {
-        let f = std::env::var("WM_ROUTE_REPLAY").ok()?;
-        let txt = std::fs::read_to_string(&f).expect("WM_ROUTE_REPLAY: unreadable");
-        let mut m = std::collections::HashMap::new();
-        for l in txt.lines() {
-            let w: Vec<&str> = l.split_whitespace().collect();
-            if w.len() < 3 {
-                continue;
-            }
-            let (p, li) = (w[0].parse().unwrap(), w[1].parse().unwrap());
-            m.insert((p, li), w[2..].iter().map(|t| t.split(':').next().unwrap().parse().unwrap()).collect());
-        }
-        eprintln!("route replay: {} (position, layer) entries from {f}", m.len());
-        Some(m)
-    })
-    .as_ref()
-}
-
 /// PP-3d: tag every trunk weight for the precision trace (`WM_PREC_TRACE=1` / `WM_PREC_STRICT=1`).
 fn prec_tags(layers: &[[TpLayer; 2]], out_hc: &[&Gr; 2], head: &[&DevMat; 2]) -> R<()> {
     if std::env::var("WM_PREC_TRACE").as_deref() != Ok("1") && std::env::var("WM_PREC_STRICT").as_deref() != Ok("1") {

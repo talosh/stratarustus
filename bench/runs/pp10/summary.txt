@@ -1,0 +1,44 @@
+int8 GPU kernel total ms 12343 (both cards; src-8k prefill + 1 token)
+x2f GPU kernel total ms 14039 (both cards; src-8k prefill + 1 token)
+x2 GPU kernel total ms 14137 (both cards; src-8k prefill + 1 token)
+kernel                                                                     int8      x2f       x2
+mmq_x2f_k<                                                                  0.0   5356.5   5392.4
+moe_q6pf_k<(bool)1,                                                      2293.4   2290.3   2293.7
+mmq_r8_k<(bool)0>                                                        1942.3      0.0      0.0
+mmq_q8p_k<(bool)0,                                                       1652.8      0.0      0.0
+moe_q6em_k<                                                              1577.5   1572.0   1571.7
+gdn_rec_pipe_k                                                            804.1    802.2    804.2
+gr_norm_rows_k<                                                           430.0    474.6    478.8
+attn_sel_pv8h_k<__half,                                                   474.8    473.2    474.5
+attn_sel_score_mp_k<__half,                                               451.1    449.2    450.9
+gr_comb_rows_k                                                            376.2    375.7    375.7
+attn_prep_k<__half, __half>                                               254.9    254.1    254.8
+sgemm2_k<float>                                                           198.0    197.7    197.9
+gr_inj_rows_k<                                                            168.2    192.2    195.9
+moe_combine_k                                                             188.1    188.2    188.1
+bf16_gemm_k                                                               182.6    182.1    181.9
+sgemm2_k<unsigned short>                                                  173.5    173.5    173.8
+quantize_x_mp_k<                                                            0.0    136.0    171.5
+mmq_q8p_k<(bool)1,                                                        130.7      0.0      0.0
+axpy_k                                                                    124.7    124.7    124.6
+quantize_x_k                                                              123.1      0.0      0.0
+qsa_topk2_k                                                               115.4    115.3    114.9
+quant2_k                                                                  105.8    105.4    105.9
+qsa_score2_k<                                                              94.2     94.5     94.1
+attn_sel_combine_k                                                         84.8     85.2     85.3
+gdn_conv_rows_k<                                                           64.7     64.3     64.6
+gated_add_rows_k                                                           63.2     63.1     63.0
+== int8
+<unnamed>::mmq_q8p_k<              grid  128 x  16  n  1280    1111.2 ms    868.2 us  reg 119 smem 11264
+<unnamed>::mmq_r8_k<               grid   16 x  49  n   480    1044.9 ms   2177.0 us  reg 123 smem 16896
+<unnamed>::mmq_r8_k<               grid   16 x  16  n  1280     636.3 ms    497.1 us  reg 123 smem 16896
+<unnamed>::mmq_q8p_k<              grid    4 x  16  n  1280     541.6 ms    423.1 us  reg 119 smem 11264
+<unnamed>::mmq_r8_k<               grid   16 x  36  n   160     261.1 ms   1631.7 us  reg 123 smem 16896
+<unnamed>::mmq_q8p_k<              grid    4 x  16  n   640     130.7 ms    204.2 us  reg 128 smem 16896
+== x2f
+<unnamed>::mmq_x2f_k<              grid   32 x  49  n   480    1725.2 ms   3594.3 us  reg 121 smem 16640
+<unnamed>::mmq_x2f_k<              grid   32 x  64  n  1280    1216.3 ms    950.2 us  reg 121 smem 16640
+<unnamed>::mmq_x2f_k<              grid   32 x  16  n  1280     925.8 ms    723.3 us  reg 121 smem 16640
+<unnamed>::mmq_x2f_k<              grid   32 x   2  n  1280     850.7 ms    664.6 us  reg 121 smem 16640
+<unnamed>::mmq_x2f_k<              grid   32 x  36  n   160     423.1 ms   2644.3 us  reg 121 smem 16640
+<unnamed>::mmq_x2f_k<              grid   32 x   2  n   640     215.4 ms    336.5 us  reg 128 smem 27904

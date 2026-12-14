@@ -55,7 +55,7 @@
 
 ## P5000 activation precision (2026-12-14, branch `p5k-prec`; EXPERIMENTS PP-0..PP-8; docs/P5000_ACTIVATION_PRECISION.md)
 
-- **Production unchanged** (int8; this branch's int8 default byte-equal to the production binary at 2K / 8K). Production was switched off for this session with the owner's leave and is restored at its end.
+- **Production unchanged** in content (int8; this branch's int8 default byte-equal to the production binary at 2K / 8K). **Production is off** since 2026-12-14T09:52Z (`llama-ctl use off`) for this campaign; the owner said on 2026-12-14 not to restore it after the PP-9 runs. Restore with `sudo -n llama-ctl use rc2-96k` only when the owner asks.
 - **x2f's quality gap is not a bug** (PP-3d): with the reference's experts forced (`WM_ROUTE_REPLAY`), every two-plane mode is 5e-8..2e-7 KL from exact; the KL that remains is router near-tie flips. Flips at 8K: int8 93878, x2f 984, x2 936, f32 activations 816 (the f16 KV floor). x2f is x2-class.
 - **Built and validated:** adaptive x2 chunk prefill on one-pass fused kernels incl. a chunk GatedResidual (PP-7); x2f SwiGLU on two chains (bitwise); two-plane GR at T = 1 without prepasses (PP-8, bitwise). Decode medians: int8 12.97, x2f 13.27 (97.7%), x2 14.55 ms/token.
 - **Next:** speed A/B int8 / x2f / x2 at 8K / 32K / 96K (PP-9, `bench/prec/ppspeed3.sh`), then 128K; task arms exact / x2; the Pareto table and recommendations in the precision doc. Quality beyond x2 needs KV precision, not activations.

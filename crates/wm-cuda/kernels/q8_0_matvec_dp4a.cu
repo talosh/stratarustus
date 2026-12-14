@@ -428,6 +428,7 @@ struct QxF {
     int8_t* qp[2];   // E091 residual planes
     float* dp[2];
     const float* d0;   // the pass-1 scale buffer (registered with it)
+    int adaptive;      // PP-15: plane 2 of the last quantisation was adaptive (1) or fixed d1 / 256 (0)
 };
 // PP-4: the extra buffers are owned by the caller (Rust `QxReg`), which unregisters them before freeing them; the
 // registry only maps an int8 buffer to them. Guarded by a mutex (prefill scratch and drafter buffers come and go).
@@ -450,6 +451,19 @@ int act_passes() {
     }
     return n;
 }
+// PP-15 phase split (`WM_ACT=x2f WM_ACT_PREFILL=x2`): the chunked prompt runs adaptive x2 (its GEMMs and GatedResidual),
+// decode, verify windows and the decoded prompt tail run x2f. The engine sets the phase explicitly around the trunk
+// chunk layers (wm_act_set_prefill_phase); every quantisation stamps its buffer with the mode, every consumer lookup
+// checks the stamp (a fixed-scale read of adaptive planes, or the reverse, is counted and fails the run).
+int g_prefill_phase = 0, g_act_mismatch = 0;
+bool act_split() {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("WM_ACT"), *p = getenv("WM_ACT_PREFILL");
+        on = v && strcmp(v, "x2f") == 0 && p && strcmp(p, "x2") == 0;
+    }
+    return on;
+}
 // PP-3: `WM_ACT=x2f`, two planes with the fixed residual scale d1 / 256 (fused integer kernels)
 bool act_fixed() {
     static int on = -1;
@@ -457,7 +471,7 @@ bool act_fixed() {
         const char* v = getenv("WM_ACT");
         on = v && strcmp(v, "x2f") == 0;
     }
-    return on;
+    return on && !(g_prefill_phase && act_split());
 }
 // X2P-4 (`WM_X2_ONLY=<families>`, WM_ACT=x2 only): x2 for the registered weight ranges, one plane elsewhere. Activation
 // buffers still get both planes (quantize_x_q8); a one-plane consumer reads pass 1, bit-identical to the int8 default.
@@ -549,11 +563,15 @@ int act_np_at(const void* w, const char* fn) {
 }
 #define ACT_NP(w) act_np_at((w), __func__)
 // the residual planes for the pass-1 pointers q (int8) at any offset into a registered buffer
-MP qx_mp(const int8_t* q) {
+// stamp >= 0 (quantiser): record the mode; stamp < 0 (consumer): check it against the current mode (PP-15)
+MP qx_mp(const int8_t* q, int stamp = -1) {
     std::lock_guard<std::mutex> lk(g_qxm);
     MP m{};
     for (int i = 0; i < g_nqxf; ++i)
         if (q >= g_qxf[i].q && q < g_qxf[i].q + g_qxf[i].cap) {
+            if (stamp >= 0) g_qxf[i].adaptive = stamp;
+            else if (act_split() && g_qxf[i].adaptive != (int) !act_fixed() && g_act_mismatch++ == 0)
+                fprintf(stderr, "[prec] PP-15: planes quantised %s read as %s\n", g_qxf[i].adaptive ? "adaptive" : "fixed", act_fixed() ? "fixed" : "adaptive");
             const size_t off = q - g_qxf[i].q;
             for (int p = 0; p < 2; ++p) {
                 m.q[p] = g_qxf[i].qp[p] ? g_qxf[i].qp[p] + off : nullptr;
@@ -620,6 +638,12 @@ extern "C" int wm_act_f32() { return act_f32(); }
 // X2P-3: the activation passes and the residual plane of a registered pass-1 buffer (for the chunk kernels)
 extern "C" int wm_act_passes() { return act_passes(); }
 extern "C" int wm_act_fixed() { return act_fixed(); }
+extern "C" int wm_act_split() { return act_split(); }
+// PP-15: enter (1) / leave (0) the prompt-chunk phase; a no-op without the split. Returns the mismatch count so far.
+extern "C" int wm_act_set_prefill_phase(int on) {
+    g_prefill_phase = on;
+    return g_act_mismatch;
+}
 extern "C" int wm_act_np(const void* w) { return act_np(w); }
 extern "C" int wm_act_np_at(const void* w, const char* fn) { return act_np_at(w, fn); }
 extern "C" int wm_prec_tag(const void* p, size_t n, const char* tag) {
@@ -662,7 +686,7 @@ extern "C" int wm_quantize_x_q8(const float* x, int8_t* xq, float* xd, int n, vo
         cudaMemcpyAsync(f, x, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
     }
     if (act_passes() > 1) {
-        const MP m = qx_mp(xq);
+        const MP m = qx_mp(xq, act_fixed() ? 0 : 1);
         if (m.q[0] == nullptr) return 2;
         const int nb = n / QK, per = 8;
         if (act_passes() == 2 && act_fixed()) quantize_x_mp_k<2, true><<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb, m);

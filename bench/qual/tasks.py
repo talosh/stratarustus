@@ -237,6 +237,10 @@ def run(out, arm, exe, trunk, ple, envs):
         k, v = kv.split("=", 1)
         env[k] = v
     ctx = 98304 + 1024
+    # TASK_MAX_CTX: a smaller engine context (e.g. the exact arm: f32 KV does not fit 96K); longer items are skipped
+    if os.environ.get("TASK_MAX_CTX"):
+        ctx = int(os.environ["TASK_MAX_CTX"])
+        items = [it for it in items if len(it["ids"]) + it["max_new"] <= ctx]
     p = subprocess.Popen([exe, "--serve", "--gpus", "0,1", "--max-context", str(ctx), trunk, ple], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, text=True, bufsize=1, env=env)
 

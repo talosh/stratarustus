@@ -383,6 +383,29 @@ __global__ void __launch_bounds__(256) moe_down_pt_k(const uint8_t* __restrict__
     acc = warp_sum(acc);
     if (lane == 0) y[d] = acc;
 }
+// PP-12: a forced expert list (route replay). route_warp's arithmetic with the selection replaced by `forced` in its
+// order: the same max over all 256 logits, the same __expf(logit - max) per expert, the same sequential sum and
+// division. With forced == the native ordered ids the outputs are bit-identical to moe_route_warp_k.
+__global__ void __launch_bounds__(32) moe_route_forced_k(const float* __restrict__ logits, int k, const int* __restrict__ forced, int* __restrict__ ids,
+                                                          float* __restrict__ w) {
+    const int lane = threadIdx.x & 31;
+    float m = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, __ldg(logits + lane + 32 * i));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) {
+        float p[8], sel = 0.f;
+        for (int j = 0; j < k; ++j) {
+            p[j] = __expf(__ldg(logits + forced[j]) - m);
+            sel += p[j];
+        }
+        for (int j = 0; j < k; ++j) {
+            ids[j] = forced[j];
+            w[j] = p[j] / sel;
+        }
+    }
+}
 }  // namespace
 
 extern "C" {
@@ -392,6 +415,11 @@ int wm_moe_route(const float* logits, int n_exp, int k, int* ids, float* w, void
         moe_route_warp_k<<<1, 32, 0, (cudaStream_t) s>>>(logits, k, ids, w);   // E044: one warp, same bits
     else
         moe_route_k<<<1, 256, 0, (cudaStream_t) s>>>(logits, n_exp, k, ids, w);
+    return (int) cudaGetLastError();
+}
+int wm_moe_route_forced(const float* logits, int n_exp, int k, const int* forced, int* ids, float* w, void* s) {
+    if (n_exp != 256 || k > 8) return 1;
+    moe_route_forced_k<<<1, 32, 0, (cudaStream_t) s>>>(logits, k, forced, ids, w);
     return (int) cudaGetLastError();
 }
 // a [k][ff]
@@ -427,6 +455,65 @@ extern "C" int wm_moe_down_q6k_p(const void* down, const int* ids, const float* 
         moe_down_p_k<1, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
     else
         return 1;
+    return (int) cudaGetLastError();
+}
+
+// PP-14 (weight mixture, opt-in WM_DOWN_DONOR): moe_down_p_k with a donor bank. map[e] >= 0: expert e's down rows
+// come from bank slot map[e] in the donor type (DT 8 = Q8_0: 34-byte blocks of 32; DT 30 = BF16), [slot][dim][ff];
+// map[e] < 0: the Q6_K tensor as usual. Donor dot: half-warp lane m takes weights 16 m .. 16 m + 15 of super-block b,
+// dequantised exactly (f16 d x int8, or bf16 widening) and multiplied by the f32 activations in shared memory.
+template <int DT>
+__device__ __forceinline__ float donor_dot16(const uint8_t* __restrict__ row, int b, const float* xs, int m) {
+    const int w0 = b * QK + 16 * m;
+    float s = 0.f;
+    if (DT == 8) {
+        const uint8_t* blk = row + (w0 >> 5) * 34;
+        const float d = __half2float(__ushort_as_half((uint16_t) (blk[0] | (blk[1] << 8))));
+        const int8_t* q = (const int8_t*) (blk + 2 + (w0 & 31));
+#pragma unroll
+        for (int i = 0; i < 16; ++i) s += (float) q[i] * xs[16 * m + i];
+        return d * s;
+    } else {
+        const uint16_t* h = (const uint16_t*) row + w0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) s += __uint_as_float(((uint32_t) __ldg(h + i)) << 16) * xs[16 * m + i];
+        return s;
+    }
+}
+template <int NB, int K, int DT>
+__global__ void __launch_bounds__(256) moe_down_mix_p_k(const uint8_t* __restrict__ down, const uint8_t* __restrict__ bank, const int* __restrict__ map,
+                                                        const int* __restrict__ ids, const float* __restrict__ w, const float* __restrict__ a,
+                                                        float* __restrict__ y, int dim) {
+    constexpr int ff = NB * QK;
+    constexpr int RB = DT == 8 ? ff / 32 * 34 : ff * 2;   // donor row bytes
+    __shared__ __align__(16) float as[K * ff];
+    for (int i = threadIdx.x; i < K * ff; i += 256) as[i] = a[i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, d = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (d >= dim) return;
+    const int h = lane >> 4, m = lane & 15;
+    float acc = 0.f;
+    for (int jb = h; jb < K * NB; jb += 2) {
+        const int j = jb / NB, b = jb % NB;
+        const int e = __ldg(ids + j), sl = __ldg(map + e);
+        if (sl >= 0) {
+            acc += __ldg(w + j) * donor_dot16<DT>(bank + ((size_t) sl * dim + d) * RB, b, as + j * ff + b * QK, m);
+        } else {
+            const size_t gi = ((size_t) e * dim + d) * NB + b;
+            acc += __ldg(w + j) * q6k_block_dot16(q6s_blk(down, gi), q6s_d(down, gi), as + j * ff + b * QK, m);
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[d] = acc;
+}
+extern "C" int wm_moe_down_mix_p(const void* down, const void* bank, const int* map, int dt, const int* ids, const float* w, const float* a, float* y, int ff,
+                                 int dim, int k, void* s) {
+    if (k != 8 || ff != 256 || (dt != 8 && dt != 30)) return 1;
+    const uint8_t *dn = (const uint8_t*) down, *bk = (const uint8_t*) bank;
+    if (dt == 8)
+        moe_down_mix_p_k<1, 8, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>(dn, bk, map, ids, w, a, y, dim);
+    else
+        moe_down_mix_p_k<1, 8, 30><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>(dn, bk, map, ids, w, a, y, dim);
     return (int) cudaGetLastError();
 }
 

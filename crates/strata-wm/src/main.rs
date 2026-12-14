@@ -297,6 +297,68 @@ fn tensor_stats(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// PP-14 (weight mixture ranking): `expert-delta <base.gguf> <donor.gguf> <out.bin> [layers]`: for each layer's routed
+/// expert down projection (`blk.L.ffn_down_exps.weight`, [n_exp][dim][ff]), the per-(expert, input channel) squared
+/// column norm of (donor - base) and of base, dequantised in f64 accumulation. out.bin: u32 L, n_exp, ff, then for each
+/// layer f64 delta[n_exp][ff] and f64 base[n_exp][ff]. With a calibration second moment E[w^2 a_i^2] per channel,
+/// sum_i delta[e][i] E[...] estimates E||(donor - base) a||^2 per expert under a diagonal activation model.
+fn expert_delta(args: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    if args.len() < 3 {
+        return Err("expert-delta <base.gguf> <donor.gguf> <out.bin> [n_layers]".into());
+    }
+    let (ga, gb) = (GgufFile::open(&args[0]).map_err(|e| e.to_string())?, GgufFile::open(&args[1]).map_err(|e| e.to_string())?);
+    let nl: usize = args.get(3).map_or(40, |v| v.parse().unwrap_or(40));
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&args[2]).map_err(|e| e.to_string())?);
+    let mut hdr = false;
+    for l in 0..nl {
+        let name = format!("blk.{l}.ffn_down_exps.weight");
+        let (ta, tb) = (ga.tensor(&name).ok_or(format!("base: no {name}"))?, gb.tensor(&name).ok_or(format!("donor: no {name}"))?);
+        if ta.dims != tb.dims || ta.dims.len() != 3 {
+            return Err(format!("{name}: dims {:?} vs {:?}", ta.dims, tb.dims));
+        }
+        let (ff, dim, ne) = (ta.dims[0] as usize, ta.dims[1] as usize, ta.dims[2] as usize);
+        if !hdr {
+            for v in [nl as u32, ne as u32, ff as u32] {
+                out.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+            }
+            hdr = true;
+        }
+        let (ba, bb) = (ga.tensor_data(ta), gb.tensor_data(tb));
+        let (ra, rb) = (wm_cpu::dequant::row_bytes(ta.type_id, ff), wm_cpu::dequant::row_bytes(tb.type_id, ff));
+        let nth = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+        let mut delta = vec![0f64; ne * ff];
+        let mut base = vec![0f64; ne * ff];
+        std::thread::scope(|s| {
+            for (ci, (dch, bch)) in delta.chunks_mut(ff * ne.div_ceil(nth)).zip(base.chunks_mut(ff * ne.div_ceil(nth))).enumerate() {
+                s.spawn(move || {
+                    let e0 = ci * ne.div_ceil(nth);
+                    let (mut xa, mut xb) = (vec![0f32; ff], vec![0f32; ff]);
+                    for (k, (de, be)) in dch.chunks_mut(ff).zip(bch.chunks_mut(ff)).enumerate() {
+                        let e = e0 + k;
+                        for r in 0..dim {
+                            let row = e * dim + r;
+                            wm_cpu::dequant::dequant_row(ta.type_id, &ba[row * ra..(row + 1) * ra], &mut xa);
+                            wm_cpu::dequant::dequant_row(tb.type_id, &bb[row * rb..(row + 1) * rb], &mut xb);
+                            for i in 0..ff {
+                                let d = (xb[i] - xa[i]) as f64;
+                                de[i] += d * d;
+                                be[i] += (xa[i] as f64) * (xa[i] as f64);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        for v in delta.iter().chain(&base) {
+            out.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        let (sd, sb): (f64, f64) = (delta.iter().sum(), base.iter().sum());
+        eprintln!("layer {l:2}: {} -> {}: ||delta||^2 / ||base||^2 = {:.3e}", ta.type_name(), tb.type_name(), sd / sb);
+    }
+    out.flush().map_err(|e| e.to_string())
+}
+
 fn f16_to_f32(h: u16) -> f32 {
     let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
     let v = match e {
@@ -467,6 +529,14 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
     let n_taps = m.n_layers() - 1; // as the oracle: layers 0..n-2 (the last layer's output is the logits)
     let mut taps = std::io::BufWriter::new(std::fs::File::create(dir.join("taps.bin")).map_err(|e| e.to_string())?);
     let mut routing = std::io::BufWriter::new(std::fs::File::create(dir.join("routing.txt")).map_err(|e| e.to_string())?);
+    // PP-12: versioned header (fixture identity and promised coverage) for WM_ROUTE_REPLAY's validation
+    let fx_hash = wm_engine::token_hash(&tokens);
+    writeln!(routing, "# routing v2 hash {fx_hash:016x} positions {} layers {} k {}", tokens.len(), m.n_layers(), m.n_used()).map_err(|e| e.to_string())?;
+    if let Some((h, np, nl)) = wm_engine::replay_header() {
+        if h != fx_hash || np != tokens.len() || nl != m.n_layers() {
+            return Err(format!("WM_ROUTE_REPLAY is for fixture {h:016x} ({np} positions, {nl} layers), this run is {fx_hash:016x} ({} positions, {} layers)", tokens.len(), m.n_layers()));
+        }
+    }
     // QSA indexer selections past the dense limit: "<pos> <layer> <first token of each selected group>..."
     let mut selw = std::io::BufWriter::new(std::fs::File::create(dir.join("selections.txt")).map_err(|e| e.to_string())?);
     let w32 = |w: &mut dyn Write, v: i32| w.write_all(&v.to_le_bytes()).map_err(|e| e.to_string());
@@ -509,14 +579,22 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
             writeln!(selw, "{p} {l} {}", g.join(" ")).map_err(|e| e.to_string())?;
         }
         for (l, r) in s.routing.iter().enumerate() {
-            let e: Vec<String> = r.iter().map(|(e, w)| format!("{e}:{w:.4}")).collect();
+            let e: Vec<String> = r.iter().map(|(e, w)| format!("{e}:{w}")).collect(); // shortest exact f32 text
             writeln!(routing, "{p} {l} {}", e.join(" ")).map_err(|e| e.to_string())?;
         }
         let am = wm_core::oracle::argmax(&s.logits);
         eprintln!("pos {p:4} token {t:7} -> argmax {am:7}  {:.2} s", t0.elapsed().as_secs_f64());
     }
-    if std::env::var("WM_ROUTE_REPLAY").is_ok() {
-        eprintln!("route replay: {} (position, layer, card) choices overridden", wm_engine::route_flips());
+    wm_engine::calib_flush()?;
+    if let Some((_, np, nl)) = wm_engine::replay_header() {
+        let s = wm_engine::replay_stats().lock().unwrap().clone();
+        eprintln!(
+            "route replay: {} logical decisions (cards agreed on every native choice), coverage {}/{}: identical {}, order-only {}, set changed {} ({} experts replaced, native weight dropped {:.4})",
+            s.decisions, s.covered(), np * nl, s.identical, s.order_only, s.set_changed, s.replacements, s.mass_dropped
+        );
+        if s.covered() != np * nl {
+            return Err(format!("route replay: {} of {} entries consumed", s.covered(), np * nl));
+        }
     }
     Ok(())
 }
@@ -1101,6 +1179,7 @@ fn main() -> ExitCode {
     let r = match args.first().map(String::as_str) {
         Some("inspect-model") => inspect(&args[1..]),
         Some("tensor-stats") => tensor_stats(&args[1..]),
+        Some("expert-delta") => expert_delta(&args[1..]),
         Some("ref-forward") => ref_forward(&args[1..]),
         Some("window-test") => window_test(&args[1..]),
         Some("mtp-accept") => mtp_accept(&args[1..]),

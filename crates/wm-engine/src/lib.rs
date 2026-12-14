@@ -13,7 +13,7 @@ use wm_cuda as cu;
 use wm_cuda::DeviceBuffer;
 
 mod tp;
-pub use tp::{route_flips, TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
+pub use tp::{calib_flush, replay_header, replay_stats, token_hash, ReplayStats, TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
 
 const D: usize = 2048;
 const H: usize = 8192;

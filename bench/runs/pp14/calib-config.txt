@@ -1,0 +1,7 @@
+binary: 110c7a0823e70d6d5f93954dc1531f2f0cf9bf2b8b9ad026cc11b86fc70b962b  target/prec10/release/strata-wm
+2e175f579ebc60e35fe9516ceb54b7ae3a413d8b9b78ae6a137a470cebcabd1e  json-24k-2k.tokens
+c28ee8a522628b29fbc0da14c82c0e333bf7a68cc3ddf765cbae3aa1e45979a1  json-24k-b.tokens
+1d1dd718387ea8b6ba383e41c6b6900031aba9bdd7e99b672ea9c12a0c75dbf9  prose-24k-2k.tokens
+501984854d17055ccd4858c9dd4c959454f28de9ef49364fc81391b6c8dafb09  prose-24k-b.tokens
+calibration: 655360 decode MoE selections per card written to /mnt/StorageMedia/agent/pp-weights/calib/json-24k-2k.calib
+calibration: 655360 decode MoE selections per card written to /mnt/StorageMedia/agent/pp-weights/calib/json-24k-b.calib

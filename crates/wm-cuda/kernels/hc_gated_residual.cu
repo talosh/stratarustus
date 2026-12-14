@@ -14,6 +14,7 @@
 
 extern "C" int wm_act_np(const void* w);
 extern "C" int wm_act_np_at(const void* w, const char* fn);
+extern "C" int wm_act_fixed();
 namespace {
 constexpr int D = 2048, HC = 4, H = HC * D, R = 256, QK = 32, BB = 34;
 constexpr int NB_H = H / QK;   // 256 blocks per H-row
@@ -457,15 +458,8 @@ int gr_passes() {
     }
     return n;
 }
-// PP-3: `WM_ACT=x2f` (fixed plane-2 scale)
-bool gr_fix() {
-    static int on = -1;
-    if (on < 0) {
-        const char* v = getenv("WM_ACT");
-        on = v && strcmp(v, "x2f") == 0;
-    }
-    return on;
-}
+// PP-3: `WM_ACT=x2f` (fixed plane-2 scale); PP-15: the phase-aware answer of the activation module
+bool gr_fix() { return wm_act_fixed() != 0; }
 // X2P-4: the per-weight pass count (WM_X2_ONLY filter, q8_0_matvec_dp4a.cu)
 int gr_np(const void* w) { return gr_passes() == 1 ? 1 : wm_act_np_at(w, __func__); }
 bool gr_t1() {

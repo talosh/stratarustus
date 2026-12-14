@@ -226,15 +226,19 @@ __global__ void __launch_bounds__(256, 2) mmq_r8_k(const uint8_t* __restrict__ w
 // * (u.x). bench/kern/x2mm_bench.cu: 1.53-1.78x the int8 R8 kernel at t = 1024 (two-pass X2P-3: 2.0x).
 // PP-6 MODE: 0 fixed scale, one chain (s1 << 8 continues into plane 2); 1 fixed scale, two independent chains combined
 // as (s1 << 8) + s2 (integer-exact: bitwise mode 0); 2 adaptive (E091 planes, d2 per block from xd2): two chains,
-// v = s2 d2 + s1 d1 (fused adaptive x2: one weight load for both planes, X2P-3 ran two GEMMs).
+// v = s2 d2 + s1 d1 (fused adaptive x2: one weight load for both planes, X2P-3 ran two GEMMs); 3 fixed scale by DP2A
+// (PP-11): q16 = 256 q1 + q2 packed into int16 pairs at staging (sign borrow by __vsub4, interleave by __byte_perm),
+// 16 DP2A per 32-block, the same integer as mode 0 (bitwise).
 template <int RI, int TJ, bool SW, int MODE = 0>
 __global__ void __launch_bounds__(256, 2) mmq_x2f_k(const uint8_t* __restrict__ w, const uint8_t* __restrict__ u, const int8_t* __restrict__ q1,
                                                    const int8_t* __restrict__ q2, const float* __restrict__ xd, float* __restrict__ y, int rows, int k, int t,
                                                    const float* __restrict__ xd2 = nullptr) {
     constexpr int MR = 16 * RI, NT = 16 * TJ, SP = KS / 4 + 4;
-    constexpr int NW = MR * 4 / 256, NX = (2 * NT * 4 + 255) / 256;
+    constexpr int NW = MR * 4 / 256, NX = MODE == 3 ? 2 : (2 * NT * 4 + 255) / 256, SP16 = KS / 2 + 4;
+    static_assert(MODE != 3 || NT * 4 <= 256);
     __shared__ __align__(16) int ws[SW ? 2 : 1][MR][SP];
-    __shared__ __align__(16) int xs[2 * NT][SP];   // plane 1 rows, then plane 2 rows
+    // plane 1 rows, then plane 2 rows; mode 3: one row of int16 pairs per token
+    __shared__ __align__(16) int xs[MODE == 3 ? NT : 2 * NT][MODE == 3 ? SP16 : SP];
     __shared__ float wds[SW ? 2 : 1][2][MR], xds[2][NT], xds2[MODE == 2 ? 2 : 1][MODE == 2 ? NT : 1];
     const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
     const int r0 = blockIdx.y * MR, t0 = blockIdx.x * NT;
@@ -256,10 +260,17 @@ __global__ void __launch_bounds__(256, 2) mmq_x2f_k(const uint8_t* __restrict__ 
                 pwd[m] = r < rows ? __half2float(((const __half*) (wm + (size_t) rows * k))[(size_t) r * nb + kk / 32 + (tid & 1)]) : 0.f;
             }
         }
+        if constexpr (MODE == 3) {   // thread = (token, 16-value chunk): both planes of the chunk
+            const int tt = t0 + (tid >> 2);
+            const bool on = tid < NT * 4 && tt < t;
+            px[0] = on ? __ldg((const int4*) (q1 + (size_t) tt * k + kk) + (tid & 3)) : make_int4(0, 0, 0, 0);
+            px[1] = on ? __ldg((const int4*) (q2 + (size_t) tt * k + kk) + (tid & 3)) : make_int4(0, 0, 0, 0);
+        } else {
 #pragma unroll
         for (int h = 0; h < NX; ++h) {
             const int i = tid + 256 * h, p = i / (NT * 4), j = i % (NT * 4), tt = t0 + (j >> 2);
             px[h] = i < 2 * NT * 4 && tt < t ? __ldg((const int4*) ((p ? q2 : q1) + (size_t) tt * k + kk) + (j & 3)) : make_int4(0, 0, 0, 0);
+        }
         }
         if (tid < 2 * NT) {
             const int tt = t0 + (tid >> 1);
@@ -282,10 +293,26 @@ __global__ void __launch_bounds__(256, 2) mmq_x2f_k(const uint8_t* __restrict__ 
             }
             if (tid < 2 * MR) wds[m][tid & 1][tid >> 1] = pwd[m];
         }
+        if constexpr (MODE == 3) {
+            if (tid < NT * 4) {
+                const int a1[4] = {px[0].x, px[0].y, px[0].z, px[0].w}, a2[4] = {px[1].x, px[1].y, px[1].z, px[1].w};
+                int o[8];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    // q16 = 256 q1 + q2 with q2's low byte stored unsigned: the high byte takes q1 - [q2 < 0]
+                    const int y1 = (int) __vsub4((unsigned) a1[e], (unsigned) ((a2[e] >> 7) & 0x01010101));
+                    o[2 * e] = (int) __byte_perm(a2[e], y1, 0x5140);
+                    o[2 * e + 1] = (int) __byte_perm(a2[e], y1, 0x7362);
+                }
+                *(int4*) &xs[tid >> 2][8 * (tid & 3)] = make_int4(o[0], o[1], o[2], o[3]);
+                *(int4*) &xs[tid >> 2][8 * (tid & 3) + 4] = make_int4(o[4], o[5], o[6], o[7]);
+            }
+        } else {
 #pragma unroll
         for (int h = 0; h < NX; ++h) {
             const int i = tid + 256 * h;
             if (i < 2 * NT * 4) *(int4*) &xs[i >> 2][4 * (i & 3)] = px[h];
+        }
         }
         if (tid < 2 * NT) {
             xds[tid & 1][tid >> 1] = pxd;
@@ -299,10 +326,15 @@ __global__ void __launch_bounds__(256, 2) mmq_x2f_k(const uint8_t* __restrict__ 
             float dx[TJ], dx2[MODE == 2 ? TJ : 1];
 #pragma unroll
             for (int j = 0; j < TJ; ++j) {
-                xv[j][0] = *(const int4*) &xs[tx + 16 * j][8 * b];
-                xv[j][1] = *(const int4*) &xs[tx + 16 * j][8 * b + 4];
-                xv[j][2] = *(const int4*) &xs[NT + tx + 16 * j][8 * b];
-                xv[j][3] = *(const int4*) &xs[NT + tx + 16 * j][8 * b + 4];
+                if constexpr (MODE == 3) {
+#pragma unroll
+                    for (int m = 0; m < 4; ++m) xv[j][m] = *(const int4*) &xs[tx + 16 * j][16 * b + 4 * m];
+                } else {
+                    xv[j][0] = *(const int4*) &xs[tx + 16 * j][8 * b];
+                    xv[j][1] = *(const int4*) &xs[tx + 16 * j][8 * b + 4];
+                    xv[j][2] = *(const int4*) &xs[NT + tx + 16 * j][8 * b];
+                    xv[j][3] = *(const int4*) &xs[NT + tx + 16 * j][8 * b + 4];
+                }
                 dx[j] = xds[b][tx + 16 * j];
                 if constexpr (MODE == 2) dx2[j] = xds2[b][tx + 16 * j];
             }
@@ -322,6 +354,24 @@ __global__ void __launch_bounds__(256, 2) mmq_x2f_k(const uint8_t* __restrict__ 
                             sx = __dp4a(wa.w, xv[j][2].w, __dp4a(wa.z, xv[j][2].z, __dp4a(wa.y, xv[j][2].y, __dp4a(wa.x, xv[j][2].x, sx))));
                             sx = __dp4a(wb.w, xv[j][3].w, __dp4a(wb.z, xv[j][3].z, __dp4a(wb.y, xv[j][3].y, __dp4a(wb.x, xv[j][3].x, sx))));
                             part = (float) sx;
+                        } else if constexpr (MODE == 3) {
+                            int s = __dp2a_lo(xv[j][0].x, wa.x, 0);
+                            s = __dp2a_hi(xv[j][0].y, wa.x, s);
+                            s = __dp2a_lo(xv[j][0].z, wa.y, s);
+                            s = __dp2a_hi(xv[j][0].w, wa.y, s);
+                            s = __dp2a_lo(xv[j][1].x, wa.z, s);
+                            s = __dp2a_hi(xv[j][1].y, wa.z, s);
+                            s = __dp2a_lo(xv[j][1].z, wa.w, s);
+                            s = __dp2a_hi(xv[j][1].w, wa.w, s);
+                            s = __dp2a_lo(xv[j][2].x, wb.x, s);
+                            s = __dp2a_hi(xv[j][2].y, wb.x, s);
+                            s = __dp2a_lo(xv[j][2].z, wb.y, s);
+                            s = __dp2a_hi(xv[j][2].w, wb.y, s);
+                            s = __dp2a_lo(xv[j][3].x, wb.z, s);
+                            s = __dp2a_hi(xv[j][3].y, wb.z, s);
+                            s = __dp2a_lo(xv[j][3].z, wb.w, s);
+                            s = __dp2a_hi(xv[j][3].w, wb.w, s);
+                            part = (float) s;
                         } else {
                             int s1 = __dp4a(wa.w, xv[j][0].w, __dp4a(wa.z, xv[j][0].z, __dp4a(wa.y, xv[j][0].y, __dp4a(wa.x, xv[j][0].x, 0))));
                             int s2 = __dp4a(wa.w, xv[j][2].w, __dp4a(wa.z, xv[j][2].z, __dp4a(wa.y, xv[j][2].y, __dp4a(wa.x, xv[j][2].x, 0))));
@@ -1365,6 +1415,16 @@ bool x2_fused() {
 }
 // PP-7 (`WM_X2F_SW`, x2f only): the fused SwiGLU on two independent chains (MODE 1: integer-exact, bitwise the one
 // chain; 128 registers without the 20 B spill, PP-6); 0 = the one chain
+// PP-11 (`WM_X2F_DP2=0` reverts, x2f only): plain GEMMs with k >= 1024 by DP2A on q16 packed at staging (MODE 3,
+// bitwise mode 0; 6-9% faster at t = 1024, slower at k = 256)
+bool x2f_dp2(int k) {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("WM_X2F_DP2");
+        on = !(e && e[0] == '0');
+    }
+    return on && k >= 1024;
+}
 bool x2f_sw1() {
     static int on = -1;
     if (on < 0) {
@@ -1405,7 +1465,10 @@ int mmq_x2(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int ro
     const int8_t* q2;
     const float* d2;
     if (wm_qx_plane2(xq, &q2, &d2)) return 2;   // not a registered Qx buffer: refuse rather than drop plane 2
-    if (wm_act_fixed()) return mmq_x2f<false>(w, nullptr, xq, q2, xd, y, rows, k, t, s);   // PP-3
+    if (wm_act_fixed()) {   // PP-3
+        if (x2f_dp2(k)) return mmq_x2f<false, 3>(w, nullptr, xq, q2, xd, y, rows, k, t, s);   // PP-11
+        return mmq_x2f<false>(w, nullptr, xq, q2, xd, y, rows, k, t, s);
+    }
     if (x2_fused()) return mmq_x2f<false, 2>(w, nullptr, xq, q2, xd, y, rows, k, t, s, d2);   // PP-7
     mmq_r8_k<false><<<g, 256, 0, s>>>(w, xq, xd, y, rows, k, t);
     mmq_r8_k<true><<<g, 256, 0, s>>>(w, q2, d2, y, rows, k, t);
@@ -1413,6 +1476,20 @@ int mmq_x2(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int ro
 }
 }  // namespace
 extern "C" {
+// PP-11 test hook: one fixed-scale two-plane GEMM in an explicit MODE (0 one DP4A chain, 1 two chains, 3 DP2A) on raw
+// planes, plain (u = null) or SwiGLU, regardless of WM_ACT / WM_X2F_DP2 (the dispatch switches are cached per process)
+int wm_test_mmq_x2f(int mode, const uint8_t* w, const uint8_t* u, const int8_t* q1, const int8_t* q2, const float* xd, float* y, int rows, int k, int t,
+                    void* s) {
+    if (k % KS) return 1;
+    cudaStream_t st = (cudaStream_t) s;
+    const bool sw = u != nullptr;
+    switch (mode) {
+        case 0: return sw ? mmq_x2f<true, 0>(w, u, q1, q2, xd, y, rows, k, t, st) : mmq_x2f<false, 0>(w, u, q1, q2, xd, y, rows, k, t, st);
+        case 1: return sw ? mmq_x2f<true, 1>(w, u, q1, q2, xd, y, rows, k, t, st) : mmq_x2f<false, 1>(w, u, q1, q2, xd, y, rows, k, t, st);
+        case 3: return sw ? mmq_x2f<true, 3>(w, u, q1, q2, xd, y, rows, k, t, st) : mmq_x2f<false, 3>(w, u, q1, q2, xd, y, rows, k, t, st);
+        default: return 1;
+    }
+}
 int wm_mmq_q8p(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, void* s) {
     if (k % KS) return 1;
     if (chunk_x2()) return mmq_x2(w, xq, xd, y, rows, k, t, (cudaStream_t) s);
@@ -1558,7 +1635,8 @@ int wm_gr_chunk_inj(float* h, const float* o, const float* nw, const uint8_t* wd
     if (wm_act_fixed() && wm_act_np_at(wd, __func__) == 2) {   // PP-3: x2f planes; plane 2 of xq / tq right after plane 1's t rows
         int8_t *xq2 = xq + (size_t) t * H, *tq2 = tq + (size_t) t * R;
         gr_norm_rows_k<1><<<dim3(HC, t), 256, 0, st>>>(h, nw, rstd, eps, xq, xd, o, inj, xq2);
-        mmq_x2f<false>(wd, nullptr, xq, xq2, xd, pre, R, H, t, st);
+        if (x2f_dp2(H)) mmq_x2f<false, 3>(wd, nullptr, xq, xq2, xd, pre, R, H, t, st);   // PP-11
+        else mmq_x2f<false>(wd, nullptr, xq, xq2, xd, pre, R, H, t, st);
         if (wi != nullptr) gr_inj_rows_k<1><<<t, 128, 0, st>>>(wi, xq, xd, inj, xq2);
         gr_mid_rows_k<1><<<t, 256, 0, st>>>(pre, tq, td, tq2);
         mmq_x2f<false>(wu, nullptr, tq, tq2, td, gl, H, R, t, st);

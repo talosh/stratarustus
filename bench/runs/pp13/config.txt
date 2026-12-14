@@ -1,0 +1,20 @@
+binary: 31a8112e25480bb7df44806e58c865f504013956fb57e9d56f0fb32332020e29  target/prec8/release/strata-wm
+commit: 01daf05f8472b7b510de5eb4ec6491d23cb6cf2a + uncommitted (git diff --stat below)
+ 7 files changed, 205 insertions(+), 24 deletions(-)
+a32_f16_q16: WM_ACT=f32 WM_KV=f16 
+a32_f16_q32: WM_ACT=f32 WM_KV=f16 WM_QSA_COMP=f32
+a32_k16_q16: WM_ACT=f32 WM_KV=k16 
+a32_k16_q32: WM_ACT=f32 WM_KV=k16 WM_QSA_COMP=f32
+a32_v16_q16: WM_ACT=f32 WM_KV=v16 
+a32_v16_q32: WM_ACT=f32 WM_KV=v16 WM_QSA_COMP=f32
+a32_f32_q16: WM_ACT=f32 WM_KV=f32 
+a32_f32_q32: WM_ACT=f32 WM_KV=f32 WM_QSA_COMP=f32
+x2f_f16_q16: WM_ACT=x2f WM_KV=f16 
+x2f_f16_q32: WM_ACT=x2f WM_KV=f16 WM_QSA_COMP=f32
+x2f_k16_q16: WM_ACT=x2f WM_KV=k16 
+x2f_k16_q32: WM_ACT=x2f WM_KV=k16 WM_QSA_COMP=f32
+x2f_v16_q16: WM_ACT=x2f WM_KV=v16 
+x2f_v16_q32: WM_ACT=x2f WM_KV=v16 WM_QSA_COMP=f32
+x2f_f32_q16: WM_ACT=x2f WM_KV=f32 
+x2f_f32_q32: WM_ACT=x2f WM_KV=f32 WM_QSA_COMP=f32
+exact13: WM_ACT=f32 WM_KV=f32 WM_QSA_COMP=f32

@@ -1,6 +1,6 @@
 // PP-6: the engine's two-plane prefill GEMM (prefill.cu mmq_x2f_k) by MODE, plain and SwiGLU, vs the int8 production
 // kernels and X2P-3's two-pass adaptive x2. MODE 0 fixed scale one chain (engine x2f), 1 fixed scale two independent
-// chains (bitwise 0), 2 fused adaptive (two chains, two scales). Accuracy: rel L2 vs an f64 product of the dequantised
+// chains (bitwise 0), 2 fused adaptive (two chains, two scales), 3 fixed scale by DP2A on q16 packed at staging (PP-11). Accuracy: rel L2 vs an f64 product of the dequantised
 // weights and the unrounded activations (SwiGLU: f64 silu(g) u). Timing: CUDA events, ABBA over 2 rounds.
 // build: nvcc -O3 -std=c++17 -arch=sm_61 -Xcompiler -mno-avx -Xptxas -v -o target/prec/x2mm2_bench bench/kern/x2mm2_bench.cu
 // usage: x2mm2_bench [t=1024] [reps=20]
@@ -67,7 +67,7 @@ int main(int argc, char** argv) {
     std::normal_distribution<float> nd(0.f, 1.f);
     std::uniform_real_distribution<float> ud(0.f, 1.f);
     printf("t = %d   times / int8 production (plain: mmq_r8_k, SwiGLU: mmq_q8p_k<true,MB,2>)\n", t);
-    printf("shape            i8 ms  2pass-ad | m0 R8T2 m1 R8T2 m2 R8T2 | m0 R4T2 m2 R4T2 | rel err i8 / 2pass / m0 / m2  m0==m1\n");
+    printf("shape            i8 ms  2pass-ad | m0 R8T2 m1 R8T2 m2 R8T2 | m0 R4T2 m3 R8T2 | rel err i8 / 2pass / m0 / m2  m0==m1 m0==m3\n");
     for (auto& s : shapes) {
         const int rows = s[0], k = s[1], nb = k / 32;
         const bool sw = s[2];
@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
             m1 = [&] { mmq_x2f_k<8, 2, false, 1><<<g82, 256>>>(gw, nullptr, dq1, dq2f, dd1, y, rows, k, t); };
             m2 = [&] { mmq_x2f_k<8, 2, false, 2><<<g82, 256>>>(gw, nullptr, dq1, dq2a, dd1, y, rows, k, t, dd2a); };
             r40 = [&] { mmq_x2f_k<4, 2, false, 0><<<g42, 256>>>(gw, nullptr, dq1, dq2f, dd1, y, rows, k, t); };
-            r42 = [&] { mmq_x2f_k<4, 2, false, 2><<<g42, 256>>>(gw, nullptr, dq1, dq2a, dd1, y, rows, k, t, dd2a); };
+            r42 = [&] { mmq_x2f_k<8, 2, false, 3><<<g82, 256>>>(gw, nullptr, dq1, dq2f, dd1, y, rows, k, t); };   // PP-11 DP2A
         } else {
             const size_t nn = (size_t) t * rows;
             i8 = [&] { mmq_q8p_k<true, MB, 2><<<dim3((rows + MB - 1) / MB, (t + NBT - 1) / NBT), 256>>>(gw, uw, dq1, dd1, y, rows, k, t); };
@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
             m1 = [&] { mmq_x2f_k<8, 2, true, 1><<<g82, 256>>>(gw, uw, dq1, dq2f, dd1, y, rows, k, t); };
             m2 = [&] { mmq_x2f_k<8, 2, true, 2><<<g82, 256>>>(gw, uw, dq1, dq2a, dd1, y, rows, k, t, dd2a); };
             r40 = [&] { mmq_x2f_k<4, 2, true, 0><<<g42, 256>>>(gw, uw, dq1, dq2f, dd1, y, rows, k, t); };
-            r42 = [&] { mmq_x2f_k<4, 2, true, 2><<<g42, 256>>>(gw, uw, dq1, dq2a, dd1, y, rows, k, t, dd2a); };
+            r42 = [&] { mmq_x2f_k<8, 2, true, 3><<<g82, 256>>>(gw, uw, dq1, dq2f, dd1, y, rows, k, t); };   // PP-11 DP2A
         }
         // f64 reference on 128 rows x 64 tokens
         const int rc = std::min(rows, 128), tc = std::min(t, 64);
@@ -168,6 +168,8 @@ int main(int argc, char** argv) {
         keep = got;
         err(m1);
         const bool same = keep == got;
+        err(r42);
+        const bool same3 = keep == got;
         const double e3 = err(m2);
         std::function<void()>* arms[] = {&i8, &two, &m0, &m1, &m2, &r40, &r42};
         float m[7] = {};
@@ -176,8 +178,8 @@ int main(int argc, char** argv) {
             for (int a = 6; a >= 0; --a) m[a] += time_ms(reps, *arms[a]);
         }
         const float b = m[0];
-        printf("%5d x %-5d %s %7.4f  %6.3f   | %6.3f  %6.3f  %6.3f  | %6.3f  %6.3f  | %.2e / %.2e / %.2e / %.2e  %s\n", rows, k, sw ? "sw" : "  ", b / 4, m[1] / b,
-               m[2] / b, m[3] / b, m[4] / b, m[5] / b, m[6] / b, e0, e1, e2, e3, same ? "yes" : "NO");
+        printf("%5d x %-5d %s %7.4f  %6.3f   | %6.3f  %6.3f  %6.3f  | %6.3f  %6.3f  | %.2e / %.2e / %.2e / %.2e  %s %s\n", rows, k, sw ? "sw" : "  ", b / 4, m[1] / b,
+               m[2] / b, m[3] / b, m[4] / b, m[5] / b, m[6] / b, e0, e1, e2, e3, same ? "yes" : "NO", same3 ? "yes" : "NO");
         CK(cudaFree(dq1)); CK(cudaFree(dq2a)); CK(cudaFree(dq2f)); CK(cudaFree(dd1)); CK(cudaFree(dd2a)); CK(cudaFree(y)); CK(cudaFree(ys));
         CK(cudaFree(g.d));
         if (sw) CK(cudaFree(u.d));

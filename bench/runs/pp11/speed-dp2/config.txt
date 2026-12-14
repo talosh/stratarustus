@@ -1,0 +1,5 @@
+extra: WM_ACT=x2f
+binary: 31a8112e25480bb7df44806e58c865f504013956fb57e9d56f0fb32332020e29  target/prec8/release/strata-wm
+index, clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], temperature.gpu
+0, 1733 MHz, 4513 MHz, 180.00 W, 63
+1, 1733 MHz, 4513 MHz, 180.00 W, 68

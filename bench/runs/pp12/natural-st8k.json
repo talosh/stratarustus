@@ -1,0 +1,119 @@
+{
+ "/mnt/StorageMedia/agent/pp-route/st8k/int8.routes": {
+  "decisions": 327640,
+  "positions": 8191,
+  "layers": 40,
+  "identical": 98523,
+  "order_only": 112394,
+  "set_mismatch": 116723,
+  "set_mismatch_rate": 0.35625381516298377,
+  "replaced": 152525,
+  "changed_mass_mean_per_mismatch": 0.12308599367113596,
+  "changed_mass_total": 14366.966439276002,
+  "ref_margin89_median_all": 0.02651691436767578,
+  "ref_margin89_median_mismatch": 0.014057636260986328,
+  "first_divergent_pos": 0,
+  "mean_overlap": 0.94180922659016,
+  "top_layers": [
+   [
+    31,
+    4483
+   ],
+   [
+    32,
+    4472
+   ],
+   [
+    33,
+    4466
+   ],
+   [
+    27,
+    4448
+   ],
+   [
+    29,
+    4399
+   ]
+  ],
+  "repeated_records": 0
+ },
+ "/mnt/StorageMedia/agent/pp-route/st8k/x2f.routes": {
+  "decisions": 327640,
+  "positions": 8191,
+  "layers": 40,
+  "identical": 189523,
+  "order_only": 75551,
+  "set_mismatch": 62566,
+  "set_mismatch_rate": 0.190959589793676,
+  "replaced": 74802,
+  "changed_mass_mean_per_mismatch": 0.1108505728058543,
+  "changed_mass_total": 6935.476938171079,
+  "ref_margin89_median_all": 0.02651691436767578,
+  "ref_margin89_median_mismatch": 0.01188802719116211,
+  "first_divergent_pos": 51,
+  "mean_overlap": 0.9714618178488585,
+  "top_layers": [
+   [
+    34,
+    3216
+   ],
+   [
+    33,
+    3202
+   ],
+   [
+    32,
+    3193
+   ],
+   [
+    29,
+    3120
+   ],
+   [
+    31,
+    3088
+   ]
+  ],
+  "repeated_records": 0
+ },
+ "/mnt/StorageMedia/agent/pp-route/st8k/x2.routes": {
+  "decisions": 327640,
+  "positions": 8191,
+  "layers": 40,
+  "identical": 189291,
+  "order_only": 74716,
+  "set_mismatch": 63633,
+  "set_mismatch_rate": 0.1942162129166158,
+  "replaced": 77065,
+  "changed_mass_mean_per_mismatch": 0.11253351037343666,
+  "changed_mass_total": 7160.844865592895,
+  "ref_margin89_median_all": 0.02651691436767578,
+  "ref_margin89_median_mismatch": 0.01214599609375,
+  "first_divergent_pos": 53,
+  "mean_overlap": 0.970598446465633,
+  "top_layers": [
+   [
+    34,
+    3266
+   ],
+   [
+    32,
+    3239
+   ],
+   [
+    33,
+    3193
+   ],
+   [
+    29,
+    3110
+   ],
+   [
+    30,
+    3083
+   ]
+  ],
+  "repeated_records": 0
+ }
+}

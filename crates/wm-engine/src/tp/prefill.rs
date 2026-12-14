@@ -387,6 +387,7 @@ impl<'a> TpEngine<'a> {
         }
         let k = self.reference.n_used();
         let ne = self.reference.n_expert();
+        let phase = cu::PrefillPhase::enter();
         for (li, pair) in self.layers.iter().enumerate() {
             let p = st.pf.as_mut().unwrap();
             for c in 0..2 {
@@ -416,7 +417,7 @@ impl<'a> TpEngine<'a> {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc) = (&pair[c], &mut p.sc[c]);
                 gr_chunk_inj(&l.ffn_hc, sc, &mut p.gr[c], &mut p.inj[c], t, false)?;
-                moe_chunk(l, sc, &mut p.offs[c], &mut p.perm[c], t, k, ne)?;
+                moe_chunk(l, sc, &mut p.offs[c], &mut p.perm[c], t, k, ne, (li, c, pos0))?;
             }
             {
                 let (a, b) = p.sc.split_at_mut(1);
@@ -428,6 +429,7 @@ impl<'a> TpEngine<'a> {
                 cu::hc_inject_rows(&mut sc.h, &sc.y, &p.inj[c], t).map_err(e)?;
             }
         }
+        phase.leave()?;
         st.pos = pos0 + t;
         st.ple.pos = st.pos.saturating_sub(1);
         // E096: the drafter's prompt rows as a batched pass over the chunk (`WM_MTP_PREFILL=windows` reverts)
@@ -517,6 +519,7 @@ impl<'a> TpEngine<'a> {
         }
         let k = self.reference.n_used();
         let ne = self.reference.n_expert();
+        let phase = cu::PrefillPhase::enter();
         let nl = self.layers.len();
         for li in 0..=nl {
             let p = st.pf.as_mut().unwrap();
@@ -588,12 +591,13 @@ impl<'a> TpEngine<'a> {
                     let l = &self.layers[li][c];
                     let (s, ij, g) = if h == 0 { (&mut sc[c], &mut inj[c], &mut gr[c]) } else { (&mut hf.sc[c], &mut hf.inj[c], &mut hf.gr[c]) };
                     gr_chunk_inj(&l.ffn_hc, s, g, ij, n, false)?;
-                    moe_chunk(l, s, &mut offs[c], &mut perm[c], n, k, ne)?;
+                    moe_chunk(l, s, &mut offs[c], &mut perm[c], n, k, ne, (li, c, pos0 + rows[h].0))?;
                 }
                 let (a, b) = if h == 0 { sc.split_at(1) } else { hf.sc.split_at(1) };
                 hf.x.start(h, &a[0].y, &b[0].y, n * D).map_err(e)?;
             }
         }
+        phase.leave()?;
         st.pos = pos0 + t;
         st.ple.pos = st.pos.saturating_sub(1);
         let (lo, hi) = if mtp::ring_on() { (st.pf.as_ref().unwrap().mtp_from, usize::MAX) } else { (0, cu::ATTN_MAX_CTX) };
@@ -639,6 +643,7 @@ impl<'a> TpEngine<'a> {
         // (1024 + 32 B); X2P-3 (x2, `WM_X2_GEMM=two`): no chunk GR planes, its 2 KiB SwiGLU scratch instead
         let per_row = 0.235
             + match std::env::var("WM_ACT").as_deref() {
+                Ok("x2f") if cu::act_split() => 0.0135, // PP-15: adaptive x2 chunk scratch
                 Ok("x2f") => 0.0125,
                 Ok("x2") if std::env::var("WM_X2_GEMM").as_deref() == Ok("two") => 0.0065,
                 Ok("x2") => 0.0135,
@@ -1165,14 +1170,25 @@ fn ple_rows_on() -> bool {
 
 /// Routed + shared experts over the chunk.
 #[allow(clippy::too_many_arguments)]
-fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>, perm: &mut DeviceBuffer<i32>, t: usize, k: usize, ne: usize) -> R<()> {
+/// `at` = (layer, card, first position of the rows), for the PP-12 route dump.
+#[allow(clippy::too_many_arguments)]
+fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>, perm: &mut DeviceBuffer<i32>, t: usize, k: usize, ne: usize, at: (usize, usize, usize)) -> R<()> {
     let rr = l.router.rows();
+    if super::route::replay().is_some() {
+        return Err("WM_ROUTE_REPLAY covers single-token decode only (chunked prefill would run unforced)".into());
+    }
+    if super::donor::on() {
+        return Err("WM_DOWN_DONOR covers single-token decode only (chunked prefill would use the Q6_K down rows)".into());
+    }
     if rr != ne + 1 || !l.padded || k != 8 || ne != 256 {
         return Err("chunked prefill needs the merged router, 256 experts top-8 and padded experts (defaults)".into());
     }
     let ff = l.ff;
     gemm_any(&l.router, &sc.x, &mut sc.qx, &mut sc.logits_r, t, true)?;
     cu::moe_route_rows(&sc.logits_r, rr, ne, k, &mut sc.ids, &mut sc.wts, t).map_err(e)?;
+    if super::route::dump_on() {
+        super::route::observe(at.0, at.1, at.2, t, &sc.logits_r, rr, ne, &sc.ids, &sc.wts)?;
+    }
     cu::moe_sort(&sc.ids, t, offs, perm).map_err(e)?;
     cu::moe_gate_up_g(&l.gate_exps, &l.up_exps, offs, perm, &sc.x, &mut sc.act, ff, D, t).map_err(e)?;
     cu::moe_down_g(&l.down_exps, offs, perm, &sc.wts, &sc.act, &mut sc.work, &mut sc.y, ff, D, k, t).map_err(e)?;
