@@ -1,0 +1,17 @@
+engine: Placement { split: [(0, 0)], resident_experts: false }; resident GPU 0 2.40 GiB; loaded in 7.2 s
+pos    0 token    9707 -> argmax      50  4.02 s
+pos    1 token      11 -> argmax     220  2.77 s
+pos    2 token    1879 -> argmax      25  2.63 s
+pos    3 token     525 -> argmax      11  2.88 s
+pos    4 token     498 -> argmax      17  1.95 s
+pos    5 token      30 -> argmax    1089  1.41 s
+pos    6 token     358 -> argmax    1089  1.12 s
+pos    7 token    2776 -> argmax      13  1.39 s
+pos    8 token     264 -> argmax      13  1.08 s
+pos    9 token    1661 -> argmax      11  0.94 s
+pos   10 token    3405 -> argmax      15  0.74 s
+pos   11 token      13 -> argmax     198  0.67 s
+pos   12 token  151645 -> argmax    1167  1.58 s
+pos   13 token     198 -> argmax      13  1.11 s
+pos   14 token  151644 -> argmax   10748  1.11 s
+pos   15 token   77091 -> argmax     290  0.66 s

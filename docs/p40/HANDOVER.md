@@ -1,0 +1,105 @@
+# HANDOVER — branch `p40` (single Tesla P40, 96K context)
+
+**Parked 2026-12-14 by the owner after bring-up; resume from here.** Read AGENTS.md, then this file, then
+[STATUS.md](STATUS.md) (this folder). Ledger: [EXPERIMENTS.md](EXPERIMENTS.md); machine facts: [HARDWARE.md](HARDWARE.md).
+
+## Goal (owner, 2026-12-14)
+
+- The fastest correct Qwen4-35B-A3B engine on **one Tesla P40 (24 GB) with 96K context**, served as one llama-ctl
+  profile on the P40 host. Branch `p40`, separate from production on the 2x P5000 host (main, q6-rc2).
+- The owner expects to **start at Q5 or Q4** (Q6 does not fit 24 GB) and **then tune precision**. This lowers model
+  quality against the brief's Q6/Q8/Ultra targets, so it needs to be recorded as an owner amendment in docs/BRIEF.md
+  before a Q4/Q5 default ships (AGENTS.md rule 1). Open item in STATUS.md.
+
+## Environment on the P40 host
+
+Host paths, the SSH user for the P5000 host, and host-specific installation notes are in `local/HOST_PATHS.md`
+(gitignored). Placeholders below: `$P40_DATA` (model data), `$P40_INSTALL` (planned production install).
+
+- **GPU index.** With `CUDA_DEVICE_ORDER=PCI_BUS_ID` the P40 is device 0; the second card (M6000) is not used.
+  Scripts find the P40 by name.
+- **Test pin (every P40 test).** `bench/p40/pin_check.sh --apply` (sudo) sets application clocks 3615/1366 MHz and
+  persistence mode; without `--apply` it only checks and fails if the pin is missing. The pin is lost on reboot and on
+  any driver reload/reinstall: P001 ran at 1303 MHz because of that. Record clocks, temperature and throttle reasons
+  during every timed run (`bench/p40/smoke.sh` shows how). **Production is not pinned:** reset with
+  `sudo nvidia-smi -i 0 -rac` before handing the card to the service.
+- **Build.**
+  ```sh
+  export CARGO_HOME=$HOME/.cargo CUDA_HOME=/usr/local/cuda-12.9 WM_CUDA_ARCH=sm_61
+  cargo build --release --offline --target-dir target/p40
+  ```
+  Then audit for AVX: `tools/check_isa.sh` only takes extra paths after `target/release/strata-wm`, so either build
+  `target/release` too or pass `target/p40/release/strata-wm` with a release build present.
+- **Run.** `export LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64 CUDA_DEVICE_ORDER=PCI_BUS_ID`. Without it, `libcudart`
+  resolves to an older CUDA 12.4 copy on this host's default library path.
+- **Cargo.** The system Rust install is root-owned and the user's global git config names an HTTP proxy that is
+  usually down. Use `CARGO_HOME=$HOME/.cargo` (crates already fetched) and `--offline`; to fetch new crates add
+  `--config 'http.proxy=""'`. Do not edit the user's git config.
+
+## Models on the P40 host (`$P40_DATA`, copied from the P5000 host, read-only there)
+
+| Path | Size | Notes |
+|---|---|---|
+| `models/qwen4-35b-a3b/trunk40-UD-Q6_K_XL.gguf` | 29.5 GB | as production |
+| `models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf` | 21.8 GB | PLE shard (Q6/Q8) |
+| `models/qwen4-35b-a3b/trunk40-UD-Q5_K_XL.gguf` + `…UD-Q5_K_XL-00002-of-00002.gguf` | 27.1 + 15.4 GB | Q5 trunk + its shard 2 |
+| `models/qwen4-35b-a3b/trunk40.gguf` + `…UD-Q4_K_XL-00002-of-00002.gguf` | 24.1 + 11.5 GB | Q4 trunk (upstream name `trunk40.gguf`) + its shard 2 |
+| `models/qwen4-35b-a3b/mtp-rt/`, `expert-profile-40x256.bin` | 0.9 GB | MTP runtime; upstream expert profile (binary `STRP` v1 layout, not a frequency table) |
+| `packs/qwen4-35b-a3b-ud-q{4,5,6}_k_xl/` | 0.6–0.8 GB each | tokenizer + pack metadata |
+
+The Q4/Q5 shard-2 files are smaller than Q6's, so their PLE table is probably in a different type: not inspected yet.
+
+## What exists for one card today
+
+- The fast engine (H2 / `--tp`, windows, MTP, serve) is **two-card only**. The single-card path is the v0 reference
+  `ref-forward --gpu <dev>` (experts streamed from host per token). P001: it runs Q6 on the P40 (2.4 GiB resident,
+  0.66–4 s per position; timings unverified).
+- The TP loader expects **Q6_K** routed experts (and Q8_0 from the RTX 6000 work). Q4_K and Q5_K expert kernels do
+  not exist yet.
+
+## VRAM budget (estimate, 2026-12-14)
+
+From `strata-wm inspect-model` on each trunk. Overheads other than KV are guesses until measured.
+
+| | Q4 (UD-Q4_K_XL) | Q5 (UD-Q5_K_XL) | Q6 (UD-Q6_K_XL) |
+|---|---|---|---|
+| Routed experts | 21.39 GB: Q4_K ×48, Q5_K ×48, Q6_K ×24 tensors | 24.14 GB: Q5_K ×64, Q6_K ×56 | 26.42 GB: Q6_K ×120 |
+| Rest of trunk (attention, GDN, HC, head, embd, router, shared) | 2.73 GB (head Q6_K, token_embd IQ4_NL) | 2.98 GB | 3.10 GB |
+| Over a ~19–20 GB expert budget | ~1.5–2 GB | ~4–5 GB | ~6.5–7 GB |
+| New expert kernels | Q4_K + Q5_K | Q5_K | none |
+| PLE shard (host RAM, 31 GiB host) | 11.5 GB | 15.4 GB | 21.8 GB |
+
+Budget: 25.77 GB card − non-expert weights − CUDA context (~0.3 GB) − KV at 96K (~1.6 GB: about 250 MiB per 16K
+tokens over both P5000s, docs/Q6_DEPLOYMENT.md) − MTP drafter (~1 GB) − workspace (~1 GB). **Even Q4 does not fit
+fully resident with MTP at 96K**, so every option needs a cold-expert tier in host RAM (or Q4 without MTP at first).
+The real cost is the routed *mass* that misses the card, not the bytes: measure it.
+
+## Next steps (proposed, in order)
+
+1. **P002 correctness of the v0 path on the P40:** same ids through `ref-forward --gpu` here and the P5000 `--tp`
+   engine (or wm-ref), KL with `bench/oracle/kl.py`. Pinned, repeated timing of v0 as the floor.
+2. **P003 routing mass:** `WM_DUMP_MOE_IDS` on real prompts (code / JSON / prose fixtures) on the P5000 or here; per
+   (layer, expert) frequency → routed mass covered by the resident set at budgets 18–21 GB for Q4/Q5/Q6
+   (`bench/kern/routes.py` as a start).
+3. **Design the single-card engine:** one-card H2 placement (all layers on one device, no exchanges), resident hot
+   experts + host cold tier (CPU SSE4.2 compute vs PCIe fetch of misses; PCIe 3.0 x16 here, not 2.0), KV for 96K,
+   PLE in host RAM (watch the 31 GiB limit with the Q6 shard).
+4. **Q4_K / Q5_K expert kernels** (DP4A, Pascal), bitwise checks against wm-ref, then the owner's precision tuning.
+5. **Production:** llama-ctl profile `strata-p40-96k` (unit `strata-p40-96k.service`, config
+   `$P40_INSTALL/serve/strata-p40-96k.json`, binary `$P40_INSTALL/bin/strata-wm`); add the console model-map line;
+   the unit resets clocks (`nvidia-smi -rac`) at start.
+
+## llama-ctl on the P40 host
+
+- Cut to the single profile `strata-p40-96k` on 2026-12-14 (owner). The unit and install do not exist yet; state is
+  `off`. The old profiles, their units and configs are archived (path in `local/HOST_PATHS.md`).
+- `llama-guard` and `llama-revive` now do nothing for an unknown state (they used to start the old default).
+- The console model map is empty; the user's console settings still list the old models (not edited).
+
+## Gotchas
+
+- Driver installs on this host must use the vendor-kit flags in `local/HOST_PATHS.md`; a plain `.run` install breaks
+  a GL-dependent service. Stop that service and set persistence off before unloading the modules.
+- `/boot` is small (507 MB): kdump is off and the NVIDIA modules are omitted from the initramfs
+  (`/etc/dracut.conf.d/zz-omit-nvidia.conf`). An initramfs rebuild now fits.
+- The host has 31 GiB RAM: the Q6 PLE shard alone is 21.8 GB. Watch page-cache pressure in every timed run.

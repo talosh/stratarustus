@@ -2,6 +2,8 @@
 
 How to pick up this work cold. Read `AGENTS.md` first.
 
+**Branch `p40` (single Tesla P40, 96K; parked 2026-12-14):** its own handover is [docs/p40/HANDOVER.md](docs/p40/HANDOVER.md).
+
 ## Git checkpoint
 
 The saved continuation through `0b3a2a4` is integrated into `main` in the workspace. The ignored
