@@ -15,6 +15,7 @@ Bitwise gates apply to the int8 default only. The method is in CORRECTNESS.md, s
 | unset (int8) | one int8 plane per 32-block, d = amax / 127 | production; bitwise unchanged on this branch |
 | `x2f` | two int8 planes, plane 2 at the **fixed** scale d1 / 256 (clamped); one integer chain I = 256·dot(w, q1) + dot(w, q2), one scale | PP-3; MTP drafter int8 (`WM_MTP_X2=1` opts in) |
 | `x2` | two planes, adaptive plane-2 scale (E091); chunked prefill on one-pass kernels (PP-7, `WM_X2_GEMM=two` = X2P-3's two GEMMs + window GR) | opt-in |
+| `x2f` + `WM_ACT_PREFILL=x2` (**split**) | adaptive x2 for prompt chunks, x2f for decode / verify (explicit phase guard; every plane read checks the quantiser's mode stamp) | PP-15, opt-in |
 | `x3` | three adaptive planes | window prefill only |
 | `f32` | f32 activations (E089) | diagnostic |
 | exact | `WM_ACT=f32 WM_KV=f32 WM_QSA_COMP=f32` | the reference for KL |
@@ -79,31 +80,44 @@ at 96K) plus 24 free-text prompts, greedy:
 | int8 | 20 | 23 | 40 | 8 | 8 | 99 / 140 | — |
 | x2f | 21 | 24 | 40 | 8 | 8 | 101 / 140 | 5 vs 3, p = 0.73 |
 | x2 | 22 | 23 | 40 | 8 | 8 | 101 / 140 | 5 vs 3, p = 0.73 |
+| split | 22 | 24 | 40 | 8 | 8 | 102 / 140 | 6 vs 3, p = 0.51 |
+| exact (to 32K) | 20 | 23 | 40 | 8 | — | 91 / 132 | 3 vs 3, p = 1.00 |
 
 No measurable task difference at this size (the suite cannot resolve a 2-item gap). Free text: x2 and x2f share
 148 tokens of greedy prefix on average, int8 and x2f 43: the two-plane modes are much closer to each other than
-to int8. *Exact arm (to 32K; f32 KV does not fit 96K): pending.*
+to int8. `bench/runs/pptask-split/score.txt`. Next-token NLL on the fixtures' own text agrees: every mode within 0.01 nats/token of exact, none significant (`bench/runs/pp15/nll.txt`, docs/ERROR_LOCALISATION.md).
 
-## Speed (PP-9, binary of commit 01daf05)
+## Speed (PP-11 DP2A dispatch + PP-15 split; binary prec11)
 
-Interleaved rotations int8 → x2f → x2 → x2 → x2f → int8, 400 new tokens, 4 runs per cell (spread <= 0.5%),
-`bench/runs/pp9/*/rows.tsv`:
+Interleaved rotations int8 -> x2f -> split -> split -> x2f -> int8, MTP and greedy, 400 new tokens; 8K / 32K two
+rotations, 96K and 112K (capacity 128K, the auto residency of the 128K profile) one. `bench/prec/ppspeed6.sh`,
+`bench/runs/ppspeed6/summary.md` (`bench/prec/speedsum.py`). A CPU reference job (nice 19) ran during part of the
+rotation; the arms interleave, so it loads them equally.
 
-| Context | Mode | Prefill t/s | MTP t/s (accepted / drafted) | Greedy t/s |
-|---|---|---|---|---|
-| 8K | int8 | 1258 | 134.4 (282 / 301) | 70.65 |
-| 8K | x2f | 1109 (88.1%) | 135.6 (290 / 296), 100.9% | 69.25 (98.0%) |
-| 8K | x2 | 1099 (87.4%) | 121.8 (281 / 307), 90.6% | 63.3 (89.6%) |
-| 32K | int8 | 1283 | 93.4 (184 / 258) | 70.0 |
-| 32K | x2f | 1131 (88.1%) | 88.8 (179 / 261), 95.1% | 68.6 (98.0%) |
-| 32K | x2 | 1124 (87.6%) | 87.7 (189 / 261), 93.9% | 62.8 (89.7%) |
-| 96K | int8 | 1209 (TTFT 81.3 s) | 88.2 (188 / 324) | 68.2 |
-| 96K | x2f | 1072 (88.7%, TTFT 91.6 s) | 89.4 (200 / 307), 101% | 66.7 (97.8%) |
-| 96K | x2 | 1067 (88.2%, TTFT 92.1 s) | 74.3 (157 / 309), 84% | 61.4 (90.0%) |
+| Context | Mode | Prefill t/s | MTP t/s (accepted / drafted) | Greedy t/s | Peak MiB (card 0 / 1) | greedy == MTP ids | runs |
+|---|---|---|---|---|---|---|---|
+| 8K | int8 | 1261.8 | 132.6 (1128 / 1204) | 69.95 | 15183 / 15173 | yes | 4 + 4 |
+| 8K | x2f | 1131.0 (89.6%) | 132.4 (99.9%) (1160 / 1184) | 68.60 (98.1%) | 15209 / 15199 | yes | 4 + 4 |
+| 8K | split | 1107.0 (87.7%) | 124.8 (94.1%) (1124 / 1228) | 68.70 (98.2%) | 15213 / 15201 | yes | 4 + 4 |
+| 32K | int8 | 1284.2 | 91.8 (736 / 1032) | 69.30 | 15463 / 15449 | yes | 4 + 4 |
+| 32K | x2f | 1152.4 (89.7%) | 87.4 (95.3%) (716 / 1044) | 67.95 (98.1%) | 15487 / 15475 | yes | 4 + 4 |
+| 32K | split | 1126.2 (87.7%) | 86.8 (94.6%) (704 / 1036) | 68.00 (98.1%) | 15491 / 15477 | yes | 4 + 4 |
+| 96K | int8 | 1206.7 | 86.6 (376 / 648) | 67.80 | 15815 / 15823 | yes | 2 + 2 |
+| 96K | x2f | 1088.2 (90.2%) | 88.4 (102.1%) (400 / 614) | 66.45 (98.0%) | 15817 / 15823 | yes | 2 + 2 |
+| 96K | split | 1063.1 (88.1%) | 77.0 (89.0%) (318 / 618) | 66.35 (97.9%) | 15815 / 15821 | yes | 2 + 2 |
+| 112K | int8 | 1191.0 | 99.7 (454 / 638) | 67.70 | 16095 / 16103 | yes | 2 + 2 |
+| 112K | x2f | 1074.9 (90.3%) | 98.0 (98.3%) (464 / 650) | 66.35 (98.0%) | 16097 / 16103 | yes | 2 + 2 |
+| 112K | split | 1052.2 (88.4%) | 98.2 (98.5%) (462 / 642) | 66.25 (97.9%) | 16097 / 16103 | yes | 2 + 2 |
 
-96K: KV resident in every mode, 2 runs per cell (`bench/runs/pp9-96k`). Greedy and MTP give identical ids in every mode. MTP speed differs between modes partly
-through acceptance (different outputs). Before this campaign, x2 prompts cost 2.34x int8 (X2P-3); they now cost 1.14x
-(PP-7). The decode gains came from PP-8 (no GR prepasses at T = 1) and the window-path gr_a staging (PP-5).
+* x2f prefill 89.6-90.3% of int8 (PP-9: 88.1-88.7%; the gain is PP-11's DP2A GEMM). split costs a further 2 points
+  (87.7-88.4%).
+* Greedy decode: split = x2f (97.9-98.2% of int8): decode runs x2f's path. MTP decode depends on acceptance on the
+  generated text, which differs between modes; split's 8K and 96K MTP cells have lower acceptance (91% vs 98%, 51%
+  vs 65%) on 2-4 runs. *Unresolved*: needs more prompts before a claim either way.
+* KV resident in every cell; peaks within 30 MiB of int8; greedy and MTP ids equal in every run; needles pass.
+
+PP-9 (commit 01daf05, before DP2A): x2f 88.1-88.7% prefill, 98% greedy, 95-101% MTP; x2 87.4-88.2% prefill, 90%
+greedy (`bench/runs/pp9`, `pp9-96k`).
 
 ## Memory
 
@@ -112,20 +126,17 @@ per-row scratch: x2f +12.5 KiB per row and card (Qx plane 2 + GatedResidual plan
 plane-2 scales); every mode keeps 2048-row chunks at 32K. Activation planes are owned by `QxReg` (Rust) and leave
 the registry when their buffer is freed (PP-4).
 
-## Pareto frontier (8K / 32K / 96K)
+## Pareto frontier (8K / 32K / 96K / 112K)
 
-| Mode | Flips 8K | Pooled KL | Prefill | Greedy | MTP |
-|---|---|---|---|---|---|
-| int8 (production) | 93878 | 1.43e-2 | 100% | 100% | 100% |
-| **x2f** | 984 | 6.45e-3 | 88-89% | 98% | 95-101% |
-| x2 | 936 | 4.45e-3 | 87-88% | 90% | 84-94% |
-| f32 activations (window prefill) | 816 | 4.10e-3 | — (window path) | — | — |
+| Mode | KL vs exact, pooled (5 fixtures) | NLL vs exact (nats/token) | Tasks | Prefill | Greedy | MTP |
+|---|---|---|---|---|---|---|
+| int8 (production) | 1.43e-2 | +0.004 (CI spans 0) | 99 | 100% | 100% | 100% |
+| **x2f** | 6.36e-3 | -0.001 | 101 | 89.6-90.3% | 98% | 95-102% |
+| **split** (x2 prompt, x2f decode) | 4.83e-3 (**-24% vs x2f**, CI -34..-13%) | -0.005 | 102 | 87.7-88.4% | 98% | 89-99% (acceptance, unresolved) |
+| x2 | 4.45e-3 | -0.005 | 101 | 87.4-88.2% (PP-9) | 90% | 84-94% |
 
-x3 and f32 activations reach the KV-floor flip count but run the window prefill path, so they are not on the frontier.
-
-Where x2f's remaining cost sits (PP-10, nsys at 8K): the dense prompt GEMMs, at 1.46-1.65x int8 per shape, which is
-the two-plane DP4A issue bound (~1.67x); everything else is within 1%. Decode: matvecs +5% (second activation plane
-load), GatedResidual now equal (PP-8).
+KL: `bench/runs/pp15/summary.txt` (paired block bootstrap). x3 and f32 activations run the window prefill path and
+are not on the frontier.
 
 ## Rejected / not pursued (measured)
 
@@ -136,21 +147,35 @@ load), GatedResidual now equal (PP-8).
 * DP2A in matvecs (PP-1): bitwise x2f, no faster.
 * Interleaved int4 [q1 x8 | q2 x8] activations for the T = 1 matvec (PP-1 bench): 1.04-1.08x int8 vs 1.055-1.076x
   separate planes, about 1% of decode, at the cost of a third activation layout: not built.
+* K / V / QSA-key storage in f32 under x2f (PP-13): no reproducible change.
+* Q8 / BF16 donor rows for routed expert downs (PP-14, 14b, 14c): with routes forced, 5x the budget closes 5% of
+  the Q6-vs-Q8 gap; within budget nothing measurable.
+* Layer-22 refit towards BF16 (PP-16): the error sits at the attention-sink position and does not propagate.
+
+## Where the remaining error is (PP-12..17, docs/ERROR_LOCALISATION.md)
+
+* Free-running KL is ~94% route-flip cascade; with the reference's routes forced, Q6 is 1.34e-3 from Q8.
+* Per decision: int8 activations add as much error as the Q6 weights (+92%); x2f adds 0.0%. Activation precision is
+  done at x2f / split.
+* The weight error is spread across depth (residual error grows x1.0-1.24 per layer to layer 23, then flat) and
+  across tensors (routed downs: 5% of it at 5x budget). No small byte budget closes it.
+* None of it shows on NLL or tasks at the current sample size (~1.3K scored tokens, 140 items).
 
 ## Next highest-value work
 
-1. **KV precision** (quality): the f16 KV cache is now the dominant source of router flips (816 of x2f's 984 at 8K).
-2. **DP2A prompt GEMM** (speed): q16 = 256 q1 + q2 packed at staging, bitwise x2f, 6-8% faster GEMMs in PP-2's bench,
-   ~2% of prefill.
-3. x2 decode (adaptive plane-2 staging in the window GR and a fused adaptive T = 1 matvec), only if x2 is to be the
-   default quality mode.
+1. A larger held-out yardstick (10-20K scored tokens of NLL over many documents) before any further quality claim.
+2. Per-family weight attribution under route replay (dense families from the Q8 file, routed gate / up), if a
+   higher-precision weight variant is wanted; the per-layer curve says to expect a spread, not a hot spot.
+3. MTP acceptance under split at 8K / 96K on more prompts.
+
 
 ## Recommendations
 
-* **Fast**: int8 (production default), unchanged.
-* **Balanced: `WM_ACT=x2f`.** 95x fewer router flips than int8, KL vs exact 2.2x lower (pooled), at 88% of
-  prefill and 95-101% of MTP decode, +26 MiB per card. Meets the brief's speed targets.
-* **Quality: `WM_ACT=x2`.** About 5% fewer flips than x2f, at the same prefill and ~90% decode. The quality step from x2f
-  to x2 is small and inside fixture noise on KL; x2f is the better trade unless every flip counts.
-* **Beyond x2**: the f16 KV cache is the floor (f32 activations flip as often as x3). A KV-precision option is the
-  next quality lever, not more activation planes.
+* **Fast**: int8 (production default), unchanged and byte-compatible.
+* **Balanced: `WM_ACT=x2f`.** KL vs exact 2.2x lower than int8 (pooled), x2-class router behaviour, 90% of prefill,
+  98% greedy, 95-102% MTP, +26 MiB per card. Meets the brief's gates.
+* **Quality (96K): `WM_ACT=x2f WM_ACT_PREFILL=x2`.** 24% lower KL than x2f (significant), x2's quality at x2f's greedy
+  decode, 88% of prefill (gate >= 85%). MTP parity is not yet established (acceptance-dependent cells).
+* **128K fallback**: the same switches; 112K prompt at 128K capacity runs resident with MTP in all three modes
+  (peak 16.1 GB per card).
+* None of the modes differs measurably from int8 on NLL or the task suite at the current sample size.

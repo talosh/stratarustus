@@ -305,6 +305,9 @@ impl<'a> TpEngine<'a> {
                 let erows: Vec<Range<usize>> = (0..n_exp).map(|ex| r(ex * ff_all + ff * c, ff)).collect();
                 let q6 = |name: &str, rs: Option<&[Range<usize>]>, cs: Option<&[Range<usize>]>| -> R<DeviceBuffer<u8>> {
                     let (bb, ty, k, rows) = tensor(files, &b(name))?;
+                    // PP-16: zero-byte refit blocks (WM_Q6_PATCH), routed down projections only
+                    let patched = if name == "ffn_down_exps.weight" { donor::q6_patched(l, bb) } else { None };
+                    let bb: &[u8] = patched.as_deref().unwrap_or(bb);
                     if ty != dequant::Q6_K {
                         return Err(format!("{name}: H2 expects Q6_K experts"));
                     }
@@ -971,7 +974,7 @@ impl<'a> TpEngine<'a> {
                 cu::moe_down_q6k_p(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
             }
             if route::calib_on() {
-                route::calib_add(self.layers.len(), ne, li, card, k, l.ff, &sc.act, &sc.ids, &sc.wts)?;
+                route::calib_add(self.layers.len(), ne, li, card, pos, k, l.ff, &sc.act, &sc.ids, &sc.wts)?;
             }
         } else {
             cu::moe_gate_up_q6k(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;

@@ -1,6 +1,6 @@
 #!/bin/bash
 # PP-Q: task-level quality per arm (bench/qual/tasks.py; items in $O, made by `tasks.py prep`). Arms run one at a time
-# under the GPU lock. usage: pptask.sh <arm>...   arms: prod int8 x2f x2 exact act32
+# under the GPU lock. usage: pptask.sh <arm>...   arms: prod int8 x2f x2 split exact act32
 set -u
 cd "$(dirname "$0")/../.."
 source /mnt/StorageMedia/agent/stratarustus-bench.env
@@ -13,6 +13,7 @@ for a in "$@"; do
     int8) set -- $P ;;
     x2f) set -- $P WM_ACT=x2f ;;
     x2) set -- $P WM_ACT=x2 ;;
+    split) set -- $P WM_ACT=x2f WM_ACT_PREFILL=x2 ;;
     act32) set -- $P WM_ACT=f32 ;;
     exact) set -- $P WM_ACT=f32 WM_KV=f32 WM_QSA_COMP=f32 ;;
   esac

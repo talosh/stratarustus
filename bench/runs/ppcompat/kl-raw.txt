@@ -1,0 +1,35 @@
+binary: 82f3d208b792962347c484b949866069be298dacf1470ffdc1f044c0902cbf45  target/prec11/release/strata-wm
+K: 256
+configs: int8c
+### src-2k (2048 tokens) [configs: int8c]
+-- ref exact vs prod
+reference src-2k/exact: 256 positions
+src-2k/prod: n=256 KL mean 2.181e-02 p50 9.957e-03 max 5.678e-01; top-1 92.19%  top-5 overlap 90.63%
+-- ref exact vs act32
+reference src-2k/exact: 256 positions
+src-2k/act32: n=256 KL mean 3.578e-03 p50 1.449e-03 max 3.476e-02; top-1 96.88%  top-5 overlap 95.94%
+-- ref act32 vs prod
+reference src-2k/act32: 256 positions
+src-2k/prod: n=256 KL mean 2.205e-02 p50 9.186e-03 max 5.786e-01; top-1 92.58%  top-5 overlap 90.94%
+-- ref exact vs x2
+reference src-2k/exact: 256 positions
+src-2k/x2: n=256 KL mean 5.821e-03 p50 1.934e-03 max 8.502e-02; top-1 96.09%  top-5 overlap 95.00%
+-- ref exact vs x3
+reference src-2k/exact: 256 positions
+src-2k/x3: n=256 KL mean 3.516e-03 p50 1.073e-03 max 3.808e-02; top-1 97.66%  top-5 overlap 96.64%
+### src-8k (8192 tokens) [configs: int8c]
+-- ref exact vs prod
+reference src-8k/exact: 256 positions
+src-8k/prod: n=256 KL mean 1.310e-02 p50 2.326e-04 max 3.927e-01; top-1 96.48%  top-5 overlap 90.78%
+-- ref exact vs act32
+reference src-8k/exact: 256 positions
+src-8k/act32: n=256 KL mean 3.306e-03 p50 7.774e-05 max 9.538e-02; top-1 98.83%  top-5 overlap 93.52%
+-- ref act32 vs prod
+reference src-8k/act32: 256 positions
+src-8k/prod: n=256 KL mean 1.185e-02 p50 1.754e-04 max 4.513e-01; top-1 97.66%  top-5 overlap 90.78%
+-- ref exact vs x2
+reference src-8k/exact: 256 positions
+src-8k/x2: n=256 KL mean 5.335e-03 p50 1.276e-04 max 1.659e-01; top-1 98.05%  top-5 overlap 93.36%
+-- ref exact vs x3
+reference src-8k/exact: 256 positions
+src-8k/x3: n=256 KL mean 2.937e-03 p50 5.939e-05 max 6.849e-02; top-1 98.83%  top-5 overlap 94.06%

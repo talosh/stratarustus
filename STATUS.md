@@ -53,12 +53,13 @@
 - **Remaining prompt cost:** the GatedResidual in 8-row window batches is 58% of it (X2P-3d). Next: two-plane GatedResidual chunk kernels (est. ~1.5x int8), then a fused two-plane dense GEMM (Q6F-B3).
 - **x2 on one weight family only does not help** (X2P-4, `WM_X2_ONLY`): the gain needs every family. Leave-one-out untested.
 
-## P5000 activation precision (2026-12-14, branch `p5k-prec`; EXPERIMENTS PP-0..PP-8; docs/P5000_ACTIVATION_PRECISION.md)
+## P5000 activation precision (2026-12-14, branch `p5k-prec`; EXPERIMENTS PP-0..PP-17; docs/P5000_ACTIVATION_PRECISION.md, docs/ERROR_LOCALISATION.md)
 
-- **Production unchanged** in content (int8; this branch's int8 default byte-equal to the production binary at 2K / 8K). **Production is off** since 2026-12-14T09:52Z (`llama-ctl use off`) for this campaign; the owner said on 2026-12-14 not to restore it after the PP-9 runs. Restore with `sudo -n llama-ctl use rc2-96k` only when the owner asks.
-- **x2f's quality gap is not a bug** (PP-3d): with the reference's experts forced (`WM_ROUTE_REPLAY`), every two-plane mode is 5e-8..2e-7 KL from exact; the KL that remains is router near-tie flips. Flips at 8K: int8 93878, x2f 984, x2 936, f32 activations 816 (the f16 KV floor). x2f is x2-class.
-- **Built and validated:** adaptive x2 chunk prefill on one-pass fused kernels incl. a chunk GatedResidual (PP-7); x2f SwiGLU on two chains (bitwise); two-plane GR at T = 1 without prepasses (PP-8, bitwise). Decode medians: int8 12.97, x2f 13.27 (97.7%), x2 14.55 ms/token.
-- **Next:** speed A/B int8 / x2f / x2 at 8K / 32K / 96K (PP-9, `bench/prec/ppspeed3.sh`), then 128K; task arms exact / x2; the Pareto table and recommendations in the precision doc. Quality beyond x2 needs KV precision, not activations.
+- **Production unchanged** in content (int8). This branch's int8 default is byte-equal to the production binary at 2K / 8K on the newest build (prec11, `bench/runs/ppcompat/`; window-test and rollback 60/60). **Production is off** since 2026-12-14T09:52Z (`llama-ctl use off`); the owner said not to restore it. Restore with `sudo -n llama-ctl use rc2-96k` only when the owner asks.
+- **Recommendations**: Fast int8 (default); Balanced `WM_ACT=x2f` (90% prefill, 98% greedy, 95-102% MTP, now with PP-11's bitwise DP2A prompt GEMM); Quality `WM_ACT=x2f WM_ACT_PREFILL=x2` (PP-15: KL -24% vs x2f, CI -34..-13%; 88% prefill; greedy = x2f; MTP parity unresolved: acceptance differs at 8K / 96K on 2-4 runs). Same switches at 128K (112K prompt resident with MTP, 16.1 GB peak per card).
+- **Where the error lives** (PP-12..17): free-running KL is ~94% route-flip cascade; with the reference's routes forced Q6 is 1.34e-3 from Q8, int8 activations add +92%, x2f +0.0%. The Q6 weight error is spread over depth and tensors (routed downs: 5% of it at 5x the budget; layer-22 sink fix: no effect). No mode differs measurably on NLL (+-0.01 nats/token) or tasks. Method for Q4: docs/ERROR_LOCALISATION.md.
+- **Rejected**: KV / QSA f32 (PP-13), routed-down donors within budget (PP-14), layer-22 refit (PP-16). Tools stay opt-in.
+- **Next**: a 10-20K-token held-out NLL set; per-family weight attribution under replay if a higher-precision weight variant is wanted; MTP acceptance under split on more prompts.
 
 ## Open owner items
 

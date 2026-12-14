@@ -1,0 +1,5 @@
+extra: WM_BINARY_TAG=int8
+binary: 82f3d208b792962347c484b949866069be298dacf1470ffdc1f044c0902cbf45  target/prec11/release/strata-wm
+index, clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], temperature.gpu
+0, 1733 MHz, 4513 MHz, 180.00 W, 69
+1, 1733 MHz, 4513 MHz, 180.00 W, 74

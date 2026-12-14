@@ -88,3 +88,36 @@ pub(super) fn load(l: usize, c: usize, ff: usize, dim: usize) -> R<Option<DonorD
     }
     Ok(Some(DonorDown { bank: DeviceBuffer::from_slice(&bank).map_err(e)?, map: DeviceBuffer::from_slice(&map).map_err(e)?, ty }))
 }
+
+/// PP-16 zero-byte refit: `WM_Q6_PATCH=<file>` ("Q6PATCH1" records from `strata-wm q6-refit`: u32 layer, u32 kind
+/// 0 = ffn_down_exps, u64 block byte offset, 210 bytes) replaces Q6_K blocks of the routed down projections at load,
+/// before sharding and padding: every path (decode, verify windows, chunked prefill) reads the patched weights.
+fn patches() -> Option<&'static BTreeMap<usize, Vec<(usize, [u8; 210])>>> {
+    static P: OnceLock<Option<BTreeMap<usize, Vec<(usize, [u8; 210])>>>> = OnceLock::new();
+    P.get_or_init(|| {
+        let f = std::env::var("WM_Q6_PATCH").ok()?;
+        let b = std::fs::read(&f).unwrap_or_else(|x| panic!("WM_Q6_PATCH {f}: {x}"));
+        assert!(b.len() >= 8 && &b[..8] == b"Q6PATCH1" && (b.len() - 8) % 226 == 0, "WM_Q6_PATCH {f}: not a Q6PATCH1 file");
+        let mut m: BTreeMap<usize, Vec<(usize, [u8; 210])>> = BTreeMap::new();
+        for r in b[8..].chunks_exact(226) {
+            let l = u32::from_le_bytes(r[0..4].try_into().unwrap()) as usize;
+            assert_eq!(u32::from_le_bytes(r[4..8].try_into().unwrap()), 0, "WM_Q6_PATCH: unknown tensor kind");
+            let off = u64::from_le_bytes(r[8..16].try_into().unwrap()) as usize;
+            m.entry(l).or_default().push((off, r[16..226].try_into().unwrap()));
+        }
+        eprintln!("Q6 patch: {} blocks over {} layers from {f}", m.values().map(|v| v.len()).sum::<usize>(), m.len());
+        Some(m)
+    })
+    .as_ref()
+}
+
+/// The patched bytes of `blk.<l>.ffn_down_exps.weight`, when the patch touches it.
+pub(super) fn q6_patched(l: usize, bb: &[u8]) -> Option<Vec<u8>> {
+    let v = patches()?.get(&l)?;
+    let mut out = bb.to_vec();
+    for (off, blk) in v {
+        assert!(off % 210 == 0 && off + 210 <= out.len(), "WM_Q6_PATCH: block offset {off} outside layer {l}'s down tensor");
+        out[*off..off + 210].copy_from_slice(blk);
+    }
+    Some(out)
+}

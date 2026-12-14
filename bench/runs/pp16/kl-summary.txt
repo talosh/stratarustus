@@ -1,0 +1,23 @@
+## vs none
+q8-top1      n=257 KL mean 4.951e-06 p50 5.307e-08 max 4.939e-04; top-1 100.00%  top-5 overlap 99.84%
+q8-rand1     n=257 KL mean 4.072e-03 p50 1.215e-03 max 6.497e-02; top-1 98.05%  top-5 overlap 95.49%
+bf-top1      n=257 KL mean 3.184e-06 p50 1.505e-08 max 5.051e-04; top-1 100.00%  top-5 overlap 99.84%
+bf-layer22   n=257 KL mean 5.827e-04 p50 6.442e-05 max 2.309e-02; top-1 99.61%  top-5 overlap 98.75%
+bf-rand1     n=257 KL mean 4.585e-03 p50 1.126e-03 max 7.606e-02; top-1 98.44%  top-5 overlap 95.64%
+refit-hot    n=257 KL mean 3.183e-06 p50 1.503e-08 max 5.050e-04; top-1 100.00%  top-5 overlap 99.84%
+refit-hot2x  n=257 KL mean 1.173e-06 p50 1.486e-08 max 2.735e-04; top-1 100.00%  top-5 overlap 99.92%
+refit-all    n=257 KL mean 3.183e-06 p50 1.506e-08 max 5.050e-04; top-1 100.00%  top-5 overlap 99.84%
+## vs RW
+q8-top1      n=257 KL mean 2.301e-02 p50 1.140e-02 max 3.821e-01; top-1 93.00%  top-5 overlap 90.74%
+q8-rand1     n=257 KL mean 2.313e-02 p50 1.085e-02 max 4.101e-01; top-1 93.00%  top-5 overlap 89.73%
+bf-top1      n=257 KL mean 2.301e-02 p50 1.140e-02 max 3.823e-01; top-1 93.00%  top-5 overlap 90.74%
+bf-layer22   n=257 KL mean 2.318e-02 p50 1.085e-02 max 4.025e-01; top-1 93.39%  top-5 overlap 90.51%
+bf-rand1     n=257 KL mean 2.262e-02 p50 1.036e-02 max 4.060e-01; top-1 93.39%  top-5 overlap 89.96%
+refit-hot    n=257 KL mean 2.301e-02 p50 1.140e-02 max 3.823e-01; top-1 93.00%  top-5 overlap 90.74%
+refit-hot2x  n=257 KL mean 2.300e-02 p50 1.140e-02 max 3.823e-01; top-1 93.00%  top-5 overlap 90.66%
+refit-all    n=257 KL mean 2.301e-02 p50 1.140e-02 max 3.823e-01; top-1 93.00%  top-5 overlap 90.74%
+## paired vs none, reference RW
+bf-layer22   pooled n=257: 2.299e-02 -> 2.318e-02 (+0.8%), 95% interval -0.6% .. +2.3%
+refit-hot    pooled n=257: 2.299e-02 -> 2.301e-02 (+0.1%), 95% interval +0.0% .. +0.2%
+refit-hot2x  pooled n=257: 2.299e-02 -> 2.300e-02 (+0.0%), 95% interval -0.0% .. +0.1%
+refit-all    pooled n=257: 2.299e-02 -> 2.301e-02 (+0.1%), 95% interval +0.0% .. +0.2%

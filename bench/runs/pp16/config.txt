@@ -1,0 +1,4 @@
+binary: 8fb04bc6b644aafbf9cf989362a39e5a2a27d7f130a5c5fe5aad148d664b2cf0  target/prec12/release/strata-wm
+refit-l22e140-all.patch: 5b38240c995dea51
+refit-l22e140-hot2x.patch: 42a56a993ea00320
+refit-l22e140-hot.patch: 72872c14ff160f25

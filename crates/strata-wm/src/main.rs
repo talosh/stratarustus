@@ -359,6 +359,149 @@ fn expert_delta(args: &[String]) -> Result<(), String> {
     out.flush().map_err(|e| e.to_string())
 }
 
+/// PP-16 (zero-byte Q6_K refit): `q6-refit <q6.gguf> <target.gguf> <out.patch> <layer> <expert> <calib files...>`.
+/// For every row of that expert's routed down projection, every Q6_K sub-block (16 weights, one int8 scale under the
+/// block's fixed f16 d) is re-chosen to minimise the calibration-weighted error against the target (BF16) values:
+/// sum_i M_i (x_i - d s q_i)^2 with M_i = E[w^2 a_i^2] (WM_CALIB_MOE sums, plus 1e-3 of the row's mean so no weight
+/// is free), searching all 255 non-zero scales with round-to-nearest levels and keeping the original encoding when it
+/// is better. Same bytes per block. out.patch: "Q6PATCH1", then records u32 layer, u32 kind (0 = ffn_down_exps),
+/// u64 block byte offset in the tensor, 210 bytes.
+fn q6_refit(args: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    if args.len() < 6 {
+        return Err("q6-refit <q6.gguf> <target.gguf> <out.patch> <layer> <expert> <calib files...>".into());
+    }
+    let (ga, gt) = (GgufFile::open(&args[0]).map_err(|e| e.to_string())?, GgufFile::open(&args[1]).map_err(|e| e.to_string())?);
+    let (l, ex): (usize, usize) = (args[3].parse().map_err(|_| "layer")?, args[4].parse().map_err(|_| "expert")?);
+    let name = format!("blk.{l}.ffn_down_exps.weight");
+    let (ta, tt) = (ga.tensor(&name).ok_or("q6: no tensor")?, gt.tensor(&name).ok_or("target: no tensor")?);
+    if ta.type_id != wm_cpu::dequant::Q6_K || ta.dims != tt.dims {
+        return Err(format!("{name}: types {} / {}, dims {:?} / {:?}", ta.type_name(), tt.type_name(), ta.dims, tt.dims));
+    }
+    let (ff, dim) = (ta.dims[0] as usize, ta.dims[1] as usize);
+    // calibration moments of this (layer, expert)
+    let mut m = vec![0f64; ff];
+    for f in &args[5..] {
+        let b = std::fs::read(f).map_err(|e| format!("{f}: {e}"))?;
+        let u = |i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()) as usize;
+        let (cl, cne, cff) = (u(0), u(1), u(2));
+        if cff != ff || l >= cl || ex >= cne {
+            return Err(format!("{f}: calibration shape {cl} x {cne} x {cff}"));
+        }
+        let o = 12 + 8 * ((l * cne + ex) * cff);
+        for i in 0..ff {
+            m[i] += f64::from_le_bytes(b[o + 8 * i..o + 8 * i + 8].try_into().unwrap());
+        }
+    }
+    let mean = m.iter().sum::<f64>() / ff as f64;
+    let lam: Vec<f64> = m.iter().map(|&v| v + 1e-3 * mean).collect();
+    let (ba, bt) = (ga.tensor_data(ta), gt.tensor_data(tt));
+    let (ra, rt) = (wm_cpu::dequant::row_bytes(ta.type_id, ff), wm_cpu::dequant::row_bytes(tt.type_id, ff));
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&args[2]).map_err(|e| e.to_string())?);
+    out.write_all(b"Q6PATCH1").map_err(|e| e.to_string())?;
+    let (mut e0, mut e1, mut u0, mut u1, mut changed) = (0f64, 0f64, 0f64, 0f64, 0usize);
+    let hot = (0..ff).max_by(|&a, &b| m[a].partial_cmp(&m[b]).unwrap()).unwrap();
+    let (mut h0, mut h1) = (0f64, 0f64);
+    let hot_only = std::env::var("Q6_REFIT_SCOPE").as_deref() == Ok("hot");
+    let neigh_max: Option<f64> = std::env::var("Q6_REFIT_NEIGH_MAX").ok().and_then(|v| v.parse().ok());
+    let mut x = vec![0f32; ff];
+    for r in 0..dim {
+        let row = ex * dim + r;
+        wm_cpu::dequant::dequant_row(tt.type_id, &bt[row * rt..(row + 1) * rt], &mut x);
+        for blk in 0..ff / 256 {
+            let off = row * ra + blk * 210;
+            let mut b: [u8; 210] = ba[off..off + 210].try_into().unwrap();
+            let d = wm_cpu::q8_0::f16_to_f32(u16::from_le_bytes([b[208], b[209]]));
+            let getq = |b: &[u8; 210], n: usize| -> i32 {
+                let (h, j, li) = (n / 128, (n % 128) / 32, n % 32);
+                let lo = (b[64 * h + 32 * (j & 1) + li] >> (4 * (j >> 1))) & 15;
+                let hi = (b[128 + 32 * h + li] >> (2 * j)) & 3;
+                (lo | (hi << 4)) as i32 - 32
+            };
+            let setq = |b: &mut [u8; 210], n: usize, q: i32| {
+                let v = (q + 32) as u8;
+                let (h, j, li) = (n / 128, (n % 128) / 32, n % 32);
+                let i = 64 * h + 32 * (j & 1) + li;
+                let sh = 4 * (j >> 1);
+                b[i] = (b[i] & !(15 << sh)) | ((v & 15) << sh);
+                let k = 128 + 32 * h + li;
+                b[k] = (b[k] & !(3 << (2 * j))) | (((v >> 4) & 3) << (2 * j));
+            };
+            let mut any = false;
+            for sb in 0..16 {
+                let n0 = 256 * blk + 16 * sb;
+                // `Q6_REFIT_SCOPE=hot` (surgical): only the sub-block holding the hottest channel
+                if hot_only && !(n0 <= hot && hot < n0 + 16) {
+                    continue;
+                }
+                let err = |s: i32, qs: &[i32]| -> (f64, f64) {
+                    let mut w = 0f64;
+                    let mut u = 0f64;
+                    for i in 0..16 {
+                        let dv = x[n0 + i] as f64 - d as f64 * s as f64 * qs[i] as f64;
+                        w += lam[n0 + i] * dv * dv;
+                        u += dv * dv;
+                    }
+                    (w, u)
+                };
+                let s0 = b[192 + sb] as i8 as i32;
+                let q0: Vec<i32> = (0..16).map(|i| getq(&b, 16 * sb + i)).collect();
+                let (w0, uu0) = err(s0, &q0);
+                // `Q6_REFIT_NEIGH_MAX=<f>`: candidates may not raise the unweighted error of the sub-block's other
+                // weights (all but the hottest channel) above f times the original's
+                let neigh = |s: i32, qs: &[i32]| -> f64 {
+                    (0..16).filter(|&i| n0 + i != hot).map(|i| (x[n0 + i] as f64 - d as f64 * s as f64 * qs[i] as f64).powi(2)).sum()
+                };
+                let cap = neigh_max.map(|f| f * neigh(s0, &q0));
+                let mut best = (w0, s0, q0.clone());
+                for s in -128..=127i32 {
+                    if s == 0 || d == 0.0 {
+                        continue;
+                    }
+                    let st = d as f64 * s as f64;
+                    let qs: Vec<i32> = (0..16).map(|i| ((x[n0 + i] as f64 / st).round() as i32).clamp(-32, 31)).collect();
+                    let (w, _) = err(s, &qs);
+                    if cap.is_some_and(|c| neigh(s, &qs) > c) {
+                        continue;
+                    }
+                    if w < best.0 {
+                        best = (w, s, qs);
+                    }
+                }
+                let (_, uu1) = err(best.1, &best.2);
+                e0 += w0;
+                e1 += best.0;
+                u0 += uu0;
+                u1 += uu1;
+                if n0 <= hot && hot < n0 + 16 {
+                    let i = hot - n0;
+                    h0 += (x[hot] as f64 - d as f64 * s0 as f64 * q0[i] as f64).powi(2);
+                    h1 += (x[hot] as f64 - d as f64 * best.1 as f64 * best.2[i] as f64).powi(2);
+                }
+                if best.1 != s0 || best.2 != q0 {
+                    any = true;
+                    b[192 + sb] = best.1 as i8 as u8;
+                    for i in 0..16 {
+                        setq(&mut b, 16 * sb + i, best.2[i]);
+                    }
+                }
+            }
+            if any {
+                changed += 1;
+                out.write_all(&(l as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+                out.write_all(&0u32.to_le_bytes()).map_err(|e| e.to_string())?;
+                out.write_all(&(off as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+                out.write_all(&b).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    let scope = format!("{}{}", if hot_only { "hot" } else { "all" }, neigh_max.map_or(String::new(), |f| format!(", neighbours <= {f}x")));
+    eprintln!("[scope {scope}] layer {l} expert {ex}: {changed} of {} blocks re-encoded; calibration-weighted error vs target (refit sub-blocks) {e0:.4e} -> {e1:.4e} ({:+.1}%); unweighted {u0:.4e} -> {u1:.4e} ({:+.1}%); hottest channel {hot} (M share {:.4}): column error {h0:.4e} -> {h1:.4e}",
+        dim * ff / 256, 100.0 * (e1 / e0 - 1.0), 100.0 * (u1 / u0 - 1.0), m[hot] / m.iter().sum::<f64>());
+    Ok(())
+}
+
 fn f16_to_f32(h: u16) -> f32 {
     let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
     let v = match e {
@@ -1180,6 +1323,7 @@ fn main() -> ExitCode {
         Some("inspect-model") => inspect(&args[1..]),
         Some("tensor-stats") => tensor_stats(&args[1..]),
         Some("expert-delta") => expert_delta(&args[1..]),
+        Some("q6-refit") => q6_refit(&args[1..]),
         Some("ref-forward") => ref_forward(&args[1..]),
         Some("window-test") => window_test(&args[1..]),
         Some("mtp-accept") => mtp_accept(&args[1..]),

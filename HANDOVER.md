@@ -152,12 +152,25 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
   untouched tagged weights at exit), `WM_PREC_STRICT=1` (abort on a one-plane trunk weight),
   `WM_ROUTE_REPLAY=<routing.txt>` (force a reference run's experts; eager decode only, e.g. `ref-forward` with taps;
   reports overridden choices), CPU emulation `WM_REF_QACT` + `WM_REF_QMODE=x2a|x2f|x2s`, `WM_REF_QSTAT=1`.
-- Drivers in `bench/prec/`: `ppreplay.sh` (flips + replay KL), `pp7.sh` (gates), `ppspeed3.sh` (int8 / x2f / x2
-  speed rotation), `ppprof.sh` (nsys decode kernel profile). KL tables: `upstream/.venv/bin/python
+- Drivers in `bench/prec/`: `ppreplay.sh` (flips + replay KL), `pp7.sh` (gates), `ppspeed3.sh` / `ppspeed6.sh` (int8 / x2f / x2 or
+  split speed rotations), `ppprof.sh` (nsys decode kernel profile). KL tables: `upstream/.venv/bin/python
   bench/qual/kl_table.py <dir> exact <configs> <fixtures...> --per-fixture`. Task quality: `bench/qual/tasks.py`
   (items outside Git in /mnt/StorageMedia/agent/pp-tasks).
 - L0: `WM_GPU_TESTS=1 cargo test --release -p wm-cuda --test x2f --test x2a` (one binary per mode: the mode is read
   once per process; without `WM_GPU_TESTS=1` they pass as skipped in 0 s).
+- Phase split: `WM_ACT=x2f WM_ACT_PREFILL=x2` (PP-15; a plane read in the wrong mode aborts the run). `WM_X2F_DP2=0`
+  reverts PP-11's DP2A prompt GEMM.
+- Route and weight tools (PP-12..17, docs/ERROR_LOCALISATION.md): `WM_ROUTE_DUMP=<file>` (binary route records),
+  `WM_ROUTE_REPLAY` now needs the routing v2 header written by `ref-forward` (fixture hash, full coverage);
+  `WM_DOWN_DONOR=<gguf>` + `WM_DOWN_DONOR_SET=<file>` (lines `L E`, `L *`, `*`: routed down rows from a Q8_0 / BF16
+  donor, decode path only); `WM_Q6_PATCH=<file>` (Q6_K block overrides from `strata-wm q6-refit`, applied at load);
+  `WM_CALIB_MOE=<file>` (per-expert-channel activation statistics), `WM_CALIB_TRACE=L:E:C`;
+  `strata-wm expert-delta <base> <donor> <out>`. Replay, dump, donor and calibration force eager decode.
+- References outside Git: `/mnt/StorageMedia/agent/pp-weights/{rw-q8-cpu,rb-bf16-cpu}/src-2k` (CPU Q8 / BF16,
+  logits + routing + taps); BF16 GGUF `/mnt/StorageMedia/agent/models/Qwen4-35B-A3B-bf16-gguf/trunk40-BF16.gguf`.
+- Analysis: `bench/prec/nll.py` (NLL, paired bootstrap), `tapcurve.py` (per-layer error), `speedsum.py`
+  (rotation table), `bench/qual/kl_paired.py`.
+- Chain GPU jobs on a `GPU_DONE` marker written right after the last GPU run, not on the driver's CPU analysis.
 - Single-fixture KL of two-plane modes is dominated by router near-tie flips: compare flip counts and pooled KL.
 - Build experiments into a fresh `--target-dir`: never rebuild a binary a queued run is using.
 

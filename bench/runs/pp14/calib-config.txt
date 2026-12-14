@@ -5,3 +5,5 @@ c28ee8a522628b29fbc0da14c82c0e333bf7a68cc3ddf765cbae3aa1e45979a1  json-24k-b.tok
 501984854d17055ccd4858c9dd4c959454f28de9ef49364fc81391b6c8dafb09  prose-24k-b.tokens
 calibration: 655360 decode MoE selections per card written to /mnt/StorageMedia/agent/pp-weights/calib/json-24k-2k.calib
 calibration: 655360 decode MoE selections per card written to /mnt/StorageMedia/agent/pp-weights/calib/json-24k-b.calib
+calibration: 655360 decode MoE selections per card written to /mnt/StorageMedia/agent/pp-weights/calib/prose-24k-2k.calib
+calibration: 655360 decode MoE selections per card written to /mnt/StorageMedia/agent/pp-weights/calib/prose-24k-b.calib

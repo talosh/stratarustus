@@ -247,9 +247,24 @@ fn calib() -> &'static Mutex<Option<Calib>> {
 
 /// One card's half of a decode MoE call: `act` [k][ff_half] (slot order), ids / wts [k]; channel offset card * ff_half.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn calib_add(layers: usize, ne: usize, layer: usize, card: usize, k: usize, ff_half: usize, act: &DeviceBuffer<f32>, ids: &DeviceBuffer<i32>, wts: &DeviceBuffer<f32>) -> R<()> {
+pub(super) fn calib_add(layers: usize, ne: usize, layer: usize, card: usize, pos: usize, k: usize, ff_half: usize, act: &DeviceBuffer<f32>, ids: &DeviceBuffer<i32>, wts: &DeviceBuffer<f32>) -> R<()> {
     cu::synchronize().map_err(e)?;
     let (a, iv, wv) = (act.to_vec().map_err(e)?, ids.to_vec().map_err(e)?, wts.to_vec().map_err(e)?);
+    // `WM_CALIB_TRACE=<layer>:<expert>:<full-ff channel>`: one stderr line per selection of that expert
+    static TR: OnceLock<Option<(usize, usize, usize)>> = OnceLock::new();
+    if let Some((tl, te, tc)) = *TR.get_or_init(|| {
+        let v: Vec<usize> = std::env::var("WM_CALIB_TRACE").ok()?.split(':').filter_map(|x| x.parse().ok()).collect();
+        (v.len() == 3).then(|| (v[0], v[1], v[2]))
+    }) {
+        if tl == layer && tc / ff_half == card {
+            for j in 0..k {
+                if iv[j] as usize == te {
+                    let v = a[j * ff_half + tc % ff_half];
+                    eprintln!("[trace] pos {pos} layer {layer} expert {te} slot {j} w {:.6} a {v:.4} wa {:.4}", wv[j], wv[j] * v);
+                }
+            }
+        }
+    }
     let mut g = calib().lock().unwrap();
     let c = g.get_or_insert_with(|| Calib { layers, ne, ff: 2 * ff_half, m2: vec![0.0; layers * ne * 2 * ff_half], sel: vec![0.0; layers * ne * 3] });
     for j in 0..k {

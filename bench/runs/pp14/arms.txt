@@ -1,0 +1,17 @@
+none:  | 0 layers with donor rows, 3 MiB 3 MiB 
+q8-layer22: WM_DOWN_DONOR=/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf WM_DOWN_DONOR_SET=/mnt/StorageMedia/agent/pp-weights/sets/layer22.set | 1 layers with donor rows, 3 MiB 3 MiB 
+q8-top256: WM_DOWN_DONOR=/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf WM_DOWN_DONOR_SET=/mnt/StorageMedia/agent/pp-weights/sets/top256.set | 21 layers with donor rows, 3 MiB 3 MiB 
+q8-rand256: WM_DOWN_DONOR=/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf WM_DOWN_DONOR_SET=/mnt/StorageMedia/agent/pp-weights/sets/rand256.set | 40 layers with donor rows, 3 MiB 3 MiB 
+q8-top80: WM_DOWN_DONOR=/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf WM_DOWN_DONOR_SET=/mnt/StorageMedia/agent/pp-weights/sets/top80.set | 15 layers with donor rows, 3 MiB 3 MiB 
+q8-rand80: WM_DOWN_DONOR=/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf WM_DOWN_DONOR_SET=/mnt/StorageMedia/agent/pp-weights/sets/rand80.set | 34 layers with donor rows, 3 MiB 3 MiB 
+q8-top160: WM_DOWN_DONOR=/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf WM_DOWN_DONOR_SET=/mnt/StorageMedia/agent/pp-weights/sets/top160.set | 19 layers with donor rows, 3 MiB 3 MiB 
+q8-rand160: WM_DOWN_DONOR=/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf WM_DOWN_DONOR_SET=/mnt/StorageMedia/agent/pp-weights/sets/rand160.set | 40 layers with donor rows, 3 MiB 3 MiB 
+q8-top320: WM_DOWN_DONOR=/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf WM_DOWN_DONOR_SET=/mnt/StorageMedia/agent/pp-weights/sets/top320.set | 21 layers with donor rows, 3 MiB 3 MiB 
+q8-rand320: WM_DOWN_DONOR=/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf WM_DOWN_DONOR_SET=/mnt/StorageMedia/agent/pp-weights/sets/rand320.set | 40 layers with donor rows, 3 MiB 3 MiB 
+q8-top1280: WM_DOWN_DONOR=/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf WM_DOWN_DONOR_SET=/mnt/StorageMedia/agent/pp-weights/sets/top1280.set | 37 layers with donor rows, 1275 MiB 1155 MiB 
+q8-rand1280: WM_DOWN_DONOR=/mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf WM_DOWN_DONOR_SET=/mnt/StorageMedia/agent/pp-weights/sets/rand1280.set | 40 layers with donor rows, 829 MiB 811 MiB 
+q8-top1: donor trunk40-UD-Q8_K_XL.gguf set 22 140 
+q8-rand1: donor trunk40-UD-Q8_K_XL.gguf set 8 105 
+bf-top1: donor trunk40-BF16.gguf set 22 140 
+bf-layer22: donor trunk40-BF16.gguf set 22 * 
+bf-rand1: donor trunk40-BF16.gguf set 8 105 
