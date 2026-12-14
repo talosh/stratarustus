@@ -421,6 +421,9 @@ dependencies = [
 [[package]]
 name = "wm-cpu"
 version = "0.1.0"
+dependencies = [
+ "wm-core",
+]
 
 [[package]]
 name = "wm-cuda"

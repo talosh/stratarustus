@@ -1,16 +1,29 @@
-//! Scalar row dequantisation for the types the Qwen4 GGUFs use (F32, F16, BF16, Q8_0, Q6_K). These are the reference
+//! Scalar row dequantisation for the types the Qwen4 GGUFs use: F32, F16, BF16, Q8_0, Q6_K, and for the Q4 / Q5 files
+//! (branch p40) Q4_K, Q5_K and the 32-weight types of their host-side tables (token_embd, PLE). These are the reference
 //! decoders: plain, unvectorised, written from ggml's definitions. M4 SIMD kernels and GPU kernels test against them.
+//! `tests/ggml_fixtures.rs` holds the Q4 / Q5 decoders to ggml's own output, bit for bit.
+use crate::q45_k::{self, Q4K_BLOCK, Q5K_BLOCK};
 use crate::q8_0::f16_to_f32;
 
 /// ggml type ids (ggml.h).
 pub const F32: u32 = 0;
 pub const F16: u32 = 1;
+pub const Q4_0: u32 = 2;
+pub const Q4_1: u32 = 3;
+pub const Q5_0: u32 = 6;
+pub const Q5_1: u32 = 7;
 pub const Q8_0: u32 = 8;
+pub const Q4_K: u32 = 12;
+pub const Q5_K: u32 = 13;
 pub const Q6_K: u32 = 14;
+pub const IQ4_NL: u32 = 20;
 pub const BF16: u32 = 30;
 
 /// Q6_K: blocks of 256 = ql[128] (low 4 bits) + qh[64] (high 2 bits) + scales[16] (i8, one per 16) + d (f16).
 pub const Q6K_BLOCK: usize = 210;
+
+/// The 16 levels of IQ4_NL (ggml `kvalues_iq4nl`).
+const IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 /// (weights per block, bytes per block) for a supported type.
 pub fn block_shape(ty: u32) -> Option<(usize, usize)> {
@@ -18,6 +31,12 @@ pub fn block_shape(ty: u32) -> Option<(usize, usize)> {
         F32 => (1, 4),
         F16 | BF16 => (1, 2),
         Q8_0 => (32, 34),
+        Q4_0 | IQ4_NL => (32, 18),
+        Q4_1 => (32, 20),
+        Q5_0 => (32, 22),
+        Q5_1 => (32, 24),
+        Q4_K => (256, Q4K_BLOCK),
+        Q5_K => (256, Q5K_BLOCK),
         Q6_K => (256, Q6K_BLOCK),
         _ => return None,
     })
@@ -53,6 +72,26 @@ fn dequant_q6_k_block(b: &[u8], y: &mut [f32]) {
     }
 }
 
+/// One 32-weight block of Q4_0, Q4_1, Q5_0, Q5_1 or IQ4_NL: d (f16), [min (f16)], [bit 4 of each code, u32], 16 bytes of
+/// nibbles (low: weights 0..16, high: 16..32).
+fn dequant_small_block(ty: u32, b: &[u8], y: &mut [f32]) {
+    let half = |i: usize| f16_to_f32(u16::from_le_bytes([b[i], b[i + 1]]));
+    let d = half(0);
+    let (min, at) = if matches!(ty, Q4_1 | Q5_1) { (Some(half(2)), 4) } else { (None, 2) };
+    let five = matches!(ty, Q5_0 | Q5_1);
+    let (qh, qs) = if five { (u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]), &b[at + 4..]) } else { (0, &b[at..]) };
+    for (n, y) in y.iter_mut().enumerate() {
+        let q = (qs[n % 16] >> (4 * (n / 16))) & 15;
+        let q5 = (q as u32 | (((qh >> n) & 1) << 4)) as i32;
+        *y = match (ty, min) {
+            (_, Some(m)) => q5 as f32 * d + m,
+            (IQ4_NL, _) => d * IQ4NL[q as usize] as f32,
+            (Q4_0, _) => (q5 - 8) as f32 * d,
+            _ => (q5 - 16) as f32 * d,
+        };
+    }
+}
+
 /// Dequantise one row (`out.len()` weights) from its bytes.
 pub fn dequant_row(ty: u32, b: &[u8], out: &mut [f32]) {
     let k = out.len();
@@ -84,6 +123,17 @@ pub fn dequant_row(ty: u32, b: &[u8], out: &mut [f32]) {
         Q6_K => {
             for (blk, y) in b.chunks_exact(Q6K_BLOCK).zip(out.chunks_exact_mut(256)) {
                 dequant_q6_k_block(blk, y);
+            }
+        }
+        Q4_K | Q5_K => {
+            let five = ty == Q5_K;
+            for (blk, y) in b.chunks_exact(if five { Q5K_BLOCK } else { Q4K_BLOCK }).zip(out.chunks_exact_mut(256)) {
+                q45_k::dequant_block(blk, five, y);
+            }
+        }
+        Q4_0 | Q4_1 | Q5_0 | Q5_1 | IQ4_NL => {
+            for (blk, y) in b.chunks_exact(block_shape(ty).unwrap().1).zip(out.chunks_exact_mut(32)) {
+                dequant_small_block(ty, blk, y);
             }
         }
         _ => panic!("unsupported ggml type {ty}"),
