@@ -1,0 +1,5 @@
+src-2k int8 == prod: byte-identical
+src-2k x2f7 != x2f
+src-8k int8 == prod: byte-identical
+src-8k x2f7 != x2f
+src-2k MODE1 == MODE0: byte-identical

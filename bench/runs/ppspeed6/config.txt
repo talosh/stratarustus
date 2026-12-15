@@ -1,0 +1,2 @@
+binary: 82f3d208b792962347c484b949866069be298dacf1470ffdc1f044c0902cbf45  target/prec11/release/strata-wm
+commit: 52b1a1adafb8563a3bfd9ad451b89b4b3502ae5d + uncommitted

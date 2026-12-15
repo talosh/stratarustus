@@ -1,0 +1,19 @@
+binary: 31a8112e25480bb7df44806e58c865f504013956fb57e9d56f0fb32332020e29  target/prec8/release/strata-wm
+K: 256
+configs: exact13 a32_f16_q16 a32_f16_q32 a32_k16_q16 a32_k16_q32 a32_v16_q16 a32_v16_q32 a32_f32_q16 a32_f32_q32 x2f_f16_q16 x2f_f16_q32 x2f_k16_q16 x2f_k16_q32 x2f_v16_q16 x2f_v16_q32 x2f_f32_q16 x2f_f32_q32
+### src-8k (8192 tokens) [configs: exact13 a32_f16_q16 a32_f16_q32 a32_k16_q16 a32_k16_q32 a32_v16_q16 a32_v16_q32 a32_f32_q16 a32_f32_q32 x2f_f16_q16 x2f_f16_q32 x2f_k16_q16 x2f_k16_q32 x2f_v16_q16 x2f_v16_q32 x2f_f32_q16 x2f_f32_q32]
+-- ref exact vs prod
+reference src-8k/exact: 256 positions
+src-8k/prod: n=256 KL mean 1.310e-02 p50 2.326e-04 max 3.927e-01; top-1 96.48%  top-5 overlap 90.78%
+-- ref exact vs act32
+reference src-8k/exact: 256 positions
+src-8k/act32: n=256 KL mean 3.306e-03 p50 7.774e-05 max 9.538e-02; top-1 98.83%  top-5 overlap 93.52%
+-- ref act32 vs prod
+reference src-8k/act32: 256 positions
+src-8k/prod: n=256 KL mean 1.185e-02 p50 1.754e-04 max 4.513e-01; top-1 97.66%  top-5 overlap 90.78%
+-- ref exact vs x2
+reference src-8k/exact: 256 positions
+src-8k/x2: n=256 KL mean 5.335e-03 p50 1.276e-04 max 1.659e-01; top-1 98.05%  top-5 overlap 93.36%
+-- ref exact vs x3
+reference src-8k/exact: 256 positions
+src-8k/x3: n=256 KL mean 2.937e-03 p50 5.939e-05 max 6.849e-02; top-1 98.83%  top-5 overlap 94.06%

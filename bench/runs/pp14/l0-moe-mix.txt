@@ -1,0 +1,8 @@
+
+running 1 test
+donor type 8: rel L2 vs linear split 9.36e-8
+donor type 30: rel L2 vs linear split 9.43e-8
+test moe_down_mix_matches_linear_split ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s
+

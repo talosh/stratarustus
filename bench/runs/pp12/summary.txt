@@ -1,0 +1,32 @@
+## teacher-forced src-2k (2048 tokens), KL vs exact over positions >= 1791
+exact-self == exact: byte-identical logits
+exact-alt  n=257 KL mean 7.706e-06 p50 9.946e-08 max 7.880e-04; top-1 100.00%  top-5 overlap 99.84%
+int8       n=257 KL mean 2.131e-02 p50 1.035e-02 max 3.061e-01; top-1 92.61%  top-5 overlap 90.74%
+int8-rp    n=257 KL mean 1.419e-03 p50 6.720e-04 max 2.910e-02; top-1 98.44%  top-5 overlap 96.73%
+x2f        n=257 KL mean 9.714e-03 p50 4.062e-03 max 1.208e-01; top-1 96.11%  top-5 overlap 93.93%
+x2f-rp     n=257 KL mean 5.223e-08 p50 2.378e-08 max 1.119e-06; top-1 100.00%  top-5 overlap 99.92%
+x2         n=257 KL mean 5.800e-03 p50 1.863e-03 max 8.502e-02; top-1 96.11%  top-5 overlap 94.94%
+x2-rp      n=257 KL mean 7.303e-08 p50 4.255e-08 max 1.113e-06; top-1 100.00%  top-5 overlap 99.92%
+257 common positions 1791..2047: 200 differ, first at position 1848 (rows before it byte-identical)
+## natural routes, teacher-forced (all positions; and the scored tail >= 1791)
+reference /mnt/StorageMedia/agent/pp-route/tf/exact.routes: 81920 decisions (0 repeated records), cards agree everywhere
+/mnt/StorageMedia/agent/pp-route/tf/int8.routes: 81920 decisions (2048 pos x 40 layers): set mismatch 25820 (31.519%), order-only 29511, replaced 29531, changed mass/mismatch 0.1061, margin89 median all 0.0282 vs mismatches 0.0138, first divergence pos 0, overlap 0.95494, top layers [(27, 1040), (30, 994), (29, 984), (31, 964), (24, 950)]
+/mnt/StorageMedia/agent/pp-route/tf/x2f.routes: 81920 decisions (2048 pos x 40 layers): set mismatch 13974 (17.058%), order-only 19808, replaced 15624, changed mass/mismatch 0.1044, margin89 median all 0.0282 vs mismatches 0.0113, first divergence pos 6, overlap 0.97616, top layers [(27, 718), (30, 688), (33, 670), (29, 670), (31, 659)]
+/mnt/StorageMedia/agent/pp-route/tf/x2.routes: 81920 decisions (2048 pos x 40 layers): set mismatch 9731 (11.879%), order-only 15790, replaced 10645, changed mass/mismatch 0.1021, margin89 median all 0.0282 vs mismatches 0.0099, first divergence pos 53, overlap 0.98376, top layers [(33, 523), (27, 521), (29, 515), (30, 505), (31, 496)]
+reference /mnt/StorageMedia/agent/pp-route/tf/exact.routes: 81920 decisions (0 repeated records), cards agree everywhere
+/mnt/StorageMedia/agent/pp-route/tf/int8.routes: 10280 decisions (257 pos x 40 layers): set mismatch 3356 (32.646%), order-only 3638, replaced 3999, changed mass/mismatch 0.1144, margin89 median all 0.0274 vs mismatches 0.0139, first divergence pos 1791, overlap 0.95137, top layers [(27, 138), (24, 132), (23, 125), (30, 125), (21, 123)]
+/mnt/StorageMedia/agent/pp-route/tf/x2f.routes: 10280 decisions (257 pos x 40 layers): set mismatch 2059 (20.029%), order-only 2565, replaced 2368, changed mass/mismatch 0.1104, margin89 median all 0.0274 vs mismatches 0.0125, first divergence pos 1791, overlap 0.97121, top layers [(30, 105), (31, 101), (27, 97), (24, 95), (28, 93)]
+/mnt/StorageMedia/agent/pp-route/tf/x2.routes: 10280 decisions (257 pos x 40 layers): set mismatch 1343 (13.064%), order-only 2086, replaced 1465, changed mass/mismatch 0.1043, margin89 median all 0.0274 vs mismatches 0.0103, first divergence pos 1791, overlap 0.98219, top layers [(33, 85), (30, 82), (27, 76), (31, 75), (29, 74)]
+## natural routes, src-8k score-tail (prefill rows 0..7934 by each mode's prefill path, then 256 decode rows)
+reference /mnt/StorageMedia/agent/pp-route/st8k/exact.routes: 327640 decisions (0 repeated records), cards agree everywhere
+/mnt/StorageMedia/agent/pp-route/st8k/int8.routes: 327640 decisions (8191 pos x 40 layers): set mismatch 116723 (35.625%), order-only 112394, replaced 152525, changed mass/mismatch 0.1231, margin89 median all 0.0265 vs mismatches 0.0141, first divergence pos 0, overlap 0.94181, top layers [(31, 4483), (32, 4472), (33, 4466), (27, 4448), (29, 4399)]
+/mnt/StorageMedia/agent/pp-route/st8k/x2f.routes: 327640 decisions (8191 pos x 40 layers): set mismatch 62566 (19.096%), order-only 75551, replaced 74802, changed mass/mismatch 0.1109, margin89 median all 0.0265 vs mismatches 0.0119, first divergence pos 51, overlap 0.97146, top layers [(34, 3216), (33, 3202), (32, 3193), (29, 3120), (31, 3088)]
+/mnt/StorageMedia/agent/pp-route/st8k/x2.routes: 327640 decisions (8191 pos x 40 layers): set mismatch 63633 (19.422%), order-only 74716, replaced 77065, changed mass/mismatch 0.1125, margin89 median all 0.0265 vs mismatches 0.0121, first divergence pos 53, overlap 0.97060, top layers [(34, 3266), (32, 3239), (33, 3193), (29, 3110), (30, 3083)]
+-- decode tail only
+reference /mnt/StorageMedia/agent/pp-route/st8k/exact.routes: 327640 decisions (0 repeated records), cards agree everywhere
+/mnt/StorageMedia/agent/pp-route/st8k/int8.routes: 10240 decisions (256 pos x 40 layers): set mismatch 4321 (42.197%), order-only 3115, replaced 6151, changed mass/mismatch 0.1325, margin89 median all 0.0248 vs mismatches 0.0155, first divergence pos 7935, overlap 0.92491, top layers [(29, 179), (32, 177), (30, 167), (37, 163), (34, 162)]
+/mnt/StorageMedia/agent/pp-route/st8k/x2f.routes: 10240 decisions (256 pos x 40 layers): set mismatch 2253 (22.002%), order-only 2225, replaced 2948, changed mass/mismatch 0.1215, margin89 median all 0.0248 vs mismatches 0.0135, first divergence pos 7935, overlap 0.96401, top layers [(32, 122), (37, 120), (36, 120), (30, 118), (34, 116)]
+/mnt/StorageMedia/agent/pp-route/st8k/x2.routes: 10240 decisions (256 pos x 40 layers): set mismatch 2380 (23.242%), order-only 2276, replaced 3072, changed mass/mismatch 0.1190, margin89 median all 0.0248 vs mismatches 0.0134, first divergence pos 7935, overlap 0.96250, top layers [(34, 133), (30, 127), (36, 126), (29, 121), (33, 120)]
+int8   n=256 KL mean 1.310e-02 p50 2.326e-04 max 3.927e-01; top-1 96.48%  top-5 overlap 90.78%
+x2f    n=256 KL mean 4.323e-03 p50 1.087e-04 max 1.179e-01; top-1 98.83%  top-5 overlap 92.89%
+x2     n=256 KL mean 4.650e-03 p50 1.037e-04 max 9.016e-02; top-1 99.22%  top-5 overlap 93.36%

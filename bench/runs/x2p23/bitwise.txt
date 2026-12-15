@@ -1,0 +1,1 @@
+BITWISE default 8K: identical

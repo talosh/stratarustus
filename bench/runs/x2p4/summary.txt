@@ -1,0 +1,26 @@
+binary: 1c7fc3d02f88cb4d47a073ffeb8fd6537249275b631f6df014e0b45b103f12a8  target/x2f/release/strata-wm
+SANITY all-families == plain x2: identical
+### src-8k
+-- exact vs all
+src-8k/all: n=256 KL mean 4.316e-03 p50 7.802e-05 max 1.202e-01; top-1 98.83%  top-5 overlap 92.58%
+-- exact vs attn
+src-8k/attn: n=256 KL mean 1.468e-02 p50 2.944e-04 max 4.022e-01; top-1 97.27%  top-5 overlap 90.47%
+-- exact vs gdn
+src-8k/gdn: n=256 KL mean 1.811e-02 p50 2.920e-04 max 7.790e-01; top-1 97.27%  top-5 overlap 90.31%
+-- exact vs shexp
+src-8k/shexp: n=256 KL mean 1.549e-02 p50 3.045e-04 max 8.691e-01; top-1 96.88%  top-5 overlap 90.63%
+-- exact vs gr
+src-8k/gr: n=256 KL mean 1.844e-02 p50 1.935e-04 max 6.020e-01; top-1 96.09%  top-5 overlap 90.08%
+-- exact vs head
+src-8k/head: n=256 KL mean 1.294e-02 p50 2.111e-04 max 6.013e-01; top-1 96.48%  top-5 overlap 90.39%
+### src-32k
+-- exact vs attn
+src-32k/attn: n=256 KL mean 1.936e-02 p50 1.069e-02 max 3.599e-01; top-1 94.14%  top-5 overlap 91.33%
+-- exact vs gdn
+src-32k/gdn: n=256 KL mean 2.341e-02 p50 9.813e-03 max 7.766e-01; top-1 93.36%  top-5 overlap 91.80%
+-- exact vs shexp
+src-32k/shexp: n=256 KL mean 2.246e-02 p50 1.038e-02 max 1.114e+00; top-1 93.36%  top-5 overlap 90.55%
+-- exact vs gr
+src-32k/gr: n=256 KL mean 1.526e-02 p50 7.844e-03 max 2.993e-01; top-1 93.75%  top-5 overlap 91.95%
+-- exact vs head
+src-32k/head: n=256 KL mean 1.898e-02 p50 9.995e-03 max 4.333e-01; top-1 92.19%  top-5 overlap 92.89%

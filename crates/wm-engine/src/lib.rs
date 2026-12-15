@@ -13,7 +13,7 @@ use wm_cuda as cu;
 use wm_cuda::DeviceBuffer;
 
 mod tp;
-pub use tp::{ImgRows, STEPS, TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
+pub use tp::{calib_flush, replay_header, replay_stats, token_hash, ImgRows, ReplayStats, STEPS, TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
 /// T041: drafts per window: 5 where a window row is cheap (sm_70+), 3 on Pascal (T025, Q6F-D2).
 pub fn mtp_depth_default() -> usize {
     if wm_cuda::compute_capability() >= 70 { 5 } else { 3 }
@@ -229,6 +229,8 @@ impl DevMat {
 
 /// An activation vector quantised to int8 per 32-block (for the DP4A matvecs).
 struct Qx {
+    /// PP-4: the mode's extra buffers (owned; unregistered before `q` is freed)
+    _reg: Option<cu::QxReg>,
     q: DeviceBuffer<i8>,
     d: DeviceBuffer<f32>,
     n: usize,
@@ -236,8 +238,8 @@ struct Qx {
 impl Qx {
     fn new(cap: usize) -> R<Self> {
         let q = DeviceBuffer::new(cap).map_err(e)?;
-        cu::qx_register(&q).map_err(e)?;
-        Ok(Qx { q, d: DeviceBuffer::new(cap / 32).map_err(e)?, n: 0 })
+        let reg = cu::qx_register(&q).map_err(e)?;
+        Ok(Qx { _reg: reg, q, d: DeviceBuffer::new(cap / 32).map_err(e)?, n: 0 })
     }
     fn set(&mut self, x: &DeviceBuffer<f32>, n: usize) -> R<&Self> {
         cu::quantize_x_q8(x, &mut self.q, &mut self.d, n).map_err(e)?;

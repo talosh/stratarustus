@@ -1,4 +1,4 @@
-# STATUS — 2026-12-13 (q6-rc2 in production, with embeddings)
+# STATUS — 2026-12-14 (q6-rc2 install with the p5k-s2 binary in production)
 
 ## In production
 
@@ -48,6 +48,34 @@
 - **Vision (V1, branch `vision`, [docs/VISION.md](docs/VISION.md)).** Pictures through upstream's own path: the frontend and `strata-vision` (CUDA, mmproj-BF16) unchanged, `GENI` + M-RoPE + picture rows in the engine.
   - Text bitwise unchanged (475 protocol lines vs 0da87d9); acceptance 10/10; MTP on = off; 7/10 token-identical to upstream's engine on the same GENI lines, the rest same content.
   - ikuri's MCP `vision_frame` returns the webcam frame as a picture and chatus forwards tool pictures, so the model looks when it wants.
+
+## x2 activations for production (2026-12-13, branch `x2-prod`; EXPERIMENTS X2P-1..4)
+
+- **Production runs int8** (`WM_ACT` unset); x2 is an opt-in, not deployed.
+- **RC2 as built:** x2 prompts take 6.2x as long as int8 (window path), decode -5.8% (8K) / -8.2% (32K). 78% of the prompt gap is the window path, 22% the x2 arithmetic (X2P-1).
+- **Built on `x2-prod` (default int8 byte-identical to RC2 at 8K):** chunked prefill under x2 (X2P-3) and the shared / split draft head under x2 (X2P-2). x2 prompts 2.34x int8 at 8K and 32K; decode -2.6% (8K), +2.0% (32K, outputs differ). KL vs exact 4.3e-3 (8K) / 8.7e-3 (32K) vs int8 1.31e-2 / 2.22e-2.
+- **Remaining prompt cost:** the GatedResidual in 8-row window batches is 58% of it (X2P-3d). Next: two-plane GatedResidual chunk kernels (est. ~1.5x int8), then a fused two-plane dense GEMM (Q6F-B3).
+- **x2 on one weight family only does not help** (X2P-4, `WM_X2_ONLY`): the gain needs every family. Leave-one-out untested.
+
+## P5000 activation precision (2026-12-14, branch `p5k-prec`; EXPERIMENTS PP-0..PP-17; docs/P5000_ACTIVATION_PRECISION.md, docs/ERROR_LOCALISATION.md)
+
+- **Production runs the split-mode trial since 2026-12-14 22:48** (owner-directed, overnight): engine 7e7cbdc with `WM_ACT=x2f WM_ACT_PREFILL=x2` in all three rc2 profiles, profile rc2-96k. Installed without the deployment qualification; rollback and smoke results in docs/Q6_DEPLOYMENT.md.
+- **To do (in order)**: (1) review the trial: `serve/logs/engine.log` errors, VRAM, owner feedback; (2) with production off, `bench/prec/ppdeploy.sh` (int8 bytes vs production, x2f / split bytes vs prec11, window-test) for the installed binary; (3) PP-18 rerun `bench/prec/pp18.sh` + `pp18sum.py` (split vs x2f MTP acceptance, 20 prompts; interrupted after 15 int8 runs); (4) a 10-20K-token held-out NLL set; (5) Q4 weights with docs/ERROR_LOCALISATION.md; (6) rc2-112k / rc2-128k with split not yet started in production.
+- **Recommendations**: Fast int8 (default); Balanced `WM_ACT=x2f` (90% prefill, 98% greedy, 95-102% MTP, now with PP-11's bitwise DP2A prompt GEMM); Quality `WM_ACT=x2f WM_ACT_PREFILL=x2` (PP-15: KL -24% vs x2f, CI -34..-13%; 88% prefill; greedy = x2f; MTP parity unresolved: acceptance differs at 8K / 96K on 2-4 runs). Same switches at 128K (112K prompt resident with MTP, 16.1 GB peak per card).
+- **Where the error lives** (PP-12..17): free-running KL is ~94% route-flip cascade; with the reference's routes forced Q6 is 1.34e-3 from Q8, int8 activations add +92%, x2f +0.0%. The Q6 weight error is spread over depth and tensors (routed downs: 5% of it at 5x the budget; layer-22 sink fix: no effect). No mode differs measurably on NLL (+-0.01 nats/token) or tasks. Method for Q4: docs/ERROR_LOCALISATION.md.
+- **Rejected**: KV / QSA f32 (PP-13), routed-down donors within budget (PP-14), layer-22 refit (PP-16). Tools stay opt-in.
+- **Next**: a 10-20K-token held-out NLL set; per-family weight attribution under replay if a higher-precision weight variant is wanted; MTP acceptance under split on more prompts.
+
+## Prompt-speed switches (2026-12-15, branch `p5k-speed`; EXPERIMENTS PS-1 / 2 / 4 / 5 / 7)
+
+- **Next on the P5000: [docs/prompts/p5000-speed.md](docs/prompts/p5000-speed.md)**, step by step for any agent; one driver, `bench/prec/ps.sh build | kernels | engine | report`. Needs both cards for about 45 minutes (owner's OK).
+- New prompt kernels, all off by default and bitwise equal to today's in int8, x2f, x2 and split (L0 on an RTX 6000, sm_61 build): `WM_GR_UPC=8`, `WM_MMQ_DUAL=8`, `WM_MOE_DP2=1`; `WM_PS=1` = all three. Estimate for split: about +10% prompt speed, **unverified**: no speed was measured on a P5000, and the whole engine has not run with the switches yet (`ps.sh engine` does both).
+- Everything else, Pascal and RTX apart: [docs/SPEED_BACKLOG.md](docs/SPEED_BACKLOG.md).
+- **Loop check (PP-19 / PP-20):** the owner's thinking loop replayed after a coding-agent prompt. With exact arithmetic (CPU reference,
+  stock Q6) the model leaves it in the first sentences, but from about the tenth sentence on `</think>` falls below top-p 0.95's cut and
+  the loop cannot end (`bench/runs/pp19-loop-20261215`). Whether int8 or split tilts those first sentences is PP-20: step 5 of the
+  P5000 prompt (`ps.sh loops`); on the RTX box it needs an owner window. One-card control, int8: UNCLEAR (exit log-odds -0.135,
+  CI -0.217..-0.055; never leaving by sentence 10: 0.24% -> 0.35%), not production's path.
 
 ## Open owner items
 

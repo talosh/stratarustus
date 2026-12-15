@@ -1,0 +1,9 @@
+src-2k: 256 positions; exact 1.8810  prod 1.9019  x2f15 1.8789  split15 1.8692  x215 1.8756
+src-8k: 256 positions; exact 0.6903  prod 0.6949  x2f15 0.6968  split15 0.6938  x215 0.6938
+src-32k: 256 positions; exact 2.1671  prod 2.1463  x2f15 2.1501  split15 2.1518  x215 2.1494
+prose-24k: 256 positions; exact 1.7132  prod 1.7276  x2f15 1.7226  split15 1.7096  x215 1.7097
+json-24k: 256 positions; exact 0.0001  prod 0.0001  x2f15 0.0001  split15 0.0001  x215 0.0001
+pooled NLL prod - exact: +0.00381 nats/token (95% CI -0.00354 .. +0.01137); prod 1.29415 vs 1.29034
+pooled NLL x2f15 - exact: -0.00065 nats/token (95% CI -0.00753 .. +0.00546); x2f15 1.28969 vs 1.29034
+pooled NLL split15 - exact: -0.00546 nats/token (95% CI -0.01185 .. +0.00037); split15 1.28488 vs 1.29034
+pooled NLL x215 - exact: -0.00465 nats/token (95% CI -0.01075 .. +0.00112); x215 1.28569 vs 1.29034

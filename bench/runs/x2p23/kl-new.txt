@@ -1,0 +1,17 @@
+binary: 4f69aa6f0cdc0b130b51b53581473ef372cae600aa0d9877c43ac2cb8b3ff1ef  target/q6f/release/strata-wm
+K: 256
+configs: exact prod x2
+### src-8k (8192 tokens) [configs: exact prod x2]
+-- ref exact vs prod
+reference src-8k/exact: 256 positions
+src-8k/prod: n=256 KL mean 1.310e-02 p50 2.326e-04 max 3.927e-01; top-1 96.48%  top-5 overlap 90.78%
+-- ref exact vs x2
+reference src-8k/exact: 256 positions
+src-8k/x2: n=256 KL mean 4.316e-03 p50 7.802e-05 max 1.202e-01; top-1 98.83%  top-5 overlap 92.58%
+### src-32k (32768 tokens) [configs: exact prod x2]
+-- ref exact vs prod
+reference src-32k/exact: 256 positions
+src-32k/prod: n=256 KL mean 2.218e-02 p50 1.045e-02 max 6.438e-01; top-1 92.58%  top-5 overlap 91.09%
+-- ref exact vs x2
+reference src-32k/exact: 256 positions
+src-32k/x2: n=256 KL mean 8.692e-03 p50 2.971e-03 max 5.323e-01; top-1 96.09%  top-5 overlap 94.92%

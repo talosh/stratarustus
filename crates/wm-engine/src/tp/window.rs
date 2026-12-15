@@ -437,6 +437,7 @@ impl<'a> TpEngine<'a> {
 
     fn window_body(&self, st: &mut TpState, t: usize, head: bool) -> R<()> {
         let k = self.reference.n_used();
+        let pos0 = st.pos;
         let ne = self.reference.n_expert();
         for (li, pair) in self.layers.iter().enumerate() {
             let w = st.win.as_mut().unwrap();
@@ -494,7 +495,7 @@ impl<'a> TpEngine<'a> {
                 }
                 Engine::gr_t(&l.ffn_hc, sc, t)?;
                 let slot = if put { w.ar.next_slot(c, t * D) } else { std::ptr::null_mut() };
-                self.moe_rows(l, &mut w.sc[c], t, k, ne, slot)?;
+                self.moe_rows(l, &mut w.sc[c], t, k, ne, slot, li, c, pos0)?;
             }
             {
                 let (a, b) = w.sc.split_at_mut(1);
@@ -587,8 +588,15 @@ impl<'a> TpEngine<'a> {
     }
 
     /// Routed + shared experts over t rows (row by row for now; grouping across rows is the next step).
-    fn moe_rows(&self, l: &TpLayer, sc: &mut Scratch, t: usize, k: usize, ne: usize, put: *mut f32) -> R<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn moe_rows(&self, l: &TpLayer, sc: &mut Scratch, t: usize, k: usize, ne: usize, put: *mut f32, li: usize, card: usize, pos0: usize) -> R<()> {
         let rr = l.router.rows();
+        if super::route::replay().is_some() {
+            return Err("WM_ROUTE_REPLAY covers single-token decode only (verify windows would run unforced)".into());
+        }
+        if super::donor::on() {
+            return Err("WM_DOWN_DONOR covers single-token decode only (verify windows would use the Q6_K down rows)".into());
+        }
         if rr != ne + 1 || !l.padded {
             return Err("verify windows need the merged router and padded experts (defaults)".into());
         }
@@ -663,6 +671,9 @@ impl<'a> TpEngine<'a> {
             for j in 0..t {
                 cu::gated_add_at(&mut sc.y.slice_mut(j * D, D), &sc.o.slice(j * D, D), &sc.logits_r.slice(j * rr, rr), ne, D).map_err(e)?;
             }
+        }
+        if super::route::dump_on() {
+            super::route::observe(li, card, pos0, t, &sc.logits_r, rr, ne, &sc.ids, &sc.wts)?;
         }
         Ok(())
     }
