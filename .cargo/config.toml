@@ -1,3 +1,5 @@
-# Westmere (X5680): SSE4.2, no AVX. Every binary must run on it (AGENTS.md); tools/check_isa.sh verifies with objdump.
+# The build detects the CPU it runs on (owner, 2026-12-15): SSE4.2 on the Westmere hosts, AVX2 / FMA on the P40 host.
+# A binary therefore runs only on its own kind of host. To build for a Westmere host elsewhere:
+# RUSTFLAGS="-C target-cpu=westmere", then tools/check_isa.sh (AGENTS.md rule 9).
 [build]
-rustflags = ["-C", "target-cpu=westmere"]
+rustflags = ["-C", "target-cpu=native"]

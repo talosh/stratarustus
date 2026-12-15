@@ -1,33 +1,33 @@
-# STATUS — branch `p40` — 2026-12-14: Q4 / Q5 streaming foundation built, not yet run on the P40
+# STATUS — branch `p40` — 2026-12-15: streamed experts run on the P40; Q6 is viable
 
-## Done
+## State
 
-- P40 host synced with the P5000 host: driver 580.178.04, CUDA 12.9.86, rustc 1.99.0. Engine (main 4eb5d29) builds for
-  sm_61; 0 AVX-class instructions.
-- Test pin tool `bench/p40/pin_check.sh` (3615/1366 MHz); smoke harness `bench/p40/smoke.sh`.
-- Q4, Q5 and Q6 trunks, shards and packs copied to the P40 host.
-- P001: the single-card v0 path runs Q6 on the P40 (timings unverified: run was off the pin).
-- llama-ctl on the P40 host cut to one planned profile, `strata-p40-96k` (not installed; state off).
-- **Q4 / Q5 experts streamed from RAM on one card** ([PLAN.md](PLAN.md), P004–P007), written off the P40 host: ggml-exact
-  decoders, `moe_qk` kernels for any Q4_K / Q5_K / Q6_K mix, tier planner and slot cache, RAM tier with a copy stream,
-  `--expert-*` flags, `strata-wm expert-plan`. Results are bit-identical whatever the budgets. **No speed measured.**
-  The published Q4 and Q5 trunks run and match wm-ref (P008, P009; both with the Q6 PLE shard). Their own PLE tables are
-  IQ4_NL (Q4) and Q5_1 (Q5): the host lookup already decodes any type through `dequant_row`, bit-exact to ggml (P004),
-  but neither has run yet.
-- VRAM budget estimate: even Q4 is ~1.5–2 GB over a fully resident 96K + MTP budget (HANDOVER.md).
+- **Correct on the P40** (P010, P011): the same bits as the RTX 6000 for Q4 and Q5; both run with their own PLE tables and
+  match wm-ref with f32 activations apart from routing ties.
+- **Speed, pinned, 18 GiB of experts in VRAM** (P012, median of 3, token-by-token engine, 2K context):
+  Q4 36.3, Q5 36.1, **Q6 34.0 t/s** decode. Prompt about 37–41 t/s (no prompt windows on this path yet).
+- **Misses are rare** (P003): 0.3–1.2% of expert uses at 18 GiB with a hot list from other prompts, 2–9 MiB per token.
+- Q6 decode: GPU busy 76%, 1,078 launches per token, uploads only 1.0 of 28 ms.
+- The build detects its CPU (owner): AVX2 on this host, SSE4.2 on the Westmere hosts (AGENTS.md rule 9).
+- Page-locked experts are taken in 16 MiB pieces; 256 MiB failed on this host's fragmented RAM (P010).
 
-## Next actions (P40 host)
+## Not there yet
 
-1. Pull, build, run the GPU tests and one streamed Q4 run: HANDOVER.md, "Streamed experts".
-2. P002 (pinned timing of v0 and of the streamed path) and P003 (routing mass on real prompts -> expert profile).
-3. Then PLAN.md, "Not in this foundation": overlap of hits and copies, fetch-ahead, int8 activations, the one-card H2 engine.
+2,048 tokens of context, no prompt windows, no graphs, no MTP, no serving on one card. llama-ctl profile `strata-p40-96k`
+is defined but not installed (state off).
+
+## Next actions
+
+1. One-card version of the fast engine (PLAN.md, "Not in this foundation", 5): int8 planar dense kernels, graphs, prompt
+   chunks, 96K KV, with the streamed experts. Graphs need a plan for misses: the routed ids are read back per layer.
+2. Measure the VRAM left for experts at 96K with Q6, with and without MTP, and host RAM with the Q6 PLE table.
+3. A hot list from longer, more varied text.
 
 ## Open owner decisions
 
-- **Starting quant (Q4 or Q5) and the precision-tuning plan**, recorded as an amendment in docs/BRIEF.md (rule 1: the
-  default never lowers quality; Q4/Q5 is below the brief's Q6/Q8/Ultra targets).
-- **MTP at 96K on 24 GB:** about 1 GB of VRAM that would otherwise hold experts.
+- **Starting quant:** proposal Q6 (P012), instead of Q4 / Q5. No quality amendment needed then.
+- **MTP at 96K on 24 GB:** about 1 GB of VRAM that would otherwise hold experts; cheap to give up now that misses are rare.
 
 ## Blockers
 
-None. The streaming path has only run on an RTX 6000 (through the driver's translation of the sm_61 code).
+None.

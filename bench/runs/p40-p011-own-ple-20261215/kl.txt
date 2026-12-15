@@ -1,0 +1,6 @@
+reference bench/runs/p40-p011-own-ple-20261215/raw/q4-ref: 48 positions
+bench/runs/p40-p011-own-ple-20261215/raw/q4-f32: n=48 KL mean 1.075e-03 p50 1.387e-04 max 1.421e-02; top-1 100.00%  top-5 overlap 98.75%
+bench/runs/p40-p011-own-ple-20261215/raw/q4-int8: n=48 KL mean 3.228e-02 p50 2.107e-02 max 2.433e-01; top-1 93.75%  top-5 overlap 91.25%
+reference bench/runs/p40-p011-own-ple-20261215/raw/q5-ref: 48 positions
+bench/runs/p40-p011-own-ple-20261215/raw/q5-f32: n=48 KL mean 3.780e-06 p50 1.156e-08 max 9.207e-05; top-1 100.00%  top-5 overlap 100.00%
+bench/runs/p40-p011-own-ple-20261215/raw/q5-int8: n=48 KL mean 2.980e-02 p50 2.210e-02 max 1.523e-01; top-1 95.83%  top-5 overlap 89.58%

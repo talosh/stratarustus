@@ -1,0 +1,11 @@
+env: 
+args: generate --tokens-file benchl4-json.ids --max-new 128 --timings-out bencht.json --gpus 0 --expert-vram 19 --expert-ram 2 trunk40-UD-Q5_K_XL.gguf Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf 
+engine: split [(0, 0)]; resident GPU 0 21.40 GiB; experts: 10240, 0 fixed and 8653 cache slots in 19.00 GiB VRAM; cold: 911 page-locked in 2.00 GiB RAM, 9329 from the file mapping
+  2.20 MiB x 32 layers: 0 fixed, 6922 cache slots for 8192 cold
+  2.46 MiB x 8 layers: 0 fixed, 1731 cache slots for 2048 cold; loaded in 5.3 s
+198,248044,2,1167,16451,19,12,18,20,33,6481,18,33,12,4505,27325,21,9802,6645,43,220,17,87,220497,220,18,15,24,15,1892,4361,450,27502,271,332,1851,64700,220,17,15,17,21,12,15,22,12,17,21,9306,2972,9020,64700,1510,485,450,1402,19159,63,9306,2972,1652,64700,1167,16451,19,12,18,20,33,6481,18,33,12,4505,27325,21,9802,6645,43,318,4595,1510,80,16451,19,12,18,20,65,7174,18,65,12,643,49869,21,4546,3109,75,31789,9306,2972,48213,64700,220,17,17044,220497,220,18,15,24,15,318,51901,1510,15,15,15,15,25,15,16,25,15,15,13,15
+experts: 265280 expert uses: 0.0% fixed, 97.1% cache hits, 2.9% misses = 9.2 per token, 20.6 MiB per token; 6955 misses read through the file mapping
+greedy decode wall: 5.999447 s for 128 tokens (includes argmax)
+prompt 701 tokens in 72.70 s (9.6 t/s, token by token); decode 128 tokens: median 39.54 ms/token (25.3 t/s), p90 71.93 ms
+wall 85.49 s, user 22.09 s, sys 20.78 s, max RSS 23062832 KiB, major faults 3567613
+telemetry: 170 samples, 78 under load, 0 off the pin or throttled; SM ['1366'] MHz, max 45 C, max 113 W, peak 22703 MiB, PCIe gen ['3']

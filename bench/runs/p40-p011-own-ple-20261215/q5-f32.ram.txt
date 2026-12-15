@@ -1,0 +1,6 @@
+MemAvailable:22797 Cached:20222 Unevictable:0 Mlocked:0 SwapFree:23622 
+MemAvailable:21227 Cached:21682 Unevictable:0 Mlocked:0 SwapFree:23622 
+MemAvailable:21219 Cached:21708 Unevictable:0 Mlocked:0 SwapFree:23622 
+MemAvailable:21233 Cached:21710 Unevictable:0 Mlocked:0 SwapFree:23622 
+MemAvailable:21236 Cached:21714 Unevictable:0 Mlocked:0 SwapFree:23622 
+MemAvailable:21468 Cached:21471 Unevictable:0 Mlocked:0 SwapFree:23622 

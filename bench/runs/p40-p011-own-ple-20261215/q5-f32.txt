@@ -1,0 +1,56 @@
+env: WM_ACT=f32 
+args: ref-forward benchq5-f32 --tokens-file benchtokens.ids --gpu 0 --expert-vram 19 --expert-ram 2 trunk40-UD-Q5_K_XL.gguf Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf 
+engine: split [(0, 0)]; resident GPU 0 21.40 GiB; experts: 10240, 0 fixed and 8653 cache slots in 19.00 GiB VRAM; cold: 911 page-locked in 2.00 GiB RAM, 9329 from the file mapping
+  2.20 MiB x 32 layers: 0 fixed, 6922 cache slots for 8192 cold
+  2.46 MiB x 8 layers: 0 fixed, 1731 cache slots for 2048 cold; loaded in 1.5 s
+pos    0 token       2 -> argmax     220  0.27 s
+pos    1 token    5606 -> argmax   77260  0.14 s
+pos    2 token    9522 -> argmax     271  0.11 s
+pos    3 token     318 -> argmax      16  0.17 s
+pos    4 token    7862 -> argmax       8  0.13 s
+pos    5 token   56538 -> argmax    3330  0.10 s
+pos    6 token    3330 -> argmax       8  0.07 s
+pos    7 token      11 -> argmax     364  0.07 s
+pos    8 token     220 -> argmax      17  0.11 s
+pos    9 token      17 -> argmax      15  0.15 s
+pos   10 token      15 -> argmax      17  0.12 s
+pos   11 token      17 -> argmax      21  0.06 s
+pos   12 token      21 -> argmax      12  0.06 s
+pos   13 token      12 -> argmax      15  0.18 s
+pos   14 token      16 -> argmax      15  0.12 s
+pos   15 token      17 -> argmax      12  0.11 s
+pos   16 token      12 -> argmax      15  0.06 s
+pos   17 token      15 -> argmax      23  0.09 s
+pos   18 token      24 -> argmax       8  0.05 s
+pos   19 token       8 -> argmax     271  0.09 s
+pos   20 token     271 -> argmax     760  0.06 s
+pos   21 token     760 -> argmax    6171  0.06 s
+pos   22 token    6171 -> argmax     314  0.07 s
+pos   23 token     579 -> argmax    1622  0.04 s
+pos   24 token    3889 -> argmax    1622  0.09 s
+pos   25 token    9522 -> argmax      11  0.05 s
+pos   26 token     369 -> argmax     279  0.08 s
+pos   27 token   52783 -> argmax    2652  0.06 s
+pos   28 token    3559 -> argmax      13  0.05 s
+pos   29 token    3299 -> argmax   14751  0.11 s
+pos   30 token     364 -> argmax    3299  0.05 s
+pos   31 token    3299 -> argmax      13  0.06 s
+pos   32 token      13 -> argmax    1049  0.05 s
+pos   33 token   10646 -> argmax     424  0.08 s
+pos   34 token     781 -> argmax    1910  0.06 s
+pos   35 token    1684 -> argmax     494  0.14 s
+pos   36 token      11 -> argmax     279  0.05 s
+pos   37 token     279 -> argmax    9522  0.04 s
+pos   38 token    2972 -> argmax    7862  0.04 s
+pos   39 token    7862 -> argmax     579  0.06 s
+pos   40 token    6676 -> argmax   14387  0.05 s
+pos   41 token   39254 -> argmax     332  0.03 s
+pos   42 token     332 -> argmax    3644  0.04 s
+pos   43 token    2445 -> argmax    1118  0.05 s
+pos   44 token    1118 -> argmax      13  0.04 s
+pos   45 token     321 -> argmax     279  0.06 s
+pos   46 token    2723 -> argmax      13  0.04 s
+pos   47 token     424 -> argmax      13  0.29 s
+experts: 15360 expert uses: 0.0% fixed, 76.5% cache hits, 23.5% misses = 75.1 per token, 169.2 MiB per token; 3287 misses read through the file mapping
+wall 6.90 s, user 4.55 s, sys 2.65 s, max RSS 14600772 KiB, major faults 45253
+telemetry: 14 samples, 11 under load, 0 off the pin or throttled; SM ['1366'] MHz, max 40 C, max 88 W, peak 22703 MiB, PCIe gen ['3']

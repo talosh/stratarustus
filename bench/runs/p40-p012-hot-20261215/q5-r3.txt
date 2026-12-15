@@ -1,0 +1,11 @@
+env: 
+args: generate --tokens-file benchl4-json.ids --max-new 256 --timings-out bencht.json --gpus 0 --expert-vram 18 --expert-ram 8.5 --expert-profile benchheldout-q5-l4-json.txt trunk40-UD-Q5_K_XL.gguf Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf 
+engine: split [(0, 0)]; resident GPU 0 20.39 GiB; experts: 10240, 6565 fixed and 1640 cache slots in 18.00 GiB VRAM; cold: 3675 page-locked in 8.09 GiB RAM, 0 from the file mapping
+  2.20 MiB x 32 layers: 5317 fixed, 1312 cache slots for 2875 cold
+  2.46 MiB x 8 layers: 1248 fixed, 328 cache slots for 800 cold; loaded in 43.3 s
+198,248044,2,1167,16451,19,12,18,20,33,6481,18,33,12,4505,27325,21,9802,6645,43,220,17,87,220497,220,18,15,24,15,1892,4361,450,27502,271,332,1851,64700,220,17,15,17,21,12,15,22,12,17,21,9306,2972,9020,64700,1510,485,450,1402,19159,63,9306,2972,1652,64700,1167,16451,19,12,18,20,33,6481,18,33,12,4505,27325,21,9802,6645,43,318,4595,1510,80,16451,19,12,18,20,65,7174,18,65,12,643,49869,21,4546,3109,75,31789,9306,2972,48213,64700,220,17,17044,220497,220,18,15,24,15,318,51901,1510,15,15,15,15,25,15,16,25,15,15,13,15,7561,1510,15,15,15,15,25,15,17,25,15,15,13,15,31789,271,550,10877,1021,271,91,50693,735,4997,735,198,91,502,91,20308,91,198,91,2972,31489,318,44,4100,383,31230,735,2972,16,15,17,13,22,9341,2600,332,735,198,91,2972,31489,318,44,4100,974,31230,735,2972,21,23,13,17,9341,2600,332,735,198,91,2972,28999,473,332,735,2972,16,16,22,13,22,9341,2600,332,735,198,91,2972,54869,18588,1354,332,735,2972,16,24,13,20,14944,33,332,735,198,91,2972,16156,663,332,735,2972,23,22,13,20,188460,735,198,91,2972,48401,2984,332,735,2972,18,13
+experts: 306240 expert uses: 94.0% fixed, 5.2% cache hits, 0.8% misses = 2.4 per token, 5.5 MiB per token; 0 misses read through the file mapping
+greedy decode wall: 6.529578 s for 256 tokens (includes argmax)
+prompt 701 tokens in 17.16 s (40.9 t/s, token by token); decode 256 tokens: median 27.21 ms/token (36.7 t/s), p90 29.53 ms
+wall 69.08 s, user 25.79 s, sys 43.55 s, max RSS 23356716 KiB, major faults 6399220
+telemetry: 138 samples, 49 under load, 0 off the pin or throttled; SM ['1366'] MHz, max 48 C, max 121 W, peak 21693 MiB, PCIe gen ['3']

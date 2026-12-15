@@ -12,8 +12,10 @@ use wm_core::gguf::GgufFile;
 use wm_cpu::dequant::row_bytes;
 use wm_cuda::{self as cu, DeviceBuffer, ExpertPart, PinnedHost};
 
-/// Page-locked memory is taken in pieces of at most this size.
-const CHUNK: usize = 256 << 20;
+/// Page-locked memory is taken in pieces of at most this size. The driver keeps one physically contiguous list of 8 bytes
+/// per page: 512 KiB for a 256 MiB piece, which a host with fragmented RAM cannot give (P010: "invalid argument" with
+/// 20 GiB available). 16 MiB needs 32 KiB.
+const CHUNK: usize = 16 << 20;
 /// Staging buffers, one expert each.
 const RING: usize = 16;
 const LOAD_THREADS: usize = 8;

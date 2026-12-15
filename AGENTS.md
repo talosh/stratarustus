@@ -45,9 +45,11 @@ These apply to any agent or person working here. Read this file first, then `STA
    - Log it in `EXPERIMENTS.md` before running: ID, hypothesis, test, result, decision.
    - Revert losing experiments, or keep them behind a flag.
    - Don't retry a rejected idea without new evidence, and cite that evidence.
-9. **No CPU instructions above SSE4.2 anywhere** in the runtime or its dependencies.
-   - Build with `-C target-cpu=westmere`.
-   - Audit the binaries for AVX instructions with `objdump`.
+9. **Nothing above SSE4.2 in a binary for a Westmere host** (the P5000 and RTX 6000 machines), dependencies included.
+   - The build detects its CPU (`target-cpu=native`, owner, 2026-12-15): build on the kind of host that runs the binary.
+   - Audit every Westmere binary for AVX instructions with `objdump` (`tools/check_isa.sh`).
+   - The P40 host (Haswell) may use AVX2 / FMA / F16C / BMI2. Hand-written AVX code sits behind
+     `cfg(target_feature)` with a path without it.
 
 ## Commits
 

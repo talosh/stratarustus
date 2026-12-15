@@ -260,7 +260,7 @@ fn doctor() -> Result<(), String> {
     for f in ["sse4_2", "ssse3", "popcnt", "avx", "avx2", "fma", "f16c"] {
         println!("  {f:7} {}", if has(f) { "yes" } else { "no" });
     }
-    println!("  built for: target-cpu=westmere (.cargo/config.toml)");
+    println!("  built for: {}", if cfg!(target_feature = "avx2") { "AVX2 (does not run on the Westmere hosts)" } else { "no AVX2" });
     if !has("sse4_2") {
         return Err("this binary needs SSE4.2".into());
     }

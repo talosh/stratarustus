@@ -1,0 +1,12 @@
+e6b124619d5735f6ec4e0182023ed01f  q4-big/logits.bin
+f243f03d502e010b324bdfe438295207  q4-big/taps.bin
+e6b124619d5735f6ec4e0182023ed01f  q4-s2/logits.bin
+f243f03d502e010b324bdfe438295207  q4-s2/taps.bin
+070e7ede410d171c5183dd3c059c3015  q4-big/routing.txt
+070e7ede410d171c5183dd3c059c3015  q4-s2/routing.txt
+69fbfe8627732d55cc069ed5f14ce063  q5-big/logits.bin
+8ac039de5791750bdacae761443e4346  q5-big/taps.bin
+69fbfe8627732d55cc069ed5f14ce063  q5-s2/logits.bin
+8ac039de5791750bdacae761443e4346  q5-s2/taps.bin
+9d80b6721a17539df251cae06b8e22b3  q5-big/routing.txt
+9d80b6721a17539df251cae06b8e22b3  q5-s2/routing.txt

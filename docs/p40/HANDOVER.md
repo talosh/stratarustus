@@ -6,9 +6,9 @@ Read AGENTS.md, then this file, then [STATUS.md](STATUS.md) (this folder). Desig
 
 - The fastest correct Qwen4-35B-A3B engine on **one Tesla P40 (24 GB) with 96K context**, served as one llama-ctl
   profile on the P40 host. Branch `p40`, separate from production on the 2x P5000 host (main, q6-rc2).
-- The owner expects to **start at Q5 or Q4** (Q6 does not fit 24 GB) and **then tune precision**. This lowers model
-  quality against the brief's Q6/Q8/Ultra targets, so it needs to be recorded as an owner amendment in docs/BRIEF.md
-  before a Q4/Q5 default ships (AGENTS.md rule 1). Open item in STATUS.md.
+- Starting quant: the owner expected Q5 or Q4, because Q6 does not fit 24 GB. With experts streamed from RAM, **Q6 decodes
+  within 7% of Q4** (P012), so Q6 is the proposed start; the owner decides. A Q4 / Q5 default would still need an owner
+  amendment in docs/BRIEF.md (AGENTS.md rule 1).
 
 ## Environment on the P40 host
 
@@ -27,8 +27,8 @@ Host paths, the SSH user for the P5000 host, and host-specific installation note
   export CARGO_HOME=$HOME/.cargo CUDA_HOME=/usr/local/cuda-12.9 WM_CUDA_ARCH=sm_61
   cargo build --release --offline --target-dir target/p40
   ```
-  Then audit for AVX: `tools/check_isa.sh` only takes extra paths after `target/release/strata-wm`, so either build
-  `target/release` too or pass `target/p40/release/strata-wm` with a release build present.
+  The build detects the CPU, so here it uses AVX2 / FMA; the binary does not run on the Westmere hosts. The AVX audit
+  (`tools/check_isa.sh`) applies to Westmere binaries only (AGENTS.md rule 9).
 - **Run.** `export LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64 CUDA_DEVICE_ORDER=PCI_BUS_ID`. Without it, `libcudart`
   resolves to an older CUDA 12.4 copy on this host's default library path.
 - **Cargo.** The system Rust install is root-owned and the user's global git config names an HTTP proxy that is
@@ -60,8 +60,8 @@ PLE table types (GGUF headers, 2026-12-14): IQ4_NL in the Q4 shard, Q5_1 in the 
 ## Streamed experts
 
 The engine wants a 40-layer trunk view, made once from shard 1 (byte-exact slices, no requantising; shard 2 is used as is):
-`python <upstream>/terminal/tools/qwen4_split_gguf.py --gguf <Q4 shard 1> --out trunk40.gguf`. The real Q4 and Q5 trunks
-passed P008 / P009 on an RTX 6000, with the Q6 PLE shard. Their own PLE shards (IQ4_NL, Q5_1) have not been run yet.
+`python <upstream>/terminal/tools/qwen4_split_gguf.py --gguf <Q4 shard 1> --out trunk40.gguf`. On the P40 the Q4
+and Q5 trunks give the RTX 6000's bits (P010) and run with their own PLE shards (P011).
 `tools/gguf_inventory.py` takes the output file first: `gguf_inventory.py out.json model.gguf`.
 
 ```sh
@@ -86,6 +86,11 @@ strata-wm ref-forward out2 ... --expert-profile hot.txt --expert-fixed 0.8 ...
 - Comparing logits with a reference: set `WM_ACT=f32` on the engine, use real text, and look at `routing.txt` first. A
   tie between the 8th and 9th expert can fall either way and moves KL from 1e-8 to 1e-3 (P007).
 
+**Timed runs:** `bench/p40/run.sh <run dir> <name> <strata-wm args>` (pin check, telemetry, exit 3 on throttling). Always
+pass a profile and enough `--expert-ram` for every cold expert: with an empty pool or experts left in the file mapping the
+run times the disk (P002). Q6 at 18 GiB: `--expert-vram 18 --expert-ram 10.5 --expert-profile
+bench/runs/p40-p003-routing-20261215/heldout-q6-l4-json.txt`.
+
 ## VRAM budget (estimate, 2026-12-14)
 
 From `strata-wm inspect-model` on each trunk. Overheads other than KV are guesses until measured.
@@ -105,11 +110,9 @@ The real cost is the routed *mass* that misses the card, not the bytes: measure 
 
 ## Next steps (proposed, in order)
 
-1. **P002 correctness of the v0 path on the P40:** same ids through `ref-forward --gpu` here and the P5000 `--tp`
-   engine (or wm-ref), KL with `bench/oracle/kl.py`. Pinned, repeated timing of v0 as the floor.
-2. **P003 routing mass:** `WM_DUMP_MOE_IDS` on real prompts (code / JSON / prose fixtures) on the P5000 or here; per
-   (layer, expert) frequency → routed mass covered by the resident set at budgets 18–21 GB for Q4/Q5/Q6
-   (`bench/kern/routes.py` as a start).
+1. Done: correctness on the P40 (P010, P011), routing mass (P003), floor timings (P002, P012).
+2. **Longer and more varied prompts** for the hot list (P003 used 3,190 tokens of English code / prose / JSON), once the
+   engine reads past 2,048 tokens.
 3. **Design the single-card engine:** one-card H2 placement (all layers on one device, no exchanges), resident hot
    experts + host cold tier (CPU SSE4.2 compute vs PCIe fetch of misses; PCIe 3.0 x16 here, not 2.0), KV for 96K,
    PLE in host RAM (watch the 31 GiB limit with the Q6 shard).
