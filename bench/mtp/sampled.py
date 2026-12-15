@@ -55,7 +55,7 @@ def main():
                 if r["done"] is None:
                     sys.exit(f"ERR {w} {name} {r['err']}")
                 d = r["done"]
-                rows.append(dict(wl=w, cfg=name, seed=s, made=int(d[0]), ms=float(d[3]), acc=int(d[5]), drafted=int(d[6])))
+                rows.append(dict(wl=w, cfg=name, seed=s, made=int(d[0]), ms=float(d[3]), acc=int(d[5]), drafted=int(d[6]), plen=int(d[1]), pms=float(d[2]), ids=r["tokens"]))
     json.dump(dict(args=vars(a), rows=rows), open(os.path.join(a.out, "rows.json"), "w"))
     names = [c[0] for c in cfgs]
     print(f"{'t/s (kept/drafted)':18}" + "".join(f"{n:>20}" for n in names))

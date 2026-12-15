@@ -80,6 +80,7 @@ struct Req {
     allowed: Vec<u32>,       // allowed=a,b,...: the LP line lists these ids instead of the top K
     mtp_depth: Option<usize>, // Q6F-D: mtp_depth=N (0 = no drafts) for this request (default: the engine's)
     mtp_min: Option<f32>,     // Q6F-D: mtp_min=F chain cut for this request
+    lenient: Option<f32>,     // T043: lenient=F also keep a draft the model rates at least F x its top token (lossy)
     spec: Option<bool>,       // T035: spec=0/1 drafts drawn from the drafter's distribution (sampled requests)
     draft_t: Option<f32>,     // T035: draft_t=F temperature factor of that distribution
     emb_file: Option<String>, // V1: GENI's embeddings file (pictures)
@@ -178,6 +179,7 @@ fn parse_gen(line: &str) -> Result<Req, String> {
         allowed: vec![],
         mtp_depth: None,
         mtp_min: None,
+        lenient: None,
         spec: None,
         draft_t: None,
         emb_file: if geni { Some(w[w.len() - 2].to_string()) } else { None },
@@ -228,6 +230,7 @@ fn parse_gen(line: &str) -> Result<Req, String> {
             "logit_bias" => r.bias = parse_bias(v)?,
             "mtp_depth" => r.mtp_depth = Some((f()? as usize).min(7)),
             "mtp_min" => r.mtp_min = Some(f()? as f32),
+            "lenient" => r.lenient = Some(f()? as f32),
             "spec" => r.spec = Some(f()? != 0.0),
             "draft_t" => r.draft_t = Some((f()? as f32).max(0.05)),
             "hold" => return Err("hold: not supported by strata-wm (READY does not offer it)".into()),
@@ -893,6 +896,10 @@ impl Server<'_> {
         let mut spec_log = std::env::var("WM_SPEC_LOG").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
         // V1: WM_VISION_MTP=0 decodes picture requests without drafts (MTP stays exact either way: drafts are verified)
         let depth = if has_img && std::env::var("WM_VISION_MTP").as_deref() == Ok("0") { 0 } else { q.mtp_depth.unwrap_or(self.depth) };
+        // T043: lossy acceptance (sampled requests only; 0 = exact)
+        static LN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let lenient = q.lenient.unwrap_or_else(|| envf_once(&LN, "WM_SPEC_LENIENT", 0.0)).clamp(0.0, 1.0) as f64;
+        let (mut ln_pos, mut ln_fired, mut ln_tv) = (0usize, 0usize, 0.0f64);
         let chain_min = q.mtp_min.unwrap_or(if dq.is_some() { envf_once(&MS, "WM_MTP_MIN_S", 0.9) } else { self.chain_min });
         let use_mtp = self.mtp && depth > 0;
         if finish != "stop" && made < max_new && use_mtp {
@@ -976,7 +983,20 @@ impl Server<'_> {
                         let pd = d.iter().find(|x| x.0 == drafts[i]).map_or(0.0, |x| x.1);
                         let qd = nd.qd.get(i);
                         let qx = qd.map_or(1.0, |q| q.iter().find(|x| x.0 == drafts[i]).map_or(1.0, |x| x.1));
-                        let ok = rng.uniform() * qx < pd;
+                        let mut ok = rng.uniform() * qx < pd;
+                        if lenient > 0.0 {
+                            // T043: kept whatever the draw when the model rates it near its own top token; the emitted
+                            // token's distribution is then the draft alone: total variation 1 - p(draft) against exact
+                            let pmax = d.iter().fold(0.0f64, |m, x| m.max(x.1 as f64));
+                            ln_pos += 1;
+                            if pd as f64 >= lenient * pmax {
+                                ln_tv += 1.0 - pd as f64;
+                                if !ok {
+                                    ln_fired += 1;
+                                }
+                                ok = true;
+                            }
+                        }
                         if let (Some(f), Some(q)) = (spec_log.as_mut(), qd) {
                             let both: f64 = d.iter().map(|&(t, a)| a.min(q.iter().find(|x| x.0 == t).map_or(0.0, |x| x.1))).sum();
                             let top = q.first().map_or(0, |x| x.0);
@@ -1041,6 +1061,9 @@ impl Server<'_> {
             if made > 1 { (made - 1) as f64 / (dec_ms / 1e3).max(1e-9) } else { 0.0 },
             (n - start) as f64 / (prompt_ms / 1e3).max(1e-9)
         ));
+        if lenient > 0.0 {
+            eprintln!("[spec] lenient {lenient}: {ln_pos} draft positions, {ln_fired} kept only by the rule, distortion {:.4} per token ({made} tokens)", ln_tv / made.max(1) as f64);
+        }
         self.out.line(&format!("DONE {made} {n} {prompt_ms:.1} {dec_ms:.1} {finish} {accepted} {drafted} {start} 0 0"));
         Ok(())
     }
