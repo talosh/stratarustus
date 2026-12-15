@@ -1122,7 +1122,7 @@ impl<'a> AnyEngine<'a> {
                 for c in tokens.chunks(w.clamp(1, 8)) {
                     en.prefill_window(s, c)?;
                     off += c.len();
-                    if en.has_mtp() {
+                    if en.has_mtp() && en.state_has_mtp(s) {
                         en.mtp_prefill_rows(s, c, tokens.get(off).copied().unwrap_or(next))?;
                     }
                 }

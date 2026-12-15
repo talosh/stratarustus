@@ -134,10 +134,12 @@ impl StateOpts {
     /// `WM_BG_MTP=0`: without it (such a session can be adopted only when the foreground runs without drafts).
     pub fn background() -> Self {
         StateOpts {
+            // RTX (24 GB cards): resident where it fits, so that slices between foreground tokens can use decode's
+            // windows (a paged state needs the chunked prompt pass, ~80 ms per call before its rows)
             kv: match std::env::var("WM_BG_KV").as_deref() {
-                Ok("auto") => KvStorage::Auto,
+                Ok("paged") => KvStorage::Paged,
                 Ok("resident") => KvStorage::Resident,
-                _ => KvStorage::Paged,
+                _ => KvStorage::Auto,
             },
             promote: false,
             mtp: std::env::var("WM_BG_MTP").as_deref() != Ok("0") }

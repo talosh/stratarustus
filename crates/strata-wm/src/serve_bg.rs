@@ -84,6 +84,11 @@ pub(super) struct Cfg {
     pub chunk: usize,
     /// ... and while it is idle (a GEN that arrives waits for at most one such slice)
     pub chunk_idle: usize,
+    /// rows per background call at most, whatever a job asks
+    pub chunk_max: usize,
+    /// between foreground tokens, a session with resident KV reads this many rows through decode's windows (8 rows
+    /// each) instead of a prompt chunk: no chunk setup (0: always prompt chunks)
+    pub win_rows: usize,
     /// background sessions at most
     pub sessions: usize,
     /// free device memory (MiB, every card) a new background session needs
@@ -104,6 +109,8 @@ impl Cfg {
             share: num("WM_BG_SHARE", 0.25).clamp(0.0, 0.9),
             chunk: num("WM_BG_CHUNK", 128.0).clamp(8.0, 4096.0) as usize,
             chunk_idle: num("WM_BG_CHUNK_IDLE", 512.0).clamp(8.0, 8192.0) as usize,
+            chunk_max: num("WM_BG_CHUNK_MAX", 8192.0).clamp(8.0, 8192.0) as usize,
+            win_rows: num("WM_BG_WIN_ROWS", 8.0).clamp(0.0, 256.0) as usize,
             sessions: num("WM_BG_SESSIONS", 1.0).clamp(0.0, 8.0) as usize,
             min_free_mb: num("WM_BG_MIN_FREE_MB", 1536.0) as usize,
             adopt_min: num("WM_BG_ADOPT_MIN", 64.0) as usize,
@@ -394,8 +401,12 @@ impl Server<'_> {
             return false;
         }
         let t = Instant::now();
+        let at = self.bg.jobs.front().and_then(|j| self.bg.pool.iter().find(|s| s.id == j.sess)).map_or(0, |s| s.held.len());
         if let Err(m) = self.bg_slice_inner(idle) {
             self.bg_fail(m);
+        }
+        if trace_on() {
+            eprintln!("[bg] slice at {at} idle={idle} {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
         }
         self.bg.slices += 1;
         self.bg.bg_s += t.elapsed().as_secs_f64();
@@ -408,11 +419,13 @@ impl Server<'_> {
         }
         // the foreground's work is finished before a background session uses the shared kernel scratch
         self.en.sync()?;
+        let asked = matches!(self.bg.jobs.front().map(|j| &j.work), Some(Work::Prefill { chunk }) if *chunk > 0);
         let chunk = match self.bg.jobs.front().map(|j| &j.work) {
             Some(Work::Prefill { chunk }) if *chunk > 0 => *chunk,
             _ if idle => self.bg.cfg.chunk_idle,
             _ => self.bg.cfg.chunk,
-        };
+        }
+        .min(self.bg.cfg.chunk_max);
         let en = &self.en;
         let bg = &mut self.bg;
         let job = bg.jobs.front_mut().unwrap();
@@ -422,8 +435,20 @@ impl Server<'_> {
         let fed = sess.held.len();
         // the prompt: all but its last token
         if fed + 1 < n {
-            let b = (fed + chunk).min(n - 1);
-            en.prefill(&mut sess.st, &job.ids[fed..b], job.ids[b])?;
+            // between foreground tokens: decode's windows where the session allows them (resident KV), else a chunk
+            let win = if idle || asked || bg.cfg.win_rows == 0 { None } else { en.short_window(&sess.st) };
+            let b = match win {
+                Some(w) => {
+                    let b = (fed + bg.cfg.win_rows).min(n - 1);
+                    en.feed_rows(&mut sess.st, &job.ids[fed..b], job.ids[b], w)?;
+                    b
+                }
+                None => {
+                    let b = (fed + chunk).min(n - 1);
+                    en.prefill(&mut sess.st, &job.ids[fed..b], job.ids[b])?;
+                    b
+                }
+            };
             sess.held.extend_from_slice(&job.ids[fed..b]);
             let line = format!("JP {} {b} {n} {:.0}", job.id, job.t0.elapsed().as_secs_f64() * 1e3);
             en.sync()?;
@@ -604,4 +629,10 @@ mod tests {
         assert!(parse_job("JOB x what 1,2").is_err());
         assert!(is_job_line("JOB a prefill 1,2") && is_job_line("JSTAT") && is_job_line("JSTOP a") && is_job_line("JSHARE 0.5") && !is_job_line("GEN 5 1,2"));
     }
+}
+
+/// `WM_BG_TRACE=1`: one line per background slice (where it started, how long it took).
+fn trace_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("WM_BG_TRACE").is_some())
 }
