@@ -114,7 +114,7 @@ def run_mode(en, tok, tpl, ids, mode, out, turns, ctx, idle, profile="tools"):
                         "max": round(max(t["wall_s"] for t in T), 2)},
         "compactions": s.done, "quiz": quiz, "quiz_score": sum(q["ok"] for q in quiz), "quiz_of": len(quiz),
         "recall_ok": bool(recall) and "ab12-7731" in recall[0]["content"],
-        "memory": s.memory, "stat": en.stat(),
+        "memory": s.memory, "stat": en.stat() if mode != "none" else None,
     }
     rep["profile"] = profile
     rep["reasoning_tokens"] = sum(t.get("reasoning_tokens", 0) for t in T)
