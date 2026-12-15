@@ -8,7 +8,7 @@ You are on the machine with two Quadro P5000 cards. Three new GPU kernels should
 |---|---|
 | Repository | https://github.com/talosh/stratarustus (the remote `origin` of the checkout on this machine) |
 | Branch | `p5k-speed` |
-| Commit | `LOOPCOMMIT` or later |
+| Commit | `87b73e3` or later |
 
 Step 1 puts it into a new folder. The existing checkout stays as it is.
 
@@ -32,7 +32,7 @@ Step 1 puts it into a new folder. The existing checkout stays as it is.
 Run this inside the existing checkout of the repository:
 
 ```bash
-cd "$(git rev-parse --show-toplevel)" && git fetch origin && git worktree add ../stratarustus-p5k-speed -b p5k-speed origin/p5k-speed; cd ../stratarustus-p5k-speed && git pull --ff-only && pwd && git merge-base --is-ancestor LOOPCOMMIT HEAD && echo CODE OK
+cd "$(git rev-parse --show-toplevel)" && git fetch origin && git worktree add ../stratarustus-p5k-speed -b p5k-speed origin/p5k-speed; cd ../stratarustus-p5k-speed && git pull --ff-only && pwd && git merge-base --is-ancestor 87b73e3 HEAD && echo CODE OK
 ```
 
 The last two lines must be a path and `CODE OK`. The path is `FOLDER` in all commands below: write it down.
