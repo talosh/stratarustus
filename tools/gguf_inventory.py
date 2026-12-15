@@ -95,6 +95,9 @@ def summary(inv):
 
 
 if __name__ == "__main__":
+    # OUT comes first: `gguf_inventory.py model.gguf` once truncated a downloaded shard to "[]"
+    if len(sys.argv) < 3 or sys.argv[1].lower().endswith(".gguf"):
+        sys.exit("usage: gguf_inventory.py OUT.json FILE.gguf [FILE.gguf ...]  (OUT must not be a .gguf)")
     out, files = sys.argv[1], sys.argv[2:]
     invs = [read(p) for p in files]
     for inv in invs: summary(inv)
