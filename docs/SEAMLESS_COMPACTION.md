@@ -119,7 +119,48 @@ uncertainty; history inside `<history>` is declared data.
 
 ## 6. End-to-end results (bench/serve/seamless_e2e.py)
 
-RESULTS
+Same engine and model as §4, one process, a fresh session per mode, greedy, drafts on, thinking off (the thinking
+workload is §6.3). The policy thresholds are scaled down so a run takes minutes. "Quiz" asks for six exact values
+planted in the first turns. Raw data: `runs/sc/e2e3/report.json`.
+
+### 6.1 Conversation (`chat`: 250-token turns, 200-token replies, 2 s pauses; soft/preferred/urgent 7K/9K/15K)
+
+| | none | sync | async |
+|---|---|---|---|
+| wall time, 46 turns | 133.1 s | 181.3 s | 135.8 s |
+| tokens per hour (replies) | 114,546 | 87,259 | 114,427 |
+| quiz | 6/6 | 5/6 | 6/6 |
+| longest turn | 1.09 s | 4.0 s (+ 7 to 11 s per compaction) | 1.31 s |
+| decode while compacting (p50) | - | - (stopped) | 150 t/s = 72% of 209 |
+| token gap p99 / max | 17 / 38 ms | 16 / 39 ms | 23 / 181 ms |
+| first token on the commit turn | - | - | 0.47 and 0.39 s (normal 0.38 s) |
+| adopted at commit | - | - | 4,351 of 4,630 and 5,323 of 5,350 prompt tokens |
+| compression | - | 3.8x, 1.8x, 1.5x, then a failed update | 5.4x, 3.2x |
+
+The brief's targets for this case are met: 70 to 85% of foreground decode during compaction (72%), handover within
+one or two token intervals of a normal turn (+0.01 to 0.09 s on the first token), and no loss in the quiz.
+
+### 6.2 Tool output at prompt speed (`tools`: a 1,500-token tool output a second; 14K/18K/30K)
+
+| | none | sync | async |
+|---|---|---|---|
+| wall time, 46 turns | 73.9 s | 155.9 s | 132.7 s |
+| quiz | 6/6 | 4/6 | 6/6 |
+| longest turn | 1.4 s | 4.8 s (+ 11 to 19 s per compaction) | 26.4 s (two foreground fallbacks) |
+
+Here the conversation grows at about 1,550 tokens a second, close to what both cards read at all
+(about 1,200 tokens/s on this path). A background rebuild cannot catch up with that, whatever its share, and the
+controller falls back at the urgent mark (§5): the memory is finished in the foreground and the next turn reads the
+new view. The background work done until then is lost. An earlier policy that raised the share from the soft mark on
+cut the foreground to 25% for 100 s and still did not finish; rebalancing now follows the context actually used.
+
+Known weakness: an updated memory grows until its length cap (2,400 tokens here) and then loses its last
+sections; repeated synchronous compaction lost two of six facts. Consolidation from the originals
+(`consolidate_every`) is off in these runs.
+
+### 6.3 Thinking (chatus's `keep_thinking`)
+
+THINKING
 
 ## 7. Revised plan (M0 to M2 and after)
 
