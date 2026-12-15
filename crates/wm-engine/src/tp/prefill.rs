@@ -38,13 +38,13 @@ pub(crate) struct StageSlot {
     x: cu::PinnedHost<f32>,
     e: cu::PinnedHost<f32>,
     pos: cu::PinnedHost<i32>,
-    done: [cu::Event; 2],
+    done: Vec<cu::Event>,
     rows: usize,
 }
 // SAFETY: pinned host memory and event handles, owned by one thread at a time (moved through channels).
 unsafe impl Send for StageSlot {}
 impl StageSlot {
-    fn new(rows: usize, devs: [i32; 2]) -> R<Self> {
+    fn new(rows: usize, devs: &[i32]) -> R<Self> {
         let ev = |d: i32| -> R<cu::Event> {
             cu::set_device(d).map_err(e)?;
             cu::Event::new().map_err(e)
@@ -53,14 +53,15 @@ impl StageSlot {
             x: cu::PinnedHost::new(rows * D).map_err(e)?,
             e: cu::PinnedHost::new(rows * D).map_err(e)?,
             pos: cu::PinnedHost::new(rows).map_err(e)?,
-            done: [ev(devs[0])?, ev(devs[1])?],
+            done: devs.iter().map(|&d| ev(d)).collect::<R<_>>()?,
             rows,
         })
     }
     /// The rows pos0 .. pos0 + t of `hist` (all tokens, the prompt included), once the slot's last uploads are done.
     fn fill(&mut self, m: &wm_ref::Model, hist: &[i64], pos0: usize, t: usize, nth: usize) -> R<()> {
-        self.done[0].synchronize().map_err(e)?;
-        self.done[1].synchronize().map_err(e)?;
+        for d in &self.done {
+            d.synchronize().map_err(e)?;
+        }
         for (row, &tok) in self.x.as_mut_slice()[..t * D].chunks_exact_mut(D).zip(&hist[pos0..pos0 + t]) {
             row.copy_from_slice(&m.embedding(tok as u32));
         }
@@ -83,7 +84,7 @@ fn ahead_on() -> bool {
 pub(crate) struct PfState {
     cap: usize,
     sc: Vec<PrefillScratch>,
-    ar: cu::Allreduce2,
+    ar: Option<cu::Allreduce2>,
     offs: Vec<DeviceBuffer<i32>>, // [257]
     perm: Vec<DeviceBuffer<i32>>, // [cap * 8]
     inj: Vec<DeviceBuffer<f32>>,  // [cap][4] the GatedResidual inject weights of the chunk
@@ -127,6 +128,8 @@ fn pipe_on() -> bool {
 
 struct PrefillScratch {
     cap: usize,
+    /// row width of the packed input projections at the front of `work`
+    pw: usize,
     h: DeviceBuffer<f32>,
     x: DeviceBuffer<f32>,
     o: DeviceBuffer<f32>,
@@ -146,15 +149,18 @@ struct PrefillScratch {
 }
 
 impl PrefillScratch {
-    fn new(layer: &TpLayer, cap: usize) -> R<Self> {
+    fn new(layer: &TpLayer, cap: usize, nc: usize) -> R<Self> {
+        let pw = proj_width(nc).max(H);
         let rows = |n| DeviceBuffer::<f32>::new(cap * n).map_err(e);
         Ok(Self {
             cap,
+            pw,
             h: rows(H)?,
             x: rows(D)?,
             o: rows(D)?,
             y: rows(D)?,
-            work: rows(8 * D)?,
+            // projections, core outputs (4096 / nc) and the QSA projections (640) side by side
+            work: rows((8 * D).max(pw + 4096 / nc + 640))?,
             a: rows(layer.sh_gate.rows())?,
             logits_r: rows(layer.router.rows())?,
             ids: DeviceBuffer::new(cap * 8).map_err(e)?,
@@ -173,6 +179,11 @@ pub(super) fn chunk_rows() -> usize {
 }
 
 impl<'a> TpEngine<'a> {
+    /// E101 is about hiding the exchange, so it needs one.
+    fn pipe(&self) -> bool {
+        self.nc() == 2 && pipe_on()
+    }
+
     pub(crate) fn chunked_prefill_on(&self) -> bool {
         if std::env::var("WM_PREFILL").as_deref() == Ok("window")
             || matches!(std::env::var("WM_ACT").as_deref(), Ok("f32" | "x2" | "x3"))
@@ -198,36 +209,39 @@ impl<'a> TpEngine<'a> {
 
     fn pf_state(&self, st: &mut TpState, cap: usize) -> R<()> {
         let _m = cu::mem::scope(cu::mem::Tag::ScratchPrefill);
-        if st.pf.as_ref().is_some_and(|p| p.cap >= cap && p.half.is_some() == pipe_on()) {
+        if st.pf.as_ref().is_some_and(|p| p.cap >= cap && p.half.is_some() == self.pipe()) {
             return Ok(());
         }
         st.pf = None;
         let (mut sc, mut offs, mut perm, mut inj, mut gr, mut qsa, mut dense) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
-            sc.push(PrefillScratch::new(&self.layers[0][c], cap)?);
+            sc.push(PrefillScratch::new(&self.layers[0][c], cap, self.nc())?);
             offs.push(DeviceBuffer::new(257).map_err(e)?);
             perm.push(DeviceBuffer::new(cu::moe_perm_len(cap)).map_err(e)?);
             inj.push(DeviceBuffer::new(cap * 4).map_err(e)?);
             gr.push(cu::GrChunk::new(cap).map_err(e)?);
-            dense.push(if std::env::var("WM_ATTN_DENSE").as_deref() != Ok("0") { Some(cu::QsaScratch::new(cu::ATTN_MAX_CTX, QSA_ROWS, 8).map_err(e)?) } else { None });
-            qsa.push(if st.cap > cu::ATTN_MAX_CTX { Some(cu::QsaScratch::new(st.cap, QSA_ROWS, 8).map_err(e)?) } else { None });
+            dense.push(if std::env::var("WM_ATTN_DENSE").as_deref() != Ok("0") { Some(cu::QsaScratch::new(cu::ATTN_MAX_CTX, QSA_ROWS, 16 / self.nc()).map_err(e)?) } else { None });
+            qsa.push(if st.cap > cu::ATTN_MAX_CTX { Some(cu::QsaScratch::new(st.cap, QSA_ROWS, 16 / self.nc()).map_err(e)?) } else { None });
         }
-        let half = if pipe_on() {
+        let half = if self.pipe() {
             let (mut hs, mut hi, mut hg, mut ev) = (vec![], vec![], vec![], vec![]);
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let n = || cu::Event::new().map_err(e);
                 ev.push(StageEv { free: n()?, x: [n()?, n()?], e: [n()?, n()?] });
-                hs.push(PrefillScratch::new(&self.layers[0][c], cap)?);
+                hs.push(PrefillScratch::new(&self.layers[0][c], cap, self.nc())?);
                 hi.push(DeviceBuffer::new(cap * 4).map_err(e)?);
                 hg.push(cu::GrChunk::new(cap).map_err(e)?);
             }
-            Some(Half { ev, sc: hs, inj: hi, gr: hg, x: cu::PipeXchg::new(self.devs, cap * D).map_err(e)? })
+            Some(Half { ev, sc: hs, inj: hi, gr: hg, x: cu::PipeXchg::new(self.two()?, cap * D).map_err(e)? })
         } else {
             None
         };
-        let ar = cu::Allreduce2::new(self.devs, if half.is_some() { D } else { cap * D }).map_err(e)?;
+        let ar = match self.two() {
+            Ok(devs) => Some(cu::Allreduce2::new(devs, if half.is_some() { D } else { cap * D }).map_err(e)?),
+            Err(_) => None,
+        };
         st.pf = Some(PfState { cap, sc, ar, offs, perm, inj, gr, qsa, dense, mtp_dense: None, stage_x: vec![], stage_e: vec![], mtp_from: 0, half });
         Ok(())
     }
@@ -261,7 +275,7 @@ impl<'a> TpEngine<'a> {
         // E101: pipelined chunks hold two halves of cap / 2 rows
         // at least 16 rows of scratch: a 2-3 token prompt (1-row halves) left card 0's scratch too narrow for one
         // drafter row of the wider shared expert (E096 forced 1 row: assertion in gemm_swiglu)
-        self.pf_state(st, (if pipe_on() { cap.div_ceil(2) } else { cap }).max(16))?;
+        self.pf_state(st, (if self.pipe() { cap.div_ceil(2) } else { cap }).max(16))?;
         cu::mem_log("after prefill scratch", &self.devs);
         let t_pf = t0.elapsed().as_secs_f64();
         st.pf.as_mut().unwrap().mtp_from = (st.pos + tokens.len()).saturating_sub(mtp::MTP_WIN);
@@ -276,7 +290,7 @@ impl<'a> TpEngine<'a> {
             }
             // T020: the staging worker (full: filled slots in chunk order; empty: slots whose uploads are enqueued)
             // (the history must end at this prompt's first position, as `stage_host` also needs)
-            let ahead = ahead_on() && pipe_on() && tokens.len() >= 2 && st.ple.tokens().len() == st.pos;
+            let ahead = ahead_on() && self.pipe() && tokens.len() >= 2 && st.ple.tokens().len() == st.pos;
             let (full_tx, full_rx) = std::sync::mpsc::channel::<R<StageSlot>>();
             let (empty_tx, empty_rx) = std::sync::mpsc::channel::<StageSlot>();
             let p0 = st.pos;
@@ -284,7 +298,7 @@ impl<'a> TpEngine<'a> {
                 let mut slots = std::mem::take(&mut st.stage_slots);
                 slots.retain(|s| s.rows >= cap);
                 while slots.len() < if tokens.len() > cap { 2 } else { 1 } {
-                    slots.push(StageSlot::new(cap, self.devs)?);
+                    slots.push(StageSlot::new(cap, &self.devs)?);
                 }
                 for s in slots {
                     let _ = empty_tx.send(s);
@@ -316,7 +330,7 @@ impl<'a> TpEngine<'a> {
                     let n = (tokens.len() - off).min(cap);
                     let c = &tokens[off..off + n];
                     let nx = tokens.get(off + n).copied().unwrap_or(next);
-                    if pipe_on() && n >= 2 {
+                    if self.pipe() && n >= 2 {
                         let slot = if ahead { Some(full_rx.recv().map_err(|_| "prompt staging worker stopped")??) } else { None };
                         self.prefill_chunk_pipe(st, c, nx, slot.as_ref())?;
                         if let Some(s) = slot {
@@ -376,7 +390,7 @@ impl<'a> TpEngine<'a> {
         {
             let pv = self.stage_host(st, tokens, pos0);
             let p = st.pf.as_mut().unwrap();
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let sc = &mut p.sc[c];
                 sc.x.slice_mut(0, t * D).copy_from(&p.stage_x).map_err(e)?;
@@ -389,7 +403,7 @@ impl<'a> TpEngine<'a> {
         let ne = self.reference.n_expert();
         for (li, pair) in self.layers.iter().enumerate() {
             let p = st.pf.as_mut().unwrap();
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc, ls) = (&pair[c], &mut p.sc[c], &mut st.layers[li][c]);
                 if let (Some(pb), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
@@ -408,21 +422,21 @@ impl<'a> TpEngine<'a> {
                 gr_chunk(&l.attn_hc, sc, &mut p.gr[c], &mut p.inj[c], t)?;
                 self.mixer_chunk(l, ls, sc, p.qsa[c].as_mut(), p.dense[c].as_mut(), t, st.kv_stage.get_mut(c), li, pos0, (pos0, pos0 + t))?;
             }
-            {
+            if let Some(ar) = p.ar.as_mut() {
                 let (a, b) = p.sc.split_at_mut(1);
-                p.ar.run(&mut a[0].o, &mut b[0].o, t * D).map_err(e)?;
+                ar.run(&mut a[0].o, &mut b[0].o, t * D).map_err(e)?;
             }
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc) = (&pair[c], &mut p.sc[c]);
                 gr_chunk_inj(&l.ffn_hc, sc, &mut p.gr[c], &mut p.inj[c], t, false)?;
-                moe_chunk(l, sc, &mut p.offs[c], &mut p.perm[c], t, k, ne)?;
+                moe_chunk(l, sc, &mut p.offs[c], &mut p.perm[c], t, k, ne, self.store.as_ref().map(|s| (s, li)))?;
             }
-            {
+            if let Some(ar) = p.ar.as_mut() {
                 let (a, b) = p.sc.split_at_mut(1);
-                p.ar.run(&mut a[0].y, &mut b[0].y, t * D).map_err(e)?;
+                ar.run(&mut a[0].y, &mut b[0].y, t * D).map_err(e)?;
             }
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let sc = &mut p.sc[c];
                 cu::hc_inject_rows(&mut sc.h, &sc.y, &p.inj[c], t).map_err(e)?;
@@ -478,7 +492,7 @@ impl<'a> TpEngine<'a> {
             st.ple.pos = pos0 + t - 1;
             let PfState { sc, half, .. } = st.pf.as_mut().unwrap();
             let hf = half.as_mut().ok_or("E101: no half state")?;
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (up, ev) = (cu::aux_stream(1).map_err(e)?, &hf.ev[c]);
                 ev.free.record().map_err(e)?;
@@ -501,7 +515,7 @@ impl<'a> TpEngine<'a> {
             let p = st.pf.as_mut().unwrap();
             let PfState { sc, half, stage_x, stage_e, .. } = p;
             let hf = half.as_mut().ok_or("E101: no half state")?;
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 for (h, &(r0, n)) in rows.iter().enumerate() {
                     let s = if h == 0 { &mut sc[c] } else { &mut hf.sc[c] };
@@ -527,7 +541,7 @@ impl<'a> TpEngine<'a> {
                 if li > 0 {
                     let (a, b) = if h == 0 { sc.split_at_mut(1) } else { hf.sc.split_at_mut(1) };
                     hf.x.finish(h, &mut a[0].y, &mut b[0].y, n * D).map_err(e)?;
-                    for c in 0..2 {
+                    for c in 0..self.nc() {
                         // E112: fused into the attention GatedResidual below when nothing (PLE) touches h in between
                         if li < nl && self.layers[li][c].ple.is_none() && gr_fuse() {
                             continue;
@@ -540,7 +554,7 @@ impl<'a> TpEngine<'a> {
                 if li == nl {
                     continue;
                 }
-                for c in 0..2 {
+                for c in 0..self.nc() {
                     cu::set_device(self.devs[c]).map_err(e)?;
                     let (l, ls) = (&self.layers[li][c], &mut st.layers[li][c]);
                     let (s, ij, g) = if h == 0 { (&mut sc[c], &mut inj[c], &mut gr[c]) } else { (&mut hf.sc[c], &mut hf.inj[c], &mut hf.gr[c]) };
@@ -583,12 +597,12 @@ impl<'a> TpEngine<'a> {
                     let (a, b) = if h == 0 { sc.split_at_mut(1) } else { hf.sc.split_at_mut(1) };
                     hf.x.finish(h, &mut a[0].o, &mut b[0].o, n * D).map_err(e)?;
                 }
-                for c in 0..2 {
+                for c in 0..self.nc() {
                     cu::set_device(self.devs[c]).map_err(e)?;
                     let l = &self.layers[li][c];
                     let (s, ij, g) = if h == 0 { (&mut sc[c], &mut inj[c], &mut gr[c]) } else { (&mut hf.sc[c], &mut hf.inj[c], &mut hf.gr[c]) };
                     gr_chunk_inj(&l.ffn_hc, s, g, ij, n, false)?;
-                    moe_chunk(l, s, &mut offs[c], &mut perm[c], n, k, ne)?;
+                    moe_chunk(l, s, &mut offs[c], &mut perm[c], n, k, ne, None)?;
                 }
                 let (a, b) = if h == 0 { sc.split_at(1) } else { hf.sc.split_at(1) };
                 hf.x.start(h, &a[0].y, &b[0].y, n * D).map_err(e)?;
@@ -634,7 +648,9 @@ impl<'a> TpEngine<'a> {
                 })
                 .fold(f64::INFINITY, f64::min)
         };
-        let pick = |free: f64| [2048usize, 1024, 512, 256, 128].into_iter().find(|&c| 0.235 * c as f64 + 96.0 <= free).unwrap_or(64);
+        // one card: full-width rows in one scratch (estimate from the buffer sizes: ~0.30 MiB per row)
+        let per = if self.nc() == 1 { 0.30 } else { 0.235 };
+        let pick = |free: f64| [2048usize, 1024, 512, 256, 128].into_iter().find(|&c| per * c as f64 + 96.0 <= free).unwrap_or(64);
         let mut free = min_free();
         let mut c = pick(free);
         // short of the full chunk: in-process guests (the embedding service) give their memory back first
@@ -758,7 +774,7 @@ impl<'a> TpEngine<'a> {
             }
         }
         st.kv_stage.clear();
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             let _m = cu::mem::scope(cu::mem::Tag::KvStage);
             st.kv_stage.push(KvStage {
@@ -860,8 +876,8 @@ impl<'a> TpEngine<'a> {
                 })
                 .sum()
         };
-        let mut room = [0usize; 2];
-        for c in 0..2 {
+        let mut room = vec![0usize; self.nc()];
+        for c in 0..self.nc() {
             // the decode state still to come: GDN verify banks (4 per layer with MTP, V1 sizes them to the window),
             // plus 64 MiB for window scratch and captured graphs (C10, 96K with MTP: decode after the promotion used
             // 147-149 MiB per card, 94 of them banks; earlier 96)
@@ -898,7 +914,7 @@ impl<'a> TpEngine<'a> {
             }
             room[c] = free - margin;
         }
-        let Some(&h) = super::KV_HEADROOMS.iter().find(|&&h| (0..2).all(|c| need_with(st, c, h) <= room[c])) else {
+        let Some(&h) = super::KV_HEADROOMS.iter().find(|&&h| (0..self.nc()).all(|c| need_with(st, c, h) <= room[c])) else {
             return Ok(false);
         };
         // uploads queued on both cards (one sync per card at the end); the host copies retire with the state
@@ -924,7 +940,7 @@ impl<'a> TpEngine<'a> {
                 }
             }
         }
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             cu::stream_synchronize().map_err(e)?;
         }
@@ -936,7 +952,7 @@ impl<'a> TpEngine<'a> {
     }
 
     fn mixer_chunk_inner(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut PrefillScratch, mut qsa: Option<&mut cu::QsaScratch>, mut dense: Option<&mut cu::QsaScratch>, t: usize) -> R<()> {
-        let (mut big, mut core) = sc.work.split_at_mut(sc.cap * H);
+        let (mut big, mut core) = sc.work.split_at_mut(sc.cap * sc.pw);
         match (&l.mixer, &mut ls.mix) {
             (Mixer::GdnPacked { proj, rows, w, out }, MixState::Gdn(gs)) => {
                 let pr = proj.rows();
@@ -1144,7 +1160,7 @@ fn ple_rows_on() -> bool {
 
 /// Routed + shared experts over the chunk.
 #[allow(clippy::too_many_arguments)]
-fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>, perm: &mut DeviceBuffer<i32>, t: usize, k: usize, ne: usize) -> R<()> {
+fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>, perm: &mut DeviceBuffer<i32>, t: usize, k: usize, ne: usize, store: Option<(&std::cell::RefCell<stream::ExpertStore>, usize)>) -> R<()> {
     let rr = l.router.rows();
     if rr != ne + 1 || !l.padded || k != 8 || ne != 256 {
         return Err("chunked prefill needs the merged router, 256 experts top-8 and padded experts (defaults)".into());
@@ -1153,9 +1169,18 @@ fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>,
     gemm_any(&l.router, &sc.x, &mut sc.qx, &mut sc.logits_r, t, true)?;
     cu::moe_route_rows(&sc.logits_r, rr, ne, k, &mut sc.ids, &mut sc.wts, t).map_err(e)?;
     cu::moe_sort(&sc.ids, t, offs, perm).map_err(e)?;
-    cu::moe_gate_up_g(&l.gate_exps, &l.up_exps, offs, perm, &sc.x, &mut sc.act, ff, D, t).map_err(e)?;
-    cu::moe_down_g(&l.down_exps, offs, perm, &sc.wts, &sc.act, &mut sc.work, &mut sc.y, ff, D, k, t).map_err(e)?;
-    moe_dump(l, sc, t, ff)?;
+    if let Some((st, li)) = store {
+        // p40: the experts these rows use, each in a slot; the one host sync of the layer
+        let o = offs.slice(0, ne + 1).to_vec().map_err(e)?;
+        let ids: Vec<i32> = (0..ne).filter(|&x| o[x + 1] > o[x]).map(|x| x as i32).collect();
+        let mut st = st.borrow_mut();
+        let v = st.slots(li, &ids, true)?;
+        cu::moe_rows_slots(&v, offs, perm, &sc.x, &sc.wts, &mut sc.act, &mut sc.work, &mut sc.y, ff, D, t).map_err(e)?;
+    } else {
+        cu::moe_gate_up_g(&l.gate_exps, &l.up_exps, offs, perm, &sc.x, &mut sc.act, ff, D, t).map_err(e)?;
+        cu::moe_down_g(&l.down_exps, offs, perm, &sc.wts, &sc.act, &mut sc.work, &mut sc.y, ff, D, k, t).map_err(e)?;
+        moe_dump(l, sc, t, ff)?;
+    }
     match (&l.sh_gate, &l.sh_up) {
         (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) if kk % 64 == 0 => {
             sc.qx.set(&sc.x, t * D)?;

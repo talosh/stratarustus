@@ -1,33 +1,44 @@
-# STATUS — branch `p40` — 2026-12-15: streamed experts run on the P40; Q6 is viable
+# STATUS — branch `p40` — 2026-12-15: PARKED (owner). The fast engine runs on one P40 with Q6
 
 ## State
 
-- **Correct on the P40** (P010, P011): the same bits as the RTX 6000 for Q4 and Q5; both run with their own PLE tables and
-  match wm-ref with f32 activations apart from routing ties.
-- **Speed, pinned, 18 GiB of experts in VRAM** (P012, median of 3, token-by-token engine, 2K context):
-  Q4 36.3, Q5 36.1, **Q6 34.0 t/s** decode. Prompt about 37–41 t/s (no prompt windows on this path yet).
-- **Misses are rare** (P003): 0.3–1.2% of expert uses at 18 GiB with a hot list from other prompts, 2–9 MiB per token.
-- Q6 decode: GPU busy 76%, 1,078 launches per token, uploads only 1.0 of 28 ms.
-- The build detects its CPU (owner): AVX2 on this host, SSE4.2 on the Westmere hosts (AGENTS.md rule 9).
-- Page-locked experts are taken in 16 MiB pieces; 256 MiB failed on this host's fragmented RAM (P010).
+- **Owner decisions (2026-12-15):** start with **Q6**; reuse the Pascal work already in the repo; MTP after the basics.
+- **The fast engine (`--tp`) now takes one card** with streamed Q6_K experts (P014): packed planar mixers, chunked prompt,
+  and the long-context KV / sparse attention code, which has not been run past 2,048 tokens on one card.
+
+| Q6 on one P40, pinned 1366 MHz, 2K context | old one-card engine | fast engine, one card |
+|---|---|---|
+| Prompt, 701 tokens | 38–40 t/s (17.7–18.4 s) | **279 t/s** (2.51 s) |
+| Decode, median | 28.5–28.8 ms (35 t/s) | **23.0 ms (43.5 t/s)** |
+| Experts in VRAM / page-locked RAM | 18 / 10.2 GiB | 17.5 / 10.6 GiB |
+| Peak VRAM | 21,695 MiB | 20,825 MiB |
+
+  The right column is **one run, not an interleaved A/B: unverified** (AGENTS.md rule 2); the left is P013 (6 runs).
+  For scale, the two P5000s: prompt ~1,280 t/s at 32K, decode ~70 t/s plain greedy.
+- **Accuracy so far:** KL against the f32 reference, old int8 path → fast engine: JSON 1.09e-2 → 1.13e-2, prose 1.97e-2 →
+  1.92e-2, code 4.8e-3 → 3.3e-3; top-1 equal or better. The reference is the old one-card engine with f32 activations,
+  which was checked against wm-ref on Q4 / Q5 only (P011).
 
 ## Not there yet
 
-2,048 tokens of context, no prompt windows, no graphs, no MTP, no serving on one card. llama-ctl profile `strata-p40-96k`
-is defined but not installed (state off).
+Past 2,048 tokens: not tried. On one card there are no whole-token graphs, verify windows, MTP or serving. Q4 / Q5 run only
+on the old engine (leave `--tp` out). llama-ctl profile `strata-p40-96k` is defined, not installed (state off).
 
 ## Next actions
 
-1. One-card version of the fast engine (PLAN.md, "Not in this foundation", 5): int8 planar dense kernels, graphs, prompt
-   chunks, 96K KV, with the streamed experts. Graphs need a plan for misses: the routed ids are read back per layer.
-2. Measure the VRAM left for experts at 96K with Q6, with and without MTP, and host RAM with the Q6 PLE table.
-3. A hot list from longer, more varied text.
+1. Close P014: the checks not finished at parking (1,900-token KL, Q6 against wm-ref, `moe_slots` and the other GPU tests);
+   then interleaved prompt timings at 701 and ~1,900 tokens, then 8K / 32K (`WM_MAX_CTX`).
+2. Prompt speed. Ideas, not measured: (a) start the next layer's expert copies during this layer's compute: today each
+   layer reads the ids back, then copies, then computes; (b) an eviction rule for prompts: chunks walk the layers in a
+   cycle, the worst case for least-recently-used; (c) stage embeddings and PLE rows ahead (today two-card only).
+3. Merge `origin/p5k-speed` (PS-1 / 2 / 5 prompt kernels, bitwise, estimated +10% on the P5000, unmeasured there). A trial
+   merge, made before the P014 changes, showed one conflict; `tp.rs` and `prefill.rs` changed on both sides.
+4. Decode: one host sync per layer remains (the routed ids), so no graphs.
+5. 96K: VRAM left for experts, host RAM with the 21.8 GB Q6 PLE table; a longer, more varied hot list.
+6. Then MTP on one card, serving, the llama-ctl profile.
 
-## Open owner decisions
+## Open
 
-- **Starting quant:** proposal Q6 (P012), instead of Q4 / Q5. No quality amendment needed then.
-- **MTP at 96K on 24 GB:** about 1 GB of VRAM that would otherwise hold experts; cheap to give up now that misses are rare.
-
-## Blockers
-
-None.
+- The two-card path was changed by P014 and **cannot be tested on this host**. Before any merge to main, run it on the
+  2x P5000 host: ids and logits must equal the previous binary's.
+- The ZFS pool holding the models was DEGRADED (one SSD removed, no data errors) when last seen; the owner was told.

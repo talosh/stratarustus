@@ -192,9 +192,20 @@ __device__ __forceinline__ float q6k_block_dot16(const uint8_t* __restrict__ blk
     return d * s;
 }
 
+// Where routed expert j's blocks start, in blocks from the tensor's base address: by expert id in one tensor, or (p40, the
+// streamed experts' pool) by slot number, `stride` blocks per slot, by value with the launch.
+struct ById {
+    const int* ids;
+    __device__ __forceinline__ size_t at(int j, size_t per) const { return (size_t) __ldg(ids + j) * per; }
+};
+struct BySlot {
+    uint32_t stride, slot[8];
+    __device__ __forceinline__ size_t at(int j, size_t) const { return (size_t) slot[j] * stride; }
+};
+
 // grid (ff / 8, k), 256 threads: warp = row r of slot j; half-warp h takes blocks h, h + 2, ...
-template <int NB>
-__global__ void __launch_bounds__(256) moe_gate_up_p_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up, const int* __restrict__ ids,
+template <int NB, class SRC>
+__global__ void __launch_bounds__(256) moe_gate_up_p_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up, const SRC src,
                                                        const float* __restrict__ x, float* __restrict__ a, int ff) {
     __shared__ __align__(16) float xs[NB * QK];
     for (int i = threadIdx.x; i < NB * QK; i += 256) xs[i] = x[i];
@@ -202,7 +213,7 @@ __global__ void __launch_bounds__(256) moe_gate_up_p_k(const uint8_t* __restrict
     const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5), j = blockIdx.y;
     if (r >= ff) return;
     const int h = lane >> 4, m = lane & 15;
-    const size_t e = (size_t) ids[j], g0 = (e * ff + r) * NB;
+    const size_t g0 = src.at(j, (size_t) ff * NB) + (size_t) r * NB;
     float sg = 0.f, su = 0.f;
 #pragma unroll
     for (int b = h; b < NB; b += 2) {
@@ -215,8 +226,8 @@ __global__ void __launch_bounds__(256) moe_gate_up_p_k(const uint8_t* __restrict
 }
 
 // grid (dim / 8), 256 threads: warp = output row d; half-warp h takes the (slot, block) pairs h, h + 2, ...
-template <int NB, int K>
-__global__ void __launch_bounds__(256) moe_down_p_k(const uint8_t* __restrict__ down, const int* __restrict__ ids, const float* __restrict__ w,
+template <int NB, int K, class SRC>
+__global__ void __launch_bounds__(256) moe_down_p_k(const uint8_t* __restrict__ down, const SRC src, const float* __restrict__ w,
                                                     const float* __restrict__ a, float* __restrict__ y, int dim) {
     constexpr int ff = NB * QK;
     __shared__ __align__(16) float as[K * ff];
@@ -229,7 +240,7 @@ __global__ void __launch_bounds__(256) moe_down_p_k(const uint8_t* __restrict__ 
 #pragma unroll
     for (int jb = h; jb < K * NB; jb += 2) {
         const int j = jb / NB, b = jb % NB;
-        const size_t gi = ((size_t) __ldg(ids + j) * dim + d) * NB + b;
+        const size_t gi = src.at(j, (size_t) dim * NB) + (size_t) d * NB + b;
         acc += __ldg(w + j) * q6k_block_dot16(q6s_blk(down, gi), q6s_d(down, gi), as + j * ff + b * QK, m);
     }
     acc = warp_sum(acc);
@@ -416,15 +427,15 @@ int wm_moe_down_q6k(const void* down, const int* ids, const float* w, const floa
 // padded (212-byte block) variants, E041
 extern "C" int wm_moe_gate_up_q6k_p(const void* gate, const void* up, const int* ids, const float* x, float* a, int ff, int dim, int k, void* s) {
     if (dim != 2048) return 1;
-    moe_gate_up_p_k<8><<<dim3((ff + 7) / 8, k), 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, ids, x, a, ff);
+    moe_gate_up_p_k<8><<<dim3((ff + 7) / 8, k), 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, ById{ids}, x, a, ff);
     return (int) cudaGetLastError();
 }
 extern "C" int wm_moe_down_q6k_p(const void* down, const int* ids, const float* w, const float* a, float* y, int ff, int dim, int k, void* s) {
     if (k != 8) return 1;
     if (ff == 512)
-        moe_down_p_k<2, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
+        moe_down_p_k<2, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ById{ids}, w, a, y, dim);
     else if (ff == 256)
-        moe_down_p_k<1, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
+        moe_down_p_k<1, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ById{ids}, w, a, y, dim);
     else
         return 1;
     return (int) cudaGetLastError();
@@ -459,5 +470,24 @@ extern "C" int wm_moe_down_q6k_pt(const void* down, const int* ids, const float*
 extern "C" int wm_moe_route_rows(const float* logits, int rr, int n_exp, int k, int* ids, float* w, int t, void* s) {
     if (n_exp != 256 || k > 8) return 1;
     moe_route_rows_k<<<t, 32, 0, (cudaStream_t) s>>>(logits, rr, k, ids, w);
+    return (int) cudaGetLastError();
+}
+
+// p40: the two launches above for streamed experts (split layout): routed expert j is in slot slots[j] of the pool, `stride`
+// blocks per slot; gate / up / down are the pool's address plus the tensor's offset in a slot. ff = 512 (one card).
+extern "C" int wm_moe_gate_up_slot8(const void* gate, const void* up, const uint32_t* slots, int stride, const float* x, float* a, int ff, int dim, void* s) {
+    if (dim != 2048 || stride % 8 || (uintptr_t) gate % 16 || (uintptr_t) up % 16) return 1;
+    BySlot src;
+    src.stride = stride;
+    for (int j = 0; j < 8; ++j) src.slot[j] = slots[j];
+    moe_gate_up_p_k<8><<<dim3((ff + 7) / 8, 8), 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, src, x, a, ff);
+    return (int) cudaGetLastError();
+}
+extern "C" int wm_moe_down_slot8(const void* down, const uint32_t* slots, int stride, const float* w, const float* a, float* y, int ff, int dim, void* s) {
+    if (ff != 512 || stride % 8 || (uintptr_t) down % 16) return 1;
+    BySlot src;
+    src.stride = stride;
+    for (int j = 0; j < 8; ++j) src.slot[j] = slots[j];
+    moe_down_p_k<2, 8><<<(dim + 7) / 8, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, src, w, a, y, dim);
     return (int) cudaGetLastError();
 }

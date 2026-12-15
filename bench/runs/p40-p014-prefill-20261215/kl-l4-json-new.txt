@@ -1,0 +1,8 @@
+env: WM_Q8_PLANES=1 
+args: ref-forward benchl4-json-new --tp --tokens-file benchl4-json.ids --gpu 0 --no-taps --score-tail 256 --expert-vram 17.5 --expert-ram 10.8 --expert-profile benchheldout-q6-l4-json.txt trunk40-UD-Q6_K_XL.gguf Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf 
+engine: one card [0]; resident 19.88 GiB; settings planes=true q6_pad=true router_merged=true route_kernel=warp exchange=mapped graph=false streams=per-device gdn_packed=true attn_packed=true gr_planes=true gpu_argmax=true ar_direct=false add_inject=true attn_score8=true prefill=chunk:auto mtp_kvonly=true win_rowk=true win_xinj=true attn_lat=true attn_hg=true mv_smem=false tok_stage=true win_postwait=same mtp_head_split=false pin_read=true; experts: 10240, 5825 fixed and 1456 cache slots in 17.50 GiB VRAM; cold: 4415 page-locked in 10.61 GiB RAM, 0 from the file mapping
+  2.46 MiB x 40 layers: 5825 fixed, 1456 cache slots for 4415 cold; loaded in 43.8 s
+score-tail: prefilled 444 in 1.7 s
+score-tail: 256 positions in 8.4 s
+wall 54.51 s, user 22.61 s, sys 54.34 s, max RSS 24446488 KiB, major faults 6721050
+telemetry: 108 samples, 17 under load, 0 off the pin or throttled; SM ['1366'] MHz, max 42 C, max 112 W, peak 20753 MiB, PCIe gen ['3']

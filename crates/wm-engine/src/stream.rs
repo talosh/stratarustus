@@ -26,9 +26,11 @@ struct Source<'a> {
     /// bytes of one expert in each tensor
     bytes: [usize; 3],
     data: [&'a [u8]; 3],
+    /// slots hold the `q6k_split8` layout (`SlotView` kernels) instead of the file's blocks
+    split: bool,
 }
 impl<'a> Source<'a> {
-    fn open(files: &'a [GgufFile], layer: usize, n_expert: usize) -> R<Self> {
+    fn open(files: &'a [GgufFile], layer: usize, n_expert: usize, split: bool) -> R<Self> {
         let (mut ty, mut bytes, mut data) = ([0; 3], [0; 3], [&[][..]; 3]);
         for (i, n) in ["gate", "up", "down"].iter().enumerate() {
             let name = format!("blk.{layer}.ffn_{n}_exps.weight");
@@ -41,7 +43,10 @@ impl<'a> Source<'a> {
             }
             (ty[i], bytes[i], data[i]) = (t, rows / n_expert * row_bytes(t, k), b);
         }
-        Ok(Source { ty, bytes, data })
+        if split && (ty != [wm_cpu::dequant::Q6_K; 3] || bytes.iter().any(|&b| b != bytes[0] || b % 1680 != 0)) {
+            return Err(format!("blk.{layer}: the one-card fast path streams Q6_K experts only (types {ty:?}); leave --tp out for Q4_K / Q5_K"));
+        }
+        Ok(Source { ty, bytes, data, split })
     }
     fn blob(&self) -> usize {
         self.bytes.iter().sum()
@@ -50,7 +55,12 @@ impl<'a> Source<'a> {
     fn read(&self, x: usize, out: &mut [u8]) {
         let mut at = 0;
         for (b, &n) in self.data.iter().zip(&self.bytes) {
-            out[at..at + n].copy_from_slice(&b[x * n..(x + 1) * n]);
+            let b = &b[x * n..(x + 1) * n];
+            if self.split {
+                cu::q6k_split8_seq(b, &mut out[at..at + n]);
+            } else {
+                out[at..at + n].copy_from_slice(b);
+            }
             at += n;
         }
     }
@@ -86,9 +96,9 @@ pub struct ExpertStore<'a> {
 
 impl<'a> ExpertStore<'a> {
     /// Plan for the budgets in `cfg`, take the memory on device `dev` (made current) and load the fixed and the
-    /// page-locked experts. `request`: the most experts of one layer in one launch.
-    pub fn load(files: &'a [GgufFile], dev: i32, n_layer: usize, n_expert: usize, request: usize, cfg: &TierCfg) -> R<Self> {
-        let src = (0..n_layer).map(|l| Source::open(files, l, n_expert)).collect::<R<Vec<_>>>()?;
+    /// page-locked experts. `request`: the most experts of one layer in one launch. `split`: `slots` instead of `prepare`.
+    pub fn load(files: &'a [GgufFile], dev: i32, n_layer: usize, n_expert: usize, request: usize, cfg: &TierCfg, split: bool) -> R<Self> {
+        let src = (0..n_layer).map(|l| Source::open(files, l, n_expert, split)).collect::<R<Vec<_>>>()?;
         let plan = Plan::new(&src.iter().map(Source::blob).collect::<Vec<_>>(), n_expert, request, cfg)?;
         cu::set_device(dev).map_err(e)?;
         let _tag = cu::mem::scope(cu::mem::Tag::WExperts);
@@ -212,6 +222,29 @@ impl<'a> ExpertStore<'a> {
     /// The addresses of experts `ids` of `layer` for kernels launched next on the current (compute) stream. They stay
     /// valid until the next `prepare`; launches already enqueued by then keep theirs.
     pub fn prepare(&mut self, layer: usize, ids: &[i32]) -> R<Parts<'_>> {
+        assert!(!self.src[layer].split);
+        let locs = self.locate(layer, ids)?;
+        let s = &self.src[layer];
+        let (blob, pool) = (s.blob(), &self.pool);
+        let at = |skip: usize| locs.iter().map(|l| ExpertPart { buf: &pool[l.class], off: l.slot * blob + skip }).collect::<Vec<_>>();
+        Ok(Parts { ty: s.ty, gate: at(0), up: at(s.bytes[0]), down: at(s.bytes[0] + s.bytes[1]) })
+    }
+    /// `prepare` for a store loaded with `split`: the slots of experts `ids`, in that order, or with `by_id` as a table over
+    /// all experts of the layer. Valid as long as `prepare`'s addresses.
+    pub fn slots(&mut self, layer: usize, ids: &[i32], by_id: bool) -> R<cu::SlotView<'_>> {
+        assert!(self.src[layer].split);
+        let locs = self.locate(layer, ids)?;
+        let slot = if by_id {
+            let mut t = vec![0; self.res.plan().n_expert];
+            ids.iter().zip(&locs).for_each(|(&x, l)| t[x as usize] = l.slot as u32);
+            t
+        } else {
+            locs.iter().map(|l| l.slot as u32).collect()
+        };
+        Ok(cu::SlotView { pool: &self.pool[self.res.plan().class_of[layer]], blob: self.src[layer].blob(), slot })
+    }
+    /// A slot for every expert of `ids`, the copies of the missing ones enqueued.
+    fn locate(&mut self, layer: usize, ids: &[i32]) -> R<Vec<Loc>> {
         let locs = self.res.request(layer, ids)?;
         if locs.iter().any(|l| l.miss) {
             if let Err(x) = self.fetch(layer, ids, &locs) {
@@ -222,10 +255,7 @@ impl<'a> ExpertStore<'a> {
                 return Err(format!("layer {layer}: expert upload: {x}"));
             }
         }
-        let s = &self.src[layer];
-        let (blob, pool) = (s.blob(), &self.pool);
-        let at = |skip: usize| locs.iter().map(|l| ExpertPart { buf: &pool[l.class], off: l.slot * blob + skip }).collect::<Vec<_>>();
-        Ok(Parts { ty: s.ty, gate: at(0), up: at(s.bytes[0]), down: at(s.bytes[0] + s.bytes[1]) })
+        Ok(locs)
     }
 
     pub fn vram(&self) -> usize {
@@ -298,7 +328,7 @@ mod tests {
         let path = tiny_model(layers);
         let files = [GgufFile::open(&path).unwrap()];
         std::fs::remove_file(&path).unwrap(); // the mapping stays
-        let blob: Vec<usize> = (0..layers).map(|l| Source::open(&files, l, ne).unwrap().blob()).collect();
+        let blob: Vec<usize> = (0..layers).map(|l| Source::open(&files, l, ne, false).unwrap().blob()).collect();
         let total: usize = blob.iter().sum::<usize>() * ne;
         let hot: Vec<Key> = (0..40).map(|i| ((i * 5 % layers) as u16, (i * 7 % ne) as u16)).collect();
         let mut s = 7u64;
@@ -309,7 +339,7 @@ mod tests {
             ("everything fits", total, 0, vec![]),
         ] {
             let cfg = TierCfg { vram, ram, hot, fixed_share: 0.5 };
-            let mut st = ExpertStore::load(&files, dev, layers, ne, 4, &cfg).unwrap();
+            let mut st = ExpertStore::load(&files, dev, layers, ne, 4, &cfg, false).unwrap();
             for step in 0..300 {
                 let l = step % layers;
                 let ids: Vec<i32> = (0..4)

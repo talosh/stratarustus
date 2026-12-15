@@ -917,13 +917,23 @@ __device__ __forceinline__ void q6r_block(const int (*x1s)[64], const int (*x2s)
         }
     }
 }
+// Where expert e's blocks start, in blocks from the tensor's base address. Flat: one tensor of 256 experts. Slots (p40): the
+// streamed experts' pool, a slot per expert and `stride` blocks per slot; it travels by value with the launch, so a slot
+// given away later does not disturb a launch that still waits.
+struct Flat {
+    __device__ __forceinline__ size_t at(int e, size_t per) const { return (size_t) e * per; }
+};
+struct Slots {
+    uint32_t stride, slot[256];
+    __device__ __forceinline__ size_t at(int e, size_t) const { return (size_t) slot[e] * stride; }
+};
 // Q6R-3: tiles of NT pairs (8: the prefetch registers fit 2 CTAs/SM without spills), the next K block's weight and
 // activation words loaded while the current one is computed. gate_up, and down when ff > 256 per card.
-template <bool GATE, int NT>
+template <bool GATE, int NT, class SRC = Flat>
 __global__ void __launch_bounds__(256, 2) moe_q6pf_k(const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2, const int* __restrict__ offs,
                                                      const int* __restrict__ perm, const int2* __restrict__ tiles, const int* __restrict__ ntiles,
                                                      const int8_t* __restrict__ xq1, const int8_t* __restrict__ xq2, const float* __restrict__ xd2,
-                                                     float* __restrict__ out, int m, int k) {
+                                                     float* __restrict__ out, int m, int k, const SRC src) {
     if ((int) blockIdx.y >= *ntiles) return;
     const int2 tl = tiles[blockIdx.y];
     const int e = tl.x, base = tl.y, n = min(NT, offs[e + 1] - base);
@@ -940,15 +950,16 @@ __global__ void __launch_bounds__(256, 2) moe_q6pf_k(const uint8_t* __restrict__
     const int row0 = blockIdx.x * (GATE ? 64 : 128) + slot;
     const uint8_t* wb[2];
     size_t gw[2];
+    const size_t g0 = src.at(e, (size_t) m * nb);
     bool ok[2];
     if constexpr (GATE) {
         wb[0] = w1, wb[1] = w2;
-        gw[0] = gw[1] = ((size_t) e * m + row0) * nb;
+        gw[0] = gw[1] = g0 + (size_t) row0 * nb;
         ok[0] = ok[1] = row0 < m;
     } else {
         wb[0] = wb[1] = w1;
-        gw[0] = ((size_t) e * m + row0) * nb;
-        gw[1] = ((size_t) e * m + row0 + 64) * nb;
+        gw[0] = g0 + (size_t) row0 * nb;
+        gw[1] = g0 + (size_t) (row0 + 64) * nb;
         ok[0] = row0 < m;
         ok[1] = row0 + 64 < m;
     }
@@ -1281,7 +1292,7 @@ int wm_moe_gate_up_dp(const void* gate, const void* up, const int* offs, const i
     if (tc)
         moe_tc_k<true><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim);
     else if (fr)
-        moe_q6pf_k<true, 8><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim);
+        moe_q6pf_k<true, 8><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim, Flat{});
     else if (nt == 8 && fu)
         moe_dp4a_k<true, 8, false, true><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, a, ff, dim);
     else if (nt == 8)
@@ -1322,7 +1333,7 @@ int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const flo
         else
             moe_q6em_k<8><<<dim3(dim / 128, ms), 256, 0, st>>>(d8, offs, perm, d.stiles, d.nst, d.q1, d.q2, d.d2, yp, dim, ff);
     } else if (fr)
-        moe_q6pf_k<false, 8><<<dim3(dim / 128, mt), 256, 0, st>>>(d8, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, yp, dim, ff);
+        moe_q6pf_k<false, 8><<<dim3(dim / 128, mt), 256, 0, st>>>(d8, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, yp, dim, ff, Flat{});
     else if (nt == 8 && fu)
         moe_dp4a_k<false, 8, false, true><<<dim3(dim / 128, mt), 256, 0, st>>>(d8, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);
     else if (nt == 8)
@@ -1331,6 +1342,43 @@ int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const flo
         moe_dp4a_k<false, 16, false, true><<<dim3(dim / 128, mt), 256, 0, st>>>(d8, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);
     else
         moe_dp4a_k<false, 16><<<dim3(dim / 128, mt), 256, 0, st>>>(d8, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d1, d.d2, yp, dim, ff);
+    return (int) cudaGetLastError();
+}
+// p40: wm_moe_gate_up_dp + wm_moe_down_dp for streamed experts in the split layout: expert e is in slot slots[e] of the
+// pool, `stride` blocks per slot; gate / up / down are the pool's address plus the tensor's offset in a slot. The Q6R-3
+// kernels, so the same values as from resident tensors.
+int wm_moe_gate_up_slots(const void* gate, const void* up, const uint32_t* slots, int stride, const int* offs, const int* perm, const float* x, float* a, int ff, int dim, int t, void* s) {
+    if (dim % QKK || ff % 64 || stride % 8 || (uintptr_t) gate % 16 || (uintptr_t) up % 16) return 1;
+    cudaStream_t st = (cudaStream_t) s;
+    const size_t mt = (size_t) t * 8 / 8 + 256, el = (size_t) t * 8 * ff > (size_t) t * dim ? (size_t) t * 8 * ff : (size_t) t * dim;
+    if (dp_grow(el, mt)) return 2;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    DpScratch& d = g_dp[dev][g_dp_slot];
+    Slots src;
+    src.stride = stride;
+    for (int i = 0; i < 256; ++i) src.slot[i] = slots[i];
+    moe_tiles_k<<<1, 256, 0, st>>>(offs, 8, d.tiles, d.nt);
+    const int n32 = t * dim / 32;
+    quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(x, n32, d.q1, d.q2, d.d1, d.d2, 1);
+    moe_q6pf_k<true, 8, Slots><<<dim3(ff / 64, mt), 256, 0, st>>>((const uint8_t*) gate, (const uint8_t*) up, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim, src);
+    return (int) cudaGetLastError();
+}
+// after wm_moe_gate_up_slots of the same rows: its tile list is reused
+int wm_moe_down_slots(const void* down, const uint32_t* slots, int stride, const int* offs, const int* perm, const float* a, float* yp, int ff, int dim, int t, void* s) {
+    if (ff % QKK || dim % 128 || stride % 8 || (uintptr_t) down % 16) return 1;
+    cudaStream_t st = (cudaStream_t) s;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    DpScratch& d = g_dp[dev][g_dp_slot];
+    const size_t mt = (size_t) t * 8 / 8 + 256;
+    if (d.cap < (size_t) t * 8 * ff || d.tcap < mt) return 1;
+    Slots src;
+    src.stride = stride;
+    for (int i = 0; i < 256; ++i) src.slot[i] = slots[i];
+    const int n32 = t * 8 * ff / 32;
+    quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(a, n32, d.q1, d.q2, d.d1, d.d2, 1);
+    moe_q6pf_k<false, 8, Slots><<<dim3(dim / 128, mt), 256, 0, st>>>((const uint8_t*) down, nullptr, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, yp, dim, ff, src);
     return (int) cudaGetLastError();
 }
 // E100: the drafter's Q8_0 experts (blob per expert: gate [ff][dim], up [ff][dim], down [dim][ff]) through the

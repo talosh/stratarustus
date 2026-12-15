@@ -653,7 +653,7 @@ impl<'a> Engine<'a> {
         let store = match &placement.stream {
             Some(cfg) => {
                 let dev = placement.split[0].0;
-                let st = stream::ExpertStore::load(files, dev, n_layer, reference.n_expert(), reference.n_used(), cfg)?;
+                let st = stream::ExpertStore::load(files, dev, n_layer, reference.n_expert(), reference.n_used(), cfg, false)?;
                 resident[0].1 += st.vram();
                 Some(std::cell::RefCell::new(st))
             }
@@ -890,10 +890,10 @@ pub enum AnyState {
     Tp(TpState),
 }
 impl<'a> AnyEngine<'a> {
-    /// `tp`: H2 over `devs` (exactly two); otherwise `placement` decides.
-    pub fn load(files: &'a [GgufFile], placement: Placement, tp: Option<[i32; 2]>) -> R<Self> {
+    /// `tp`: the fast engine over `devs` (two cards, or one with `placement.stream`); otherwise `placement` decides.
+    pub fn load(files: &'a [GgufFile], placement: Placement, tp: Option<&[i32]>) -> R<Self> {
         Ok(match tp {
-            Some(d) => AnyEngine::Tp(TpEngine::load(files, d)?),
+            Some(d) => AnyEngine::Tp(TpEngine::load(files, d, placement.stream.as_ref())?),
             None => AnyEngine::Layers(Engine::load(files, placement)?),
         })
     }
@@ -915,11 +915,12 @@ impl<'a> AnyEngine<'a> {
                 format!("split {:?}; resident {}; {x}", en.placement.split, r.join(", "))
             }
             AnyEngine::Tp(en) => format!(
-                "H2 split over {:?}; resident {:.2} + {:.2} GiB; settings {}",
+                "{} {:?}; resident {} GiB; settings {}{}",
+                if en.devices().len() == 2 { "H2 split over" } else { "one card" },
                 en.devices(),
-                gib(en.resident[0]),
-                gib(en.resident[1]),
-                en.settings()
+                en.resident.iter().map(|&b| format!("{:.2}", gib(b))).collect::<Vec<_>>().join(" + "),
+                en.settings(),
+                en.stream_describe().map(|s| format!("; {s}")).unwrap_or_default()
             ),
         }
     }
@@ -927,7 +928,7 @@ impl<'a> AnyEngine<'a> {
     pub fn stream_stats(&self) -> Option<(tier::Stats, u64)> {
         match self {
             AnyEngine::Layers(en) => en.store.as_ref().map(|s| s.borrow().stats()),
-            AnyEngine::Tp(_) => None,
+            AnyEngine::Tp(en) => en.stream_stats(),
         }
     }
     pub fn new_state(&self) -> R<AnyState> {

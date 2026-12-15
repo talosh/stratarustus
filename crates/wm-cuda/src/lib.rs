@@ -2264,16 +2264,20 @@ pub fn q6k_split8_into(b: &[u8], out: &mut [u8]) {
     let per = (b.len() / G).div_ceil(12).max(1) * G;
     std::thread::scope(|sc| {
         for (src, dst) in b.chunks(per).zip(out.chunks_mut(per)) {
-            sc.spawn(move || {
-                for (gs, gd) in src.chunks_exact(G).zip(dst.chunks_exact_mut(G)) {
-                    for (i, blk) in gs.chunks_exact(210).enumerate() {
-                        gd[i * 208..i * 208 + 208].copy_from_slice(&blk[..208]);
-                        gd[1664 + 2 * i..1666 + 2 * i].copy_from_slice(&blk[208..]);
-                    }
-                }
-            });
+            sc.spawn(move || q6k_split8_seq(src, dst));
         }
     });
+}
+/// `q6k_split8_into` on the calling thread.
+pub fn q6k_split8_seq(b: &[u8], out: &mut [u8]) {
+    const G: usize = 8 * 210;
+    assert!(b.len() % G == 0 && out.len() == b.len(), "Q6_K split layout needs a multiple of 8 blocks");
+    for (gs, gd) in b.chunks_exact(G).zip(out.chunks_exact_mut(G)) {
+        for (i, blk) in gs.chunks_exact(210).enumerate() {
+            gd[i * 208..i * 208 + 208].copy_from_slice(&blk[..208]);
+            gd[1664 + 2 * i..1666 + 2 * i].copy_from_slice(&blk[208..]);
+        }
+    }
 }
 /// `moe_gate_up_q6k` on `q6k_split8` experts.
 #[allow(clippy::too_many_arguments)]
@@ -2864,4 +2868,55 @@ pub fn qk_matvec_f32(ty: u32, w: &DeviceBuffer<u8>, w_off: usize, x: &DeviceBuff
     ck(unsafe {
         sys_qk::wm_qk_matvec(ty as c_int, (w.ptr as *const u8).add(w_off) as *const c_void, x.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream())
     })
+}
+
+// ---- p40: streamed Q6_K experts in the split layout, addressed by slot (kernels/moe_q6k.cu, kernels/prefill.cu)
+mod sys_slot {
+    use super::*;
+    extern "C" {
+        pub fn wm_moe_gate_up_slot8(gate: *const c_void, up: *const c_void, slots: *const u32, stride: c_int, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_down_slot8(down: *const c_void, slots: *const u32, stride: c_int, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, dim: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_gate_up_slots(gate: *const c_void, up: *const c_void, slots: *const u32, stride: c_int, offs: *const i32, perm: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_down_slots(down: *const c_void, slots: *const u32, stride: c_int, offs: *const i32, perm: *const i32, a: *const f32, yp: *mut f32, ff: c_int, dim: c_int, t: c_int, s: *mut c_void) -> c_int;
+    }
+}
+/// Q6_K experts of one layer in a pool of equal slots. A slot holds gate, up and down of one expert, each in the
+/// `q6k_split8` layout. `slot`: the slot of each routed expert (`moe_*_slot8`: 8 of them) or of every expert id
+/// (`moe_*_slots`: 256; entries of experts that no row uses are ignored).
+pub struct SlotView<'a> {
+    pub pool: &'a DeviceBuffer<u8>,
+    /// bytes per slot
+    pub blob: usize,
+    pub slot: Vec<u32>,
+}
+impl SlotView<'_> {
+    /// The addresses of gate, up, down in slot 0 and the blocks per slot, after checking shapes and bounds.
+    fn at(&self, n: usize, ff: usize, dim: usize) -> ([*const c_void; 3], c_int) {
+        let part = ff * dim / 256 * 210;
+        assert!(self.slot.len() == n && ff * dim % 2048 == 0 && self.blob == 3 * part, "slots of {} bytes for ff {ff}", self.blob);
+        assert!(self.slot.iter().all(|&s| (s as usize + 1) * self.blob <= self.pool.len()), "expert slot outside the pool");
+        ([0, 1, 2].map(|i| unsafe { (self.pool.ptr as *const u8).add(i * part) as *const c_void }), (self.blob / 210) as c_int)
+    }
+}
+/// `moe_gate_up_q6k_p` for 8 routed experts in slots.
+pub fn moe_gate_up_slot8(v: &SlotView, x: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, ff: usize, dim: usize) -> Result<()> {
+    assert!(x.len() >= dim && a.len() >= 8 * ff);
+    let (p, stride) = v.at(8, ff, dim);
+    ck(unsafe { sys_slot::wm_moe_gate_up_slot8(p[0], p[1], v.slot.as_ptr(), stride, x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, cur_stream()) })
+}
+/// `moe_down_q6k_p` for 8 routed experts in slots.
+pub fn moe_down_slot8(v: &SlotView, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize) -> Result<()> {
+    assert!(w.len() >= 8 && a.len() >= 8 * ff && y.len() >= dim);
+    let (p, stride) = v.at(8, ff, dim);
+    ck(unsafe { sys_slot::wm_moe_down_slot8(p[2], v.slot.as_ptr(), stride, w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, cur_stream()) })
+}
+/// `moe_gate_up_g` + `moe_down_g` (grouped experts over t rows) for experts in slots.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_rows_slots(v: &SlotView, offs: &DeviceBuffer<i32>, perm: &DeviceBuffer<i32>, x: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, yp: &mut DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, t: usize) -> Result<()> {
+    assert!(offs.len() >= 257 && perm.len() >= t * 8 && x.len() >= t * dim && a.len() >= t * 8 * ff && yp.len() >= t * 8 * dim && y.len() >= t * dim && w.len() >= t * 8);
+    let (p, stride) = v.at(256, ff, dim);
+    let (f, d, n) = (ff as c_int, dim as c_int, t as c_int);
+    ck(unsafe { sys_slot::wm_moe_gate_up_slots(p[0], p[1], v.slot.as_ptr(), stride, offs.as_ptr(), perm.as_ptr(), x.as_ptr(), a.as_mut_ptr(), f, d, n, cur_stream()) })?;
+    ck(unsafe { sys_slot::wm_moe_down_slots(p[2], v.slot.as_ptr(), stride, offs.as_ptr(), perm.as_ptr(), a.as_ptr(), yp.as_mut_ptr(), f, d, n, cur_stream()) })?;
+    ck(unsafe { sys_pf::wm_moe_combine(yp.as_ptr(), w.as_ptr(), y.as_mut_ptr(), n, d, 8, cur_stream()) })
 }

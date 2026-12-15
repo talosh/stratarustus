@@ -1,3 +1,7 @@
+//! One card (p40): `devs` has one entry. The card holds the whole of every matrix, there is nothing to exchange, and the
+//! routed experts come from a slot pool (`stream.rs`) instead of resident tensors. Verify windows, whole-token graphs and
+//! the MTP drafter still need two cards.
+//!
 //! H2 (docs/M3_PLAN.md Amendment 2): every layer split over two cards. Each card holds half of every projection
 //! (GDN / attention heads, the ff half of every expert and of the shared expert, half the vocab). The hyper-connection
 //! state, GatedResidual, router and PLE are replicated, so h stays bit-identical on both cards. Two host-staged
@@ -32,14 +36,17 @@ struct TpLayer {
 
 pub struct TpEngine<'a> {
     pub reference: wm_ref::Model<'a>,
-    devs: [i32; 2],
-    layers: Vec<[TpLayer; 2]>,
-    out_hc: [Gr; 2],
-    head: [DevMat; 2],
+    devs: Vec<i32>,
+    /// [layer][card]
+    layers: Vec<Vec<TpLayer>>,
+    out_hc: Vec<Gr>,
+    head: Vec<DevMat>,
+    /// p40: the streamed routed experts (one card); shared by every state, so one forward at a time
+    store: Option<std::cell::RefCell<stream::ExpertStore<'a>>>,
     rope_dims: usize,
     rope_base: f32,
     /// Resident bytes per card.
-    pub resident: [usize; 2],
+    pub resident: Vec<usize>,
     /// Collect per-layer taps and routing (device-to-host copies per layer; off for speed runs).
     pub taps: bool,
     /// E050 (`WM_GPU_ARGMAX=1`): the head graph ends with a per-card argmax; `forward_greedy` reads 12 bytes per card.
@@ -50,6 +57,11 @@ pub struct TpEngine<'a> {
     pub add_inject: bool,
     /// E078 (opt-in, `WM_MTP=<mtp-rt dir>`): the MTP drafter on card 0.
     mtp: Option<mtp::Mtp>,
+}
+
+/// Width of the widest packed input projection on one of `nc` cards: GDN [qkv | z | beta | alpha].
+pub(crate) fn proj_width(nc: usize) -> usize {
+    (8192 + 4096 + 32 + 32) / nc
 }
 
 /// C10: resident KV rows for a state that must hold positions < `upto`: the occupancy plus `WM_KV_GROW` positions
@@ -88,10 +100,11 @@ pub struct TpCheckpoint {
 }
 
 pub struct TpState {
-    layers: Vec<[LayerState; 2]>,
+    layers: Vec<Vec<LayerState>>,
     ple: wm_ref::State,
     sc: Vec<Scratch>,
-    ar: cu::Allreduce2,
+    /// the exchange between two cards
+    ar: Option<cu::Allreduce2>,
     pub pos: usize,
     /// A3: KV capacity in tokens (`new_state_ctx`); the QSA indexer runs when it exceeds ATTN_MAX_CTX.
     pub cap: usize,
@@ -130,8 +143,8 @@ struct TokStage {
     p: cu::PinnedHost<i32>,  // [1]: position
     am: cu::PinnedHost<f32>, // [8]: card c's argmax shard at 4 c
     /// per card: "staging copies done" (guards the pinned buffers) and the launch order around a two-card graph
-    done: [cu::Event; 2],
-    order: [cu::Event; 2],
+    done: Vec<cu::Event>,
+    order: Vec<cu::Event>,
     used: bool,
 }
 
@@ -165,7 +178,13 @@ fn mat_bytes(m: &DevMat) -> usize {
 }
 
 impl<'a> TpEngine<'a> {
-    pub fn load(files: &'a [GgufFile], devs: [i32; 2]) -> R<Self> {
+    /// `devs`: one card (with `cfg`, the budgets of its streamed experts) or two.
+    pub fn load(files: &'a [GgufFile], devs: &[i32], cfg: Option<&tier::TierCfg>) -> R<Self> {
+        let devs = devs.to_vec();
+        let nc = devs.len();
+        if !(nc == 1 && cfg.is_some() || nc == 2 && cfg.is_none()) {
+            return Err("--tp needs two cards, or one card with --expert-vram".into());
+        }
         // V2: the weights in shared chunks (no 2 MiB rounding per tensor); `WM_ARENA=0` reverts
         let _arena = cu::mem::arena();
         let tl = std::time::Instant::now();
@@ -190,7 +209,7 @@ impl<'a> TpEngine<'a> {
                 DevMat::from_raw(&v, ty, r2, k2)
             }
         };
-        let mut resident = [0usize; 2];
+        let mut resident = vec![0usize; nc];
         let mut layers = vec![];
         for l in 0..n_layer {
             let b = |s: &str| format!("blk.{l}.{s}");
@@ -203,9 +222,15 @@ impl<'a> TpEngine<'a> {
                 let _m = cu::mem::scope(cu::mem::Tag::WDense);
                 let mixer = if has("ssm_out.weight") {
                     // K heads 8c..8c+7; V heads 8c..8c+7 and 16+8c..16+8c+7 (V head j uses K head j % 16)
-                    let qkv: Vec<Range<usize>> = vec![r(1024 * c, 1024), r(2048 + 1024 * c, 1024), r(4096 + 1024 * c, 1024), r(6144 + 1024 * c, 1024)];
-                    let vrows: Vec<Range<usize>> = vec![r(1024 * c, 1024), r(2048 + 1024 * c, 1024)];
-                    let vheads: Vec<Range<usize>> = vec![r(8 * c, 8), r(16 + 8 * c, 8)];
+                    let (qkv, vrows, vheads): (Vec<Range<usize>>, Vec<Range<usize>>, Vec<Range<usize>>) = if nc == 1 {
+                        (vec![r(0, 8192)], vec![r(0, 4096)], vec![r(0, 32)])
+                    } else {
+                        (
+                            vec![r(1024 * c, 1024), r(2048 + 1024 * c, 1024), r(4096 + 1024 * c, 1024), r(6144 + 1024 * c, 1024)],
+                            vec![r(1024 * c, 1024), r(2048 + 1024 * c, 1024)],
+                            vec![r(8 * c, 8), r(16 + 8 * c, 8)],
+                        )
+                    };
                     let w = cu::GdnWeights {
                         conv_w: into_f32(DevMat::shard(files, &b("ssm_conv1d.weight"), Some(&qkv), None)?, "conv")?,
                         a: into_f32(DevMat::shard(files, &b("ssm_a"), None, Some(&vheads))?, "ssm_a")?,
@@ -242,8 +267,10 @@ impl<'a> TpEngine<'a> {
                     }
                 } else {
                     // q heads 8c..8c+7 ([q | gate] 512 rows each), kv head c
-                    let qr = [r(4096 * c, 4096)];
-                    let kr = [r(256 * c, 256)];
+                    let (qn, kn, on) = (8192 / nc, 512 / nc, 4096 / nc);
+                    let qr = [r(qn * c, qn)];
+                    let kr = [r(kn * c, kn)];
+                    let or = [r(on * c, on)];
                     let parts = [("attn_q.weight", &qr), ("attn_k.weight", &kr), ("attn_v.weight", &kr)];
                     let all_q8 = parts.iter().all(|(n, _)| tensor(files, &b(n)).map(|t| t.1 == dequant::Q8_0 && t.2 == D).unwrap_or(false));
                     if pack_attn && all_q8 {
@@ -260,16 +287,16 @@ impl<'a> TpEngine<'a> {
                             rows,
                             q_norm: dev_f32(files, &b("attn_q_norm.weight"))?,
                             k_norm: dev_f32(files, &b("attn_k_norm.weight"))?,
-                            out: proj(&b("attn_output.weight"), None, Some(&[r(2048 * c, 2048)]))?,
+                            out: proj(&b("attn_output.weight"), None, Some(&or[..]))?,
                         }
                     } else {
                     Mixer::Attn {
-                        q: proj(&b("attn_q.weight"), Some(&[r(4096 * c, 4096)]), None)?,
-                        k: proj(&b("attn_k.weight"), Some(&[r(256 * c, 256)]), None)?,
-                        v: proj(&b("attn_v.weight"), Some(&[r(256 * c, 256)]), None)?,
+                        q: proj(&b("attn_q.weight"), Some(&qr[..]), None)?,
+                        k: proj(&b("attn_k.weight"), Some(&kr[..]), None)?,
+                        v: proj(&b("attn_v.weight"), Some(&kr[..]), None)?,
                         q_norm: dev_f32(files, &b("attn_q_norm.weight"))?,
                         k_norm: dev_f32(files, &b("attn_k_norm.weight"))?,
-                        out: proj(&b("attn_output.weight"), None, Some(&[r(2048 * c, 2048)]))?,
+                        out: proj(&b("attn_output.weight"), None, Some(&or[..]))?,
                     }
                     }
                 };
@@ -296,7 +323,7 @@ impl<'a> TpEngine<'a> {
                 let _m = cu::mem::scope(cu::mem::Tag::WExperts);
                 let (gb, gty, gk, grows) = tensor(files, &b("ffn_gate_exps.weight"))?;
                 let ff_all = grows / n_exp;
-                let ff = ff_all / 2;
+                let ff = ff_all / nc;
                 let erows: Vec<Range<usize>> = (0..n_exp).map(|ex| r(ex * ff_all + ff * c, ff)).collect();
                 let q6 = |name: &str, rs: Option<&[Range<usize>]>, cs: Option<&[Range<usize>]>| -> R<DeviceBuffer<u8>> {
                     let (bb, ty, k, rows) = tensor(files, &b(name))?;
@@ -316,12 +343,15 @@ impl<'a> TpEngine<'a> {
                     }
                 };
                 let _ = (gb, gty, gk);
-                let gate_exps = q6("ffn_gate_exps.weight", Some(&erows), None)?;
-                let up_exps = q6("ffn_up_exps.weight", Some(&erows), None)?;
-                let down_exps = q6("ffn_down_exps.weight", None, Some(&[r(ff * c, ff)]))?;
+                let (gate_exps, up_exps, down_exps) = if cfg.is_some() {
+                    let none = || DeviceBuffer::new(1).map_err(e); // in the store
+                    (none()?, none()?, none()?)
+                } else {
+                    (q6("ffn_gate_exps.weight", Some(&erows), None)?, q6("ffn_up_exps.weight", Some(&erows), None)?, q6("ffn_down_exps.weight", None, Some(&[r(ff * c, ff)]))?)
+                };
                 lt[3] += t_l.elapsed().as_secs_f64();
                 let t_l = std::time::Instant::now();
-                let sff = tensor(files, &b("ffn_gate_shexp.weight"))?.3 / 2;
+                let sff = tensor(files, &b("ffn_gate_shexp.weight"))?.3 / nc;
                 let layer = TpLayer {
                     ple,
                     attn_hc: { let _m = cu::mem::scope(cu::mem::Tag::WHc); Gr::load(files, &b("hc_attn"), true)? },
@@ -366,9 +396,7 @@ impl<'a> TpEngine<'a> {
                 pair.push(layer);
                 lt[4] += t_l.elapsed().as_secs_f64();
             }
-            let p1 = pair.pop().unwrap();
-            let p0 = pair.pop().unwrap();
-            layers.push([p0, p1]);
+            layers.push(pair);
         }
         if std::env::var("WM_LOAD_TIME").as_deref() == Ok("1") {
             eprintln!("[load] reference {:.1} s, mixers {:.1} s, ple {:.1} s, experts {:.1} s, rest {:.1} s; layers done at {:.1} s", lt[0], lt[1], lt[2], lt[3], lt[4], tl.elapsed().as_secs_f64());
@@ -385,7 +413,7 @@ impl<'a> TpEngine<'a> {
             let _m = cu::mem::scope(cu::mem::Tag::WHc);
             out_hc.push(Gr::load(files, "output_hc", false)?);
             let _m2 = cu::mem::scope(cu::mem::Tag::WHead);
-            let rs = if c == 0 { 0..half } else { half..head_rows };
+            let rs = if nc == 1 { 0..head_rows } else if c == 0 { 0..half } else { half..head_rows };
             head.push(proj("output.weight", Some(&[rs]), None)?);
             resident[c] += out_hc[c].bytes() + head[c].bytes();
         }
@@ -394,11 +422,7 @@ impl<'a> TpEngine<'a> {
             .find_map(|f| f.metadata.get("qwen4exp.rope.freq_base"))
             .and_then(|v| v.as_f64())
             .ok_or("missing rope.freq_base")? as f32;
-        let h1 = head.pop().unwrap();
-        let h0 = head.pop().unwrap();
-        let head0_planes = matches!(h0, DevMat::Q8Planes(..));
-        let o1 = out_hc.pop().unwrap();
-        let o0 = out_hc.pop().unwrap();
+        let head0_planes = matches!(head[0], DevMat::Q8Planes(..));
         // E071: shared-K attention scores (default; WM_ATTN_SCORE8=0 reverts)
         let score8 = std::env::var("WM_ATTN_SCORE8").as_deref() != Ok("0");
         for &d in devs.iter() {
@@ -406,11 +430,34 @@ impl<'a> TpEngine<'a> {
             cu::attn_set_score8(score8).map_err(e)?;
             cu::qsa_comp_init().map_err(e)?;
         }
+        // E078 (`WM_MTP`): two cards only so far
+        let mtp = match std::env::var("WM_MTP") {
+            Ok(dir) if !dir.is_empty() => {
+                if nc == 1 {
+                    return Err("the MTP drafter (WM_MTP) needs two cards".into());
+                }
+                let _m = cu::mem::scope(cu::mem::Tag::MtpWeights);
+                let share = head0_planes.then_some(half);
+                Some(mtp::Mtp::load(files, &dir, devs[0], &reference, share, Some(devs[1]))?)
+            }
+            _ => None,
+        };
+        // last, so that a budget too large for the card fails on the slots and not on a dense weight
+        let store = match cfg {
+            Some(cfg) => {
+                // a prompt chunk may use every expert of a layer at once
+                let st = stream::ExpertStore::load(files, devs[0], n_layer, n_exp, n_exp, cfg, true)?;
+                resident[0] += st.vram();
+                Some(std::cell::RefCell::new(st))
+            }
+            None => None,
+        };
         Ok(TpEngine {
             devs,
             layers,
-            out_hc: [o0, o1],
-            head: [h0, h1],
+            out_hc,
+            head,
+            store,
             rope_dims: meta_u("qwen4exp.rope.dimension_count")? as usize,
             rope_base,
             resident,
@@ -421,20 +468,31 @@ impl<'a> TpEngine<'a> {
             ar_direct: std::env::var("WM_AR_DIRECT").as_deref() == Ok("1")
                 && std::env::var("WM_AR_MAPPED").as_deref() != Ok("0")
                 && std::env::var("WM_Q8_PLANES").as_deref() == Ok("1"),
-            mtp: match std::env::var("WM_MTP") {
-                Ok(dir) if !dir.is_empty() => {
-                    let _m = cu::mem::scope(cu::mem::Tag::MtpWeights);
-                    let share = head0_planes.then_some(half);
-                    Some(mtp::Mtp::load(files, &dir, devs[0], &reference, share, Some(devs[1]))?)
-                }
-                _ => None,
-            },
+            mtp,
             reference,
         })
     }
 
-    pub fn devices(&self) -> [i32; 2] {
-        self.devs
+    pub fn devices(&self) -> &[i32] {
+        &self.devs
+    }
+    /// Cards: 1 or 2.
+    fn nc(&self) -> usize {
+        self.devs.len()
+    }
+    /// Both cards, for what exists on two only.
+    fn two(&self) -> R<[i32; 2]> {
+        match self.devs[..] {
+            [a, b] => Ok([a, b]),
+            _ => Err("verify windows and the MTP drafter need two cards".into()),
+        }
+    }
+    /// p40: the streamed experts' counters and how many misses went through the file mapping.
+    pub fn stream_stats(&self) -> Option<(tier::Stats, u64)> {
+        self.store.as_ref().map(|s| s.borrow().stats())
+    }
+    pub fn stream_describe(&self) -> Option<String> {
+        self.store.as_ref().map(|s| s.borrow().describe())
     }
 
     /// A state with the default capacity: `WM_MAX_CTX` or ATTN_MAX_CTX (2048).
@@ -479,7 +537,7 @@ impl<'a> TpEngine<'a> {
             cu::synchronize().map_err(e)?;
         }
         let pos = st.pos;
-        let devs = self.devs;
+        let devs = &self.devs;
         let mut bufs = vec![];
         for (c, b) in Self::ck_bufs(st) {
             cu::set_device(devs[c]).map_err(e)?;
@@ -498,7 +556,7 @@ impl<'a> TpEngine<'a> {
             cu::set_device(d).map_err(e)?;
             cu::synchronize().map_err(e)?;
         }
-        let devs = self.devs;
+        let devs = &self.devs;
         let bufs = Self::ck_bufs(st);
         if bufs.len() != ck.bufs.len() {
             return Err("checkpoint from a different state layout".into());
@@ -527,9 +585,9 @@ impl<'a> TpEngine<'a> {
         let reserve = std::env::var("WM_KV_RESERVE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4096) << 20;
         let cur = cu::cur_device();
         let mut fits = true;
-        for c in 0..2 {
+        for c in 0..self.nc() {
             let n = self.layers.iter().filter(|p| matches!(p[c].mixer, Mixer::Attn { .. } | Mixer::AttnPacked { .. })).count();
-            let need = n * cap * cu::kv_row_bytes(1);
+            let need = n * cap * cu::kv_row_bytes(2 / self.nc());
             cu::set_device(self.devs[c]).map_err(e)?;
             let free = cu::mem_info().0;
             fits &= free >= need + reserve;
@@ -545,6 +603,7 @@ impl<'a> TpEngine<'a> {
     /// on every token (key caches) and selects the attended tokens once a query sees more than 2048 + 3.
     pub fn new_state_ctx(&self, cap: usize) -> R<TpState> {
         let cap = cap.max(1).div_ceil(4) * 4;
+        let nc = self.nc();
         let qsa_on = cap > cu::ATTN_MAX_CTX;
         // C2: KV storage. `WM_KV_STORAGE=resident|paged|auto` (auto: paged past 64K unless the whole KV fits, T023);
         // `WM_KV_RESIDENT` = pool positions per layer and card beyond the fixed first 2048 (default 16384)
@@ -563,30 +622,31 @@ impl<'a> TpEngine<'a> {
                 let _m = cu::mem::scope(cu::mem::Tag::PleState);
                 st.push(LayerState {
                     mix: match l.mixer {
-                        Mixer::Gdn { .. } | Mixer::GdnPacked { .. } => MixState::Gdn(cu::GdnDevState::with_heads(8, 16).map_err(e)?),
-                        Mixer::Attn { .. } | Mixer::AttnPacked { .. } if paged => MixState::Attn(cu::AttnDevState::with_heads_paged(8, 1, cap, n_slots).map_err(e)?),
-                        Mixer::Attn { .. } | Mixer::AttnPacked { .. } => MixState::Attn(cu::AttnDevState::with_heads_ctx(8, 1, cap).map_err(e)?),
+                        Mixer::Gdn { .. } | Mixer::GdnPacked { .. } => MixState::Gdn(cu::GdnDevState::with_heads(16 / nc, 32 / nc).map_err(e)?),
+                        Mixer::Attn { .. } | Mixer::AttnPacked { .. } if paged => MixState::Attn(cu::AttnDevState::with_heads_paged(16 / nc, 2 / nc, cap, n_slots).map_err(e)?),
+                        Mixer::Attn { .. } | Mixer::AttnPacked { .. } => MixState::Attn(cu::AttnDevState::with_heads_ctx(16 / nc, 2 / nc, cap).map_err(e)?),
                     },
                     ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
                     qsa: if qsa_on && l.qsa.is_some() { Some(cu::QsaCache::new(qsa_rows0(cap)).map_err(e)?) } else { None },
                 });
             }
-            let s1 = st.pop().unwrap();
-            let s0 = st.pop().unwrap();
-            layers.push([s0, s1]);
+            layers.push(st);
         }
         let mut sc = vec![];
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             let l0 = &self.layers[0][c];
             let _m = cu::mem::scope(cu::mem::Tag::ScratchDecode);
             let mut s = Scratch::new(l0.router.rows(), 8 * l0.ff, [1, 1, 1], Some(self.head[c].rows()))?;
+            if nc == 1 {
+                s.big = DeviceBuffer::new(proj_width(1)).map_err(e)?;
+            }
             if qsa_on {
-                s.qsa = Some(cu::QsaScratch::new(cap, 1, 8).map_err(e)?);
+                s.qsa = Some(cu::QsaScratch::new(cap, 1, 16 / nc).map_err(e)?);
             }
             sc.push(s);
         }
-        let ar = cu::Allreduce2::new(self.devs, D).map_err(e)?;
+        let ar = if nc == 2 { Some(cu::Allreduce2::new(self.two()?, D).map_err(e)?) } else { None };
 
         let mtp = match &self.mtp {
             Some(m) => {
@@ -596,7 +656,7 @@ impl<'a> TpEngine<'a> {
             }
             None => None,
         };
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], tok: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], tok: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps && nc == 2 })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).
@@ -663,7 +723,7 @@ impl<'a> TpEngine<'a> {
         };
         // SAFETY: `qkv` points at a scratch buffer (sc.big) that is not written by the calls below.
         let qkv = unsafe { &*qkv };
-        let o_stride = if o_stride == 0 { 8 * 256 } else { o_stride };
+        let o_stride = if o_stride == 0 { 4096 / self.nc() } else { o_stride };
         let MixState::Attn(ast) = &mut ls.mix else {
             return Ok(());
         };
@@ -909,7 +969,7 @@ impl<'a> TpEngine<'a> {
     }
 
     /// This card's half of the MoE output (routed ff half + shared ff half) into sc.y.
-    fn moe(&self, l: &TpLayer, sc: &mut Scratch) -> R<()> {
+    fn moe(&self, li: usize, l: &TpLayer, sc: &mut Scratch) -> R<()> {
         let k = self.reference.n_used();
         // the shared expert (T009: a parallel branch of the captured graph; it shares only x with the routed experts)
         let br = sc.moe_branch(|sc| {
@@ -934,7 +994,14 @@ impl<'a> TpEngine<'a> {
         l.router.mv(&sc.x, &mut sc.logits_r)?; // rows: experts (+ the shared-expert gate when merged)
         let merged = l.router.rows() == self.reference.n_expert() + 1;
         cu::moe_route(&sc.logits_r, self.reference.n_expert(), k, &mut sc.ids, &mut sc.wts).map_err(e)?;
-        if l.padded {
+        if let Some(st) = &self.store {
+            // the one host sync of the layer: the ids decide which experts must be copied in
+            let ids = sc.ids.slice(0, k).to_vec().map_err(e)?;
+            let mut st = st.borrow_mut();
+            let v = st.slots(li, &ids, false)?;
+            cu::moe_gate_up_slot8(&v, &sc.x, &mut sc.act, l.ff, D).map_err(e)?;
+            cu::moe_down_slot8(&v, &sc.wts, &sc.act, &mut sc.y, l.ff, D).map_err(e)?;
+        } else if l.padded {
             cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
             cu::moe_down_q6k_p(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
         } else {
@@ -964,7 +1031,7 @@ impl<'a> TpEngine<'a> {
             l.router.rows() == self.reference.n_expert() + 1,
             if env("WM_ROUTE_BLOCK").is_empty() { "warp" } else { "block" },
             if env("WM_AR_MAPPED") == "0" { "copy" } else { "mapped" },
-            env("WM_GRAPH") == "1" && !self.taps,
+            env("WM_GRAPH") == "1" && !self.taps && self.nc() == 2,
             if env("WM_LEGACY_STREAM") == "1" { "legacy" } else { "per-device" },
             self.layers.iter().any(|p| matches!(p[0].mixer, Mixer::GdnPacked { .. })),
             self.layers.iter().any(|p| matches!(p[0].mixer, Mixer::AttnPacked { .. })),
@@ -1009,7 +1076,7 @@ impl<'a> TpEngine<'a> {
         if let Some(ts) = st.tok.as_ref() {
             // RC2-G11: card 0's shard by an async copy behind the graph; card 1's once card 0's stream (which the graph
             // joins) has finished, so card 1's stream needs no cross-card wait
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 if c == 0 {
                     cu::copy_d2h_async(&ts.am, 0, &st.sc[0].am, 4).map_err(e)?;
@@ -1020,12 +1087,12 @@ impl<'a> TpEngine<'a> {
                 }
             }
             let v = ts.am.as_slice();
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 shards.push(([v[4 * c], v[4 * c + 1], v[4 * c + 2]], off));
                 off += self.head[c].rows();
             }
         } else {
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 cu::stream_synchronize().map_err(e)?;
                 let v = st.sc[c].am.to_vec().map_err(e)?;
@@ -1042,7 +1109,7 @@ impl<'a> TpEngine<'a> {
     fn launch_graph(&self, st: &TpState, head: bool) -> R<()> {
         let g = if head { &st.graph } else { &st.graph_nohead };
         let g = g.as_ref().unwrap();
-        let Some(ts) = st.tok.as_ref() else {
+        let (Some(ts), Ok(_)) = (st.tok.as_ref(), self.two()) else {
             cu::set_device(self.devs[0]).map_err(e)?;
             return g.launch().map_err(e);
         };
@@ -1099,7 +1166,7 @@ impl<'a> TpEngine<'a> {
         cu::set_device(self.devs[0]).map_err(e)?;
         cu::stream_synchronize().map_err(e)?; // a graph launch completes when every node, on both cards, has
         let mut logits = vec![];
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             cu::stream_synchronize().map_err(e)?;
             if head {
@@ -1131,18 +1198,17 @@ impl<'a> TpEngine<'a> {
         if tok_stage_on() {
             if st.tok.is_none() {
                 let mut ev = vec![];
-                for c in 0..2 {
+                for c in 0..self.nc() {
                     cu::set_device(self.devs[c]).map_err(e)?;
                     ev.push((cu::Event::new().map_err(e)?, cu::Event::new().map_err(e)?));
                 }
-                let (d1, o1) = ev.pop().unwrap();
-                let (d0, o0) = ev.pop().unwrap();
+                let (done, order) = ev.into_iter().unzip();
                 st.tok = Some(TokStage {
                     f: cu::PinnedHost::new(2 * D).map_err(e)?,
                     p: cu::PinnedHost::new(1).map_err(e)?,
                     am: cu::PinnedHost::new(8).map_err(e)?,
-                    done: [d0, d1],
-                    order: [o0, o1],
+                    done,
+                    order,
                     used: false,
                 });
             }
@@ -1164,7 +1230,7 @@ impl<'a> TpEngine<'a> {
                 }
                 ts.p.as_mut_slice()[0] = pos as i32;
             }
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let sc = &mut st.sc[c];
                 cu::copy_h2d_async(&mut sc.x, &ts.f, 0, D).map_err(e)?;
@@ -1182,7 +1248,7 @@ impl<'a> TpEngine<'a> {
         for _ in 0..4 {
             hv.extend_from_slice(&emb);
         }
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             let sc = &mut st.sc[c];
             sc.h.copy_from(&hv).map_err(e)?;
@@ -1219,7 +1285,7 @@ impl<'a> TpEngine<'a> {
     /// Every kernel and exchange of a token (no host copies unless taps are on).
     fn body(&self, st: &mut TpState, taps: &mut Vec<Vec<f32>>, routing: &mut Vec<Vec<(usize, f32)>>, head: bool) -> R<()> {
         for (li, pair) in self.layers.iter().enumerate() {
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc, ls) = (&pair[c], &mut st.sc[c], &mut st.layers[li][c]);
                 if let (Some(p), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
@@ -1229,42 +1295,42 @@ impl<'a> TpEngine<'a> {
                 }
                 TpEngine::gr(&l.attn_hc, sc)?;
                 // E051: the output projection also writes its partial into the next exchange slot
-                let slot = if self.ar_direct { Some(st.ar.next_slot(c, D)) } else { None };
+                let slot = if self.ar_direct { st.ar.as_ref().map(|ar| ar.next_slot(c, D)) } else { None };
                 self.mixer(l, ls, sc, slot)?;
             }
             // E061: exchange + inject fused (WM_ADD_INJECT=0 reverts); taps read o / y afterwards only via h
-            let fuse = self.add_inject && !self.ar_direct;
-            {
+            let fuse = self.add_inject && !self.ar_direct && st.ar.is_some();
+            if let Some(ar) = st.ar.as_mut() {
                 let (a, b) = st.sc.split_at_mut(1);
                 let (sa, sb) = (&mut a[0], &mut b[0]);
                 if fuse {
-                    st.ar.run_inject(&mut sa.o, &mut sb.o, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj).map_err(e)?;
+                    ar.run_inject(&mut sa.o, &mut sb.o, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj).map_err(e)?;
                 } else if self.ar_direct {
-                    st.ar.run_staged(&mut sa.o, &mut sb.o, D).map_err(e)?;
+                    ar.run_staged(&mut sa.o, &mut sb.o, D).map_err(e)?;
                 } else {
-                    st.ar.run(&mut sa.o, &mut sb.o, D).map_err(e)?;
+                    ar.run(&mut sa.o, &mut sb.o, D).map_err(e)?;
                 }
             }
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc) = (&pair[c], &mut st.sc[c]);
                 if !fuse {
                     cu::hc_inject(&mut sc.h, &sc.o, &sc.hc.inj).map_err(e)?;
                 }
                 TpEngine::gr(&l.ffn_hc, sc)?;
-                self.moe(l, sc)?;
+                self.moe(li, l, sc)?;
             }
-            {
+            if let Some(ar) = st.ar.as_mut() {
                 let (a, b) = st.sc.split_at_mut(1);
                 let (sa, sb) = (&mut a[0], &mut b[0]);
                 if fuse {
-                    st.ar.run_inject(&mut sa.y, &mut sb.y, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj).map_err(e)?;
+                    ar.run_inject(&mut sa.y, &mut sb.y, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj).map_err(e)?;
                 } else {
-                    st.ar.run(&mut sa.y, &mut sb.y, D).map_err(e)?;
+                    ar.run(&mut sa.y, &mut sb.y, D).map_err(e)?;
                 }
             }
             if !fuse {
-                for c in 0..2 {
+                for c in 0..self.nc() {
                     cu::set_device(self.devs[c]).map_err(e)?;
                     let sc = &mut st.sc[c];
                     cu::hc_inject(&mut sc.h, &sc.y, &sc.hc.inj).map_err(e)?;
@@ -1282,7 +1348,7 @@ impl<'a> TpEngine<'a> {
         if !head {
             return Ok(());
         }
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             let sc = &mut st.sc[c];
             TpEngine::gr(&self.out_hc[c], sc)?;

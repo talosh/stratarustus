@@ -80,6 +80,7 @@ impl<'a> TpEngine<'a> {
         self.win_state(st)
     }
     pub(super) fn win_state(&self, st: &mut TpState) -> R<()> {
+        let devs = self.two()?;
         if st.win.is_none() {
             let mut sc = vec![];
             for c in 0..2 {
@@ -116,7 +117,7 @@ impl<'a> TpEngine<'a> {
             let done1 = cu::Event::new().map_err(e)?;
             st.win = Some(WinState {
                 sc,
-                ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)?,
+                ar: cu::Allreduce2::new(devs, WMAX * D).map_err(e)?,
                 pending: None,
                 stage: [s0, s1],
                 next_stage: 0,

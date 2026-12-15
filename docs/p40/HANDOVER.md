@@ -6,9 +6,29 @@ Read AGENTS.md, then this file, then [STATUS.md](STATUS.md) (this folder). Desig
 
 - The fastest correct Qwen4-35B-A3B engine on **one Tesla P40 (24 GB) with 96K context**, served as one llama-ctl
   profile on the P40 host. Branch `p40`, separate from production on the 2x P5000 host (main, q6-rc2).
-- Starting quant: the owner expected Q5 or Q4, because Q6 does not fit 24 GB. With experts streamed from RAM, **Q6 decodes
-  within 7% of Q4** (P012), so Q6 is the proposed start; the owner decides. A Q4 / Q5 default would still need an owner
-  amendment in docs/BRIEF.md (AGENTS.md rule 1).
+- Starting quant: **Q6** (owner, 2026-12-15). With experts streamed from RAM it decodes within 7% of Q4 (P012).
+- MTP comes after the basics: prompt speed, decode, 96K (owner, 2026-12-15).
+
+## Resume here (parked 2026-12-15)
+
+1. Read [STATUS.md](STATUS.md) (numbers, next actions) and P013 / P014 in [EXPERIMENTS.md](EXPERIMENTS.md).
+2. Build (below), then `bench/p40/pin_check.sh --apply` (the pin is lost on reboot).
+3. The fast path on one card:
+   ```sh
+   WM_Q8_PLANES=1 WM_PF_TIME=1 bench/p40/run.sh <run dir> <name> generate --tp --gpus {gpu} \
+     --tokens-file bench/m5/prompts/l4-json.ids --max-new 256 --expert-vram 17.5 --expert-ram 10.8 \
+     --expert-profile bench/runs/p40-p003-routing-20261215/heldout-q6-l4-json.txt <Q6 trunk> <Q6 PLE shard>
+   ```
+   `{gpu}` stays literal: run.sh fills it in. `WM_Q8_PLANES=1` is required: without it the chunked prompt is off and the
+   engine asks for windows, which need two cards. `WM_MAX_CTX` raises the context (untested here).
+4. Accuracy: `ref-forward <out> --tp --gpu <dev> --no-taps --score-tail 256 ...` against the old engine with `WM_ACT=f32`
+   (no `--tp`, `--logits-from n-257`), compared by `bench/oracle/kl.py`.
+
+How it works: `crates/wm-engine/src/tp.rs` takes one or two cards (`devs`); on one card there is no exchange and
+`store` (`stream.rs`) holds the experts in the `q6k_split8` layout, the same size as the file's. Launches get experts as
+slot numbers by value (`SlotView`; kernels `moe_*_slot8` for decode, `moe_*_slots` for chunks).
+Checks: `WM_GPU_TESTS=1 WM_GPU=<dev> cargo test --release -p wm-cuda --test moe_slots` (slots must give the resident
+kernels' bits; built, **not yet run** when parked).
 
 ## Environment on the P40 host
 
@@ -50,12 +70,10 @@ PLE table types (GGUF headers, 2026-12-14): IQ4_NL in the Q4 shard, Q5_1 in the 
 
 ## What exists for one card today
 
-- The fast engine (H2 / `--tp`, windows, MTP, serve) is **two-card only**. The single-card path is the v0 reference
-  `ref-forward --gpu <dev>` (experts streamed from host per token). P001: it runs Q6 on the P40 (2.4 GiB resident,
-  0.66–4 s per position; timings unverified).
-- The TP loader expects **Q6_K** routed experts (and Q8_0 from the RTX 6000 work).
-- The one-card engine also streams Q4_K / Q5_K / Q6_K experts from RAM (next section). It is still the token-by-token
-  engine: 2,048 tokens of context, no windows, MTP or graphs.
+- `--tp` with one card and `--expert-vram`: the fast engine, Q6_K experts only (above). No graphs, windows, MTP or serve.
+- Without `--tp`: the older token-by-token engine, 2,048 tokens of context, Q4_K / Q5_K / Q6_K experts streamed. It is the
+  reference for the fast one.
+- Without `--expert-vram`: the v0 path, every expert copied per token (P001).
 
 ## Streamed experts
 
@@ -108,18 +126,11 @@ tokens over both P5000s, docs/Q6_DEPLOYMENT.md) − MTP drafter (~1 GB) − work
 fully resident with MTP at 96K**, so every option needs a cold-expert tier in host RAM (or Q4 without MTP at first).
 The real cost is the routed *mass* that misses the card, not the bytes: measure it.
 
-## Next steps (proposed, in order)
+## Next steps
 
-1. Done: correctness on the P40 (P010, P011), routing mass (P003), floor timings (P002, P012).
-2. **Longer and more varied prompts** for the hot list (P003 used 3,190 tokens of English code / prose / JSON), once the
-   engine reads past 2,048 tokens.
-3. **Design the single-card engine:** one-card H2 placement (all layers on one device, no exchanges), resident hot
-   experts + host cold tier (CPU SSE4.2 compute vs PCIe fetch of misses; PCIe 3.0 x16 here, not 2.0), KV for 96K,
-   PLE in host RAM (watch the 31 GiB limit with the Q6 shard).
-4. **Q4_K / Q5_K experts:** f32-activation kernels done (P005). Open: DP4A versions, then the owner's precision tuning.
-5. **Production:** llama-ctl profile `strata-p40-96k` (unit `strata-p40-96k.service`, config
-   `$P40_INSTALL/serve/strata-p40-96k.json`, binary `$P40_INSTALL/bin/strata-wm`); add the console model-map line;
-   the unit resets clocks (`nvidia-smi -rac`) at start.
+In [STATUS.md](STATUS.md). Production, later: llama-ctl profile `strata-p40-96k` (unit `strata-p40-96k.service`, config
+`$P40_INSTALL/serve/strata-p40-96k.json`, binary `$P40_INSTALL/bin/strata-wm`); add the console model-map line; the unit
+resets clocks (`nvidia-smi -rac`) at start.
 
 ## llama-ctl on the P40 host
 

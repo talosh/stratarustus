@@ -395,12 +395,14 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
         .filter(|s| !s.is_empty())
         .map(|s| s.parse().map_err(|e| format!("token {s}: {e}")))
         .collect::<Result<_, _>>()?;
-    if score_tail.is_some() && (!tp || !matches!(gpus.as_deref(), Some([_, _]))) {
-        return Err("--score-tail needs --gpus a,b --tp".into());
+    // the fast engine: two cards, or one with streamed experts
+    let fast = tp && (matches!(gpus.as_deref(), Some([_, _])) || gpu.is_some() && xp.cfg()?.is_some());
+    if score_tail.is_some() && !fast {
+        return Err("--score-tail needs --tp with --gpus a,b, or with --gpu a and --expert-vram".into());
     }
     if let Some(prefixes) = &mut prefill_prefixes {
-        if !tp || !matches!(gpus.as_deref(), Some([_, _])) {
-            return Err("--prefill-prefixes needs --gpus a,b --tp".into());
+        if !fast {
+            return Err("--prefill-prefixes needs --tp with --gpus a,b, or with --gpu a and --expert-vram".into());
         }
         let max_prefix = tokens.len().min(std::env::var("WM_MAX_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(wm_cuda::ATTN_MAX_CTX));
         if prefixes.iter().any(|&n| n == 0 || n > max_prefix) {
@@ -428,14 +430,15 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
         Some(pl) => {
             let t0 = std::time::Instant::now();
             let tp_devs = if tp {
-                match &gpus {
-                    Some(g) if g.len() == 2 => Some([g[0], g[1]]),
-                    _ => return Err("--tp needs --gpus a,b".into()),
+                match (&gpus, gpu) {
+                    (Some(g), _) if g.len() == 2 => Some(g.clone()),
+                    (None, Some(d)) if pl.stream.is_some() => Some(vec![d]),
+                    _ => return Err("--tp needs --gpus a,b, or --gpu a with --expert-vram".into()),
                 }
             } else {
                 None
             };
-            let mut en = wm_engine::AnyEngine::load(&ggufs, pl, tp_devs)?;
+            let mut en = wm_engine::AnyEngine::load(&ggufs, pl, tp_devs.as_deref())?;
             en.set_taps(!no_taps && prefill_prefixes.is_none() && score_tail.is_none());
             eprintln!("engine: {}; loaded in {:.1} s", en.describe(), t0.elapsed().as_secs_f64());
             Some(en)
@@ -600,22 +603,22 @@ fn generate(args: &[String]) -> Result<(), String> {
     };
     let pl = match xp.cfg()? {
         None => pl,
-        Some(cfg) if gpus.len() == 1 && !tp => wm_engine::Placement::one_card_streamed(gpus[0], cfg),
+        Some(cfg) if gpus.len() == 1 => wm_engine::Placement::one_card_streamed(gpus[0], cfg),
         Some(_) => return Err("--expert-vram needs one card (--gpus <dev>)".into()),
     };
     let t0 = std::time::Instant::now();
     let tp_devs = if tp {
-        if gpus.len() != 2 {
-            return Err("--tp needs --gpus a,b".into());
+        if gpus.len() != 2 && pl.stream.is_none() {
+            return Err("--tp needs --gpus a,b, or one card with --expert-vram".into());
         }
-        Some([gpus[0], gpus[1]])
+        Some(gpus.clone())
     } else {
         None
     };
     // E083: MTP speculation is the default (L5 suite passed, E082) when <model dir>/mtp-rt exists, with --tp, window
     // prefill and no logits dump. Any explicit WM_SPEC / WM_MTP wins; WM_SPEC=off gives plain greedy decoding.
     let envs = |k: &str| std::env::var(k).unwrap_or_default();
-    if tp && logits_out.is_none() && std::env::var_os("WM_SPEC").is_none() && std::env::var_os("WM_MTP").is_none() && envs("WM_PROMPT_SKIP_HEAD") != "0" && envs("WM_WIN_PREFILL") != "0" {
+    if tp && gpus.len() == 2 && logits_out.is_none() && std::env::var_os("WM_SPEC").is_none() && std::env::var_os("WM_MTP").is_none() && envs("WM_PROMPT_SKIP_HEAD") != "0" && envs("WM_WIN_PREFILL") != "0" {
         let dir = pos.first().and_then(|p| std::path::Path::new(p).parent()).map(|d| d.join("mtp-rt"));
         if let Some(dir) = dir.filter(|d| d.join("dense.txt").exists() && d.join("experts.bin").exists()) {
             std::env::set_var("WM_MTP", &dir);
@@ -623,7 +626,7 @@ fn generate(args: &[String]) -> Result<(), String> {
             eprintln!("mtp: speculative decoding on by default ({}); WM_SPEC=off disables", dir.display());
         }
     }
-    let mut en = wm_engine::AnyEngine::load(&ggufs, pl, tp_devs)?;
+    let mut en = wm_engine::AnyEngine::load(&ggufs, pl, tp_devs.as_deref())?;
     en.set_taps(false);
     eprintln!("engine: {}; loaded in {:.1} s", en.describe(), t0.elapsed().as_secs_f64());
     let mdevs: Vec<i32> = gpus.iter().map(|&g| g as i32).collect();
@@ -962,7 +965,7 @@ fn window_test(args: &[String]) -> Result<(), String> {
     let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
     let pl = wm_engine::Placement { split: vec![(0, 0), (1, 21)], resident_experts: true, stream: None };
-    let mut en = wm_engine::AnyEngine::load(&ggufs, pl, Some([0, 1]))?;
+    let mut en = wm_engine::AnyEngine::load(&ggufs, pl, Some(&[0, 1]))?;
     en.set_taps(false);
     eprintln!("engine: {}", en.describe());
     let prompt: Vec<u32> = vec![760, 6511, 314, 9338, 369, 11751, 13, 561, 6511, 314, 9564, 369];

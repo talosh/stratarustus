@@ -1,0 +1,3 @@
+reference bench/runs/p40-p014-prefill-20261215/raw/l4-prose-old-f32: 257 positions
+bench/runs/p40-p014-prefill-20261215/raw/l4-prose-old-int8: n=257 KL mean 1.971e-02 p50 9.588e-03 max 9.039e-01; top-1 94.16%  top-5 overlap 92.37%
+bench/runs/p40-p014-prefill-20261215/raw/l4-prose-new: n=256 KL mean 1.917e-02 p50 9.200e-03 max 3.280e-01; top-1 96.09%  top-5 overlap 91.48%

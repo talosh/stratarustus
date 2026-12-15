@@ -23,7 +23,7 @@ pub enum TopRow {
 impl<'a> TpEngine<'a> {
     fn topk_bufs(&self, st: &mut TpState) -> R<()> {
         if st.topk.is_empty() {
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 st.topk.push(TopkBuf {
                     val: DeviceBuffer::new(ROWS * TOPK_MAX).map_err(e)?,
@@ -41,15 +41,15 @@ impl<'a> TpEngine<'a> {
     fn topk_collect(&self, st: &mut TpState, rows: usize, k: usize, win: bool) -> R<Vec<TopRow>> {
         assert!((1..=ROWS).contains(&rows) && (1..=TOPK_MAX).contains(&k));
         self.topk_bufs(st)?;
-        let ns = [self.head[0].rows(), self.head[1].rows()];
-        for c in 0..2 {
+        let ns: Vec<usize> = self.head.iter().map(|h| h.rows()).collect();
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             let lg = if win { st.win.as_ref().unwrap().sc[c].logits.as_ref().unwrap() } else { st.sc[c].logits.as_ref().unwrap() };
             let b = &mut st.topk[c];
             cu::topk_rows(lg, ns[c], k, rows, &mut b.val, &mut b.idx, &mut b.flag, &mut b.ws).map_err(e)?;
         }
         let mut got = vec![];
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             cu::stream_synchronize().map_err(e)?;
             let b = &st.topk[c];
@@ -58,8 +58,8 @@ impl<'a> TpEngine<'a> {
         let mut out = Vec::with_capacity(rows);
         for r in 0..rows {
             if got.iter().any(|g| g.2[r] != 0) {
-                let mut full = Vec::with_capacity(ns[0] + ns[1]);
-                for c in 0..2 {
+                let mut full = Vec::with_capacity(ns.iter().sum());
+                for c in 0..self.nc() {
                     cu::set_device(self.devs[c]).map_err(e)?;
                     let lg = if win { st.win.as_ref().unwrap().sc[c].logits.as_ref().unwrap() } else { st.sc[c].logits.as_ref().unwrap() };
                     full.extend(lg.slice(r * ns[c], ns[c]).to_vec().map_err(e)?);
@@ -67,8 +67,8 @@ impl<'a> TpEngine<'a> {
                 out.push(TopRow::Full(full));
                 continue;
             }
-            let kk = [k.min(ns[0]), k.min(ns[1])];
-            let sh: Vec<(&[f32], &[i32], usize)> = (0..2).map(|c| (&got[c].0[r * k..r * k + kk[c]], &got[c].1[r * k..r * k + kk[c]], if c == 0 { 0 } else { ns[0] })).collect();
+            let kk: Vec<usize> = ns.iter().map(|&n| k.min(n)).collect();
+            let sh: Vec<(&[f32], &[i32], usize)> = (0..self.nc()).map(|c| (&got[c].0[r * k..r * k + kk[c]], &got[c].1[r * k..r * k + kk[c]], if c == 0 { 0 } else { ns[0] })).collect();
             out.push(TopRow::Top(cu::topk_merge(&sh, k)));
         }
         Ok(out)
@@ -78,7 +78,7 @@ impl<'a> TpEngine<'a> {
     /// serve. Valid until the next forward.
     pub fn logits_row(&self, st: &mut TpState, win: bool, r: usize) -> R<Vec<f32>> {
         let mut full = vec![];
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             let n = self.head[c].rows();
             let lg = if win { st.win.as_ref().unwrap().sc[c].logits.as_ref().unwrap() } else { st.sc[c].logits.as_ref().unwrap() };
@@ -92,7 +92,7 @@ impl<'a> TpEngine<'a> {
         let t_enq = std::time::Instant::now();
         self.launch(st, token, true)?;
         st.enqueue_us = t_enq.elapsed().as_secs_f64() * 1e6;
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             cu::stream_synchronize().map_err(e)?;
         }
@@ -107,7 +107,7 @@ impl<'a> TpEngine<'a> {
         self.win_state(st)?;
         self.prepare_window(st, tokens)?;
         self.run_window_body(st, t, true)?;
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             cu::stream_synchronize().map_err(e)?;
         }
