@@ -1,0 +1,49 @@
+{
+ "steps": 40,
+ "doc_tokens": 16000,
+ "final_tokens": 17815,
+ "max_context": 33738,
+ "env": {
+  "WM_CKPT_KEEP": "24"
+ },
+ "ckpts_taken": 80,
+ "final_restored": {
+  "ttft_s": 1.945281982421875,
+  "resume": 16026,
+  "gen_line": "[serve] GEN prompt 17815 max_new 24 greedy resident 29645 common 16028 -> restore 16026",
+  "tokens": [
+   24,
+   16,
+   248046
+  ]
+ },
+ "final_cold": {
+  "ttft_s": 14.257156372070312,
+  "resume": null,
+  "tokens": [
+   24,
+   16,
+   248046
+  ]
+ },
+ "diff_restored_vs_cold": {
+  "emitted": 0.1989,
+  "top5": 1.9103
+ },
+ "diff_cold_split_vs_cold": {
+  "12345": {
+   "emitted": 0.1572,
+   "top5": 1.6858
+  },
+  "16026": {
+   "emitted": 0.0402,
+   "top5": 1.997
+  }
+ },
+ "diff_restored_vs_cold_split_same_point": {
+  "emitted": 0.1983,
+  "top5": 1.7772
+ },
+ "same_tokens_in_all": true,
+ "identical": true
+}

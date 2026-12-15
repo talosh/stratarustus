@@ -64,6 +64,6 @@ Decode is verify windows of up to 4 rows: the last token plus up to 3 drafts.
 - **Protocol.** Upstream's line protocol: ids in, ids out. Tokenizer, chat template and HTTP live in the Python server.
 - **State reuse.**
   - The state persists between requests. A prompt extending the fed tokens resumes (RESUME n).
-  - Each prompt leaves a host checkpoint just after its last `<|im_start|>` (Q6F-I1). A prompt that diverges after it rewinds there.
+  - Each prompt leaves host checkpoints just after its last two `<|im_start|>` (Q6F-I1/I2); up to `WM_CKPT_KEEP` (24) are kept, the older ones thinned so that gaps grow with age. A prompt that diverges after one rewinds to the latest at or before the divergence (a client that drops a turn's reasoning rewinds to the turn's start instead of reading everything).
 - **Sampling.** Sampling with MTP uses speculative sampling (exact for point-mass drafts).
 - **Embeddings.** `/v1/embeddings` is served on :8095 by the in-process embedder (EM6).

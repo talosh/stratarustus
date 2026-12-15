@@ -22,7 +22,7 @@
 //!
 //! Prefix reuse: the state stays between requests. A prompt that extends the tokens fed so far continues from there
 //! (RESUME n). Q6F-I1: each prompt also leaves a checkpoint just after its last <|im_start|> (host copy of the
-//! recurrent and ring state, ~40-80 MiB, the last two kept); a prompt that diverges after a checkpoint (a template
+//! recurrent and ring state, ~40-80 MiB; the last two <|im_start|>; up to `WM_CKPT_KEEP` (24) kept, the older ones thinned out); a prompt that diverges after a checkpoint (a template
 //! that rewrites the previous assistant turn, e.g. dropping its reasoning) rewinds there and feeds only the rest
 //! (RESUME p). Anything else starts a fresh state. `WM_CKPT=0` disables checkpoints.
 use std::collections::VecDeque;
@@ -41,6 +41,24 @@ const CKPT_MIN: usize = 0;
 /// Q6F-I1: `WM_CKPT=0` disables prompt-end checkpoints.
 fn ckpt_off() -> bool {
     std::env::var("WM_CKPT").as_deref() == Ok("0")
+}
+/// Q6F-I2: checkpoints kept (`WM_CKPT_KEEP`, at least 2): each is a host copy of ~40-80 MiB, taken in ~40 ms.
+const CKPT_KEEP: usize = 24;
+/// Q6F-I2: the newest checkpoints are never thinned.
+const CKPT_NEWEST: usize = 2;
+fn ckpt_keep() -> usize {
+    std::env::var("WM_CKPT_KEEP").ok().and_then(|v| v.parse().ok()).map_or(CKPT_KEEP, |n: usize| n.max(2))
+}
+
+/// Q6F-I2: which checkpoint to drop when there are too many: the one whose removal leaves the smallest gap between its
+/// neighbours relative to its distance from the newest. The first and the newest `newest` stay. Gaps then grow in
+/// proportion to age (spacing is geometric), so a divergence at distance d behind the tip finds a checkpoint within
+/// a fraction of d before it, wherever it is: a client that drops the reasoning of a whole turn diverges at the
+/// turn's start, dozens of requests back. `pos` is sorted.
+fn thin_victim(pos: &[usize], newest: usize) -> Option<usize> {
+    let end = pos.len().checked_sub(newest + 1)?;
+    let tip = *pos.last()?;
+    (1..=end).min_by_key(|&i| ((pos[i + 1] - pos[i - 1]) as u64 * 1_000_000 / (tip - pos[i]).max(1) as u64, i))
 }
 
 #[derive(Clone, Debug)]
@@ -483,7 +501,8 @@ struct Server<'a> {
     en: AnyEngine<'a>,
     st: Option<AnyState>,
     resident: Vec<u32>, // tokens fed into `st`
-    /// Q6F-I1: prompt-end checkpoints of `st` (oldest first, at most 2), each valid while `resident` keeps its prefix
+    /// Q6F-I1/I2: checkpoints of `st` (oldest first, at most `ckpt_keep()`, thinned by `thin_victim`), each valid while
+    /// `resident` keeps its prefix
     ckpts: Vec<wm_engine::TpCheckpoint>,
     max_ctx: usize,
     mtp: bool,
@@ -558,18 +577,24 @@ impl Server<'_> {
         let mut st = self.st.take().unwrap();
         let mut fed = start;
         let mut cancelled = false;
-        // Q6F-I1: the checkpoint position: just after the prompt's last <|im_start|> (the turn header the next request
-        // repeats even when the template rewrites this turn), when it leaves at least one row for a second pass
-        let cpos = if ckpt_off() { None } else { q.ids[..n - 1].iter().rposition(|&t| t == IM_START).map(|i| i + 1).filter(|&p| p > fed + CKPT_MIN && p + 1 < n) };
+        // Q6F-I1/I2: the checkpoint positions: just after the prompt's last two <|im_start|> (the turn header the next
+        // request repeats even when the template rewrites this turn, and the one before it: a template renders the last
+        // assistant message differently from the others, so a prompt that ends in a header diverges at the message before),
+        // each when it leaves at least one row for a second pass
+        let mut cps: Vec<usize> = if ckpt_off() {
+            vec![]
+        } else {
+            (0..n - 1).filter(|&i| q.ids[i] == IM_START).map(|i| i + 1).filter(|&p| p > fed + CKPT_MIN && p + 1 < n).collect()
+        };
+        cps.drain(..cps.len().saturating_sub(2));
         let mut pieces = vec![];
         if fed + 1 < n {
-            match cpos {
-                Some(p) => {
-                    pieces.push((fed, p, true));
-                    pieces.push((p, n - 1, false));
-                }
-                None => pieces.push((fed, n - 1, false)),
+            let mut at = fed;
+            for &p in &cps {
+                pieces.push((at, p, true));
+                at = p;
             }
+            pieces.push((at, n - 1, false));
         }
         for (a, b, take_ck) in pieces {
             if cancelled {
@@ -588,10 +613,14 @@ impl Server<'_> {
             if take_ck && fed == b && !cancelled {
                 let t_c = Instant::now();
                 if let Some(c) = self.en.checkpoint(&mut st)? {
-                    if self.ckpts.len() == 2 {
-                        self.ckpts.remove(0);
-                    }
                     self.ckpts.push(c);
+                    while self.ckpts.len() > ckpt_keep() {
+                        let pos: Vec<usize> = self.ckpts.iter().map(|c| c.pos).collect();
+                        match thin_victim(&pos, CKPT_NEWEST) {
+                            Some(i) => drop(self.ckpts.remove(i)),
+                            None => drop(self.ckpts.remove(0)),
+                        }
+                    }
                     eprintln!("[serve] checkpoint at {fed} in {:.1} ms", t_c.elapsed().as_secs_f64() * 1e3);
                 }
             }
@@ -1041,6 +1070,37 @@ pub fn serve(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::thin_victim;
+
+    /// Q6F-I2: a long run of checkpoints stays within the cap, keeps the first and the newest, and leaves no gap
+    /// behind the newest ones wider than a few times its distance from them.
+    #[test]
+    fn thinning_keeps_the_ends_and_spreads_the_rest() {
+        let (keep, newest) = (24usize, 2usize);
+        let mut pos: Vec<usize> = vec![];
+        let mut x = 600usize;
+        for k in 0..900 {
+            x += 60 + (k * 37) % 140; // 60..200 tokens a request
+            pos.push(x);
+            while pos.len() > keep {
+                let v = thin_victim(&pos, newest).unwrap();
+                pos.remove(v);
+            }
+        }
+        assert_eq!(pos.len(), keep);
+        assert_eq!(pos[0], 600 + 60, "the first stays");
+        assert!(pos.windows(2).all(|w| w[0] < w[1]));
+        let last = *pos.last().unwrap();
+        assert!(last == x, "the newest stays");
+        // for a divergence at distance d behind the tip, the nearest checkpoint at or before it is within d/2 + 1K
+        for d in [2_000usize, 5_000, 13_000, 21_000, 40_000] {
+            let at = last - d;
+            let near = pos.iter().rev().find(|&&p| p <= at).copied().unwrap();
+            assert!(at - near <= d / 2 + 1_000, "d {d}: gap {}", at - near);
+        }
+        assert!(thin_victim(&[1, 2, 3, 4, 5], 4).is_none(), "nothing to thin when all are newest");
+        assert_eq!(thin_victim(&[10, 20, 30, 100, 200, 300], 2), Some(1), "the one that leaves the smallest relative gap");
+    }
     use super::*;
 
     fn req(t: f32, k: usize, p: f32, m: f32) -> Req {

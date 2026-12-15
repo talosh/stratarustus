@@ -101,7 +101,7 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
   - `robust_test.py`: tiny prompts, STOP/resume, restore, seeded sampling.
 - MTP: `bench/mtp/workloads.py` (chat workloads) and `bench/mtp/mtp_sweep.py`. The sweep uses per-request `mtp_depth=` / `mtp_min=` serve keys and checks every config against greedy.
 - Serve checkpoints:
-  - Taken at the last `<|im_start|>` of each prompt; at most 2 kept.
+  - Taken at the last two `<|im_start|>` of each prompt (Q6F-I2); up to `WM_CKPT_KEEP` (24) kept, older ones thinned by age (`thin_victim`).
   - `WM_CKPT=0` disables them.
   - Log line `GEN ... -> restore P`.
 - Bench environment: the scripts need `MD` (model dir), `TK` (tokenizer dir) and `GPU_LOCK` (lock file) from the environment; keep them in a local env file outside Git and source it.

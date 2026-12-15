@@ -70,7 +70,7 @@ class Engine:
     def gen(self, ids, max_new=32, opts=""):
         t0 = time.time()
         self.send(f"GEN {max_new} {opts + ' ' if opts else ''}{','.join(map(str, ids))}")
-        toks, pp, resume, ttft, err = [], [], None, None, None
+        toks, pp, resume, ttft, err, lps = [], [], None, None, None, []
         for line in self.p.stdout:
             w = line.split()
             if not w:
@@ -79,6 +79,8 @@ class Engine:
                 if ttft is None:
                     ttft = time.time() - t0
                 toks.append(int(w[1]))
+            elif w[0] == "LP":
+                lps.append(line.strip())
             elif w[0] == "PP":
                 pp.append([float(x) for x in w[1:]])
             elif w[0] == "RESUME":
@@ -87,7 +89,7 @@ class Engine:
                 err = line.strip()
                 break
             elif w[0] == "DONE":
-                return {"tokens": toks, "done": w[1:], "resume": resume, "pp": pp, "wall_s": time.time() - t0, "ttft_s": ttft, "err": None}
+                return {"tokens": toks, "lps": lps, "done": w[1:], "resume": resume, "pp": pp, "wall_s": time.time() - t0, "ttft_s": ttft, "err": None}
         return {"tokens": toks, "done": None, "resume": resume, "pp": pp, "wall_s": time.time() - t0, "ttft_s": ttft, "err": err or "engine exited"}
 
     def log_tail(self):
