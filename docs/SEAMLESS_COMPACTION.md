@@ -160,7 +160,69 @@ sections; repeated synchronous compaction lost two of six facts. Consolidation f
 
 ### 6.3 Thinking (chatus's `keep_thinking`)
 
-THINKING
+The replies think first (400-token budget, quiz 600); `think` drops the thinking of replies before the latest user
+message, as chatus's `keep_thinking="turn"` does, and the memory job never sees it; `think-all` keeps all of it.
+Measured on the RTX build (§8, `runs/rtx6/e2e/report.json`), 46 turns, thresholds 7K/9K/15K.
+
+| | think, none | think-all, none | think, async | think-all, async |
+|---|---|---|---|---|
+| wall time | 142.8 s | 159.8 s | 156.6 s | 176.8 s |
+| largest prompt | 16,284 | 24,287 | 10,438 | 12,801 |
+| compactions | - | - | 2 | 3 |
+| first token on the commit turns | - | - | 0.33, 0.34 s | 0.32, 0.32, 0.17 s |
+| quiz | 6/6 | 6/6 | 6/6 | 6/6 |
+
+Dropping old thinking keeps the context a third smaller and the run 11% shorter, with no loss in the quiz. Part of
+the difference is that the model thought twice as long (9,279 against 4,244 tokens) when its earlier thinking stayed
+in view. With compaction, it means one compaction fewer in 46 turns.
+
+Bug found here: the chat template states the reasoning effort in a system line before everything else, so a shadow
+rendered with thinking off shared 9 tokens with the next thinking prompt and was never adopted (every commit re-read
+the view: 1.4 to 1.9 s). The shadow is now rendered with the conversation's thinking setting.
+
+## 8. RTX 6000 (Turing) build: `seamless-rtx`
+
+Branch `seamless-rtx` = production's rc3 (Turing prompt path, drafter split, pictures) + the SC commits. Build with
+`WM_CUDA_ARCH=sm_61,sm_75` as production is: a build for sm_61 alone runs on these cards but computes garbage and
+later faults (cuda error 700); that, not the engine, was behind the crashes first seen in the port. With the right
+build the port's replies are identical to production's binary on five prompts, and every check of §4 passes.
+
+Pictures stay a run-time option (`--vision`). A request with pictures never adopts a background session (those hold
+text only) and reads its prompt the usual way; a retained tail with pictures is re-read by the foreground at commit;
+pictures in the summarised part become text in the memory.
+
+RTX-specific change: background KV is resident where it fits (`WM_BG_KV`, default `auto` here, `paged` on Pascal),
+and between two foreground tokens a resident session reads through decode's 8-row windows (`WM_BG_WIN_ROWS`, 0 =
+always prompt chunks). A prompt chunk costs about 80 ms before its first row (`WM_PF_TIME`: 32 rows 102 ms in all,
+512 rows 181 ms); a window costs about 16 ms for 8 rows. While the foreground is idle, chunks of 512 are still used.
+
+Engine, a 24K background read while the foreground decodes 400 tokens (`runs/rtx6`):
+
+| background slice between tokens | foreground alone | with background | longest gap | background rows during decode |
+|---|---|---|---|---|
+| chunk 128 (as Pascal) | 254 t/s | 201 t/s (79%) | 145 ms | 512 |
+| windows, 8 rows | 269 t/s | 202 t/s (75%) | 50 ms | 240 |
+| windows, 16 rows | 254 t/s | 198 t/s (78%) | 66 ms | 256 |
+| windows, 32 rows | 255 t/s | 198 t/s (78%) | 97 ms | 256 |
+| Pascal path on the same cards (WM_TC=0), chunk 128 | 234 t/s | 174 t/s (74%) | 197 ms | - |
+
+End to end (`runs/rtx6/e2e`, same workloads as §6), against the Pascal path on the same machine (`runs/sc/e2e3`):
+
+| | Pascal path | RTX build |
+|---|---|---|
+| chat, none / async wall time | 133.1 / 135.8 s | 123.6 / 127.2 s |
+| chat decode normal / while compacting | 209 / 150 t/s | 222 / 159 t/s (72%) |
+| chat token gap while compacting, p99 / max | 23 / 181 ms | 33 / 54 ms |
+| chat first token on commit turns (normal) | 0.47, 0.39 s (0.38) | 0.35, 0.29 s (0.24) |
+| chat compression | 5.4x, 3.2x | 7.2x, 3.9x |
+| tools, none / async wall time | 73.9 / 132.7 s | 61.1 / 105.8 s |
+| tools longest turn (async) | 26.4 s | 21.5 s |
+| quiz, all async runs | 6/6 | 6/6 |
+
+Not solved on either: the `tools` workload grows faster (about 1,000 tokens a second here) than a memory can be
+written beside it (15 to 18 s of generation), so both of its compactions fall back to the foreground at the urgent
+mark. Starting earlier from the growth forecast, or writing the memory of a tool output while it is read, are the
+next things to try.
 
 ## 7. Revised plan (M0 to M2 and after)
 
