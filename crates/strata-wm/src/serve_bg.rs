@@ -12,6 +12,8 @@
 //!            JOB <id> gen <max_new> [GEN's sampling keys] id,...   generation in the background (a summary)
 //!            JSTOP <id>                                      end a job (JDONE ... cancel)
 //!            JSTAT                                           one JS line
+//!            JSHARE <f>                                      the background share from now on (the controller's
+//!                                                            rebalancing: more when the context runs out); a JS line
 //!   stdout:  JACK <id> <session> <reused> <total>            accepted; `reused` tokens were already in the session
 //!            JP <id> <fed> <total> <ms>                      prompt progress, per slice
 //!            JT <id> <token>                                 a generated token
@@ -92,6 +94,8 @@ pub(super) struct Cfg {
     pub keep_old: bool,
     /// fault injection: create | slice | adopt
     pub fault: String,
+    /// between two foreground decode steps, background slices stop once they took this long (the gap they add)
+    pub gap_ms: f64,
 }
 impl Cfg {
     pub fn from_env() -> Self {
@@ -105,6 +109,7 @@ impl Cfg {
             adopt_min: num("WM_BG_ADOPT_MIN", 64.0) as usize,
             keep_old: std::env::var("WM_BG_KEEP_OLD").as_deref() == Ok("1"),
             fault: std::env::var("WM_BG_FAULT").unwrap_or_default(),
+            gap_ms: num("WM_BG_GAP_MS", 40.0).clamp(1.0, 1000.0),
         }
     }
 }
@@ -212,7 +217,7 @@ fn parse_ids(s: &str) -> Result<Vec<u32>, String> {
 /// Is this stdin line for the background scheduler?
 pub(super) fn is_job_line(l: &str) -> bool {
     let l = l.trim_start();
-    l.starts_with("JOB ") || l.starts_with("JSTOP ") || l == "JSTAT"
+    l.starts_with("JOB ") || l.starts_with("JSTOP ") || l.starts_with("JSHARE ") || l == "JSTAT"
 }
 
 impl Server<'_> {
@@ -235,6 +240,16 @@ impl Server<'_> {
         if l == "JSTAT" {
             let s = self.bg_stat();
             self.out.line(&s);
+        } else if let Some(v) = l.strip_prefix("JSHARE ") {
+            match v.trim().parse::<f64>() {
+                Ok(f) if f.is_finite() => {
+                    self.bg.cfg.share = f.clamp(0.0, 0.9);
+                    eprintln!("[bg] share {}", self.bg.cfg.share);
+                    let s = self.bg_stat();
+                    self.out.line(&s);
+                }
+                _ => self.out.line(&format!("JERR - bad share {v}")),
+            }
         } else if let Some(id) = l.strip_prefix("JSTOP ") {
             let id = id.trim();
             if let Some(i) = self.bg.jobs.iter().position(|j| j.id == id) {
@@ -458,7 +473,12 @@ impl Server<'_> {
     pub(super) fn bg_between(&mut self, fg: f64) {
         self.bg_take_lines();
         self.bg.fg_s += fg;
-        if !self.bg.jobs.is_empty() && may_run(self.bg.cfg.share, self.bg.fg_s, self.bg.bg_s) {
+        // as many slices as the share allows, until they add `gap_ms` to the foreground's token gap
+        let t = Instant::now();
+        while !self.bg.jobs.is_empty()
+            && may_run(self.bg.cfg.share, self.bg.fg_s, self.bg.bg_s)
+            && t.elapsed().as_secs_f64() * 1e3 < self.bg.cfg.gap_ms
+        {
             self.bg_slice(false);
         }
     }
@@ -582,6 +602,6 @@ mod tests {
         assert!(parse_job("JOB x prefill 1").is_err());
         assert!(parse_job("JOB x gen 5 logprobs=2 1,2").is_err());
         assert!(parse_job("JOB x what 1,2").is_err());
-        assert!(is_job_line("JOB a prefill 1,2") && is_job_line("JSTAT") && is_job_line("JSTOP a") && !is_job_line("GEN 5 1,2"));
+        assert!(is_job_line("JOB a prefill 1,2") && is_job_line("JSTAT") && is_job_line("JSTOP a") && is_job_line("JSHARE 0.5") && !is_job_line("GEN 5 1,2"));
     }
 }

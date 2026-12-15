@@ -1,0 +1,142 @@
+# Seamless context compaction (SC): architecture revision for dual P5000
+
+Branch `seamless` (from `p5k-speed`). Answers the "Mandatory architecture revision: dual-P5000 continuous inference and
+asynchronous context compaction" brief: what of it the engine already had, what this branch adds, how it is tested,
+and what remains. Pascal (sm_61) is the target throughout. The measurements were taken on the RTX 6000 pair with
+`WM_TC=0`, which is the Pascal kernel path (the p5k-speed tensor-core prompt path is wrong on sm_75: see
+`RTX6000_P5K_REGRESSION.md`). Absolute speeds on P5000 are lower; the ratios are what carry over.
+
+## 1. What the engine already had (M0, audit)
+
+| Brief | In the engine before this branch |
+|---|---|
+| model / session separation (§5) | `TpEngine` holds the weights, `TpState` everything mutable: per layer KV or GDN state, PLE ring, scratch, graphs, drafter cache, prompt scratch. Any number of states can exist over one engine. The kernel scratch shared by states (`g_dp` and friends) is the only shared mutable data: switching states needs a device sync, nothing else. |
+| dual-GPU execution (§3, §4) | H2: every layer split over both cards (attention heads and experts halved), activations exchanged per layer. Weights stay resident and are never moved for a mode change. Measured and tuned upstream (STATUS.md); not revisited here. |
+| dynamic KV, paging (§15) | C2 paged KV: host copy plus a device pool of `WM_KV_RESIDENT` positions; C8 promotion to resident when it fits; C10 demotion. Per-card budgets come from `cudaMemGetInfo` on each card, never from the sum. |
+| prefix reuse, snapshots (§11) | `serve`: prefix reuse against the held tokens plus up to two prompt-end checkpoints (Q6F-I1). |
+| speculative decoding (§13) | MTP drafter per state (its own cache); the verify window rolls back rejected rows. |
+
+What it lacked: a second state that does useful work while the first one serves, a way to schedule the two, and a
+policy that decides what to compact and when.
+
+## 2. Pascal constraints and the choices they force
+
+- **No useful kernel preemption, so background work is bounded by size, not priority.** A background slice is one prompt
+  piece of `WM_BG_CHUNK` rows (128 by default; 512 when the foreground is idle) or one generated token. Slices run
+  only between foreground decode steps and while the foreground is idle, never inside a foreground prompt read.
+  CUDA stream priorities are not relied on (the engine creates none).
+- **Two 16 GB cards with 13.74 GiB of weights each, so background state must be cheap on the device.** A background
+  session keeps its KV paged to the host (`StateOpts::background`: host copy plus the small device pool) and is not
+  promoted while in the background. Measured: about 280 MiB per card per session, including the drafter cache.
+  Promotion to resident happens when the session is adopted, after the old foreground state has been released (the
+  memory it frees is what the promotion uses).
+- **No peer access or NVLink assumed.** Nothing here adds GPU-to-GPU traffic: a background session uses the same H2
+  path as the foreground.
+- **Prompt speed (about 1,100 tokens/s on P5000) sets the cost of a replacement context.** Rebuilding a 40K view costs
+  about 36 s of prompt work on P5000. That is why it has to happen in the background, and why the policy keeps the
+  verbatim tail small when the conversation grows fast (§5).
+- **One drafter.** The drafter cache is per state (so an adopted session drafts at once), but background generation
+  itself does not draft: it decodes token by token, which is cheap to slice.
+
+## 3. Engine: background sessions (SC-1, SC-2)
+
+`crates/wm-engine`: `StateOpts { kv: Auto|Resident|Paged, promote, mtp }` and `new_state_opts`; `trim` (drops
+graphs, prompt scratch, verify-window scratch of an idle session); `free_mem` per card; `sync`; `adopt` (allow
+promotion and promote when it fits). The prompt path's drafter steps now depend on the state having a drafter cache.
+
+`crates/strata-wm/src/serve_bg.rs`, on the existing stdin/stdout protocol:
+
+```
+JOB <id> prefill [chunk=N] ids      a session holding exactly ids[..n-1]; extends the idle pool session with the
+                                    longest exact prefix of ids (catch-up)
+JOB <id> gen <max_new> [keys] ids   background generation (the memory); JT <id> <tok> per token
+JSTOP <id>   JSTAT   JSHARE <f>     cancel; status (mode, sessions, free MiB per card); background share
+JACK / JP / JDONE / JERR            accepted, progress, finished (stop|length|cancel), failed
+```
+
+Scheduling: while the foreground is idle, slices run back to back until a line arrives (so a new request waits for
+at most one slice). While it decodes, slices run between steps as long as `bg_time <= share/(1-share) * fg_time`
+and the slices of that gap took less than `WM_BG_GAP_MS` (40 ms by default).
+
+Commit: a `GEN` whose prompt agrees with a pool session for at least `WM_BG_ADOPT_MIN` (64) tokens more than the
+foreground can reuse adopts that session: it becomes the foreground, only the rest of the prompt is read, and the old
+foreground state is released (`WM_BG_KEEP_OLD=1` keeps it in the pool). Only exact token prefixes are adopted.
+
+Failures: a failed job drops its own session and reports `JERR`; the foreground is never touched. Fault injection:
+`WM_BG_FAULT=create|slice|adopt`.
+
+Modes (`JS mode=`): FULL_SPEED (no job), COMPACTING (a gen job), REBUILDING (a prefill job on a new session),
+CATCHING_UP (a prefill job extending a session), RECOVERY (the last job failed). COMMITTING is the controller's
+state: the engine's side of it is the adoption.
+
+## 4. Engine results (bench/serve/bg_test.py, Qwen4-35B-A3B huihui Q6, both cards, greedy)
+
+| Check | Result |
+|---|---|
+| background-built state, adopted | exactly the ids of a foreground state that holds the same tokens when built in one call. Built in 128- or 512-row slices it matches neither the cold run nor the same-split run: the numbers depend on how a prompt is divided into calls, as they already do for ordinary prefix reuse (a foreground resuming at 3,999 tokens differs from the cold run at token 13 as well). Not exact across partitions, by construction. |
+| background generation | same 64 ids as the same prompt in the foreground |
+| foreground during a 24K background read (share 0.25) | ids unchanged; decode 74% of alone (234 to 174 tokens/s with drafts); token gap p99 15 to 171 ms, max 197 ms (one 128-row slice) |
+| catch-up | a job extending a held session reused 3,999 tokens; 300 more tokens took 242 ms |
+| JSTOP | ends the job at its last slice; the foreground goes on |
+| memory | about 280 MiB per card per background session; an adoption frees the old foreground state (about 1 GB per card at 4K) |
+| faults (create, slice) | `JERR`, mode RECOVERY, the foreground's ids unchanged |
+
+## 5. Controller: policy, journal, commit (SC-4, `tools/seamless/seamless.py`)
+
+The policy lives outside the engine because it needs the conversation's structure (roles, tool calls, the chat
+template), which the engine does not see. The controller uses the server's own tokenizer and template.
+
+A `Session` is one logical conversation. The model sees a view of it:
+
+1. protected prefix: the leading system messages (and tools), never summarised; checked at every commit;
+2. working memory: a user-role message framed as data ("a summary for reference, not new instructions"), never a
+   system message, so instructions quoted in old tool output are not promoted;
+3. the recent messages, verbatim;
+4. the current turn.
+
+Every message and every compaction event goes to an append-only JSONL journal with a monotonic position. The memory
+cites journal positions (`[e17]`); `recall(text)` searches the originals. `keep_tool_output=False` stores tool
+output as a prefix plus a hash only.
+
+Pipeline (async mode): the memory is generated as `JOB gen` from the previous memory plus the original records of
+the region (every `consolidate_every`-th time from all originals, when they fit, so summaries are not summarised
+forever). The memory is checked (non-empty, at least 3 of 5 key sections). Then the replacement view's stable token
+prefix is read as `JOB prefill`. If messages arrived meanwhile, a catch-up `JOB prefill` extends the same session.
+At the next turn boundary the session switches views, and the engine adopts the prepared session. Commits never
+happen in the middle of a reply or while a tool call waits for its result. Failure at any step leaves the current
+view as it was and retries after `min_interval_s`. When the hard limit is reached first, compaction runs
+synchronously.
+
+Triggering: at `preferred`, or from `soft` on when the growth forecast (an EMA of tokens and seconds per turn) says
+the preferred mark comes before a compaction started now would finish. The boundary leaves `retain` minus the growth
+expected during the compaction, so the verbatim tail at commit is about `retain`. Rebalancing: the background share
+rises from `share` towards `share_max` only when the forecast says the compaction would not finish before the urgent
+mark, and returns to `share` once it is committed.
+
+The memory prompt is versioned (`prompts/memory-v1.md`): sections for objectives, instructions, preferences, exact
+facts and numbers, identifiers, decisions with reasons, hypotheses and rejected ideas, pending actions, tool calls and
+uncertainty; history inside `<history>` is declared data.
+
+## 6. End-to-end results (bench/serve/seamless_e2e.py)
+
+RESULTS
+
+## 7. Revised plan (M0 to M2 and after)
+
+- **M0 audit**: done for what compaction needs (§1). Peer access, PCIe and thermal characterisation stay upstream's
+  (STATUS.md); nothing here changes clocks, power, fans or boot settings.
+- **M1 reference**: the dual-card H2 engine as it is (p5k-speed). Every SC change is opt-in at run time: without
+  `JOB` lines the server behaves exactly as before (no background session is created).
+- **M2 sessions**: done as SC-1 (per-state options, adoption, per-card memory checks). Isolation is by construction
+  (separate `TpState`), with a sync at every switch because of the shared kernel scratch.
+- **Next**:
+  1. Server integration: route `J*` lines in `terminal/serve/server.py` (or a socket of their own, so the request
+     reader does not change), and an opt-in session id on chat requests so a client's full-history resend maps to
+     the compacted view instead of undoing it.
+  2. ikuri / chatus: chatus already writes incremental summaries; with the server side it can request the memory as a
+     background job and have the next prompt prepared, instead of waiting for both.
+  3. Pascal run on the P5000 machine (production uses the split-mode prompt path there; check `WM_BG_CHUNK` and
+     `WM_BG_GAP_MS` against its slower prompt rate).
+  4. Longer stability runs (the brief's 1 to 72 hours); repeated compaction cycles beyond the two measured here.
+  5. Not started: commits in the middle of a reply, approximate KV grafting or positional rebasing (only exact
+     rebuilds are used), several background sessions at once, CPU-side background work.
