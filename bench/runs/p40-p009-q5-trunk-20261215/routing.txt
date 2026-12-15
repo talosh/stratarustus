@@ -1,0 +1,5 @@
+expert sets against the CPU reference (wm-ref), 48 positions x 40 layers
+f32 (streamed, WM_ACT=f32): 0 of 1920 differ
+v0f32 (old path, WM_ACT=f32): 9 of 1920 differ, first at position 2 layer 24
+s2 (streamed, int8): 909 of 1920 differ, first at position 0 layer 0
+v0 (old path, int8): 890 of 1920 differ, first at position 0 layer 0

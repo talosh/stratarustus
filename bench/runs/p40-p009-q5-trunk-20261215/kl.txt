@@ -1,0 +1,5 @@
+reference ref: 48 positions
+f32: n=48 KL mean 7.735e-09 p50 4.217e-09 max 4.572e-08; top-1 100.00%  top-5 overlap 100.00%
+v0f32: n=48 KL mean 5.338e-05 p50 4.775e-07 max 1.465e-03; top-1 100.00%  top-5 overlap 99.58%
+s2: n=48 KL mean 4.168e-02 p50 2.791e-02 max 2.123e-01; top-1 93.75%  top-5 overlap 91.67%
+v0: n=48 KL mean 2.995e-02 p50 2.162e-02 max 2.361e-01; top-1 91.67%  top-5 overlap 92.50%

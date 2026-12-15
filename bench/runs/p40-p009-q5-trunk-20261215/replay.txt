@@ -1,0 +1,8 @@
+== 1.5 GiB
+replay: 15360 expert uses: 0.0% fixed, 51.4% cache hits, 48.6% misses = 155.6 per token, 350.8 MiB per token
+== 4 GiB
+replay: 15360 expert uses: 0.0% fixed, 71.5% cache hits, 28.5% misses = 91.1 per token, 205.4 MiB per token
+== 10 GiB
+replay: 15360 expert uses: 0.0% fixed, 76.5% cache hits, 23.5% misses = 75.1 per token, 169.1 MiB per token
+== 19 GiB
+replay: 15360 expert uses: 0.0% fixed, 76.5% cache hits, 23.5% misses = 75.1 per token, 169.1 MiB per token

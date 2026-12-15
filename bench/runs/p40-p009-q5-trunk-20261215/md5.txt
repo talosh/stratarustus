@@ -1,0 +1,6 @@
+69fbfe8627732d55cc069ed5f14ce063  s1/logits.bin
+8ac039de5791750bdacae761443e4346  s1/taps.bin
+69fbfe8627732d55cc069ed5f14ce063  s2/logits.bin
+8ac039de5791750bdacae761443e4346  s2/taps.bin
+9d80b6721a17539df251cae06b8e22b3  s1/routing.txt
+9d80b6721a17539df251cae06b8e22b3  s2/routing.txt
