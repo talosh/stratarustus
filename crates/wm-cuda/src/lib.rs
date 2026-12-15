@@ -65,7 +65,8 @@ mod sys {
         pub fn wm_act_fixed() -> c_int;
         pub fn wm_act_split() -> c_int;
         pub fn wm_act_set_prefill_phase(on: c_int) -> c_int;
-        pub fn wm_act_passes() -> c_int;
+        pub fn wm_act_planes() -> c_int;
+        pub fn wm_act_tail() -> c_int;
         pub fn wm_x2_weights(p: *const c_void, n: usize) -> c_int;
         pub fn wm_x2_reset();
         pub fn wm_gr_scratch_slot(slot: c_int);
@@ -1983,16 +1984,22 @@ pub fn act_fixed() -> bool {
 pub fn act_split() -> bool {
     unsafe { sys::wm_act_split() != 0 }
 }
-/// PP-15: the prompt-chunk phase for as long as the guard lives (a no-op without the split). `PrefillPhase::leave`
-/// ends it and returns an error if any consumer read planes quantised in the other mode.
+/// PS-7 (`WM_ACT_PREFILL_TAIL=N`, two-plane modes only, opt-in, changes the output): prompt chunks that end at least N
+/// rows before the prompt's end run one int8 plane. None = off.
+pub fn act_prefill_tail() -> Option<usize> {
+    usize::try_from(unsafe { sys::wm_act_tail() }).ok()
+}
+/// PP-15: the prompt-chunk phase for as long as the guard lives (a no-op without the split or an early chunk).
+/// `PrefillPhase::leave` ends it and returns an error if any consumer read planes quantised in the other mode.
 pub struct PrefillPhase(bool);
 impl PrefillPhase {
-    pub fn enter() -> Self {
-        let on = act_split();
-        if on {
-            unsafe { sys::wm_act_set_prefill_phase(1) };
+    /// `early`: PS-7, this chunk runs one int8 plane whatever the mode.
+    pub fn enter(early: bool) -> Self {
+        let ph = if early { 2 } else { act_split() as i32 };
+        if ph != 0 {
+            unsafe { sys::wm_act_set_prefill_phase(ph) };
         }
-        PrefillPhase(on)
+        PrefillPhase(ph != 0)
     }
     pub fn leave(mut self) -> std::result::Result<(), String> {
         if !self.0 {
@@ -2012,9 +2019,9 @@ impl Drop for PrefillPhase {
         }
     }
 }
-/// Activation planes of the current mode (1 int8, 2 x2 / x2f, 3 x3).
+/// Activation planes of the process's mode (1 int8, 2 x2 / x2f, 3 x3): what buffers must hold, in every prompt phase.
 pub fn act_passes() -> usize {
-    unsafe { sys::wm_act_passes() as usize }
+    unsafe { sys::wm_act_planes() as usize }
 }
 pub fn act_f32() -> bool {
     unsafe { sys::wm_act_f32() != 0 }
@@ -2650,6 +2657,9 @@ pub fn expand_streams(h: &mut DeviceBuffer<f32>, e: &DeviceBuffer<f32>, rows: us
 mod sys_pf {
     use std::os::raw::{c_int, c_void};
     extern "C" {
+        pub fn wm_ps_set(dual: c_int, upc: c_int, roll: c_int, dp2: c_int);
+        pub fn wm_ps_count(i: c_int) -> std::os::raw::c_ulonglong;
+        pub fn wm_gr_gl_needed() -> c_int;
         pub fn wm_mmq_q8p(w: *const u8, xq: *const i8, xd: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_test_mmq_x2f(mode: c_int, w: *const u8, u: *const u8, q1: *const i8, q2: *const i8, xd: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_mmq_q8p_swiglu(g: *const u8, u: *const u8, xq: *const i8, xd: *const f32, a: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
@@ -2663,6 +2673,20 @@ mod sys_pf {
         pub fn wm_hc_inject_rows(h: *mut f32, o: *const f32, inj: *const f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_gated_add_rows(y: *mut f32, x: *const f32, lg: *const f32, rr: c_int, ne: c_int, t: c_int, s: *mut c_void) -> c_int;
     }
+}
+
+/// PS-1..5 switches in-process, for tests and benches: `WM_MMQ_DUAL`, `WM_GR_UPC` (0 off, at most 4 / 6 / 8 tokens per thread,
+/// 104 / 106 / 108 exactly so many), `WM_ROLL`, `WM_MOE_DP2` (0 / 1); -1 = from the environment.
+pub fn ps_set(dual: i32, upc: i32, roll: i32, dp2: i32) {
+    unsafe { sys_pf::wm_ps_set(dual, upc, roll, dp2) }
+}
+/// Launches so far of the PS kernels: dual GEMM / SwiGLU, fused GatedResidual up, rolled loops, DP2A experts.
+pub fn ps_count() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| unsafe { sys_pf::wm_ps_count(i) } as u64)
+}
+/// PS-1: whether `gr_chunk` uses `GrChunk::gl` (not when the up projection writes x itself).
+pub fn gr_gl_needed() -> bool {
+    unsafe { sys_pf::wm_gr_gl_needed() != 0 }
 }
 
 /// PP-11 test hook: the fixed-scale two-plane GEMM in an explicit mode (0 one DP4A chain, 1 two chains, 3 DP2A on
@@ -2797,7 +2821,7 @@ impl GrChunk {
             pre: DeviceBuffer::new(t * 256)?,
             tq: DeviceBuffer::new(np * t * 256)?,
             td: DeviceBuffer::new(nd * t * 8)?,
-            gl: DeviceBuffer::new(t * 8192)?,
+            gl: DeviceBuffer::new(if gr_gl_needed() { t * 8192 } else { 1 })?,
         })
     }
 }
@@ -2805,6 +2829,7 @@ impl GrChunk {
 #[allow(clippy::too_many_arguments)]
 pub fn gr_chunk(h: &DeviceBuffer<f32>, norm_w: &DeviceBuffer<f32>, w_down: &DeviceBuffer<u8>, w_up: &DeviceBuffer<u8>, w_inj: Option<&DeviceBuffer<u8>>, s: &mut GrChunk, x: &mut DeviceBuffer<f32>, inj: &mut DeviceBuffer<f32>, t: usize, eps: f32) -> Result<()> {
     assert!(t >= 1 && s.xq.len() >= t * 8192 && h.len() >= t * 8192 && x.len() >= t * 2048 && inj.len() >= t * 4);
+    assert!(s.gl.len() >= t * 8192 || !gr_gl_needed());
     assert!(w_down.len() == 256 * 8192 / 32 * 34 && w_up.len() == 8192 * 256 / 32 * 34);
     ck(unsafe {
         sys_gr::wm_gr_chunk(
@@ -2819,6 +2844,7 @@ pub fn gr_chunk(h: &DeviceBuffer<f32>, norm_w: &DeviceBuffer<f32>, w_down: &Devi
 #[allow(clippy::too_many_arguments)]
 pub fn gr_chunk_inj(h: &mut DeviceBuffer<f32>, o: &DeviceBuffer<f32>, norm_w: &DeviceBuffer<f32>, w_down: &DeviceBuffer<u8>, w_up: &DeviceBuffer<u8>, w_inj: Option<&DeviceBuffer<u8>>, s: &mut GrChunk, x: &mut DeviceBuffer<f32>, inj: &mut DeviceBuffer<f32>, t: usize, eps: f32) -> Result<()> {
     assert!(t >= 1 && s.xq.len() >= t * 8192 && h.len() >= t * 8192 && o.len() >= t * 2048 && x.len() >= t * 2048 && inj.len() >= t * 4);
+    assert!(s.gl.len() >= t * 8192 || !gr_gl_needed());
     assert!(w_down.len() == 256 * 8192 / 32 * 34 && w_up.len() == 8192 * 256 / 32 * 34);
     ck(unsafe {
         sys_gr::wm_gr_chunk_inj(

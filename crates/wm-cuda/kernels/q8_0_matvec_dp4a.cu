@@ -428,7 +428,7 @@ struct QxF {
     int8_t* qp[2];   // E091 residual planes
     float* dp[2];
     const float* d0;   // the pass-1 scale buffer (registered with it)
-    int adaptive;      // PP-15: plane 2 of the last quantisation was adaptive (1) or fixed d1 / 256 (0)
+    int adaptive;      // PP-15: plane 2 of the last quantisation was adaptive (1), fixed d1 / 256 (0) or not written (2)
 };
 // PP-4: the extra buffers are owned by the caller (Rust `QxReg`), which unregisters them before freeing them; the
 // registry only maps an int8 buffer to them. Guarded by a mutex (prefill scratch and drafter buffers come and go).
@@ -443,7 +443,8 @@ bool act_f32() {
     }
     return on;
 }
-int act_passes() {
+int g_prefill_phase = 0, g_act_mismatch = 0;   // 0 decode, 1 split's adaptive prompt chunks (PP-15), 2 one-plane chunks (PS-7)
+int act_planes() {   // of the process; act_passes: of the current phase
     static int n = -1;
     if (n < 0) {
         const char* v = getenv("WM_ACT");
@@ -451,11 +452,21 @@ int act_passes() {
     }
     return n;
 }
+int act_passes() { return g_prefill_phase == 2 ? 1 : act_planes(); }
+// PS-7 (`WM_ACT_PREFILL_TAIL=N`, x2 / x2f / split; opt-in, changes the output): prompt chunks that end N or more rows before
+// the prompt's end run one int8 plane (the default mode's kernels), the rest of the prompt the mode's planes. -1 = off.
+int act_tail() {
+    static int n = -2;
+    if (n == -2) {
+        const char* v = getenv("WM_ACT_PREFILL_TAIL");
+        n = v && v[0] >= '0' && v[0] <= '9' && act_planes() == 2 ? atoi(v) : -1;
+    }
+    return n;
+}
 // PP-15 phase split (`WM_ACT=x2f WM_ACT_PREFILL=x2`): the chunked prompt runs adaptive x2 (its GEMMs and GatedResidual),
 // decode, verify windows and the decoded prompt tail run x2f. The engine sets the phase explicitly around the trunk
 // chunk layers (wm_act_set_prefill_phase); every quantisation stamps its buffer with the mode, every consumer lookup
 // checks the stamp (a fixed-scale read of adaptive planes, or the reverse, is counted and fails the run).
-int g_prefill_phase = 0, g_act_mismatch = 0;
 bool act_split() {
     static int on = -1;
     if (on < 0) {
@@ -471,7 +482,7 @@ bool act_fixed() {
         const char* v = getenv("WM_ACT");
         on = v && strcmp(v, "x2f") == 0;
     }
-    return on && !(g_prefill_phase && act_split());
+    return on && g_prefill_phase != 2 && !(g_prefill_phase && act_split());
 }
 // X2P-4 (`WM_X2_ONLY=<families>`, WM_ACT=x2 only): x2 for the registered weight ranges, one plane elsewhere. Activation
 // buffers still get both planes (quantize_x_q8); a one-plane consumer reads pass 1, bit-identical to the int8 default.
@@ -570,8 +581,9 @@ MP qx_mp(const int8_t* q, int stamp = -1) {
     for (int i = 0; i < g_nqxf; ++i)
         if (q >= g_qxf[i].q && q < g_qxf[i].q + g_qxf[i].cap) {
             if (stamp >= 0) g_qxf[i].adaptive = stamp;
-            else if (act_split() && g_qxf[i].adaptive != (int) !act_fixed() && g_act_mismatch++ == 0)
-                fprintf(stderr, "[prec] PP-15: planes quantised %s read as %s\n", g_qxf[i].adaptive ? "adaptive" : "fixed", act_fixed() ? "fixed" : "adaptive");
+            else if ((act_split() || act_tail() >= 0) && g_qxf[i].adaptive != (int) !act_fixed() && g_act_mismatch++ == 0)
+                fprintf(stderr, "[prec] PP-15: planes quantised %s read as %s\n", g_qxf[i].adaptive == 2 ? "int8" : g_qxf[i].adaptive ? "adaptive" : "fixed",
+                        act_fixed() ? "fixed" : "adaptive");
             const size_t off = q - g_qxf[i].q;
             for (int p = 0; p < 2; ++p) {
                 m.q[p] = g_qxf[i].qp[p] ? g_qxf[i].qp[p] + off : nullptr;
@@ -609,7 +621,7 @@ int sm_count() {
 
 // how many extra planes / whether an f32 copy a Qx buffer needs in the current mode (the caller allocates them)
 extern "C" int wm_qx_needs(int* planes, int* f32) {
-    *planes = act_f32() ? 0 : act_passes() - 1;
+    *planes = act_f32() ? 0 : act_planes() - 1;
     *f32 = act_f32();
     return 0;
 }
@@ -637,9 +649,11 @@ extern "C" int wm_qx_count() {
 extern "C" int wm_act_f32() { return act_f32(); }
 // X2P-3: the activation passes and the residual plane of a registered pass-1 buffer (for the chunk kernels)
 extern "C" int wm_act_passes() { return act_passes(); }
+extern "C" int wm_act_planes() { return act_planes(); }
+extern "C" int wm_act_tail() { return act_tail(); }
 extern "C" int wm_act_fixed() { return act_fixed(); }
 extern "C" int wm_act_split() { return act_split(); }
-// PP-15: enter (1) / leave (0) the prompt-chunk phase; a no-op without the split. Returns the mismatch count so far.
+// PP-15 / PS-7: enter (1 split, 2 one plane) / leave (0) the prompt-chunk phase. Returns the mismatch count so far.
 extern "C" int wm_act_set_prefill_phase(int on) {
     g_prefill_phase = on;
     return g_act_mismatch;
@@ -694,6 +708,7 @@ extern "C" int wm_quantize_x_q8(const float* x, int8_t* xq, float* xd, int n, vo
         else quantize_x_mp_k<3><<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb, m);
         return (int) cudaGetLastError();
     }
+    if (g_prefill_phase == 2) qx_mp(xq, 2);   // PS-7: a later two-plane read of this buffer is an error
     const int nb = n / QK, per = 8;   // 8 warps per CTA
     quantize_x_k<<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb);
     return (int) cudaGetLastError();

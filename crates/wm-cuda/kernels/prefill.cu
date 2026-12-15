@@ -139,7 +139,8 @@ __global__ void __launch_bounds__(256, MINB) mmq_q8p_k(const uint8_t* __restrict
 // held in registers (4 tokens x 32 bytes), 128 rows x 64 tokens per CTA, token tiles fastest in the grid. Per 32-block
 // 8 + 16 LDS.128 for 256 DP4A (production 8 + 8 for 128); the 2-row weight reads of a warp cost a broadcast
 // (bench/kern/hwpeak2.cu). Each output is the same float sequence as mmq_q8p_k (bitwise, bench/kern/mmq_bench.cu).
-template <bool ACC = false>
+// UB: unroll of the two blocks of a K step (PS-4; WM_ROLL=1 -> 1)
+template <bool ACC = false, int UB = 2>
 __global__ void __launch_bounds__(256, 2) mmq_r8_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
                                                   float* __restrict__ y, int rows, int k, int t) {
     constexpr int SP = KS / 4 + 4, MR = 128, RI = 8;
@@ -186,7 +187,7 @@ __global__ void __launch_bounds__(256, 2) mmq_r8_k(const uint8_t* __restrict__ w
         }
         __syncthreads();
         if (k0 + KS < k) fetch(k0 + KS);
-#pragma unroll
+#pragma unroll (UB)
         for (int b = 0; b < 2; ++b) {
             int4 xa[4], xb[4];
             float dx[4];
@@ -229,7 +230,7 @@ __global__ void __launch_bounds__(256, 2) mmq_r8_k(const uint8_t* __restrict__ w
 // v = s2 d2 + s1 d1 (fused adaptive x2: one weight load for both planes, X2P-3 ran two GEMMs); 3 fixed scale by DP2A
 // (PP-11): q16 = 256 q1 + q2 packed into int16 pairs at staging (sign borrow by __vsub4, interleave by __byte_perm),
 // 16 DP2A per 32-block, the same integer as mode 0 (bitwise).
-template <int RI, int TJ, bool SW, int MODE = 0>
+template <int RI, int TJ, bool SW, int MODE = 0, int UB = 2>
 __global__ void __launch_bounds__(256, 2) mmq_x2f_k(const uint8_t* __restrict__ w, const uint8_t* __restrict__ u, const int8_t* __restrict__ q1,
                                                    const int8_t* __restrict__ q2, const float* __restrict__ xd, float* __restrict__ y, int rows, int k, int t,
                                                    const float* __restrict__ xd2 = nullptr) {
@@ -320,7 +321,7 @@ __global__ void __launch_bounds__(256, 2) mmq_x2f_k(const uint8_t* __restrict__ 
         }
         __syncthreads();
         if (k0 + KS < k) fetch(k0 + KS);
-#pragma unroll
+#pragma unroll (UB)
         for (int b = 0; b < 2; ++b) {
             int4 xv[TJ][4];
             float dx[TJ], dx2[MODE == 2 ? TJ : 1];
@@ -399,10 +400,50 @@ __global__ void __launch_bounds__(256, 2) mmq_x2f_k(const uint8_t* __restrict__ 
             }
         }
 }
+// PS-1..5 (EXPERIMENTS.md; dual.cuh, expert2.cuh): opt-in prompt kernels, all bitwise the kernels they replace. Values are
+// read from the environment once; tests and benches set them in-process (wm_ps_set).
+//   WM_PS=1      the expected winners together: WM_GR_UPC=8 WM_MMQ_DUAL=8 WM_MOE_DP2=1 (a switch set by name wins over it)
+//   WM_MMQ_DUAL  plain GEMMs and SwiGLU on the dual tile: 0 off, 4 / 6 / 8 = at most so many tokens per thread (1 = 8; the
+//                tile is then chosen per launch, dual_ts), 104 / 106 / 108 = exactly so many
+//   WM_GR_UPC    GatedResidual up projection fused with its combine: the same values
+//   WM_ROLL      1: the two blocks of a K step as a loop in the dense GEMMs (half the loop code)
+//   WM_MOE_DP2   1: routed experts on DP2A with 32-bit offsets
+struct PsSwitch {
+    const char *name, *bundle;  // bundle: the value under WM_PS=1
+    int v;
+};
+static PsSwitch g_ps_sw[4] = {{"WM_MMQ_DUAL", "8", -1}, {"WM_GR_UPC", "8", -1}, {"WM_ROLL", "0", -1}, {"WM_MOE_DP2", "1", -1}};
+static int ps_sw(int i) {
+    PsSwitch& s = g_ps_sw[i];
+    if (s.v < 0) {
+        const char *e = getenv(s.name), *all = getenv("WM_PS");
+        if (e == nullptr && all != nullptr && all[0] == '1') e = s.bundle;
+        const int n = e ? atoi(e) : 0;
+        s.v = n <= 0 ? 0 : i >= 2 ? 1 : n % 100 == 4 || n % 100 == 6 || n == 108 ? n : 8;
+    }
+    return s.v;
+}
+// launches of the opt-in kernels in this process (wm_ps_count): 0 dual GEMM / SwiGLU, 1 fused GatedResidual up, 2 rolled loops,
+// 3 DP2A experts: an A/B run can show that its switch took effect
+static unsigned long long g_ps_n[4] = {};
+static int mmq_dual_on() { return ps_sw(0); }
+static int gr_upc_on() { return ps_sw(1); }
+static bool roll_on() { return ps_sw(2) != 0; }
+static bool moe_dp2_on() { return ps_sw(3) != 0; }
+
+template <bool ACC>
+static int mmq_r8(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, cudaStream_t s) {
+    const dim3 g((t + NBT - 1) / NBT, (rows + 127) / 128);
+    if (roll_on()) ++g_ps_n[2], mmq_r8_k<ACC, 1><<<g, 256, 0, s>>>(w, xq, xd, y, rows, k, t);
+    else mmq_r8_k<ACC><<<g, 256, 0, s>>>(w, xq, xd, y, rows, k, t);
+    return (int) cudaGetLastError();
+}
 template <bool SW, int MODE = 0>
 int mmq_x2f(const uint8_t* w, const uint8_t* u, const int8_t* q1, const int8_t* q2, const float* xd, float* y, int rows, int k, int t, cudaStream_t s,
             const float* xd2 = nullptr) {
-    mmq_x2f_k<8, 2, SW, MODE><<<dim3((t + 31) / 32, (rows + 127) / 128), 256, 0, s>>>(w, u, q1, q2, xd, y, rows, k, t, xd2);
+    const dim3 g((t + 31) / 32, (rows + 127) / 128);
+    if (roll_on()) ++g_ps_n[2], mmq_x2f_k<8, 2, SW, MODE, 1><<<g, 256, 0, s>>>(w, u, q1, q2, xd, y, rows, k, t, xd2);
+    else mmq_x2f_k<8, 2, SW, MODE><<<g, 256, 0, s>>>(w, u, q1, q2, xd, y, rows, k, t, xd2);
     return (int) cudaGetLastError();
 }
 
@@ -1331,6 +1372,8 @@ __global__ void __launch_bounds__(256, 2) moe_q6em_k(const uint8_t* __restrict__
     }
 }
 #include "tc.cuh"
+#include "dual.cuh"
+#include "expert2.cuh"
 struct DpScratch {
     int8_t *q1 = nullptr, *q2 = nullptr;
     float *d1 = nullptr, *d2 = nullptr;
@@ -1398,11 +1441,7 @@ namespace {
 // X2P-3 (WM_ACT=x2): the chunk GEMMs read both activation planes that quantize_x_q8 wrote into the registered buffer
 // (E091: x = d1 q1 + d2 q2, plane-2 scale adaptive): y = W (d1 q1) + W (d2 q2), the second GEMM accumulating.
 // Same planes and products as the window kernels; the float summation order differs (not bitwise to windows).
-bool chunk_x2() {
-    static int on = -1;
-    if (on < 0) on = wm_act_passes() == 2;
-    return on;
-}
+bool chunk_x2() { return wm_act_passes() == 2; }   // not cached: PS-7 switches early prompt chunks to one plane
 // PP-7 (`WM_X2_GEMM`, adaptive x2 only): `fused` (default) = one GEMM over both planes (mmq_x2f_k MODE 2: one weight
 // load, two DP4A chains, v = s1 d1 + s2 d2), the SwiGLU fused too (no up scratch); `two` = X2P-3's two int8 passes
 bool x2_fused() {
@@ -1457,22 +1496,24 @@ __global__ void x2_swiglu_k(float* __restrict__ a, const float* __restrict__ u, 
     if (i < n) a[i] = silu(a[i]) * u[i];
 }
 int mmq_x2(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, cudaStream_t s) {
-    const dim3 g((t + NBT - 1) / NBT, (rows + 127) / 128);
+    const int du = mmq_dual_for(rows, k, t, wm_act_np(w));   // PS-2 / PS-3
     if (wm_act_np_at(w, __func__) == 1) {   // X2P-4: a weight outside the WM_X2_ONLY families: the int8 GEMM on pass 1
-        mmq_r8_k<false><<<g, 256, 0, s>>>(w, xq, xd, y, rows, k, t);
-        return (int) cudaGetLastError();
+        if (du) return mmq_dual<DM_I8>(du, w, nullptr, xq, nullptr, xd, nullptr, y, rows, k, t, s);
+        return mmq_r8<false>(w, xq, xd, y, rows, k, t, s);
     }
     const int8_t* q2;
     const float* d2;
     if (wm_qx_plane2(xq, &q2, &d2)) return 2;   // not a registered Qx buffer: refuse rather than drop plane 2
     if (wm_act_fixed()) {   // PP-3
+        if (du && x2f_dp2(k)) return mmq_dual<DM_DP2>(du, w, nullptr, xq, q2, xd, nullptr, y, rows, k, t, s);
+        if (du) return mmq_dual<DM_FIX>(du, w, nullptr, xq, q2, xd, nullptr, y, rows, k, t, s);
         if (x2f_dp2(k)) return mmq_x2f<false, 3>(w, nullptr, xq, q2, xd, y, rows, k, t, s);   // PP-11
         return mmq_x2f<false>(w, nullptr, xq, q2, xd, y, rows, k, t, s);
     }
+    if (x2_fused() && du) return mmq_dual<DM_ADA>(du, w, nullptr, xq, q2, xd, d2, y, rows, k, t, s);
     if (x2_fused()) return mmq_x2f<false, 2>(w, nullptr, xq, q2, xd, y, rows, k, t, s, d2);   // PP-7
-    mmq_r8_k<false><<<g, 256, 0, s>>>(w, xq, xd, y, rows, k, t);
-    mmq_r8_k<true><<<g, 256, 0, s>>>(w, q2, d2, y, rows, k, t);
-    return (int) cudaGetLastError();
+    const int r = mmq_r8<false>(w, xq, xd, y, rows, k, t, s);
+    return r ? r : mmq_r8<true>(w, q2, d2, y, rows, k, t, s);
 }
 }  // namespace
 extern "C" {
@@ -1490,6 +1531,12 @@ int wm_test_mmq_x2f(int mode, const uint8_t* w, const uint8_t* u, const int8_t* 
         default: return 1;
     }
 }
+// PS test and bench hook: set the opt-in switches in-process (order of g_ps_sw; -1 = read the environment again)
+void wm_ps_set(int dual, int upc, int roll, int dp2) {
+    const int v[4] = {dual, upc, roll, dp2};
+    for (int i = 0; i < 4; ++i) g_ps_sw[i].v = v[i];
+}
+unsigned long long wm_ps_count(int i) { return i >= 0 && i < 4 ? g_ps_n[i] : 0; }
 int wm_mmq_q8p(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, void* s) {
     if (k % KS) return 1;
     if (chunk_x2()) return mmq_x2(w, xq, xd, y, rows, k, t, (cudaStream_t) s);
@@ -1507,20 +1554,25 @@ int wm_mmq_q8p(const uint8_t* w, const int8_t* xq, const float* xd, float* y, in
         const char* e = getenv("WM_MMQ_R8");  // Q6R-5: 8 rows per thread (bitwise); 0 = the 4 x 4 tile
         r8 = !(e && e[0] == '0');
     }
+    const int du = mmq_dual_for(rows, k, t, 1);   // PS-2 / PS-3
+    if (du) return mmq_dual<DM_I8>(du, w, nullptr, xq, nullptr, xd, nullptr, y, rows, k, t, (cudaStream_t) s);
     if (m128 && rows >= 1024)
         mmq_q8p_k<false, 128><<<dim3((rows + 127) / 128, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
     else if (r8)
-        mmq_r8_k<false><<<dim3((t + NBT - 1) / NBT, (rows + 127) / 128), 256, 0, (cudaStream_t) s>>>(w, xq, xd, y, rows, k, t);
+        return mmq_r8<false>(w, xq, xd, y, rows, k, t, (cudaStream_t) s);
     else
         mmq_q8p_k<false><<<dim3((rows + MB - 1) / MB, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
     return (int) cudaGetLastError();
 }
 int wm_mmq_q8p_swiglu(const uint8_t* gate, const uint8_t* up, const int8_t* xq, const float* xd, float* a, int rows, int k, int t, void* s) {
     if (k % KS) return 1;
+    const int du = mmq_dual_for(rows, k, t, wm_act_np(gate));   // PS-2 / PS-3
     if (chunk_x2() && wm_act_fixed() && wm_act_np_at(gate, __func__) == 2) {   // PP-3: fused SwiGLU, no scratch
         const int8_t* q2;
         const float* d2;
         if (wm_qx_plane2(xq, &q2, &d2)) return 2;
+        if (du && x2f_dp2(k)) return mmq_dual<DM_DP2>(du, gate, up, xq, q2, xd, nullptr, a, rows, k, t, (cudaStream_t) s);
+        if (du) return mmq_dual<DM_FIX>(du, gate, up, xq, q2, xd, nullptr, a, rows, k, t, (cudaStream_t) s);
         if (x2f_sw1()) return mmq_x2f<true, 1>(gate, up, xq, q2, xd, a, rows, k, t, (cudaStream_t) s);   // PP-7
         return mmq_x2f<true>(gate, up, xq, q2, xd, a, rows, k, t, (cudaStream_t) s);
     }
@@ -1528,6 +1580,7 @@ int wm_mmq_q8p_swiglu(const uint8_t* gate, const uint8_t* up, const int8_t* xq, 
         const int8_t* q2;
         const float* d2;
         if (wm_qx_plane2(xq, &q2, &d2)) return 2;
+        if (du) return mmq_dual<DM_ADA>(du, gate, up, xq, q2, xd, d2, a, rows, k, t, (cudaStream_t) s);
         return mmq_x2f<true, 2>(gate, up, xq, q2, xd, a, rows, k, t, (cudaStream_t) s, d2);
     }
     if (chunk_x2()) {
@@ -1544,6 +1597,7 @@ int wm_mmq_q8p_swiglu(const uint8_t* gate, const uint8_t* up, const int8_t* xq, 
         mmq_tc_k<true><<<dim3((t + 63) / 64, (rows + 63) / 64), 256, 0, (cudaStream_t) s>>>(gate, up, xq, xd, a, rows, k, t);
         return (int) cudaGetLastError();
     }
+    if (du) return mmq_dual<DM_I8>(du, gate, up, xq, nullptr, xd, nullptr, a, rows, k, t, (cudaStream_t) s);
     static int sw2 = -1;
     if (sw2 < 0) {
         const char* e = getenv("WM_MMQ_SW2");  // E110: 2 blocks per SM (168 -> 128 registers): 5.25 -> 3.88 ms at T=1024
@@ -1629,16 +1683,23 @@ int wm_gated_add_rows(float* y, const float* x, const float* lg, int rr, int ne,
 }
 // A4 GatedResidual over t rows. Scratch: xq [t][H] int8, xd [t][NB_H], rstd [t][4], pre [t][256], tq [t][256],
 // td [t][8], gl [t][H]. Outputs x [t][D] and inj [t][4]. wd / wu in the planes layout, wi native Q8_0.
+// PS-1 (WM_GR_UPC): the up projection writes x itself (gr_upc); gl is then unused unless the tensor-core path runs
+// (wm_gr_gl_needed), and the down projection may take the dual tile (WM_MMQ_DUAL).
+int wm_gr_gl_needed() { return !gr_upc_on() || tc_on(); }
 int wm_gr_chunk_inj(float* h, const float* o, const float* nw, const uint8_t* wd, const uint8_t* wu, const uint8_t* wi, int8_t* xq, float* xd,
                     float* rstd, float* pre, int8_t* tq, float* td, float* gl, float* x, float* inj, int t, float eps, void* s) {
     cudaStream_t st = (cudaStream_t) s;
+    const int upc = gr_upc_on(), du = mmq_dual_for(R, H, t, wm_act_np(wd));
     if (wm_act_fixed() && wm_act_np_at(wd, __func__) == 2) {   // PP-3: x2f planes; plane 2 of xq / tq right after plane 1's t rows
         int8_t *xq2 = xq + (size_t) t * H, *tq2 = tq + (size_t) t * R;
         gr_norm_rows_k<1><<<dim3(HC, t), 256, 0, st>>>(h, nw, rstd, eps, xq, xd, o, inj, xq2);
-        if (x2f_dp2(H)) mmq_x2f<false, 3>(wd, nullptr, xq, xq2, xd, pre, R, H, t, st);   // PP-11
+        if (du && x2f_dp2(H)) mmq_dual<DM_DP2>(du, wd, nullptr, xq, xq2, xd, nullptr, pre, R, H, t, st);
+        else if (du) mmq_dual<DM_FIX>(du, wd, nullptr, xq, xq2, xd, nullptr, pre, R, H, t, st);
+        else if (x2f_dp2(H)) mmq_x2f<false, 3>(wd, nullptr, xq, xq2, xd, pre, R, H, t, st);   // PP-11
         else mmq_x2f<false>(wd, nullptr, xq, xq2, xd, pre, R, H, t, st);
         if (wi != nullptr) gr_inj_rows_k<1><<<t, 128, 0, st>>>(wi, xq, xd, inj, xq2);
         gr_mid_rows_k<1><<<t, 256, 0, st>>>(pre, tq, td, tq2);
+        if (upc) return gr_upc<DM_FIX>(upc, wu, tq, tq2, td, nullptr, h, rstd, nw, x, t, st);
         mmq_x2f<false>(wu, nullptr, tq, tq2, td, gl, H, R, t, st);
         gr_comb_rows_k<<<dim3(D / 256, t), 256, 0, st>>>(gl, h, rstd, nw, x);
         return (int) cudaGetLastError();
@@ -1649,9 +1710,11 @@ int wm_gr_chunk_inj(float* h, const float* o, const float* nw, const uint8_t* wd
         int8_t *xq2 = xq + (size_t) t * H, *tq2 = tq + (size_t) t * R;
         float *xd2 = xd + (size_t) t * NB_H, *td2 = td + (size_t) t * NB_R;
         gr_norm_rows_k<2><<<dim3(HC, t), 256, 0, st>>>(h, nw, rstd, eps, xq, xd, o, inj, xq2, xd2);
-        mmq_x2f<false, 2>(wd, nullptr, xq, xq2, xd, pre, R, H, t, st, xd2);
+        if (du) mmq_dual<DM_ADA>(du, wd, nullptr, xq, xq2, xd, xd2, pre, R, H, t, st);
+        else mmq_x2f<false, 2>(wd, nullptr, xq, xq2, xd, pre, R, H, t, st, xd2);
         if (wi != nullptr) gr_inj_rows_k<2><<<t, 128, 0, st>>>(wi, xq, xd, inj, xq2, xd2);
         gr_mid_rows_k<2><<<t, 256, 0, st>>>(pre, tq, td, tq2, td2);
+        if (upc) return gr_upc<DM_ADA>(upc, wu, tq, tq2, td, td2, h, rstd, nw, x, t, st);
         mmq_x2f<false, 2>(wu, nullptr, tq, tq2, td, gl, H, R, t, st, td2);
         gr_comb_rows_k<<<dim3(D / 256, t), 256, 0, st>>>(gl, h, rstd, nw, x);
         return (int) cudaGetLastError();
@@ -1659,9 +1722,11 @@ int wm_gr_chunk_inj(float* h, const float* o, const float* nw, const uint8_t* wd
     gr_norm_rows_k<<<dim3(HC, t), 256, 0, st>>>(h, nw, rstd, eps, xq, xd, o, inj);
     const bool tc = tc_on();
     if (tc) mmq_tc_k<false><<<dim3((t + 63) / 64, (R + 127) / 128), 256, 0, st>>>(wd, nullptr, xq, xd, pre, R, H, t);
+    else if (du) mmq_dual<DM_I8>(du, wd, nullptr, xq, nullptr, xd, nullptr, pre, R, H, t, st);
     else mmq_q8p_k<false><<<dim3(R / MB, (t + NBT - 1) / NBT), 256, 0, st>>>(wd, nullptr, xq, xd, pre, R, H, t);
     if (wi != nullptr) gr_inj_rows_k<<<t, 128, 0, st>>>(wi, xq, xd, inj);
     gr_mid_rows_k<<<t, 256, 0, st>>>(pre, tq, td);
+    if (upc && !tc) return gr_upc<DM_I8>(upc, wu, tq, nullptr, td, nullptr, h, rstd, nw, x, t, st);
     if (tc) mmq_tc_k<false><<<dim3((t + 63) / 64, (H + 127) / 128), 256, 0, st>>>(wu, nullptr, tq, td, gl, H, R, t);
     else mmq_q8p_k<false><<<dim3(H / MB, (t + NBT - 1) / NBT), 256, 0, st>>>(wu, nullptr, tq, td, gl, H, R, t);
     gr_comb_rows_k<<<dim3(D / 256, t), 256, 0, st>>>(gl, h, rstd, nw, x);
@@ -1692,6 +1757,8 @@ int wm_moe_gate_up_dp(const void* gate, const void* up, const int* offs, const i
     const uint8_t *g8 = (const uint8_t*) gate, *u8 = (const uint8_t*) up;
     if (tc)
         moe_tc_k<true><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim);
+    else if (fr && moe_dp2_on())  // PS-5
+        ++g_ps_n[3], moe_q6pf2_k<8><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim);
     else if (fr)
         moe_q6pf_k<true, 8><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim);
     else if (nt == 8 && fu)
@@ -1729,7 +1796,13 @@ int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const flo
         // Q6R-4: expert-major super-tiles; pairs per chunk as the tiled kernel chose them (16 from 12 per expert)
         moe_tiles_k<<<1, 256, 0, st>>>(offs, Q6R_S, d.stiles, d.nst);
         const size_t ms = (size_t) t * 8 / Q6R_S + 256;
-        if (t * 8 / 256 >= 12)
+        if (moe_dp2_on()) {  // PS-5
+            ++g_ps_n[3];
+            if (t * 8 / 256 >= 12)
+                moe_q6em2_k<16, 1><<<dim3(dim / 128, ms), 256, 0, st>>>(d8, offs, perm, d.stiles, d.nst, d.q1, d.q2, d.d2, yp, dim, ff);
+            else
+                moe_q6em2_k<8, 1><<<dim3(dim / 128, ms), 256, 0, st>>>(d8, offs, perm, d.stiles, d.nst, d.q1, d.q2, d.d2, yp, dim, ff);
+        } else if (t * 8 / 256 >= 12)
             moe_q6em_k<16><<<dim3(dim / 128, ms), 256, 0, st>>>(d8, offs, perm, d.stiles, d.nst, d.q1, d.q2, d.d2, yp, dim, ff);
         else
             moe_q6em_k<8><<<dim3(dim / 128, ms), 256, 0, st>>>(d8, offs, perm, d.stiles, d.nst, d.q1, d.q2, d.d2, yp, dim, ff);

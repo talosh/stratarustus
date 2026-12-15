@@ -98,6 +98,8 @@ pub(crate) struct PfState {
     stage_e: Vec<f32>,
     /// C5: the first prompt row the drafter pass must see (rows below never re-enter its window)
     mtp_from: usize,
+    /// PS-7 (`WM_ACT_PREFILL_TAIL`): chunks that end at or before this position run one int8 plane (0: none)
+    tail_from: usize,
     /// E101: the second row half of a pipelined chunk (`WM_PF_PIPE`): its own scratch and inject weights per card,
     /// and the exchange that overlaps one half's card-to-card copies with the other half's compute
     half: Option<Half>,
@@ -228,7 +230,7 @@ impl<'a> TpEngine<'a> {
             None
         };
         let ar = cu::Allreduce2::new(self.devs, if half.is_some() { D } else { cap * D }).map_err(e)?;
-        st.pf = Some(PfState { cap, sc, ar, offs, perm, inj, gr, qsa, dense, mtp_dense: None, stage_x: vec![], stage_e: vec![], mtp_from: 0, half });
+        st.pf = Some(PfState { cap, sc, ar, offs, perm, inj, gr, qsa, dense, mtp_dense: None, stage_x: vec![], stage_e: vec![], mtp_from: 0, tail_from: 0, half });
         Ok(())
     }
 
@@ -264,7 +266,12 @@ impl<'a> TpEngine<'a> {
         self.pf_state(st, (if pipe_on() { cap.div_ceil(2) } else { cap }).max(16))?;
         cu::mem_log("after prefill scratch", &self.devs);
         let t_pf = t0.elapsed().as_secs_f64();
-        st.pf.as_mut().unwrap().mtp_from = (st.pos + tokens.len()).saturating_sub(mtp::MTP_WIN);
+        let end = st.pos + tokens.len();
+        {
+            let p = st.pf.as_mut().unwrap();
+            p.mtp_from = end.saturating_sub(mtp::MTP_WIN);
+            p.tail_from = cu::act_prefill_tail().map_or(0, |n| end.saturating_sub(n));
+        }
         // E103: fault in the call's PLE n-gram table rows from background threads while the chunks run
         // (`WM_PLE_PREFETCH=0` disables; value = threads, default 24)
         let nth = std::env::var("WM_PLE_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(24usize);
@@ -365,6 +372,10 @@ impl<'a> TpEngine<'a> {
                 (t_rel - t_run) * 1e3,
                 (t_end - t_rel) * 1e3
             );
+            let n = cu::ps_count();
+            if n.iter().any(|&v| v > 0) {
+                eprintln!("[pf] PS kernel launches so far: dual {}, GR up + combine {}, rolled {}, experts {}", n[0], n[1], n[2], n[3]);
+            }
         }
         r.map(|_| fed)
     }
@@ -387,7 +398,7 @@ impl<'a> TpEngine<'a> {
         }
         let k = self.reference.n_used();
         let ne = self.reference.n_expert();
-        let phase = cu::PrefillPhase::enter();
+        let phase = cu::PrefillPhase::enter(pos0 + t <= st.pf.as_ref().unwrap().tail_from);
         for (li, pair) in self.layers.iter().enumerate() {
             let p = st.pf.as_mut().unwrap();
             for c in 0..2 {
@@ -519,7 +530,7 @@ impl<'a> TpEngine<'a> {
         }
         let k = self.reference.n_used();
         let ne = self.reference.n_expert();
-        let phase = cu::PrefillPhase::enter();
+        let phase = cu::PrefillPhase::enter(pos0 + t <= st.pf.as_ref().unwrap().tail_from);
         let nl = self.layers.len();
         for li in 0..=nl {
             let p = st.pf.as_mut().unwrap();
@@ -648,7 +659,8 @@ impl<'a> TpEngine<'a> {
                 Ok("x2") if std::env::var("WM_X2_GEMM").as_deref() == Ok("two") => 0.0065,
                 Ok("x2") => 0.0135,
                 _ => 0.0,
-            };
+            }
+            - if cu::gr_gl_needed() { 0.0 } else { 0.03125 }; // PS-1: no [t][8192] gate buffer in the GatedResidual scratch
         let pick = |free: f64| [2048usize, 1024, 512, 256, 128].into_iter().find(|&c| per_row * c as f64 + 96.0 <= free).unwrap_or(64);
         let mut free = min_free();
         let mut c = pick(free);

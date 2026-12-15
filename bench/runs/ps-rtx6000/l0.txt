@@ -1,0 +1,44 @@
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.02s
+     Running tests/ps_int8.rs (target/release/deps/ps_int8-47d061a89d0fe062)
+
+running 1 test
+None split=false: GEMM / SwiGLU: 1062 comparisons bitwise
+None split=false: GatedResidual chunk: 192 comparisons bitwise (x, inj, h)
+experts: DP2A kernels bitwise
+test ps_kernels_bitwise_int8 ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.18s
+
+     Running tests/ps_split.rs (target/release/deps/ps_split-df78d201d5ae2392)
+
+running 1 test
+Some("x2f") split=true: GEMM / SwiGLU: 1062 comparisons bitwise
+Some("x2f") split=true: GatedResidual chunk: 192 comparisons bitwise (x, inj, h)
+[prec] PP-15: planes quantised int8 read as fixed
+split=true: early chunks are the int8 default's, stale planes are reported
+test ps_kernels_bitwise_split ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.68s
+
+     Running tests/ps_x2.rs (target/release/deps/ps_x2-4fa835aef0a57a29)
+
+running 1 test
+Some("x2") split=false: GEMM / SwiGLU: 1062 comparisons bitwise
+Some("x2") split=false: GatedResidual chunk: 192 comparisons bitwise (x, inj, h)
+[prec] PP-15: planes quantised int8 read as adaptive
+split=false: early chunks are the int8 default's, stale planes are reported
+test ps_kernels_bitwise_x2 ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.65s
+
+     Running tests/ps_x2f.rs (target/release/deps/ps_x2f-ddff2589442ef92e)
+
+running 1 test
+Some("x2f") split=false: GEMM / SwiGLU: 1062 comparisons bitwise
+Some("x2f") split=false: GatedResidual chunk: 192 comparisons bitwise (x, inj, h)
+[prec] PP-15: planes quantised int8 read as fixed
+split=false: early chunks are the int8 default's, stale planes are reported
+test ps_kernels_bitwise_x2f ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.59s
+
