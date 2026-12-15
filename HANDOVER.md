@@ -174,6 +174,15 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - Single-fixture KL of two-plane modes is dominated by router near-tie flips: compare flip counts and pooled KL.
 - Build experiments into a fresh `--target-dir`: never rebuild a binary a queued run is using.
 
+## Prompt-speed switches (PS campaign, branch `p5k-speed`)
+
+- To do on the P5000: docs/prompts/p5000-speed.md. Other ideas (Pascal, RTX): docs/SPEED_BACKLOG.md.
+- Switches (opt-in, read once): `WM_GR_UPC=8`, `WM_MMQ_DUAL=8` (at most 8 tokens per thread, chosen per launch; 104 / 106 / 108 force a
+  width), `WM_MOE_DP2=1`, `WM_ROLL=1`; `WM_PS=1` = the first three, a switch set by name wins over it.
+  `WM_ACT_PREFILL_TAIL=N` (PS-7) **changes the output**. With `WM_PF_TIME=1` the engine logs how often the new kernels ran.
+- Code: `kernels/dual.cuh` (which shapes take the dual tile: `mmq_dual_for`, `DUAL_COST`), `kernels/expert2.cuh`.
+- Benches: `bench/kern/ps_bench.cu` (verdict per mode), `bench/kern/icache.cu`, `bench/kern/sass_loops.py`.
+
 ## Embeddings (strata-embed; served by the production engine on :8095)
 
 - A standalone Cargo workspace like `crates/strata-api`, so `serde_json` stays alloc-only. Build: `WM_CUDA_ARCH=sm_61,sm_75 cargo build --offline --release --manifest-path crates/strata-embed/Cargo.toml --target-dir target/embed`; then `tools/check_isa.sh target/embed/release/strata-embed`.

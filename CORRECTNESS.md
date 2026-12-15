@@ -77,6 +77,7 @@ bitwise gates (score-tail logits byte-equal to the production binary, `window-te
 | Check | Tool | Pass |
 |---|---|---|
 | Kernel error | `crates/wm-cuda/tests/x2f.rs` (f64 product of dequantised weights and unrounded activations; adversarial blocks) | rel L2 < 3e-4 and >= 30x below int8; plane 1 bitwise = int8; finite |
+| Opt-in prompt kernels (PS-1..5) | `crates/wm-cuda/tests/ps_{int8,x2f,x2,split}.rs`, one process per mode, through the production entry points | bitwise equal to the kernels they replace |
 | Window == serial | `strata-wm window-test` in the mode | 60/60 bitwise, rollback 60/60 |
 | Logit error | `bench/qual/kl_ctx.sh` + `kl_table.py` vs the exact mode (f32 activations, KV, QSA keys), 256 teacher-forced rows on src-2k / 8k / 32k / prose / json, then 64K / 96K / 128K | KL mean, p99, top-1 / top-5, PPL reported; must beat int8 on the pooled fixtures |
 | Task quality | `bench/qual/tasks.py`: arith, JSON extraction, code with hidden tests, 8-needle retrieval at 32K / 96K, free-text agreement with the exact arm | no task below int8 beyond noise (paired McNemar vs int8); agreement with exact above int8's |

@@ -62,6 +62,12 @@
 - **Rejected**: KV / QSA f32 (PP-13), routed-down donors within budget (PP-14), layer-22 refit (PP-16). Tools stay opt-in.
 - **Next**: a 10-20K-token held-out NLL set; per-family weight attribution under replay if a higher-precision weight variant is wanted; MTP acceptance under split on more prompts.
 
+## Prompt-speed switches (2026-12-15, branch `p5k-speed`; EXPERIMENTS PS-1 / 2 / 4 / 5 / 7)
+
+- **Next on the P5000: [docs/prompts/p5000-speed.md](docs/prompts/p5000-speed.md)**, step by step for any agent; one driver, `bench/prec/ps.sh build | kernels | engine | report`. Needs both cards for about 45 minutes (owner's OK).
+- New prompt kernels, all off by default and bitwise equal to today's in int8, x2f, x2 and split (L0 on an RTX 6000, sm_61 build): `WM_GR_UPC=8`, `WM_MMQ_DUAL=8`, `WM_MOE_DP2=1`; `WM_PS=1` = all three. Estimate for split: about +10% prompt speed, **unverified**: no speed was measured on a P5000, and the whole engine has not run with the switches yet (`ps.sh engine` does both).
+- Everything else, Pascal and RTX apart: [docs/SPEED_BACKLOG.md](docs/SPEED_BACKLOG.md).
+
 ## Open owner items
 
 - **Restart `train-driver.service`** (its queue was empty at cutover). Until then the driver keeps its old copy of `trainctl`: a training job that needs RC2's VRAM waits instead of evicting RC2.
