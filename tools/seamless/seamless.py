@@ -312,7 +312,8 @@ class Session:
         self.turn_s = 0.0           # EMA of seconds per turn
         self.est_compaction_s = 30.0
         self.share = policy.share
-        en.share(self.share)
+        if mode != "none":                             # no background work: the engine is not asked (any engine works)
+            en.share(self.share)
         self.journal.append("session", name=name, policy=asdict(policy), policy_version=POLICY_VERSION,
                             tokenizer=self.tok_id, template=self.tpl_id, engine=en.info, mode=mode)
 
@@ -347,9 +348,11 @@ class Session:
 
     def stable_prefix(self, msgs: list[dict]) -> list[int]:
         """The tokens every later prompt of this view starts with: the view rendered with a probe turn after it,
-        cut where it stops agreeing with the view alone (templates render the last turns differently)."""
-        a = self.render(msgs + [{"role": "user", "content": "⁣"}])
-        b = self.render(msgs, gen=False)
+        cut where it stops agreeing with the view alone (templates render the last turns differently). Rendered with
+        the conversation's own thinking setting: the template states it in a system line before everything else."""
+        th = self.pol.think_turns
+        a = self.render(msgs + [{"role": "user", "content": "⁣"}], thinking=th)
+        b = self.render(msgs, gen=False, thinking=th)
         n = 0
         for x, y in zip(a, b):
             if x != y:
@@ -445,6 +448,8 @@ class Session:
         return i
 
     def _rebalance(self, n: int):
+        if self.mode == "none":
+            return
         """More background share as the context approaches the urgent mark while a compaction runs; the normal share
         when none runs."""
         p = self.pol
