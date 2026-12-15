@@ -11,9 +11,8 @@
 - **Q4 / Q5 experts streamed from RAM on one card** ([PLAN.md](PLAN.md), P004–P007), written off the P40 host: ggml-exact
   decoders, `moe_qk` kernels for any Q4_K / Q5_K / Q6_K mix, tier planner and slot cache, RAM tier with a copy stream,
   `--expert-*` flags, `strata-wm expert-plan`. Results are bit-identical whatever the budgets. **No speed measured.**
-  The published Q4 and Q5 trunks run and match wm-ref (P008, P009; both with the Q6 PLE shard). Their own PLE tables are
-  IQ4_NL (Q4) and Q5_1 (Q5): the host lookup already decodes any type through `dequant_row`, bit-exact to ggml (P004),
-  but neither has run yet.
+  The published Q4 and Q5 models run and match wm-ref, first with the Q6 PLE shard (P008, P009), then each with its
+  own PLE table, IQ4_NL and Q5_1 (P010): no new code was needed. Remaining differences are router near-ties.
 - VRAM budget estimate: even Q4 is ~1.5–2 GB over a fully resident 96K + MTP budget (HANDOVER.md).
 
 ## Next actions (P40 host)

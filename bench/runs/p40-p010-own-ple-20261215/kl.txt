@@ -1,0 +1,11 @@
+== Q4, own PLE table: against wm-ref reading the same file
+reference ref: 48 positions
+f32: n=48 KL mean 1.075e-03 p50 1.387e-04 max 1.421e-02; top-1 100.00%  top-5 overlap 98.75%
+s2: n=48 KL mean 3.228e-02 p50 2.107e-02 max 2.433e-01; top-1 93.75%  top-5 overlap 91.25%
+== Q5, own PLE table: against wm-ref reading the same file
+reference ref: 48 positions
+f32: n=48 KL mean 3.780e-06 p50 1.156e-08 max 9.207e-05; top-1 100.00%  top-5 overlap 100.00%
+s2: n=48 KL mean 2.980e-02 p50 2.210e-02 max 1.523e-01; top-1 95.83%  top-5 overlap 89.58%
+== the PLE table's own effect: f32 run with the own table against the f32 run with the Q6 shard's (P008 / P009)
+Q4 own vs Q6 table: n=48 KL mean 2.359e-02 p50 1.251e-02 max 1.855e-01; top-1 95.83%  top-5 overlap 92.50%
+Q5 own vs Q6 table: n=48 KL mean 3.128e-02 p50 2.083e-02 max 1.606e-01; top-1 93.75%  top-5 overlap 92.08%

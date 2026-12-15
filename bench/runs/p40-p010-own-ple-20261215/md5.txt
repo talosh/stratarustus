@@ -1,0 +1,12 @@
+Q4 b8c250550b9ea3fa4fb0ce23be09abcb  s1/logits.bin
+Q4 771762537fa2e8845afa23708553df51  s1/taps.bin
+Q4 b8c250550b9ea3fa4fb0ce23be09abcb  s2/logits.bin
+Q4 771762537fa2e8845afa23708553df51  s2/taps.bin
+Q4 ec28befb67c4ced3753b8715b5551fd0  s1/routing.txt
+Q4 ec28befb67c4ced3753b8715b5551fd0  s2/routing.txt
+Q5 de7b62c469d49f5c29d62f4780cc9940  s1/logits.bin
+Q5 f8b1fa44c8695866827f0f996a0b615c  s1/taps.bin
+Q5 de7b62c469d49f5c29d62f4780cc9940  s2/logits.bin
+Q5 f8b1fa44c8695866827f0f996a0b615c  s2/taps.bin
+Q5 f702cc4c2ce71feb1d39a6fe393c8532  s1/routing.txt
+Q5 f702cc4c2ce71feb1d39a6fe393c8532  s2/routing.txt

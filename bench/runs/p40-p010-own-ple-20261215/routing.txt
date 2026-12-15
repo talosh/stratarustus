@@ -1,0 +1,6 @@
+expert sets against wm-ref, 48 positions x 40 layers (weights as routing.txt prints them, 4 decimals)
+Q4 f32: 83 of 1920 differ; first at position 13 layer 38: wm-ref picks ['180'] (0.0867), the run ['107'] (0.0867)
+Q4 s2 (int8): 783 of 1920 differ; first at position 0 layer 24: wm-ref picks ['39'] (0.0923), the run ['103'] (0.0928)
+Q5 f32: 3 of 1920 differ; first at position 44 layer 33: wm-ref picks ['52'] (0.0770), the run ['96'] (0.0770)
+Q5 s2 (int8): 843 of 1920 differ; first at position 0 layer 0: wm-ref picks ['128'] (0.0492), the run ['93'] (0.0492)
+P008 Q4 f32 (Q6 table), for comparison: 7 of 1920 differ; first at position 41 layer 18: wm-ref picks ['120'] (0.0791), the run ['24'] (0.0791)

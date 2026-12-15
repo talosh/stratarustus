@@ -1,0 +1,43 @@
+== Q4 s1
+engine: split [(0, 0)]; resident GPU 0 2.78 GiB; experts: 10240, 0 fixed and 257 cache slots in 0.50 GiB VRAM; cold: 0 page-locked in 0.00 GiB RAM, 10240 from the file mapping
+  1.81 MiB x 16 layers: 0 fixed, 103 cache slots for 4096 cold
+  1.95 MiB x 8 layers: 0 fixed, 52 cache slots for 2048 cold
+  2.20 MiB x 16 layers: 0 fixed, 102 cache slots for 4096 cold; loaded in 3.5 s
+experts: 15360 expert uses: 0.0% fixed, 0.0% cache hits, 100.0% misses = 320.0 per token, 637.5 MiB per token; 15360 misses read through the file mapping
+220 77260 271 16 579 3330 8 524 17 15 17 21 12 15 15 12 15 23 8 271 760 6171 4439 1622 1622 11 279 2652 13 14751 3299 13 1049 424 1910 494 279 6171 7862 579 14387 332 3644 1118 13 279 13 13 
+== Q4 s2
+engine: split [(0, 0)]; resident GPU 0 3.78 GiB; experts: 10240, 0 fixed and 771 cache slots in 1.50 GiB VRAM; cold: 3084 page-locked in 6.00 GiB RAM, 7156 from the file mapping
+  1.81 MiB x 16 layers: 0 fixed, 309 cache slots for 4096 cold
+  1.95 MiB x 8 layers: 0 fixed, 154 cache slots for 2048 cold
+  2.20 MiB x 16 layers: 0 fixed, 308 cache slots for 4096 cold; loaded in 8.1 s
+experts: 15360 expert uses: 0.0% fixed, 55.1% cache hits, 44.9% misses = 143.6 per token, 286.7 MiB per token; 4900 misses read through the file mapping
+220 77260 271 16 579 3330 8 524 17 15 17 21 12 15 15 12 15 23 8 271 760 6171 4439 1622 1622 11 279 2652 13 14751 3299 13 1049 424 1910 494 279 6171 7862 579 14387 332 3644 1118 13 279 13 13 
+== Q4 f32
+engine: split [(0, 0)]; resident GPU 0 3.78 GiB; experts: 10240, 0 fixed and 771 cache slots in 1.50 GiB VRAM; cold: 3084 page-locked in 6.00 GiB RAM, 7156 from the file mapping
+  1.81 MiB x 16 layers: 0 fixed, 309 cache slots for 4096 cold
+  1.95 MiB x 8 layers: 0 fixed, 154 cache slots for 2048 cold
+  2.20 MiB x 16 layers: 0 fixed, 308 cache slots for 4096 cold; loaded in 7.3 s
+experts: 15360 expert uses: 0.0% fixed, 55.0% cache hits, 45.0% misses = 143.9 per token, 287.4 MiB per token; 4918 misses read through the file mapping
+220 77260 271 16 25 3330 8 364 17 15 17 21 12 15 15 12 15 23 8 271 760 6171 4439 1622 1622 11 279 2652 13 14751 3299 13 1049 424 1910 494 279 6171 7862 579 14387 332 3644 1118 13 279 279 13 
+== Q4 ref
+220 77260 271 16 25 3330 8 364 17 15 17 21 12 15 15 12 15 23 8 271 760 6171 4439 1622 1622 11 279 2652 13 14751 3299 13 1049 424 1910 494 279 6171 7862 579 14387 332 3644 1118 13 279 279 13 
+== Q5 s1
+engine: split [(0, 0)]; resident GPU 0 2.89 GiB; experts: 10240, 0 fixed and 227 cache slots in 0.50 GiB VRAM; cold: 0 page-locked in 0.00 GiB RAM, 10240 from the file mapping
+  2.20 MiB x 32 layers: 0 fixed, 181 cache slots for 8192 cold
+  2.46 MiB x 8 layers: 0 fixed, 46 cache slots for 2048 cold; loaded in 4.6 s
+experts: 15360 expert uses: 0.0% fixed, 0.0% cache hits, 100.0% misses = 320.0 per token, 719.5 MiB per token; 15360 misses read through the file mapping
+220 77260 271 16 8 3330 8 524 17 15 17 21 12 15 15 12 15 23 8 271 760 6171 314 1622 1622 11 279 2652 13 14751 3299 13 1049 424 198 494 279 9522 7862 579 14387 332 3644 1118 13 279 13 13 
+== Q5 s2
+engine: split [(0, 0)]; resident GPU 0 3.90 GiB; experts: 10240, 0 fixed and 683 cache slots in 1.50 GiB VRAM; cold: 2732 page-locked in 6.00 GiB RAM, 7508 from the file mapping
+  2.20 MiB x 32 layers: 0 fixed, 546 cache slots for 8192 cold
+  2.46 MiB x 8 layers: 0 fixed, 137 cache slots for 2048 cold; loaded in 9.3 s
+experts: 15360 expert uses: 0.0% fixed, 51.1% cache hits, 48.9% misses = 156.4 per token, 352.6 MiB per token; 5590 misses read through the file mapping
+220 77260 271 16 8 3330 8 524 17 15 17 21 12 15 15 12 15 23 8 271 760 6171 314 1622 1622 11 279 2652 13 14751 3299 13 1049 424 198 494 279 9522 7862 579 14387 332 3644 1118 13 279 13 13 
+== Q5 f32
+engine: split [(0, 0)]; resident GPU 0 3.90 GiB; experts: 10240, 0 fixed and 683 cache slots in 1.50 GiB VRAM; cold: 2732 page-locked in 6.00 GiB RAM, 7508 from the file mapping
+  2.20 MiB x 32 layers: 0 fixed, 546 cache slots for 8192 cold
+  2.46 MiB x 8 layers: 0 fixed, 137 cache slots for 2048 cold; loaded in 8.0 s
+experts: 15360 expert uses: 0.0% fixed, 51.3% cache hits, 48.7% misses = 155.9 per token, 351.4 MiB per token; 5592 misses read through the file mapping
+220 77260 271 16 8 3330 8 364 17 15 17 21 12 15 15 12 15 23 8 271 760 6171 314 1622 1622 11 279 2652 13 14751 3299 13 1049 424 1910 494 279 9522 7862 579 14387 332 3644 1118 13 279 13 13 
+== Q5 ref
+220 77260 271 16 8 3330 8 364 17 15 17 21 12 15 15 12 15 23 8 271 760 6171 314 1622 1622 11 279 2652 13 14751 3299 13 1049 424 1910 494 279 9522 7862 579 14387 332 3644 1118 13 279 13 13 
