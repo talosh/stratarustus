@@ -27,8 +27,8 @@ Read AGENTS.md, then this file, then [STATUS.md](STATUS.md) (this folder). Desig
 How it works: `crates/wm-engine/src/tp.rs` takes one or two cards (`devs`); on one card there is no exchange and
 `store` (`stream.rs`) holds the experts in the `q6k_split8` layout, the same size as the file's. Launches get experts as
 slot numbers by value (`SlotView`; kernels `moe_*_slot8` for decode, `moe_*_slots` for chunks).
-Checks: `WM_GPU_TESTS=1 WM_GPU=<dev> cargo test --release -p wm-cuda --test moe_slots` (slots must give the resident
-kernels' bits; built, **not yet run** when parked).
+Checks: `WM_GPU_TESTS=1 WM_GPU=<dev> cargo test --release -p wm-cuda --test moe_slots` (slots give the resident
+kernels' bits: pass). `moe_q6k` and `prefill_kernels` skip silently unless `WM_GGUF=<Q6 trunk>` is set.
 
 ## Environment on the P40 host
 

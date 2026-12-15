@@ -16,8 +16,9 @@
   The right column is **one run, not an interleaved A/B: unverified** (AGENTS.md rule 2); the left is P013 (6 runs).
   For scale, the two P5000s: prompt ~1,280 t/s at 32K, decode ~70 t/s plain greedy.
 - **Accuracy so far:** KL against the f32 reference, old int8 path → fast engine: JSON 1.09e-2 → 1.13e-2, prose 1.97e-2 →
-  1.92e-2, code 4.8e-3 → 3.3e-3; top-1 equal or better. The reference is the old one-card engine with f32 activations,
-  which was checked against wm-ref on Q4 / Q5 only (P011).
+  1.92e-2, code 4.8e-3 → 3.3e-3, 1,900 tokens 1.78e-2 → 2.00e-2 (top-1 92.6 → 92.2%: slightly worse, one prompt). The
+  reference (old engine, f32 activations) matches wm-ref on Q6: top-1 48/48, KL p50 4e-8. All GPU tests pass.
+- **The prompt rate does not grow with length:** 1,643 tokens in 5.8 s = 283 t/s (one untuned run). Not yet profiled.
 
 ## Not there yet
 
@@ -26,8 +27,7 @@ on the old engine (leave `--tp` out). llama-ctl profile `strata-p40-96k` is defi
 
 ## Next actions
 
-1. Close P014: the checks not finished at parking (1,900-token KL, Q6 against wm-ref, `moe_slots` and the other GPU tests);
-   then interleaved prompt timings at 701 and ~1,900 tokens, then 8K / 32K (`WM_MAX_CTX`).
+1. Profile a ~1,900-token prompt first (expert copies against compute). Then close P014: KL on more long prompts, interleaved prompt timings at 701 and ~1,900 tokens, then 8K / 32K (`WM_MAX_CTX`).
 2. Prompt speed. Ideas, not measured: (a) start the next layer's expert copies during this layer's compute: today each
    layer reads the ids back, then copies, then computes; (b) an eviction rule for prompts: chunks walk the layers in a
    cycle, the worst case for least-recently-used; (c) stage embeddings and PLE rows ahead (today two-card only).
