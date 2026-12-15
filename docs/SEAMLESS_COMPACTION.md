@@ -162,7 +162,7 @@ sections; repeated synchronous compaction lost two of six facts. Consolidation f
 
 The replies think first (400-token budget, quiz 600); `think` drops the thinking of replies before the latest user
 message, as chatus's `keep_thinking="turn"` does, and the memory job never sees it; `think-all` keeps all of it.
-Measured on the RTX build (§8, `runs/rtx6/e2e/report.json`), 46 turns, thresholds 7K/9K/15K.
+Measured on the RTX build (§6.4, `runs/rtx6/e2e/report.json`), 46 turns, thresholds 7K/9K/15K.
 
 | | think, none | think-all, none | think, async | think-all, async |
 |---|---|---|---|---|
@@ -180,7 +180,7 @@ Bug found here: the chat template states the reasoning effort in a system line b
 rendered with thinking off shared 9 tokens with the next thinking prompt and was never adopted (every commit re-read
 the view: 1.4 to 1.9 s). The shadow is now rendered with the conversation's thinking setting.
 
-## 8. RTX 6000 (Turing) build: `seamless-rtx`
+### 6.4 RTX 6000 (Turing) build: `seamless-rtx`
 
 Branch `seamless-rtx` = production's rc3 (Turing prompt path, drafter split, pictures) + the SC commits. Build with
 `WM_CUDA_ARCH=sm_61,sm_75` as production is: a build for sm_61 alone runs on these cards but computes garbage and
