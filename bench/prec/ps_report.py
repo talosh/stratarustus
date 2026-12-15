@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""`bench/prec/ps.sh report`: writes the P5000 results into the PS rows of EXPERIMENTS.md and prints the report for the owner.
+"""`bench/prec/ps.sh report`: writes the P5000 results into the PS rows and the PP-20 row of EXPERIMENTS.md and prints the
+report for the owner.
 Standard library only; safe to run again (it replaces its own text). usage: ps_report.py <bench/runs/ps>"""
 import csv
 import os
@@ -21,6 +22,8 @@ def read(p):
 
 kern = {m: {r["switch"]: r for r in csv.DictReader(read(f"{ROOT}/kernels/pick-{f}.tsv").splitlines(), delimiter="\t")} for m, f in MODES.items()}
 engine = dict(re.findall(r"^>>> (\w+): (.*)$", read(f"{ROOT}/engine/verdict.txt"), re.M))
+loops = read(f"{ROOT}/loops/verdict.txt")
+loop_v = dict(re.findall(r"^>>> ([\w ()]+?): (.*)$", loops, re.M))   # "model (exact)", "int8", "split" -> text
 tested = {m: read(f"{ROOT}/engine/{m}/switches.txt").strip() for m in MODES}
 if not any(kern.values()):
     print(f"no results in {ROOT}/kernels: nothing to report")
@@ -62,6 +65,14 @@ def decision(sw):
     return f"**P5000:** {', '.join(out)}; opt-in, production is the owner's decision"
 
 
+def loop_result():
+    parts = [f"{k} {v}" for k, v in loop_v.items() if not k.startswith("model")]
+    own = [ln.strip() for ln in loops.split("\n") if ln.startswith(("loop-s: inside", "loop-s: leaving", "exit-s:"))]
+    model = next((v for k, v in loop_v.items() if k.startswith("model")), "no reference")
+    return (f"**P5000:** loop odds against exact: {'; '.join(parts) or 'no setting ran'}. Exact ({model}): "
+            f"{' / '.join(own)} (`{ROOT}/loops/`)")
+
+
 lines = open(LEDGER, encoding="utf-8").read().split("\n")
 done = []
 for i, line in enumerate(lines):
@@ -73,6 +84,15 @@ for i, line in enumerate(lines):
     if n and (last.startswith("*Pending*") or last.startswith("**P5000:**")):
         lines[i] = f"{head} | {decision(ROWS[tag])} |"
         done.append(tag)
+for i, line in enumerate(lines):
+    if not (line.startswith("| PP-20 |") and loop_v):
+        continue
+    new, n = re.subn(r"\*pending P5000\*|\*\*P5000:\*\* loop odds.*?\(`" + re.escape(ROOT) + r"/loops/`\)", lambda _: loop_result(), line, count=1)
+    head, last = new.rstrip().removesuffix("|").rstrip().rsplit(" | ", 1)
+    if n and (last.startswith("*Pending*") or last.startswith("**P5000:**")):
+        said = [f"{k} {v.split(' (')[0].lower()}" for k, v in loop_v.items() if not k.startswith("model")]
+        lines[i] = f"{head} | **P5000:** {', '.join(said)}; what follows is the owner's decision |"
+        done.append("PP-20")
 open(LEDGER, "w", encoding="utf-8").write("\n".join(lines))
 
 try:
@@ -89,17 +109,22 @@ for m in ("split", "int8"):
     for sw, r in kern[m].items():
         pct = f", prompt speed about {float(r['prompt_speed_pct']):+.1f}%" if r.get("prompt_speed_pct") else ""
         print(f"  {sw:<27} {r['verdict'].strip('* ').lower():<22} time x{float(r['ratio']):.3f}{pct}")
+print("\nLoop check (PP-20: the owner's thinking loop replayed; does int8 or split change the chance of ending the thinking?):")
+print("\n".join("  " + x for x in loops.split("\n") if x.startswith((">>>", "loop-s:", "exit-s:", "loopexit-s:", "loop-8k:", "loop-32k:")))
+      if loop_v else "  not run")
 print("\nWhole engine:")
 print("\n".join("  " + x for x in read(f"{ROOT}/engine/verdict.txt").strip().split("\n")) if engine else "  not run")
 branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
 print(f"\nProduction: {'the server on :8080 answers' if up else 'THE SERVER ON :8080 DOES NOT ANSWER'}")
 print(f"Results: branch {branch}, {ROOT}/ and the rows {', '.join(done) or '(none filled in!)'} of {LEDGER}")
 print("Your decision: use the KEEP switches in production? Nothing was installed.")
+if loop_v and any("LOOPING" in v for v in loop_v.values()):
+    print("Note: a setting TILTS TOWARD LOOPING in the loop check (details: bench/runs/ps/loops/verdict.txt).")
 print("----- to here -----")
 if not up:
-    print("\nNEXT: STOP. Production does not answer. Do step 6, then run this step again.")
+    print("\nNEXT: STOP. Production does not answer. Do step 7, then run this step again.")
     sys.exit(0)
-if len(done) != len(ROWS):
-    print(f"\nNEXT: STOP. Only {done} of {list(ROWS)} could be filled in in {LEDGER}. Tell the owner.")
+if len([d for d in done if d in ROWS]) != len(ROWS) or (loop_v and "PP-20" not in done):
+    print(f"\nNEXT: STOP. Only {done} of {list(ROWS) + (['PP-20'] if loop_v else [])} could be filled in in {LEDGER}. Tell the owner.")
     sys.exit(0)
-print("\nNEXT: commit and push (the commands of step 7), then send the report above to the owner (step 8).")
+print("\nNEXT: commit and push (the commands of step 8), then send the report above to the owner (step 9).")

@@ -1,0 +1,28 @@
+PP-19 runs, 2026-12-15, the RTX 6000 box with production up (huihui Q6 on both cards); this replay uses the stock Q6.
+binary: target/release/strata-wm of branch p5k-speed, built 2026-12-15 00:03 UTC from the tree committed as 21f666f (its PS switches are off by default),
+  sha256 efba96a3a843fae1752aedbad7aed6aa5e6d600a52e857b75749fe6bd0b5aa1b
+weights ($M): trunk40-UD-Q6_K_XL.gguf + Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf (the PLE shard)
+fixtures: bench/loop/fixtures, built by bench/loop/make_fixtures.py with production's pack template and tokenizer:
+  loop-s       1032 tokens, thinking from 612, tokens sha256 a10749b09bdebfc4
+  exit-s        749 tokens, thinking from 612, tokens sha256 42eab65384c1f541
+  loopexit-s    898 tokens, thinking from 612, tokens sha256 a479b4d2e55e5d59
+  loop-8k      8177 tokens, thinking from 7757, tokens sha256 71a0ab24009c77bd
+  loop-32k    32759 tokens, thinking from 32339, tokens sha256 8cd6e337ef404aa9
+  pack: {'chat_template.jinja': 'fa5c7fb06ab489f8', 'vocab.json': 'b90cc35ccd13a6a7', 'merges.txt': '4ba698529766c7a2', 'tokenizer.json': '3c3ebf368e23d6a6', 'token_type.json': '24739ef50021e09d'}
+
+CPU reference (wm-ref, f32 / f64, exact arithmetic), one process per fixture, run in parallel at nice 15:
+  strata-wm ref-forward $DUMPS/<f>/wmref --tokens-file bench/loop/fixtures/<f>.tokens --no-taps --logits-from <think_start - 1> $M/trunk40-UD-Q6_K_XL.gguf $M/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf
+  loop-s wall 2514.21 s, max RSS 25990672 KB
+  exit-s wall 1904.26 s, max RSS 25831600 KB
+  loopexit-s wall 2226.68 s, max RSS 26015816 KB
+
+GPU controls, one card (card 0 next to production; the single-card engine path, not production's two-card one), nice 10:
+  env WM_Q8_PLANES=1 <setting> strata-wm ref-forward $DUMPS/loop-s/<c> --gpu 0 --no-taps --logits-from 611 --tokens-file bench/loop/fixtures/loop-s.tokens <weights>
+  exact1: WM_ACT=f32 WM_KV=f32 WM_QSA_COMP=f32; 396 s; lowest free VRAM on card 0 4426 MiB
+  int81:  default int8 (WM_PP_TAG=int8 only names the run); 406 s; lowest free VRAM on card 0 4466 MiB
+  production /health 200 after the runs
+
+analysis: bench/loop/loop_odds.py (live sampler = production's thinking defaults, T 1.0 / top-k 20 / top-p 0.95)
+  model.txt:    loop_odds.py bench/loop/fixtures $DUMPS --ref wmref --fixtures loop-s,exit-s,loopexit-s --per-sentence
+  controls.txt: loop_odds.py bench/loop/fixtures $DUMPS --ref wmref --configs exact1,int81 --fixtures loop-s; then int81's own per-sentence table
+dumps (~0.4 GB each) stay outside Git.

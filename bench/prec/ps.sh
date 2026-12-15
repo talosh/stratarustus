@@ -1,8 +1,10 @@
 #!/bin/bash
-# Prompt-speed switches on the P5000 (EXPERIMENTS.md PS-1, PS-2, PS-4, PS-5). How to use it: docs/prompts/p5000-speed.md
+# Prompt-speed switches on the P5000 (EXPERIMENTS.md PS-1, PS-2, PS-4, PS-5) and the loop check (PP-20).
+# How to use it: docs/prompts/p5000-speed.md
 #
 #   bench/prec/ps.sh build             compile everything (no GPU; production may stay on)
 #   bench/prec/ps.sh kernels           the new kernels alone: same output bit for bit? faster?   1.2 GB free on one card
+#   bench/prec/ps.sh loops             does our arithmetic change the odds of a thinking loop?    both cards free
 #   bench/prec/ps.sh engine [mode...]  the switches `kernels` picked, in the whole engine        both cards free
 #   bench/prec/ps.sh report            results into EXPERIMENTS.md, and the report for the owner (no GPU)
 #
@@ -51,8 +53,42 @@ kernels() {
   CUDA_VISIBLE_DEVICES=$g $BENCH --t 1024,512 --rounds 15 --ms 20 --csv $K/kern.csv --pick $K/pick > $K/verdict.txt 2>&1 || { tail -3 $K/verdict.txt; stop "The kernel bench failed (details: $K/verdict.txt)."; }
   echo "after the bench: $(nvidia-smi -i "$g" --query-gpu=clocks.sm,clocks.mem,temperature.gpu,clocks_throttle_reasons.active --format=csv,noheader 2>/dev/null)" >> $K/config.txt
   sed -n '/VERDICT/,$p' $K/verdict.txt | grep -v hint:
-  s=$(cat $K/pick-x2.env); i=$(cat $K/pick-i8.env)
-  if [ -n "$s$i" ]; then next "step 5 (engine test)."; else next "skip step 5 (no switch is faster on this card). Go to step 6."; fi
+  next "step 5 (loop check)."
+}
+
+setup() {  # the host file, upstream's Python, the weights, both cards free, the GPU lock
+  ENVF=${ENVF:-/mnt/StorageMedia/agent/stratarustus-bench.env}; [ -f "$ENVF" ] && source "$ENVF"
+  [ -n "${MD:-}" ] && [ -n "${GPU_LOCK:-}" ] && [ -n "${TK:-}" ] || stop "MD, GPU_LOCK or TK is not set (they come from $ENVF)."
+  W="$MD/trunk40-UD-Q6_K_XL.gguf $MD/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+  export MD GPU_LOCK TK BIN
+  if [ ! -x upstream/.venv/bin/python ]; then   # upstream/ is not in Git: use the main checkout's (Python, tokenizer)
+    m=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
+    [ -x "$m/upstream/.venv/bin/python" ] || stop "No upstream/.venv/bin/python here or in $m."
+    [ -e upstream ] || ln -s "$m/upstream" upstream
+  fi
+  upstream/.venv/bin/python -c 'import sys; sys.path.insert(0, "bench/oracle"); import tok_ids, kl' || stop "The Python helpers do not load (upstream/ incomplete?)."
+  for f in $W; do [ -f "$f" ] || stop "Missing file: $f"; done
+  for g in 0 1; do f=$(nvidia-smi -i $g --query-gpu=memory.free --format=csv,noheader,nounits)
+    [ "${f:-0}" -ge 15000 ] || stop "Card $g has only ${f:-0} MiB free: production or a training job is running. Do step 3 first (the owner decides)."; done
+  flock -n "$GPU_LOCK" true || stop "Another run holds the GPU lock ($GPU_LOCK)."
+}
+
+loops() {
+  [ -x "$BIN" ] || stop "Not built yet: do step 2 first."
+  local L=$R/loops D f
+  setup
+  D=${KL:-/mnt/StorageMedia/agent/pp-kl}/loop
+  mkdir -p "$D"; f=$(df -BG --output=avail "$D" | tail -1 | tr -dc 0-9)
+  [ "${f:-0}" -ge 10 ] || stop "Only ${f:-0} GB free where the logit dumps go ($D); 10 GB needed. Tell the owner."
+  rm -rf $L "$D"/*; mkdir -p $L
+  echo "== loop check: 5 prompts x 3 settings (about 25 minutes, up to 45)"
+  echo "   (the owner's thinking loop, replayed: does int8 or split change the model's chance of ending its thinking?)"
+  bench/loop/run.sh "$D" $L > $L/run.log 2>&1
+  grep -sE 'FAILED' $L/runs.txt | head -5
+  grep -sE '^>>>' $L/verdict.txt || { echo "   no verdict. The last lines of $L/run.log:"; tail -5 $L/run.log | sed 's/^/   /'; }
+  echo "   logit dumps: $(du -sh "$D" | cut -f1) in $D (not needed after step 8)"
+  if [ -n "$(cat $R/kernels/pick-x2.env $R/kernels/pick-i8.env 2>/dev/null)" ]; then next "step 6 (engine test)."
+  else next "skip step 6 (no switch was faster in step 4). Go to step 7."; fi
 }
 
 gates() {  # <mode> <folder> <off env> <on env>: the output must not change by one bit
@@ -87,21 +123,9 @@ speed() {  # <mode> <folder> <rounds> <off env> <on env>: off on on off
 engine() {
   [ -x "$BIN" ] || stop "Not built yet: do step 2 first."
   local m M act pf pick g f modes=${*:-split int8}; run=0 cap32=98304
-  ENVF=${ENVF:-/mnt/StorageMedia/agent/stratarustus-bench.env}; [ -f "$ENVF" ] && source "$ENVF"
-  [ -n "${MD:-}" ] && [ -n "${GPU_LOCK:-}" ] && [ -n "${TK:-}" ] || stop "MD, GPU_LOCK or TK is not set (they come from $ENVF)."
+  setup
   C=${CTX:-/mnt/StorageMedia/agent/stratarustus-ctx}; KL=${KL:-/mnt/StorageMedia/agent/pp-kl}/ps; E=$R/engine
-  W="$MD/trunk40-UD-Q6_K_XL.gguf $MD/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
-  export MD GPU_LOCK TK BIN
-  if [ ! -x upstream/.venv/bin/python ]; then   # upstream/ is not in Git: use the main checkout's (Python, tokenizer)
-    m=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
-    [ -x "$m/upstream/.venv/bin/python" ] || stop "No upstream/.venv/bin/python here or in $m."
-    [ -e upstream ] || ln -s "$m/upstream" upstream
-  fi
-  upstream/.venv/bin/python -c 'import sys; sys.path.insert(0, "bench/oracle"); import tok_ids, kl' || stop "The Python helpers do not load (upstream/ incomplete?)."
-  for f in $C/src-2k.tokens $C/src-8k.tokens $C/src-32k.tokens $W; do [ -f "$f" ] || stop "Missing file: $f"; done
-  for g in 0 1; do f=$(nvidia-smi -i $g --query-gpu=memory.free --format=csv,noheader,nounits)
-    [ "${f:-0}" -ge 15000 ] || stop "Card $g has only ${f:-0} MiB free: production or a training job is running. Do step 3 first (the owner decides)."; done
-  flock -n "$GPU_LOCK" true || stop "Another run holds the GPU lock ($GPU_LOCK)."
+  for f in $C/src-2k.tokens $C/src-8k.tokens $C/src-32k.tokens; do [ -f "$f" ] || stop "Missing file: $f"; done
   for m in $modes; do case $m in split|int8|x2f) ;; *) stop "Unknown mode: $m";; esac; done
   mkdir -p $E "$KL"; state > $E/config.txt; : > $E/sweep.log
 
@@ -123,8 +147,8 @@ engine() {
     if grep -q UNCLEAR $M/first.log; then echo "== $m: not clear yet, 2 more rounds (about 18 minutes)"; speed $m $M 2 "$act" "$act $pick"; fi
   done
   echo; python3 bench/prec/ps_verdict.py $E | tee $E/verdict.txt
-  if grep -q '^>>> .*STOP' $E/verdict.txt; then stop "The output changed or a run failed. Do not repeat it: do step 6, then step 7."; fi
-  next "step 6 (switch production back on)."
+  if grep -q '^>>> .*STOP' $E/verdict.txt; then stop "The output changed or a run failed. Do not repeat it: do step 7, then step 8."; fi
+  next "step 7 (switch production back on)."
 }
 
 report() { python3 bench/prec/ps_report.py $R || stop "The report could not be written."; }
@@ -134,7 +158,7 @@ main() {
   "$@"
   said=1
 }
-case ${1:-} in build|kernels|engine|report) ;; *) sed -n '2,11p' "$0"; exit 2;; esac
+case ${1:-} in build|kernels|loops|engine|report) ;; *) sed -n '2,13p' "$0"; exit 2;; esac
 mkdir -p $R target/ps
 p=$(cat target/ps/pid 2>/dev/null)
 if [ -n "$p" ] && [ "$p" != $$ ] && [[ $(tr '\0' ' ' < /proc/$p/cmdline) == *ps.sh* ]]; then

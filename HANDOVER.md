@@ -183,6 +183,17 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - Code: `kernels/dual.cuh` (which shapes take the dual tile: `mmq_dual_for`, `DUAL_COST`), `kernels/expert2.cuh`.
 - Benches: `bench/kern/ps_bench.cu` (verdict per mode), `bench/kern/icache.cu`, `bench/kern/sass_loops.py`.
 
+## Loop check (PP-19 / PP-20)
+
+- `bench/loop/make_fixtures.py` builds the fixtures with production's pack template and tokenizer (`upstream/.venv`, run with `python -I`):
+  `loop-s` / `loop-8k` / `loop-32k` (the loop at three context lengths), `exit-s` and `loopexit-s` (the model ends its thinking: before
+  the loop, and after 36 of its sentences). The `.json` sidecar lists the decision rows and the sampler; tokens are in Git, dumps are not.
+- `bench/loop/run.sh <dumps> <results>`: both cards, `ref-forward --tp --score-tail` per fixture and setting, then `loop_odds.py
+  --ref exact`. On the P5000 `bench/prec/ps.sh loops` (step 5 of docs/prompts/p5000-speed.md). One card, any engine:
+  `ref-forward <out> --gpu 0 --no-taps --logits-from <think_start - 1>`; CPU reference: `wm-ref` with the same `--logits-from`.
+- `loop_odds.py --per-sentence` prints the chance per loop sentence. `bench/loop/test_loop_odds.py` checks the sampler, the copy
+  target and the verdicts on synthetic dumps (prints `ok`).
+
 ## Embeddings (strata-embed; served by the production engine on :8095)
 
 - A standalone Cargo workspace like `crates/strata-api`, so `serde_json` stays alloc-only. Build: `WM_CUDA_ARCH=sm_61,sm_75 cargo build --offline --release --manifest-path crates/strata-embed/Cargo.toml --target-dir target/embed`; then `tools/check_isa.sh target/embed/release/strata-embed`.

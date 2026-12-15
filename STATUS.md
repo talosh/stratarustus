@@ -67,6 +67,11 @@
 - **Next on the P5000: [docs/prompts/p5000-speed.md](docs/prompts/p5000-speed.md)**, step by step for any agent; one driver, `bench/prec/ps.sh build | kernels | engine | report`. Needs both cards for about 45 minutes (owner's OK).
 - New prompt kernels, all off by default and bitwise equal to today's in int8, x2f, x2 and split (L0 on an RTX 6000, sm_61 build): `WM_GR_UPC=8`, `WM_MMQ_DUAL=8`, `WM_MOE_DP2=1`; `WM_PS=1` = all three. Estimate for split: about +10% prompt speed, **unverified**: no speed was measured on a P5000, and the whole engine has not run with the switches yet (`ps.sh engine` does both).
 - Everything else, Pascal and RTX apart: [docs/SPEED_BACKLOG.md](docs/SPEED_BACKLOG.md).
+- **Loop check (PP-19 / PP-20):** the owner's thinking loop replayed after a coding-agent prompt. With exact arithmetic (CPU reference,
+  stock Q6) the model leaves it in the first sentences, but from about the tenth sentence on `</think>` falls below top-p 0.95's cut and
+  the loop cannot end (`bench/runs/pp19-loop-20261215`). Whether int8 or split tilts those first sentences is PP-20: step 5 of the
+  P5000 prompt (`ps.sh loops`); on the RTX box it needs an owner window. One-card control, int8: UNCLEAR (exit log-odds -0.135,
+  CI -0.217..-0.055; never leaving by sentence 10: 0.24% -> 0.35%), not production's path.
 
 ## Open owner items
 
