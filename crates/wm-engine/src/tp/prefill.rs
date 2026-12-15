@@ -436,7 +436,7 @@ impl<'a> TpEngine<'a> {
         st.pos = pos0 + t;
         st.ple.pos = st.pos.saturating_sub(1);
         // E096: the drafter's prompt rows as a batched pass over the chunk (`WM_MTP_PREFILL=windows` reverts)
-        if self.has_mtp() && std::env::var("WM_MTP_PREFILL").as_deref() != Ok("windows") {
+        if self.has_mtp() && st.mtp.is_some() && std::env::var("WM_MTP_PREFILL").as_deref() != Ok("windows") {
             // C5: with the ring, only chunks reaching the last MTP_WIN prompt rows (earlier rows never re-enter a window)
             let (lo, hi) = if mtp::ring_on() { (st.pf.as_ref().unwrap().mtp_from, usize::MAX) } else { (0, cu::ATTN_MAX_CTX) };
             if pos0 < hi && pos0 + t > lo {
@@ -447,7 +447,7 @@ impl<'a> TpEngine<'a> {
             return Ok(());
         }
         // the drafter's cache: its rows from the chunk's residuals (card 0), in sub-batches of the window size
-        if self.has_mtp() {
+        if self.has_mtp() && st.mtp.is_some() {
             self.win_state_pub(st)?;
             cu::set_device(self.devs[0]).map_err(e)?;
             let mut j0 = 0;
@@ -602,7 +602,7 @@ impl<'a> TpEngine<'a> {
         st.pos = pos0 + t;
         st.ple.pos = st.pos.saturating_sub(1);
         let (lo, hi) = if mtp::ring_on() { (st.pf.as_ref().unwrap().mtp_from, usize::MAX) } else { (0, cu::ATTN_MAX_CTX) };
-        if self.has_mtp() && pos0 < hi {
+        if self.has_mtp() && st.mtp.is_some() && pos0 < hi {
             for (h, &(r0, n)) in rows.iter().enumerate() {
                 let p0 = pos0 + r0;
                 if p0 >= hi {
@@ -848,8 +848,9 @@ impl<'a> TpEngine<'a> {
     /// spare (default 384: the decode state that grows later), make every paged layer resident (rows uploaded from the
     /// host copy, pages and host copy released): the paged decode path's resolve and misses go away. `WM_KV_PROMOTE=0`
     /// keeps the pools. Later prompts over a promoted state take the resident path.
-    fn kv_promote(&self, st: &mut TpState, end: usize) -> R<bool> {
-        if std::env::var("WM_KV_PROMOTE").as_deref() == Ok("0") {
+    pub(super) fn kv_promote(&self, st: &mut TpState, end: usize) -> R<bool> {
+        // SC-1: a background session keeps its KV on the host until it is adopted
+        if !st.promote || std::env::var("WM_KV_PROMOTE").as_deref() == Ok("0") {
             return Ok(false);
         }
         let fixed = std::env::var("WM_KV_PROMOTE_MARGIN").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20);
@@ -874,7 +875,7 @@ impl<'a> TpEngine<'a> {
             // the decode state still to come: GDN verify banks (4 per layer with MTP, V1 sizes them to the window),
             // plus 64 MiB for window scratch and captured graphs (C10, 96K with MTP: decode after the promotion used
             // 147-149 MiB per card, 94 of them banks; earlier 96)
-            let banks: usize = if self.mtp.is_some() {
+            let banks: usize = if self.mtp.is_some() && st.mtp.is_some() {
                 st.layers
                     .iter()
                     .map(|p| match &p[c].mix {

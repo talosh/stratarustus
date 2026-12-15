@@ -34,6 +34,9 @@ use std::time::Instant;
 use wm_core::gguf::GgufFile;
 use wm_engine::{AnyEngine, AnyState};
 
+#[path = "serve_bg.rs"]
+mod bg;
+
 const EOS: [u32; 2] = [248046, 248044]; // <|im_end|>, <|endoftext|> (generation_config.json)
 const VOCAB: usize = 248320;
 /// Q6F-I1: <|im_start|>; prompt-end checkpoints sit just after a prompt's last one.
@@ -582,6 +585,8 @@ struct Server<'a> {
     pending: VecDeque<String>,
     quit: bool,
     out: Out,
+    /// SC-2: background sessions and jobs
+    bg: bg::Bg,
 }
 
 impl Server<'_> {
@@ -632,6 +637,12 @@ impl Server<'_> {
         };
         let no_spans = vec![];
         let req_spans = placed.as_ref().map_or(&no_spans, |p| &p.spans);
+        // SC-2: a background session that holds more of this prompt than the foreground becomes the foreground
+        // (text only: a background session holds no pictures)
+        self.bg_take_lines();
+        self.bg.fg_s = 0.0;
+        self.bg.bg_s = 0.0;
+        let adopted = if placed.is_none() { self.bg_adopt(&q.ids) } else { None };
         // prefix reuse: continue when the prompt extends what the state holds (V1: pictures compare by key)
         let common = self.resident.iter().zip(&q.ids).take_while(|(a, b)| a == b).count();
         let common = crate::vision::common_cells(common, &self.spans, req_spans);
@@ -648,7 +659,7 @@ impl Server<'_> {
             q.max_new,
             if q.greedy() { "greedy".to_string() } else { format!("T={} top_k={} top_p={} min_p={}", q.temperature, q.top_k, q.top_p, q.min_p) },
             self.resident.len(),
-            if reuse { "resume".to_string() } else if let Some(i) = ck { format!("restore {}", self.ckpts[i].pos) } else { "fresh".to_string() }
+            if adopted.is_some() { "adopt".to_string() } else if reuse { "resume".to_string() } else if let Some(i) = ck { format!("restore {}", self.ckpts[i].pos) } else { "fresh".to_string() }
         );
         if !reuse && !self.resident.is_empty() && std::env::var_os("WM_SERVE_TRACE").is_some() {
             let w = |v: &[u32]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
@@ -888,11 +899,15 @@ impl Server<'_> {
             let (w, keep): (&[u32], usize) = if tail > 0 { (&head, head.len()) } else { (&[], 0) };
             nd.next(&self.en, &mut st, w, keep, cur, depth, chain_min, dq.as_ref(), &mut rng)?;
         }
+        let mut mark = Instant::now();
         while finish != "stop" && made < max_new {
             if self.poll_stop() {
                 finish = "cancel";
                 break;
             }
+            // SC-2: a background slice between decode steps, within its share of the time
+            self.bg_between(mark.elapsed().as_secs_f64());
+            mark = Instant::now();
             let room = max_new - made; // tokens still allowed; a window of d drafts emits up to d + 1
             let mut drafts: Vec<u32> = std::mem::take(&mut nd.toks).into_iter().map(|x| x.0).collect();
             drafts.truncate(room.saturating_sub(1).min(depth));
@@ -1239,26 +1254,35 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         pending: VecDeque::new(),
         quit: false,
         out: Out(std::io::stdout()),
+        bg: bg::Bg::new(),
     };
     s.fresh_state()?;
     s.out.line(&format!(
-        "INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model={model_name} layers=40 vocab={VOCAB} chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec={} images={} loop=0",
+        "INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model={model_name} layers=40 vocab={VOCAB} chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec={} images={} loop=0 bg_sessions={} bg_jobs=1",
         if mtp { "mtp" } else { "off" },
-        vision as u8
+        vision as u8,
+        s.bg.cfg.sessions
     ));
     s.out.line(&format!("READY {max_ctx} stop"));
     while !s.quit {
-        let line = match s.pending.pop_front() {
-            Some(l) => l,
-            None => match s.rx.recv() {
-                Ok(Ctl::Line(l)) => l,
-                Ok(Ctl::Eof) | Err(_) => break,
+        // SC-2: while the foreground is idle, background jobs run until a line arrives
+        let idle = if s.pending.is_empty() { s.bg_idle() } else { None };
+        let line = match idle {
+            Some(Ctl::Line(l)) => l,
+            Some(Ctl::Eof) => break,
+            None => match s.pending.pop_front() {
+                Some(l) => l,
+                None => match s.rx.recv() {
+                    Ok(Ctl::Line(l)) => l,
+                    Ok(Ctl::Eof) | Err(_) => break,
+                },
             },
         };
         let l = line.trim();
         match l {
             "" | "STOP" => continue,
             "QUIT" => break,
+            _ if bg::is_job_line(l) => s.bg_line(l),
             _ if l.starts_with("GEN ") || l.starts_with("GENI ") => match parse_gen(l) {
                 Ok(q) => {
                     if let Err(e) = s.run(q) {

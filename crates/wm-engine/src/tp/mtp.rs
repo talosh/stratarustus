@@ -449,6 +449,11 @@ impl<'a> TpEngine<'a> {
         self.mtp.is_some()
     }
 
+    /// SC-1: this state has the drafter's cache (a background session has none).
+    pub fn state_has_mtp(&self, st: &TpState) -> bool {
+        st.mtp.is_some()
+    }
+
     /// E079: drafter steps for token rows j = 0..t at cache indices pos0 + j in one pass (rows are independent
     /// except for causal attention among them, as in verify windows). Row j reads the residual of `src` row j
     /// and the next token `tokens[j]`. `head`: return the draft from the last row. Ends with a stream sync (the

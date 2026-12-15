@@ -1,0 +1,587 @@
+//! SC-2: background sessions for seamless context compaction (docs/SEAMLESS_COMPACTION.md).
+//!
+//! The model is loaded once; besides the foreground state the server keeps a small pool of background sessions,
+//! each with its own KV, recurrent, ring and PLE state (`wm_engine::StateOpts::background`: KV paged to the host, no
+//! drafter). Background jobs run in slices: back to back while the foreground is idle, and between foreground decode
+//! steps within a share of the time (never inside a foreground prompt read). Pascal has no useful kernel preemption
+//! for this, so a slice is bounded by size: one prompt piece of `WM_BG_CHUNK` rows, or one generated token.
+//!
+//!   stdin:   JOB <id> prefill [chunk=N] id,id,...            a session that holds exactly these tokens (as GEN
+//!                                                            prefill=1: all but the last are fed); it extends the
+//!                                                            pool session with the longest exact prefix (catch-up)
+//!            JOB <id> gen <max_new> [GEN's sampling keys] id,...   generation in the background (a summary)
+//!            JSTOP <id>                                      end a job (JDONE ... cancel)
+//!            JSTAT                                           one JS line
+//!   stdout:  JACK <id> <session> <reused> <total>            accepted; `reused` tokens were already in the session
+//!            JP <id> <fed> <total> <ms>                      prompt progress, per slice
+//!            JT <id> <token>                                 a generated token
+//!            JDONE <id> <made> <held> <ms> <stop|length|cancel>
+//!            JERR <id> <text>                                the job failed; its session is dropped, the foreground
+//!                                                            is never touched (RECOVERY)
+//!            JS mode=<..> fg=<held> pool=<s>:<held>[:busy],... jobs=<n> share=<f> free=<MiB>,<MiB> ...
+//!
+//! Commit: a GEN whose prompt agrees with a pool session for more tokens than with the foreground (and its
+//! checkpoints) adopts that session at the request boundary: it becomes the foreground (only the rest of the prompt
+//! is read) and the old foreground state is released (`WM_BG_KEEP_OLD=1`: it goes to the pool instead). A job still
+//! running on that session is stopped at its last complete slice first. Only exact token prefixes are reused.
+use super::*;
+
+/// Logical runtime modes (diagnostics; the scheduler acts on jobs, not on the label).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    FullSpeed,
+    Compacting,
+    Rebuilding,
+    CatchingUp,
+    Recovery,
+}
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::FullSpeed => "FULL_SPEED",
+            Mode::Compacting => "COMPACTING",
+            Mode::Rebuilding => "REBUILDING",
+            Mode::CatchingUp => "CATCHING_UP",
+            Mode::Recovery => "RECOVERY",
+        }
+    }
+}
+
+/// A background session: a state of its own on the shared weights.
+pub(super) struct Sess {
+    pub st: AnyState,
+    /// tokens fed into `st`
+    pub held: Vec<u32>,
+    pub id: u64,
+    pub used: Instant,
+}
+
+pub(super) enum Work {
+    /// feed `ids[..ids.len() - 1]`, `chunk` rows per slice (0: the configured sizes)
+    Prefill { chunk: usize },
+    /// feed the prompt, then generate
+    Gen { q: Req, seq: Vec<u32>, cur: Option<u32>, made: usize, rng: Rng },
+}
+
+pub(super) struct Job {
+    pub id: String,
+    pub ids: Vec<u32>,
+    pub work: Work,
+    /// the pool session it runs on
+    pub sess: u64,
+    pub t0: Instant,
+    pub catch_up: bool,
+}
+
+/// Settings, from the environment.
+#[derive(Clone, Debug)]
+pub(super) struct Cfg {
+    /// share of wall time background slices may take while the foreground decodes (0: none; idle time is always used)
+    pub share: f64,
+    /// prompt rows per background slice while the foreground decodes
+    pub chunk: usize,
+    /// ... and while it is idle (a GEN that arrives waits for at most one such slice)
+    pub chunk_idle: usize,
+    /// background sessions at most
+    pub sessions: usize,
+    /// free device memory (MiB, every card) a new background session needs
+    pub min_free_mb: usize,
+    /// a GEN adopts a pool session only when it agrees with it for at least this many tokens more
+    pub adopt_min: usize,
+    /// keep the old foreground state in the pool after an adoption
+    pub keep_old: bool,
+    /// fault injection: create | slice | adopt
+    pub fault: String,
+}
+impl Cfg {
+    pub fn from_env() -> Self {
+        let num = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
+        Cfg {
+            share: num("WM_BG_SHARE", 0.25).clamp(0.0, 0.9),
+            chunk: num("WM_BG_CHUNK", 128.0).clamp(8.0, 4096.0) as usize,
+            chunk_idle: num("WM_BG_CHUNK_IDLE", 512.0).clamp(8.0, 8192.0) as usize,
+            sessions: num("WM_BG_SESSIONS", 1.0).clamp(0.0, 8.0) as usize,
+            min_free_mb: num("WM_BG_MIN_FREE_MB", 1536.0) as usize,
+            adopt_min: num("WM_BG_ADOPT_MIN", 64.0) as usize,
+            keep_old: std::env::var("WM_BG_KEEP_OLD").as_deref() == Ok("1"),
+            fault: std::env::var("WM_BG_FAULT").unwrap_or_default(),
+        }
+    }
+}
+
+/// Background scheduling state.
+pub(super) struct Bg {
+    pub cfg: Cfg,
+    pub pool: Vec<Sess>,
+    pub jobs: VecDeque<Job>,
+    pub next_sess: u64,
+    pub mode: Mode,
+    /// foreground and background busy time while a foreground request runs (s), for the share
+    pub fg_s: f64,
+    pub bg_s: f64,
+    /// counters for JS
+    pub slices: u64,
+    pub adopted: u64,
+    pub failed: u64,
+}
+
+impl Bg {
+    pub fn new() -> Self {
+        Bg { cfg: Cfg::from_env(), pool: vec![], jobs: VecDeque::new(), next_sess: 1, mode: Mode::FullSpeed, fg_s: 0.0, bg_s: 0.0, slices: 0, adopted: 0, failed: 0 }
+    }
+    fn sess_mut(&mut self, id: u64) -> Option<&mut Sess> {
+        self.pool.iter_mut().find(|s| s.id == id)
+    }
+    fn busy(&self, id: u64) -> bool {
+        self.jobs.iter().any(|j| j.sess == id)
+    }
+    fn label(&self) -> Mode {
+        match self.jobs.front() {
+            None if self.mode == Mode::Recovery => Mode::Recovery,
+            None => Mode::FullSpeed,
+            Some(j) if matches!(j.work, Work::Gen { .. }) => Mode::Compacting,
+            Some(j) if j.catch_up => Mode::CatchingUp,
+            Some(_) => Mode::Rebuilding,
+        }
+    }
+}
+
+/// May a background slice run now? `fg_s` / `bg_s`: busy seconds of each since the foreground request began.
+pub(super) fn may_run(share: f64, fg_s: f64, bg_s: f64) -> bool {
+    share > 0.0 && bg_s <= share / (1.0 - share) * fg_s
+}
+
+/// The length of the common prefix of two token runs.
+pub(super) fn common(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Which pool session a GEN should adopt: the one agreeing with the prompt for the most tokens, if that beats
+/// `fg` (what the foreground or its checkpoints give) by `min` tokens. A session holding tokens past the agreement
+/// cannot be used (only exact prefixes are reused, and a state cannot be cut back without a checkpoint).
+pub(super) fn pick_adopt(prompt: &[u32], pool: &[(u64, &[u32])], fg: usize, min: usize) -> Option<(u64, usize)> {
+    pool.iter()
+        .filter(|(_, h)| !h.is_empty() && h.len() < prompt.len() && common(h, prompt) == h.len())
+        .map(|(id, h)| (*id, h.len()))
+        .max_by_key(|x| x.1)
+        .filter(|x| x.1 >= fg + min)
+}
+
+/// `JOB <id> prefill ids` / `JOB <id> gen <max_new> [keys] ids` -> (id, work, ids)
+pub(super) fn parse_job(line: &str) -> Result<(String, Work, Vec<u32>), (String, String)> {
+    let mut f = line.split_whitespace();
+    f.next(); // JOB
+    let id = f.next().ok_or(("?".to_string(), "JOB needs an id".to_string()))?.to_string();
+    let err = |m: String| (id.clone(), m);
+    match f.next() {
+        Some("prefill") => {
+            let mut chunk = 0;
+            let mut last = "";
+            for w in f {
+                if let Some(v) = w.strip_prefix("chunk=") {
+                    chunk = v.parse::<usize>().map_err(|_| err(format!("bad value {w}")))?.clamp(8, 8192);
+                } else {
+                    last = w;
+                }
+            }
+            let ids = parse_ids(last).map_err(err)?;
+            if ids.len() < 2 {
+                return Err(err("prefill needs at least two tokens".into()));
+            }
+            Ok((id.clone(), Work::Prefill { chunk }, ids))
+        }
+        Some("gen") => {
+            let rest: Vec<&str> = f.collect();
+            let q = parse_gen(&format!("GEN {}", rest.join(" "))).map_err(err)?;
+            if q.logprobs >= 0 {
+                return Err(err("logprobs: not for background jobs".into()));
+            }
+            let ids = q.ids.clone();
+            let rng = Rng(if q.seed != 0 { q.seed } else { 0x5eed ^ std::process::id() as u64 ^ Instant::now().elapsed().as_nanos() as u64 });
+            Ok((id.clone(), Work::Gen { seq: ids.clone(), q, cur: None, made: 0, rng }, ids))
+        }
+        Some(k) => Err(err(format!("unknown job kind {k}"))),
+        None => Err(err("JOB needs a kind".into())),
+    }
+}
+
+fn parse_ids(s: &str) -> Result<Vec<u32>, String> {
+    s.split(',').filter(|x| !x.is_empty()).map(|x| x.parse::<u32>().map_err(|_| format!("bad token id {x}"))).collect()
+}
+
+/// Is this stdin line for the background scheduler?
+pub(super) fn is_job_line(l: &str) -> bool {
+    let l = l.trim_start();
+    l.starts_with("JOB ") || l.starts_with("JSTOP ") || l == "JSTAT"
+}
+
+impl Server<'_> {
+    /// Take the job lines out of `pending` (keeping the order of the rest) and handle them.
+    pub(super) fn bg_take_lines(&mut self) {
+        if !self.pending.iter().any(|l| is_job_line(l)) {
+            return;
+        }
+        let all: Vec<String> = self.pending.drain(..).collect();
+        for l in all {
+            if is_job_line(&l) {
+                self.bg_line(l.trim());
+            } else {
+                self.pending.push_back(l);
+            }
+        }
+    }
+
+    pub(super) fn bg_line(&mut self, l: &str) {
+        if l == "JSTAT" {
+            let s = self.bg_stat();
+            self.out.line(&s);
+        } else if let Some(id) = l.strip_prefix("JSTOP ") {
+            let id = id.trim();
+            if let Some(i) = self.bg.jobs.iter().position(|j| j.id == id) {
+                let j = self.bg.jobs.remove(i).unwrap();
+                self.bg_finish(j, "cancel");
+            } else {
+                self.out.line(&format!("JERR {id} no such job"));
+            }
+        } else {
+            match parse_job(l) {
+                Ok((id, work, ids)) => self.bg_accept(id, work, ids),
+                Err((id, m)) => self.out.line(&format!("JERR {id} {m}")),
+            }
+        }
+    }
+
+    pub(super) fn bg_stat(&mut self) -> String {
+        let free = self.en.free_mem().unwrap_or_default().iter().map(|b| (b >> 20).to_string()).collect::<Vec<_>>().join(",");
+        let pool = self
+            .bg
+            .pool
+            .iter()
+            .map(|s| format!("{}:{}{}", s.id, s.held.len(), if self.bg.busy(s.id) { ":busy" } else { "" }))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "JS mode={} fg={} pool={} jobs={} share={} chunk={} free={free} slices={} adopted={} failed={}",
+            self.bg.label().name(),
+            self.resident.len(),
+            if pool.is_empty() { "-".into() } else { pool },
+            self.bg.jobs.len(),
+            self.bg.cfg.share,
+            self.bg.cfg.chunk,
+            self.bg.slices,
+            self.bg.adopted,
+            self.bg.failed
+        )
+    }
+
+    fn bg_accept(&mut self, id: String, work: Work, ids: Vec<u32>) {
+        if self.bg.jobs.iter().any(|j| j.id == id) {
+            self.out.line(&format!("JERR {id} a job with this id is running"));
+            return;
+        }
+        if ids.len() + 1 > self.max_ctx {
+            self.out.line(&format!("JERR {id} context: {} tokens, the context holds {}", ids.len(), self.max_ctx));
+            return;
+        }
+        // catch-up: the idle pool session whose tokens the job extends the furthest
+        let best = self
+            .bg
+            .pool
+            .iter()
+            .filter(|s| !self.bg.busy(s.id) && s.held.len() < ids.len() && common(&s.held, &ids) == s.held.len())
+            .max_by_key(|s| s.held.len())
+            .map(|s| s.id);
+        let sess = match best {
+            Some(s) => s,
+            None => match self.bg_new_session() {
+                Ok(s) => s,
+                Err(m) => {
+                    self.bg.failed += 1;
+                    self.bg.mode = Mode::Recovery;
+                    self.out.line(&format!("JERR {id} {m}"));
+                    return;
+                }
+            },
+        };
+        let reused = self.bg.sess_mut(sess).map_or(0, |s| s.held.len());
+        self.out.line(&format!("JACK {id} {sess} {reused} {}", ids.len()));
+        eprintln!("[bg] job {id} on session {sess}: {} tokens, {reused} held", ids.len());
+        self.bg.jobs.push_back(Job { id, ids, work, sess, t0: Instant::now(), catch_up: reused > 0 });
+    }
+
+    /// A new pool session, when there is room (sessions and device memory); else the idle least recently used one is
+    /// released first.
+    fn bg_new_session(&mut self) -> Result<u64, String> {
+        if self.bg.cfg.fault == "create" {
+            return Err("fault injection: create".into());
+        }
+        if self.bg.cfg.sessions == 0 {
+            return Err("background sessions are off (WM_BG_SESSIONS=0)".into());
+        }
+        if self.bg.pool.len() >= self.bg.cfg.sessions {
+            let Some(i) = (0..self.bg.pool.len()).filter(|&i| !self.bg.busy(self.bg.pool[i].id)).min_by_key(|&i| self.bg.pool[i].used) else {
+                return Err("every background session is busy".into());
+            };
+            let old = self.bg.pool.remove(i);
+            eprintln!("[bg] session {} released ({} tokens)", old.id, old.held.len());
+            drop(old);
+        }
+        let free = self.en.free_mem()?;
+        let need = self.bg.cfg.min_free_mb << 20;
+        if let Some(f) = free.iter().find(|&&f| f < need) {
+            return Err(format!("memory: {} MiB free on a card, a background session needs {} MiB (WM_BG_MIN_FREE_MB)", f >> 20, need >> 20));
+        }
+        let st = self.en.new_state_opts(self.max_ctx, wm_engine::StateOpts::background())?;
+        let id = self.bg.next_sess;
+        self.bg.next_sess += 1;
+        let after = self.en.free_mem()?;
+        eprintln!(
+            "[bg] session {id} created: {} MiB of device memory per card",
+            free.iter().zip(&after).map(|(a, b)| (a.saturating_sub(*b) >> 20).to_string()).collect::<Vec<_>>().join(" / ")
+        );
+        self.bg.pool.push(Sess { st, held: vec![], id, used: Instant::now() });
+        Ok(id)
+    }
+
+    fn bg_finish(&mut self, j: Job, fin: &str) {
+        let (made, held) = match (&j.work, self.bg.sess_mut(j.sess)) {
+            (Work::Gen { made, .. }, s) => (*made, s.map_or(0, |s| s.held.len())),
+            (Work::Prefill { .. }, s) => (0, s.map_or(0, |s| s.held.len())),
+        };
+        let ms = j.t0.elapsed().as_secs_f64() * 1e3;
+        // a generation's session holds a conversation nobody continues: give it back
+        if matches!(j.work, Work::Gen { .. }) {
+            self.bg.pool.retain(|s| s.id != j.sess);
+        } else if std::env::var("WM_BG_TRIM").as_deref() == Ok("0") {
+        } else if let Some(i) = self.bg.pool.iter().position(|s| s.id == j.sess) {
+            let s = &mut self.bg.pool[i];
+            self.en.trim(&mut s.st);
+        }
+        self.out.line(&format!("JDONE {} {made} {held} {ms:.0} {fin}", j.id));
+        eprintln!("[bg] job {} {fin}: {made} made, {held} held, {ms:.0} ms", j.id);
+        if self.bg.jobs.is_empty() && self.bg.mode != Mode::Recovery {
+            self.bg.mode = Mode::FullSpeed;
+        }
+    }
+
+    fn bg_fail(&mut self, m: String) {
+        let j = self.bg.jobs.pop_front().unwrap();
+        self.bg.pool.retain(|s| s.id != j.sess);
+        self.bg.failed += 1;
+        self.bg.mode = Mode::Recovery;
+        self.out.line(&format!("JERR {} {m}", j.id));
+        eprintln!("[bg] job {} failed: {m}; its session is dropped, the foreground is untouched", j.id);
+    }
+
+    /// One slice of the first job (`idle`: the foreground is idle). Returns true when there was work.
+    pub(super) fn bg_slice(&mut self, idle: bool) -> bool {
+        if self.bg.jobs.is_empty() {
+            return false;
+        }
+        let t = Instant::now();
+        if let Err(m) = self.bg_slice_inner(idle) {
+            self.bg_fail(m);
+        }
+        self.bg.slices += 1;
+        self.bg.bg_s += t.elapsed().as_secs_f64();
+        true
+    }
+
+    fn bg_slice_inner(&mut self, idle: bool) -> Result<(), String> {
+        if self.bg.cfg.fault == "slice" {
+            return Err("fault injection: slice".into());
+        }
+        // the foreground's work is finished before a background session uses the shared kernel scratch
+        self.en.sync()?;
+        let chunk = match self.bg.jobs.front().map(|j| &j.work) {
+            Some(Work::Prefill { chunk }) if *chunk > 0 => *chunk,
+            _ if idle => self.bg.cfg.chunk_idle,
+            _ => self.bg.cfg.chunk,
+        };
+        let en = &self.en;
+        let bg = &mut self.bg;
+        let job = bg.jobs.front_mut().unwrap();
+        let sess = bg.pool.iter_mut().find(|s| s.id == job.sess).ok_or("the job's session is gone")?;
+        sess.used = Instant::now();
+        let n = job.ids.len();
+        let fed = sess.held.len();
+        // the prompt: all but its last token
+        if fed + 1 < n {
+            let b = (fed + chunk).min(n - 1);
+            en.prefill(&mut sess.st, &job.ids[fed..b], job.ids[b])?;
+            sess.held.extend_from_slice(&job.ids[fed..b]);
+            let line = format!("JP {} {b} {n} {:.0}", job.id, job.t0.elapsed().as_secs_f64() * 1e3);
+            en.sync()?;
+            self.out.line(&line);
+            if b + 1 == n && matches!(self.bg.jobs.front().unwrap().work, Work::Prefill { .. }) {
+                let j = self.bg.jobs.pop_front().unwrap();
+                self.bg_finish(j, "length");
+            }
+            return Ok(());
+        }
+        let Work::Gen { q, seq, cur, made, rng } = &mut job.work else {
+            let j = bg.jobs.pop_front().unwrap();
+            self.bg_finish(j, "length");
+            return Ok(());
+        };
+        // one generated token: the first from the prompt's last token
+        let feed = cur.unwrap_or(job.ids[n - 1]);
+        let tok = if q.greedy() && !q.edits_logits() {
+            en.forward_greedy(&mut sess.st, feed)?
+        } else {
+            let lg = en.forward(&mut sess.st, feed)?.logits;
+            draw(&dist(&lg, q, seq), rng, None)
+        };
+        en.sync()?;
+        sess.held.push(feed);
+        seq.push(tok);
+        *cur = Some(tok);
+        *made += 1;
+        let line = format!("JT {} {tok}", job.id);
+        let end = if EOS.contains(&tok) {
+            Some("stop")
+        } else if *made >= q.max_new || sess.held.len() + 2 > self.max_ctx {
+            Some("length")
+        } else {
+            None
+        };
+        self.out.line(&line);
+        if let Some(fin) = end {
+            let j = self.bg.jobs.pop_front().unwrap();
+            self.bg_finish(j, fin);
+        }
+        Ok(())
+    }
+
+    /// Between foreground decode steps: a background slice if the share allows it. `fg`: the foreground's busy time
+    /// since the last call.
+    pub(super) fn bg_between(&mut self, fg: f64) {
+        self.bg_take_lines();
+        self.bg.fg_s += fg;
+        if !self.bg.jobs.is_empty() && may_run(self.bg.cfg.share, self.bg.fg_s, self.bg.bg_s) {
+            self.bg_slice(false);
+        }
+    }
+
+    /// While the foreground is idle: slices back to back until a line arrives. Returns that line, if any.
+    pub(super) fn bg_idle(&mut self) -> Option<Ctl> {
+        loop {
+            self.bg_take_lines();
+            if let Some(l) = self.pending.pop_front() {
+                return Some(Ctl::Line(l));
+            }
+            match self.rx.try_recv() {
+                Ok(Ctl::Line(l)) if is_job_line(&l) => {
+                    self.bg_line(l.trim());
+                    continue;
+                }
+                Ok(c) => return Some(c),
+                Err(mpsc::TryRecvError::Disconnected) => return Some(Ctl::Eof),
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            if !self.bg_slice(true) {
+                return None;
+            }
+        }
+    }
+
+    /// COMMITTING: at a GEN, adopt the pool session that agrees with the prompt the furthest, when that beats what
+    /// the foreground can reuse. Returns the adopted session's held length.
+    pub(super) fn bg_adopt(&mut self, prompt: &[u32]) -> Option<usize> {
+        let fg_common = common(&self.resident, prompt);
+        let fg = if fg_common == self.resident.len() && prompt.len() > self.resident.len() {
+            fg_common
+        } else {
+            self.ckpts.iter().map(|c| c.pos).filter(|&p| p <= fg_common && p + 1 < prompt.len()).max().unwrap_or(0)
+        };
+        let cand: Vec<(u64, &[u32])> = self.bg.pool.iter().map(|s| (s.id, s.held.as_slice())).collect();
+        let (sid, held) = pick_adopt(prompt, &cand, fg, self.bg.cfg.adopt_min)?;
+        if self.bg.cfg.fault == "adopt" {
+            eprintln!("[bg] fault injection: adopt refused; the foreground goes on as before");
+            return None;
+        }
+        // a job on that session stops at its last complete slice (its held tokens are exact)
+        if let Some(i) = self.bg.jobs.iter().position(|j| j.sess == sid) {
+            let j = self.bg.jobs.remove(i).unwrap();
+            self.bg_finish(j, "cancel");
+        }
+        if self.en.sync().is_err() {
+            return None;
+        }
+        let i = self.bg.pool.iter().position(|s| s.id == sid)?;
+        let s = self.bg.pool.remove(i);
+        let old_st = std::mem::replace(&mut self.st, Some(s.st));
+        let old_held = std::mem::replace(&mut self.resident, s.held);
+        self.ckpts.clear();
+        self.spans.clear(); // V1: the adopted session holds text only
+        if self.bg.cfg.keep_old {
+            if let Some(st) = old_st {
+                let id = self.bg.next_sess;
+                self.bg.next_sess += 1;
+                self.bg.pool.push(Sess { st, held: old_held, id, used: Instant::now() });
+            }
+        } else {
+            drop(old_st); // released: its memory goes back before the new foreground reads the rest of the prompt
+        }
+        // its KV goes resident now when it fits (the old foreground's memory is back)
+        let t = Instant::now();
+        let promoted = match self.st.as_mut().map(|st| self.en.adopt(st)) {
+            Some(Ok(p)) => p,
+            Some(Err(m)) => {
+                eprintln!("[bg] adopted session {sid} could not be promoted ({m}); it decodes from paged KV");
+                false
+            }
+            None => false,
+        };
+        self.bg.adopted += 1;
+        eprintln!(
+            "[bg] adopted session {sid}: {held} of {} prompt tokens held (foreground could reuse {fg}); KV promoted {promoted} in {:.0} ms",
+            prompt.len(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        Some(held)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_budget() {
+        assert!(!may_run(0.0, 10.0, 0.0));
+        assert!(may_run(0.25, 0.3, 0.09)); // 0.09 <= 0.1
+        assert!(!may_run(0.25, 0.3, 0.2));
+        assert!(may_run(0.5, 1.0, 1.0));
+    }
+
+    #[test]
+    fn adopt_picks_the_longest_exact_prefix() {
+        let prompt: Vec<u32> = (0..100).collect();
+        let a: Vec<u32> = (0..80).collect();
+        let b: Vec<u32> = (0..90).chain([7]).collect(); // diverges: unusable
+        let c: Vec<u32> = (0..40).collect();
+        let pool = [(1, a.as_slice()), (2, b.as_slice()), (3, c.as_slice())];
+        assert_eq!(pick_adopt(&prompt, &pool, 0, 10), Some((1, 80)));
+        assert_eq!(pick_adopt(&prompt, &pool, 75, 10), None); // the foreground is nearly as good
+        assert_eq!(pick_adopt(&prompt[..80], &pool, 0, 10), Some((3, 40))); // a session must leave a prompt token to feed: not `a`
+    }
+
+    #[test]
+    fn parse_jobs() {
+        let (id, w, ids) = parse_job("JOB a1 prefill 1,2,3").ok().unwrap();
+        assert!(id == "a1" && matches!(w, Work::Prefill { chunk: 0 }) && ids == [1, 2, 3]);
+        let (_, w, _) = parse_job("JOB a2 prefill chunk=256 1,2,3").ok().unwrap();
+        assert!(matches!(w, Work::Prefill { chunk: 256 }));
+        let (_, w, ids) = parse_job("JOB s gen 50 temperature=0.7 seed=3 5,6").ok().unwrap();
+        match w {
+            Work::Gen { q, .. } => assert!(q.max_new == 50 && (q.temperature - 0.7).abs() < 1e-6 && q.seed == 3),
+            _ => panic!(),
+        }
+        assert_eq!(ids, [5, 6]);
+        assert!(parse_job("JOB x prefill 1").is_err());
+        assert!(parse_job("JOB x gen 5 logprobs=2 1,2").is_err());
+        assert!(parse_job("JOB x what 1,2").is_err());
+        assert!(is_job_line("JOB a prefill 1,2") && is_job_line("JSTAT") && is_job_line("JSTOP a") && !is_job_line("GEN 5 1,2"));
+    }
+}
