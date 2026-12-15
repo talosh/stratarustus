@@ -87,6 +87,51 @@ pub(crate) fn kv_rows_h(upto: usize, cap: usize, h: usize) -> usize {
 pub(crate) const KV_HEADROOMS: [usize; 5] = [0, 8192, 4096, 2048, 1024];
 
 /// Q6F-I1: a host copy of a state's recurrent and ring buffers at position `pos` (`TpEngine::checkpoint`).
+/// SC-1: where a state keeps its attention KV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvStorage {
+    /// paged past 64K unless the whole KV fits (T023)
+    Auto,
+    Resident,
+    /// host-backed pages with a device pool (contexts past ATTN_MAX_CTX)
+    Paged,
+}
+
+/// SC-1: how a session state is built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateOpts {
+    pub kv: KvStorage,
+    /// paged KV is promoted to resident after a prompt when it fits (C8 / C10)
+    pub promote: bool,
+    /// the drafter's KV and scratch (when the engine has a drafter)
+    pub mtp: bool,
+}
+
+impl StateOpts {
+    /// The foreground default: `WM_KV_STORAGE=resident|paged|auto`, with the drafter.
+    pub fn from_env() -> Self {
+        let kv = match std::env::var("WM_KV_STORAGE").as_deref() {
+            Ok("paged") => KvStorage::Paged,
+            Ok("resident") => KvStorage::Resident,
+            _ => KvStorage::Auto,
+        };
+        StateOpts { kv, promote: true, mtp: true }
+    }
+    /// A background session: paged KV (the host holds it; the device keeps its pool), with the drafter's cache, so
+    /// that the session can become the foreground (its prompt pass writes the drafter rows as the foreground's does).
+    /// `WM_BG_MTP=0`: without it (such a session can be adopted only when the foreground runs without drafts).
+    pub fn background() -> Self {
+        StateOpts {
+            kv: match std::env::var("WM_BG_KV").as_deref() {
+                Ok("auto") => KvStorage::Auto,
+                Ok("resident") => KvStorage::Resident,
+                _ => KvStorage::Paged,
+            },
+            promote: false,
+            mtp: std::env::var("WM_BG_MTP").as_deref() != Ok("0") }
+    }
+}
+
 pub struct TpCheckpoint {
     pub pos: usize,
     bufs: Vec<Vec<f32>>,
@@ -105,6 +150,8 @@ pub struct TpState {
     /// The same token without the final GatedResidual and vocabulary head (prompt positions whose logits are unused).
     graph_nohead: Option<cu::Graph>,
     use_graph: bool,
+    /// SC-1: paged KV may be promoted to resident after a prompt (a background session: not until it is adopted)
+    promote: bool,
     /// Verify-window scratch (E056), created on first use.
     win: Option<window::WinState>,
     /// A4: chunked-prefill scratch, created on first use.
@@ -528,6 +575,56 @@ impl<'a> TpEngine<'a> {
         Ok(())
     }
     /// Q6F-I1: bytes a checkpoint of this state takes in host memory.
+    /// SC-1: give back what a state rebuilds on demand (token graphs, verify-window and top-k scratch, the token
+    /// staging and the prompt staging slots): a background state between its slices, or one that waits in the pool.
+    /// Its history (KV, recurrent, ring and PLE state) stays. Freeing device memory synchronises the card.
+    pub fn trim(&self, st: &mut TpState) {
+        st.graph = None;
+        st.graph_nohead = None;
+        st.win = None;
+        st.pf = None;
+        st.topk.clear();
+        st.tok = None;
+        st.stage_slots.clear();
+    }
+
+    /// SC-1: a background session becomes the foreground: its paged KV may be promoted from now on, and is now if
+    /// it fits (returns whether it was).
+    pub fn adopt(&self, st: &mut TpState) -> R<bool> {
+        st.promote = true;
+        if !Self::kv_paged(st) || st.kv_promoted_at > 0 {
+            return Ok(false);
+        }
+        let end = st.pos;
+        if self.kv_promote(st, end)? {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// SC-1: free device memory per card, bytes.
+    pub fn free_mem(&self) -> R<[usize; 2]> {
+        let cur = cu::cur_device();
+        let mut f = [0usize; 2];
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            f[c] = cu::mem_info().0;
+        }
+        cu::set_device(cur).map_err(e)?;
+        Ok(f)
+    }
+
+    /// SC-1: wait for both cards (a switch between sessions: global kernel scratch is shared between them).
+    pub fn sync(&self) -> R<()> {
+        let cur = cu::cur_device();
+        for &d in &self.devs {
+            cu::set_device(d).map_err(e)?;
+            cu::synchronize().map_err(e)?;
+        }
+        cu::set_device(cur).map_err(e)?;
+        Ok(())
+    }
+
     pub fn checkpoint_bytes(st: &mut TpState) -> usize {
         Self::ck_bufs(st).iter().map(|(_, b)| b.len() * 4).sum()
     }
@@ -556,14 +653,19 @@ impl<'a> TpEngine<'a> {
     /// A3: a state holding up to `cap` tokens (rounded up to a multiple of 4). Past ATTN_MAX_CTX the QSA indexer runs
     /// on every token (key caches) and selects the attended tokens once a query sees more than 2048 + 3.
     pub fn new_state_ctx(&self, cap: usize) -> R<TpState> {
+        self.new_state_opts(cap, StateOpts::from_env())
+    }
+
+    /// SC-1: a state with explicit options (a background session: KV paged to the host, no drafter).
+    pub fn new_state_opts(&self, cap: usize, opts: StateOpts) -> R<TpState> {
         let cap = cap.max(1).div_ceil(4) * 4;
         let qsa_on = cap > cu::ATTN_MAX_CTX;
         // C2: KV storage. `WM_KV_STORAGE=resident|paged|auto` (auto: paged past 64K unless the whole KV fits, T023);
         // `WM_KV_RESIDENT` = pool positions per layer and card beyond the fixed first 2048 (default 16384)
-        let paged = match std::env::var("WM_KV_STORAGE").as_deref() {
-            Ok("paged") => qsa_on,
-            Ok("resident") => false,
-            _ => cap > 65536 && !self.kv_fits(cap)?,
+        let paged = match opts.kv {
+            KvStorage::Paged => qsa_on,
+            KvStorage::Resident => false,
+            KvStorage::Auto => cap > 65536 && !self.kv_fits(cap)?,
         };
         let resident = std::env::var("WM_KV_RESIDENT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16384).max(4 * 514);
         let n_slots = cu::KV_FIXED + resident.div_ceil(4);
@@ -601,14 +703,14 @@ impl<'a> TpEngine<'a> {
         let ar = cu::Allreduce2::new(self.devs, D).map_err(e)?;
 
         let mtp = match &self.mtp {
-            Some(m) => {
+            Some(m) if opts.mtp => {
                 cu::set_device(self.devs[0]).map_err(e)?;
                 let _m = cu::mem::scope(cu::mem::Tag::MtpState);
                 Some(mtp::MtpState::new(m)?)
             }
-            None => None,
+            _ => None,
         };
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], tok: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps && !route::dump_on() && route::replay().is_none() && !route::calib_on() })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], tok: None, promote: opts.promote, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps && !route::dump_on() && route::replay().is_none() && !route::calib_on() })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).
