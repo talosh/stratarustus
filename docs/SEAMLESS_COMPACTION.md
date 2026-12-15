@@ -224,6 +224,27 @@ written beside it (15 to 18 s of generation), so both of its compactions fall ba
 mark. Starting earlier from the growth forecast, or writing the memory of a tool output while it is read, are the
 next things to try.
 
+### 6.5 ikuri integration (designed, paused 2026-12-15)
+
+Server (production `terminal/serve/server.py`, a local patch like `/v1/feed`):
+- `_pump` routes `JACK/JP/JT/JDONE/JERR/JS` lines to a job table before the request queue, so they never enter a
+  reply's token stream; a dead engine fails every open job. `generate` writes its `GEN` line under `wlock` too, so a
+  `JOB` line from another thread cannot interleave with it.
+- `POST /v1/seamless/generate` (messages, tools, max_tokens, reasoning settings as in a chat request): rendered as a
+  chat prompt, run as `JOB gen` beside the conversation; returns the text when done (the caller runs it in a task).
+- `POST /v1/seamless/prepare` (messages, tools): the stable prefix (the view rendered with a probe user turn, cut at
+  that turn's opening; same thinking level as the chat requests) as `JOB prefill`. The next chat request that starts
+  with it adopts the session at `GEN` by exact prefix: no session ids needed.
+- `GET /v1/seamless/status` (`JSTAT`), `POST /v1/seamless/stop` (`JSTOP`).
+- Production must run the `seamless-rtx` binary (the same rc3 engine plus background sessions).
+
+chatus (ikuri branch): its idle maintenance already writes segment summaries at the soft threshold, activates them,
+and warms the new context, but only while nobody talks (`maybe_idle_compact` waits for `live.talking()` and a free
+turn) and `preempt_maintenance` cancels it at every request. With the endpoints: `run_summary` posts to
+`/v1/seamless/generate`, `warm_cache` posts to `/v1/seamless/prepare`, maintenance is no longer preempted by the
+foreground, and may start while ikuri listens or speaks; activation stays at a turn boundary. Fallback without the
+endpoints: today's behaviour.
+
 ## 7. Revised plan (M0 to M2 and after)
 
 - **M0 audit**: done for what compaction needs (§1). Peer access, PCIe and thermal characterisation stay upstream's
