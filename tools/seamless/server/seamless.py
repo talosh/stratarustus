@@ -97,6 +97,20 @@ def trim_thoughts(messages: list, keep: int) -> list:
     return strip_thoughts(messages, 0, at) if at else messages
 
 
+def _marks(messages: list) -> set:
+    """What identifies a conversation's messages after a client has rewritten others: tool call ids, long texts."""
+    out = set()
+    for m in messages:
+        if m.get("tool_call_id"):
+            out.add(m["tool_call_id"])
+        for c in m.get("tool_calls") or []:
+            if isinstance(c, dict) and c.get("id"):
+                out.add(c["id"])
+        if m.get("role") in ("user", "assistant") and len(_text(m)) > 200:
+            out.add(_canon(m))
+    return out
+
+
 def reply_message(events: list) -> dict:
     """The assistant message a client sends back for a reply's events (OpenAI form)."""
     text = lambda kind: "".join(e.text or "" for e in events if e.kind == kind)
@@ -138,6 +152,8 @@ class Job:
         self.state, self.t0, self.t_state = "PLANNED", time.monotonic(), time.monotonic()
         self.jid, self.tokens, self.done, self.memory = None, [], None, ""
         self.latest = src                                      # the newest original messages seen meanwhile
+        self.cut_key = prefix_hashes(src[:b_orig])[-1]         # what a request must start with for the result to apply
+        self.seen = time.monotonic()                           # ... and when one last did
         self.shadow_n, self.catchups, self.repl = 0, 0, None
         self.q: queue.Queue = queue.Queue()
 
@@ -154,6 +170,8 @@ class Seamless:
         self.urgent = _env_int("STRATA_SEAMLESS_URGENT", int(ctx * 0.75))  # past this: no minimum gap; switch as soon
                                                                            # as the memory is ready (the rest is read then)
         self.max_s = _env_int("STRATA_SEAMLESS_MAX_S", 900)         # a job older than this is dropped
+        self.orphan_s = _env_int("STRATA_SEAMLESS_ORPHAN_S", 300)   # ... and one whose conversation has been silent this
+                                                                    # long, as soon as another one needs the slot
         self.keep_thoughts = _env_int("STRATA_SEAMLESS_KEEP_THOUGHTS", 2)  # replies whose thinking is kept; 0: all
         self.local = threading.local()                              # the request's own keep_thoughts, per handler thread
         self.prewarm = os.environ.get("STRATA_SEAMLESS_PREWARM", "0").strip().lower() in ("1", "true", "on", "yes")
@@ -173,7 +191,7 @@ class Seamless:
         self.running_since, self.running_proc = 0.0, None
         self.last_end = 0.0
         self.n = 0
-        self.stats = {"compactions": 0, "failed": 0, "rewritten": 0}
+        self.stats = {"compactions": 0, "failed": 0, "cancelled": 0, "rewritten": 0}
         if self.prewarm and self.mode != "off":
             inner = svc.run
             svc.run = lambda *a, **kw: self._followed(inner(*a, **kw))
@@ -285,14 +303,21 @@ class Seamless:
         with self.lock:
             j = self.job
             if j is not None:
-                hs = prefix_hashes(orig[:len(j.src)])
-                if len(orig) >= len(j.src) and hs and hs[-1] == j.key:
-                    j.latest = orig                       # the same conversation, grown
+                hs = prefix_hashes(orig[:j.b_orig])
+                silent = time.monotonic() - j.seen
+                if len(orig) >= j.b_orig and hs[-1] == j.cut_key:
+                    j.latest, j.seen = orig, time.monotonic()  # the same conversation: the result will apply to it
                     j.keep = self._keep()
-                    if n_tokens >= self.urgent and j.repl is not None and j.state in ("REBUILDING", "CATCHING_UP"):
+                    if n_tokens >= self.urgent and j.repl is not None and j.state == "REBUILDING":
                         log(f"#{self.n} urgent at {n_tokens} tokens: switching now with what the background has read")
                         self._commit(j, False, partial=True)
-                return
+                    return
+                if _marks(orig) & _marks(j.latest[j.b_orig:]):
+                    self._cancel(j, "the client rewrote the messages it was summarising")
+                elif n_tokens >= self.start and silent > self.orphan_s:
+                    self._cancel(j, f"nothing from its conversation for {silent:.0f} s and another one needs the slot")
+                else:
+                    return                                # another conversation: this one's job goes on
             if n_tokens < self.start or (time.monotonic() - self.last_end < self.min_gap and n_tokens < min(self.urgent, self.start + self.retain)):
                 return
             prot = 0
@@ -408,6 +433,18 @@ class Seamless:
         self._journal("failed", j, why=why)
         log(f"#{self.n} failed in {j.state}: {why}; the conversation goes on uncompacted")
         self.job, self.last_end = None, time.monotonic()
+
+    def _cancel(self, j: Job, why: str):
+        """Drop a job whose result nobody can use. Not a failure, and no reason to wait before the next one."""
+        if j.jid and j.state in ("COMPACTING", "REBUILDING"):
+            try:
+                self._send(f"JSTOP {j.jid}")
+            except Exception:
+                pass
+        self.stats["cancelled"] += 1
+        self._journal("cancelled", j, why=why)
+        log(f"#{self.n} cancelled in {j.state}: {why}")
+        self.job, self.last_end = None, 0.0
 
     def _journal(self, kind: str, j: Job, **kv):
         ev = {"t": round(time.time(), 3), "kind": kind, "n": self.n, "state": j.state, "messages": len(j.src),

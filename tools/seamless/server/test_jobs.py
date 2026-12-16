@@ -146,5 +146,81 @@ class MidTask(Base):
         self.assertEqual(self.s.header(other, self.s.view(other), 1), "on")
 
 
+class Unusable(Base):
+    def running(self):
+        orig = task(500)
+        self.request(orig)
+        self.s._step()
+        self.assertEqual(self.s.job.state, "COMPACTING")
+        return orig, self.s.job
+
+    def short(self):
+        return [{"role": "user", "content": "hello"}]
+
+    def test_a_client_side_summary_cancels_the_job(self):
+        orig, j = self.running()
+        rewritten = [orig[0], {"role": "user", "content": "summary of the work so far"}] + orig[-40:]
+        self.request(rewritten)
+        self.assertIsNone(self.s.job)
+        self.assertIn(f"JSTOP {j.jid}", self.sent)
+        self.assertEqual(self.s.stats["cancelled"], 1)
+        self.assertEqual(self.s.stats["failed"], 0)
+
+    def test_the_rewritten_conversation_gets_the_next_job_at_once(self):
+        orig, j = self.running()
+        rewritten = [orig[0], {"role": "user", "content": "summary"}] + orig[2:]
+        self.request(rewritten)
+        self.assertIsNotNone(self.s.job)
+        self.assertIsNot(self.s.job, j)
+        self.s._step()                                    # the engine has not confirmed the stop yet
+        self.assertEqual(self.s.job.state, "PLANNED")
+        self.s.on_line(f"JDONE {j.jid} 0 0 1 cancel")
+        self.s._step()
+        self.assertEqual(self.s.job.state, "COMPACTING")
+
+    def test_shortened_old_output_cancels_it(self):
+        orig, j = self.running()
+        rewritten = [dict(m) for m in orig]
+        rewritten[3]["content"] = "[shortened]"
+        self.request(rewritten)
+        self.assertIsNot(self.s.job, j)
+        self.assertEqual(self.s.stats["cancelled"], 1)
+
+    def test_a_change_after_the_cut_does_not(self):
+        orig, j = self.running()
+        changed = [dict(m) for m in orig]
+        changed[-1]["content"] = "a retried result"
+        self.request(changed)
+        self.assertIs(self.s.job, j)
+        self.assertIs(j.latest, changed)
+
+    def test_another_conversation_does_not(self):
+        orig, j = self.running()
+        self.request(self.short())
+        other = task(0, text="something else entirely")
+        for n in range(500):
+            a, r = step(n)
+            a["tool_calls"][0]["id"] = r["tool_call_id"] = f"other-{n}"
+            other += [a, r]
+        self.request(other)
+        self.assertIs(self.s.job, j)
+
+    def test_a_silent_conversation_gives_up_the_slot_when_it_is_needed(self):
+        orig, j = self.running()
+        j.seen -= self.s.orphan_s + 1
+        self.request(self.short())
+        self.assertIs(self.s.job, j)
+        self.request([{"role": "user", "content": words(50000)}])
+        self.assertIsNot(self.s.job, j)
+        self.assertEqual(self.s.stats["cancelled"], 1)
+
+    def test_still_followed_after_a_catch_up(self):
+        orig, j = self.running()
+        j.src = orig + step(9000)
+        longer = j.src + step(9001)
+        self.request(longer)
+        self.assertIs(j.latest, longer)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
