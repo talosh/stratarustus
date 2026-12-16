@@ -251,7 +251,20 @@ module (`seamless.py`, copied to `terminal/serve/`), its memory prompt and the s
 - **Usage**: the server reports the compacted prompt's size, so chatus (which compacts at `compact_at_tokens`, 65536
   in ikuri's config, from the reported usage) does not compact on its own while this keeps up.
 - `GET /v1/seamless`: mode, settings, counters, the running job's state. Journal: `home/seamless/journal.jsonl`.
-- Live test through the API: `bench/serve/seamless_live.py` (results below).
+- Live test through the API: `bench/serve/seamless_live.py`; soak: `bench/serve/seamless_soak.py`.
+
+2-hour soak of production (2026-12-16, RTX 6000, `seamless-rtx` 331d05d, 147K context; one opted-in conversation
+growing ~1.2K tokens per turn every 2-6 s, other clients every ~90 s, embeddings every 10 s): 562 of 562 turns, other
+clients 75 of 75, embeddings 0 failures, no engine restart. 25 compactions committed (median 260 s, max 397 s with
+the foreground nearly always busy), 20 switches adopted the prepared session (30-35K tokens held). Recall of planted
+codes that were only in the memory: 25 of 25, 23 of them from 6+ compactions back. The conversation stayed at 53K-93K
+tokens (one peak of 130K) at this growth rate, about 10x faster than speech. Memory: engine RSS rose 35 -> 49 GB in the
+first 24 minutes (paged host copies) and stayed flat for 90 minutes; card memory swung 16.7-18.3 GB with no drift;
+server 211 -> 247 MB. Slow first tokens (p95 26 s) were full re-reads: after another client's request (the engine
+holds one foreground conversation) and around the test's every-7th thinking turn (the Qwen4 template states the
+thinking setting at the top of the prompt, so switching it re-reads everything; chatus keeps one level). 2 compactions
+failed with "every background session is busy": the next job started while an urgent switch's read was still running;
+fixed (the module waits for every job it sent).
 
 ## 7. Revised plan (M0 to M2 and after)
 
