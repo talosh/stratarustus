@@ -15,6 +15,10 @@ not the thinking, which clients drop over time) is sent to the model in its comp
 prepared session, so the switch costs no prompt reading. The usage it reports is the compacted prompt's, so a client
 that compacts on its own (chatus at compact_at_tokens) sees the smaller context.
 
+Only the thinking of the STRATA_SEAMLESS_KEEP_THOUGHTS most recent replies (default 2, 0: all) goes to the model, also
+inside a long tool loop. The working memory is made without any thinking, and the background read stops before the oldest
+kept thought: that thought goes a step later, and a session read past it could not be adopted.
+
 Failure never loses anything: a failed or stale job is dropped and the conversation goes on uncompacted; the client
 still holds every original message. Records persist across restarts (STRATA_SEAMLESS_DIR/records.json).
 """
@@ -63,6 +67,21 @@ def prefix_hashes(messages: list) -> list[str]:
     return out
 
 
+def _thoughts(messages: list) -> list[int]:
+    return [i for i, m in enumerate(messages) if m.get("role") == "assistant" and (m.get("reasoning_content") or m.get("reasoning"))]
+
+
+def trim_thoughts(messages: list, keep: int) -> list:
+    """`messages` with the thinking of only the `keep` most recent replies; the list itself when there is nothing to drop."""
+    at = _thoughts(messages)
+    if keep <= 0 or len(at) <= keep:
+        return messages
+    out = list(messages)
+    for i in at[:-keep]:
+        out[i] = {k: v for k, v in out[i].items() if k not in ("reasoning_content", "reasoning")}
+    return out
+
+
 def _text(m: dict) -> str:
     c = m.get("content")
     if isinstance(c, list):
@@ -107,6 +126,7 @@ class Seamless:
         self.urgent = _env_int("STRATA_SEAMLESS_URGENT", int(ctx * 0.75))  # past this: no minimum gap; switch as soon
                                                                            # as the memory is ready (the rest is read then)
         self.max_s = _env_int("STRATA_SEAMLESS_MAX_S", 900)         # a job older than this is dropped
+        self.keep_thoughts = _env_int("STRATA_SEAMLESS_KEEP_THOUGHTS", 2)  # replies whose thinking is kept; 0: all
         self.idle_wait = _env_int("STRATA_SEAMLESS_IDLE_WAIT_S", 20)  # start without an idle engine after this
         self.dir = Path(os.environ.get("STRATA_SEAMLESS_DIR") or (Path(__file__).resolve().parents[2] / "home" / "seamless"))
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -138,6 +158,10 @@ class Seamless:
         return h.strip().lower() in ("1", "true", "on", "yes") or (isinstance(req, dict) and req.get("strata_seamless") is True)
 
     def view(self, messages: list) -> list:
+        """What the model is sent for `messages`: compacted where a record fits, older thoughts left out."""
+        return trim_thoughts(self._compacted(messages), self.keep_thoughts)
+
+    def _compacted(self, messages: list) -> list:
         """The compacted form of `messages` (the newest record whose original prefix they start with), else as they are."""
         with self.lock:
             if not self.records:
@@ -240,6 +264,9 @@ class Seamless:
 
     def _stable_ids(self, j: Job, msgs: list) -> list[int]:
         """The tokens every later request of this view starts with: two probe turns rendered after it, cut where they differ."""
+        if self.keep_thoughts > 0:
+            msgs = trim_thoughts(msgs, self.keep_thoughts)
+            msgs = msgs[:next(iter(_thoughts(msgs)), len(msgs))]
         a = self.svc.encode_prompt(msgs + [{"role": "user", "content": "a"}], j.tools, j.kw, store=False)
         b = self.svc.encode_prompt(msgs + [{"role": "user", "content": "b"}], j.tools, j.kw, store=False)
         n = 0
@@ -376,9 +403,9 @@ class Seamless:
         """The response's X-Strata-Seamless: `on` (opted in), `compacted` with the original messages the memory
         replaces and the prompt tokens sent, and the running job's state for this server."""
         parts = ["on"]
-        if view is not orig:                              # view() returns the request's own list when it is not compacted
-            mem_at = next((i for i, m in enumerate(view) if str(m.get("content", "")).startswith(MEMORY_INTRO[:40])), -1)
-            k = len(orig) - (len(view) - mem_at - 1) if mem_at >= 0 else 0
+        mem_at = next((i for i, m in enumerate(view) if str(m.get("content", "")).startswith(MEMORY_INTRO[:40])), -1)
+        if view is not orig and mem_at >= 0:              # trimmed thoughts alone are not a compaction
+            k = len(orig) - (len(view) - mem_at - 1)
             parts = ["compacted", f"replaced={k}", f"prompt={n_tokens}"]
         j = self.job
         if j is not None:
