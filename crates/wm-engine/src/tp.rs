@@ -650,6 +650,10 @@ impl<'a> TpEngine<'a> {
     }
     /// T028: rows per decode window for feeding a short piece of prompt (None: the state needs the prompt pass: paged KV
     /// rebuilds its pool there). 8-row windows need 7 GDN banks (about 30 MiB each per card): only where memory is plenty.
+    /// SC: free memory and the inventory per category on both cards (stderr; only with `WM_MEM_LOG=1` or `2`).
+    pub fn mem_log(&self, label: &str) {
+        cu::mem_log(label, &self.devs);
+    }
     pub fn short_window(&self, st: &TpState) -> Option<usize> {
         if Self::kv_paged(st) || !self.chunked_prefill_on() {
             return None;

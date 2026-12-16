@@ -1042,6 +1042,12 @@ impl<'a> AnyEngine<'a> {
         }
     }
     /// T028: whether (and in windows of how many rows) a short piece of prompt can go through decode's windows.
+    /// SC: see `TpEngine::mem_log`
+    pub fn mem_log(&self, label: &str) {
+        if let AnyEngine::Tp(en) = self {
+            en.mem_log(label);
+        }
+    }
     pub fn short_window(&self, st: &AnyState) -> Option<usize> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.short_window(s),
