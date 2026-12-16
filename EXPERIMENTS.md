@@ -5,6 +5,7 @@ E0xx are pre-project findings, made with upstream builds in `$SWEEP` (see BENCHM
 
 | ID | Date | Hypothesis | Test | Result | Decision |
 |---|---|---|---|---|---|
+| P5000-L03D4 | 2026-12-16 | Use sampled MTP depth 4 and lenient threshold 0.3 at 96K, with int8 activations; compare against the same variant with x2f/split activations | 96K `auto`, paired workload seeds and quality suite; `/mnt/StorageMedia/dev/stratarustus-seamless/bench/runs/sc/speed/auto96k/` and `auto96k-x2f-split/` | No-x2 l03d4: 125.8 t/s geomean, math 59/60, think 7/16, needle 58/60, JSON 30/30. x2f/split: 122.0 t/s, math 59/60, think 6/16, needle 58/60, JSON 30/30. Production wiring smoke at resident 96K: 37 tokens; lenient diagnostic 31 draft positions, 1 extra acceptance, distortion 0.0468/token. Full resident-96K qualification not run. | Owner selected l03d4 without x2 for production; environment setting remains explicit and lossy. |
 | E001 | 2026-12-09 | Prebuilt upstream 0.1.77 engine runs on the X5680 | start a server | exits: "does not support AVX2 with FMA and F16C" | build from source with `STRATA_ISA_FLOOR=none` |
 | E002 | 2026-12-09 | The `.strata` host builds without AVX2 | build engine/src/q4lite | sk_codecs.cpp is forced to `-mavx2 -mfma -mf16c` | patch 0001 (`Q4LITE_ISA_FLOOR_NONE`) |
 | E003 | 2026-12-09 | Layer split over 2 cards beats 1 card | Q4 2x vs 1x | 78.0 vs 48.2 out t/s (MTP on in both) | keep 2x |
