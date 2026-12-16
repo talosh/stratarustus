@@ -152,7 +152,7 @@ pub struct TpCheckpoint {
     /// T028b: one pinned block per card instead (the buffers back to back, in `ck_bufs` order)
     pin: Option<[cu::PinnedHost<f32>; 2]>,
 }
-/// T028b: blocks of dropped checkpoints, for the next ones (a server keeps two checkpoints and replaces one per turn).
+/// T028b: blocks of dropped checkpoints, for the next ones (a server keeps a few checkpoints and replaces them as it goes).
 struct CkPin([cu::PinnedHost<f32>; 2]);
 // SAFETY: pinned host memory belongs to the process, not to a thread; a pooled block has one owner and no pending copies
 unsafe impl Send for CkPin {}
@@ -160,7 +160,7 @@ static CK_POOL: std::sync::Mutex<Vec<CkPin>> = std::sync::Mutex::new(vec![]);
 impl Drop for TpCheckpoint {
     fn drop(&mut self) {
         if let (Some(p), Ok(mut pool)) = (self.pin.take(), CK_POOL.lock()) {
-            if pool.len() < 3 {
+            if pool.len() < 6 {
                 pool.push(CkPin(p));
             }
         }
