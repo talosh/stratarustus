@@ -182,6 +182,9 @@ class Seamless:
         full = _env_float("STRATA_SEAMLESS_FULL", 0.75), _env_float("STRATA_SEAMLESS_SHARE_FULL", 0.75)
         self.shares = [(int(ctx * full[0]), full[1]), (int(ctx * tight[0]), tight[1])]
         self.share, self.share_proc = self.share_base, None         # what the engine was last told, and which engine
+        # a request this long waits for its conversation's running job instead of going out as it is
+        self.hold = int(ctx * _env_float("STRATA_SEAMLESS_HOLD", 0.85))
+        self.wait_s = _env_int("STRATA_SEAMLESS_WAIT_S", 300)       # ... for this long at most; 0: never
         self.urgent = _env_int("STRATA_SEAMLESS_URGENT", int(ctx * 0.75))  # past this: no minimum gap; switch as soon
                                                                            # as the memory is ready (the rest is read then)
         self.max_s = _env_int("STRATA_SEAMLESS_MAX_S", 900)         # a job older than this is dropped
@@ -353,6 +356,64 @@ class Seamless:
             self.job.keep = self._keep()                  # the background read runs in the worker thread
             log(f"#{self.n} planned: prompt {n_tokens} tokens, {len(orig)} messages, summarise view[{first}:{b}] "
                 f"(originals [..{b_orig}]), keep {len(view) - b} messages")
+
+    def prepared(self, orig: list, view: list, prepare, tools, kw, cancel, waiting):
+        """A request's prompt. `prepare(view)` is the server's own (ids, thinking, max_new). A prompt that is nearly or
+        entirely too long waits for the compaction of its conversation and is prepared again from the result;
+        `waiting(seconds)` is called when the wait begins and every few seconds of it. -> (view, prepared)"""
+        out = err = None
+        try:
+            out = prepare(view)
+            n = len(out[0])
+        except Exception as e:
+            n = getattr(e, "prompt", None)                # ContextOverflow says how long the prompt was
+            if not isinstance(n, int):
+                raise
+            err = e
+        had = getattr(self.local, "replaced", 0)
+        self.observe(orig, view, tools, kw, n)
+        if err is not None or n >= self.hold:
+            newer = self.view(orig)                       # a job may have finished while this prompt was rendered
+            if getattr(self.local, "replaced", 0) == had and self._wait(orig, cancel, waiting):
+                newer = self.view(orig)
+            if getattr(self.local, "replaced", 0) != had:
+                view, out, err = newer, prepare(newer), None
+                n = len(out[0])
+                self.observe(orig, view, tools, kw, n)
+        if err is not None:
+            raise err
+        return view, out
+
+    def _wait(self, orig: list, cancel, waiting) -> bool:
+        """Until the job of this conversation has a memory to switch to. False: there is none, or it did not come."""
+        with self.lock:
+            j = self.job
+            if j is None or self.wait_s <= 0 or len(orig) < j.b_orig or prefix_hashes(orig[:j.b_orig])[-1] != j.cut_key:
+                return False
+        t0 = beat = time.monotonic()
+        log(f"#{self.n} a request is waiting for this job ({j.state})")
+        waiting(0)
+        while True:
+            now = time.monotonic()
+            with self.lock:
+                if self.job is not j:
+                    done = any(r["key"] == j.cut_key and r["k"] == j.b_orig for r in self.records)
+                    break
+                j.now, j.seen = max(j.now, self.ctx), now     # nothing else to do: the job may have the engine
+                if j.state == "REBUILDING" and j.repl is not None:
+                    # the memory is what was waited for; the request reads what the background has not
+                    self._commit(j, False, partial=True)
+                    done = True
+                    break
+            if cancel.is_set() or now - t0 > self.wait_s:
+                done = False
+                break
+            if now - beat >= 5:
+                beat = now
+                waiting(now - t0)
+            time.sleep(0.1)
+        log(f"#{self.n} the request waited {time.monotonic() - t0:.1f} s: {'compacted' if done else 'goes on as it is'}")
+        return done
 
     def _boundary(self, view: list, first: int):
         """The first message kept verbatim, leaving about the newest `retain` tokens (at least the last exchange): the next
