@@ -1,0 +1,43 @@
+
+running 4 tests
+moe_route alone: 9.2 us
+pair=0 fused=false 76.8 us
+pair=0 fused=true 98.3 us
+pair=1 fused=true 98.3 us
+pair=1 fused=false 77.8 us
+pair=2 fused=false 76.8 us
+pair=2 fused=true 98.3 us
+.ff 256 t 1 grid 0: three launches 63.0 us, fused 65.9 us (+4.6%)
+ff 256 t 1 grid 288: three launches 63.0 us, fused 65.9 us (+4.6%)
+ff 256 t 2 grid 0: three launches 84.0 us, fused 91.3 us (+8.7%)
+ff 256 t 2 grid 288: three launches 84.0 us, fused 91.3 us (+8.7%)
+ff 256 t 4 grid 0: three launches 131.9 us, fused 149.9 us (+13.7%)
+ff 256 t 4 grid 288: three launches 134.2 us, fused 149.7 us (+11.5%)
+ff 256 t 6 grid 0: three launches 187.4 us, fused 206.8 us (+10.4%)
+ff 256 t 6 grid 288: three launches 188.6 us, fused 206.7 us (+9.6%)
+.trial 0: experts [42, 109, 171, 112, 166, 58, 247, 165], y rel L2 1.66e-7
+trial 1: experts [110, 79, 163, 156, 85, 15, 55, 13], y rel L2 1.62e-7
+trial 2: experts [47, 52, 185, 81, 187, 63, 193, 229], y rel L2 1.61e-7
+trial 3: experts [122, 233, 222, 26, 197, 39, 160, 37], y rel L2 1.66e-7
+gate+up 8 experts: 86.0 us (160 GB/s); down: 47.1 us (146 GB/s)
+.full ff512: padded vs unpadded a 2.04e-7 y 2.28e-7; vs scalar reference: unpadded 1.84e-7, padded 1.73e-7
+  full ff512 pair=0 padded=false gate_up 86.0 us down 47.1 us
+  full ff512 pair=0 padded=true gate_up 70.7 us down 47.1 us
+  full ff512 pair=1 padded=true gate_up 70.7 us down 46.1 us
+  full ff512 pair=1 padded=false gate_up 86.0 us down 47.1 us
+  full ff512 pair=2 padded=false gate_up 86.0 us down 47.1 us
+  full ff512 pair=2 padded=true gate_up 70.7 us down 47.1 us
+  full ff512 pair=3 padded=true gate_up 70.7 us down 46.1 us
+  full ff512 pair=3 padded=false gate_up 86.0 us down 47.1 us
+H2 shard ff256: padded vs unpadded a 2.03e-7 y 2.29e-7; vs scalar reference: unpadded 1.88e-7, padded 1.77e-7
+  H2 shard ff256 pair=0 padded=false gate_up 49.1 us down 27.6 us
+  H2 shard ff256 pair=0 padded=true gate_up 39.9 us down 24.6 us
+  H2 shard ff256 pair=1 padded=true gate_up 39.9 us down 24.6 us
+  H2 shard ff256 pair=1 padded=false gate_up 49.1 us down 27.6 us
+  H2 shard ff256 pair=2 padded=false gate_up 48.1 us down 27.6 us
+  H2 shard ff256 pair=2 padded=true gate_up 39.9 us down 24.6 us
+  H2 shard ff256 pair=3 padded=true gate_up 39.9 us down 24.6 us
+  H2 shard ff256 pair=3 padded=false gate_up 49.0 us down 27.6 us
+.
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.01s
+

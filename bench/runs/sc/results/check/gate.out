@@ -1,0 +1,12 @@
+Traceback (most recent call last):
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/ids_ab.py", line 87, in <module>
+    main()
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/ids_ab.py", line 71, in main
+    R[tag] = run(exe, a.trunk, a.ple, a.ctx, a.keys if tag == "new" else "", f"{a.out}/{tag}.log")
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/ids_ab.py", line 54, in run
+    r[f"{mode}/{name}"] = gen(ids, n, k)
+                          ^^^^^^^^^^^^^^
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/ids_ab.py", line 41, in gen
+    raise RuntimeError(line.strip())
+RuntimeError: ERR forward: verify windows need the packed planar mixers (WM_Q8_PLANES=1, WM_GDN_PACK / WM_ATTN_PACK on)
