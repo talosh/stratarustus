@@ -4,6 +4,11 @@ Status 2026-12-16. Everything on this branch was developed and measured on the R
 kernel path (`WM_TC=0`, because the p5k-speed tensor-core prompt path is wrong on sm_75). **Nothing here has run on a
 P5000 yet.** This page lists what to run there, in order, with the commands, what to record and how to decide.
 
+**To run it:** `bench/p5k/sc.sh` does the gates (G1 to G5) and P1 to P4 and the thinking parts of P2, step by step;
+`docs/prompts/p5000-seamless.md` is the prompt for the agent on the P5000 host. P5 to P10 stay manual.
+The RTX production line (`seamless-rtx`) uses lambda 0.3 by default since 2026-12-16; this branch keeps it opt-in
+until P1 has P5000 numbers.
+
 ## What the branch adds on top of `p5k-speed`
 
 | Item | Default | Switch | Where it was measured |
