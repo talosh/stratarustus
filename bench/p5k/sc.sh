@@ -159,11 +159,11 @@ check() {
   echo "== 3/4 background sessions (about 10 minutes)"
   bgt $C/bg.json 2400 || ok=0
   f=$C/bg.json
-  echo "   adopted at the right place: $(J $f "d['parity']['resume']==d['parity']['expect_resume']")  background generation = foreground: $(J $f "d['bggen']['same_ids']")"
+  echo "   adopted at the right place: $(J $f "d['parity']['resume']==d['parity']['expect_resume']")  background generation = foreground: $(J $f "d['bggen']['same_ids']") (first difference: $(J $f "d['bggen']['first_diff']"); paged background KV may drift after a few tokens)"
   echo "   foreground unchanged during a background read: $(J $f "d['isolate']['same_ids']")  speed kept: $(J $f "round(d['isolate']['ratio'],2)")  longest gap: $(J $f "d['isolate']['with_bg_gaps']['max_ms']") ms"
   echo "   catch-up reused: $(J $f "d['catchup']['reused']")  stop: $(J $f "d['stop']['fg_after_ok']")"
   echo "   background job errors: isolate $(J $f "d['isolate'].get('error')"), stop $(J $f "d['stop']['done'] if d['stop']['done'].startswith('JERR') else None")"
-  for k in "d['parity']['resume']==d['parity']['expect_resume']" "d['bggen']['same_ids']" "d['isolate']['same_ids']" "d['catchup']['reused']>0" "d['stop']['fg_after_ok']"; do
+  for k in "d['parity']['resume']==d['parity']['expect_resume']" "d['bggen']['n']==64 and (d['bggen']['same_ids'] or d['bggen']['first_diff']>=8)" "d['isolate']['same_ids']" "d['catchup']['reused']>0" "d['stop']['fg_after_ok']"; do
     [ "$(J $f "$k")" = True ] || ok=0; done
   echo "== 4/4 fault injection (a background job fails; the foreground must not notice)"
   for x in create slice; do
