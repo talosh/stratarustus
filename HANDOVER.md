@@ -10,7 +10,7 @@ for current checkpoints and see [STATUS.md](STATUS.md) for their validation.
 
 ## Production (q6-rc2 with embeddings, since 2026-12-13)
 
-- Latest update (2026-12-16): ChatUS 0.5.58 is installed at `/usr/local/bin/chatus`; production `$PROD_RC2/terminal/serve/seamless.py` is from `origin/seamless` `ea76a03404a5` with request-scoped `X-Strata-Keep-Thoughts`. `rc2-96k` was restarted and live-smoked. Rollback module: `seamless.py.bak-20261216-before-keep-thoughts`, then restart `rc2-96k`. ChatUS was not running during the deployment.
+- Latest update (2026-12-16): ChatUS 0.5.59 (`stratachatus` `a487557`) and the rebuilt Strata engine (`seamless` `aa2c022`) are installed. The engine passed `tools/check_isa.sh` (0 VEX/EVEX); `rc2-96k` restarted healthy. `run-rc2.sh` exports `STRATA_SEAMLESS_PREWARM=1`; ChatUS config has `[context] keep_thoughts = 2`. Rollback files end in `.bak-before-aa2c022` (engine, seamless module, launcher), ChatUS binary backup is `/usr/local/bin/chatus.bak-before-a487557`, and config backup is `~/.config/chatus/config.toml.bak-before-a487557`.
 - Release `q6-rc2` (tag; `main` = rc2-gen) serves :8080, and its embedding service serves :8095 for llama-chat. Everything about it is in docs/Q6_DEPLOYMENT.md.
 - `sudo llama-ctl use rc2-96k | rc2-112k | rc2-128k` (default `rc2-96k`; aliases `rc2`, `96k`, `112k`, `128k`). Units `strata-rc2@<ctx>.service`; install `$PROD_RC2` (bin, terminal, `run-rc2.sh`, `serve/strata-rc2-<ctx>.json`, `serve/embed-models/`, `serve/logs/engine.log`).
 - Change a profile's settings in its `serve/strata-rc2-<ctx>.json` (`args`, `env`), then `sudo llama-ctl restart`. Restarts take about 40–50 s and interrupt production: only with the owner's OK.
