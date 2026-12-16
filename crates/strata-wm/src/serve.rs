@@ -1065,6 +1065,9 @@ impl Server<'_> {
         if lenient > 0.0 {
             eprintln!("[spec] lenient {lenient}: {ln_pos} draft positions, {ln_fired} kept only by the rule, distortion {:.4} per token ({made} tokens)", ln_tv / made.max(1) as f64);
         }
+        if bg::trace_on() {
+            eprintln!("[serve] DONE {made} tokens, prompt {n} ({prompt_ms:.0} ms), decode {dec_ms:.0} ms, {finish}, drafts {accepted}/{drafted}");
+        }
         self.out.line(&format!("DONE {made} {n} {prompt_ms:.1} {dec_ms:.1} {finish} {accepted} {drafted} {start} 0 0"));
         Ok(())
     }
