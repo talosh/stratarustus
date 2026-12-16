@@ -1037,6 +1037,12 @@ impl<'a> AnyEngine<'a> {
             _ => self.prefill(st, tokens, next).map(|_| tokens.len()),
         }
     }
+    /// SC: see `TpEngine::mem_log`
+    pub fn mem_log(&self, label: &str) {
+        if let AnyEngine::Tp(en) = self {
+            en.mem_log(label);
+        }
+    }
     /// SC: see `TpEngine::short_window`
     pub fn short_window(&self, st: &AnyState) -> Option<usize> {
         match (self, st) {

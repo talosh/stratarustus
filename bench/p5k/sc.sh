@@ -3,6 +3,7 @@
 # How to use it: docs/prompts/p5000-seamless.md
 #
 #   bench/p5k/sc.sh build    compile the engine, a reference engine (p5k-speed) and the tests; make the fixtures   no GPU
+#   bench/p5k/sc.sh memprobe what a background session costs on these cards; prints the SC_ENV to use        both cards free
 #   bench/p5k/sc.sh check    kernel tests, same output as the reference, background sessions, fault injection     both cards free
 #   bench/p5k/sc.sh memory   background memory at 32K/64K/96K, slice settings against foreground speed            both cards free
 #   bench/p5k/sc.sh speed    lenient acceptance: decode speed and answer quality                                 both cards free
@@ -11,11 +12,13 @@
 #
 # Each ends with one line "NEXT: ..." that says what to do. Nothing here stops a program, changes a setting, or writes
 # outside this checkout, its reference worktree (../stratarustus-sc-base) and bench/runs/sc/.
-# Env, normally not needed: ENVF (host file that sets MD, GPU_LOCK, TK), CUDA_HOME, PY.
+# Env: SC_ENV ("WM_X=1 WM_Y=2", the engine settings memprobe prints; applied after the cleanup below), and normally not
+#   needed: ENVF (host file that sets MD, GPU_LOCK, TK), CUDA_HOME, PY.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 for v in $(compgen -v WM_); do unset "$v"; done   # a switch left in the shell would change what is measured
 export WM_Q8_PLANES=1 WM_GRAPH=1                  # as production: verify windows and chunked prefill need the planar weights
+for kv in ${SC_ENV:-}; do case $kv in WM_*=*) export "$kv" ;; *) echo "SC_ENV: ignored '$kv'" ;; esac; done
 unset CUDA_VISIBLE_DEVICES RUST_TEST_THREADS CARGO_TARGET_DIR
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda-12.9} CUDA_DEVICE_ORDER=PCI_BUS_ID WM_CUDA_ARCH=sm_61
 export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}
@@ -25,7 +28,7 @@ export FX=$R/fx
 said=0
 next() { echo; echo "NEXT: $*"; said=1; }
 stop() { next "STOP. $*"; exit 1; }
-state() { date -u '+%F %T UTC'; echo "commit: $(git rev-parse HEAD)$(git diff --quiet HEAD -- crates bench tools || echo ' + uncommitted changes')"
+state() { date -u '+%F %T UTC'; echo "SC_ENV: ${SC_ENV:-(none)}"; echo "commit: $(git rev-parse HEAD)$(git diff --quiet HEAD -- crates bench tools || echo ' + uncommitted changes')"
   echo "engine: $(sha256sum "$BIN" | cut -c1-16)  reference: $(git -C "$BASEDIR" rev-parse --short HEAD 2>/dev/null)"
   nvidia-smi --query-gpu=index,name,clocks.sm,clocks.mem,power.limit,temperature.gpu,memory.free,pcie.link.gen.current,pcie.link.width.current --format=csv; }
 
@@ -102,6 +105,45 @@ E
   next "step 3 (ask the owner to free the cards)."
 }
 
+memprobe() {
+  built; env_setup; cards_free
+  local P=$R/memprobe c o
+  rm -rf $P; mkdir -p $P; state > $P/config.txt
+  echo "== what one background session costs, and whether it works (2 runs, about 8 minutes)"
+  for c in mtp nomtp; do
+    o=$P/$c.json
+    echo "-- $c (background drafter state $([ $c = mtp ] && echo on || echo off))"
+    WM_MEM_LOG=1 WM_BG_MIN_FREE_MB=0 WM_BG_MTP=$([ $c = mtp ] && echo 1 || echo 0) bgt $o 900 --only memory,parity
+  done
+  python3 - "$P" <<'PY' | tee $P/verdict.txt
+import json, re, sys
+P = sys.argv[1]; best = None
+for c in ("mtp", "nomtp"):
+    try:
+        d = json.load(open(f"{P}/{c}.json")); log = open(f"{P}/{c}.json.log").read()
+    except OSError:
+        print(f"{c}: no result"); continue
+    m = re.search(r"session \d+ created: (\d+) / (\d+) MiB", log)
+    cost = max(int(m.group(1)), int(m.group(2))) if m else None
+    free = min(int(x) for x in d["memory"]["before"].split("free=")[1].split()[0].split(",")) if "memory" in d else None
+    par = d.get("parity", {})
+    ok = cost is not None and par.get("resume") == par.get("expect_resume") and not str(par.get("jack", "")).startswith("JERR")
+    oom = "out of memory" in log.lower()
+    print(f"{c}: free before {free} MiB, a session took {cost} MiB per card, adopted correctly: {ok}{', OUT OF MEMORY in the log' if oom else ''}")
+    if ok and not oom and best is None and free is not None:
+        best = (c, cost, free)
+if best:
+    c, cost, free = best
+    need = min(cost + 192, free)
+    print(f"USE: SC_ENV=\"WM_BG_MIN_FREE_MB={need} WM_BG_MTP={1 if c == 'mtp' else 0}\"")
+else:
+    print("USE: none (no setting fits a background session on these cards)")
+PY
+  if grep -q '^USE: SC_ENV=' $P/verdict.txt; then
+    next "step 5, with the setting above: put $(sed -n 's/^USE: //p' $P/verdict.txt) in front of every sc.sh command from now on."
+  else next "step 9 (switch production back on), then step 10 (report). The cards have no room for a background session."; fi
+}
+
 check() {
   built; env_setup; cards_free
   local C=$R/check ok=1 f
@@ -130,7 +172,7 @@ check() {
     echo "   $x: $r"; [ "$r" = True ] || ok=0
   done
   [ $ok = 1 ] && echo "CHECK: PASS" > $C/verdict.txt || echo "CHECK: FAIL" > $C/verdict.txt; cat $C/verdict.txt
-  if [ $ok = 1 ]; then next "step 5 (memory)."; else next "step 8 (switch production back on), then step 9 (report). Do not run steps 5 to 7."; fi
+  if [ $ok = 1 ]; then next "step 6 (memory)."; else next "step 9 (switch production back on), then step 10 (report). Do not run steps 6 to 8."; fi
 }
 
 memory() {
@@ -150,7 +192,7 @@ memory() {
     else WM_BG_KV=auto WM_BG_WIN_ROWS=$2 bgt $f 900 --only isolate; fi
     echo "   $1 $2: ids unchanged $(J $f "d['isolate']['same_ids']"), speed kept $(J $f "round(d['isolate']['ratio'],2)"), gap p99 $(J $f "d['isolate']['with_bg_gaps']['p99_ms']") ms, max $(J $f "d['isolate']['with_bg_gaps']['max_ms']") ms, background rows $(J $f "d['isolate']['bg_rows_during_fg']")"
   done
-  next "step 6 (speed)."
+  next "step 7 (speed)."
 }
 
 speed() {
@@ -167,7 +209,7 @@ speed() {
   timeout 5400 $PY bench/mtp/lenient_quality.py $S/quality --exe "$BIN" --seeds 2 --cfg "exact:" --cfg "l03:lenient=0.3" > $S/quality.out 2>&1 \
     || { tail -5 $S/quality.out; stop "The quality run failed (details: $S/quality.out)."; }
   tail -12 $S/quality.out
-  next "step 7 (compaction end to end)."
+  next "step 8 (compaction end to end)."
 }
 
 e2e() {
@@ -181,7 +223,7 @@ e2e() {
   WM_BG_TRACE=1 timeout 5400 $PY bench/serve/seamless_e2e.py "$BIN" $W $E/b --profiles think,think-all --turns 40 --modes none,async > $E/b.out 2>&1 \
     || { tail -5 $E/b.out; stop "The thinking run failed (details: $E/b.out)."; }
   summary_e2e
-  next "step 8 (switch production back on)."
+  next "step 9 (switch production back on)."
 }
 
 summary_e2e() {
@@ -208,9 +250,11 @@ E
 
 report() {
   local O=$R/REPORT.md
-  [ -d $R/check ] || stop "Nothing to report: step 4 did not run."
+  [ -d $R/check ] || [ -d $R/memprobe ] || stop "Nothing to report: no test step ran."
   {
     echo "# P5000: seamless branch results"; echo; echo '```'; cat $R/check/config.txt; echo '```'; echo
+    if [ -f $R/memprobe/verdict.txt ]; then echo "## Background session memory"; echo '```'; cat $R/memprobe/verdict.txt
+      grep -h -A40 'with background session' $R/memprobe/*.json.log 2>/dev/null | grep '^\[mem\]' | head -40; echo '```'; echo; fi
     echo "## Check"; echo '```'; cat $R/check/verdict.txt 2>/dev/null; grep -E 'grid 0' $R/check/l0.txt 2>/dev/null; tail -12 $R/check/gate.out 2>/dev/null
     for f in $R/check/bg.json; do [ -f $f ] && python3 -c "
 import json; d=json.load(open('$f'))
@@ -225,7 +269,7 @@ for k in ('parity','bggen','isolate','catchup','stop'):
     if [ -d $R/speed ]; then echo; echo "## Lenient acceptance"; echo '```'; grep -A12 '^t/s' $R/speed/decode.out; echo; tail -12 $R/speed/quality.out; echo '```'; fi
     if [ -d $R/e2e ]; then echo; echo "## Compaction end to end"; echo '```'; summary_e2e; echo '```'; fi
   } > $O
-  mkdir -p $R/results; for d in check memory speed e2e; do [ -d $R/$d ] || continue
+  mkdir -p $R/results; for d in memprobe check memory speed e2e; do [ -d $R/$d ] || continue
     find $R/$d -maxdepth 3 \( -name '*.json' -o -name '*.out' -o -name '*.txt' -o -name '*.progress' -o -name '*.json.create' -o -name '*.json.slice' \) -size -2M \
       -exec sh -c 'mkdir -p "$0/$(dirname "${1#$2/}")" && cp "$1" "$0/${1#$2/}"' "$R/results" {} "$R" \; ; done
   echo "----- copy from here -----"; cat $O; echo "----- to here -----"
@@ -233,7 +277,7 @@ for k in ('parity','bggen','isolate','catchup','stop'):
 }
 
 case "${1:-}" in
-  build) build ;; check) check ;; memory) memory ;; speed) speed ;; e2e) e2e ;; report) report ;;
-  *) echo "usage: $0 build|check|memory|speed|e2e|report"; exit 2 ;;
+  build) build ;; memprobe) memprobe ;; check) check ;; memory) memory ;; speed) speed ;; e2e) e2e ;; report) report ;;
+  *) echo "usage: $0 build|memprobe|check|memory|speed|e2e|report"; exit 2 ;;
 esac
 [ $said = 1 ] || next "STOP. The step ended without a verdict: tell the owner."

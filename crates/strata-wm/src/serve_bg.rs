@@ -365,8 +365,10 @@ impl Server<'_> {
             drop(old);
             self.en.sync()?;
         };
+        self.en.mem_log("before a background session");
         let st = self.en.new_state_opts(self.max_ctx, wm_engine::StateOpts::background())?;
         let id = self.bg.next_sess;
+        self.en.mem_log(&format!("with background session {id}"));
         self.bg.next_sess += 1;
         let after = self.en.free_mem()?;
         eprintln!(
