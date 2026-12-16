@@ -259,8 +259,9 @@ module (`seamless.py`, copied to `terminal/serve/`), its memory prompt and the s
   Soak on the RTX 6000 box, 144k context, 2 h (`seamless_soak.py --task --hours 2`, run seamless-task-soak-20261216):
   1122 of 1122 requests answered; after compactions the output path from the prompt 51/51 and a fact from a summarised
   tool result 51/51; largest prompt 106.6k; other clients 77/77; engine RSS flat at 49.5 GB. A single 126k request
-  waited 71 s for its memory and was answered. Not handled: a history already too long for the summary prompt itself
-  (seen with a 179k request; it is refused as before).
+  waited 71 s for its memory and was answered. A history too long for one summary prompt is summarised in passes
+  (`/health`: `"seamless_oversize": true`; chatus 0.5.62 then sends such a conversation whole): a 179k request on the
+  144k window was answered after 110 s in two passes, with the output path and codes planted at its start, middle and end.
 - **Usage**: the server reports the compacted prompt's size, so chatus (which compacts at `compact_at_tokens`, 65536
   in ikuri's config, from the reported usage) does not compact on its own while this keeps up.
 - `GET /v1/seamless`: mode, settings, counters, the running job's state. Journal: `home/seamless/journal.jsonl`.
