@@ -383,6 +383,88 @@ __global__ void __launch_bounds__(256) moe_down_pt_k(const uint8_t* __restrict__
     acc = warp_sum(acc);
     if (lane == 0) y[d] = acc;
 }
+
+// ---- T046: routing, gate/up and down of a verify window in one persistent launch. Items in the order of the three
+// grids (gate/up: (row, slot) fastest, then the 8-row block; down: row fastest, then the 8-output block); each CTA
+// walks its items in rising order, so it finishes all its gate/up items before it waits for a row in the down phase,
+// and the grid is at most what the cards hold at once: no deadlock. A row's down items wait on its counter (all of
+// its gate/up items done); ids / w / a written in this launch are read through L2 (__ldcg), never the read-only
+// cache. Same expressions per output as moe_route_rows_k + moe_gate_up_pt_k + moe_down_pt_k: bit-identical. The last
+// CTA to leave zeroes the counters for the next launch (stream order).
+template <int NBG, int NBD>
+__global__ void __launch_bounds__(256) moe_fused_pt_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up,
+                                                      const uint8_t* __restrict__ down, const float* __restrict__ logits, int rr,
+                                                      int* __restrict__ ids, float* __restrict__ w, const float* __restrict__ x, float* a,
+                                                      float* __restrict__ y, int t, unsigned* ctr) {
+    constexpr int K = 8, ff = NBD * QK, dim = NBG * QK;
+    constexpr int SMF = NBG * QK > K * ff ? NBG * QK : K * ff;
+    __shared__ __align__(16) float sm[SMF];
+    __shared__ int sid[8][8];
+    __shared__ float sw[8][8];
+    __shared__ bool last;
+    const int per_row = K * (ff / 8), n1 = t * per_row, n2 = t * (dim / 8);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, h = lane >> 4, m = lane & 15;
+    // every CTA routes all rows once (warp w: row w), as moe_route_rows_k does
+    if (warp < t) route_warp(logits + (size_t) warp * rr, K, sid[warp], sw[warp]);
+    __syncthreads();
+    if (blockIdx.x == 0 && threadIdx.x < t * K) {
+        ids[threadIdx.x] = sid[threadIdx.x / K][threadIdx.x % K];
+        w[threadIdx.x] = sw[threadIdx.x / K][threadIdx.x % K];
+    }
+    for (int it = blockIdx.x; it < n1 + n2; it += gridDim.x) {
+        if (it < n1) {
+            // the gate/up grid's order: (row, slot) fastest, so CTAs reading the same expert rows run side by side (L2)
+            const int jx = it % (t * K), rb = it / (t * K), row = jx / K, slot = jx % K;
+            const float* xr = x + (size_t) row * dim;
+            for (int i = threadIdx.x; i < dim; i += 256) sm[i] = xr[i];
+            __syncthreads();
+            const int r = rb * 8 + warp;
+            const size_t e = (size_t) sid[row][slot], g0 = (e * ff + r) * NBG;
+            float sg = 0.f, su = 0.f;
+#pragma unroll
+            for (int b = h; b < NBG; b += 2) {
+                sg += q6k_block_dot16(q6s_blk(gate, g0 + b), q6s_d(gate, g0 + b), sm + b * QK, m);
+                su += q6k_block_dot16(q6s_blk(up, g0 + b), q6s_d(up, g0 + b), sm + b * QK, m);
+            }
+            sg = warp_sum(sg);
+            su = warp_sum(su);
+            if (lane == 0) a[((size_t) row * K + slot) * ff + r] = silu(sg) * su;
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                __threadfence();
+                atomicAdd(ctr + row, 1u);
+            }
+        } else {
+            const int i2 = it - n1, row = i2 % t, db = i2 / t;   // the down grid's order: row fastest
+            if (threadIdx.x == 0) {
+                while (*(volatile unsigned*) (ctr + row) < (unsigned) per_row) {
+                }
+                __threadfence();
+            }
+            __syncthreads();
+            const float* ar = a + (size_t) row * K * ff;
+            for (int i = threadIdx.x; i < K * ff; i += 256) sm[i] = __ldcg(ar + i);
+            __syncthreads();
+            const int d = db * 8 + warp;
+            float acc = 0.f;
+#pragma unroll
+            for (int jb = h; jb < K * NBD; jb += 2) {
+                const int j = jb / NBD, b = jb % NBD;
+                const size_t gi = ((size_t) sid[row][j] * dim + d) * NBD + b;
+                acc += sw[row][j] * q6k_block_dot16(q6s_blk(down, gi), q6s_d(down, gi), sm + j * ff + b * QK, m);
+            }
+            acc = warp_sum(acc);
+            if (lane == 0) y[(size_t) row * dim + d] = acc;
+            __syncthreads();
+        }
+    }
+    if (threadIdx.x == 0) {
+        __threadfence();
+        last = atomicAdd(ctr + 8, 1u) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (last && threadIdx.x <= 8) ctr[threadIdx.x] = 0;
+}
 }  // namespace
 
 extern "C" {
@@ -460,4 +542,49 @@ extern "C" int wm_moe_route_rows(const float* logits, int rr, int n_exp, int k, 
     if (n_exp != 256 || k > 8) return 1;
     moe_route_rows_k<<<t, 32, 0, (cudaStream_t) s>>>(logits, rr, k, ids, w);
     return (int) cudaGetLastError();
+}
+
+// T046: per-device counters of the fused window expert block (9 words, zero between launches); allocated outside graph
+// capture by wm_moe_fused_init (window scratch creation).
+static unsigned* g_moe_ctr[16] = {};
+extern "C" int wm_moe_fused_init() {
+    int d = 0;
+    cudaGetDevice(&d);
+    if (d < 0 || d >= 16) return 1;
+    if (!g_moe_ctr[d]) {
+        if (cudaMalloc(&g_moe_ctr[d], 16 * sizeof(unsigned))) return 2;
+        if (cudaMemset(g_moe_ctr[d], 0, 16 * sizeof(unsigned))) return 3;
+        if (cudaDeviceSynchronize()) return 4;
+    }
+    return 0;
+}
+template <int NBD>
+static int moe_fused_launch(const void* gate, const void* up, const void* down, const float* logits, int rr, int* ids, float* w, const float* x,
+                            float* a, float* y, int t, int grid_cap, void* s) {
+    int d = 0;
+    cudaGetDevice(&d);
+    if (d < 0 || d >= 16 || !g_moe_ctr[d]) return 5;
+    static int cap[16][3] = {};
+    int& c = cap[d][NBD];
+    if (!c) {
+        int sms = 0, per = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, moe_fused_pt_k<8, NBD>, 256, 0);
+        c = sms * (per > 0 ? per : 1);
+    }
+    const int items = t * 8 * (NBD * QK / 8) + t * (2048 / 8);
+    int g = items < c ? items : c;
+    if (grid_cap > 0 && g > grid_cap) g = grid_cap;
+    moe_fused_pt_k<8, NBD><<<g, 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, (const uint8_t*) down, logits, rr, ids, w, x, a, y,
+                                                             t, g_moe_ctr[d]);
+    return (int) cudaGetLastError();
+}
+// T046: moe_route_rows + moe_gate_up_q6k_pt + moe_down_q6k_pt in one launch (n_exp 256, k 8, dim 2048, ff 256 / 512).
+// grid_cap > 0 limits the persistent grid (tests and tuning; 0 = all CTAs the card holds at once).
+extern "C" int wm_moe_fused_q6k_pt(const void* gate, const void* up, const void* down, const float* logits, int rr, int n_exp, int k, int* ids, float* w,
+                                   const float* x, float* a, float* y, int ff, int dim, int t, int grid_cap, void* s) {
+    if (n_exp != 256 || k != 8 || dim != 2048 || t < 1 || t > 8) return 1;
+    if (ff == 256) return moe_fused_launch<1>(gate, up, down, logits, rr, ids, w, x, a, y, t, grid_cap, s);
+    if (ff == 512) return moe_fused_launch<2>(gate, up, down, logits, rr, ids, w, x, a, y, t, grid_cap, s);
+    return 1;
 }

@@ -162,6 +162,11 @@ mod sys {
             down: *const c_void, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int,
             s: *mut c_void,
         ) -> c_int;
+        pub fn wm_moe_fused_init() -> c_int;
+        pub fn wm_moe_fused_q6k_pt(
+            gate: *const c_void, up: *const c_void, down: *const c_void, logits: *const f32, rr: c_int, n_exp: c_int, k: c_int, ids: *mut i32,
+            w: *mut f32, x: *const f32, a: *mut f32, y: *mut f32, ff: c_int, dim: c_int, t: c_int, grid_cap: c_int, s: *mut c_void,
+        ) -> c_int;
         pub fn wm_f32_matvec_t(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_f32_matvec_v(w: *const f32, x: *const f32, y: *mut f32, rows: c_int, k: c_int, v: c_int, s: *mut c_void) -> c_int;
         pub fn wm_add_inject(h: *mut f32, o: *const f32, r: *const f32, inj: *const f32, s: *mut c_void) -> c_int;
@@ -2480,6 +2485,26 @@ pub fn moe_gate_up_q6k_pt(gate: &DeviceBuffer<u8>, up: &DeviceBuffer<u8>, ids: &
 pub fn moe_down_q6k_pt(down: &DeviceBuffer<u8>, ids: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
     assert!(ids.len() >= t * k && w.len() >= t * k && a.len() >= t * k * ff && y.len() >= t * dim);
     ck(unsafe { sys::wm_moe_down_q6k_pt(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream()) })
+}
+/// T046: counters of the fused window expert block on the current device (call outside graph capture).
+pub fn moe_fused_init() -> Result<()> {
+    ck(unsafe { sys::wm_moe_fused_init() })
+}
+/// T046: `moe_route_rows` + `moe_gate_up_q6k_pt` + `moe_down_q6k_pt` in one persistent launch; bit-identical. `grid_cap`
+/// limits the grid (0: all CTAs the card holds at once).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_fused_q6k_pt(
+    gate: &DeviceBuffer<u8>, up: &DeviceBuffer<u8>, down: &DeviceBuffer<u8>, logits: &DeviceBuffer<f32>, rr: usize, n_exp: usize, k: usize,
+    ids: &mut DeviceBuffer<i32>, w: &mut DeviceBuffer<f32>, x: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize,
+    dim: usize, t: usize, grid_cap: usize,
+) -> Result<()> {
+    assert!(logits.len() >= t * rr && ids.len() >= t * 8 && w.len() >= t * 8 && x.len() >= t * dim && a.len() >= t * k * ff && y.len() >= t * dim);
+    ck(unsafe {
+        sys::wm_moe_fused_q6k_pt(
+            gate.ptr, up.ptr, down.ptr, logits.as_ptr(), rr as c_int, n_exp as c_int, k as c_int, ids.as_mut_ptr(), w.as_mut_ptr(), x.as_ptr(),
+            a.as_mut_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, grid_cap as c_int, cur_stream(),
+        )
+    })
 }
 /// E062 test hook: f32 matvec kernel variant v (0 original, 1 / 2 register-batched k = 2048 with 4 / 2 rows per CTA).
 pub fn f32_matvec_v(w: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, v: i32) -> Result<()> {
