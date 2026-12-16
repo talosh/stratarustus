@@ -1,0 +1,55 @@
+{
+ "ctx": 98304,
+ "env": {
+  "WM_BG_TRACE": "1",
+  "WM_GRAPH": "1",
+  "WM_CUDA_ARCH": "sm_61",
+  "WM_Q8_PLANES": "1"
+ },
+ "fault": null,
+ "info": "READY 98304 stop",
+ "parity": {
+  "same_ids": false,
+  "same_as_cold": true,
+  "cold_vs_ref_first_diff": 55,
+  "n": 64,
+  "resume": 0,
+  "expect_resume": 3999,
+  "ref_ttft_s": 0.31094547105021775,
+  "adopt_ttft_s": 3.924355595954694,
+  "ref_tps": 90.13532442333712,
+  "adopt_tps": 89.61528209832923,
+  "job_ms": "JERR p1 memory: 1359 MiB free on a card, a background session needs 1536 MiB (WM_BG_MIN_FREE_MB)",
+  "job_tokens": 4000,
+  "jack": "JERR p1 memory: 1359 MiB free on a card, a background session needs 1536 MiB (WM_BG_MIN_FREE_MB)"
+ },
+ "memory": {
+  "before": "JS mode=FULL_SPEED fg=0 pool=- jobs=0 share=0.25 chunk=128 free=1465,1459 slices=0 adopted=0 failed=0",
+  "with_session": "JS mode=RECOVERY fg=1507 pool=- jobs=0 share=0.25 chunk=128 free=1359,1351 slices=0 adopted=0 failed=1",
+  "after_adopt": "JS mode=RECOVERY fg=4263 pool=- jobs=0 share=0.25 chunk=128 free=1287,1279 slices=0 adopted=0 failed=1"
+ },
+ "bggen": {
+  "same_ids": false,
+  "n": 0,
+  "first_diff": null
+ },
+ "isolate": {
+  "error": "JERR i1 memory: 1357 MiB free on a card, a background session needs 1536 MiB (WM_BG_MIN_FREE_MB)",
+  "same_ids": null,
+  "stat": "JS mode=RECOVERY fg=1507 pool=- jobs=0 share=0.25 chunk=128 free=1357,1349 slices=0 adopted=0 failed=3"
+ },
+ "catchup": {
+  "first": "JERR c1 memory: 1357 MiB free on a card, a background session needs 1536 MiB (WM_BG_MIN_FREE_MB)",
+  "second": "JERR c2 memory: 1357 MiB free on a card, a background session needs 1536 MiB (WM_BG_MIN_FREE_MB)",
+  "reused": 1357,
+  "resume": 0,
+  "expect_resume": 4299,
+  "second_ms": "JERR c2 memory: 1357 MiB free on a card, a background session needs 1536 MiB (WM_BG_MIN_FREE_MB)"
+ },
+ "stop": {
+  "done": "JERR s1 memory: 1357 MiB free on a card, a background session needs 1536 MiB (WM_BG_MIN_FREE_MB)",
+  "fg_after_ok": true,
+  "stat": "JS mode=RECOVERY fg=1615 pool=- jobs=0 share=0.25 chunk=128 free=1325,1317 slices=0 adopted=0 failed=6"
+ },
+ "stat_end": "JS mode=RECOVERY fg=1615 pool=- jobs=0 share=0.25 chunk=128 free=1325,1317 slices=0 adopted=0 failed=6"
+}

@@ -1,0 +1,29 @@
+[    30.0s]    waiting for READY (loading the model): 30 s without output, engine running; last line: -
+[    34.8s] <  INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model=qwen4-35b-a3b layers=40 vocab=248320 chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 t
+[    34.8s] <  READY 98304 stop
+[    34.8s] ===== check fault
+[    34.8s] > GEN 48 <4200 ids>
+[    36.6s] <  PP 2048 4200 1804 1135.1
+[    38.4s] <  PP 4096 4200 3582 1143.3
+[    38.7s] <  PP 4199 4200 3875 1083.6
+[    39.3s] <  STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=83.08 prefill_tps=1067.3
+[    39.3s] <  DONE 48 4200 3935.3 565.7 length 24 35 0 0 0
+[    39.3s] > GEN 8 <1500 ids>
+[    41.0s] <  PP 1499 1500 1703 880.1
+[    41.1s] <  STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=63.96 prefill_tps=867.2
+[    41.1s] <  DONE 8 1500 1729.7 109.4 length 4 5 0 0 0
+[    41.1s] > JOB f1 prefill <4000 ids>
+[    41.1s] <  JERR f1 memory: 1359 MiB free on a card, a background session needs 1536 MiB (WM_BG_MIN_FREE_MB)
+[    41.1s] > GEN 48 <4200 ids>
+[    42.9s] <  PP 2048 4200 1801 1136.9
+[    44.7s] <  PP 4096 4200 3584 1142.9
+[    45.0s] <  PP 4199 4200 3876 1083.4
+[    45.5s] <  ... 100 tokens so far
+[    45.6s] <  STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=88.11 prefill_tps=1076.5
+[    45.6s] <  DONE 48 4200 3901.6 533.4 length 24 35 0 0 0
+[    45.6s] > JSTAT
+[    45.6s] <  JS mode=RECOVERY fg=4247 pool=- jobs=0 share=0.25 chunk=128 free=1287,1279 slices=0 adopted=0 failed=1
+[    45.6s] > JSTAT
+[    45.6s] <  JS mode=RECOVERY fg=4247 pool=- jobs=0 share=0.25 chunk=128 free=1287,1279 slices=0 adopted=0 failed=1
+[    45.6s] > QUIT
+[    47.3s] <  (the engine closed its output; exit code None)

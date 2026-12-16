@@ -1,6 +1,6 @@
-2026-12-16 03:59:33 UTC
-commit: 7be35babc6be10095351ec02a56d19b339f1c45a
-engine: e12ea07b171e52a9  reference: 0b8ceba
+2026-12-16 04:39:43 UTC
+commit: 2c7b30bced9d3573318085c9c9bedfabcbaac151
+engine: 6edb92abc76a988b  reference: 0b8ceba
 index, name, clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], temperature.gpu, memory.free [MiB], pcie.link.gen.current, pcie.link.width.current
-0, Quadro P5000, 139 MHz, 405 MHz, 180.00 W, 34, 16264 MiB, 1, 16
-1, Quadro P5000, 139 MHz, 405 MHz, 180.00 W, 40, 16264 MiB, 1, 16
+0, Quadro P5000, 139 MHz, 405 MHz, 180.00 W, 33, 16264 MiB, 1, 16
+1, Quadro P5000, 139 MHz, 405 MHz, 180.00 W, 38, 16264 MiB, 1, 16
