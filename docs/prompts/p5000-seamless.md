@@ -24,6 +24,12 @@ Step 1 puts it into a new folder. The existing checkout stays as it is.
 - Each run of `sc.sh` ends with a line that starts with `NEXT:`. **Do what that line says.**
 - Steps 2 and 4 to 7 take longer than a normal command may. Start them in the background (Bash tool: `run_in_background: true`), wait for the message that they ended, then read the end of their output. Do not start the next step before the previous one has ended.
 - `NEXT: STOP`, or anything this page does not describe: go to "If something goes wrong" below.
+- Steps 4 and 5 write a live log for every check and print its path (`(live log: ....progress)`). While you wait,
+  you may read the end of the newest one (`tail -20 <path>`) to see what the engine is doing. Do not act on it: the
+  script handles stalls itself (after 5 minutes without engine output it saves a diagnosis next to the log, stops
+  that test engine, marks the check failed and goes on).
+- A step that prints failures keeps running and ends with its `NEXT:` line. Wait for that line. Do not switch
+  production back on while a step is still running.
 
 ## Do not
 
@@ -137,7 +143,8 @@ Copy the text that step 9 printed between `copy from here` and `to here` into yo
 
 1. Is production switched off? Do step 8 first.
 2. Did step 4 start? Do step 9: the report also covers failures.
-3. Tell the owner which step it was, and the last 20 lines of its output.
+3. Tell the owner which step it was, and the last 20 lines of its output. If the output names a stall diagnosis
+   (`....stall.txt`), add its first 40 lines.
 
 Do not repeat the step and do not try to repair it.
 

@@ -53,6 +53,19 @@ cards_free() {
   flock -n "$GPU_LOCK" true || stop "Another run holds the GPU lock ($GPU_LOCK)."
 }
 built() { [ -x "$BIN" ] && [ -x "$BASE" ] && [ -s "$FX/mix-32k.tokens" ] && [ -s "$R/wl/chat.tokens" ] || stop "Not built yet: do step 2 first."; }
+# bg_test with the verbose log (<out>.progress), the engine's trace (<out>.log) and the stall guard; on a failure the
+# last lines of the live log and the stall diagnosis are printed. bgt <out.json> <seconds> [bg_test options]
+bgt() {
+  local o=$1 t=$2 rc s; shift 2
+  echo "   (live log: $o.progress)"
+  BG_VERBOSE=1 WM_BG_TRACE=1 flock "$GPU_LOCK" timeout "$t" python3 -u bench/serve/bg_test.py "$BIN" $W "$o" "$@" > "$o.out" 2> "$o.progress"
+  rc=$?
+  if [ $rc != 0 ] || grep -qE 'Traceback|STALL' "$o.out" "$o.progress"; then
+    echo "   the test did not finish cleanly (exit $rc). Its last lines:"; tail -15 "$o.progress" | sed 's/^/   | /'
+    for s in "$o"*.stall.txt; do [ -f "$s" ] && { echo "   stall diagnosis: $s"; head -14 "$s" | sed 's/^/   | /'; }; done
+  fi
+  return $rc
+}
 J() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))" "$@" 2>/dev/null || echo "?"; }
 
 build() {
@@ -102,17 +115,18 @@ check() {
   if flock "$GPU_LOCK" timeout 1800 python3 bench/serve/ids_ab.py "$BASE" "$BIN" $W $C/gate > $C/gate.out 2>&1; then echo "   pass: identical"
   else ok=0; grep -E 'DIFF|FAIL|Error|rror' $C/gate.out | head -6; echo "   FAIL (details: $C/gate.out)"; fi
   echo "== 3/4 background sessions (about 10 minutes)"
-  flock "$GPU_LOCK" timeout 2400 python3 bench/serve/bg_test.py "$BIN" $W $C/bg.json > $C/bg.out 2>&1 || ok=0
+  bgt $C/bg.json 2400 || ok=0
   f=$C/bg.json
   echo "   adopted at the right place: $(J $f "d['parity']['resume']==d['parity']['expect_resume']")  background generation = foreground: $(J $f "d['bggen']['same_ids']")"
   echo "   foreground unchanged during a background read: $(J $f "d['isolate']['same_ids']")  speed kept: $(J $f "round(d['isolate']['ratio'],2)")  longest gap: $(J $f "d['isolate']['with_bg_gaps']['max_ms']") ms"
   echo "   catch-up reused: $(J $f "d['catchup']['reused']")  stop: $(J $f "d['stop']['fg_after_ok']")"
+  echo "   background job errors: isolate $(J $f "d['isolate'].get('error')"), stop $(J $f "d['stop']['done'] if d['stop']['done'].startswith('JERR') else None")"
   for k in "d['parity']['resume']==d['parity']['expect_resume']" "d['bggen']['same_ids']" "d['isolate']['same_ids']" "d['catchup']['reused']>0" "d['stop']['fg_after_ok']"; do
     [ "$(J $f "$k")" = True ] || ok=0; done
   echo "== 4/4 fault injection (a background job fails; the foreground must not notice)"
   for x in create slice; do
-    flock "$GPU_LOCK" timeout 900 python3 bench/serve/bg_test.py "$BIN" $W $C/fault.json --fault $x > $C/fault-$x.out 2>&1
-    f=$C/fault.json.$x; r=$(J $f "d['fault_test']['job'].startswith('JERR') and d['fault_test']['same_ids']")
+    bgt $C/fault-$x.json 900 --fault $x
+    f=$C/fault-$x.json.$x; r=$(J $f "d['fault_test']['job'].startswith('JERR') and d['fault_test']['same_ids']")
     echo "   $x: $r"; [ "$r" = True ] || ok=0
   done
   [ $ok = 1 ] && echo "CHECK: PASS" > $C/verdict.txt || echo "CHECK: FAIL" > $C/verdict.txt; cat $C/verdict.txt
@@ -125,15 +139,15 @@ memory() {
   rm -rf $M; mkdir -p $M; state > $M/config.txt
   echo "== 1/2 free memory per card with a background session (6 runs, about 10 minutes)"
   for kv in paged auto; do for ctx in 32768 65536 98304; do
-    WM_BG_KV=$kv flock "$GPU_LOCK" timeout 900 python3 bench/serve/bg_test.py "$BIN" $W $M/mem-$kv-$ctx.json --ctx $ctx --only memory > $M/mem-$kv-$ctx.out 2>&1
+    WM_BG_KV=$kv bgt $M/mem-$kv-$ctx.json 900 --ctx $ctx --only memory
     f=$M/mem-$kv-$ctx.json
     echo "   $kv ${ctx}: before $(J $f "d['memory']['before'].split('free=')[1].split()[0]") MiB, with a session $(J $f "d['memory']['with_session'].split('free=')[1].split()[0]") MiB"
   done; done
   echo "== 2/2 foreground speed while a 24K background read runs (5 runs, about 15 minutes)"
   for w in "paged 64" "paged 128" "paged 256" "auto-win 8" "auto-win 0"; do
     set -- $w; f=$M/iso-$1-$2.json
-    if [ $1 = paged ]; then WM_BG_KV=paged WM_BG_CHUNK=$2 flock "$GPU_LOCK" timeout 900 python3 bench/serve/bg_test.py "$BIN" $W $f --only isolate > $f.out 2>&1
-    else WM_BG_KV=auto WM_BG_WIN_ROWS=$2 flock "$GPU_LOCK" timeout 900 python3 bench/serve/bg_test.py "$BIN" $W $f --only isolate > $f.out 2>&1; fi
+    if [ $1 = paged ]; then WM_BG_KV=paged WM_BG_CHUNK=$2 bgt $f 900 --only isolate
+    else WM_BG_KV=auto WM_BG_WIN_ROWS=$2 bgt $f 900 --only isolate; fi
     echo "   $1 $2: ids unchanged $(J $f "d['isolate']['same_ids']"), speed kept $(J $f "round(d['isolate']['ratio'],2)"), gap p99 $(J $f "d['isolate']['with_bg_gaps']['p99_ms']") ms, max $(J $f "d['isolate']['with_bg_gaps']['max_ms']") ms, background rows $(J $f "d['isolate']['bg_rows_during_fg']")"
   done
   next "step 6 (speed)."
@@ -161,10 +175,10 @@ e2e() {
   local E=$R/e2e
   rm -rf $E; mkdir -p $E; state > $E/config.txt
   echo "== 1/2 conversation and tool output: no compaction / compaction that stops / background compaction (about 30 minutes)"
-  timeout 5400 $PY bench/serve/seamless_e2e.py "$BIN" $W $E/a --profiles chat,tools --turns 40 --modes none,sync,async > $E/a.out 2>&1 \
+  WM_BG_TRACE=1 timeout 5400 $PY bench/serve/seamless_e2e.py "$BIN" $W $E/a --profiles chat,tools --turns 40 --modes none,sync,async > $E/a.out 2>&1 \
     || { tail -5 $E/a.out; stop "The end-to-end run failed (details: $E/a.out)."; }
   echo "== 2/2 with thinking: old thinking dropped / kept (about 30 minutes)"
-  timeout 5400 $PY bench/serve/seamless_e2e.py "$BIN" $W $E/b --profiles think,think-all --turns 40 --modes none,async > $E/b.out 2>&1 \
+  WM_BG_TRACE=1 timeout 5400 $PY bench/serve/seamless_e2e.py "$BIN" $W $E/b --profiles think,think-all --turns 40 --modes none,async > $E/b.out 2>&1 \
     || { tail -5 $E/b.out; stop "The thinking run failed (details: $E/b.out)."; }
   summary_e2e
   next "step 8 (switch production back on)."
@@ -202,7 +216,7 @@ report() {
 import json; d=json.load(open('$f'))
 for k in ('parity','bggen','isolate','catchup','stop'):
     v=d.get(k,{}); print(k, {a:b for a,b in v.items() if not isinstance(b,list)})"; done
-    for x in create slice; do [ -f $R/check/fault.json.$x ] && echo "fault $x: $(J $R/check/fault.json.$x "d['fault_test']")"; done
+    for x in create slice; do [ -f $R/check/fault-$x.json.$x ] && echo "fault $x: $(J $R/check/fault-$x.json.$x "d['fault_test']")"; done
     echo '```'
     if [ -d $R/memory ]; then echo; echo "## Memory and slices"; echo '```'
       for f in $R/memory/mem-*.json; do echo "$(basename $f .json): $(J $f "d['memory']")"; done
@@ -212,7 +226,7 @@ for k in ('parity','bggen','isolate','catchup','stop'):
     if [ -d $R/e2e ]; then echo; echo "## Compaction end to end"; echo '```'; summary_e2e; echo '```'; fi
   } > $O
   mkdir -p $R/results; for d in check memory speed e2e; do [ -d $R/$d ] || continue
-    find $R/$d -maxdepth 3 \( -name '*.json' -o -name '*.out' -o -name '*.txt' -o -name '*.json.create' -o -name '*.json.slice' \) -size -2M \
+    find $R/$d -maxdepth 3 \( -name '*.json' -o -name '*.out' -o -name '*.txt' -o -name '*.progress' -o -name '*.json.create' -o -name '*.json.slice' \) -size -2M \
       -exec sh -c 'mkdir -p "$0/$(dirname "${1#$2/}")" && cp "$1" "$0/${1#$2/}"' "$R/results" {} "$R" \; ; done
   echo "----- copy from here -----"; cat $O; echo "----- to here -----"
   next "commit and push."

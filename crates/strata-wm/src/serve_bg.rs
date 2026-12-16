@@ -320,6 +320,7 @@ impl Server<'_> {
                 Err(m) => {
                     self.bg.failed += 1;
                     self.bg.mode = Mode::Recovery;
+                    eprintln!("[bg] job {id} refused: {m}");
                     self.out.line(&format!("JERR {id} {m}"));
                     return;
                 }
@@ -348,11 +349,22 @@ impl Server<'_> {
             eprintln!("[bg] session {} released ({} tokens)", old.id, old.held.len());
             drop(old);
         }
-        let free = self.en.free_mem()?;
+        // memory: every card needs the room; idle sessions are released for it, least recently used first (16 GB
+        // cards: the sessions of earlier jobs can hold what a new one needs)
         let need = self.bg.cfg.min_free_mb << 20;
-        if let Some(f) = free.iter().find(|&&f| f < need) {
-            return Err(format!("memory: {} MiB free on a card, a background session needs {} MiB (WM_BG_MIN_FREE_MB)", f >> 20, need >> 20));
-        }
+        let free = loop {
+            let free = self.en.free_mem()?;
+            let Some(f) = free.iter().copied().find(|&f| f < need) else {
+                break free;
+            };
+            let Some(i) = (0..self.bg.pool.len()).filter(|&i| !self.bg.busy(self.bg.pool[i].id)).min_by_key(|&i| self.bg.pool[i].used) else {
+                return Err(format!("memory: {} MiB free on a card, a background session needs {} MiB (WM_BG_MIN_FREE_MB)", f >> 20, need >> 20));
+            };
+            let old = self.bg.pool.remove(i);
+            eprintln!("[bg] session {} released for memory ({} tokens; {} MiB free on a card)", old.id, old.held.len(), f >> 20);
+            drop(old);
+            self.en.sync()?;
+        };
         let st = self.en.new_state_opts(self.max_ctx, wm_engine::StateOpts::background())?;
         let id = self.bg.next_sess;
         self.bg.next_sess += 1;
@@ -407,6 +419,10 @@ impl Server<'_> {
         }
         if trace_on() {
             eprintln!("[bg] slice at {at} idle={idle} {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+            if self.bg.slices % 32 == 0 {
+                let free = self.en.free_mem().unwrap_or_default().iter().map(|b| (b >> 20).to_string()).collect::<Vec<_>>().join(",");
+                eprintln!("[bg] state: mode {} jobs {} pool {} free {free} MiB, slices {}", self.bg.label().name(), self.bg.jobs.len(), self.bg.pool.len(), self.bg.slices);
+            }
         }
         self.bg.slices += 1;
         self.bg.bg_s += t.elapsed().as_secs_f64();
@@ -630,8 +646,9 @@ mod tests {
     }
 }
 
-/// `WM_BG_TRACE=1`: one line per background slice (where it started, how long it took).
-fn trace_on() -> bool {
+/// `WM_BG_TRACE=1`: one line per background slice (where it started, how long it took), a state line every 32
+/// slices, and one line per finished foreground request.
+pub(super) fn trace_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var_os("WM_BG_TRACE").is_some())
 }
