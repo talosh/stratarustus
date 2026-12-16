@@ -201,6 +201,7 @@ class Seamless:
         """What the model is sent for `messages`."""
         with self.lock:
             self.seq += 1
+        self.local.replaced = 0                         # original messages this request's memory replaces
         return self._view(messages, self._keep())
 
     def _view(self, messages: list, keep: int) -> list:
@@ -272,6 +273,7 @@ class Seamless:
             if best is None:
                 return messages
             best["used"] = time.time()
+            self.local.replaced = best["k"]
             self.stats["rewritten"] += 1
             kept = strip_thoughts(messages, best["k"], best.get("strip_to", 0))[best["k"]:]
             return [dict(m) for m in best["replacement"]] + kept
@@ -312,18 +314,28 @@ class Seamless:
                 f"(originals [..{b_orig}]), keep {len(view) - b} messages")
 
     def _boundary(self, view: list, first: int):
-        """The first message kept verbatim: the newest `retain` tokens (at least the last exchange), starting at a user
-        message, so no tool call is cut from its result."""
-        tok = self.svc.tok
+        """The first message kept verbatim, leaving about the newest `retain` tokens (at least the last exchange): the next
+        user message if there is one, else - a long task with no word from the user - the assistant message whose tool
+        calls the cut would fall into. A tool call is never cut from its results."""
+        cost = lambda m: len(self.svc.tok.encode(_text(m))) + 8
         keep, i = 0, len(view)
         while i > first and (keep < self.retain or len(view) - i < 2):
             i -= 1
-            keep += len(tok.encode(_text(view[i]))) + 8
-        while i < len(view) and view[i].get("role") != "user":
-            i += 1
-        if i <= first + 1 or i >= len(view):
+            keep += cost(view[i])
+        u = i
+        while u < len(view) and view[u].get("role") != "user":
+            u += 1
+        if u < len(view):
+            return u if u > first + 1 else None
+        b = i
+        while b > first and view[b].get("role") == "tool":
+            b -= 1
+        if b <= first + 1 or view[b].get("role") != "assistant":
             return None
-        return i
+        # the user's message is carried over verbatim, so it is no gain: a memory is only worth writing for the rest
+        if sum(cost(m) for m in view[first:b] if m.get("role") != "user") < self.mem_tokens:
+            return None
+        return b
 
     # ------------------------------------------------------------------ engine side
     def on_line(self, line: str):
@@ -362,7 +374,14 @@ class Seamless:
         return self.svc.encode_prompt([{"role": "user", "content": body}], None, kw, store=False)
 
     def _replacement(self, j: Job) -> list:
-        return [dict(m) for m in j.base[:j.prot]] + [{"role": "user", "content": MEMORY_INTRO + j.memory}]
+        out = [dict(m) for m in j.base[:j.prot]] + [{"role": "user", "content": MEMORY_INTRO + j.memory}]
+        if j.base[j.b_view].get("role") != "user":
+            # cut in the middle of a task: what the user last asked for stays in their own words
+            asked = next((m for m in reversed(j.base[j.prot:j.b_view]) if m.get("role") == "user"
+                          and not str(m.get("content", "")).startswith(MEMORY_INTRO[:40])), None)
+            if asked is not None:
+                out.append(dict(asked))
+        return out
 
     def _stable_ids(self, j: Job, msgs: list) -> list[int]:
         """The tokens every later request of this view starts with: two probe turns rendered after it, cut where they differ."""
@@ -507,9 +526,8 @@ class Seamless:
         """The response's X-Strata-Seamless: `on` (opted in), `compacted` with the original messages the memory
         replaces and the prompt tokens sent, and the running job's state for this server."""
         parts = ["on"]
-        mem_at = next((i for i, m in enumerate(view) if str(m.get("content", "")).startswith(MEMORY_INTRO[:40])), -1)
-        if view is not orig and mem_at >= 0:              # trimmed thoughts alone are not a compaction
-            k = len(orig) - (len(view) - mem_at - 1)
+        k = getattr(self.local, "replaced", 0)
+        if k:                                             # trimmed thoughts alone are not a compaction
             parts = ["compacted", f"replaced={k}", f"prompt={n_tokens}"]
         j = self.job
         if j is not None:

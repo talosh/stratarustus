@@ -22,6 +22,9 @@ belongs there. Do not invent anything. Keep tentative things tentative ("probabl
 ## Tool calls (what ran, outcome, anything unfinished)
 ## Uncertainty
 
+The history may stop in the middle of a task. Then "Pending actions" says what is being done right now and what the
+next step is, and "Tool calls" says what has already been done, so that none of it is done a second time.
+
 Be complete about exact values and identifiers: those cannot be recovered later. Be brief about everything else.
 Keep the whole memory under about {budget} words: at most five bullets per section, the most important first.
 {previous}
