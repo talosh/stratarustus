@@ -263,5 +263,111 @@ class Pace(Base):
         self.assertEqual(self.shares(), ["JSHARE 0.75"] * 2)
 
 
+class Overflow(ValueError):
+    def __init__(self, prompt):
+        super().__init__("too long")
+        self.prompt = prompt
+
+
+class Wait(Base):
+    def setUp(self):
+        super().setUp()
+        self.s.hold = 90000
+        self.beats = []
+        self.cancel = threading.Event()
+
+    def prepare(self, view):
+        ids = encode(view, None, {})
+        if len(ids) > 120000:
+            raise Overflow(len(ids))
+        return ids, False, 100
+
+    def call(self, orig, answer=True):
+        def engine():
+            s = self.s
+            while answer and not self.stop.is_set():
+                with s.lock:
+                    j = s.job
+                    if j is not None:
+                        s._step()
+                        if j.state == "COMPACTING":
+                            memory = "## Objectives\n- port\n## Facts\n- none\n## Identifiers\n- none\n## Decisions\n- none\n## Pending\n- go on"
+                            for c in memory:
+                                s.on_line(f"JT {j.jid} {ord(c)}")
+                            s.on_line(f"JDONE {j.jid} 1 1 1 stop")
+                self.stop.wait(0.05)
+        self.stop = threading.Event()
+        t = threading.Thread(target=engine)
+        t.start()
+        try:
+            view = self.s.view(orig)
+            return self.s.prepared(orig, view, self.prepare, None, {}, self.cancel, self.beats.append)
+        finally:
+            self.stop.set()
+            t.join()
+
+    def test_a_short_prompt_does_not_wait(self):
+        orig = task(250)
+        view, (ids, _, _) = self.call(orig, answer=False)
+        self.assertIs(view, orig)
+        self.assertIsNotNone(self.s.job)
+        self.assertEqual(self.beats, [])
+
+    def test_a_nearly_full_prompt_waits_and_comes_back_compacted(self):
+        orig = task(500)
+        view, (ids, _, _) = self.call(orig)
+        self.assertLess(len(ids), self.s.start)
+        self.assertTrue(view[1]["content"].startswith(sc.MEMORY_INTRO))
+        self.assertEqual(self.beats[:1], [0])
+        self.assertIn("replaced=", self.s.header(orig, view, len(ids)))
+
+    def test_a_prompt_that_does_not_fit_waits_too(self):
+        orig = task(700)
+        with self.assertRaises(Overflow):
+            self.prepare(orig)
+        view, (ids, _, _) = self.call(orig)
+        self.assertLess(len(ids), self.s.start)
+
+    def test_after_the_timeout_it_goes_on_as_it_is(self):
+        self.s.wait_s = 0.3
+        orig = task(500)
+        view, (ids, _, _) = self.call(orig, answer=False)
+        self.assertIs(view, orig)
+
+    def test_after_the_timeout_an_overflow_is_still_an_overflow(self):
+        self.s.wait_s = 0.3
+        with self.assertRaises(Overflow):
+            self.call(task(700), answer=False)
+
+    def test_a_client_that_leaves_ends_the_wait(self):
+        self.cancel.set()
+        orig = task(500)
+        view, _ = self.call(orig, answer=False)
+        self.assertIs(view, orig)
+
+    def test_a_job_that_fails_ends_the_wait(self):
+        s = self.s
+        def fail():
+            with s.lock:
+                s._fail(s.job, "test")
+        self.beats = type("L", (list,), {"append": lambda _, x: threading.Timer(0.2, fail).start()})()
+        orig = task(500)
+        view, _ = self.call(orig, answer=False)
+        self.assertIs(view, orig)
+
+    def test_another_conversations_job_is_not_waited_for(self):
+        other = task(500, text="someone else's task")
+        for m in other:
+            for c in m.get("tool_calls") or []:
+                c["id"] = "other-" + c["id"]
+            if "tool_call_id" in m:
+                m["tool_call_id"] = "other-" + m["tool_call_id"]
+        self.request(other)
+        orig = task(500)
+        view, _ = self.call(orig, answer=False)
+        self.assertIs(view, orig)
+        self.assertEqual(self.beats, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
