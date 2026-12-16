@@ -1,5 +1,5 @@
 --- a/serve/server.py	2026-12-16 18:47:25.172244231 +0000
-+++ b/serve/server.py	2026-12-16 18:47:25.205237702 +0000
++++ b/serve/server.py	2026-12-16 18:48:54.104324544 +0000
 @@ -340,6 +340,7 @@
  from serve import expert_heat  # noqa: E402
  from serve import commit_limit  # noqa: E402
@@ -64,7 +64,7 @@
              """#321: CORS headers for an API path (/v1/*) and an origin the config lists in cors_origins - nothing
              otherwise, so a browser keeps every other page away from the API, /settings, /unload and the MCP tools."""
              if not svc.cors_origins or not self.path.split("?")[0].startswith("/v1/"):
-@@ -8255,12 +8284,17 @@
+@@ -8255,12 +8284,19 @@
                  self.send_header("Content-Length", str(len(body)))
                  self.end_headers()
                  self.wfile.write(body)
@@ -79,11 +79,13 @@
 -                                 "loaded": svc.loaded(), "service": "strata"})
 +                                 "loaded": svc.loaded(), "service": "strata",
 +                                 "seamless": os.environ.get("STRATA_SEAMLESS", "opt-in").strip().lower()
-+                                 if getattr(svc, "family", None) == "qwen4" else "off"})
++                                 if getattr(svc, "family", None) == "qwen4" else "off",
++                                 "seamless_wait": getattr(svc, "family", None) == "qwen4"
++                                 and os.environ.get("STRATA_SEAMLESS_WAIT_S", "300").strip() != "0"})
              elif path.startswith("/v1/images/files/"):
                  # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                  f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
-@@ -8928,7 +8962,43 @@
+@@ -8928,7 +8964,43 @@
              svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
              cancel = threading.Event()
              self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
@@ -128,7 +130,7 @@
              _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
              run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                 {t["name"] for t in extra}) if use_mcp else None
-@@ -8938,7 +9008,8 @@
+@@ -8938,7 +9010,8 @@
              chunks = self._capture(chunks, "openai")
              if not req.get("stream"):
                  return self._json(200, openai_collect(chunks))
@@ -138,7 +140,7 @@
              # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
              # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
              # finish_reason chunk and recounts the tokens itself, too low). Without the option the chunk is unchanged.
-@@ -9221,6 +9292,9 @@
+@@ -9221,6 +9294,9 @@
              require_messages(messages)
              if messages[-1].get("role") != "user" or images_of(messages):
                  raise ValueError("feed: text only, and the last message must be the user's")
