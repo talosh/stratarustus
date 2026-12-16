@@ -35,62 +35,59 @@ class KeepThoughts(unittest.TestCase):
                                     reported_ctx=lambda: 147456, engine=types.SimpleNamespace(max_context=147456))
         return sc.Seamless(svc)
 
-    def test_default_is_two(self):
-        self.assertEqual(thoughts(self.make().view(conversation(6))), ["t5", "t6"])
+    def compacted(self, s, orig, keep=2):
+        memory = {"role": "user", "content": sc.MEMORY_INTRO + "m"}
+        s.records = [{"key": sc.prefix_hashes(orig)[3], "k": 4, "strip_to": sc.strip_point(orig, keep),
+                      "replacement": [orig[0], memory], "created": 0}]
+        return memory
 
-    def test_one_and_off(self):
-        self.assertEqual(thoughts(self.make(1).view(conversation(6))), ["t6"])
-        orig = conversation(6)
-        self.assertIs(self.make(0).view(orig), orig)
-
-    def test_only_thinking_is_removed_and_the_original_is_untouched(self):
-        orig = conversation(6)
-        view = self.make().view(orig)
-        self.assertEqual([m["content"] for m in view], [m["content"] for m in orig])
-        self.assertEqual(orig, conversation(6))
-        self.assertEqual(sc.prefix_hashes(view), sc.prefix_hashes(orig))
-
-    def test_the_request_decides(self):
+    def test_nothing_is_left_out_between_compactions(self):
         s = self.make()
-        for header, want in (("1", ["t6"]), ("4", ["t3", "t4", "t5", "t6"]), ("0", [f"t{n}" for n in range(1, 7)]),
-                             ("nonsense", ["t5", "t6"]), (None, ["t5", "t6"])):
+        for n in range(1, 12):
+            orig = conversation(n)
+            self.assertEqual(s.view(orig), orig)
+
+    def test_a_compaction_keeps_the_newest_two(self):
+        s, orig = self.make(), conversation(6)
+        memory = self.compacted(s, orig)
+        view = s.view(orig)
+        self.assertEqual(view[1], memory)
+        self.assertEqual(thoughts(view), ["t5", "t6"])
+        self.assertEqual(orig, conversation(6))
+
+    def test_after_it_the_prompt_only_grows(self):
+        s, orig = self.make(), conversation(6)
+        self.compacted(s, orig)
+        before = s.view(orig)
+        for later in (7, 8, 12):
+            view = s.view(conversation(later))
+            self.assertEqual(view[:len(before)], before)
+            before = view
+
+    def test_strip_point(self):
+        orig = conversation(6)
+        self.assertEqual(thoughts(sc.strip_thoughts(orig, 0, sc.strip_point(orig, 1))), ["t6"])
+        self.assertEqual(sc.strip_point(orig, 0), 0)
+        self.assertEqual(sc.strip_point(conversation(2), 2), 0)
+
+    def test_the_request_decides_how_many(self):
+        s = self.make()
+        for header, want in (("1", 1), ("4", 4), ("0", 0), ("nonsense", 2), (None, 2)):
             headers = {"X-Strata-Seamless": "1"}
             if header is not None:
                 headers["X-Strata-Keep-Thoughts"] = header
             s.wanted(headers, {})
-            self.assertEqual(thoughts(s.view(conversation(6))), want, header)
+            self.assertEqual(s._keep(), want, header)
 
-    def test_background_read_follows_the_request(self):
-        s = self.make()
-        for keep, last in ((1, "r5"), (4, "r2"), (0, "r6")):
-            self.rendered.clear()
-            s._stable_ids(types.SimpleNamespace(tools=None, kw={}, keep=keep), conversation(6))
-            self.assertEqual(self.rendered[0][-2]["content"], last, keep)
-
-    def test_across_user_messages(self):
-        orig = conversation(3) + [{"role": "user", "content": "next cycle"}]
-        self.assertEqual(thoughts(self.make().view(orig)), ["t2", "t3"])
-
-    def test_on_top_of_a_compaction(self):
+    def test_old_records_still_apply(self):
         s, orig = self.make(), conversation(6)
-        memory = {"role": "user", "content": sc.MEMORY_INTRO + "m"}
-        s.records = [{"key": sc.prefix_hashes(orig)[3], "k": 4, "replacement": [orig[0], memory], "created": 0}]
-        view = s.view(orig)
-        self.assertEqual(view[1], memory)
-        self.assertEqual(thoughts(view), ["t5", "t6"])
+        self.compacted(s, orig)
+        del s.records[0]["strip_to"]
+        self.assertEqual(thoughts(s.view(orig)), ["t2", "t3", "t4", "t5", "t6"])
 
-    def test_trimming_alone_is_not_reported_as_a_compaction(self):
-        s, orig = self.make(), conversation(6)
-        self.assertEqual(s.header(orig, s.view(orig), 100), "on")
-
-    def test_background_read_stops_before_the_oldest_kept_thought(self):
-        s = self.make()
-        s._stable_ids(types.SimpleNamespace(tools=None, kw={}), conversation(6))
-        read = self.rendered[0][:-1]
-        self.assertEqual(thoughts(read), [])
-        self.assertEqual(read[-1]["content"], "r4")
-        for later in (6, 7, 9):  # still the start of what later requests send
-            self.assertEqual(s.view(conversation(later))[:len(read)], read)
+    def test_the_hash_ignores_thinking(self):
+        orig = conversation(6)
+        self.assertEqual(sc.prefix_hashes(orig), sc.prefix_hashes(sc.strip_thoughts(orig, 0, 99)))
 
 
 if __name__ == "__main__":

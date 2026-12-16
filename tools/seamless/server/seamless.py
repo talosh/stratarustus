@@ -15,10 +15,10 @@ not the thinking, which clients drop over time) is sent to the model in its comp
 prepared session, so the switch costs no prompt reading. The usage it reports is the compacted prompt's, so a client
 that compacts on its own (chatus at compact_at_tokens) sees the smaller context.
 
-Only the thinking of the most recent replies goes to the model: as many as the request's `X-Strata-Keep-Thoughts` header
-says, else STRATA_SEAMLESS_KEEP_THOUGHTS (default 2); 0: all of it. This holds, also
-inside a long tool loop. The working memory is made without any thinking, and the background read stops before the oldest
-kept thought: that thought goes a step later, and a session read past it could not be adopted.
+A compaction also leaves out old thinking: of the replies it keeps verbatim, only the newest thoughts stay (as many as the
+request's `X-Strata-Keep-Thoughts` header says, else STRATA_SEAMLESS_KEEP_THOUGHTS, default 2; 0: all of them). Nothing is
+left out between compactions: that would change the middle of the prompt, and the model would read again from there. What
+is left out is fixed when the background read starts and stored with the record, so the prepared session still matches.
 
 Failure never loses anything: a failed or stale job is dropped and the conversation goes on uncompacted; the client
 still holds every original message. Records persist across restarts (STRATA_SEAMLESS_DIR/records.json).
@@ -72,14 +72,18 @@ def _thoughts(messages: list) -> list[int]:
     return [i for i, m in enumerate(messages) if m.get("role") == "assistant" and (m.get("reasoning_content") or m.get("reasoning"))]
 
 
-def trim_thoughts(messages: list, keep: int) -> list:
-    """`messages` with the thinking of only the `keep` most recent replies; the list itself when there is nothing to drop."""
+def strip_point(messages: list, keep: int) -> int:
+    """Index of the oldest message whose thinking stays, for `keep` thoughts (0: everything stays)."""
     at = _thoughts(messages)
-    if keep <= 0 or len(at) <= keep:
-        return messages
+    return at[-keep] if 0 < keep < len(at) else 0
+
+
+def strip_thoughts(messages: list, lo: int, hi: int) -> list:
+    """`messages` without the thinking of messages[lo:hi]; the list itself is not changed."""
     out = list(messages)
-    for i in at[:-keep]:
-        out[i] = {k: v for k, v in out[i].items() if k not in ("reasoning_content", "reasoning")}
+    for i in range(lo, min(hi, len(out))):
+        if out[i].get("role") == "assistant":
+            out[i] = {k: v for k, v in out[i].items() if k not in ("reasoning_content", "reasoning")}
     return out
 
 
@@ -166,10 +170,6 @@ class Seamless:
         return self.keep_thoughts if k is None else k
 
     def view(self, messages: list) -> list:
-        """What the model is sent for `messages`: compacted where a record fits, older thoughts left out."""
-        return trim_thoughts(self._compacted(messages), self._keep())
-
-    def _compacted(self, messages: list) -> list:
         """The compacted form of `messages` (the newest record whose original prefix they start with), else as they are."""
         with self.lock:
             if not self.records:
@@ -184,7 +184,8 @@ class Seamless:
                 return messages
             best["used"] = time.time()
             self.stats["rewritten"] += 1
-            return [dict(m) for m in best["replacement"]] + messages[best["k"]:]
+            kept = strip_thoughts(messages, best["k"], best.get("strip_to", 0))[best["k"]:]
+            return [dict(m) for m in best["replacement"]] + kept
 
     def observe(self, orig: list, view: list, tools, kw, n_tokens: int):
         """After a request was prepared: plan a compaction when the view is long enough."""
@@ -274,10 +275,6 @@ class Seamless:
 
     def _stable_ids(self, j: Job, msgs: list) -> list[int]:
         """The tokens every later request of this view starts with: two probe turns rendered after it, cut where they differ."""
-        keep = getattr(j, "keep", self.keep_thoughts)
-        if keep > 0:
-            msgs = trim_thoughts(msgs, keep)
-            msgs = msgs[:next(iter(_thoughts(msgs)), len(msgs))]
         a = self.svc.encode_prompt(msgs + [{"role": "user", "content": "a"}], j.tools, j.kw, store=False)
         b = self.svc.encode_prompt(msgs + [{"role": "user", "content": "b"}], j.tools, j.kw, store=False)
         n = 0
@@ -361,7 +358,8 @@ class Seamless:
             j.repl = self._replacement(j)
             with self.lock:
                 latest = j.latest
-            ids = self._stable_ids(j, j.repl + latest[j.b_orig:])
+            j.strip_to = strip_point(latest, getattr(j, "keep", self.keep_thoughts))
+            ids = self._stable_ids(j, j.repl + strip_thoughts(latest, j.b_orig, j.strip_to)[j.b_orig:])
             j.shadow_n, j.done, j.tokens = len(ids), None, []
             j.jid = f"sc{self.n}p0"
             j.state, j.t_state = "REBUILDING", time.monotonic()
@@ -373,7 +371,7 @@ class Seamless:
             with self.lock:
                 latest = j.latest
             if ok and j.catchups < 2 and len(latest) > len(j.src):
-                ids = self._stable_ids(j, j.repl + latest[j.b_orig:])
+                ids = self._stable_ids(j, j.repl + strip_thoughts(latest, j.b_orig, j.strip_to)[j.b_orig:])
                 if len(ids) - j.shadow_n > 1024:            # CATCHING_UP: messages arrived meanwhile; extend the session
                     j.catchups += 1
                     j.src = latest
@@ -386,7 +384,7 @@ class Seamless:
 
     def _commit(self, j: Job, shadow_ok: bool, partial: bool = False):
         key = prefix_hashes(j.src[:j.b_orig])[-1]
-        rec = {"key": key, "k": j.b_orig, "replacement": j.repl, "created": time.time(), "n": self.n,
+        rec = {"key": key, "k": j.b_orig, "strip_to": getattr(j, "strip_to", 0), "replacement": j.repl, "created": time.time(), "n": self.n,
                "memory_tokens": len(self.svc.tok.encode(j.memory)), "shadow_tokens": j.shadow_n}
         with self.lock:
             self.records = [r for r in self.records if not (r["key"] == key and r["k"] == j.b_orig)] + [rec]

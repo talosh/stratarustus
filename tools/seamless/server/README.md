@@ -10,6 +10,6 @@ Files for `terminal/serve/` of the Strata server that production runs (not part 
 Opt-in per request: header `X-Strata-Seamless: 1` (chatus on the ikuri branch sends it when `/health` reports
 `"seamless": "opt-in"`). Settings: `STRATA_SEAMLESS` (off | opt-in | all), `STRATA_SEAMLESS_START` (40960),
 `_URGENT` (75 % of the context), `_RETAIN` (16384), `_MEMORY` (4096), `_MIN_GAP_S` (90), `_MAX_S` (900),
-`_IDLE_WAIT_S` (20), `_KEEP_THOUGHTS` (2: only the thinking of the two most recent replies is sent, 0 keeps all; a request's
+`_IDLE_WAIT_S` (20), `_KEEP_THOUGHTS` (2: a compaction keeps the thinking of the two most recent replies, 0 keeps all; a request's
 `X-Strata-Keep-Thoughts: N` takes precedence, chatus sends its `[context] keep_thoughts`), `_DIR` (records and journal). Status: `GET /v1/seamless`. How it works: docs/SEAMLESS_COMPACTION.md §6.5.
 Live test: `bench/serve/seamless_live.py`.
