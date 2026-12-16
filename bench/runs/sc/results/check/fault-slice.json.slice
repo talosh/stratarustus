@@ -3,16 +3,18 @@
  "env": {
   "WM_BG_TRACE": "1",
   "WM_GRAPH": "1",
+  "WM_BG_MTP": "1",
   "WM_CUDA_ARCH": "sm_61",
+  "WM_BG_MIN_FREE_MB": "492",
   "WM_Q8_PLANES": "1"
  },
  "fault": "slice",
  "info": "READY 98304 stop",
  "fault_test": {
-  "job": "JERR f1 memory: 1359 MiB free on a card, a background session needs 1536 MiB (WM_BG_MIN_FREE_MB)",
+  "job": "JERR f1 fault injection: slice",
   "same_ids": true,
   "resume": 0,
-  "stat": "JS mode=RECOVERY fg=4247 pool=- jobs=0 share=0.25 chunk=128 free=1287,1279 slices=0 adopted=0 failed=1"
+  "stat": "JS mode=RECOVERY fg=4247 pool=- jobs=0 share=0.25 chunk=128 free=1287,1279 slices=1 adopted=0 failed=1"
  },
- "stat_end": "JS mode=RECOVERY fg=4247 pool=- jobs=0 share=0.25 chunk=128 free=1287,1279 slices=0 adopted=0 failed=1"
+ "stat_end": "JS mode=RECOVERY fg=4247 pool=- jobs=0 share=0.25 chunk=128 free=1287,1279 slices=1 adopted=0 failed=1"
 }

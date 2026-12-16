@@ -1,0 +1,55 @@
+[    30.0s]    waiting for READY (loading the model): 30 s without output, engine running; last line: -
+[    33.7s] <  INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model=qwen4-35b-a3b layers=40 vocab=248320 chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 t
+[    33.7s] <  READY 98304 stop
+[    33.7s] ===== check parity/memory
+[    33.7s] > JSTAT
+[    33.7s] <  JS mode=FULL_SPEED fg=0 pool=- jobs=0 share=0.25 chunk=128 free=1465,1459 slices=0 adopted=0 failed=0
+[    33.7s] > GEN 64 <4200 ids>
+[    35.5s] <  PP 2048 4200 1798 1138.8
+[    37.3s] <  PP 4096 4200 3577 1145.2
+[    37.6s] <  PP 4199 4200 3876 1083.4
+[    38.4s] <  STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=86.63 prefill_tps=1067.3
+[    38.4s] <  DONE 64 4200 3935.2 727.2 length 31 46 0 0 0
+[    38.4s] > GEN 8 <1500 ids>
+[    40.1s] <  PP 1499 1500 1671 897.2
+[    40.2s] <  STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=66.02 prefill_tps=884.2
+[    40.2s] <  DONE 8 1500 1696.4 106.0 length 4 5 0 0 0
+[    40.2s] > GEN 0 prefill=1 <4000 ids>
+[    42.2s] <  PP 2048 4000 1967 1041.2
+[    43.9s] <  PP 3999 4000 3649 1095.9
+[    43.9s] <  DONE 0 4000 3649.2 0.0 length 0 0 0 0 0
+[    43.9s] > GEN 64 <4200 ids>
+[    43.9s] <  RESUME 3999
+[    44.1s] <  PP 4199 4200 281 710.7
+[    44.5s] <  ... 100 tokens so far
+[    44.9s] <  STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=90.12 prefill_tps=653.3
+[    44.9s] <  DONE 64 4200 307.7 699.1 length 31 45 3999 0 0
+[    44.9s] > GEN 8 <1500 ids>
+[    46.6s] <  PP 1499 1500 1691 886.6
+[    46.7s] <  STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=65.52 prefill_tps=873.7
+[    46.7s] <  DONE 8 1500 1716.8 106.8 length 4 5 0 0 0
+[    46.7s] > JOB p1 prefill <4000 ids>
+[    46.7s] <  JACK p1 1 0 4000
+[    47.5s] <  JP p1 512 4000 720
+[    48.0s] <  JP p1 1024 4000 1217
+[    48.5s] <  JP p1 1536 4000 1723
+[    49.0s] <  JP p1 2048 4000 2245
+[    49.5s] <  JP p1 2560 4000 2785
+[    50.1s] <  JP p1 3072 4000 3329
+[    50.6s] <  JP p1 3584 4000 3867
+[    51.1s] <  JP p1 3999 4000 4341
+[    51.1s] <  JDONE p1 0 3999 4342 length
+[    51.1s] > JSTAT
+[    51.1s] <  JS mode=FULL_SPEED fg=1507 pool=1:3999 jobs=0 share=0.25 chunk=128 free=1083,1051 slices=8 adopted=0 failed=0
+[    51.1s] > GEN 64 <4200 ids>
+[    51.2s] <  RESUME 3999
+[    51.5s] <  PP 4199 4200 427 468.7
+[    52.2s] <  ... 200 tokens so far
+[    52.2s] <  STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=93.49 prefill_tps=443.4
+[    52.2s] <  DONE 64 4200 453.3 673.8 length 33 46 3999 0 0
+[    52.2s] > JSTAT
+[    52.2s] <  JS mode=FULL_SPEED fg=4263 pool=- jobs=0 share=0.25 chunk=128 free=1319,1317 slices=8 adopted=1 failed=0
+[    52.2s] > JSTAT
+[    52.2s] <  JS mode=FULL_SPEED fg=4263 pool=- jobs=0 share=0.25 chunk=128 free=1319,1317 slices=8 adopted=1 failed=0
+[    52.2s] > QUIT
+[    53.9s] <  (the engine closed its output; exit code None)

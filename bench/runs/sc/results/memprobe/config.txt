@@ -1,0 +1,7 @@
+2026-12-16 04:54:18 UTC
+SC_ENV: (none)
+commit: 177cf01d16ebcd20656c43c3cd57be04e7f9c122
+engine: 783550cd708bbca3  reference: 0b8ceba
+index, name, clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], temperature.gpu, memory.free [MiB], pcie.link.gen.current, pcie.link.width.current
+0, Quadro P5000, 139 MHz, 405 MHz, 180.00 W, 33, 16264 MiB, 1, 16
+1, Quadro P5000, 139 MHz, 405 MHz, 180.00 W, 39, 16264 MiB, 1, 16

@@ -3,7 +3,9 @@
  "env": {
   "WM_BG_TRACE": "1",
   "WM_GRAPH": "1",
+  "WM_BG_MTP": "1",
   "WM_CUDA_ARCH": "sm_61",
+  "WM_BG_MIN_FREE_MB": "492",
   "WM_Q8_PLANES": "1"
  },
  "fault": "create",
