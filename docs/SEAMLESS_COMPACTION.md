@@ -248,7 +248,7 @@ module (`seamless.py`, copied to `terminal/serve/`), its memory prompt and the s
   switches: the engine adopts the prepared session (log: `-> adopt`).
 - **Failure**: any failed, stale (engine restart) or slow (`..._MAX_S`, 900 s) job is dropped; the conversation goes
   on uncompacted, and the client still holds every original. A memory without its sections is refused.
-- **Long tasks** (branch `seamless-agent`, not yet in production, not yet run on a GPU):
+- **Long tasks** (in production on the 2x RTX 6000 box since 2026-12-16; not yet run on the P5000s):
   - a cut no longer needs a user message: without one in the recent part it falls before the assistant message
     whose tool calls it would split, and the user's last message stays verbatim after the memory;
   - a job whose conversation the client rewrote is cancelled (`JSTOP`); one silent for 300 s yields the slot;
@@ -256,6 +256,11 @@ module (`seamless.py`, copied to `terminal/serve/`), its memory prompt and the s
   - from 85 % of the context, or when the prompt does not fit, the request waits for the memory (300 s at most,
     SSE comments meanwhile; `/health` says `"seamless_wait": true`, and chatus 0.5.61 then leaves compacting to the server).
   Tests without a GPU: `tools/seamless/server/test_jobs.py`; soak: `seamless_soak.py --task`.
+  Soak on the RTX 6000 box, 144k context, 2 h (`seamless_soak.py --task --hours 2`, run seamless-task-soak-20261216):
+  1122 of 1122 requests answered; after compactions the output path from the prompt 51/51 and a fact from a summarised
+  tool result 51/51; largest prompt 106.6k; other clients 77/77; engine RSS flat at 49.5 GB. A single 126k request
+  waited 71 s for its memory and was answered. Not handled: a history already too long for the summary prompt itself
+  (seen with a 179k request; it is refused as before).
 - **Usage**: the server reports the compacted prompt's size, so chatus (which compacts at `compact_at_tokens`, 65536
   in ikuri's config, from the reported usage) does not compact on its own while this keeps up.
 - `GET /v1/seamless`: mode, settings, counters, the running job's state. Journal: `home/seamless/journal.jsonl`.
