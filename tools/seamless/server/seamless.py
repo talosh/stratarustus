@@ -15,10 +15,13 @@ not the thinking, which clients drop over time) is sent to the model in its comp
 prepared session, so the switch costs no prompt reading. The usage it reports is the compacted prompt's, so a client
 that compacts on its own (chatus at compact_at_tokens) sees the smaller context.
 
-A compaction also leaves out old thinking: of the replies it keeps verbatim, only the newest thoughts stay (as many as the
-request's `X-Strata-Keep-Thoughts` header says, else STRATA_SEAMLESS_KEEP_THOUGHTS, default 2; 0: all of them). Nothing is
-left out between compactions: that would change the middle of the prompt, and the model would read again from there. What
-is left out is fixed when the background read starts and stored with the record, so the prepared session still matches.
+Old thinking is left out: only the newest thoughts stay (as many as the request's `X-Strata-Keep-Thoughts` header says, else
+STRATA_SEAMLESS_KEEP_THOUGHTS, default 2; 0: all of them). Leaving one out changes the middle of the prompt, so when this
+happens matters:
+- STRATA_SEAMLESS_PREWARM=1: on every request. As soon as a reply has finished, the engine rewinds to a checkpoint and reads
+  what the next prompt will start with, while the client runs its tool or the user speaks. The next request resumes.
+- without it: only at a compaction (fixed when the background read starts and stored with the record, so the prepared
+  session still matches).
 
 Failure never loses anything: a failed or stale job is dropped and the conversation goes on uncompacted; the client
 still holds every original message. Records persist across restarts (STRATA_SEAMLESS_DIR/records.json).
@@ -29,6 +32,7 @@ import hashlib
 import json
 import os
 import queue
+import sys
 import threading
 import time
 from pathlib import Path
@@ -87,6 +91,25 @@ def strip_thoughts(messages: list, lo: int, hi: int) -> list:
     return out
 
 
+def trim_thoughts(messages: list, keep: int) -> list:
+    """`messages` with the thinking of its `keep` newest thinking replies only (0: as they are)."""
+    at = strip_point(messages, keep)
+    return strip_thoughts(messages, 0, at) if at else messages
+
+
+def reply_message(events: list) -> dict:
+    """The assistant message a client sends back for a reply's events (OpenAI form)."""
+    text = lambda kind: "".join(e.text or "" for e in events if e.kind == kind)
+    m = {"role": "assistant", "content": text("content")}
+    if text("reasoning"):
+        m["reasoning_content"] = text("reasoning")
+    calls = [e.call for e in events if e.kind == "tool_call"]
+    if calls:
+        m["tool_calls"] = [{"id": c.id, "type": "function",
+                            "function": {"name": c.name, "arguments": json.dumps(c.arguments, ensure_ascii=False)}} for c in calls]
+    return m
+
+
 def _text(m: dict) -> str:
     c = m.get("content")
     if isinstance(c, list):
@@ -133,6 +156,8 @@ class Seamless:
         self.max_s = _env_int("STRATA_SEAMLESS_MAX_S", 900)         # a job older than this is dropped
         self.keep_thoughts = _env_int("STRATA_SEAMLESS_KEEP_THOUGHTS", 2)  # replies whose thinking is kept; 0: all
         self.local = threading.local()                              # the request's own keep_thoughts, per handler thread
+        self.prewarm = os.environ.get("STRATA_SEAMLESS_PREWARM", "0").strip().lower() in ("1", "true", "on", "yes")
+        self.seq = 0                                                # requests seen: a prewarm is for the gap after one
         self.idle_wait = _env_int("STRATA_SEAMLESS_IDLE_WAIT_S", 20)  # start without an idle engine after this
         self.dir = Path(os.environ.get("STRATA_SEAMLESS_DIR") or (Path(__file__).resolve().parents[2] / "home" / "seamless"))
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -149,6 +174,9 @@ class Seamless:
         self.last_end = 0.0
         self.n = 0
         self.stats = {"compactions": 0, "failed": 0, "rewritten": 0}
+        if self.prewarm and self.mode != "off":
+            inner = svc.run
+            svc.run = lambda *a, **kw: self._followed(inner(*a, **kw))
         if self.mode != "off":
             threading.Thread(target=self._worker, daemon=True, name="seamless").start()
         log(f"mode {self.mode}: start at {self.start} tokens, keep {self.retain} verbatim, memory {self.mem_tokens}, "
@@ -170,6 +198,67 @@ class Seamless:
         return self.keep_thoughts if k is None else k
 
     def view(self, messages: list) -> list:
+        """What the model is sent for `messages`."""
+        with self.lock:
+            self.seq += 1
+        return self._view(messages, self._keep())
+
+    def _view(self, messages: list, keep: int) -> list:
+        out = self._compacted(messages)
+        return trim_thoughts(out, keep) if self.prewarm else out
+
+    # ------------------------------------------------------------------ the gap between two requests
+    def _followed(self, events):
+        """A reply's events, passed on as they are; when the reply is complete, the next prompt is read ahead."""
+        ctx, self.local.ctx = getattr(self.local, "ctx", None), None
+        if ctx is None:
+            yield from events
+            return
+        got, finish = [], None
+        for kind, x in events:
+            if kind == "event":
+                got.append(x)
+            elif kind == "done":
+                finish = x.get("finish")
+            yield kind, x
+        if finish == "stop":
+            threading.Thread(target=self._read_ahead, args=(ctx, got), daemon=True, name="seamless-prewarm").start()
+
+    def _next_ids(self, ctx: dict, reply: dict) -> list[int]:
+        """The tokens the next request's prompt starts with: two probe messages rendered after the reply, cut where they differ."""
+        convert = getattr(sys.modules[type(self.svc).__module__], "openai_to_messages")
+        msgs = ctx["orig"] + convert({"messages": [{"role": "user", "content": "-"}, reply]})[0][-1:]
+        calls = reply.get("tool_calls")
+        def probe(t):
+            nxt = {"role": "tool", "tool_call_id": calls[0]["id"], "content": t} if calls else {"role": "user", "content": t}
+            return self.svc.encode_prompt(self._view(msgs + [nxt], ctx["keep"]), ctx["tools"], ctx["kw"], store=False)
+        a, b = probe("a"), probe("b")
+        n = 0
+        for x, y in zip(a, b):
+            if x != y:
+                break
+            n += 1
+        return a[:max(0, n - 2)]
+
+    def _read_ahead(self, ctx: dict, events: list):
+        svc = self.svc
+        try:
+            ids = self._next_ids(ctx, reply_message(events))
+            if len(ids) < 2:
+                return
+            with svc.fifo:
+                if self.seq != ctx["seq"]:
+                    return                                # the next request is here already: it reads for itself
+                t0 = time.monotonic()
+                svc.last_request_at = time.time()
+                for _ in svc.engine.generate(ids, 0, {}, threading.Event(), prefill_only=True):
+                    pass
+                reused = svc.engine.reused or 0
+            log(f"read ahead: {len(ids)} tokens, {max(0, len(ids) - 1 - reused)} read, {time.monotonic() - t0:.2f} s")
+        except Exception as e:                            # only a head start is lost
+            log(f"read ahead failed: {type(e).__name__}: {e}")
+
+    def _compacted(self, messages: list) -> list:
         """The compacted form of `messages` (the newest record whose original prefix they start with), else as they are."""
         with self.lock:
             if not self.records:
@@ -189,6 +278,8 @@ class Seamless:
 
     def observe(self, orig: list, view: list, tools, kw, n_tokens: int):
         """After a request was prepared: plan a compaction when the view is long enough."""
+        if self.prewarm:
+            self.local.ctx = {"orig": list(orig), "tools": tools, "kw": dict(kw or {}), "keep": self._keep(), "seq": self.seq}
         with self.lock:
             j = self.job
             if j is not None:
@@ -284,6 +375,10 @@ class Seamless:
             n += 1
         return a[:max(0, n - 2)]
 
+    def _shadow(self, j: Job, latest: list) -> list:
+        out = j.repl + strip_thoughts(latest, j.b_orig, j.strip_to)[j.b_orig:]
+        return trim_thoughts(out, getattr(j, "keep", self.keep_thoughts)) if self.prewarm else out
+
     def _fail(self, j: Job, why: str):
         if j.jid and j.state in ("COMPACTING", "REBUILDING"):
             try:
@@ -359,7 +454,7 @@ class Seamless:
             with self.lock:
                 latest = j.latest
             j.strip_to = strip_point(latest, getattr(j, "keep", self.keep_thoughts))
-            ids = self._stable_ids(j, j.repl + strip_thoughts(latest, j.b_orig, j.strip_to)[j.b_orig:])
+            ids = self._stable_ids(j, self._shadow(j, latest))
             j.shadow_n, j.done, j.tokens = len(ids), None, []
             j.jid = f"sc{self.n}p0"
             j.state, j.t_state = "REBUILDING", time.monotonic()
@@ -371,7 +466,7 @@ class Seamless:
             with self.lock:
                 latest = j.latest
             if ok and j.catchups < 2 and len(latest) > len(j.src):
-                ids = self._stable_ids(j, j.repl + strip_thoughts(latest, j.b_orig, j.strip_to)[j.b_orig:])
+                ids = self._stable_ids(j, self._shadow(j, latest))
                 if len(ids) - j.shadow_n > 1024:            # CATCHING_UP: messages arrived meanwhile; extend the session
                     j.catchups += 1
                     j.src = latest
