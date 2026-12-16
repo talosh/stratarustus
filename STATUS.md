@@ -1,4 +1,11 @@
-# STATUS — 2026-12-14 (q6-rc2 install with the p5k-s2 binary in production)
+# STATUS — 2026-12-16 (seamless keep-thoughts + ChatUS 0.5.58 deployed)
+
+## In production
+
+- **2026-12-16 (owner-directed):** pulled `stratarustus` `seamless` to `ea76a03404a5` and `stratachatus` `main` to `6afe233618bc`. Built ChatUS with `cargo build --release --locked`, installed `/usr/local/bin/chatus` 0.5.58 (SHA-256 `85ff7416172746854dea430da0d0b6fc62039e6ac72ab96fab97ae5977c77eeb`). Installed `tools/seamless/server/seamless.py` to `$PROD_RC2/terminal/serve/seamless.py` (SHA-256 `952d0d1d4caac4e32fd9147551d93f21260c4b33cac1648a6e5293a878d69094`); prior module saved as `seamless.py.bak-20261216-before-keep-thoughts`. Existing server patch and memory prompt already matched; no server source patch was needed. After the pending background compaction completed, restarted `rc2-96k` (healthy in ~38 s). `/health` reports loaded and seamless opt-in; `/v1/seamless` reports 10 persisted records, no active job. Authenticated chat smoke with `X-Strata-Seamless: 1` and `X-Strata-Keep-Thoughts: 1` returned HTTP 200, `X-Strata-Seamless: on`, and `OK`. Current chatus process was absent, so the installed binary will be used on its next launch. Rollback: restore the module backup and restart `rc2-96k`; restore the prior ChatUS executable from the host's own backup if needed (none was created by this update).
+- **Engine:** the installed engine binary was unchanged; this update was ChatUS plus the Python seamless module. GPU state before restart was production-only on both P5000s; after restart `rc2-96k` remains active.
+
+## Previous state (historical)
 
 ## In production
 
