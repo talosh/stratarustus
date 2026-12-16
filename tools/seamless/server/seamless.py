@@ -164,7 +164,7 @@ class Seamless:
                         log(f"#{self.n} urgent at {n_tokens} tokens: switching now with what the background has read")
                         self._commit(j, False, partial=True)
                 return
-            if n_tokens < self.start or (time.monotonic() - self.last_end < self.min_gap and n_tokens < self.urgent):
+            if n_tokens < self.start or (time.monotonic() - self.last_end < self.min_gap and n_tokens < min(self.urgent, self.start + self.retain)):
                 return
             prot = 0
             while prot < len(view) and view[prot].get("role") in ("system", "developer"):
