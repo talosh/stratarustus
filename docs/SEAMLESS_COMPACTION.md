@@ -248,6 +248,14 @@ module (`seamless.py`, copied to `terminal/serve/`), its memory prompt and the s
   switches: the engine adopts the prepared session (log: `-> adopt`).
 - **Failure**: any failed, stale (engine restart) or slow (`..._MAX_S`, 900 s) job is dropped; the conversation goes
   on uncompacted, and the client still holds every original. A memory without its sections is refused.
+- **Long tasks** (branch `seamless-agent`, not yet in production, not yet run on a GPU):
+  - a cut no longer needs a user message: without one in the recent part it falls before the assistant message
+    whose tool calls it would split, and the user's last message stays verbatim after the memory;
+  - a job whose conversation the client rewrote is cancelled (`JSTOP`); one silent for 300 s yields the slot;
+  - the background share follows the fill (`JSHARE` 0.5 from 60 % of the context, 0.75 from 75 %);
+  - from 85 % of the context, or when the prompt does not fit, the request waits for the memory (300 s at most,
+    SSE comments meanwhile; `/health` says `"seamless_wait": true`, and chatus 0.5.61 then leaves compacting to the server).
+  Tests without a GPU: `tools/seamless/server/test_jobs.py`; soak: `seamless_soak.py --task`.
 - **Usage**: the server reports the compacted prompt's size, so chatus (which compacts at `compact_at_tokens`, 65536
   in ikuri's config, from the reported usage) does not compact on its own while this keeps up.
 - `GET /v1/seamless`: mode, settings, counters, the running job's state. Journal: `home/seamless/journal.jsonl`.

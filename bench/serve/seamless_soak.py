@@ -11,6 +11,10 @@ compacts again and again, beside other clients' traffic, with recall checks and 
 - other: every ~90 s a request without the header (short chat, a tool call, a cancelled stream).
 - embeddings: a client on the embedding port every ~10 s.
 - sampler: every 30 s per-card memory, engine and server RSS, engine pid, /v1/seamless.
+
+With `--task` the main conversation is one user message and then only tool calls and their results (an agent at work):
+it can be compacted only in the middle of the task. After each compaction, in a side request that is not kept, it is
+asked for a fact that is now only in the memory and for the output path from the user's message.
 """
 import argparse
 import json
@@ -163,6 +167,7 @@ def main():
     ap.add_argument("--pause", type=float, default=4.0)
     ap.add_argument("--other-every-s", type=float, default=90.0)
     ap.add_argument("--seed", type=int, default=11)
+    ap.add_argument("--task", action="store_true", help="one user message, then tool calls only")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -175,6 +180,10 @@ def main():
     stop = threading.Event()
     threading.Thread(target=sampler, args=(a, log, stop), daemon=True).start()
     threading.Thread(target=embedder, args=(a, log, stop), daemon=True).start()
+    if a.task:
+        task_main(a, log, rng, corpus)
+        stop.set()
+        return summarize(out)
 
     msgs = [{"role": "system", "content": "You are a helpful assistant in a very long working session. Answer briefly."}]
     facts = []                    # (message index, question, answer)
@@ -248,6 +257,74 @@ def main():
     summarize(out)
 
 
+def task_main(a, log, rng, corpus):
+    """One prompt, then tool calls only. The calls are written by this script, so every run does the same work; the
+    model answers every request (briefly; the answer is dropped)."""
+    target = f"/srv/reports/audit-{rng.randint(10000, 99999)}.md"
+    tools = [{"type": "function", "function": {"name": "read_notes", "description": "Read one file of the notes",
+              "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
+    msgs = [{"role": "system", "content": "You are an agent working through a long task with tools."},
+            {"role": "user", "content": f"Read all the files under /srv/notes one by one and keep track of every locker code you see. "
+                                        f"When everything is read, the report goes to {target}. Don't stop to ask me anything."}]
+    url, hdrs = a.url + "/v1/chat/completions", {"X-Strata-Seamless": "1"}
+    base = {"tools": tools, "stream": True, "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {"enable_thinking": False}}
+    facts, asked, replaced_seen, turn = [], 0, 0, 0
+    pos = rng.randrange(len(corpus))
+    end = time.monotonic() + a.hours * 3600
+    next_other = time.monotonic() + a.other_every_s
+    print(f"{now()} one task, tool calls only, for {a.hours} h -> {a.out}", flush=True)
+    while time.monotonic() < end:
+        turn += 1
+        if pos + a.chunk_chars > len(corpus):
+            pos = 0
+        body = corpus[pos:pos + a.chunk_chars]
+        pos += a.chunk_chars
+        path = f"/srv/notes/part-{turn:04d}.txt"
+        if turn % 6 == 1:
+            n, code = len(facts) + 1, rng.randint(1000, 9999)
+            body = f"IMPORTANT: the code for locker {n} is {code}.\n\n{body}"
+            facts.append((len(msgs), f"the code for locker {n}", str(code)))
+        cid = f"call_{turn:05d}"
+        msgs += [{"role": "assistant", "content": "", "tool_calls": [{"id": cid, "type": "function",
+                  "function": {"name": "read_notes", "arguments": json.dumps({"path": path})}}]},
+                 {"role": "tool", "tool_call_id": cid, "content": body}]
+        st, text, usage, ttft, wall, hdr = http(url, {"messages": msgs, "max_tokens": 120, "temperature": 0.7, **base},
+                                                headers=hdrs, stream=True)
+        log.put(kind="main", turn=turn, status=st, prompt_tokens=(usage or {}).get("prompt_tokens"), ttft_s=round(ttft or -1, 2),
+                wall_s=round(wall, 2), think=False, messages=len(msgs), seamless_header=hdr, empty=False,
+                **({} if st == 200 else {"error": str(text)[:300]}))
+        if st != 200:
+            print(f"{now()} turn {turn}: status {st}: {str(text)[:200]}", flush=True)
+            del msgs[-2:]
+            time.sleep(5)
+            continue
+        m = re.search(r"replaced=(\d+)", hdr or "")
+        replaced = int(m.group(1)) if m else 0
+        if replaced > replaced_seen:
+            replaced_seen = replaced
+            gone = [f for f in facts if f[0] < replaced]
+            checks = [("task", "the path the report goes to", target)]
+            if gone:
+                f = gone[asked % len(gone)]
+                asked += 1
+                checks.append((facts.index(f) + 1, f[1], f[2]))
+            for fact, what, want in checks:
+                q = msgs + [{"role": "user", "content": f"Pause for a moment, no tool calls. What is {what}? Answer with that only."}]
+                st2, t2, u2, _, _, _ = http(url, {"messages": q, "max_tokens": 60, **base, "temperature": 0.0}, headers=hdrs, stream=True)
+                ok = st2 == 200 and want in (t2 or "")
+                is_task = fact == "task"
+                age = 0 if is_task else len(gone) - fact + 1
+                log.put(kind="task-recall" if is_task else "recall", turn=turn, fact=fact, age=age, ok=ok, answer=str(t2)[:100],
+                        status=st2, replaced=replaced, prompt_tokens=(u2 or {}).get("prompt_tokens"))
+                print(f"{now()} turn {turn}: compacted (replaced {replaced}), prompt {(usage or {}).get('prompt_tokens')}: "
+                      f"{'the task' if is_task else f'locker {fact}'} {'OK' if ok else 'MISS ' + repr(str(t2)[:80])}", flush=True)
+        if time.monotonic() >= next_other:
+            other(a, log, rng)
+            next_other = time.monotonic() + a.other_every_s * rng.uniform(0.7, 1.3)
+        time.sleep(a.pause * rng.uniform(0.5, 1.5))
+
+
 def summarize(out: Path):
     rows = [json.loads(l) for l in open(out / "soak.jsonl")]
     main = [r for r in rows if r["kind"] == "main"]
@@ -257,6 +334,7 @@ def summarize(out: Path):
     switch = [r for r in ok if (r.get("seamless_header") or "").startswith("compacted")]
     rec = [r for r in rows if r["kind"] == "recall"]
     oth = [r for r in rows if r["kind"] == "other"]
+    task = [r for r in rows if r["kind"] == "task-recall"]
     smp = [r for r in rows if r["kind"] == "sample"]
     pids = sorted({r["engine_pid"] for r in smp if r.get("engine_pid")})
     def avg(rs, f):
@@ -268,6 +346,7 @@ def summarize(out: Path):
         "empty_replies": sum(1 for r in ok if r.get("empty")),
         "ttft_p50_s": q(0.5), "ttft_p95_s": q(0.95), "ttft_p99_s": q(0.99), "ttft_max_s": tt[-1] if tt else None,
         "max_prompt_tokens": max((r.get("prompt_tokens") or 0) for r in ok) if ok else None,
+        "task_recall": f"{sum(r['ok'] for r in task)}/{len(task)}",
         "recall": f"{sum(r['ok'] for r in rec)}/{len(rec)}", "recall_by_age": {}, "other": f"{sum(r['ok'] for r in oth)}/{len(oth)}",
         "other_failed": [r for r in oth if not r["ok"]][:5],
         "embed_failures": sum(1 for r in rows if r["kind"] == "embed"),
