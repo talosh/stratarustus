@@ -15,7 +15,8 @@ not the thinking, which clients drop over time) is sent to the model in its comp
 prepared session, so the switch costs no prompt reading. The usage it reports is the compacted prompt's, so a client
 that compacts on its own (chatus at compact_at_tokens) sees the smaller context.
 
-Only the thinking of the STRATA_SEAMLESS_KEEP_THOUGHTS most recent replies (default 2, 0: all) goes to the model, also
+Only the thinking of the most recent replies goes to the model: as many as the request's `X-Strata-Keep-Thoughts` header
+says, else STRATA_SEAMLESS_KEEP_THOUGHTS (default 2); 0: all of it. This holds, also
 inside a long tool loop. The working memory is made without any thinking, and the background read stops before the oldest
 kept thought: that thought goes a step later, and a session read past it could not be adopted.
 
@@ -127,6 +128,7 @@ class Seamless:
                                                                            # as the memory is ready (the rest is read then)
         self.max_s = _env_int("STRATA_SEAMLESS_MAX_S", 900)         # a job older than this is dropped
         self.keep_thoughts = _env_int("STRATA_SEAMLESS_KEEP_THOUGHTS", 2)  # replies whose thinking is kept; 0: all
+        self.local = threading.local()                              # the request's own keep_thoughts, per handler thread
         self.idle_wait = _env_int("STRATA_SEAMLESS_IDLE_WAIT_S", 20)  # start without an idle engine after this
         self.dir = Path(os.environ.get("STRATA_SEAMLESS_DIR") or (Path(__file__).resolve().parents[2] / "home" / "seamless"))
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -150,6 +152,8 @@ class Seamless:
 
     # ------------------------------------------------------------------ request side
     def wanted(self, headers, req) -> bool:
+        k = ((headers.get("X-Strata-Keep-Thoughts") or "") if headers is not None else "").strip()
+        self.local.keep = int(k) if k.isascii() and k.isdigit() and len(k) < 7 else None
         if self.mode == "off":
             return False
         if self.mode == "all":
@@ -157,9 +161,13 @@ class Seamless:
         h = (headers.get("X-Strata-Seamless") or "") if headers is not None else ""
         return h.strip().lower() in ("1", "true", "on", "yes") or (isinstance(req, dict) and req.get("strata_seamless") is True)
 
+    def _keep(self) -> int:
+        k = getattr(self.local, "keep", None)
+        return self.keep_thoughts if k is None else k
+
     def view(self, messages: list) -> list:
         """What the model is sent for `messages`: compacted where a record fits, older thoughts left out."""
-        return trim_thoughts(self._compacted(messages), self.keep_thoughts)
+        return trim_thoughts(self._compacted(messages), self._keep())
 
     def _compacted(self, messages: list) -> list:
         """The compacted form of `messages` (the newest record whose original prefix they start with), else as they are."""
@@ -186,6 +194,7 @@ class Seamless:
                 hs = prefix_hashes(orig[:len(j.src)])
                 if len(orig) >= len(j.src) and hs and hs[-1] == j.key:
                     j.latest = orig                       # the same conversation, grown
+                    j.keep = self._keep()
                     if n_tokens >= self.urgent and j.repl is not None and j.state in ("REBUILDING", "CATCHING_UP"):
                         log(f"#{self.n} urgent at {n_tokens} tokens: switching now with what the background has read")
                         self._commit(j, False, partial=True)
@@ -206,6 +215,7 @@ class Seamless:
             self.n += 1
             self.job = Job(prefix_hashes(orig)[-1], list(orig), n_tokens, prot, b, b_orig, list(view), tools, dict(kw or {}),
                            self.svc.engine.proc)
+            self.job.keep = self._keep()                  # the background read runs in the worker thread
             log(f"#{self.n} planned: prompt {n_tokens} tokens, {len(orig)} messages, summarise view[{first}:{b}] "
                 f"(originals [..{b_orig}]), keep {len(view) - b} messages")
 
@@ -264,8 +274,9 @@ class Seamless:
 
     def _stable_ids(self, j: Job, msgs: list) -> list[int]:
         """The tokens every later request of this view starts with: two probe turns rendered after it, cut where they differ."""
-        if self.keep_thoughts > 0:
-            msgs = trim_thoughts(msgs, self.keep_thoughts)
+        keep = getattr(j, "keep", self.keep_thoughts)
+        if keep > 0:
+            msgs = trim_thoughts(msgs, keep)
             msgs = msgs[:next(iter(_thoughts(msgs)), len(msgs))]
         a = self.svc.encode_prompt(msgs + [{"role": "user", "content": "a"}], j.tools, j.kw, store=False)
         b = self.svc.encode_prompt(msgs + [{"role": "user", "content": "b"}], j.tools, j.kw, store=False)
