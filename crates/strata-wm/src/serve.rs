@@ -65,6 +65,7 @@ struct Req {
     allowed: Vec<u32>,       // allowed=a,b,...: the LP line lists these ids instead of the top K
     mtp_depth: Option<usize>, // Q6F-D: mtp_depth=N (0 = no drafts) for this request (default: the engine's)
     mtp_min: Option<f32>,     // Q6F-D: mtp_min=F chain cut for this request
+    lenient: Option<f32>,     // T043: lenient=F also keep a draft the model rates at least F x its top token (lossy)
     ids: Vec<u32>,
 }
 
@@ -154,6 +155,7 @@ fn parse_gen(line: &str) -> Result<Req, String> {
         allowed: vec![],
         mtp_depth: None,
         mtp_min: None,
+        lenient: None,
         ids: vec![],
     };
     for kv in &w[2..w.len() - 1] {
@@ -190,6 +192,7 @@ fn parse_gen(line: &str) -> Result<Req, String> {
             "logit_bias" => r.bias = parse_bias(v)?,
             "mtp_depth" => r.mtp_depth = Some((f()? as usize).min(7)),
             "mtp_min" => r.mtp_min = Some(f()? as f32),
+            "lenient" => r.lenient = Some(f()? as f32),
             "hold" => return Err("hold: not supported by strata-wm (READY does not offer it)".into()),
             // hints only (the conversation checkpoint, the shared-prefix pin, the speed-projection vector): no effect on
             // what is computed here, so accepted and ignored
@@ -692,6 +695,11 @@ impl Server<'_> {
         let mut next_drafts: Vec<(u32, f32)> = vec![];
         let depth = q.mtp_depth.unwrap_or(self.depth);
         let chain_min = q.mtp_min.unwrap_or(self.chain_min);
+        // T043: lossy acceptance (sampled requests only; 0 = exact); default from WM_SPEC_LENIENT
+        static LN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let ln_env = *LN.get_or_init(|| std::env::var("WM_SPEC_LENIENT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0));
+        let lenient = q.lenient.unwrap_or(ln_env).clamp(0.0, 1.0) as f64;
+        let (mut ln_pos, mut ln_fired, mut ln_tv) = (0usize, 0usize, 0.0f64);
         let use_mtp = self.mtp && depth > 0;
         if finish != "stop" && made < max_new && use_mtp {
             next_drafts = self.en.mtp_drafts(&mut st, &[], 0, cur, depth, chain_min)?;
@@ -771,7 +779,21 @@ impl Server<'_> {
                     let d = if dev_top { pick(&self.en, &mut st, &trows[i], true, i, &s2)? } else { dist(&rows[i], &q, &s2) };
                     if i < drafts.len() {
                         let pd = d.iter().find(|x| x.0 == drafts[i]).map_or(0.0, |x| x.1);
-                        if rng.uniform() < pd {
+                        let mut ok = rng.uniform() < pd;
+                        if lenient > 0.0 {
+                            // T043: kept whatever the draw when the model rates it near its own top token; the emitted
+                            // token's distribution is then the draft alone: total variation 1 - p(draft) against exact
+                            let pmax = d.iter().fold(0.0f64, |m, x| m.max(x.1 as f64));
+                            ln_pos += 1;
+                            if pd as f64 >= lenient * pmax {
+                                ln_tv += 1.0 - pd as f64;
+                                if !ok {
+                                    ln_fired += 1;
+                                }
+                                ok = true;
+                            }
+                        }
+                        if ok {
                             toks.push(drafts[i]);
                             s2.push(drafts[i]);
                             continue;
@@ -820,6 +842,9 @@ impl Server<'_> {
             if made > 1 { (made - 1) as f64 / (dec_ms / 1e3).max(1e-9) } else { 0.0 },
             (n - start) as f64 / (prompt_ms / 1e3).max(1e-9)
         ));
+        if lenient > 0.0 {
+            eprintln!("[spec] lenient {lenient}: {ln_pos} draft positions, {ln_fired} kept only by the rule, distortion {:.4} per token ({made} tokens)", ln_tv / made.max(1) as f64);
+        }
         self.out.line(&format!("DONE {made} {n} {prompt_ms:.1} {dec_ms:.1} {finish} {accepted} {drafted} {start} 0 0"));
         Ok(())
     }

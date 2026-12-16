@@ -549,6 +549,15 @@ impl<'a> TpEngine<'a> {
     /// Q6F-I1: rewind the state to a checkpoint taken from it (same capacity). The tokens fed after the checkpoint are
     /// forgotten; the caller must feed at least one prompt row before decoding (a paged state rebuilds its page pool
     /// at the end of every prompt).
+    /// SC (RTX port): rows per decode window for feeding this state between foreground tokens (None: the state needs
+    /// the chunked prompt pass, i.e. paged KV, or there is no chunked prefill). 4 rows when a card has under 1 GiB free.
+    pub fn short_window(&self, st: &TpState) -> Option<usize> {
+        if Self::kv_paged(st) || !self.chunked_prefill_on() {
+            return None;
+        }
+        let roomy = self.devs.iter().all(|&d| cu::set_device(d).is_ok() && cu::mem_info().0 >= 1 << 30);
+        Some(if roomy { window::WMAX } else { 4 })
+    }
     pub fn restore(&self, st: &mut TpState, ck: &TpCheckpoint) -> R<()> {
         if ck.pos > st.pos || ck.pos > st.ple.n_tokens() {
             return Err(format!("checkpoint at {} is past the state ({} positions)", ck.pos, st.pos));

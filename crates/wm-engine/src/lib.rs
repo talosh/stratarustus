@@ -1037,6 +1037,31 @@ impl<'a> AnyEngine<'a> {
             _ => self.prefill(st, tokens, next).map(|_| tokens.len()),
         }
     }
+    /// SC: see `TpEngine::short_window`
+    pub fn short_window(&self, st: &AnyState) -> Option<usize> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.short_window(s),
+            _ => None,
+        }
+    }
+    /// SC: feed prompt rows through decode's windows of w rows (no chunk setup), drafter rows included when the state
+    /// has them; bit-identical to `prefill` of the same rows is not claimed (different kernels), the state is exact.
+    pub fn feed_rows(&self, st: &mut AnyState, tokens: &[u32], next: u32, w: usize) -> R<()> {
+        match (self, &mut *st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => {
+                let mut off = 0;
+                for c in tokens.chunks(w.clamp(1, 8)) {
+                    en.prefill_window(s, c)?;
+                    off += c.len();
+                    if en.has_mtp() && en.state_has_mtp(s) {
+                        en.mtp_prefill_rows(s, c, tokens.get(off).copied().unwrap_or(next))?;
+                    }
+                }
+                Ok(())
+            }
+            _ => self.prefill(st, tokens, next),
+        }
+    }
     pub fn prefill(&self, st: &mut AnyState, tokens: &[u32], next: u32) -> R<()> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) if en.chunked_prefill_on() => en.prefill_chunks(s, tokens, next),
