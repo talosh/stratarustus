@@ -224,26 +224,34 @@ written beside it (15 to 18 s of generation), so both of its compactions fall ba
 mark. Starting earlier from the growth forecast, or writing the memory of a tool output while it is read, are the
 next things to try.
 
-### 6.5 ikuri integration (designed, paused 2026-12-15)
+### 6.5 Server integration (in production since 2026-12-16)
 
-Server (production `terminal/serve/server.py`, a local patch like `/v1/feed`):
-- `_pump` routes `JACK/JP/JT/JDONE/JERR/JS` lines to a job table before the request queue, so they never enter a
-  reply's token stream; a dead engine fails every open job. `generate` writes its `GEN` line under `wlock` too, so a
-  `JOB` line from another thread cannot interleave with it.
-- `POST /v1/seamless/generate` (messages, tools, max_tokens, reasoning settings as in a chat request): rendered as a
-  chat prompt, run as `JOB gen` beside the conversation; returns the text when done (the caller runs it in a task).
-- `POST /v1/seamless/prepare` (messages, tools): the stable prefix (the view rendered with a probe user turn, cut at
-  that turn's opening; same thinking level as the chat requests) as `JOB prefill`. The next chat request that starts
-  with it adopts the session at `GEN` by exact prefix: no session ids needed.
-- `GET /v1/seamless/status` (`JSTAT`), `POST /v1/seamless/stop` (`JSTOP`).
-- Production must run the `seamless-rtx` binary (the same rc3 engine plus background sessions).
+The compaction runs inside the production server, transparently for the client: `tools/seamless/server/` holds the
+module (`seamless.py`, copied to `terminal/serve/`), its memory prompt and the server patch (`server-seamless.patch`,
+`patch -p1` in `terminal/`, re-apply after a server update like `/v1/feed`).
 
-chatus (ikuri branch): its idle maintenance already writes segment summaries at the soft threshold, activates them,
-and warms the new context, but only while nobody talks (`maybe_idle_compact` waits for `live.talking()` and a free
-turn) and `preempt_maintenance` cancels it at every request. With the endpoints: `run_summary` posts to
-`/v1/seamless/generate`, `warm_cache` posts to `/v1/seamless/prepare`, maintenance is no longer preempted by the
-foreground, and may start while ikuri listens or speaks; activation stays at a turn boundary. Fallback without the
-endpoints: today's behaviour.
+- **Opt-in per request**: header `X-Strata-Seamless: 1` or `"strata_seamless": true`; `STRATA_SEAMLESS=all` for every
+  request, `off` for none. Other clients (the guest's Qwen Code) see no change. chatus on the ikuri branch sends the
+  header on chat and feed requests (`CHATUS_SEAMLESS=0` leaves it out; its own summary requests never carry it).
+- **Session identity without ids**: the client keeps sending its whole conversation. A finished compaction is a record
+  *hash of the original messages [0, k)* -> *protected system messages + a memory message*. A request whose messages
+  start with exactly those originals (hashed: role, content, tool calls, tool ids; not the thinking, which chatus
+  drops from older replies) is sent as the record plus its own messages from k on. Exact, never by similarity; a
+  client that changes old messages (its own compaction) simply misses the record and is served as sent.
+- **When**: after a request whose compacted prompt has `STRATA_SEAMLESS_START` tokens (40960), at most every
+  `..._MIN_GAP_S` (90 s). The job starts when the engine is idle (or after `..._IDLE_WAIT_S`, 20 s): replies are not
+  slowed by the memory job in normal use.
+- **Steps**: `JOB gen` (the memory, thinking off, at most 1.5 x `..._MEMORY` tokens; the five section headings are
+  checked) -> `JOB prefill` of the stable prefix of the compacted view, rendered by the server's own `encode_prompt`
+  with the conversation's settings (so the next request's tokens start with it exactly) -> up to two catch-up
+  prefills when messages arrived meanwhile -> the record is saved (`home/seamless/records.json`) and the next request
+  switches: the engine adopts the prepared session (log: `-> adopt`).
+- **Failure**: any failed, stale (engine restart) or slow (`..._MAX_S`, 900 s) job is dropped; the conversation goes
+  on uncompacted, and the client still holds every original. A memory without its sections is refused.
+- **Usage**: the server reports the compacted prompt's size, so chatus (which compacts at `compact_at_tokens`, 65536
+  in ikuri's config, from the reported usage) does not compact on its own while this keeps up.
+- `GET /v1/seamless`: mode, settings, counters, the running job's state. Journal: `home/seamless/journal.jsonl`.
+- Live test through the API: `bench/serve/seamless_live.py` (results below).
 
 ## 7. Revised plan (M0 to M2 and after)
 
@@ -254,11 +262,9 @@ endpoints: today's behaviour.
 - **M2 sessions**: done as SC-1 (per-state options, adoption, per-card memory checks). Isolation is by construction
   (separate `TpState`), with a sync at every switch because of the shared kernel scratch.
 - **Next**:
-  1. Server integration: route `J*` lines in `terminal/serve/server.py` (or a socket of their own, so the request
-     reader does not change), and an opt-in session id on chat requests so a client's full-history resend maps to
-     the compacted view instead of undoing it.
-  2. ikuri / chatus: chatus already writes incremental summaries; with the server side it can request the memory as a
-     background job and have the next prompt prepared, instead of waiting for both.
+  1. Server integration: done (§6.5). Next there: an archive the model can search (the client holds the originals
+     today), and porting `seamless.py` into the Rust API frontend (`crates/strata-api`, branch production-rust-api).
+  2. ikuri / chatus: done (the opt-in header); chatus's own idle compaction stays as it is.
   3. Pascal run on the P5000 machine (production uses the split-mode prompt path there; check `WM_BG_CHUNK` and
      `WM_BG_GAP_MS` against its slower prompt rate).
   4. Longer stability runs (the brief's 1 to 72 hours); repeated compaction cycles beyond the two measured here.
