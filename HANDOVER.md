@@ -10,7 +10,7 @@ for current checkpoints and see [STATUS.md](STATUS.md) for their validation.
 
 ## Production (q6-rc2 with embeddings, since 2026-12-13)
 
-- Latest update (2026-12-16): production `terminal/serve/` has mid-task seamless code from `stratarustus` `131c40e`; `/health` reports `seamless_wait: true`. ChatUS `main` is `2aeb3ef` / 0.5.61 at `/usr/local/bin/chatus`. The task soak passed task recall 2/2, fact recall 2/2, 64/64 main requests and 8/8 other requests; details are in STATUS.md and `bench/runs/seamless-midtask-20261216/summary.json`. Backups: `serve/{server.py,seamless.py,seamless_memory.md}.bak-before-131c40e` and `/usr/local/bin/chatus.bak-before-2aeb3ef`.
+- Latest update (2026-12-16): production `terminal/serve/` has seamless oversize-history support from `stratarustus` `7a91377`; `/health` reports both `seamless_wait: true` and `seamless_oversize: true`. ChatUS `main` is `5a992c9` / 0.5.62 at `/usr/local/bin/chatus`. Backups: `serve/{server.py,seamless.py,seamless_memory.md}.bak-before-7a91377` and `/usr/local/bin/chatus.bak-before-5a992c9`. `defer_mcp = false` was absent from ChatUS config.
 - Release `q6-rc2` (tag; `main` = rc2-gen) serves :8080, and its embedding service serves :8095 for llama-chat. Everything about it is in docs/Q6_DEPLOYMENT.md.
 - `sudo llama-ctl use rc2-96k | rc2-112k | rc2-128k` (default `rc2-96k`; aliases `rc2`, `96k`, `112k`, `128k`). Units `strata-rc2@<ctx>.service`; install `$PROD_RC2` (bin, terminal, `run-rc2.sh`, `serve/strata-rc2-<ctx>.json`, `serve/embed-models/`, `serve/logs/engine.log`).
 - Change a profile's settings in its `serve/strata-rc2-<ctx>.json` (`args`, `env`), then `sudo llama-ctl restart`. Restarts take about 40–50 s and interrupt production: only with the owner's OK.
