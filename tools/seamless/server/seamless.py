@@ -143,6 +143,14 @@ def _text(m: dict) -> str:
     return s
 
 
+def _cut_middle(text: str, share: float) -> str:
+    """About `share` of `text`: its start and its end."""
+    keep = max(200, int(len(text) * share)) // 2
+    if 2 * keep >= len(text):
+        return text
+    return text[:keep] + f"\n[... {len(text) - 2 * keep} characters left out here: too long to summarise whole ...]\n" + text[-keep:]
+
+
 def clean_summary(text: str) -> str:
     text = text.split("<|im_end|>")[0]
     if "</think>" in text:
@@ -163,6 +171,9 @@ class Job:
         self.seen = time.monotonic()                           # ... and when one last did
         self.now = n_view                                      # prompt tokens of its newest request
         self.shadow_n, self.catchups, self.repl = 0, 0, None
+        # the memory is written in as many passes as it takes for each prompt to fit the context
+        self.recs, self.pos, self.upto, self.prev, self.passes = [], 0, 0, "", 0
+        self.t_pass = self.t0
         self.q: queue.Queue = queue.Queue()
 
 
@@ -390,7 +401,8 @@ class Seamless:
             j = self.job
             if j is None or self.wait_s <= 0 or len(orig) < j.b_orig or prefix_hashes(orig[:j.b_orig])[-1] != j.cut_key:
                 return False
-        t0 = beat = time.monotonic()
+        t0 = beat = since = time.monotonic()
+        passes = j.passes
         log(f"#{self.n} a request is waiting for this job ({j.state})")
         waiting(0)
         while True:
@@ -405,7 +417,9 @@ class Seamless:
                     self._commit(j, False, partial=True)
                     done = True
                     break
-            if cancel.is_set() or now - t0 > self.wait_s:
+            if j.passes != passes:                        # the limit is per pass of a long history
+                passes, since = j.passes, now
+            if cancel.is_set() or now - since > self.wait_s:
                 done = False
                 break
             if now - beat >= 5:
@@ -461,19 +475,61 @@ class Seamless:
     def _engine_idle(self) -> bool:
         return not self.svc.fifo.locked()
 
-    def _summary_ids(self, j: Job) -> list[int]:
+    def _summary_start(self, j: Job):
         v = j.base
-        prev = ""
         lo = j.prot
         if len(v) > j.prot and str(v[j.prot].get("content", "")).startswith(MEMORY_INTRO[:40]):
-            prev = str(v[j.prot]["content"])[len(MEMORY_INTRO):]
+            j.prev = str(v[j.prot]["content"])[len(MEMORY_INTRO):]
             lo = j.prot + 1
-        recs = "\n\n".join(f"[m{lo + i}] {m.get('role')}: {_text(m)}" for i, m in enumerate(v[lo:j.b_view]))
-        prevtxt = f"\nThe previous working memory (update it; keep what still holds):\n<previous>\n{prev}\n</previous>\n" if prev else ""
-        body = self.prompt.replace("{previous}", prevtxt).replace("{history}", recs).replace("{budget}", str(int(self.mem_tokens * 0.6)))
+        j.recs = [f"[m{lo + i}] {m.get('role')}: {_text(m)}" for i, m in enumerate(v[lo:j.b_view])]
+
+    def _summary_prompt(self, j: Job, recs: list) -> list[int]:
+        prev = f"\nThe previous working memory (update it; keep what still holds):\n<previous>\n{j.prev}\n</previous>\n" if j.prev else ""
+        body = (self.prompt.replace("{previous}", prev).replace("{budget}", str(int(self.mem_tokens * 0.6)))
+                .replace("{history}", "\n\n".join(recs)))
         kw = {k: v for k, v in j.kw.items() if k not in ("reasoning_effort",)}
         kw["enable_thinking"] = False
         return self.svc.encode_prompt([{"role": "user", "content": body}], None, kw, store=False)
+
+    def _summary_ids(self, j: Job) -> list[int]:
+        """The prompt of the job's next pass: every record not yet in the memory if they fit the context together, else
+        an even part of them. Sets j.upto to the first record left for a later pass."""
+        limit = self.ctx - int(self.mem_tokens * 1.5) - 512
+        rest = j.recs[j.pos:]
+        ids = self._summary_prompt(j, rest)
+        if len(ids) <= limit:
+            j.upto = len(j.recs)
+            return ids
+        room = limit - len(self._summary_prompt(j, []))
+        if room < 512:
+            raise ValueError(f"no room for a summary prompt in a context of {self.ctx}")
+        sizes = [len(self.svc.tok.encode(r)) + 2 for r in rest]
+        total = sum(sizes)
+        target = min(room, total // -(-total // room) + max(sizes) // 2)
+        take, used = 1, sizes[0]
+        while take < len(rest) and used + sizes[take] <= target:
+            used += sizes[take]
+            take += 1
+        chunk = rest[:take]
+        for _ in range(40):
+            ids = self._summary_prompt(j, chunk)
+            if len(ids) <= limit:
+                j.upto = j.pos + len(chunk)
+                return ids
+            if len(chunk) > 1:
+                chunk = chunk[:len(chunk) - max(1, len(chunk) // 10)]
+            else:                                         # one message larger than a whole pass
+                chunk = [_cut_middle(chunk[0], 0.9 * room / max(room, len(ids)))]
+        raise ValueError("a summary prompt could not be made to fit the context")
+
+    def _summary_send(self, j: Job):
+        ids = self._summary_ids(j)
+        j.jid = f"sc{self.n}s" + (str(j.passes) if j.passes else "")
+        j.done, j.tokens, j.t_pass = None, [], time.monotonic()
+        self._send(f"JOB {j.jid} gen {int(self.mem_tokens * 1.5)} temperature=0.6 top_p=0.95 top_k=20 seed={self.n} "
+                   + ",".join(map(str, ids)))
+        part = "" if j.passes == 0 and j.upto == len(j.recs) else f" (part {j.passes + 1}: messages {j.pos + 1}-{j.upto} of {len(j.recs)})"
+        log(f"#{self.n} COMPACTING: memory from {len(ids)} prompt tokens{part}")
 
     def _replacement(self, j: Job) -> list:
         out = [dict(m) for m in j.base[:j.prot]] + [{"role": "user", "content": MEMORY_INTRO + j.memory}]
@@ -557,7 +613,7 @@ class Seamless:
         if j.proc is not self.svc.engine.proc:
             self.running.clear()
             return self._fail(j, "the engine restarted")
-        if time.monotonic() - j.t0 > self.max_s:
+        if time.monotonic() - j.t_pass > self.max_s:
             return self._fail(j, f"took longer than {self.max_s} s")
         self._drain(j)
         if j.state == "PLANNED":
@@ -568,12 +624,9 @@ class Seamless:
                 return
             if not self._engine_idle() and time.monotonic() - j.t0 < self.idle_wait:
                 return
-            ids = self._summary_ids(j)
-            j.jid = f"sc{self.n}s"
             j.state, j.t_state = "COMPACTING", time.monotonic()
-            self._send(f"JOB {j.jid} gen {int(self.mem_tokens * 1.5)} temperature=0.6 top_p=0.95 top_k=20 seed={self.n} "
-                       + ",".join(map(str, ids)))
-            log(f"#{self.n} COMPACTING: memory from {len(ids)} prompt tokens")
+            self._summary_start(j)
+            self._summary_send(j)
         elif j.state == "COMPACTING" and j.done:
             if not j.done.startswith("JDONE") or j.done.split()[-1] not in ("stop", "length"):
                 return self._fail(j, f"memory job: {j.done}")
@@ -581,6 +634,10 @@ class Seamless:
             heads = sum(1 for h in HEADINGS if h in mem)
             if len(mem) < 40 or heads < 3:
                 return self._fail(j, f"the memory lacks its sections ({heads} of 5, {len(mem)} chars)")
+            j.pos = j.upto
+            if j.pos < len(j.recs):                       # more history than one prompt holds: fold in the next part
+                j.prev, j.passes = mem, j.passes + 1
+                return self._summary_send(j)
             j.memory = mem
             t_mem = time.monotonic() - j.t_state
             j.repl = self._replacement(j)
