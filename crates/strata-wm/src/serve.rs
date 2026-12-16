@@ -21,8 +21,10 @@
 //! for a point-mass draft: draft d is kept with probability p(d), otherwise the token is drawn from p without d.
 //!
 //! Prefix reuse: the state stays between requests. A prompt that extends the tokens fed so far continues from there
-//! (RESUME n). Q6F-I1: each prompt also leaves a checkpoint just after its last <|im_start|> (host copy of the
-//! recurrent and ring state, ~40-80 MiB, the last two kept); a prompt that diverges after a checkpoint (a template
+//! (RESUME n). Q6F-I1: a prompt also leaves checkpoints just after the <|im_start|> of its last replies, the one it asks
+//! for included (host copies of the recurrent and ring state, ~40-80 MiB each, the last `WM_CKPT_KEEP` kept, default 4):
+//! a client that leaves out all but the k newest thoughts edits the reply k+1 back at every step, and resumes there with
+//! k+1 or more kept. A prompt that diverges after a checkpoint (a template
 //! that rewrites the previous assistant turn, e.g. dropping its reasoning) rewinds there and feeds only the rest
 //! (RESUME p). Anything else starts a fresh state. `WM_CKPT=0` disables checkpoints.
 use std::collections::VecDeque;
@@ -44,6 +46,70 @@ const CKPT_MIN: usize = 0;
 /// Q6F-I1: `WM_CKPT=0` disables prompt-end checkpoints.
 fn ckpt_off() -> bool {
     std::env::var("WM_CKPT").as_deref() == Ok("0")
+}
+
+/// How many checkpoints are kept (`WM_CKPT_KEEP`, default 4).
+fn ckpt_keep() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_CKPT_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 32))
+}
+/// Where a request that has `fed` tokens already takes its checkpoints, ascending: just after the <|im_start|> of each of
+/// the prompt's last `keep` turns of the same role as its last one (the reply asked for), at least one row before the end.
+fn ckpt_positions(ids: &[u32], fed: usize, keep: usize) -> Vec<usize> {
+    let n = ids.len();
+    let Some(last) = ids[..n.saturating_sub(1)].iter().rposition(|&t| t == IM_START) else {
+        return vec![];
+    };
+    let role = ids[last + 1];
+    let mut at: Vec<usize> = (0..=last).rev().filter(|&i| ids[i] == IM_START && ids[i + 1] == role).take(keep).map(|i| i + 1).filter(|&p| p > fed + CKPT_MIN && p + 1 < n).collect();
+    at.reverse();
+    at
+}
+
+#[cfg(test)]
+mod ckpt_tests {
+    use super::{ckpt_positions, IM_START as S};
+    const A: u32 = 1; // assistant
+    const U: u32 = 2; // user (tool results)
+    /// system, user, then `replies` x (assistant, tool result), then the header of the reply asked for
+    fn prompt(replies: usize) -> (Vec<u32>, Vec<usize>) {
+        let mut ids = vec![S, 3, 9, S, U, 9];
+        let mut heads = vec![];
+        for _ in 0..replies {
+            heads.push(ids.len() + 1);
+            ids.extend([S, A, 9, 9, S, U, 9]);
+        }
+        heads.push(ids.len() + 1);
+        ids.extend([S, A, 9, 9]);
+        (ids, heads)
+    }
+    #[test]
+    fn the_last_replies_only_oldest_first() {
+        let (ids, heads) = prompt(8);
+        assert_eq!(ckpt_positions(&ids, 0, 4), heads[5..]);
+        assert_eq!(ckpt_positions(&ids, 0, 1), heads[8..]);
+    }
+    #[test]
+    fn nothing_that_is_fed_already() {
+        let (ids, heads) = prompt(8);
+        assert_eq!(ckpt_positions(&ids, heads[6], 4), heads[7..]);
+        assert_eq!(ckpt_positions(&ids, ids.len(), 4), Vec::<usize>::new());
+    }
+    #[test]
+    fn short_prompts() {
+        assert!(ckpt_positions(&[], 0, 4).is_empty());
+        assert!(ckpt_positions(&[9, 9, 9], 0, 4).is_empty());
+        let (ids, heads) = prompt(1);
+        assert_eq!(ckpt_positions(&ids, 0, 4), heads);
+    }
+    /// The case it is for: with k thoughts kept, the reply edited at the next step is k+1 back and must still be held.
+    #[test]
+    fn covers_the_reply_that_loses_its_thought() {
+        for k in 1..=3 {
+            let (ids, heads) = prompt(10);
+            assert!(ckpt_positions(&ids, 0, 4).contains(&heads[10 - k]), "k={k}");
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -489,7 +555,7 @@ struct Server<'a> {
     en: AnyEngine<'a>,
     st: Option<AnyState>,
     resident: Vec<u32>, // tokens fed into `st`
-    /// Q6F-I1: prompt-end checkpoints of `st` (oldest first, at most 2), each valid while `resident` keeps its prefix
+    /// Q6F-I1: checkpoints of `st` (oldest first, at most `ckpt_keep()`), each valid while `resident` keeps its prefix
     ckpts: Vec<wm_engine::TpCheckpoint>,
     max_ctx: usize,
     mtp: bool,
@@ -573,16 +639,15 @@ impl Server<'_> {
         let mut cancelled = false;
         // Q6F-I1: the checkpoint position: just after the prompt's last <|im_start|> (the turn header the next request
         // repeats even when the template rewrites this turn), when it leaves at least one row for a second pass
-        let cpos = if ckpt_off() { None } else { q.ids[..n - 1].iter().rposition(|&t| t == IM_START).map(|i| i + 1).filter(|&p| p > fed + CKPT_MIN && p + 1 < n) };
+        let cpos = if ckpt_off() { vec![] } else { ckpt_positions(&q.ids, fed, ckpt_keep()) };
         let mut pieces = vec![];
         if fed + 1 < n {
-            match cpos {
-                Some(p) => {
-                    pieces.push((fed, p, true));
-                    pieces.push((p, n - 1, false));
-                }
-                None => pieces.push((fed, n - 1, false)),
+            let mut a = fed;
+            for p in cpos {
+                pieces.push((a, p, true));
+                a = p;
             }
+            pieces.push((a, n - 1, false));
         }
         for (a, b, take_ck) in pieces {
             if cancelled {
@@ -601,7 +666,7 @@ impl Server<'_> {
             if take_ck && fed == b && !cancelled {
                 let t_c = Instant::now();
                 if let Some(c) = self.en.checkpoint(&mut st)? {
-                    if self.ckpts.len() == 2 {
+                    while self.ckpts.len() >= ckpt_keep() {
                         self.ckpts.remove(0);
                     }
                     self.ckpts.push(c);
