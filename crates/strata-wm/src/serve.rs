@@ -80,7 +80,7 @@ struct Req {
     allowed: Vec<u32>,       // allowed=a,b,...: the LP line lists these ids instead of the top K
     mtp_depth: Option<usize>, // Q6F-D: mtp_depth=N (0 = no drafts) for this request (default: the engine's)
     mtp_min: Option<f32>,     // Q6F-D: mtp_min=F chain cut for this request
-    lenient: Option<f32>,     // T043: lenient=F also keep a draft the model rates at least F x its top token (lossy)
+    lenient: Option<f32>,     // T043: lenient=F also keep a draft the model rates at least F x its top token (lossy; default 0.3, 0 = exact)
     spec: Option<bool>,       // T035: spec=0/1 drafts drawn from the drafter's distribution (sampled requests)
     draft_t: Option<f32>,     // T035: draft_t=F temperature factor of that distribution
     emb_file: Option<String>, // V1: GENI's embeddings file (pictures)
@@ -896,9 +896,10 @@ impl Server<'_> {
         let mut spec_log = std::env::var("WM_SPEC_LOG").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
         // V1: WM_VISION_MTP=0 decodes picture requests without drafts (MTP stays exact either way: drafts are verified)
         let depth = if has_img && std::env::var("WM_VISION_MTP").as_deref() == Ok("0") { 0 } else { q.mtp_depth.unwrap_or(self.depth) };
-        // T043: lossy acceptance (sampled requests only; 0 = exact)
+        // T043: lossy acceptance (sampled requests only). Default 0.3 (owner's decision 2026-12-16: +8.7% decode, no
+        // measurable quality loss); WM_SPEC_LENIENT=0 or the request key lenient=0 gives exact sampling.
         static LN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        let lenient = q.lenient.unwrap_or_else(|| envf_once(&LN, "WM_SPEC_LENIENT", 0.0)).clamp(0.0, 1.0) as f64;
+        let lenient = q.lenient.unwrap_or_else(|| envf_once(&LN, "WM_SPEC_LENIENT", 0.3)).clamp(0.0, 1.0) as f64;
         let (mut ln_pos, mut ln_fired, mut ln_tv) = (0usize, 0usize, 0.0f64);
         let chain_min = q.mtp_min.unwrap_or(if dq.is_some() { envf_once(&MS, "WM_MTP_MIN_S", 0.9) } else { self.chain_min });
         let use_mtp = self.mtp && depth > 0;
