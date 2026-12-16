@@ -1,5 +1,5 @@
---- a/serve/server.py	2026-12-16 05:00:28.367788799 +0000
-+++ b/serve/server.py	2026-12-16 05:12:42.549019389 +0000
+--- a/serve/server.py	2026-12-16 18:47:25.172244231 +0000
++++ b/serve/server.py	2026-12-16 18:47:25.205237702 +0000
 @@ -340,6 +340,7 @@
  from serve import expert_heat  # noqa: E402
  from serve import commit_limit  # noqa: E402
@@ -83,22 +83,62 @@
              elif path.startswith("/v1/images/files/"):
                  # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                  f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
-@@ -8928,7 +8962,14 @@
+@@ -8928,7 +8962,43 @@
              svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
              cancel = threading.Event()
              self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
 +            seam = None if use_mcp else svc.seam(self.headers, req)
 +            self._seam_hdr = None
-+            if seam is not None:
-+                orig_messages, messages = messages, seam.view(messages)
-             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
-+            if seam is not None:
-+                seam.observe(orig_messages, messages, tools, kw, len(ids))
-+                self._seam_hdr = seam.header(orig_messages, messages, len(ids))
++            held = False                              # the stream was opened early, to wait for a compaction
++            if seam is None:
++                ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
++            else:
++                orig_messages, asked, waits = messages, max_new, []
++
++                def waiting(seconds):
++                    first = not waits
++                    waits.append(seconds)
++                    if not req.get("stream"):
++                        return
++                    try:
++                        if first:
++                            self._seam_hdr = "on; job=waiting"
++                            self._sse()
++                        self.wfile.write(f": strata-seamless waiting {int(seconds)}\n\n".encode())
++                        self.wfile.flush()
++                    except OSError:
++                        self._note(outcome="disconnected")
++                        svc.note_client_disconnect(cancel)
++
++                try:
++                    messages, (ids, thinking, max_new) = seam.prepared(
++                        orig_messages, seam.view(orig_messages),
++                        lambda m: svc.prepare(m, tools, kw, asked, force=force, req=req, cancel=cancel),
++                        tools, kw, cancel, waiting)
++                except ClientGone:
++                    raise
++                except Exception as e:
++                    if waits and req.get("stream"):   # the headers are out: no 400 any more
++                        return self._chat_failed(str(e))
++                    raise
++                held = bool(waits) and bool(req.get("stream"))
++                if not held:
++                    self._seam_hdr = seam.header(orig_messages, messages, len(ids))
              _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
              run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                 {t["name"] for t in extra}) if use_mcp else None
-@@ -9221,6 +9262,9 @@
+@@ -8938,7 +9008,8 @@
+             chunks = self._capture(chunks, "openai")
+             if not req.get("stream"):
+                 return self._json(200, openai_collect(chunks))
+-            self._sse()
++            if not held:
++                self._sse()
+             # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
+             # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
+             # finish_reason chunk and recounts the tokens itself, too low). Without the option the chunk is unchanged.
+@@ -9221,6 +9292,9 @@
              require_messages(messages)
              if messages[-1].get("role") != "user" or images_of(messages):
                  raise ValueError("feed: text only, and the last message must be the user's")
