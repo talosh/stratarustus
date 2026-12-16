@@ -2,6 +2,7 @@
 import os
 import tempfile
 import threading
+import time
 import types
 import unittest
 
@@ -367,6 +368,135 @@ class Wait(Base):
         view, _ = self.call(orig, answer=False)
         self.assertIs(view, orig)
         self.assertEqual(self.beats, [])
+
+
+class TooLong(Base):
+    """A history that does not fit a summary prompt either."""
+    def setUp(self):
+        super().setUp()
+        s = self.s
+        s.ctx, s.mem_tokens = 30000, 400
+        self.limit = s.ctx - 600 - 512
+        self.prompts = []
+        inner = s.svc.encode_prompt
+
+        def spy(msgs, tools, kw, store=False):
+            self.last = msgs[0]["content"]
+            return inner(msgs, tools, kw, store)
+
+        s.svc.encode_prompt = spy
+        send = s._send
+
+        def sent(line):
+            if " gen " in line:
+                self.prompts.append(self.last)
+            send(line)
+
+        s._send = sent
+
+    def answer(self, text=None):
+        j = self.s.job
+        text = text or f"## Objectives\n- part{len(self.prompts)}done\n## Facts\n- none\n## Identifiers\n- none\n## Decisions\n- none\n## Pending\n- go on"
+        for c in text:
+            self.s.on_line(f"JT {j.jid} {ord(c)}")
+        self.s.on_line(f"JDONE {j.jid} 1 1 1 stop")
+        self.s._step()
+
+    def plan(self, orig):
+        self.request(orig)
+        self.s._step()
+        j = self.s.job
+        while j.state == "COMPACTING":
+            self.assertLess(len(self.prompts), 40)
+            self.answer()
+        return j
+
+    def test_every_message_is_summarised_once_in_prompts_that_fit(self):
+        import re
+        j = self.plan(task(500))
+        self.assertGreater(len(self.prompts), 2)
+        seen = []
+        for p in self.prompts:
+            self.assertLessEqual(len(p.split()) + 1, self.limit)
+            seen += [int(x) for x in re.findall(r"^(?:<history>\n)?\[m(\d+)\] ", p, re.M)]
+        self.assertEqual(seen, list(range(1, j.b_view)))
+
+    def test_each_pass_is_given_the_memory_so_far(self):
+        self.plan(task(500))
+        self.assertNotIn("<previous>\n#", self.prompts[0])
+        for k, p in enumerate(self.prompts[1:], 1):
+            self.assertIn(f"part{k}done", p)
+
+    def test_the_last_memory_is_the_one_kept(self):
+        j = self.plan(task(500))
+        self.assertIn(f"part{len(self.prompts)}done", j.memory)
+        self.assertEqual(j.state, "REBUILDING")
+
+    def test_the_passes_are_even(self):
+        self.plan(task(500))
+        sizes = [len(p.split()) for p in self.prompts]
+        self.assertGreater(min(sizes), max(sizes) / 2)
+
+    def test_a_history_that_fits_is_one_pass(self):
+        self.s.ctx = CTX
+        self.plan(task(500))
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_one_message_larger_than_the_context(self):
+        big = [{"role": "assistant", "content": "", "tool_calls": [{"id": "big", "type": "function", "function": {"name": "sh", "arguments": "{}"}}]},
+               {"role": "tool", "tool_call_id": "big", "content": "FIRSTWORD " + words(80000) + " LASTWORD"}]
+        orig = task(0) + big + [m for n in range(120) for m in step(n)]
+        self.plan(orig)
+        cut = [p for p in self.prompts if "characters left out here" in p]
+        self.assertEqual(len(cut), 1)
+        self.assertIn("FIRSTWORD", cut[0])
+        self.assertIn("LASTWORD", cut[0])
+        for p in self.prompts:
+            self.assertLessEqual(len(p.split()) + 1, self.limit)
+
+    def test_a_bad_pass_fails_the_job(self):
+        self.request(task(500))
+        self.s._step()
+        self.answer()
+        self.answer("no sections at all")
+        self.assertIsNone(self.s.job)
+        self.assertEqual(self.s.records, [])
+        self.assertEqual(self.s.stats["failed"], 1)
+
+    def test_the_time_limit_is_per_pass(self):
+        s = self.s
+        self.request(task(500))
+        s._step()
+        s.job.t0 -= s.max_s + 100
+        s._step()
+        self.assertIsNotNone(s.job)
+        s.job.t_pass -= s.max_s + 1
+        s._step()
+        self.assertIsNone(s.job)
+
+    def test_a_waiting_request_waits_on_while_passes_finish(self):
+        s = self.s
+        s.wait_s = 0.6
+        orig = task(500)
+        self.request(orig)
+        s._step()
+        stop = threading.Event()
+
+        def engine():
+            while not stop.wait(0.4):
+                with s.lock:
+                    if s.job is not None and s.job.state == "COMPACTING":
+                        self.answer()
+
+        t = threading.Thread(target=engine)
+        t.start()
+        t0 = time.monotonic()
+        try:
+            self.assertTrue(s._wait(orig, threading.Event(), lambda _: None))
+        finally:
+            stop.set()
+            t.join()
+        self.assertGreater(time.monotonic() - t0, s.wait_s)
 
 
 if __name__ == "__main__":

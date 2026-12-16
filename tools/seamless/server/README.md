@@ -16,6 +16,7 @@ A job gets more of the engine as its conversation fills the context: `STRATA_SEA
 0.50), `_FULL` / `_SHARE_FULL` (0.75 / 0.75), else `WM_BG_SHARE`. From `_HOLD` (0.85 of the context), or when its prompt
 does not fit, a request waits for its conversation's running job, up to `_WAIT_S` (300; 0: never); a streamed one gets
 `: strata-seamless waiting <seconds>` comments meanwhile. A job whose conversation was rewritten by the client is
-cancelled, and one silent for `_ORPHAN_S` (300) yields the slot.
+cancelled, and one silent for `_ORPHAN_S` (300) yields the slot. A history too long for one summary prompt is summarised
+in passes, each folded into the memory of the ones before it (`/health`: `"seamless_oversize": true`); `_WAIT_S` and `_MAX_S` are per pass.
 
 Tests without an engine: `python3 test_keep_thoughts.py`, `python3 test_jobs.py`. Live test: `bench/serve/seamless_live.py`.
