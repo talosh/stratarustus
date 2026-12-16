@@ -1,0 +1,14 @@
+# Seamless compaction in the production server
+
+Files for `terminal/serve/` of the Strata server that production runs (not part of this repository's build):
+
+- `seamless.py`, `seamless_memory.md`: copy next to `server.py`.
+- `server-seamless.patch`: `cd terminal && patch -p1 < .../server-seamless.patch` (re-apply after a server update,
+  like the `/v1/feed` patch).
+- The engine must have background sessions (`seamless-rtx` or `seamless`).
+
+Opt-in per request: header `X-Strata-Seamless: 1` (chatus on the ikuri branch sends it when `/health` reports
+`"seamless": "opt-in"`). Settings: `STRATA_SEAMLESS` (off | opt-in | all), `STRATA_SEAMLESS_START` (40960),
+`_URGENT` (75 % of the context), `_RETAIN` (16384), `_MEMORY` (4096), `_MIN_GAP_S` (90), `_MAX_S` (900),
+`_IDLE_WAIT_S` (20), `_DIR` (records and journal). Status: `GET /v1/seamless`. How it works: docs/SEAMLESS_COMPACTION.md §6.5.
+Live test: `bench/serve/seamless_live.py`.

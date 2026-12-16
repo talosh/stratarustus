@@ -224,6 +224,35 @@ written beside it (15 to 18 s of generation), so both of its compactions fall ba
 mark. Starting earlier from the growth forecast, or writing the memory of a tool output while it is read, are the
 next things to try.
 
+### 6.5 Server integration (in production since 2026-12-16)
+
+The compaction runs inside the production server, transparently for the client: `tools/seamless/server/` holds the
+module (`seamless.py`, copied to `terminal/serve/`), its memory prompt and the server patch (`server-seamless.patch`,
+`patch -p1` in `terminal/`, re-apply after a server update like `/v1/feed`).
+
+- **Opt-in per request**: header `X-Strata-Seamless: 1` or `"strata_seamless": true`; `STRATA_SEAMLESS=all` for every
+  request, `off` for none. Other clients (the guest's Qwen Code) see no change. chatus on the ikuri branch sends the
+  header on chat and feed requests (`CHATUS_SEAMLESS=0` leaves it out; its own summary requests never carry it).
+- **Session identity without ids**: the client keeps sending its whole conversation. A finished compaction is a record
+  *hash of the original messages [0, k)* -> *protected system messages + a memory message*. A request whose messages
+  start with exactly those originals (hashed: role, content, tool calls, tool ids; not the thinking, which chatus
+  drops from older replies) is sent as the record plus its own messages from k on. Exact, never by similarity; a
+  client that changes old messages (its own compaction) simply misses the record and is served as sent.
+- **When**: after a request whose compacted prompt has `STRATA_SEAMLESS_START` tokens (40960), at most every
+  `..._MIN_GAP_S` (90 s). The job starts when the engine is idle (or after `..._IDLE_WAIT_S`, 20 s): replies are not
+  slowed by the memory job in normal use.
+- **Steps**: `JOB gen` (the memory, thinking off, at most 1.5 x `..._MEMORY` tokens; the five section headings are
+  checked) -> `JOB prefill` of the stable prefix of the compacted view, rendered by the server's own `encode_prompt`
+  with the conversation's settings (so the next request's tokens start with it exactly) -> up to two catch-up
+  prefills when messages arrived meanwhile -> the record is saved (`home/seamless/records.json`) and the next request
+  switches: the engine adopts the prepared session (log: `-> adopt`).
+- **Failure**: any failed, stale (engine restart) or slow (`..._MAX_S`, 900 s) job is dropped; the conversation goes
+  on uncompacted, and the client still holds every original. A memory without its sections is refused.
+- **Usage**: the server reports the compacted prompt's size, so chatus (which compacts at `compact_at_tokens`, 65536
+  in ikuri's config, from the reported usage) does not compact on its own while this keeps up.
+- `GET /v1/seamless`: mode, settings, counters, the running job's state. Journal: `home/seamless/journal.jsonl`.
+- Live test through the API: `bench/serve/seamless_live.py` (results below).
+
 ## 7. Revised plan (M0 to M2 and after)
 
 - **M0 audit**: done for what compaction needs (§1). Peer access, PCIe and thermal characterisation stay upstream's

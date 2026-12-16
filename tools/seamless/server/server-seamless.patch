@@ -1,0 +1,110 @@
+--- a/serve/server.py	2026-12-16 05:00:28.367788799 +0000
++++ b/serve/server.py	2026-12-16 05:12:42.549019389 +0000
+@@ -340,6 +340,7 @@
+ from serve import expert_heat  # noqa: E402
+ from serve import commit_limit  # noqa: E402
+ from serve import oomd_pacer  # noqa: E402
++from serve import seamless as seamless_mod  # noqa: E402  (local: seamless compaction, opt-in)
+ from serve import lastrun  # noqa: E402
+ from serve import hy4_kind  # noqa: E402
+ from serve import hy4_dialect  # noqa: E402
+@@ -1204,6 +1205,14 @@
+                 if sample is not None and self.proc is proc:
+                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
+                 continue
++            if line.startswith(seamless_mod.J_PREFIXES):     # seamless compaction: background-job lines (serve/seamless.py)
++                cb = getattr(self, "on_job_line", None)
++                if cb is not None:
++                    try:
++                        cb(line)
++                    except Exception as e:              # never take the engine reader down
++                        print(f"[seamless] line handler: {e}", flush=True)
++                continue
+             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
+                 try:
+                     b = int(line.split()[1])
+@@ -4615,6 +4624,7 @@
+         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
+         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
+         self.fifo = threading.Lock()
++        self.seamless = None                          # serve/seamless.py, made by seam() at the first opted-in request
+         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
+         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
+         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
+@@ -6035,6 +6045,18 @@
+                     content[n] = {"type": "text", "text": f"[image omitted: {why}]"}
+         return fetched
+ 
++    def seam(self, headers, req):
++        """The seamless-compaction module when this request opted in (serve/seamless.py), else None."""
++        if self.seamless is None:
++            if os.environ.get("STRATA_SEAMLESS", "opt-in").strip().lower() == "off" or getattr(self, "family", None) != "qwen4":
++                return None
++            with seamless_mod.MAKE:
++                if self.seamless is None:
++                    s = seamless_mod.Seamless(self)
++                    self.engine.on_job_line = s.on_line
++                    self.seamless = s
++        return self.seamless if self.seamless.wanted(headers, req) else None
++
+     def forget_prompt(self, ids):
+         if self.prompts is not None:
+             self.prompts.forget(ids)
+@@ -7857,6 +7879,13 @@
+                     self.record.update(values)
+ 
+         def _cors(self):
++            hdr = getattr(self, "_seam_hdr", None)     # serve/seamless.py: this response's compaction state (once)
++            if hdr:
++                self._seam_hdr = None
++                self.send_header("X-Strata-Seamless", hdr)
++            self._cors_origin()
++
++        def _cors_origin(self):
+             """#321: CORS headers for an API path (/v1/*) and an origin the config lists in cors_origins - nothing
+             otherwise, so a browser keeps every other page away from the API, /settings, /unload and the MCP tools."""
+             if not svc.cors_origins or not self.path.split("?")[0].startswith("/v1/"):
+@@ -8255,12 +8284,17 @@
+                 self.send_header("Content-Length", str(len(body)))
+                 self.end_headers()
+                 self.wfile.write(body)
++            elif path == "/v1/seamless":
++                self._json(200, svc.seamless.status() if svc.seamless is not None else
++                           {"mode": os.environ.get("STRATA_SEAMLESS", "opt-in"), "started": False})
+             elif path in ("/health", "/api/health"):
+                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
+                                  "family": svc.family,
+                                  "images": svc.has_vision(), "api_key": bool(svc.api_key),
+                                  "image_generation": svc.images is not None,
+-                                 "loaded": svc.loaded(), "service": "strata"})
++                                 "loaded": svc.loaded(), "service": "strata",
++                                 "seamless": os.environ.get("STRATA_SEAMLESS", "opt-in").strip().lower()
++                                 if getattr(svc, "family", None) == "qwen4" else "off"})
+             elif path.startswith("/v1/images/files/"):
+                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
+                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
+@@ -8928,7 +8962,14 @@
+             svc.validate_loop_request(req)                    # ... and an unsupported loop_passes value
+             cancel = threading.Event()
+             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
++            seam = None if use_mcp else svc.seam(self.headers, req)
++            self._seam_hdr = None
++            if seam is not None:
++                orig_messages, messages = messages, seam.view(messages)
+             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
++            if seam is not None:
++                seam.observe(orig_messages, messages, tools, kw, len(ids))
++                self._seam_hdr = seam.header(orig_messages, messages, len(ids))
+             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
+                                {t["name"] for t in extra}) if use_mcp else None
+@@ -9221,6 +9262,9 @@
+             require_messages(messages)
+             if messages[-1].get("role") != "user" or images_of(messages):
+                 raise ValueError("feed: text only, and the last message must be the user's")
++            seam = svc.seam(self.headers, req)
++            if seam is not None:
++                messages = seam.view(messages)
+             ids = svc.encode_prompt(messages, tools, kw, store=False)
+             one = lambda t: svc.tok.encode(t, parse_special=True)
+             opening, (close,) = one("<|im_start|>user"), one("<|im_end|>")

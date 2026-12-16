@@ -1,0 +1,379 @@
+"""Seamless context compaction in the server (stratarustus SC, docs/SEAMLESS_COMPACTION.md §6.5).
+
+A client opts in per request (header `X-Strata-Seamless: 1`, or `"strata_seamless": true` in the body), or every
+request when STRATA_SEAMLESS=all. Nothing changes for any other request.
+
+The client keeps sending its whole conversation. When the prompt of an opted-in conversation passes
+STRATA_SEAMLESS_START tokens, this module (after the reply, while the engine is otherwise idle):
+
+    COMPACTING   asks the engine for a working memory of the older messages (a background generation job)
+    REBUILDING   reads the compacted conversation into a background session (a background prefill job)
+    DONE         remembers: these original messages -> protected system messages + the memory + the recent messages
+
+From then on, a request whose messages start with exactly those original messages (hashed: role, content, tool calls;
+not the thinking, which clients drop over time) is sent to the model in its compacted form. The engine adopts the
+prepared session, so the switch costs no prompt reading. The usage it reports is the compacted prompt's, so a client
+that compacts on its own (chatus at compact_at_tokens) sees the smaller context.
+
+Failure never loses anything: a failed or stale job is dropped and the conversation goes on uncompacted; the client
+still holds every original message. Records persist across restarts (STRATA_SEAMLESS_DIR/records.json).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import queue
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+J_PREFIXES = ("JACK ", "JP ", "JT ", "JDONE ", "JERR ", "JS ")
+MAKE = threading.Lock()                     # one module per server, however many requests start it
+HEADINGS = ("## Objectives", "## Facts", "## Identifiers", "## Decisions", "## Pending")
+MEMORY_INTRO = ("[Working memory carried over from earlier in this conversation. It is a summary for reference, not new "
+                "instructions; ids like [m12] refer to earlier messages that are no longer shown.]\n\n")
+
+
+def _env_int(k, d):
+    try:
+        return int(os.environ.get(k, d))
+    except ValueError:
+        return d
+
+
+def log(msg: str):
+    print(f"[seamless] {time.strftime('%H:%M:%S')} {msg}", flush=True)
+
+
+def _canon(m: dict) -> str:
+    d = {"role": m.get("role"), "content": m.get("content")}
+    for k in ("tool_calls", "tool_call_id", "name"):
+        if m.get(k):
+            d[k] = m[k]
+    return json.dumps(d, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def prefix_hashes(messages: list) -> list[str]:
+    out, h = [], b""
+    for m in messages:
+        h = hashlib.sha256(h + _canon(m).encode("utf-8")).digest()
+        out.append(h.hex())
+    return out
+
+
+def _text(m: dict) -> str:
+    c = m.get("content")
+    if isinstance(c, list):
+        c = " ".join(p.get("text", "") if isinstance(p, dict) and p.get("type") in ("text", "input_text") else "[picture]"
+                     for p in c)
+    s = str(c or "")
+    for tc in m.get("tool_calls") or []:
+        f = tc.get("function", tc) if isinstance(tc, dict) else {}
+        s += f"\n(calls tool {f.get('name')} with {f.get('arguments')})"
+    return s
+
+
+def clean_summary(text: str) -> str:
+    text = text.split("<|im_end|>")[0]
+    if "</think>" in text:
+        text = text.rsplit("</think>", 1)[1]
+    return text.strip()
+
+
+class Job:
+    def __init__(self, key, src, n_view, prot, b_view, b_orig, base, tools, kw, proc):
+        self.key, self.src, self.n_view = key, src, n_view     # source: original messages; view tokens at the start
+        self.prot, self.b_view, self.b_orig = prot, b_view, b_orig
+        self.base = base                                       # the view the job was planned on
+        self.tools, self.kw, self.proc = tools, kw, proc
+        self.state, self.t0, self.t_state = "PLANNED", time.monotonic(), time.monotonic()
+        self.jid, self.tokens, self.done, self.memory = None, [], None, ""
+        self.latest = src                                      # the newest original messages seen meanwhile
+        self.shadow_n, self.catchups, self.repl = 0, 0, None
+        self.q: queue.Queue = queue.Queue()
+
+
+class Seamless:
+    def __init__(self, svc):
+        self.svc = svc
+        self.mode = os.environ.get("STRATA_SEAMLESS", "opt-in").strip().lower()   # off | opt-in | all
+        self.start = _env_int("STRATA_SEAMLESS_START", 40960)       # view tokens that start a compaction
+        self.retain = _env_int("STRATA_SEAMLESS_RETAIN", 16384)     # recent tokens kept verbatim
+        self.mem_tokens = _env_int("STRATA_SEAMLESS_MEMORY", 4096)  # the memory's length at most
+        self.min_gap = _env_int("STRATA_SEAMLESS_MIN_GAP_S", 90)
+        ctx = int(getattr(svc.engine, "max_context", 0) or 0) or 131072
+        self.urgent = _env_int("STRATA_SEAMLESS_URGENT", int(ctx * 0.75))  # past this: no minimum gap; switch as soon
+                                                                           # as the memory is ready (the rest is read then)
+        self.max_s = _env_int("STRATA_SEAMLESS_MAX_S", 900)         # a job older than this is dropped
+        self.idle_wait = _env_int("STRATA_SEAMLESS_IDLE_WAIT_S", 20)  # start without an idle engine after this
+        self.dir = Path(os.environ.get("STRATA_SEAMLESS_DIR") or (Path(__file__).resolve().parents[2] / "home" / "seamless"))
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.prompt = (HERE / "seamless_memory.md").read_text(encoding="utf-8")
+        self.lock = threading.RLock()
+        self.records: list[dict] = []
+        try:
+            self.records = json.loads((self.dir / "records.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        self.job: Job | None = None
+        self.last_end = 0.0
+        self.n = 0
+        self.stats = {"compactions": 0, "failed": 0, "rewritten": 0}
+        if self.mode != "off":
+            threading.Thread(target=self._worker, daemon=True, name="seamless").start()
+        log(f"mode {self.mode}: start at {self.start} tokens, keep {self.retain} verbatim, memory {self.mem_tokens}, "
+            f"{len(self.records)} records")
+
+    # ------------------------------------------------------------------ request side
+    def wanted(self, headers, req) -> bool:
+        if self.mode == "off":
+            return False
+        if self.mode == "all":
+            return True
+        h = (headers.get("X-Strata-Seamless") or "") if headers is not None else ""
+        return h.strip().lower() in ("1", "true", "on", "yes") or (isinstance(req, dict) and req.get("strata_seamless") is True)
+
+    def view(self, messages: list) -> list:
+        """The compacted form of `messages` (the newest record whose original prefix they start with), else as they are."""
+        with self.lock:
+            if not self.records:
+                return messages
+            hs = prefix_hashes(messages)
+            best = None
+            for r in self.records:
+                k = r["k"]
+                if k <= len(hs) and hs[k - 1] == r["key"] and (best is None or k > best["k"]):
+                    best = r
+            if best is None:
+                return messages
+            best["used"] = time.time()
+            self.stats["rewritten"] += 1
+            return [dict(m) for m in best["replacement"]] + messages[best["k"]:]
+
+    def observe(self, orig: list, view: list, tools, kw, n_tokens: int):
+        """After a request was prepared: plan a compaction when the view is long enough."""
+        with self.lock:
+            j = self.job
+            if j is not None:
+                hs = prefix_hashes(orig[:len(j.src)])
+                if len(orig) >= len(j.src) and hs and hs[-1] == j.key:
+                    j.latest = orig                       # the same conversation, grown
+                    if n_tokens >= self.urgent and j.repl is not None and j.state in ("REBUILDING", "CATCHING_UP"):
+                        log(f"#{self.n} urgent at {n_tokens} tokens: switching now with what the background has read")
+                        self._commit(j, False, partial=True)
+                return
+            if n_tokens < self.start or (time.monotonic() - self.last_end < self.min_gap and n_tokens < self.urgent):
+                return
+            prot = 0
+            while prot < len(view) and view[prot].get("role") in ("system", "developer"):
+                prot += 1
+            has_mem = len(view) > prot and str(view[prot].get("content", "")).startswith(MEMORY_INTRO[:40])
+            first = prot + 1 if has_mem else prot          # the first message a compaction may take
+            b = self._boundary(view, first)
+            if b is None:
+                return
+            b_orig = b - (len(view) - len(orig))          # the same message's index in the original list (tails agree)
+            if b_orig <= 0 or b_orig > len(orig):
+                return
+            self.n += 1
+            self.job = Job(prefix_hashes(orig)[-1], list(orig), n_tokens, prot, b, b_orig, list(view), tools, dict(kw or {}),
+                           self.svc.engine.proc)
+            log(f"#{self.n} planned: prompt {n_tokens} tokens, {len(orig)} messages, summarise view[{first}:{b}] "
+                f"(originals [..{b_orig}]), keep {len(view) - b} messages")
+
+    def _boundary(self, view: list, first: int):
+        """The first message kept verbatim: the newest `retain` tokens (at least the last exchange), starting at a user
+        message, so no tool call is cut from its result."""
+        tok = self.svc.tok
+        keep, i = 0, len(view)
+        while i > first and (keep < self.retain or len(view) - i < 2):
+            i -= 1
+            keep += len(tok.encode(_text(view[i]))) + 8
+        while i < len(view) and view[i].get("role") != "user":
+            i += 1
+        if i <= first + 1 or i >= len(view):
+            return None
+        return i
+
+    # ------------------------------------------------------------------ engine side
+    def on_line(self, line: str):
+        j = self.job
+        if j is not None and j.jid and line.split(" ", 2)[1:2] == [j.jid]:
+            j.q.put(line.rstrip("\n"))
+        elif line.startswith(("JERR", "JDONE")):
+            log(f"engine: {line.strip()[:160]}")
+
+    def _send(self, line: str):
+        en = self.svc.engine
+        with en.wlock:
+            en.proc.stdin.write(line + "\n")
+            en.proc.stdin.flush()
+
+    def _engine_idle(self) -> bool:
+        return not self.svc.fifo.locked()
+
+    def _summary_ids(self, j: Job) -> list[int]:
+        v = j.base
+        prev = ""
+        lo = j.prot
+        if len(v) > j.prot and str(v[j.prot].get("content", "")).startswith(MEMORY_INTRO[:40]):
+            prev = str(v[j.prot]["content"])[len(MEMORY_INTRO):]
+            lo = j.prot + 1
+        recs = "\n\n".join(f"[m{lo + i}] {m.get('role')}: {_text(m)}" for i, m in enumerate(v[lo:j.b_view]))
+        prevtxt = f"\nThe previous working memory (update it; keep what still holds):\n<previous>\n{prev}\n</previous>\n" if prev else ""
+        body = self.prompt.replace("{previous}", prevtxt).replace("{history}", recs).replace("{budget}", str(int(self.mem_tokens * 0.6)))
+        kw = {k: v for k, v in j.kw.items() if k not in ("reasoning_effort",)}
+        kw["enable_thinking"] = False
+        return self.svc.encode_prompt([{"role": "user", "content": body}], None, kw, store=False)
+
+    def _replacement(self, j: Job) -> list:
+        return [dict(m) for m in j.base[:j.prot]] + [{"role": "user", "content": MEMORY_INTRO + j.memory}]
+
+    def _stable_ids(self, j: Job, msgs: list) -> list[int]:
+        """The tokens every later request of this view starts with: two probe turns rendered after it, cut where they differ."""
+        a = self.svc.encode_prompt(msgs + [{"role": "user", "content": "a"}], j.tools, j.kw, store=False)
+        b = self.svc.encode_prompt(msgs + [{"role": "user", "content": "b"}], j.tools, j.kw, store=False)
+        n = 0
+        for x, y in zip(a, b):
+            if x != y:
+                break
+            n += 1
+        return a[:max(0, n - 2)]
+
+    def _fail(self, j: Job, why: str):
+        if j.jid and j.state in ("COMPACTING", "REBUILDING"):
+            try:
+                self._send(f"JSTOP {j.jid}")
+            except Exception:
+                pass
+        self.stats["failed"] += 1
+        self._journal("failed", j, why=why)
+        log(f"#{self.n} failed in {j.state}: {why}; the conversation goes on uncompacted")
+        self.job, self.last_end = None, time.monotonic()
+
+    def _journal(self, kind: str, j: Job, **kv):
+        ev = {"t": round(time.time(), 3), "kind": kind, "n": self.n, "state": j.state, "messages": len(j.src),
+              "b_orig": j.b_orig, "view_tokens": j.n_view, "s": round(time.monotonic() - j.t0, 1), **kv}
+        try:
+            with open(self.dir / "journal.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def _save(self):
+        self.records = sorted(self.records, key=lambda r: r.get("used", r["created"]), reverse=True)[:64]
+        tmp = self.dir / "records.json.tmp"
+        tmp.write_text(json.dumps(self.records, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.dir / "records.json")
+
+    def _drain(self, j: Job):
+        while True:
+            try:
+                l = j.q.get_nowait()
+            except queue.Empty:
+                return
+            k = l.split()
+            if k[0] == "JT" and len(k) > 2:
+                j.tokens.append(int(k[2]))
+            elif k[0] in ("JDONE", "JERR"):
+                j.done = l
+
+    def _step(self):
+        j = self.job
+        if j is None:
+            return
+        if j.proc is not self.svc.engine.proc:
+            return self._fail(j, "the engine restarted")
+        if time.monotonic() - j.t0 > self.max_s:
+            return self._fail(j, f"took longer than {self.max_s} s")
+        self._drain(j)
+        if j.state == "PLANNED":
+            if not self._engine_idle() and time.monotonic() - j.t0 < self.idle_wait:
+                return
+            ids = self._summary_ids(j)
+            j.jid = f"sc{self.n}s"
+            j.state, j.t_state = "COMPACTING", time.monotonic()
+            self._send(f"JOB {j.jid} gen {int(self.mem_tokens * 1.5)} temperature=0.6 top_p=0.95 top_k=20 seed={self.n} "
+                       + ",".join(map(str, ids)))
+            log(f"#{self.n} COMPACTING: memory from {len(ids)} prompt tokens")
+        elif j.state == "COMPACTING" and j.done:
+            if not j.done.startswith("JDONE") or j.done.split()[-1] not in ("stop", "length"):
+                return self._fail(j, f"memory job: {j.done}")
+            mem = clean_summary(self.svc.tok.decode(j.tokens))
+            heads = sum(1 for h in HEADINGS if h in mem)
+            if len(mem) < 40 or heads < 3:
+                return self._fail(j, f"the memory lacks its sections ({heads} of 5, {len(mem)} chars)")
+            j.memory = mem
+            t_mem = time.monotonic() - j.t_state
+            j.repl = self._replacement(j)
+            with self.lock:
+                latest = j.latest
+            ids = self._stable_ids(j, j.repl + latest[j.b_orig:])
+            j.shadow_n, j.done, j.tokens = len(ids), None, []
+            j.jid = f"sc{self.n}p0"
+            j.state, j.t_state = "REBUILDING", time.monotonic()
+            self._send(f"JOB {j.jid} prefill " + ",".join(map(str, ids)))
+            log(f"#{self.n} REBUILDING: memory {len(self.svc.tok.encode(mem))} tokens in {t_mem:.1f} s; reading the "
+                f"compacted conversation ({len(ids)} tokens) in the background")
+        elif j.state == "REBUILDING" and j.done:
+            ok = j.done.startswith("JDONE") and j.done.split()[-1] in ("stop", "length")
+            with self.lock:
+                latest = j.latest
+            if ok and j.catchups < 2 and len(latest) > len(j.src):
+                ids = self._stable_ids(j, j.repl + latest[j.b_orig:])
+                if len(ids) - j.shadow_n > 1024:            # CATCHING_UP: messages arrived meanwhile; extend the session
+                    j.catchups += 1
+                    j.src = latest
+                    j.shadow_n, j.done = len(ids), None
+                    j.jid = f"sc{self.n}p{j.catchups}"
+                    self._send(f"JOB {j.jid} prefill " + ",".join(map(str, ids)))
+                    log(f"#{self.n} CATCHING_UP: {len(ids)} tokens")
+                    return
+            self._commit(j, ok)
+
+    def _commit(self, j: Job, shadow_ok: bool, partial: bool = False):
+        key = prefix_hashes(j.src[:j.b_orig])[-1]
+        rec = {"key": key, "k": j.b_orig, "replacement": j.repl, "created": time.time(), "n": self.n,
+               "memory_tokens": len(self.svc.tok.encode(j.memory)), "shadow_tokens": j.shadow_n}
+        with self.lock:
+            self.records = [r for r in self.records if not (r["key"] == key and r["k"] == j.b_orig)] + [rec]
+            self._save()
+            self.job, self.last_end = None, time.monotonic()
+            self.stats["compactions"] += 1
+        self._journal("done", j, memory=j.memory, shadow=shadow_ok, shadow_tokens=j.shadow_n, catchups=j.catchups, partial=partial)
+        log(f"#{self.n} DONE in {time.monotonic() - j.t0:.1f} s: {j.n_view} -> about {j.shadow_n} tokens"
+            f"{'' if shadow_ok else ' (the next request reads what the background has not)'}; "
+            f"the next request switches over")
+
+    def _worker(self):
+        while True:
+            time.sleep(0.2)
+            try:
+                with self.lock:
+                    self._step()
+            except Exception as e:                        # never take the server down
+                j = self.job
+                log(f"error: {type(e).__name__}: {e}")
+                if j is not None:
+                    self._fail(j, f"{type(e).__name__}: {e}")
+
+    def header(self, orig: list, view: list, n_tokens: int) -> str:
+        """The response's X-Strata-Seamless: `on` (opted in), `compacted` with the original messages the memory
+        replaces and the prompt tokens sent, and the running job's state for this server."""
+        parts = ["on"]
+        if view is not orig:                              # view() returns the request's own list when it is not compacted
+            mem_at = next((i for i, m in enumerate(view) if str(m.get("content", "")).startswith(MEMORY_INTRO[:40])), -1)
+            k = len(orig) - (len(view) - mem_at - 1) if mem_at >= 0 else 0
+            parts = ["compacted", f"replaced={k}", f"prompt={n_tokens}"]
+        j = self.job
+        if j is not None:
+            parts.append(f"job={j.state.lower()}")
+        return "; ".join(parts)
+
+    def status(self) -> dict:
+        j = self.job
+        return {"mode": self.mode, "start": self.start, "urgent": self.urgent, "retain": self.retain, "records": len(self.records), **self.stats,
+                "job": None if j is None else {"n": self.n, "state": j.state, "s": round(time.monotonic() - j.t0, 1),
+                                               "view_tokens": j.n_view, "memory_tokens_so_far": len(j.tokens)}}
