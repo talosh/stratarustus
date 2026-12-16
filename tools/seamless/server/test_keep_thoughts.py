@@ -50,6 +50,23 @@ class KeepThoughts(unittest.TestCase):
         self.assertEqual(orig, conversation(6))
         self.assertEqual(sc.prefix_hashes(view), sc.prefix_hashes(orig))
 
+    def test_the_request_decides(self):
+        s = self.make()
+        for header, want in (("1", ["t6"]), ("4", ["t3", "t4", "t5", "t6"]), ("0", [f"t{n}" for n in range(1, 7)]),
+                             ("nonsense", ["t5", "t6"]), (None, ["t5", "t6"])):
+            headers = {"X-Strata-Seamless": "1"}
+            if header is not None:
+                headers["X-Strata-Keep-Thoughts"] = header
+            s.wanted(headers, {})
+            self.assertEqual(thoughts(s.view(conversation(6))), want, header)
+
+    def test_background_read_follows_the_request(self):
+        s = self.make()
+        for keep, last in ((1, "r5"), (4, "r2"), (0, "r6")):
+            self.rendered.clear()
+            s._stable_ids(types.SimpleNamespace(tools=None, kw={}, keep=keep), conversation(6))
+            self.assertEqual(self.rendered[0][-2]["content"], last, keep)
+
     def test_across_user_messages(self):
         orig = conversation(3) + [{"role": "user", "content": "next cycle"}]
         self.assertEqual(thoughts(self.make().view(orig)), ["t2", "t3"])
