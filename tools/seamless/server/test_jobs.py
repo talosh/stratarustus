@@ -222,5 +222,46 @@ class Unusable(Base):
         self.assertIs(j.latest, longer)
 
 
+class Pace(Base):
+    def shares(self):
+        out = [l for l in self.sent if l.startswith("JSHARE")]
+        self.sent.clear()
+        return out
+
+    def test_by_how_full_the_context_is(self):
+        s = self.s
+        s._pace()
+        self.assertEqual(self.shares(), [])
+        orig = task(500)
+        self.request(orig)
+        j = s.job
+        s._pace()
+        self.assertEqual(self.shares(), [])                # planned: nothing runs yet
+        j.state = "COMPACTING"
+        for tokens, want in ((50000, []), (90000, ["JSHARE 0.5"]), (95000, []), (115000, ["JSHARE 0.75"]),
+                             (70000, ["JSHARE 0.25"])):
+            j.now = tokens
+            s._pace()
+            self.assertEqual(self.shares(), want, tokens)
+
+    def test_restored_when_the_job_is_gone(self):
+        s = self.s
+        self.request(task(500))
+        s.job.state, s.job.now = "REBUILDING", 140000
+        s._pace()
+        s._cancel(s.job, "test")
+        s._pace()
+        self.assertEqual(self.shares(), ["JSHARE 0.75", "JSHARE 0.25"])
+
+    def test_a_restarted_engine_is_told_again(self):
+        s = self.s
+        self.request(task(500))
+        s.job.state, s.job.now = "REBUILDING", 140000
+        s._pace()
+        s.svc.engine.proc = types.SimpleNamespace(stdin=s.svc.engine.proc.stdin)
+        s._pace()
+        self.assertEqual(self.shares(), ["JSHARE 0.75"] * 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

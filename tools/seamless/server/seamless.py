@@ -45,6 +45,13 @@ MEMORY_INTRO = ("[Working memory carried over from earlier in this conversation.
                 "instructions; ids like [m12] refer to earlier messages that are no longer shown.]\n\n")
 
 
+def _env_float(k, d):
+    try:
+        return float(os.environ.get(k, d))
+    except ValueError:
+        return d
+
+
 def _env_int(k, d):
     try:
         return int(os.environ.get(k, d))
@@ -154,6 +161,7 @@ class Job:
         self.latest = src                                      # the newest original messages seen meanwhile
         self.cut_key = prefix_hashes(src[:b_orig])[-1]         # what a request must start with for the result to apply
         self.seen = time.monotonic()                           # ... and when one last did
+        self.now = n_view                                      # prompt tokens of its newest request
         self.shadow_n, self.catchups, self.repl = 0, 0, None
         self.q: queue.Queue = queue.Queue()
 
@@ -167,6 +175,13 @@ class Seamless:
         self.mem_tokens = _env_int("STRATA_SEAMLESS_MEMORY", 4096)  # the memory's length at most
         self.min_gap = _env_int("STRATA_SEAMLESS_MIN_GAP_S", 90)
         ctx = int(getattr(svc.engine, "max_context", 0) or 0) or 131072
+        self.ctx = ctx
+        # the engine time a job may take while a reply is being written, by how full the context is
+        self.share_base = _env_float("WM_BG_SHARE", 0.25)           # the engine's own setting, and what is restored
+        tight = _env_float("STRATA_SEAMLESS_TIGHT", 0.60), _env_float("STRATA_SEAMLESS_SHARE_TIGHT", 0.50)
+        full = _env_float("STRATA_SEAMLESS_FULL", 0.75), _env_float("STRATA_SEAMLESS_SHARE_FULL", 0.75)
+        self.shares = [(int(ctx * full[0]), full[1]), (int(ctx * tight[0]), tight[1])]
+        self.share, self.share_proc = self.share_base, None         # what the engine was last told, and which engine
         self.urgent = _env_int("STRATA_SEAMLESS_URGENT", int(ctx * 0.75))  # past this: no minimum gap; switch as soon
                                                                            # as the memory is ready (the rest is read then)
         self.max_s = _env_int("STRATA_SEAMLESS_MAX_S", 900)         # a job older than this is dropped
@@ -307,6 +322,7 @@ class Seamless:
                 silent = time.monotonic() - j.seen
                 if len(orig) >= j.b_orig and hs[-1] == j.cut_key:
                     j.latest, j.seen = orig, time.monotonic()  # the same conversation: the result will apply to it
+                    j.now = n_tokens
                     j.keep = self._keep()
                     if n_tokens >= self.urgent and j.repl is not None and j.state == "REBUILDING":
                         log(f"#{self.n} urgent at {n_tokens} tokens: switching now with what the background has read")
@@ -547,12 +563,29 @@ class Seamless:
             f"{'' if shadow_ok else ' (the next request reads what the background has not)'}; "
             f"the next request switches over")
 
+    def _pace(self):
+        """The background's share of the engine: its usual one, more as the job's conversation fills the context."""
+        proc = self.svc.engine.proc
+        if proc is not self.share_proc:                   # a new engine starts with its own setting
+            self.share, self.share_proc = self.share_base, proc
+        j, want = self.job, self.share_base
+        if j is not None and j.state != "PLANNED":
+            for mark, share in self.shares:
+                if j.now >= mark:
+                    want = max(want, share)
+                    break
+        if want != self.share:
+            self._send(f"JSHARE {want:g}")
+            log(f"background share {self.share:g} -> {want:g}" + (f" (prompt {j.now} of {self.ctx} tokens)" if j is not None else ""))
+            self.share = want
+
     def _worker(self):
         while True:
             time.sleep(0.2)
             try:
                 with self.lock:
                     self._step()
+                    self._pace()
             except Exception as e:                        # never take the server down
                 j = self.job
                 log(f"error: {type(e).__name__}: {e}")
@@ -573,6 +606,6 @@ class Seamless:
 
     def status(self) -> dict:
         j = self.job
-        return {"mode": self.mode, "start": self.start, "urgent": self.urgent, "retain": self.retain, "records": len(self.records), **self.stats,
+        return {"mode": self.mode, "start": self.start, "urgent": self.urgent, "retain": self.retain, "share": self.share, "records": len(self.records), **self.stats,
                 "job": None if j is None else {"n": self.n, "state": j.state, "s": round(time.monotonic() - j.t0, 1),
                                                "view_tokens": j.n_view, "memory_tokens_so_far": len(j.tokens)}}
