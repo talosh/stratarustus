@@ -15,6 +15,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 for v in $(compgen -v WM_); do unset "$v"; done   # a switch left in the shell would change what is measured
+export WM_Q8_PLANES=1 WM_GRAPH=1                  # as production: verify windows and chunked prefill need the planar weights
 unset CUDA_VISIBLE_DEVICES RUST_TEST_THREADS CARGO_TARGET_DIR
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda-12.9} CUDA_DEVICE_ORDER=PCI_BUS_ID WM_CUDA_ARCH=sm_61
 export LD_LIBRARY_PATH=$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}
