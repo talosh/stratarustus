@@ -90,5 +90,62 @@ class KeepThoughts(unittest.TestCase):
         self.assertEqual(sc.prefix_hashes(orig), sc.prefix_hashes(sc.strip_thoughts(orig, 0, 99)))
 
 
+class Ev:
+    def __init__(self, kind, text=None, call=None):
+        self.kind, self.text, self.call = kind, text, call
+
+
+class Prewarm(unittest.TestCase):
+    make = KeepThoughts.make
+
+    def on(self):
+        s = self.make()
+        s.prewarm = True
+        return s
+
+    def test_two_thoughts_on_every_request(self):
+        s = self.on()
+        for n in range(3, 12):
+            self.assertEqual(thoughts(s.view(conversation(n))), [f"t{n-1}", f"t{n}"])
+
+    def test_off_by_default(self):
+        s = self.make()
+        self.assertFalse(s.prewarm)
+        self.assertEqual(s.view(conversation(6)), conversation(6))
+
+    def test_keep_zero_leaves_everything(self):
+        s = self.on()
+        s.wanted({"X-Strata-Seamless": "1", "X-Strata-Keep-Thoughts": "0"}, {})
+        self.assertEqual(s.view(conversation(6)), conversation(6))
+
+    def test_reply_message(self):
+        call = type("C", (), {"id": "c1", "name": "quote", "arguments": {"n": 3}})
+        m = sc.reply_message([Ev("reasoning", "hm "), Ev("reasoning", "ok"), Ev("content", "look"), Ev("tool_call", call=call)])
+        self.assertEqual(m, {"role": "assistant", "content": "look", "reasoning_content": "hm ok",
+                             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "quote", "arguments": '{"n": 3}'}}]})
+
+    def follow(self, events, ctx={"seq": 0}):
+        import threading
+        s, seen, ran = self.on(), [], threading.Event()
+        s._read_ahead = lambda c, ev: (seen.append(ev), ran.set())
+        s.local.ctx = ctx
+        out = list(s._followed(iter(events)))
+        ran.wait(0.5)
+        return out, seen
+
+    def test_events_pass_unchanged_and_a_finished_reply_is_followed(self):
+        ev = [("event", Ev("content", "hi")), ("done", {"finish": "stop"})]
+        out, seen = self.follow(ev)
+        self.assertEqual(out, ev)
+        self.assertEqual(len(seen), 1)
+
+    def test_a_cut_reply_is_not_followed(self):
+        for fin in ("length", "cancel"):
+            self.assertEqual(self.follow([("done", {"finish": fin})])[1], [])
+
+    def test_a_request_that_did_not_opt_in_is_not_followed(self):
+        self.assertEqual(self.follow([("done", {"finish": "stop"})], ctx=None)[1], [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

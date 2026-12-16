@@ -53,22 +53,46 @@ fn ckpt_keep() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("WM_CKPT_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 32))
 }
+const THINK: u32 = 248068;
+const THINK_END: u32 = 248069;
+/// The newest replies with a thought whose checkpoints are kept, however many replies without one came since.
+const CKPT_THOUGHTS: usize = 4;
+/// The positions just after the <|im_start|> of the prompt's last `CKPT_THOUGHTS` replies that hold a thought
+/// (`<|im_start|>assistant\n<think>` not closed at once), ascending. A client that keeps only its newest thoughts will
+/// edit the prompt at one of these.
+fn thought_positions(ids: &[u32]) -> Vec<usize> {
+    let n = ids.len();
+    let mut at: Vec<usize> = (0..n.saturating_sub(5)).rev().filter(|&i| ids[i] == IM_START && ids[i + 3] == THINK && ids[i + 4] != THINK_END).take(CKPT_THOUGHTS).map(|i| i + 1).collect();
+    at.reverse();
+    at
+}
 /// Where a request that has `fed` tokens already takes its checkpoints, ascending: just after the <|im_start|> of each of
-/// the prompt's last `keep` turns of the same role as its last one (the reply asked for), at least one row before the end.
+/// the prompt's last `keep` turns of the same role as its last one (the reply asked for) and of its last replies with a
+/// thought, at least one row before the end.
 fn ckpt_positions(ids: &[u32], fed: usize, keep: usize) -> Vec<usize> {
     let n = ids.len();
     let Some(last) = ids[..n.saturating_sub(1)].iter().rposition(|&t| t == IM_START) else {
         return vec![];
     };
     let role = ids[last + 1];
-    let mut at: Vec<usize> = (0..=last).rev().filter(|&i| ids[i] == IM_START && ids[i + 1] == role).take(keep).map(|i| i + 1).filter(|&p| p > fed + CKPT_MIN && p + 1 < n).collect();
-    at.reverse();
+    let mut at: Vec<usize> = (0..=last).rev().filter(|&i| ids[i] == IM_START && ids[i + 1] == role).take(keep).map(|i| i + 1).collect();
+    at.extend(thought_positions(ids));
+    at.sort_unstable();
+    at.dedup();
+    at.retain(|&p| p > fed + CKPT_MIN && p + 1 < n);
     at
+}
+/// Which held checkpoint makes room for a new one (None: there is room): the oldest that is not at a thought.
+fn ckpt_evict(held: &[usize], thoughts: &[usize], keep: usize) -> Option<usize> {
+    if held.len() < keep + thoughts.len() {
+        return None;
+    }
+    Some(held.iter().position(|p| !thoughts.contains(p)).unwrap_or(0))
 }
 
 #[cfg(test)]
 mod ckpt_tests {
-    use super::{ckpt_positions, IM_START as S};
+    use super::{ckpt_evict, ckpt_positions, thought_positions, IM_START as S, THINK as T, THINK_END as E};
     const A: u32 = 1; // assistant
     const U: u32 = 2; // user (tool results)
     /// system, user, then `replies` x (assistant, tool result), then the header of the reply asked for
@@ -94,6 +118,40 @@ mod ckpt_tests {
         let (ids, heads) = prompt(8);
         assert_eq!(ckpt_positions(&ids, heads[6], 4), heads[7..]);
         assert_eq!(ckpt_positions(&ids, ids.len(), 4), Vec::<usize>::new());
+    }
+    /// replies with (true) or without a thought, then the header of the reply asked for
+    fn thinking(replies: &[bool]) -> (Vec<u32>, Vec<usize>) {
+        let mut ids = vec![S, 3, 9, S, U, 9];
+        let mut heads = vec![];
+        for &t in replies {
+            heads.push(ids.len() + 1);
+            ids.extend(if t { [S, A, 7, T, 9, E, S, U, 9] } else { [S, A, 7, T, E, 9, S, U, 9] });
+        }
+        heads.push(ids.len() + 1);
+        ids.extend([S, A, 7, T, 7]);
+        (ids, heads)
+    }
+    #[test]
+    fn a_thought_keeps_its_checkpoint_past_replies_without_one() {
+        let mut r = vec![true, true];
+        r.extend([false; 9]);
+        let (ids, heads) = thinking(&r);
+        assert_eq!(thought_positions(&ids), heads[..2]);
+        let at = ckpt_positions(&ids, 0, 4);
+        assert!(at.contains(&heads[0]) && at.contains(&heads[1]));
+        assert_eq!(at.len(), 6);
+    }
+    #[test]
+    fn only_the_newest_thoughts() {
+        let (ids, heads) = thinking(&[true; 9]);
+        assert_eq!(thought_positions(&ids), heads[5..9]);
+    }
+    #[test]
+    fn eviction_spares_the_thoughts() {
+        assert_eq!(ckpt_evict(&[10, 20, 30, 40], &[10], 4), None);
+        assert_eq!(ckpt_evict(&[10, 20, 30, 40, 50], &[10], 4), Some(1));
+        assert_eq!(ckpt_evict(&[10, 20, 30, 40, 50, 60], &[10, 20], 4), Some(2));
+        assert_eq!(ckpt_evict(&[10, 20, 30, 40], &[], 4), Some(0));
     }
     #[test]
     fn short_prompts() {
@@ -666,8 +724,8 @@ impl Server<'_> {
             if take_ck && fed == b && !cancelled {
                 let t_c = Instant::now();
                 if let Some(c) = self.en.checkpoint(&mut st)? {
-                    while self.ckpts.len() >= ckpt_keep() {
-                        self.ckpts.remove(0);
+                    while let Some(i) = ckpt_evict(&self.ckpts.iter().map(|c| c.pos).collect::<Vec<_>>(), &thought_positions(&q.ids), ckpt_keep()) {
+                        self.ckpts.remove(i);
                     }
                     self.ckpts.push(c);
                     eprintln!("[serve] checkpoint at {fed} in {:.1} ms", t_c.elapsed().as_secs_f64() * 1e3);
