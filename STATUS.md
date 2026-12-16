@@ -7,6 +7,11 @@
 - SCM-1 task soak (prior deployment): 64/64 main requests; task recall 2/2; fact recall 2/2; other requests 8/8; 0 embedding failures; 2 seamless compactions, 0 failed. Details: `bench/runs/seamless-midtask-20261216/summary.json`.
 - Rollback: restore the three `serve/*.bak-before-7a91377` files and restart `rc2-96k`; restore ChatUS from `/usr/local/bin/chatus.bak-before-5a992c9` if needed.
 
+
+## ChatUS tool calls
+
+- ChatUS 0.5.62 (`5a992c9`) can leave bare MCP tool names as text when the server has `alwaysLoadTools = true` in its MCP entry. The fully loaded tools are declared as `mcp_<server>_<tool>`, and ChatUS's bare-call recovery searches only deferred tools (`src/tools/bare_call.rs`). The production Strata journal reported undeclared names. Offline replay through the installed parser with mock schemas returned content for three bare names and three structured calls for their qualified names. The exact change that made the model start using shorter names is unconfirmed.
+
 ## Previous state (historical)
 
 ## In production
