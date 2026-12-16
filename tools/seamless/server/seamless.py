@@ -118,6 +118,8 @@ class Seamless:
         except (OSError, ValueError):
             pass
         self.job: Job | None = None
+        self.running: set[str] = set()           # job ids sent to the engine without their JDONE / JERR yet
+        self.running_since, self.running_proc = 0.0, None
         self.last_end = 0.0
         self.n = 0
         self.stats = {"compactions": 0, "failed": 0, "rewritten": 0}
@@ -199,6 +201,8 @@ class Seamless:
 
     # ------------------------------------------------------------------ engine side
     def on_line(self, line: str):
+        if line.startswith(("JDONE ", "JERR ")):
+            self.running.discard(line.split(" ", 2)[1])  # also a job this module no longer follows (an urgent switch)
         j = self.job
         if j is not None and j.jid and line.split(" ", 2)[1:2] == [j.jid]:
             j.q.put(line.rstrip("\n"))
@@ -206,6 +210,9 @@ class Seamless:
             log(f"engine: {line.strip()[:160]}")
 
     def _send(self, line: str):
+        if line.startswith("JOB "):
+            self.running.add(line.split(" ", 2)[1])
+            self.running_since, self.running_proc = time.monotonic(), self.svc.engine.proc
         en = self.svc.engine
         with en.wlock:
             en.proc.stdin.write(line + "\n")
@@ -285,11 +292,17 @@ class Seamless:
         if j is None:
             return
         if j.proc is not self.svc.engine.proc:
+            self.running.clear()
             return self._fail(j, "the engine restarted")
         if time.monotonic() - j.t0 > self.max_s:
             return self._fail(j, f"took longer than {self.max_s} s")
         self._drain(j)
         if j.state == "PLANNED":
+            if self.running and (self.running_proc is not self.svc.engine.proc
+                                 or time.monotonic() - self.running_since > self.max_s):
+                self.running.clear()                      # a restarted engine forgot them; or their end was lost
+            if self.running:                              # the engine still runs an earlier job (one at a time)
+                return
             if not self._engine_idle() and time.monotonic() - j.t0 < self.idle_wait:
                 return
             ids = self._summary_ids(j)
