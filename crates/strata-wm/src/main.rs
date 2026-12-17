@@ -857,6 +857,11 @@ fn generate(args: &[String]) -> Result<(), String> {
     wm_cuda::mem_log("after model load", &mdevs);
     let mut st = en.new_state()?;
     wm_cuda::mem_log("after session creation", &mdevs);
+    // `WM_PROFILE_PREFILL=1`: cudaProfilerStart / Stop around the prompt (nvprof --profile-from-start off)
+    let prof_pf = std::env::var("WM_PROFILE_PREFILL").as_deref() == Ok("1");
+    if prof_pf {
+        wm_cuda::profiler(true);
+    }
     let t1 = std::time::Instant::now();
     let mut last = vec![];
     let mut prompt_ms = vec![];
@@ -889,6 +894,9 @@ fn generate(args: &[String]) -> Result<(), String> {
     }
     let prompt_logits = last.clone();
     let pf = t1.elapsed().as_secs_f64();
+    if prof_pf {
+        wm_cuda::profiler(false);
+    }
     wm_cuda::mem_log("after prefill", &mdevs);
     let mut out = vec![];
     let mut ms = vec![];
