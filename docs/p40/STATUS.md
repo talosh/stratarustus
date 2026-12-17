@@ -31,13 +31,15 @@ on the old engine (leave `--tp` out). llama-ctl profile `strata-p40-96k` is defi
 
 ## Next actions
 
-1. Measured on the P40 2026-12-17 (P016-P018): `WM_EXPERT_AHEAD=1 WM_PLE_AHEAD=1 WM_PS=1` takes a 1,900-token prompt from
-   303 to 351 t/s, same bits; `--expert-fixed 0.93 --expert-ram 8.6` frees 2.2 GiB of RAM at no decode cost. The flags are
-   still opt-in.
-2. ZFS ARC capped at 512 MiB (owner): same decode, 20.6 GiB available at 93% fixed, about the size of the PLE table.
-3. Profile the prompt: `bench/p40/p019.sh` (P019), to find what the remaining 5.4 s is.
-4. Close P014: KL on more long prompts, then 8K / 32K (`WM_MAX_CTX`); 96K.
-5. Decode: one host sync per layer remains (the routed ids), so no graphs. Then MTP on one card, serving.
+Best known setup (P016-P021, measured on the P40 2026-12-17, 2K context): **975 t/s prompt, 19.8 ms (50 t/s) decode**, with
+`WM_EXPERT_AHEAD=1 WM_PLE_AHEAD=1 WM_PS=1 WM_PLE_RESIDENT=1 WM_Q8_PLANES=1`, `--expert-vram 19 --expert-ram 7.3
+--expert-fixed 0.93`, ZFS ARC capped at 512 MiB. The flags are still opt-in.
+
+1. Long context on one card: 8K, 32K, then 96K (`WM_MAX_CTX`). Never run past 2K. VRAM and RAM budgets will move.
+2. Close P014: KL on more long prompts.
+3. Decode: one host sync per layer remains (the routed ids), so no graphs. Then MTP on one card, serving.
+4. Owner (2026-12-17): all experts stay in VRAM or RAM, no disk tier. Adaptive VRAM/RAM placement is an option, small
+   expected decode gain (misses are ~1% of a token).
 
 ## Open
 
