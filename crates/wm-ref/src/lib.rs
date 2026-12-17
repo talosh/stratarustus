@@ -311,6 +311,8 @@ struct Ple<'a> {
     norm_conv: Vec<f32>,
     conv: Vec<f32>, // [8192][4], dilation = ngram_size
     table: Mat<'a>, // per_layer_token_embd: [n_rows][128] Q8_0
+    /// P022: heads (bits of the mask) whose rows are read from another file's copy of the table
+    alt: Option<(Mat<'a>, u64)>,
     multipliers: Vec<i64>,
     head_sizes: Vec<i64>,
     head_offsets: Vec<i64>,
@@ -437,6 +439,7 @@ impl<'a> Model<'a> {
                     norm_conv: vecf(files, &b("ple_norm_conv.weight"))?,
                     conv: vecf(files, &b("ple_conv1d.weight"))?,
                     table: mat(files, "per_layer_token_embd.weight")?,
+                    alt: ple_alt(&mat(files, "per_layer_token_embd.weight")?)?,
                     multipliers: meta_ints(files, "qwen4exp.ple.layer_multipliers")?,
                     head_sizes: meta_ints(files, "qwen4exp.ple.head_vocab_sizes")?,
                     head_offsets: meta_ints(files, "qwen4exp.ple.head_offsets")?,
@@ -860,6 +863,63 @@ fn moe(m: &Model, l: &Layer, x: &[f32]) -> (Vec<f32>, Vec<(usize, f32)>) {
     (y.iter().zip(&d).map(|(&r, &s)| r as f32 + sg * s).collect(), chosen)
 }
 
+/// Heads named as "3", "8-15" or "0,4,12-15", as a bit mask.
+fn head_mask(s: &str) -> Result<u64, String> {
+    let bad = || format!("WM_PLE_ALT_HEADS={s}: heads are given as 3, 8-15 or 0,4,12-15 (0 to 63)");
+    let mut m = 0u64;
+    for part in s.split(',') {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        let (a, b): (u32, u32) = (a.trim().parse().map_err(|_| bad())?, b.trim().parse().map_err(|_| bad())?);
+        if a > b || b > 63 {
+            return Err(bad());
+        }
+        (a..=b).for_each(|h| m |= 1 << h);
+    }
+    Ok(m)
+}
+
+/// P022 (lossy, opt-in): `WM_PLE_ALT=<PLE shard of another quantisation>` with `WM_PLE_ALT_HEADS=<heads>` reads those
+/// heads' rows from that file. Rows sampled from both files must agree, so a table with another layout is refused.
+fn ple_alt(table: &Mat<'_>) -> Result<Option<(Mat<'static>, u64)>, String> {
+    let (path, heads) = match (std::env::var("WM_PLE_ALT"), std::env::var("WM_PLE_ALT_HEADS")) {
+        (Ok(p), Ok(h)) if !p.is_empty() && !h.is_empty() => (p, h),
+        _ => return Ok(None),
+    };
+    static FILE: std::sync::OnceLock<Result<Vec<GgufFile>, String>> = std::sync::OnceLock::new();
+    let files = FILE.get_or_init(|| GgufFile::open(&path).map(|f| vec![f]).map_err(|e| format!("{path}: {e}"))).as_ref().map_err(|e| e.clone())?;
+    let alt = mat(files, "per_layer_token_embd.weight")?;
+    if (alt.k, alt.rows) != (table.k, table.rows) {
+        return Err(format!("{path}: PLE table is {} x {}, the model's is {} x {}", alt.rows, alt.k, table.rows, table.k));
+    }
+    let (mut err, mut norm) = (0f64, 0f64);
+    let n = 256.min(table.rows);
+    for i in 0..n {
+        let r = i * (table.rows / n);
+        for (a, b) in table.row_f32(r).into_iter().zip(alt.row_f32(r)) {
+            err += (a as f64 - b as f64).powi(2);
+            norm += (a as f64).powi(2);
+        }
+    }
+    let rel = (err / norm.max(1e-300)).sqrt();
+    if !(rel < 0.3) {
+        return Err(format!("{path}: rows differ from the model's PLE table by {:.0}% (rms): not the same table", rel * 100.0));
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let mask = head_mask(&heads)?;
+    SAID.call_once(|| eprintln!("ple: heads {heads} from {path} (type {}), {:.2}% rms from the model's rows; lossy", alt.ty, rel * 100.0));
+    Ok(Some((alt, mask)))
+}
+
+impl<'a> Ple<'a> {
+    /// The table that head `h`'s rows are read from.
+    fn head_table(&self, h: usize) -> &Mat<'a> {
+        match &self.alt {
+            Some((t, mask)) if mask >> h & 1 == 1 => t,
+            _ => &self.table,
+        }
+    }
+}
+
 /// The PLE n-gram ids of the token at `p` (QWEN4_MATH.md, HF `Qwen4ExpTextNGramEmbedding`): table rows, head order.
 fn ple_ids(p: &Ple, tokens: &[i64], pos: usize) -> Vec<usize> {
     // shift k: the token k back in the same EOS-delimited segment, else EOS
@@ -891,8 +951,8 @@ fn ple(p: &Ple, st: &mut State, h: &[f32]) -> Vec<f32> {
     let ids = ple_ids(p, &st.tokens, pos);
     let dh = p.table.k;
     let mut emb = Vec::with_capacity(ids.len() * dh);
-    for &r in &ids {
-        emb.extend(p.table.row_f32(r));
+    for (hd, &r) in ids.iter().enumerate() {
+        emb.extend(p.head_table(hd).row_f32(r));
     }
     let key = rms_grouped(&matvec_c(&p.key, &emb, "ple"), &p.norm_key, D);
     let value = matvec_c(&p.value, &emb, "ple");
@@ -954,8 +1014,8 @@ pub fn ple_prefetch(m: &Model, hist: &[i64], new: &[u32], nth: usize) {
             sc.spawn(move || {
                 let mut acc = 0u8;
                 for pos in (from + i..toks.len()).step_by(nth.max(1)) {
-                    for r in ple_ids(p, toks, pos) {
-                        let row = p.table.row(r);
+                    for (h, r) in ple_ids(p, toks, pos).into_iter().enumerate() {
+                        let row = p.head_table(h).row(r);
                         // SAFETY: in-bounds reads of the mapped table; volatile so the loads are not elided
                         acc ^= unsafe { std::ptr::read_volatile(row.as_ptr()) ^ std::ptr::read_volatile(row.as_ptr().add(row.len() - 1)) };
                     }
@@ -967,25 +1027,31 @@ pub fn ple_prefetch(m: &Model, hist: &[i64], new: &[u32], nth: usize) {
 }
 
 /// P021: read the whole PLE table through its mapping, so that it is in the page cache for the prompts that follow
-/// (reclaimable: a host without the room for it gets slower, not out of memory). `nth` threads, one contiguous part
-/// each. Returns the table's size in bytes, 0 without a table.
+/// (reclaimable: a host without the room for it gets slower, not out of memory). Each head's rows are read from the file
+/// that serves them (P022), `nth` threads to a head. Returns the bytes read, 0 without a table.
 pub fn ple_load_all(m: &Model, nth: usize) -> usize {
     let Some(p) = m.layers.iter().find_map(|l| l.ple.as_ref()) else { return 0 };
-    let data = p.table.data;
-    let per = data.len().div_ceil(nth.max(1)).max(1);
-    std::thread::scope(|sc| {
-        for part in data.chunks(per) {
-            sc.spawn(move || {
-                let mut acc = 0u8;
-                for b in part.iter().step_by(4096).chain(part.last()) {
-                    // SAFETY: a reference into the mapped table; volatile so the loads are not elided
-                    acc ^= unsafe { std::ptr::read_volatile(b) };
-                }
-                std::hint::black_box(acc);
-            });
-        }
-    });
-    data.len()
+    let mut total = 0;
+    for (h, (&off, &size)) in p.head_offsets.iter().zip(&p.head_sizes).enumerate() {
+        let t = p.head_table(h);
+        let rb = row_bytes(t.ty, t.k);
+        let data = &t.data[off as usize * rb..(off + size) as usize * rb];
+        let per = data.len().div_ceil(nth.max(1)).max(1);
+        std::thread::scope(|sc| {
+            for part in data.chunks(per) {
+                sc.spawn(move || {
+                    let mut acc = 0u8;
+                    for b in part.iter().step_by(4096).chain(part.last()) {
+                        // SAFETY: a reference into the mapped table; volatile so the loads are not elided
+                        acc ^= unsafe { std::ptr::read_volatile(b) };
+                    }
+                    std::hint::black_box(acc);
+                });
+            }
+        });
+        total += data.len();
+    }
+    total
 }
 
 /// The token's concatenated PLE n-gram embedding [16 x 128] for layer `layer` at `st.pos` (the table rows), so an
@@ -994,8 +1060,8 @@ pub fn ple_embedding(m: &Model, layer: usize, st: &State) -> Option<Vec<f32>> {
     let p = m.layers[layer].ple.as_ref()?;
     let ids = ple_ids(p, &st.tokens, st.pos);
     let mut emb = Vec::with_capacity(ids.len() * p.table.k);
-    for &r in &ids {
-        emb.extend(p.table.row_f32(r));
+    for (h, &r) in ids.iter().enumerate() {
+        emb.extend(p.head_table(h).row_f32(r));
     }
     Some(emb)
 }
@@ -1014,7 +1080,8 @@ pub fn ple_embeddings(m: &Model, tokens: &[i64], pos0: usize, out: &mut [f32], n
                 for (j, row) in part.chunks_exact_mut(w).enumerate() {
                     let pos = pos0 + i * per + j;
                     for (h, r) in ple_ids(p, tokens, pos).into_iter().enumerate() {
-                        dequant_row(p.table.ty, p.table.row(r), &mut row[h * p.table.k..(h + 1) * p.table.k]);
+                        let t = p.head_table(h);
+                        dequant_row(t.ty, t.row(r), &mut row[h * t.k..(h + 1) * t.k]);
                     }
                 }
             });
@@ -1128,6 +1195,7 @@ mod tests {
             norm_conv: vec![],
             conv: vec![],
             table: Mat { data: &[], ty: 0, k: 0, rows: 0 },
+            alt: None,
             multipliers: vec![3, 5, 7],
             head_sizes: vec![1_000_003; 2],
             head_offsets: vec![0, 1_000_003],
@@ -1141,5 +1209,18 @@ mod tests {
         assert_eq!(ple_ids(&p, &t, 1)[0] as i64, ((2 * 3) ^ (1 * 5)) % 1_000_003);
         // 3-gram at pos 2 (the EOS itself): previous two tokens 2, 1 are in its segment
         assert_eq!(ple_ids(&p, &t, 2)[1] as i64 - 1_000_003, ((9 * 3) ^ (2 * 5) ^ (1 * 7)) % 1_000_003);
+    }
+}
+
+#[cfg(test)]
+mod ple_alt_tests {
+    #[test]
+    fn head_masks() {
+        use super::head_mask;
+        assert_eq!(head_mask("0-15").unwrap(), 0xffff);
+        assert_eq!(head_mask("8-15").unwrap(), 0xff00);
+        assert_eq!(head_mask("3").unwrap(), 8);
+        assert_eq!(head_mask("0,4,12-15").unwrap(), 0xf011);
+        assert!(["", "x", "5-3", "64"].iter().all(|s| head_mask(s).is_err()));
     }
 }
