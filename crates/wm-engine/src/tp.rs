@@ -546,7 +546,7 @@ impl<'a> TpEngine<'a> {
     fn two(&self) -> R<[i32; 2]> {
         match self.devs[..] {
             [a, b] => Ok([a, b]),
-            _ => Err("verify windows and the MTP drafter need two cards".into()),
+            _ => Err("the MTP drafter needs two cards".into()),
         }
     }
     /// p40: the streamed experts' counters and how many misses went through the file mapping.

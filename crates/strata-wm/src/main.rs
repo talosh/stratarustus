@@ -1222,13 +1222,42 @@ fn mtp_accept(args: &[String]) -> Result<(), String> {
 }
 
 fn window_test(args: &[String]) -> Result<(), String> {
-    let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    // two cards (0, 1), or one with `--gpus <dev> --expert-vram <GiB> ...`; `--tokens-file <ids>` replaces the short prompt
+    let mut files = vec![];
+    let mut gpus = vec![0i32, 1];
+    let mut prompt: Vec<u32> = vec![760, 6511, 314, 9338, 369, 11751, 13, 561, 6511, 314, 9564, 369];
+    let mut xp = experts::Flags::default();
+    let mut i = 0;
+    while i < args.len() {
+        if xp.take(args, i)? {
+            i += 2;
+            continue;
+        }
+        let v = args.get(i + 1).cloned().unwrap_or_default();
+        match args[i].as_str() {
+            "--gpus" => gpus = v.split(',').map(|d| d.parse().map_err(|_| "--gpus 0,1")).collect::<Result<_, _>>()?,
+            "--tokens-file" => {
+                let text = std::fs::read_to_string(&v).map_err(|e| format!("{v}: {e}"))?;
+                prompt = text.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(|s| s.parse().map_err(|e| format!("token {s}: {e}"))).collect::<Result<_, _>>()?;
+            }
+            a => {
+                files.push(a.to_string());
+                i += 1;
+                continue;
+            }
+        }
+        i += 2;
+    }
     let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
-    let pl = wm_engine::Placement { split: vec![(0, 0), (1, 21)], resident_experts: true, stream: None };
-    let mut en = wm_engine::AnyEngine::load(&ggufs, pl, Some(&[0, 1]))?;
+    let pl = match xp.cfg()? {
+        None if gpus.len() == 2 => wm_engine::Placement { split: vec![(gpus[0], 0), (gpus[1], 21)], resident_experts: true, stream: None },
+        Some(cfg) if gpus.len() == 1 => wm_engine::Placement::one_card_streamed(gpus[0], cfg),
+        _ => return Err("window-test takes two cards, or --gpus <dev> with --expert-vram".into()),
+    };
+    let mut en = wm_engine::AnyEngine::load(&ggufs, pl, Some(&gpus))?;
     en.set_taps(false);
     eprintln!("engine: {}", en.describe());
-    let prompt: Vec<u32> = vec![760, 6511, 314, 9338, 369, 11751, 13, 561, 6511, 314, 9564, 369];
+    eprintln!("prompt: {} tokens", prompt.len());
     let (mut a, mut b) = (en.new_state()?, en.new_state()?);
     let mut seq: Vec<u32> = vec![];
     let mut last = vec![];

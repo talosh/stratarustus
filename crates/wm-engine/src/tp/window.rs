@@ -26,17 +26,18 @@ pub(crate) const WMAX: usize = 8;
 /// Window scratch and exchange (room for WMAX rows), created on first use.
 pub(crate) struct WinState {
     pub(super) sc: Vec<Scratch>,
-    ar: cu::Allreduce2,
+    /// the exchange between two cards; none on one card
+    ar: Option<cu::Allreduce2>,
     /// The pending (not yet accepted) window: start position, PLE history length, rows.
     pending: Option<(usize, usize, usize)>,
     /// E084: double-buffered pinned staging (token embeddings | PLE rows, positions) and per-card "copies done" events
-    stage: [(cu::PinnedHost<f32>, cu::PinnedHost<i32>, [cu::Event; 2], bool); 2],
+    stage: [(cu::PinnedHost<f32>, cu::PinnedHost<i32>, Vec<cu::Event>, bool); 2],
     next_stage: usize,
     /// T004 (`WM_GRAPH=1`, `WM_WIN_GRAPH=0` reverts): captured window bodies per (rows, head) and bank commits per keep.
     graphs: Vec<((usize, bool), cu::Graph)>,
     commits: Vec<(usize, cu::Graph)>,
     /// One event per card (created on it): orders the other card's stream around a graph launched on card 0.
-    order: [cu::Event; 2],
+    order: Vec<cu::Event>,
     /// RC2-G14: per-card argmax rows of a window, read back through pinned memory ([card][4 WMAX])
     am_h: cu::PinnedHost<f32>,
     /// RC2-G12: card 1's event, recorded by every captured two-card graph at the end of card 1's part (an external
@@ -80,50 +81,50 @@ impl<'a> TpEngine<'a> {
         self.win_state(st)
     }
     pub(super) fn win_state(&self, st: &mut TpState) -> R<()> {
-        let devs = self.two()?;
+        let nc = self.nc();
         if st.win.is_none() {
             let mut sc = vec![];
-            for c in 0..2 {
+            for c in 0..nc {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let l0 = &self.layers[0][c];
                 let _m = cu::mem::scope(cu::mem::Tag::ScratchWin);
                 let mut s = Scratch::new_rows(l0.router.rows(), 8 * l0.ff, [1, 1, 1], Some(self.head[c].rows()), WMAX)?;
+                if nc == 1 {
+                    // one card holds the whole packed projection
+                    s.big = DeviceBuffer::new(WMAX * proj_width(1)).map_err(e)?;
+                }
                 if st.cap > cu::ATTN_MAX_CTX {
-                    s.qsa = Some(cu::QsaScratch::new(st.cap, WMAX, 8).map_err(e)?);
+                    s.qsa = Some(cu::QsaScratch::new(st.cap, WMAX, 16 / nc).map_err(e)?);
                 }
                 sc.push(s);
             }
             let mut stage = vec![];
             for _ in 0..2 {
                 let mut ev = vec![];
-                for c in 0..2 {
+                for c in 0..nc {
                     cu::set_device(self.devs[c]).map_err(e)?;
                     ev.push(cu::Event::new().map_err(e)?);
                 }
-                let e1 = ev.pop().unwrap();
-                let e0 = ev.pop().unwrap();
-                stage.push((cu::PinnedHost::new(2 * WMAX * D).map_err(e)?, cu::PinnedHost::new(WMAX).map_err(e)?, [e0, e1], false));
+                stage.push((cu::PinnedHost::new(2 * WMAX * D).map_err(e)?, cu::PinnedHost::new(WMAX).map_err(e)?, ev, false));
             }
             let s1 = stage.pop().unwrap();
             let s0 = stage.pop().unwrap();
             let mut order = vec![];
-            for c in 0..2 {
+            for c in 0..nc {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 order.push(cu::Event::new().map_err(e)?);
             }
-            let o1 = order.pop().unwrap();
-            let o0 = order.pop().unwrap();
-            cu::set_device(self.devs[1]).map_err(e)?;
+            cu::set_device(self.devs[nc - 1]).map_err(e)?;
             let done1 = cu::Event::new().map_err(e)?;
             st.win = Some(WinState {
                 sc,
-                ar: cu::Allreduce2::new(devs, WMAX * D).map_err(e)?,
+                ar: if nc == 2 { Some(cu::Allreduce2::new(self.two()?, WMAX * D).map_err(e)?) } else { None },
                 pending: None,
                 stage: [s0, s1],
                 next_stage: 0,
                 graphs: vec![],
                 commits: vec![],
-                order: [o0, o1],
+                order,
                 done1,
                 am_h: cu::PinnedHost::new(2 * 4 * WMAX).map_err(e)?,
             });
@@ -185,7 +186,7 @@ impl<'a> TpEngine<'a> {
                 ps[j] = (st.pos + j) as i32;
             }
         }
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             let sc = &mut w.sc[c];
             cu::copy_h2d_async(&mut sc.x, f, 0, t * D).map_err(e)?;
@@ -215,7 +216,7 @@ impl<'a> TpEngine<'a> {
             pv.push((st.pos + j) as i32);
         }
         let w = st.win.as_mut().unwrap();
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             let sc = &mut w.sc[c];
             sc.h.slice_mut(0, t * H).copy_from(&hv).map_err(e)?;
@@ -251,7 +252,7 @@ impl<'a> TpEngine<'a> {
         self.run_window_body(st, t, true)?;
         let w = st.win.as_mut().unwrap();
         let mut rows = vec![vec![]; t];
-        for c in 0..2 {
+        for c in 0..self.nc() {
             cu::set_device(self.devs[c]).map_err(e)?;
             cu::stream_synchronize().map_err(e)?;
             let n = self.head[c].rows();
@@ -313,19 +314,20 @@ impl<'a> TpEngine<'a> {
         if pin_read() {
             // RC2-G14: async copies into pinned memory behind each card's part of the window (card 1's stream already
             // waits for its part: `launch_two_card`), then one wait per card
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 cu::copy_d2h_async(&w.am_h, c * 4 * WMAX, &w.sc[c].am, 4 * t).map_err(e)?;
             }
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 cu::stream_synchronize().map_err(e)?;
             }
             let v = w.am_h.as_slice();
-            am.push(v[..4 * t].to_vec());
-            am.push(v[4 * WMAX..4 * WMAX + 4 * t].to_vec());
+            for c in 0..self.nc() {
+                am.push(v[c * 4 * WMAX..c * 4 * WMAX + 4 * t].to_vec());
+            }
         } else {
-            for c in 0..2 {
+            for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 cu::stream_synchronize().map_err(e)?;
                 am.push(w.sc[c].am.slice(0, 4 * t).to_vec().map_err(e)?);
@@ -335,7 +337,7 @@ impl<'a> TpEngine<'a> {
         Ok((0..t)
             .map(|j| {
                 let r = |c: usize| [am[c][4 * j], am[c][4 * j + 1], am[c][4 * j + 2]];
-                cu::argmax_combine(&[(r(0), 0), (r(1), n0)]) as u32
+                if am.len() == 1 { cu::argmax_combine(&[(r(0), 0)]) as u32 } else { cu::argmax_combine(&[(r(0), 0), (r(1), n0)]) as u32 }
             })
             .collect())
     }
@@ -422,9 +424,12 @@ impl<'a> TpEngine<'a> {
         let k = self.reference.n_used();
         let pos0 = st.pos;
         let ne = self.reference.n_expert();
+        let nc = self.nc();
+        // with an exchange, it can also do the inject (RC2-G3b); one card injects its own rows
+        let fused = xinj() && nc == 2;
         for (li, pair) in self.layers.iter().enumerate() {
             let w = st.win.as_mut().unwrap();
-            for c in 0..2 {
+            for c in 0..nc {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc, ls) = (&pair[c], &mut w.sc[c], &mut st.layers[li][c]);
                 if let (Some(p), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
@@ -453,19 +458,19 @@ impl<'a> TpEngine<'a> {
                 Engine::gr_t(&l.attn_hc, sc, t)?;
                 self.mixer_rows(l, ls, sc, t)?;
             }
-            {
+            if let Some(ar) = w.ar.as_mut() {
                 let (a, b) = w.sc.split_at_mut(1);
-                if xinj() {
+                if fused {
                     let (sa, sb) = (&mut a[0], &mut b[0]);
-                    w.ar.run_inject_rows(&mut sa.o, &mut sb.o, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t).map_err(e)?;
+                    ar.run_inject_rows(&mut sa.o, &mut sb.o, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t).map_err(e)?;
                 } else {
-                    w.ar.run(&mut a[0].o, &mut b[0].o, t * D).map_err(e)?;
+                    ar.run(&mut a[0].o, &mut b[0].o, t * D).map_err(e)?;
                 }
             }
-            for c in 0..2 {
+            for c in 0..nc {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc) = (&pair[c], &mut w.sc[c]);
-                if xinj() {
+                if fused {
                     // injected by the exchange
                 } else if rowk() {
                     cu::hc_inject_rows(&mut sc.h, &sc.o, &sc.hc.inj, t).map_err(e)?;
@@ -477,19 +482,19 @@ impl<'a> TpEngine<'a> {
                 Engine::gr_t(&l.ffn_hc, sc, t)?;
                 self.moe_rows(l, sc, t, k, ne, li, c, pos0)?;
             }
-            {
+            if let Some(ar) = w.ar.as_mut() {
                 let (a, b) = w.sc.split_at_mut(1);
-                if xinj() {
+                if fused {
                     let (sa, sb) = (&mut a[0], &mut b[0]);
-                    w.ar.run_inject_rows(&mut sa.y, &mut sb.y, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t).map_err(e)?;
+                    ar.run_inject_rows(&mut sa.y, &mut sb.y, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t).map_err(e)?;
                 } else {
-                    w.ar.run(&mut a[0].y, &mut b[0].y, t * D).map_err(e)?;
+                    ar.run(&mut a[0].y, &mut b[0].y, t * D).map_err(e)?;
                 }
             }
-            for c in 0..2 {
+            for c in 0..nc {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let sc = &mut w.sc[c];
-                if xinj() {
+                if fused {
                     // injected by the exchange
                 } else if rowk() {
                     cu::hc_inject_rows(&mut sc.h, &sc.y, &sc.hc.inj, t).map_err(e)?;
@@ -504,7 +509,7 @@ impl<'a> TpEngine<'a> {
             return Ok(());
         }
         let w = st.win.as_mut().unwrap();
-        for c in 0..2 {
+        for c in 0..nc {
             cu::set_device(self.devs[c]).map_err(e)?;
             let sc = &mut w.sc[c];
             Engine::gr_t(&self.out_hc[c], sc, t)?;
@@ -609,8 +614,27 @@ impl<'a> TpEngine<'a> {
                     cu::moe_route(&sc.logits_r.slice(j * rr, rr), ne, k, &mut sc.ids.slice_mut(j * 8, k), &mut sc.wts.slice_mut(j * 8, k)).map_err(e)?;
                 }
             }
-            cu::moe_gate_up_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
-            cu::moe_down_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t).map_err(e)?;
+            if let Some(store) = &self.store {
+                // streamed experts: one request for every expert any row routed to (the missing ones copy together), then
+                // each row through the single-token kernels, so a row's bits are those of a serial step
+                let ids = sc.ids.slice(0, t * k).to_vec().map_err(e)?;
+                let mut all = ids.clone();
+                all.sort_unstable();
+                all.dedup();
+                let mut store = store.borrow_mut();
+                let by_id = store.slots(li, &all, true)?;
+                for (j, row) in ids.chunks_exact(k).enumerate() {
+                    let v = cu::SlotView { pool: by_id.pool, blob: by_id.blob, slot: row.iter().map(|&x| by_id.slot[x as usize]).collect() };
+                    let mut act = sc.act.slice_mut(j * k * ff, k * ff);
+                    cu::moe_gate_up_slot8(&v, &sc.x.slice(j * D, D), &mut act, ff, D).map_err(e)?;
+                    cu::moe_down_slot8(&v, &sc.wts.slice(j * k, k), &act, &mut sc.y.slice_mut(j * D, D), ff, D).map_err(e)?;
+                }
+            } else {
+                cu::moe_gate_up_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
+                cu::moe_down_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t).map_err(e)?;
+            }
+        } else if self.store.is_some() {
+            return Err("verify windows with streamed experts need grouped windows (unset WM_WIN_GROUPED)".into());
         }
         if !branch {
             if sh_rows {
