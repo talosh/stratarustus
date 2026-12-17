@@ -857,12 +857,19 @@ fn generate(args: &[String]) -> Result<(), String> {
     wm_cuda::mem_log("after model load", &mdevs);
     let mut st = en.new_state()?;
     wm_cuda::mem_log("after session creation", &mdevs);
-    // P020 (`WM_PLE_WARM=1`, a measurement): read the prompt's PLE table rows before the prompt's clock starts
-    if std::env::var("WM_PLE_WARM").as_deref() == Ok("1") {
+    // P020 (`WM_PLE_WARM`, a measurement): read PLE table rows before the prompt's clock starts. `1`: the prompt's rows;
+    // a file of comma-separated token ids: the rows of that sequence (a prompt and the ids it is known to generate).
+    if let Some(w) = std::env::var("WM_PLE_WARM").ok().filter(|w| !w.is_empty() && w != "0") {
+        let ids: Vec<u32> = if w == "1" {
+            prompt.clone()
+        } else {
+            let text = std::fs::read_to_string(&w).map_err(|e| format!("WM_PLE_WARM {w}: {e}"))?;
+            text.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).map(|s| s.parse().map_err(|e| format!("WM_PLE_WARM {w}: token {s}: {e}"))).collect::<Result<_, _>>()?
+        };
         let m = wm_ref::Model::load(&ggufs)?;
         let tw = std::time::Instant::now();
-        wm_ref::ple_prefetch(&m, &[], &prompt, 24);
-        eprintln!("ple warm: rows of {} tokens read in {:.2} s", prompt.len(), tw.elapsed().as_secs_f64());
+        wm_ref::ple_prefetch(&m, &[], &ids, 24);
+        eprintln!("ple warm: rows of {} tokens read in {:.2} s", ids.len(), tw.elapsed().as_secs_f64());
     }
     // P021 (`WM_PLE_RESIDENT=1`): read the whole PLE table into the page cache before the first prompt
     if std::env::var("WM_PLE_RESIDENT").as_deref() == Ok("1") {
