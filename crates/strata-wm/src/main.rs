@@ -857,6 +857,13 @@ fn generate(args: &[String]) -> Result<(), String> {
     wm_cuda::mem_log("after model load", &mdevs);
     let mut st = en.new_state()?;
     wm_cuda::mem_log("after session creation", &mdevs);
+    // P020 (`WM_PLE_WARM=1`, a measurement): read the prompt's PLE table rows before the prompt's clock starts
+    if std::env::var("WM_PLE_WARM").as_deref() == Ok("1") {
+        let m = wm_ref::Model::load(&ggufs)?;
+        let tw = std::time::Instant::now();
+        wm_ref::ple_prefetch(&m, &[], &prompt, 24);
+        eprintln!("ple warm: rows of {} tokens read in {:.2} s", prompt.len(), tw.elapsed().as_secs_f64());
+    }
     // `WM_PROFILE_PREFILL=1`: cudaProfilerStart / Stop around the prompt (nvprof --profile-from-start off)
     let prof_pf = std::env::var("WM_PROFILE_PREFILL").as_deref() == Ok("1");
     if prof_pf {
