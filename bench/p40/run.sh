@@ -9,8 +9,10 @@ run=$1 name=$2; shift 2
 bench/p40/pin_check.sh >/dev/null
 export CUDA_DEVICE_ORDER=PCI_BUS_ID LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64
 idx=$(nvidia-smi --query-gpu=index,name --format=csv,noheader | awk -F', ' '$2 ~ /P40/ {print $1; exit}')
+# only the P40 is visible to the run (CUDA opens a context on every card it can see), so it is device 0 there
+export CUDA_VISIBLE_DEVICES=$idx
 out=$run/raw/$name; mkdir -p "$out"
-args=(); for a in "$@"; do a=${a//\{out\}/$out}; args+=("${a//\{gpu\}/$idx}"); done
+args=(); for a in "$@"; do a=${a//\{out\}/$out}; args+=("${a//\{gpu\}/0}"); done
 nvidia-smi -i "$idx" --query-gpu=timestamp,clocks.sm,temperature.gpu,power.draw,memory.used,utilization.gpu,clocks_event_reasons.active,pcie.link.gen.current \
   --format=csv,nounits -lms 500 > "$run/$name.gpu.csv" & smi=$!
 ( while sleep 1; do awk '/^(MemAvailable|Cached|SwapFree|Mlocked|Unevictable)/{printf "%s%d ", $1, $2/1024} END{print ""}' /proc/meminfo; done ) > "$run/$name.ram.txt" & ram=$!

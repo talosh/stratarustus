@@ -35,8 +35,9 @@ kernels' bits: pass). `moe_q6k` and `prefill_kernels` skip silently unless `WM_G
 Host paths, the SSH user for the P5000 host, and host-specific installation notes are in `local/HOST_PATHS.md`
 (gitignored). Placeholders below: `$P40_DATA` (model data), `$P40_INSTALL` (planned production install).
 
-- **GPU index.** With `CUDA_DEVICE_ORDER=PCI_BUS_ID` the P40 is device 0; the second card (M6000) is not used.
-  Scripts find the P40 by name.
+- **GPU index.** With `CUDA_DEVICE_ORDER=PCI_BUS_ID` the P40 is device 0; the second card (M6000) must stay out of every run and check (owner).
+  Scripts find the P40 by name and set `CUDA_VISIBLE_DEVICES` to it. For anything run by hand (GPU tests included):
+  `export CUDA_VISIBLE_DEVICES=0` first.
 - **Test pin (every P40 test).** `bench/p40/pin_check.sh --apply` (sudo) sets application clocks 3615/1366 MHz and
   persistence mode; without `--apply` it only checks and fails if the pin is missing. The pin is lost on reboot and on
   any driver reload/reinstall: P001 ran at 1303 MHz because of that. Record clocks, temperature and throttle reasons
