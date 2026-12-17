@@ -1,0 +1,5 @@
+src-2k: 256 positions; RW 1.8881  none 1.8810  gpu-x2f 1.8826  gpu-x2 1.8761  gpu-int8 1.8834
+pooled NLL none - RW: -0.00711 nats/token (95% CI -0.04196 .. +0.03000); none 1.88099 vs 1.88809
+pooled NLL gpu-x2f - RW: -0.00548 nats/token (95% CI -0.02208 .. +0.01114); gpu-x2f 1.88262 vs 1.88809
+pooled NLL gpu-x2 - RW: -0.01200 nats/token (95% CI -0.05606 .. +0.02692); gpu-x2 1.87610 vs 1.88809
+pooled NLL gpu-int8 - RW: -0.00467 nats/token (95% CI -0.02211 .. +0.01191); gpu-int8 1.88342 vs 1.88809

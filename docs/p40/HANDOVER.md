@@ -1,11 +1,11 @@
-# HANDOVER — branch `p40` (single Tesla P40, 96K context)
+# HANDOVER — branch `p40-seamless` (single Tesla P40, 96K context)
 
 Read AGENTS.md, then this file, then [STATUS.md](STATUS.md) (this folder). Design and order of work: [PLAN.md](PLAN.md). Ledger: [EXPERIMENTS.md](EXPERIMENTS.md); machine facts: [HARDWARE.md](HARDWARE.md).
 
 ## Goal (owner, 2026-12-14)
 
 - The fastest correct Qwen4-35B-A3B engine on **one Tesla P40 (24 GB) with 96K context**, served as one llama-ctl
-  profile on the P40 host. Branch `p40`, separate from production on the 2x P5000 host (main, q6-rc2).
+  profile on the P40 host. Branch `p40-seamless` (`p40` with `seamless` merged in, 2026-12-17), separate from production on the 2x P5000 host (main, q6-rc2).
 - Starting quant: **Q6** (owner, 2026-12-15). With experts streamed from RAM it decodes within 7% of Q4 (P012).
 - MTP comes after the basics: prompt speed, decode, 96K (owner, 2026-12-15).
 

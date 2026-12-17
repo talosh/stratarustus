@@ -1,0 +1,12 @@
+arm                  arith            code            json       needle32k       needle96k             all   free: same-as-ref  mean-prefix  tok-agree
+int8             20/60  33%       23/24  96%       40/40 100%        8/8  100%        8/8  100%    99/140 [63,78]    1/24       51.2     0.244
+x2f              21/60  35%       24/24 100%       40/40 100%        8/8  100%        8/8  100%   101/140 [64,79]   12/24      146.2     0.675
+x2               22/60  37%       23/24  96%       40/40 100%        8/8  100%        8/8  100%   101/140 [64,79]    9/24      135.1     0.598
+split            22/60  37%       24/24 100%       40/40 100%        8/8  100%        8/8  100%   102/140 [65,80]    8/24      133.3     0.608
+exact            20/60  33%       23/24  96%       40/40 100%        8/8  100%        0/0    0%    91/132 [61,76]   24/24      231.2     1.000
+
+paired against int8 (items where the two disagree on correctness; McNemar exact two-sided p):
+  x2f        right where int8 wrong:   5   wrong where int8 right:   3   p = 0.727
+  x2         right where int8 wrong:   5   wrong where int8 right:   3   p = 0.727
+  split      right where int8 wrong:   6   wrong where int8 right:   3   p = 0.508
+  exact      right where int8 wrong:   3   wrong where int8 right:   3   p = 1.000

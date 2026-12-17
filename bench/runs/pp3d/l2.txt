@@ -1,0 +1,17 @@
+x2f        vs f32: n=202 KL mean 2.083e-04 p50 1.656e-07 max 1.153e-02; top-1 100.00%  top-5 overlap 98.61%
+x2         vs f32: n=202 KL mean 1.218e-04 p50 1.522e-08 max 8.973e-03; top-1 100.00%  top-5 overlap 99.41%
+int8       vs f32: n=202 KL mean 4.381e-03 p50 2.985e-04 max 1.823e-01; top-1 98.51%  top-5 overlap 94.16%
+x2f-attn   vs f32: n=202 KL mean 4.269e-03 p50 3.508e-04 max 1.396e-01; top-1 98.51%  top-5 overlap 95.05%
+x2-attn    vs f32: n=202 KL mean 4.481e-03 p50 3.762e-04 max 1.238e-01; top-1 98.51%  top-5 overlap 94.36%
+x2f-gdn    vs f32: n=202 KL mean 6.071e-03 p50 3.549e-04 max 4.714e-01; top-1 98.51%  top-5 overlap 93.96%
+x2-gdn     vs f32: n=202 KL mean 5.245e-03 p50 2.985e-04 max 2.516e-01; top-1 99.01%  top-5 overlap 94.16%
+x2f-shexp  vs f32: n=202 KL mean 4.134e-03 p50 3.267e-04 max 1.604e-01; top-1 98.02%  top-5 overlap 94.65%
+x2-shexp   vs f32: n=202 KL mean 4.390e-03 p50 3.780e-04 max 1.426e-01; top-1 98.51%  top-5 overlap 94.46%
+x2f-gr     vs f32: n=202 KL mean 2.507e-03 p50 2.569e-04 max 4.707e-02; top-1 98.51%  top-5 overlap 95.35%
+x2-gr      vs f32: n=202 KL mean 4.809e-03 p50 3.546e-04 max 2.057e-01; top-1 99.50%  top-5 overlap 94.95%
+x2f-ple    vs f32: n=202 KL mean 4.381e-03 p50 2.985e-04 max 1.823e-01; top-1 98.51%  top-5 overlap 94.16%
+x2-ple     vs f32: n=202 KL mean 4.381e-03 p50 2.985e-04 max 1.823e-01; top-1 98.51%  top-5 overlap 94.16%
+x2f-head   vs f32: n=202 KL mean 4.226e-03 p50 3.151e-04 max 1.749e-01; top-1 98.51%  top-5 overlap 94.36%
+x2-head    vs f32: n=202 KL mean 4.226e-03 p50 3.151e-04 max 1.749e-01; top-1 98.51%  top-5 overlap 94.36%
+x2f        vs CPU x2f: n=202 KL mean 2.349e-04 p50 7.879e-07 max 1.381e-02; top-1 99.50%  top-5 overlap 98.51%
+x2         vs CPU x2a: n=202 KL mean 1.490e-05 p50 1.563e-07 max 7.837e-04; top-1 100.00%  top-5 overlap 99.21%

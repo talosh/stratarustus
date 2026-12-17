@@ -1,0 +1,7 @@
+binary: 066fbd25e91c736454c0dd812d4e089667997d29f1573154863498e6de56df17  target/rc2-d7a9eb0/strata-wm
+K: 256
+configs: exact prod
+### src-8k (8192 tokens) [configs: exact prod]
+-- ref exact vs prod
+reference src-8k/exact: 256 positions
+src-8k/prod: n=256 KL mean 1.310e-02 p50 2.326e-04 max 3.927e-01; top-1 96.48%  top-5 overlap 90.78%

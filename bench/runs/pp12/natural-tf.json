@@ -1,0 +1,119 @@
+{
+ "/mnt/StorageMedia/agent/pp-route/tf/int8.routes": {
+  "decisions": 81920,
+  "positions": 2048,
+  "layers": 40,
+  "identical": 26589,
+  "order_only": 29511,
+  "set_mismatch": 25820,
+  "set_mismatch_rate": 0.315185546875,
+  "replaced": 29531,
+  "changed_mass_mean_per_mismatch": 0.10609893761576124,
+  "changed_mass_total": 2739.474569238955,
+  "ref_margin89_median_all": 0.0281982421875,
+  "ref_margin89_median_mismatch": 0.013783454895019531,
+  "first_divergent_pos": 0,
+  "mean_overlap": 0.9549392700195313,
+  "top_layers": [
+   [
+    27,
+    1040
+   ],
+   [
+    30,
+    994
+   ],
+   [
+    29,
+    984
+   ],
+   [
+    31,
+    964
+   ],
+   [
+    24,
+    950
+   ]
+  ],
+  "repeated_records": 0
+ },
+ "/mnt/StorageMedia/agent/pp-route/tf/x2f.routes": {
+  "decisions": 81920,
+  "positions": 2048,
+  "layers": 40,
+  "identical": 48138,
+  "order_only": 19808,
+  "set_mismatch": 13974,
+  "set_mismatch_rate": 0.1705810546875,
+  "replaced": 15624,
+  "changed_mass_mean_per_mismatch": 0.10437350872430137,
+  "changed_mass_total": 1458.5154109133873,
+  "ref_margin89_median_all": 0.0281982421875,
+  "ref_margin89_median_mismatch": 0.01125192642211914,
+  "first_divergent_pos": 6,
+  "mean_overlap": 0.97615966796875,
+  "top_layers": [
+   [
+    27,
+    718
+   ],
+   [
+    30,
+    688
+   ],
+   [
+    33,
+    670
+   ],
+   [
+    29,
+    670
+   ],
+   [
+    31,
+    659
+   ]
+  ],
+  "repeated_records": 0
+ },
+ "/mnt/StorageMedia/agent/pp-route/tf/x2.routes": {
+  "decisions": 81920,
+  "positions": 2048,
+  "layers": 40,
+  "identical": 56399,
+  "order_only": 15790,
+  "set_mismatch": 9731,
+  "set_mismatch_rate": 0.11878662109375,
+  "replaced": 10645,
+  "changed_mass_mean_per_mismatch": 0.10213152403235394,
+  "changed_mass_total": 993.8418603588361,
+  "ref_margin89_median_all": 0.0281982421875,
+  "ref_margin89_median_mismatch": 0.009888648986816406,
+  "first_divergent_pos": 53,
+  "mean_overlap": 0.9837570190429688,
+  "top_layers": [
+   [
+    33,
+    523
+   ],
+   [
+    27,
+    521
+   ],
+   [
+    29,
+    515
+   ],
+   [
+    30,
+    505
+   ],
+   [
+    31,
+    496
+   ]
+  ],
+  "repeated_records": 0
+ }
+}

@@ -15,7 +15,7 @@ use wm_cuda::DeviceBuffer;
 pub mod stream;
 pub mod tier;
 mod tp;
-pub use tp::{TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
+pub use tp::{calib_flush, replay_header, replay_stats, token_hash, KvStorage, ReplayStats, StateOpts, TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
 
 const D: usize = 2048;
 const H: usize = 8192;
@@ -227,6 +227,8 @@ impl DevMat {
 
 /// An activation vector quantised to int8 per 32-block (for the DP4A matvecs).
 struct Qx {
+    /// PP-4: the mode's extra buffers (owned; unregistered before `q` is freed)
+    _reg: Option<cu::QxReg>,
     q: DeviceBuffer<i8>,
     d: DeviceBuffer<f32>,
     n: usize,
@@ -234,8 +236,8 @@ struct Qx {
 impl Qx {
     fn new(cap: usize) -> R<Self> {
         let q = DeviceBuffer::new(cap).map_err(e)?;
-        cu::qx_register(&q).map_err(e)?;
-        Ok(Qx { q, d: DeviceBuffer::new(cap / 32).map_err(e)?, n: 0 })
+        let reg = cu::qx_register(&q).map_err(e)?;
+        Ok(Qx { _reg: reg, q, d: DeviceBuffer::new(cap / 32).map_err(e)?, n: 0 })
     }
     fn set(&mut self, x: &DeviceBuffer<f32>, n: usize) -> R<&Self> {
         cu::quantize_x_q8(x, &mut self.q, &mut self.d, n).map_err(e)?;
@@ -945,6 +947,40 @@ impl<'a> AnyEngine<'a> {
             AnyEngine::Tp(en) => AnyState::Tp(en.new_state_ctx(cap)?),
         })
     }
+    /// SC-1: a state with explicit options (H2 only).
+    pub fn new_state_opts(&self, cap: usize, opts: StateOpts) -> R<AnyState> {
+        match self {
+            AnyEngine::Tp(en) => Ok(AnyState::Tp(en.new_state_opts(cap, opts)?)),
+            AnyEngine::Layers(_) => Err("background sessions need --tp".into()),
+        }
+    }
+    /// SC-1: give back what the state rebuilds on demand (H2; a no-op otherwise).
+    pub fn trim(&self, st: &mut AnyState) {
+        if let (AnyEngine::Tp(en), AnyState::Tp(s)) = (self, st) {
+            en.trim(s);
+        }
+    }
+    /// SC-1: a background session becomes the foreground (paged KV promoted when it fits). Returns whether it was.
+    pub fn adopt(&self, st: &mut AnyState) -> R<bool> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.adopt(s),
+            _ => Ok(false),
+        }
+    }
+    /// SC-1: free device memory per card (H2), bytes.
+    pub fn free_mem(&self) -> R<Vec<usize>> {
+        match self {
+            AnyEngine::Tp(en) => en.free_mem(),
+            AnyEngine::Layers(_) => Ok(vec![]),
+        }
+    }
+    /// SC-1: wait for the devices (between sessions).
+    pub fn sync(&self) -> R<()> {
+        match self {
+            AnyEngine::Tp(en) => en.sync(),
+            AnyEngine::Layers(_) => wm_cuda::synchronize().map_err(|e| e.to_string()),
+        }
+    }
     /// Host enqueue time of the last forward (µs), when the engine records it (H2).
     pub fn enqueue_us(st: &AnyState) -> Option<f64> {
         match st {
@@ -1061,6 +1097,37 @@ impl<'a> AnyEngine<'a> {
             _ => self.prefill(st, tokens, next).map(|_| tokens.len()),
         }
     }
+    /// SC: see `TpEngine::mem_log`
+    pub fn mem_log(&self, label: &str) {
+        if let AnyEngine::Tp(en) = self {
+            en.mem_log(label);
+        }
+    }
+    /// SC: see `TpEngine::short_window`
+    pub fn short_window(&self, st: &AnyState) -> Option<usize> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.short_window(s),
+            _ => None,
+        }
+    }
+    /// SC: feed prompt rows through decode's windows of w rows (no chunk setup), drafter rows included when the state
+    /// has them; bit-identical to `prefill` of the same rows is not claimed (different kernels), the state is exact.
+    pub fn feed_rows(&self, st: &mut AnyState, tokens: &[u32], next: u32, w: usize) -> R<()> {
+        match (self, &mut *st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => {
+                let mut off = 0;
+                for c in tokens.chunks(w.clamp(1, 8)) {
+                    en.prefill_window(s, c)?;
+                    off += c.len();
+                    if en.has_mtp() && en.state_has_mtp(s) {
+                        en.mtp_prefill_rows(s, c, tokens.get(off).copied().unwrap_or(next))?;
+                    }
+                }
+                Ok(())
+            }
+            _ => self.prefill(st, tokens, next),
+        }
+    }
     pub fn prefill(&self, st: &mut AnyState, tokens: &[u32], next: u32) -> R<()> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) if en.chunked_prefill_on() => en.prefill_chunks(s, tokens, next),
@@ -1071,7 +1138,7 @@ impl<'a> AnyEngine<'a> {
                 for c in tokens.chunks(w) {
                     en.prefill_window(s, c)?;
                     off += c.len();
-                    if en.has_mtp() {
+                    if en.has_mtp() && en.state_has_mtp(s) {
                         en.mtp_prefill_rows(s, c, tokens.get(off).copied().unwrap_or(next))?;
                     }
                 }

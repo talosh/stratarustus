@@ -1,0 +1,12 @@
+Traceback (most recent call last):
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/bg_test.py", line 218, in <module>
+    main()
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/bg_test.py", line 118, in main
+    e = Eng(exe, trunk, ple, ctx, env)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/bg_test.py", line 32, in __init__
+    self.info = self.until(lambda l: l.startswith("READY"), 900)[-1]
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/bg_test.py", line 49, in until
+    raise RuntimeError("the engine ended")
+RuntimeError: the engine ended

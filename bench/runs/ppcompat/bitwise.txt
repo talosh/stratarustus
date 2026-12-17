@@ -1,0 +1,4 @@
+src-2k int8 == prod: byte-identical
+src-8k int8 == prod: byte-identical
+window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33)
+rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3)

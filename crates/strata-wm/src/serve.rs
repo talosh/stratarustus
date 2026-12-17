@@ -21,8 +21,10 @@
 //! for a point-mass draft: draft d is kept with probability p(d), otherwise the token is drawn from p without d.
 //!
 //! Prefix reuse: the state stays between requests. A prompt that extends the tokens fed so far continues from there
-//! (RESUME n). Q6F-I1: each prompt also leaves a checkpoint just after its last <|im_start|> (host copy of the
-//! recurrent and ring state, ~40-80 MiB, the last two kept); a prompt that diverges after a checkpoint (a template
+//! (RESUME n). Q6F-I1: a prompt also leaves checkpoints just after the <|im_start|> of its last replies, the one it asks
+//! for included (host copies of the recurrent and ring state, ~40-80 MiB each, the last `WM_CKPT_KEEP` kept, default 4):
+//! a client that leaves out all but the k newest thoughts edits the reply k+1 back at every step, and resumes there with
+//! k+1 or more kept. A prompt that diverges after a checkpoint (a template
 //! that rewrites the previous assistant turn, e.g. dropping its reasoning) rewinds there and feeds only the rest
 //! (RESUME p). Anything else starts a fresh state. `WM_CKPT=0` disables checkpoints.
 use std::collections::VecDeque;
@@ -31,6 +33,9 @@ use std::sync::mpsc;
 use std::time::Instant;
 use wm_core::gguf::GgufFile;
 use wm_engine::{AnyEngine, AnyState};
+
+#[path = "serve_bg.rs"]
+mod bg;
 
 const EOS: [u32; 2] = [248046, 248044]; // <|im_end|>, <|endoftext|> (generation_config.json)
 const VOCAB: usize = 248320;
@@ -41,6 +46,128 @@ const CKPT_MIN: usize = 0;
 /// Q6F-I1: `WM_CKPT=0` disables prompt-end checkpoints.
 fn ckpt_off() -> bool {
     std::env::var("WM_CKPT").as_deref() == Ok("0")
+}
+
+/// How many checkpoints are kept (`WM_CKPT_KEEP`, default 4).
+fn ckpt_keep() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_CKPT_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 32))
+}
+const THINK: u32 = 248068;
+const THINK_END: u32 = 248069;
+/// The newest replies with a thought whose checkpoints are kept, however many replies without one came since.
+const CKPT_THOUGHTS: usize = 4;
+/// The positions just after the <|im_start|> of the prompt's last `CKPT_THOUGHTS` replies that hold a thought
+/// (`<|im_start|>assistant\n<think>` not closed at once), ascending. A client that keeps only its newest thoughts will
+/// edit the prompt at one of these.
+fn thought_positions(ids: &[u32]) -> Vec<usize> {
+    let n = ids.len();
+    let mut at: Vec<usize> = (0..n.saturating_sub(5)).rev().filter(|&i| ids[i] == IM_START && ids[i + 3] == THINK && ids[i + 4] != THINK_END).take(CKPT_THOUGHTS).map(|i| i + 1).collect();
+    at.reverse();
+    at
+}
+/// Where a request that has `fed` tokens already takes its checkpoints, ascending: just after the <|im_start|> of each of
+/// the prompt's last `keep` turns of the same role as its last one (the reply asked for) and of its last replies with a
+/// thought, at least one row before the end.
+fn ckpt_positions(ids: &[u32], fed: usize, keep: usize) -> Vec<usize> {
+    let n = ids.len();
+    let Some(last) = ids[..n.saturating_sub(1)].iter().rposition(|&t| t == IM_START) else {
+        return vec![];
+    };
+    let role = ids[last + 1];
+    let mut at: Vec<usize> = (0..=last).rev().filter(|&i| ids[i] == IM_START && ids[i + 1] == role).take(keep).map(|i| i + 1).collect();
+    at.extend(thought_positions(ids));
+    at.sort_unstable();
+    at.dedup();
+    at.retain(|&p| p > fed + CKPT_MIN && p + 1 < n);
+    at
+}
+/// Which held checkpoint makes room for a new one (None: there is room): the oldest that is not at a thought.
+fn ckpt_evict(held: &[usize], thoughts: &[usize], keep: usize) -> Option<usize> {
+    if held.len() < keep + thoughts.len() {
+        return None;
+    }
+    Some(held.iter().position(|p| !thoughts.contains(p)).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod ckpt_tests {
+    use super::{ckpt_evict, ckpt_positions, thought_positions, IM_START as S, THINK as T, THINK_END as E};
+    const A: u32 = 1; // assistant
+    const U: u32 = 2; // user (tool results)
+    /// system, user, then `replies` x (assistant, tool result), then the header of the reply asked for
+    fn prompt(replies: usize) -> (Vec<u32>, Vec<usize>) {
+        let mut ids = vec![S, 3, 9, S, U, 9];
+        let mut heads = vec![];
+        for _ in 0..replies {
+            heads.push(ids.len() + 1);
+            ids.extend([S, A, 9, 9, S, U, 9]);
+        }
+        heads.push(ids.len() + 1);
+        ids.extend([S, A, 9, 9]);
+        (ids, heads)
+    }
+    #[test]
+    fn the_last_replies_only_oldest_first() {
+        let (ids, heads) = prompt(8);
+        assert_eq!(ckpt_positions(&ids, 0, 4), heads[5..]);
+        assert_eq!(ckpt_positions(&ids, 0, 1), heads[8..]);
+    }
+    #[test]
+    fn nothing_that_is_fed_already() {
+        let (ids, heads) = prompt(8);
+        assert_eq!(ckpt_positions(&ids, heads[6], 4), heads[7..]);
+        assert_eq!(ckpt_positions(&ids, ids.len(), 4), Vec::<usize>::new());
+    }
+    /// replies with (true) or without a thought, then the header of the reply asked for
+    fn thinking(replies: &[bool]) -> (Vec<u32>, Vec<usize>) {
+        let mut ids = vec![S, 3, 9, S, U, 9];
+        let mut heads = vec![];
+        for &t in replies {
+            heads.push(ids.len() + 1);
+            ids.extend(if t { [S, A, 7, T, 9, E, S, U, 9] } else { [S, A, 7, T, E, 9, S, U, 9] });
+        }
+        heads.push(ids.len() + 1);
+        ids.extend([S, A, 7, T, 7]);
+        (ids, heads)
+    }
+    #[test]
+    fn a_thought_keeps_its_checkpoint_past_replies_without_one() {
+        let mut r = vec![true, true];
+        r.extend([false; 9]);
+        let (ids, heads) = thinking(&r);
+        assert_eq!(thought_positions(&ids), heads[..2]);
+        let at = ckpt_positions(&ids, 0, 4);
+        assert!(at.contains(&heads[0]) && at.contains(&heads[1]));
+        assert_eq!(at.len(), 6);
+    }
+    #[test]
+    fn only_the_newest_thoughts() {
+        let (ids, heads) = thinking(&[true; 9]);
+        assert_eq!(thought_positions(&ids), heads[5..9]);
+    }
+    #[test]
+    fn eviction_spares_the_thoughts() {
+        assert_eq!(ckpt_evict(&[10, 20, 30, 40], &[10], 4), None);
+        assert_eq!(ckpt_evict(&[10, 20, 30, 40, 50], &[10], 4), Some(1));
+        assert_eq!(ckpt_evict(&[10, 20, 30, 40, 50, 60], &[10, 20], 4), Some(2));
+        assert_eq!(ckpt_evict(&[10, 20, 30, 40], &[], 4), Some(0));
+    }
+    #[test]
+    fn short_prompts() {
+        assert!(ckpt_positions(&[], 0, 4).is_empty());
+        assert!(ckpt_positions(&[9, 9, 9], 0, 4).is_empty());
+        let (ids, heads) = prompt(1);
+        assert_eq!(ckpt_positions(&ids, 0, 4), heads);
+    }
+    /// The case it is for: with k thoughts kept, the reply edited at the next step is k+1 back and must still be held.
+    #[test]
+    fn covers_the_reply_that_loses_its_thought() {
+        for k in 1..=3 {
+            let (ids, heads) = prompt(10);
+            assert!(ckpt_positions(&ids, 0, 4).contains(&heads[10 - k]), "k={k}");
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +189,7 @@ struct Req {
     allowed: Vec<u32>,       // allowed=a,b,...: the LP line lists these ids instead of the top K
     mtp_depth: Option<usize>, // Q6F-D: mtp_depth=N (0 = no drafts) for this request (default: the engine's)
     mtp_min: Option<f32>,     // Q6F-D: mtp_min=F chain cut for this request
+    lenient: Option<f32>,     // T043: lenient=F also keep a draft the model rates at least F x its top token (lossy)
     ids: Vec<u32>,
 }
 
@@ -151,6 +279,7 @@ fn parse_gen(line: &str) -> Result<Req, String> {
         allowed: vec![],
         mtp_depth: None,
         mtp_min: None,
+        lenient: None,
         ids: vec![],
     };
     for kv in &w[2..w.len() - 1] {
@@ -187,6 +316,7 @@ fn parse_gen(line: &str) -> Result<Req, String> {
             "logit_bias" => r.bias = parse_bias(v)?,
             "mtp_depth" => r.mtp_depth = Some((f()? as usize).min(7)),
             "mtp_min" => r.mtp_min = Some(f()? as f32),
+            "lenient" => r.lenient = Some(f()? as f32),
             "hold" => return Err("hold: not supported by strata-wm (READY does not offer it)".into()),
             // hints only (the conversation checkpoint, the shared-prefix pin, the speed-projection vector): no effect on
             // what is computed here, so accepted and ignored
@@ -483,7 +613,7 @@ struct Server<'a> {
     en: AnyEngine<'a>,
     st: Option<AnyState>,
     resident: Vec<u32>, // tokens fed into `st`
-    /// Q6F-I1: prompt-end checkpoints of `st` (oldest first, at most 2), each valid while `resident` keeps its prefix
+    /// Q6F-I1: checkpoints of `st` (oldest first, at most `ckpt_keep()`), each valid while `resident` keeps its prefix
     ckpts: Vec<wm_engine::TpCheckpoint>,
     max_ctx: usize,
     mtp: bool,
@@ -493,6 +623,8 @@ struct Server<'a> {
     pending: VecDeque<String>,
     quit: bool,
     out: Out,
+    /// SC-2: background sessions and jobs
+    bg: bg::Bg,
 }
 
 impl Server<'_> {
@@ -516,6 +648,11 @@ impl Server<'_> {
             self.out.line(&format!("ERR context: the prompt has {n} tokens, the context holds {}", self.max_ctx));
             return Ok(());
         }
+        // SC-2: a background session that holds more of this prompt than the foreground becomes the foreground
+        self.bg_take_lines();
+        self.bg.fg_s = 0.0;
+        self.bg.bg_s = 0.0;
+        let adopted = self.bg_adopt(&q.ids);
         // prefix reuse: continue when the prompt extends what the state holds
         let reuse = !self.resident.is_empty() && n > self.resident.len() && q.ids[..self.resident.len()] == self.resident[..];
         let common = self.resident.iter().zip(&q.ids).take_while(|(a, b)| a == b).count();
@@ -531,7 +668,7 @@ impl Server<'_> {
             q.max_new,
             if q.greedy() { "greedy".to_string() } else { format!("T={} top_k={} top_p={} min_p={}", q.temperature, q.top_k, q.top_p, q.min_p) },
             self.resident.len(),
-            if reuse { "resume".to_string() } else if let Some(i) = ck { format!("restore {}", self.ckpts[i].pos) } else { "fresh".to_string() }
+            if adopted.is_some() { "adopt".to_string() } else if reuse { "resume".to_string() } else if let Some(i) = ck { format!("restore {}", self.ckpts[i].pos) } else { "fresh".to_string() }
         );
         if !reuse && !self.resident.is_empty() && std::env::var_os("WM_SERVE_TRACE").is_some() {
             let w = |v: &[u32]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",");
@@ -560,16 +697,15 @@ impl Server<'_> {
         let mut cancelled = false;
         // Q6F-I1: the checkpoint position: just after the prompt's last <|im_start|> (the turn header the next request
         // repeats even when the template rewrites this turn), when it leaves at least one row for a second pass
-        let cpos = if ckpt_off() { None } else { q.ids[..n - 1].iter().rposition(|&t| t == IM_START).map(|i| i + 1).filter(|&p| p > fed + CKPT_MIN && p + 1 < n) };
+        let cpos = if ckpt_off() { vec![] } else { ckpt_positions(&q.ids, fed, ckpt_keep()) };
         let mut pieces = vec![];
         if fed + 1 < n {
-            match cpos {
-                Some(p) => {
-                    pieces.push((fed, p, true));
-                    pieces.push((p, n - 1, false));
-                }
-                None => pieces.push((fed, n - 1, false)),
+            let mut a = fed;
+            for p in cpos {
+                pieces.push((a, p, true));
+                a = p;
             }
+            pieces.push((a, n - 1, false));
         }
         for (a, b, take_ck) in pieces {
             if cancelled {
@@ -588,8 +724,8 @@ impl Server<'_> {
             if take_ck && fed == b && !cancelled {
                 let t_c = Instant::now();
                 if let Some(c) = self.en.checkpoint(&mut st)? {
-                    if self.ckpts.len() == 2 {
-                        self.ckpts.remove(0);
+                    while let Some(i) = ckpt_evict(&self.ckpts.iter().map(|c| c.pos).collect::<Vec<_>>(), &thought_positions(&q.ids), ckpt_keep()) {
+                        self.ckpts.remove(i);
                     }
                     self.ckpts.push(c);
                     eprintln!("[serve] checkpoint at {fed} in {:.1} ms", t_c.elapsed().as_secs_f64() * 1e3);
@@ -682,15 +818,24 @@ impl Server<'_> {
         let mut next_drafts: Vec<(u32, f32)> = vec![];
         let depth = q.mtp_depth.unwrap_or(self.depth);
         let chain_min = q.mtp_min.unwrap_or(self.chain_min);
+        // T043: lossy acceptance (sampled requests only; 0 = exact); default from WM_SPEC_LENIENT
+        static LN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let ln_env = *LN.get_or_init(|| std::env::var("WM_SPEC_LENIENT").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0));
+        let lenient = q.lenient.unwrap_or(ln_env).clamp(0.0, 1.0) as f64;
+        let (mut ln_pos, mut ln_fired, mut ln_tv) = (0usize, 0usize, 0.0f64);
         let use_mtp = self.mtp && depth > 0;
         if finish != "stop" && made < max_new && use_mtp {
             next_drafts = self.en.mtp_drafts(&mut st, &[], 0, cur, depth, chain_min)?;
         }
+        let mut mark = Instant::now();
         while finish != "stop" && made < max_new {
             if self.poll_stop() {
                 finish = "cancel";
                 break;
             }
+            // SC-2: a background slice between decode steps, within its share of the time
+            self.bg_between(mark.elapsed().as_secs_f64());
+            mark = Instant::now();
             let room = max_new - made; // tokens still allowed; a window of d drafts emits up to d + 1
             let mut drafts: Vec<u32> = std::mem::take(&mut next_drafts).into_iter().map(|x| x.0).collect();
             drafts.truncate(room.saturating_sub(1).min(depth));
@@ -757,7 +902,21 @@ impl Server<'_> {
                     let d = if dev_top { pick(&self.en, &mut st, &trows[i], true, i, &s2)? } else { dist(&rows[i], &q, &s2) };
                     if i < drafts.len() {
                         let pd = d.iter().find(|x| x.0 == drafts[i]).map_or(0.0, |x| x.1);
-                        if rng.uniform() < pd {
+                        let mut ok = rng.uniform() < pd;
+                        if lenient > 0.0 {
+                            // T043: kept whatever the draw when the model rates it near its own top token; the emitted
+                            // token's distribution is then the draft alone: total variation 1 - p(draft) against exact
+                            let pmax = d.iter().fold(0.0f64, |m, x| m.max(x.1 as f64));
+                            ln_pos += 1;
+                            if pd as f64 >= lenient * pmax {
+                                ln_tv += 1.0 - pd as f64;
+                                if !ok {
+                                    ln_fired += 1;
+                                }
+                                ok = true;
+                            }
+                        }
+                        if ok {
                             toks.push(drafts[i]);
                             s2.push(drafts[i]);
                             continue;
@@ -806,6 +965,12 @@ impl Server<'_> {
             if made > 1 { (made - 1) as f64 / (dec_ms / 1e3).max(1e-9) } else { 0.0 },
             (n - start) as f64 / (prompt_ms / 1e3).max(1e-9)
         ));
+        if lenient > 0.0 {
+            eprintln!("[spec] lenient {lenient}: {ln_pos} draft positions, {ln_fired} kept only by the rule, distortion {:.4} per token ({made} tokens)", ln_tv / made.max(1) as f64);
+        }
+        if bg::trace_on() {
+            eprintln!("[serve] DONE {made} tokens, prompt {n} ({prompt_ms:.0} ms), decode {dec_ms:.0} ms, {finish}, drafts {accepted}/{drafted}");
+        }
         self.out.line(&format!("DONE {made} {n} {prompt_ms:.1} {dec_ms:.1} {finish} {accepted} {drafted} {start} 0 0"));
         Ok(())
     }
@@ -1005,25 +1170,34 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         pending: VecDeque::new(),
         quit: false,
         out: Out(std::io::stdout()),
+        bg: bg::Bg::new(),
     };
     s.fresh_state()?;
     s.out.line(&format!(
-        "INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model={model_name} layers=40 vocab={VOCAB} chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec={} images=0 loop=0",
-        if mtp { "mtp" } else { "off" }
+        "INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model={model_name} layers=40 vocab={VOCAB} chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec={} images=0 loop=0 bg_sessions={} bg_jobs=1",
+        if mtp { "mtp" } else { "off" },
+        s.bg.cfg.sessions
     ));
     s.out.line(&format!("READY {max_ctx} stop"));
     while !s.quit {
-        let line = match s.pending.pop_front() {
-            Some(l) => l,
-            None => match s.rx.recv() {
-                Ok(Ctl::Line(l)) => l,
-                Ok(Ctl::Eof) | Err(_) => break,
+        // SC-2: while the foreground is idle, background jobs run until a line arrives
+        let idle = if s.pending.is_empty() { s.bg_idle() } else { None };
+        let line = match idle {
+            Some(Ctl::Line(l)) => l,
+            Some(Ctl::Eof) => break,
+            None => match s.pending.pop_front() {
+                Some(l) => l,
+                None => match s.rx.recv() {
+                    Ok(Ctl::Line(l)) => l,
+                    Ok(Ctl::Eof) | Err(_) => break,
+                },
             },
         };
         let l = line.trim();
         match l {
             "" | "STOP" => continue,
             "QUIT" => break,
+            _ if bg::is_job_line(l) => s.bg_line(l),
             _ if l.starts_with("GEN ") => match parse_gen(l) {
                 Ok(q) => {
                     if let Err(e) = s.run(q) {

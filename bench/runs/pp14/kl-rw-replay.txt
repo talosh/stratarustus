@@ -1,0 +1,17 @@
+## vs RW, routes replayed from RW
+none-rw         n=257 KL mean 1.338e-03 p50 8.025e-04 max 2.388e-02; top-1 98.05%  top-5 overlap 97.90%
+x2f-rw          n=257 KL mean 1.339e-03 p50 8.020e-04 max 2.387e-02; top-1 98.05%  top-5 overlap 97.90%
+int8-rw         n=257 KL mean 2.568e-03 p50 1.436e-03 max 3.851e-02; top-1 98.44%  top-5 overlap 96.58%
+q8-top80-rw     n=257 KL mean 1.329e-03 p50 7.890e-04 max 2.277e-02; top-1 98.05%  top-5 overlap 97.90%
+q8-top256-rw    n=257 KL mean 1.327e-03 p50 7.430e-04 max 2.250e-02; top-1 97.67%  top-5 overlap 97.98%
+q8-layer22-rw   n=257 KL mean 1.329e-03 p50 8.010e-04 max 2.366e-02; top-1 98.05%  top-5 overlap 97.98%
+q8-top1280-rw   n=257 KL mean 1.272e-03 p50 6.795e-04 max 2.182e-02; top-1 98.05%  top-5 overlap 97.74%
+q8-rand1280-rw  n=257 KL mean 1.359e-03 p50 8.155e-04 max 2.867e-02; top-1 98.05%  top-5 overlap 97.74%
+refit-hot-rw    n=257 KL mean 1.338e-03 p50 8.024e-04 max 2.392e-02; top-1 98.05%  top-5 overlap 97.90%
+refit-all-rw    n=257 KL mean 1.338e-03 p50 8.024e-04 max 2.392e-02; top-1 98.05%  top-5 overlap 97.90%
+## paired vs none-rw (reference RW)
+x2f-rw          pooled n=257: 1.338e-03 -> 1.339e-03 (+0.0%), 95% interval -0.1% .. +0.2%
+int8-rw         pooled n=257: 1.338e-03 -> 2.568e-03 (+91.9%), 95% interval +69.1% .. +110.2%
+q8-top256-rw    pooled n=257: 1.338e-03 -> 1.327e-03 (-0.8%), 95% interval -1.8% .. +0.3%
+q8-top1280-rw   pooled n=257: 1.338e-03 -> 1.272e-03 (-4.9%), 95% interval -7.8% .. -1.7%
+q8-rand1280-rw  pooled n=257: 1.338e-03 -> 1.359e-03 (+1.5%), 95% interval -2.1% .. +5.1%

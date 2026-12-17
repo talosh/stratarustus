@@ -1,0 +1,10 @@
+int8     n=257 KL mean 2.131e-02 p50 1.035e-02 max 3.061e-01; top-1 92.61%  top-5 overlap 90.74% | 
+int8-rp  n=257 KL mean 1.163e-03 p50 6.084e-04 max 1.538e-02; top-1 98.83%  top-5 overlap 97.20% | route replay: 18804 (position, layer, card) choices overridden
+x2       n=257 KL mean 5.800e-03 p50 1.863e-03 max 8.502e-02; top-1 96.11%  top-5 overlap 94.94% | 
+x2-rp    n=257 KL mean 4.597e-08 p50 2.379e-08 max 7.060e-07; top-1 100.00%  top-5 overlap 99.92% | route replay: 98 (position, layer, card) choices overridden
+x2f      n=257 KL mean 9.714e-03 p50 4.062e-03 max 1.208e-01; top-1 96.11%  top-5 overlap 93.93% | 
+x2f-rp   n=257 KL mean 7.665e-08 p50 4.102e-08 max 1.869e-06; top-1 100.00%  top-5 overlap 99.92% | route replay: 122 (position, layer, card) choices overridden
+x3       n=257 KL mean 3.504e-03 p50 1.070e-03 max 3.808e-02; top-1 97.67%  top-5 overlap 96.58% | 
+x3-rp    n=257 KL mean 3.041e-08 p50 1.583e-08 max 3.900e-07; top-1 100.00%  top-5 overlap 99.92% | route replay: 72 (position, layer, card) choices overridden
+act32    n=257 KL mean 3.565e-03 p50 1.434e-03 max 3.476e-02; top-1 96.89%  top-5 overlap 95.88% | 
+act32-rp n=257 KL mean 2.996e-08 p50 1.528e-08 max 3.048e-07; top-1 100.00%  top-5 overlap 99.92% | route replay: 72 (position, layer, card) choices overridden

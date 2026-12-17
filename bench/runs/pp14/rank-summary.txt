@@ -1,0 +1,13 @@
+calibration tokens 8192 from 4 files; total score 1.1267e+01
+coverage of the total score by the top N experts (cumulative):
+  top    80:  98.59%  (random 80:  0.78% expected)
+  top   160:  98.93%  (random 160:  1.56% expected)
+  top   256:  99.14%  (random 256:  2.50% expected)
+  top   320:  99.24%  (random 320:  3.12% expected)
+  top   640:  99.54%  (random 640:  6.25% expected)
+  top  1280:  99.78%  (random 1280: 12.50% expected)
+  top  2560:  99.92%  (random 2560: 25.00% expected)
+  top  5120:  99.99%  (random 5120: 50.00% expected)
+best whole layer: 22 (96.18% of the total); layer shares top 5: L22 96.18%, L39 1.54%, L26 0.42%, L36 0.28%, L37 0.27%
+selection count per expert: min 0 median 124 max 4856; experts never selected: 339
+median relative output change per expert ||dW a||^2/||W a||^2: 3.446e-04

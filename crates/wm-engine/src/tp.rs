@@ -10,8 +10,11 @@ use super::*;
 use std::ops::Range;
 
 mod mtp;
+mod donor;
 mod prefill;
+mod route;
 mod topk;
+pub use route::{calib_flush, replay_header, replay_stats, token_hash, ReplayStats};
 mod window;
 pub use topk::{TopRow, TOPK_MAX};
 
@@ -28,6 +31,8 @@ struct TpLayer {
     gate_exps: DeviceBuffer<u8>,
     up_exps: DeviceBuffer<u8>,
     down_exps: DeviceBuffer<u8>,
+    /// PP-14: donor down rows for listed experts (WM_DOWN_DONOR)
+    down_donor: Option<donor::DonorDown>,
     ff: usize,    // this card's ff per expert
     padded: bool, // experts in 212-byte blocks (E041, `WM_Q6_PAD=1`)
     /// A3: the QSA indexer of an attention layer (replicated on both cards; BF16 as in the GGUF)
@@ -94,6 +99,51 @@ pub(crate) fn kv_rows_h(upto: usize, cap: usize, h: usize) -> usize {
 pub(crate) const KV_HEADROOMS: [usize; 5] = [0, 8192, 4096, 2048, 1024];
 
 /// Q6F-I1: a host copy of a state's recurrent and ring buffers at position `pos` (`TpEngine::checkpoint`).
+/// SC-1: where a state keeps its attention KV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvStorage {
+    /// paged past 64K unless the whole KV fits (T023)
+    Auto,
+    Resident,
+    /// host-backed pages with a device pool (contexts past ATTN_MAX_CTX)
+    Paged,
+}
+
+/// SC-1: how a session state is built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateOpts {
+    pub kv: KvStorage,
+    /// paged KV is promoted to resident after a prompt when it fits (C8 / C10)
+    pub promote: bool,
+    /// the drafter's KV and scratch (when the engine has a drafter)
+    pub mtp: bool,
+}
+
+impl StateOpts {
+    /// The foreground default: `WM_KV_STORAGE=resident|paged|auto`, with the drafter.
+    pub fn from_env() -> Self {
+        let kv = match std::env::var("WM_KV_STORAGE").as_deref() {
+            Ok("paged") => KvStorage::Paged,
+            Ok("resident") => KvStorage::Resident,
+            _ => KvStorage::Auto,
+        };
+        StateOpts { kv, promote: true, mtp: true }
+    }
+    /// A background session: paged KV (the host holds it; the device keeps its pool), with the drafter's cache, so
+    /// that the session can become the foreground (its prompt pass writes the drafter rows as the foreground's does).
+    /// `WM_BG_MTP=0`: without it (such a session can be adopted only when the foreground runs without drafts).
+    pub fn background() -> Self {
+        StateOpts {
+            kv: match std::env::var("WM_BG_KV").as_deref() {
+                Ok("auto") => KvStorage::Auto,
+                Ok("resident") => KvStorage::Resident,
+                _ => KvStorage::Paged,
+            },
+            promote: false,
+            mtp: std::env::var("WM_BG_MTP").as_deref() != Ok("0") }
+    }
+}
+
 pub struct TpCheckpoint {
     pub pos: usize,
     bufs: Vec<Vec<f32>>,
@@ -113,6 +163,8 @@ pub struct TpState {
     /// The same token without the final GatedResidual and vocabulary head (prompt positions whose logits are unused).
     graph_nohead: Option<cu::Graph>,
     use_graph: bool,
+    /// SC-1: paged KV may be promoted to resident after a prompt (a background session: not until it is adopted)
+    promote: bool,
     /// Verify-window scratch (E056), created on first use.
     win: Option<window::WinState>,
     /// A4: chunked-prefill scratch, created on first use.
@@ -327,6 +379,9 @@ impl<'a> TpEngine<'a> {
                 let erows: Vec<Range<usize>> = (0..n_exp).map(|ex| r(ex * ff_all + ff * c, ff)).collect();
                 let q6 = |name: &str, rs: Option<&[Range<usize>]>, cs: Option<&[Range<usize>]>| -> R<DeviceBuffer<u8>> {
                     let (bb, ty, k, rows) = tensor(files, &b(name))?;
+                    // PP-16: zero-byte refit blocks (WM_Q6_PATCH), routed down projections only
+                    let patched = if name == "ffn_down_exps.weight" { donor::q6_patched(l, bb) } else { None };
+                    let bb: &[u8] = patched.as_deref().unwrap_or(bb);
                     if ty != dequant::Q6_K {
                         return Err(format!("{name}: H2 expects Q6_K experts"));
                     }
@@ -349,6 +404,10 @@ impl<'a> TpEngine<'a> {
                 } else {
                     (q6("ffn_gate_exps.weight", Some(&erows), None)?, q6("ffn_up_exps.weight", Some(&erows), None)?, q6("ffn_down_exps.weight", None, Some(&[r(ff * c, ff)]))?)
                 };
+                let down_donor = donor::load(l, c, ff, D)?;
+                if cfg.is_some() && donor::on() {
+                    return Err("WM_DOWN_DONOR patches resident experts; it does not reach streamed ones (--expert-vram)".into());
+                }
                 lt[3] += t_l.elapsed().as_secs_f64();
                 let t_l = std::time::Instant::now();
                 let sff = tensor(files, &b("ffn_gate_shexp.weight"))?.3 / nc;
@@ -377,11 +436,12 @@ impl<'a> TpEngine<'a> {
                     gate_exps,
                     up_exps,
                     down_exps,
+                    down_donor,
                     ff,
                     padded: pad_q6,
                     qsa: if has("indexer.q_proj.weight") { let _m = cu::mem::scope(cu::mem::Tag::WQsa); Some(qsa_weights(files, l)?) } else { None },
                 };
-                let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len();
+                let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len() + layer.down_donor.as_ref().map_or(0, |d| d.bank.len());
                 bytes += match &layer.mixer {
                     Mixer::Gdn { qkv, z, beta, alpha, out, .. } => mat_bytes(qkv) + mat_bytes(z) + mat_bytes(beta) + mat_bytes(alpha) + mat_bytes(out),
                     Mixer::GdnPacked { proj, out, .. } | Mixer::AttnPacked { proj, out, .. } => mat_bytes(proj) + mat_bytes(out),
@@ -452,6 +512,8 @@ impl<'a> TpEngine<'a> {
             }
             None => None,
         };
+        x2_filter(&layers, &out_hc, &head, &devs)?;
+        prec_tags(&layers, &out_hc, &head)?;
         Ok(TpEngine {
             devs,
             layers,
@@ -548,6 +610,19 @@ impl<'a> TpEngine<'a> {
     /// Q6F-I1: rewind the state to a checkpoint taken from it (same capacity). The tokens fed after the checkpoint are
     /// forgotten; the caller must feed at least one prompt row before decoding (a paged state rebuilds its page pool
     /// at the end of every prompt).
+    /// SC: free memory and the inventory per category on both cards (stderr; only with `WM_MEM_LOG=1` or `2`).
+    pub fn mem_log(&self, label: &str) {
+        cu::mem_log(label, &self.devs);
+    }
+    /// SC (RTX port): rows per decode window for feeding this state between foreground tokens (None: the state needs
+    /// the chunked prompt pass, i.e. paged KV, or there is no chunked prefill). 4 rows when a card has under 1 GiB free.
+    pub fn short_window(&self, st: &TpState) -> Option<usize> {
+        if Self::kv_paged(st) || !self.chunked_prefill_on() {
+            return None;
+        }
+        let roomy = self.devs.iter().all(|&d| cu::set_device(d).is_ok() && cu::mem_info().0 >= 1 << 30);
+        Some(if roomy { window::WMAX } else { 4 })
+    }
     pub fn restore(&self, st: &mut TpState, ck: &TpCheckpoint) -> R<()> {
         if ck.pos > st.pos || ck.pos > st.ple.n_tokens() {
             return Err(format!("checkpoint at {} is past the state ({} positions)", ck.pos, st.pos));
@@ -574,6 +649,56 @@ impl<'a> TpEngine<'a> {
         Ok(())
     }
     /// Q6F-I1: bytes a checkpoint of this state takes in host memory.
+    /// SC-1: give back what a state rebuilds on demand (token graphs, verify-window and top-k scratch, the token
+    /// staging and the prompt staging slots): a background state between its slices, or one that waits in the pool.
+    /// Its history (KV, recurrent, ring and PLE state) stays. Freeing device memory synchronises the card.
+    pub fn trim(&self, st: &mut TpState) {
+        st.graph = None;
+        st.graph_nohead = None;
+        st.win = None;
+        st.pf = None;
+        st.topk.clear();
+        st.tok = None;
+        st.stage_slots.clear();
+    }
+
+    /// SC-1: a background session becomes the foreground: its paged KV may be promoted from now on, and is now if
+    /// it fits (returns whether it was).
+    pub fn adopt(&self, st: &mut TpState) -> R<bool> {
+        st.promote = true;
+        if !Self::kv_paged(st) || st.kv_promoted_at > 0 {
+            return Ok(false);
+        }
+        let end = st.pos;
+        if self.kv_promote(st, end)? {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// SC-1: free device memory per card, bytes.
+    pub fn free_mem(&self) -> R<Vec<usize>> {
+        let cur = cu::cur_device();
+        let mut f = vec![];
+        for &d in &self.devs {
+            cu::set_device(d).map_err(e)?;
+            f.push(cu::mem_info().0);
+        }
+        cu::set_device(cur).map_err(e)?;
+        Ok(f)
+    }
+
+    /// SC-1: wait for both cards (a switch between sessions: global kernel scratch is shared between them).
+    pub fn sync(&self) -> R<()> {
+        let cur = cu::cur_device();
+        for &d in &self.devs {
+            cu::set_device(d).map_err(e)?;
+            cu::synchronize().map_err(e)?;
+        }
+        cu::set_device(cur).map_err(e)?;
+        Ok(())
+    }
+
     pub fn checkpoint_bytes(st: &mut TpState) -> usize {
         Self::ck_bufs(st).iter().map(|(_, b)| b.len() * 4).sum()
     }
@@ -602,15 +727,20 @@ impl<'a> TpEngine<'a> {
     /// A3: a state holding up to `cap` tokens (rounded up to a multiple of 4). Past ATTN_MAX_CTX the QSA indexer runs
     /// on every token (key caches) and selects the attended tokens once a query sees more than 2048 + 3.
     pub fn new_state_ctx(&self, cap: usize) -> R<TpState> {
+        self.new_state_opts(cap, StateOpts::from_env())
+    }
+
+    /// SC-1: a state with explicit options (a background session: KV paged to the host, no drafter).
+    pub fn new_state_opts(&self, cap: usize, opts: StateOpts) -> R<TpState> {
         let cap = cap.max(1).div_ceil(4) * 4;
         let nc = self.nc();
         let qsa_on = cap > cu::ATTN_MAX_CTX;
         // C2: KV storage. `WM_KV_STORAGE=resident|paged|auto` (auto: paged past 64K unless the whole KV fits, T023);
         // `WM_KV_RESIDENT` = pool positions per layer and card beyond the fixed first 2048 (default 16384)
-        let paged = match std::env::var("WM_KV_STORAGE").as_deref() {
-            Ok("paged") => qsa_on,
-            Ok("resident") => false,
-            _ => cap > 65536 && !self.kv_fits(cap)?,
+        let paged = match opts.kv {
+            KvStorage::Paged => qsa_on,
+            KvStorage::Resident => false,
+            KvStorage::Auto => cap > 65536 && !self.kv_fits(cap)?,
         };
         let resident = std::env::var("WM_KV_RESIDENT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16384).max(4 * 514);
         let n_slots = cu::KV_FIXED + resident.div_ceil(4);
@@ -649,14 +779,14 @@ impl<'a> TpEngine<'a> {
         let ar = if nc == 2 { Some(cu::Allreduce2::new(self.two()?, D).map_err(e)?) } else { None };
 
         let mtp = match &self.mtp {
-            Some(m) => {
+            Some(m) if opts.mtp => {
                 cu::set_device(self.devs[0]).map_err(e)?;
                 let _m = cu::mem::scope(cu::mem::Tag::MtpState);
                 Some(mtp::MtpState::new(m)?)
             }
-            None => None,
+            _ => None,
         };
-        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], tok: None, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps && nc == 2 })
+        Ok(TpState { layers, ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], tok: None, promote: opts.promote, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps && nc == 2 && !route::dump_on() && route::replay().is_none() && !route::calib_on() })
     }
 
     /// `slot`: also store the output partial there (E051; the out projections are planar when `ar_direct`).
@@ -969,7 +1099,8 @@ impl<'a> TpEngine<'a> {
     }
 
     /// This card's half of the MoE output (routed ff half + shared ff half) into sc.y.
-    fn moe(&self, li: usize, l: &TpLayer, sc: &mut Scratch) -> R<()> {
+    /// `li` / `card` / `pos`: the decision's identity for the PP-12 route dump and replay (diagnostics only).
+    fn moe(&self, l: &TpLayer, sc: &mut Scratch, li: usize, card: usize, pos: usize) -> R<()> {
         let k = self.reference.n_used();
         // the shared expert (T009: a parallel branch of the captured graph; it shares only x with the routed experts)
         let br = sc.moe_branch(|sc| {
@@ -994,6 +1125,25 @@ impl<'a> TpEngine<'a> {
         l.router.mv(&sc.x, &mut sc.logits_r)?; // rows: experts (+ the shared-expert gate when merged)
         let merged = l.router.rows() == self.reference.n_expert() + 1;
         cu::moe_route(&sc.logits_r, self.reference.n_expert(), k, &mut sc.ids, &mut sc.wts).map_err(e)?;
+        let ne = self.reference.n_expert();
+        if route::dump_on() {
+            route::observe(li, card, pos, 1, &sc.logits_r, l.router.rows(), ne, &sc.ids, &sc.wts)?;
+        }
+        if let Some(f) = route::forced(pos, li, k)? {
+            // PP-12 replay (eager only): the reference run's ordered experts, weights by the native GPU arithmetic
+            cu::synchronize().map_err(e)?;
+            let (own, ow) = (sc.ids.to_vec().map_err(e)?, sc.wts.to_vec().map_err(e)?);
+            route::account(pos, li, card, &own[..k], &ow[..k], f)?;
+            let fd = DeviceBuffer::from_slice(f).map_err(e)?;
+            cu::moe_route_forced(&sc.logits_r, ne, k, &fd, &mut sc.ids, &mut sc.wts).map_err(e)?;
+            cu::synchronize().map_err(e)?;
+            if sc.ids.to_vec().map_err(e)?[..k] != *f {
+                return Err(format!("route replay: forced ids not in place at position {pos} layer {li}"));
+            }
+        }
+        if l.down_donor.is_some() && !l.padded {
+            return Err("WM_DOWN_DONOR needs padded experts (WM_Q6_PAD default)".into());
+        }
         if let Some(st) = &self.store {
             // the one host sync of the layer: the ids decide which experts must be copied in
             let ids = sc.ids.slice(0, k).to_vec().map_err(e)?;
@@ -1003,7 +1153,14 @@ impl<'a> TpEngine<'a> {
             cu::moe_down_slot8(&v, &sc.wts, &sc.act, &mut sc.y, l.ff, D).map_err(e)?;
         } else if l.padded {
             cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
-            cu::moe_down_q6k_p(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+            if let Some(dd) = &l.down_donor {
+                cu::moe_down_mix_p(&l.down_exps, &dd.bank, &dd.map, dd.ty, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+            } else {
+                cu::moe_down_q6k_p(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+            }
+            if route::calib_on() {
+                route::calib_add(self.layers.len(), ne, li, card, pos, k, l.ff, &sc.act, &sc.ids, &sc.wts)?;
+            }
         } else {
             cu::moe_gate_up_q6k(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
             cu::moe_down_q6k(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
@@ -1318,7 +1475,7 @@ impl<'a> TpEngine<'a> {
                     cu::hc_inject(&mut sc.h, &sc.o, &sc.hc.inj).map_err(e)?;
                 }
                 TpEngine::gr(&l.ffn_hc, sc)?;
-                self.moe(li, l, sc)?;
+                self.moe(l, sc, li, c, st.pos)?;
             }
             if let Some(ar) = st.ar.as_mut() {
                 let (a, b) = st.sc.split_at_mut(1);
@@ -1365,4 +1522,168 @@ impl<'a> TpEngine<'a> {
     fn gr(g: &Gr, sc: &mut Scratch) -> R<()> {
         Engine::gr(g, sc)
     }
+}
+
+/// X2P-4 (`WM_ACT=x2 WM_X2_ONLY=<families>`): x2 only for the listed weight families, one plane (the int8 path)
+/// elsewhere. Families: attn (attention projections in + out), gdn (GDN projections in + out), shexp (shared expert:
+/// gate, up, down, gate logit), gr (GatedResidual down / up / inject, incl. the output one), head, ple (key / value).
+/// The drafter's own weights are never listed (drafts only steer verify windows).
+/// PP-3d: tag every trunk weight for the precision trace (`WM_PREC_TRACE=1` / `WM_PREC_STRICT=1`).
+fn prec_tags(layers: &[Vec<TpLayer>], out_hc: &[Gr], head: &[DevMat]) -> R<()> {
+    if std::env::var("WM_PREC_TRACE").as_deref() != Ok("1") && std::env::var("WM_PREC_STRICT").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let tag = |m: &DevMat, t: String| -> R<()> {
+        match m {
+            DevMat::Q8Planes(w, ..) => cu::prec_tag(w.buf(), &t),
+            DevMat::Q8(w, ..) | DevMat::Q6K(w, ..) => cu::prec_tag(w, &t),
+            DevMat::F32(w, ..) => cu::prec_tag(w, &t),
+            DevMat::Bf16(w, ..) => cu::prec_tag(w, &t),
+        }
+        .map_err(e)
+    };
+    let gr = |g: &Gr, t: &str| -> R<()> {
+        cu::prec_tag(&g.down, &format!("{t}.down")).map_err(e)?;
+        cu::prec_tag(&g.up, &format!("{t}.up")).map_err(e)?;
+        if let Some(i) = &g.inject {
+            cu::prec_tag(i, &format!("{t}.inj")).map_err(e)?;
+        }
+        Ok(())
+    };
+    for (li, pair) in layers.iter().enumerate() {
+        for (c, l) in pair.iter().enumerate() {
+            let p = |f: &str| format!("L{li}.{f} c{c}");
+            match &l.mixer {
+                Mixer::Gdn { qkv, z, beta, alpha, out, .. } => {
+                    for (m, n) in [(qkv, "qkv"), (z, "z"), (beta, "beta"), (alpha, "alpha"), (out, "out")] {
+                        tag(m, p(&format!("gdn.{n}")))?;
+                    }
+                }
+                Mixer::GdnPacked { proj, out, .. } => {
+                    tag(proj, p("gdn.proj"))?;
+                    tag(out, p("gdn.out"))?;
+                }
+                Mixer::AttnPacked { proj, out, .. } => {
+                    tag(proj, p("attn.proj"))?;
+                    tag(out, p("attn.out"))?;
+                }
+                Mixer::Attn { q, k, v, out, .. } => {
+                    for (m, n) in [(q, "q"), (k, "k"), (v, "v"), (out, "out")] {
+                        tag(m, p(&format!("attn.{n}")))?;
+                    }
+                }
+            }
+            tag(&l.router, p("router"))?;
+            for (m, n) in [(&l.sh_inp, "inp"), (&l.sh_gate, "gate"), (&l.sh_up, "up"), (&l.sh_down, "down")] {
+                tag(m, p(&format!("shexp.{n}")))?;
+            }
+            if let Some(b) = &l.ple {
+                tag(&b.key, p("ple.key"))?;
+                tag(&b.value, p("ple.value"))?;
+            }
+            gr(&l.attn_hc, &p("gr.attn"))?;
+            gr(&l.ffn_hc, &p("gr.ffn"))?;
+        }
+    }
+    for (c, g) in out_hc.iter().enumerate() {
+        gr(g, &format!("out.gr c{c}"))?;
+    }
+    for (c, h) in head.iter().enumerate() {
+        tag(h, format!("head c{c}"))?;
+    }
+    Ok(())
+}
+
+fn x2_filter(layers: &[Vec<TpLayer>], out_hc: &[Gr], head: &[DevMat], devs: &[i32]) -> R<()> {
+    // PP-3: under `WM_ACT=x2f` the filter is always on: the trunk families in two planes (default all of them), the
+    // MTP drafter's own weights (never registered) in int8, its validated arithmetic
+    cu::x2_reset(); // a filter or ranges left by an earlier engine in this process
+    let x2f = std::env::var("WM_ACT").as_deref() == Ok("x2f");
+    if std::env::var("WM_ACT").as_deref() != Ok("x2") && !x2f {
+        return Ok(());
+    }
+    let list = match std::env::var("WM_X2_ONLY") {
+        Ok(l) => l,
+        Err(_) if x2f => "attn,gdn,shexp,gr,ple,head".to_string(),
+        Err(_) => return Ok(()),
+    };
+    let fam: Vec<&str> = list.split(',').map(|f| f.trim()).filter(|f| !f.is_empty()).collect();
+    for f in &fam {
+        if !["attn", "gdn", "shexp", "gr", "head", "ple", "none"].contains(f) {
+            return Err(format!("WM_X2_ONLY: unknown family {f} (attn gdn shexp gr head ple none)"));
+        }
+    }
+    let on = |f: &str| fam.contains(&f);
+    let mut n = 0usize;
+    let mut reg = |m: &DevMat| -> R<()> {
+        match m {
+            DevMat::Q8Planes(w, ..) => cu::x2_weights(Some(w.buf())).map_err(e)?,
+            DevMat::Q8(w, ..) => cu::x2_weights(Some(w)).map_err(e)?,
+            _ => return Ok(()),
+        }
+        n += 1;
+        Ok(())
+    };
+    let gr = |g: &Gr| -> R<usize> {
+        cu::x2_weights(Some(&g.down)).map_err(e)?;
+        cu::x2_weights(Some(&g.up)).map_err(e)?;
+        if let Some(i) = &g.inject {
+            cu::x2_weights(Some(i)).map_err(e)?;
+        }
+        Ok(3)
+    };
+    cu::x2_weights::<u8>(None).map_err(e)?;
+    let mut ng = 0;
+    for pair in layers {
+        for l in pair {
+            match &l.mixer {
+                Mixer::Gdn { qkv, z, beta, alpha, out, .. } if on("gdn") => {
+                    for m in [qkv, z, beta, alpha, out] {
+                        reg(m)?;
+                    }
+                }
+                Mixer::GdnPacked { proj, out, .. } if on("gdn") => {
+                    reg(proj)?;
+                    reg(out)?;
+                }
+                Mixer::AttnPacked { proj, out, .. } if on("attn") => {
+                    reg(proj)?;
+                    reg(out)?;
+                }
+                Mixer::Attn { q, k, v, out, .. } if on("attn") => {
+                    for m in [q, k, v, out] {
+                        reg(m)?;
+                    }
+                }
+                _ => {}
+            }
+            if on("shexp") {
+                for m in [&l.sh_inp, &l.sh_gate, &l.sh_up, &l.sh_down] {
+                    reg(m)?;
+                }
+            }
+            if on("ple") {
+                if let Some(p) = &l.ple {
+                    reg(&p.key)?;
+                    reg(&p.value)?;
+                }
+            }
+            if on("gr") {
+                ng += gr(&l.attn_hc)? + gr(&l.ffn_hc)?;
+            }
+        }
+    }
+    if on("gr") {
+        for g in out_hc {
+            ng += gr(g)?;
+        }
+    }
+    if on("head") {
+        for h in head {
+            reg(h)?;
+        }
+    }
+    let _ = devs;
+    eprintln!("x2 filter (WM_X2_ONLY={list}): {n} projection buffers, {ng} GatedResidual buffers in x2");
+    Ok(())
 }

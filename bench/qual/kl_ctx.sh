@@ -12,6 +12,8 @@ MD=${MD:?model dir}
 CONFIGS=${CONFIGS:-prod exact kv32 qsa32 act32}
 PY=upstream/.venv/bin/python
 env_for() {
+  # PP: CFG_<name>="ENV=val ..." defines (or overrides) a config by name
+  local v="CFG_$1"; [ -n "${!v:-}" ] && { echo "${!v}"; return; }
   case $1 in
     prod) echo "" ;;
     exact) echo "WM_ACT=f32 WM_KV=f32 WM_QSA_COMP=f32" ;;
@@ -22,6 +24,7 @@ env_for() {
     a32qs16) echo "WM_ACT=f32 WM_KV=f32" ;;         # f16 QSA keys alone
     x2) echo "WM_ACT=x2" ;;                          # two-plane int8 activations everywhere
     x3) echo "WM_ACT=x3" ;;
+    win) echo "WM_PREFILL=window" ;;                 # int8, window prefill (the path x2 / x3 / f32 take on RC2)
     *) echo "unknown config $1" >&2; exit 2 ;;
   esac
 }

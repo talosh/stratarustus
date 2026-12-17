@@ -1,0 +1,23 @@
+Traceback (most recent call last):
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/bg_test.py", line 152, in main
+    e.gen(other, 8)
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/bg_test.py", line 60, in gen
+    lines = self.until(lambda l: l.startswith("DONE ") or l.startswith("ERR"), keep=log)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/bg_test.py", line 49, in until
+    raise RuntimeError("the engine ended")
+RuntimeError: the engine ended
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/bg_test.py", line 218, in <module>
+    main()
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/bg_test.py", line 211, in main
+    R["stat_end"] = e.stat() if e.p.poll() is None else None
+                    ^^^^^^^^
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/bg_test.py", line 71, in stat
+    self.send("JSTAT")
+  File "/mnt/StorageMedia/dev/stratarustus-seamless/bench/serve/bg_test.py", line 40, in send
+    self.p.stdin.write(s + "\n")
+BrokenPipeError: [Errno 32] Broken pipe

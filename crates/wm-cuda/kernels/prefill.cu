@@ -14,6 +14,7 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 constexpr int D = 2048, HC = 4;
@@ -25,7 +26,7 @@ __device__ __forceinline__ float i2f(int v) { return __int_as_float(0x4B400000 +
 
 // ---- mmq_q8p: CTA tile 64 rows x 64 tokens, K step 64 (two Q8_0 blocks); 256 threads, 4 x 4 outputs each
 constexpr int MB = 64, NBT = 64, KS = 64;
-template <bool SWIGLU, int MBT = MB, int MINB = 1>
+template <bool SWIGLU, int MBT = MB, int MINB = 1, bool ACC = false>
 __global__ void __launch_bounds__(256, MINB) mmq_q8p_k(const uint8_t* __restrict__ w, const uint8_t* __restrict__ u, const int8_t* __restrict__ xq,
                                                  const float* __restrict__ xd, float* __restrict__ y, int rows, int k, int t) {
     // E098: rows padded to 20 words (16-byte aligned) for 128-bit shared loads
@@ -128,6 +129,7 @@ __global__ void __launch_bounds__(256, MINB) mmq_q8p_k(const uint8_t* __restrict
             const int r = r0 + ty + 16 * i, tt = t0 + tx + 16 * j;
             if (r < rows && tt < t) {
                 if constexpr (SWIGLU) y[(size_t) tt * rows + r] = silu(acc[i][j]) * accu[i][j];
+                else if constexpr (ACC) y[(size_t) tt * rows + r] += acc[i][j];   // X2P-3: second activation plane
                 else y[(size_t) tt * rows + r] = acc[i][j];
             }
         }
@@ -137,6 +139,8 @@ __global__ void __launch_bounds__(256, MINB) mmq_q8p_k(const uint8_t* __restrict
 // held in registers (4 tokens x 32 bytes), 128 rows x 64 tokens per CTA, token tiles fastest in the grid. Per 32-block
 // 8 + 16 LDS.128 for 256 DP4A (production 8 + 8 for 128); the 2-row weight reads of a warp cost a broadcast
 // (bench/kern/hwpeak2.cu). Each output is the same float sequence as mmq_q8p_k (bitwise, bench/kern/mmq_bench.cu).
+// UB: unroll of the two blocks of a K step (PS-4; WM_ROLL=1 -> 1)
+template <bool ACC = false, int UB = 2>
 __global__ void __launch_bounds__(256, 2) mmq_r8_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
                                                   float* __restrict__ y, int rows, int k, int t) {
     constexpr int SP = KS / 4 + 4, MR = 128, RI = 8;
@@ -183,7 +187,7 @@ __global__ void __launch_bounds__(256, 2) mmq_r8_k(const uint8_t* __restrict__ w
         }
         __syncthreads();
         if (k0 + KS < k) fetch(k0 + KS);
-#pragma unroll
+#pragma unroll (UB)
         for (int b = 0; b < 2; ++b) {
             int4 xa[4], xb[4];
             float dx[4];
@@ -212,9 +216,237 @@ __global__ void __launch_bounds__(256, 2) mmq_r8_k(const uint8_t* __restrict__ w
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int r = r0 + ty + 16 * i, tt = t0 + tx + 16 * j;
-            if (r < rows && tt < t) y[(size_t) tt * rows + r] = acc[i][j];
+            if (r < rows && tt < t) { if constexpr (ACC) y[(size_t) tt * rows + r] += acc[i][j]; else y[(size_t) tt * rows + r] = acc[i][j]; }
         }
 }
+
+// PP-2/PP-3 (`WM_ACT=x2f`): fused fixed-scale x2 GEMM. Activations as two int8 planes (q1 with scale d1, q2 at the fixed
+// scale d1 / 256): per (row, token, 32-block) one integer chain I = 256 dot(w, q1) + dot(w, q2) (|I| < 2^28: hardware
+// I2F, correctly rounded) and the int8 epilogue with d1 / 256 (folded in at staging: exact). RI weight rows x TJ tokens
+// per thread (16 x 16 threads), K step 64, register prefetch of the next step (as mmq_r8_k). SW: SwiGLU, y = silu(w.x)
+// * (u.x). bench/kern/x2mm_bench.cu: 1.53-1.78x the int8 R8 kernel at t = 1024 (two-pass X2P-3: 2.0x).
+// PP-6 MODE: 0 fixed scale, one chain (s1 << 8 continues into plane 2); 1 fixed scale, two independent chains combined
+// as (s1 << 8) + s2 (integer-exact: bitwise mode 0); 2 adaptive (E091 planes, d2 per block from xd2): two chains,
+// v = s2 d2 + s1 d1 (fused adaptive x2: one weight load for both planes, X2P-3 ran two GEMMs); 3 fixed scale by DP2A
+// (PP-11): q16 = 256 q1 + q2 packed into int16 pairs at staging (sign borrow by __vsub4, interleave by __byte_perm),
+// 16 DP2A per 32-block, the same integer as mode 0 (bitwise).
+template <int RI, int TJ, bool SW, int MODE = 0, int UB = 2>
+__global__ void __launch_bounds__(256, 2) mmq_x2f_k(const uint8_t* __restrict__ w, const uint8_t* __restrict__ u, const int8_t* __restrict__ q1,
+                                                   const int8_t* __restrict__ q2, const float* __restrict__ xd, float* __restrict__ y, int rows, int k, int t,
+                                                   const float* __restrict__ xd2 = nullptr) {
+    constexpr int MR = 16 * RI, NT = 16 * TJ, SP = KS / 4 + 4;
+    constexpr int NW = MR * 4 / 256, NX = MODE == 3 ? 2 : (2 * NT * 4 + 255) / 256, SP16 = KS / 2 + 4;
+    static_assert(MODE != 3 || NT * 4 <= 256);
+    __shared__ __align__(16) int ws[SW ? 2 : 1][MR][SP];
+    // plane 1 rows, then plane 2 rows; mode 3: one row of int16 pairs per token
+    __shared__ __align__(16) int xs[MODE == 3 ? NT : 2 * NT][MODE == 3 ? SP16 : SP];
+    __shared__ float wds[SW ? 2 : 1][2][MR], xds[2][NT], xds2[MODE == 2 ? 2 : 1][MODE == 2 ? NT : 1];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int r0 = blockIdx.y * MR, t0 = blockIdx.x * NT;
+    const int nb = k / 32;
+    float acc[RI][TJ] = {}, accu[SW ? RI : 1][SW ? TJ : 1] = {};
+    int4 pv[SW ? 2 : 1][NW], px[NX];
+    float pwd[SW ? 2 : 1] = {}, pxd = 0.f, pxd2 = 0.f;
+    auto fetch = [&](int kk) {
+#pragma unroll
+        for (int m = 0; m < (SW ? 2 : 1); ++m) {
+            const uint8_t* wm = m ? u : w;
+#pragma unroll
+            for (int h = 0; h < NW; ++h) {
+                const int i = tid + 256 * h, r = r0 + (i >> 2);
+                pv[m][h] = r < rows ? __ldg((const int4*) (wm + (size_t) r * k + kk) + (i & 3)) : make_int4(0, 0, 0, 0);
+            }
+            if (tid < 2 * MR) {
+                const int r = r0 + (tid >> 1);
+                pwd[m] = r < rows ? __half2float(((const __half*) (wm + (size_t) rows * k))[(size_t) r * nb + kk / 32 + (tid & 1)]) : 0.f;
+            }
+        }
+        if constexpr (MODE == 3) {   // thread = (token, 16-value chunk): both planes of the chunk
+            const int tt = t0 + (tid >> 2);
+            const bool on = tid < NT * 4 && tt < t;
+            px[0] = on ? __ldg((const int4*) (q1 + (size_t) tt * k + kk) + (tid & 3)) : make_int4(0, 0, 0, 0);
+            px[1] = on ? __ldg((const int4*) (q2 + (size_t) tt * k + kk) + (tid & 3)) : make_int4(0, 0, 0, 0);
+        } else {
+#pragma unroll
+        for (int h = 0; h < NX; ++h) {
+            const int i = tid + 256 * h, p = i / (NT * 4), j = i % (NT * 4), tt = t0 + (j >> 2);
+            px[h] = i < 2 * NT * 4 && tt < t ? __ldg((const int4*) ((p ? q2 : q1) + (size_t) tt * k + kk) + (j & 3)) : make_int4(0, 0, 0, 0);
+        }
+        }
+        if (tid < 2 * NT) {
+            const int tt = t0 + (tid >> 1);
+            if constexpr (MODE == 2) {
+                pxd = tt < t ? xd[(size_t) tt * nb + kk / 32 + (tid & 1)] : 0.f;
+                pxd2 = tt < t ? xd2[(size_t) tt * nb + kk / 32 + (tid & 1)] : 0.f;
+            } else {
+                pxd = tt < t ? xd[(size_t) tt * nb + kk / 32 + (tid & 1)] * (1.f / 256.f) : 0.f;
+            }
+        }
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < k; k0 += KS) {
+#pragma unroll
+        for (int m = 0; m < (SW ? 2 : 1); ++m) {
+#pragma unroll
+            for (int h = 0; h < NW; ++h) {
+                const int i = tid + 256 * h;
+                *(int4*) &ws[m][i >> 2][4 * (i & 3)] = pv[m][h];
+            }
+            if (tid < 2 * MR) wds[m][tid & 1][tid >> 1] = pwd[m];
+        }
+        if constexpr (MODE == 3) {
+            if (tid < NT * 4) {
+                const int a1[4] = {px[0].x, px[0].y, px[0].z, px[0].w}, a2[4] = {px[1].x, px[1].y, px[1].z, px[1].w};
+                int o[8];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    // q16 = 256 q1 + q2 with q2's low byte stored unsigned: the high byte takes q1 - [q2 < 0]
+                    const int y1 = (int) __vsub4((unsigned) a1[e], (unsigned) ((a2[e] >> 7) & 0x01010101));
+                    o[2 * e] = (int) __byte_perm(a2[e], y1, 0x5140);
+                    o[2 * e + 1] = (int) __byte_perm(a2[e], y1, 0x7362);
+                }
+                *(int4*) &xs[tid >> 2][8 * (tid & 3)] = make_int4(o[0], o[1], o[2], o[3]);
+                *(int4*) &xs[tid >> 2][8 * (tid & 3) + 4] = make_int4(o[4], o[5], o[6], o[7]);
+            }
+        } else {
+#pragma unroll
+        for (int h = 0; h < NX; ++h) {
+            const int i = tid + 256 * h;
+            if (i < 2 * NT * 4) *(int4*) &xs[i >> 2][4 * (i & 3)] = px[h];
+        }
+        }
+        if (tid < 2 * NT) {
+            xds[tid & 1][tid >> 1] = pxd;
+            if constexpr (MODE == 2) xds2[tid & 1][tid >> 1] = pxd2;
+        }
+        __syncthreads();
+        if (k0 + KS < k) fetch(k0 + KS);
+#pragma unroll (UB)
+        for (int b = 0; b < 2; ++b) {
+            int4 xv[TJ][4];
+            float dx[TJ], dx2[MODE == 2 ? TJ : 1];
+#pragma unroll
+            for (int j = 0; j < TJ; ++j) {
+                if constexpr (MODE == 3) {
+#pragma unroll
+                    for (int m = 0; m < 4; ++m) xv[j][m] = *(const int4*) &xs[tx + 16 * j][16 * b + 4 * m];
+                } else {
+                    xv[j][0] = *(const int4*) &xs[tx + 16 * j][8 * b];
+                    xv[j][1] = *(const int4*) &xs[tx + 16 * j][8 * b + 4];
+                    xv[j][2] = *(const int4*) &xs[NT + tx + 16 * j][8 * b];
+                    xv[j][3] = *(const int4*) &xs[NT + tx + 16 * j][8 * b + 4];
+                }
+                dx[j] = xds[b][tx + 16 * j];
+                if constexpr (MODE == 2) dx2[j] = xds2[b][tx + 16 * j];
+            }
+#pragma unroll
+            for (int m = 0; m < (SW ? 2 : 1); ++m)
+#pragma unroll
+                for (int i = 0; i < RI; ++i) {
+                    const int4 wa = *(const int4*) &ws[m][ty + 16 * i][8 * b], wb = *(const int4*) &ws[m][ty + 16 * i][8 * b + 4];
+                    const float wdv = wds[m][b][ty + 16 * i];
+#pragma unroll
+                    for (int j = 0; j < TJ; ++j) {
+                        float part;   // the value multiplied by wdv; modes 0 / 1 keep wdv * dx * I (bitwise)
+                        if constexpr (MODE == 0) {
+                            int sx = __dp4a(wa.w, xv[j][0].w, __dp4a(wa.z, xv[j][0].z, __dp4a(wa.y, xv[j][0].y, __dp4a(wa.x, xv[j][0].x, 0))));
+                            sx = __dp4a(wb.w, xv[j][1].w, __dp4a(wb.z, xv[j][1].z, __dp4a(wb.y, xv[j][1].y, __dp4a(wb.x, xv[j][1].x, sx))));
+                            sx <<= 8;
+                            sx = __dp4a(wa.w, xv[j][2].w, __dp4a(wa.z, xv[j][2].z, __dp4a(wa.y, xv[j][2].y, __dp4a(wa.x, xv[j][2].x, sx))));
+                            sx = __dp4a(wb.w, xv[j][3].w, __dp4a(wb.z, xv[j][3].z, __dp4a(wb.y, xv[j][3].y, __dp4a(wb.x, xv[j][3].x, sx))));
+                            part = (float) sx;
+                        } else if constexpr (MODE == 3) {
+                            int s = __dp2a_lo(xv[j][0].x, wa.x, 0);
+                            s = __dp2a_hi(xv[j][0].y, wa.x, s);
+                            s = __dp2a_lo(xv[j][0].z, wa.y, s);
+                            s = __dp2a_hi(xv[j][0].w, wa.y, s);
+                            s = __dp2a_lo(xv[j][1].x, wa.z, s);
+                            s = __dp2a_hi(xv[j][1].y, wa.z, s);
+                            s = __dp2a_lo(xv[j][1].z, wa.w, s);
+                            s = __dp2a_hi(xv[j][1].w, wa.w, s);
+                            s = __dp2a_lo(xv[j][2].x, wb.x, s);
+                            s = __dp2a_hi(xv[j][2].y, wb.x, s);
+                            s = __dp2a_lo(xv[j][2].z, wb.y, s);
+                            s = __dp2a_hi(xv[j][2].w, wb.y, s);
+                            s = __dp2a_lo(xv[j][3].x, wb.z, s);
+                            s = __dp2a_hi(xv[j][3].y, wb.z, s);
+                            s = __dp2a_lo(xv[j][3].z, wb.w, s);
+                            s = __dp2a_hi(xv[j][3].w, wb.w, s);
+                            part = (float) s;
+                        } else {
+                            int s1 = __dp4a(wa.w, xv[j][0].w, __dp4a(wa.z, xv[j][0].z, __dp4a(wa.y, xv[j][0].y, __dp4a(wa.x, xv[j][0].x, 0))));
+                            int s2 = __dp4a(wa.w, xv[j][2].w, __dp4a(wa.z, xv[j][2].z, __dp4a(wa.y, xv[j][2].y, __dp4a(wa.x, xv[j][2].x, 0))));
+                            s1 = __dp4a(wb.w, xv[j][1].w, __dp4a(wb.z, xv[j][1].z, __dp4a(wb.y, xv[j][1].y, __dp4a(wb.x, xv[j][1].x, s1))));
+                            s2 = __dp4a(wb.w, xv[j][3].w, __dp4a(wb.z, xv[j][3].z, __dp4a(wb.y, xv[j][3].y, __dp4a(wb.x, xv[j][3].x, s2))));
+                            if constexpr (MODE == 1) part = (float) ((s1 << 8) + s2);
+                            else part = fmaf((float) s2, dx2[j], (float) s1 * dx[j]);
+                        }
+                        const float f = MODE == 2 ? wdv * part : wdv * dx[j] * part;
+                        if (m == 0) acc[i][j] += f;
+                        else if constexpr (SW) accu[i][j] += f;
+                    }
+                }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < RI; ++i)
+#pragma unroll
+        for (int j = 0; j < TJ; ++j) {
+            const int r = r0 + ty + 16 * i, tt = t0 + tx + 16 * j;
+            if (r < rows && tt < t) {
+                if constexpr (SW) y[(size_t) tt * rows + r] = silu(acc[i][j]) * accu[SW ? i : 0][SW ? j : 0];
+                else y[(size_t) tt * rows + r] = acc[i][j];
+            }
+        }
+}
+// PS-1..5 (EXPERIMENTS.md; dual.cuh, expert2.cuh): opt-in prompt kernels, all bitwise the kernels they replace. Values are
+// read from the environment once; tests and benches set them in-process (wm_ps_set).
+//   WM_PS=1      the expected winners together: WM_GR_UPC=8 WM_MMQ_DUAL=8 WM_MOE_DP2=1 (a switch set by name wins over it)
+//   WM_MMQ_DUAL  plain GEMMs and SwiGLU on the dual tile: 0 off, 4 / 6 / 8 = at most so many tokens per thread (1 = 8; the
+//                tile is then chosen per launch, dual_ts), 104 / 106 / 108 = exactly so many
+//   WM_GR_UPC    GatedResidual up projection fused with its combine: the same values
+//   WM_ROLL      1: the two blocks of a K step as a loop in the dense GEMMs (half the loop code)
+//   WM_MOE_DP2   1: routed experts on DP2A with 32-bit offsets
+struct PsSwitch {
+    const char *name, *bundle;  // bundle: the value under WM_PS=1
+    int v;
+};
+static PsSwitch g_ps_sw[4] = {{"WM_MMQ_DUAL", "8", -1}, {"WM_GR_UPC", "8", -1}, {"WM_ROLL", "0", -1}, {"WM_MOE_DP2", "1", -1}};
+static int ps_sw(int i) {
+    PsSwitch& s = g_ps_sw[i];
+    if (s.v < 0) {
+        const char *e = getenv(s.name), *all = getenv("WM_PS");
+        if (e == nullptr && all != nullptr && all[0] == '1') e = s.bundle;
+        const int n = e ? atoi(e) : 0;
+        s.v = n <= 0 ? 0 : i >= 2 ? 1 : n % 100 == 4 || n % 100 == 6 || n == 108 ? n : 8;
+    }
+    return s.v;
+}
+// launches of the opt-in kernels in this process (wm_ps_count): 0 dual GEMM / SwiGLU, 1 fused GatedResidual up, 2 rolled loops,
+// 3 DP2A experts: an A/B run can show that its switch took effect
+static unsigned long long g_ps_n[4] = {};
+static int mmq_dual_on() { return ps_sw(0); }
+static int gr_upc_on() { return ps_sw(1); }
+static bool roll_on() { return ps_sw(2) != 0; }
+static bool moe_dp2_on() { return ps_sw(3) != 0; }
+
+template <bool ACC>
+static int mmq_r8(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, cudaStream_t s) {
+    const dim3 g((t + NBT - 1) / NBT, (rows + 127) / 128);
+    if (roll_on()) ++g_ps_n[2], mmq_r8_k<ACC, 1><<<g, 256, 0, s>>>(w, xq, xd, y, rows, k, t);
+    else mmq_r8_k<ACC><<<g, 256, 0, s>>>(w, xq, xd, y, rows, k, t);
+    return (int) cudaGetLastError();
+}
+template <bool SW, int MODE = 0>
+int mmq_x2f(const uint8_t* w, const uint8_t* u, const int8_t* q1, const int8_t* q2, const float* xd, float* y, int rows, int k, int t, cudaStream_t s,
+            const float* xd2 = nullptr) {
+    const dim3 g((t + 31) / 32, (rows + 127) / 128);
+    if (roll_on()) ++g_ps_n[2], mmq_x2f_k<8, 2, SW, MODE, 1><<<g, 256, 0, s>>>(w, u, q1, q2, xd, y, rows, k, t, xd2);
+    else mmq_x2f_k<8, 2, SW, MODE><<<g, 256, 0, s>>>(w, u, q1, q2, xd, y, rows, k, t, xd2);
+    return (int) cudaGetLastError();
+}
+
 
 // ---- MoE grouping. One CTA of 256 threads = experts; pairs <= 32768. T010: ids staged as bytes and compared four at a
 // time (one word per 4 pairs, broadcast reads), so larger chunks fit shared memory; same output as the int version.
@@ -542,9 +774,13 @@ __device__ __forceinline__ float wmax(float v) {
 // grid (HC groups, t rows): n = h * rstd * gamma per 2048-group -> int8 per 32 (xq [t][H], xd [t][NB_H]), rstd [t][HC]
 // E112: with `o` set, the previous sub-layer's inject h += o * inj (hc_inject_rows_k) is applied first and written
 // back (same per-element FMA: bitwise), saving a pass over h
+// PP-3 (P2 = 1): also plane 2 at the fixed scale d1 / 256 into xq2 [t][H]; PP-7 (P2 = 2): plane 2 at the adaptive
+// scale (E091: d2 = max |r| / 127 per 32-block, as quant2_k) into xq2, its scales into xd2 [t][NB_H]
+template <int P2 = 0>
 __global__ void __launch_bounds__(256) gr_norm_rows_k(float* __restrict__ h, const float* __restrict__ nw, float* __restrict__ rstd, float eps,
                                                       int8_t* __restrict__ xqg, float* __restrict__ xdg, const float* __restrict__ o = nullptr,
-                                                      const float* __restrict__ inj = nullptr) {
+                                                      const float* __restrict__ inj = nullptr, int8_t* __restrict__ xq2 = nullptr,
+                                                      float* __restrict__ xd2 = nullptr) {
     constexpr int NB_G = D / 32;
     __shared__ float ssw[8];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = blockIdx.x, t = blockIdx.y;
@@ -592,9 +828,48 @@ __global__ void __launch_bounds__(256) gr_norm_rows_k(float* __restrict__ h, con
     }
     *(int2*) (xqg + (size_t) t * H + off) = make_int2(q[0], q[1]);
     if ((tid & 3) == 0) xdg[t * NB_H + g * NB_G + (tid >> 2)] = d;
+    if constexpr (P2 == 2) {
+        float rr[8], a2 = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            rr[j] = n[j] - (float) __float2int_rn(n[j] * id) * d;
+            a2 = fmaxf(a2, fabsf(rr[j]));
+        }
+        a2 = fmaxf(a2, __shfl_xor_sync(0xffffffffu, a2, 1));
+        a2 = fmaxf(a2, __shfl_xor_sync(0xffffffffu, a2, 2));
+        const float d2 = a2 / 127.f, i2 = d2 != 0.f ? 1.f / d2 : 0.f;
+        int q2[2];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            int word = 0;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) word |= (max(-127, min(127, __float2int_rn(rr[4 * k + e] * i2))) & 0xff) << (8 * e);
+            q2[k] = word;
+        }
+        *(int2*) (xq2 + (size_t) t * H + off) = make_int2(q2[0], q2[1]);
+        if ((tid & 3) == 0) xd2[t * NB_H + g * NB_G + (tid >> 2)] = d2;
+    }
+    if constexpr (P2 == 1) {
+        const float i2 = id * 256.f;
+        int q2[2];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            int word = 0;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float v = n[4 * k + e];
+                const float r = v - (float) __float2int_rn(v * id) * d;
+                word |= (max(-128, min(127, __float2int_rn(r * i2))) & 0xff) << (8 * e);
+            }
+            q2[k] = word;
+        }
+        *(int2*) (xq2 + (size_t) t * H + off) = make_int2(q2[0], q2[1]);
+    }
 }
 // grid t, 128 threads: inj [t][4] = 2 sigmoid(W_inj . n / 4), W_inj native Q8_0 [4][H]
-__global__ void __launch_bounds__(128) gr_inj_rows_k(const uint8_t* __restrict__ wi, const int8_t* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ inj) {
+template <int P2 = 0>
+__global__ void __launch_bounds__(128) gr_inj_rows_k(const uint8_t* __restrict__ wi, const int8_t* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ inj,
+                                                     const int8_t* __restrict__ xq2 = nullptr, const float* __restrict__ xd2 = nullptr) {
     const int t = blockIdx.x, row = threadIdx.x >> 5, lane = threadIdx.x & 31;
     float acc = 0.f;
     for (int b = lane; b < NB_H; b += 32) {
@@ -603,16 +878,36 @@ __global__ void __launch_bounds__(128) gr_inj_rows_k(const uint8_t* __restrict__
         const unsigned short* q16 = (const unsigned short*) (blk + 2);
         const int4 xa = __ldg((const int4*) (xq + (size_t) t * H + b * 32)), xb = __ldg((const int4*) (xq + (size_t) t * H + b * 32 + 16));
         const int xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
-        int s = 0;
+        int s = 0, wv[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) s = __dp4a((int) __ldg(q16 + 2 * i) | ((int) __ldg(q16 + 2 * i + 1) << 16), xv[i], s);
-        acc += dw * xd[(size_t) t * NB_H + b] * (float) s;
+        for (int i = 0; i < 8; ++i) wv[i] = (int) __ldg(q16 + 2 * i) | ((int) __ldg(q16 + 2 * i + 1) << 16);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s = __dp4a(wv[i], xv[i], s);
+        if constexpr (P2 == 2) {   // PP-7: adaptive plane 2, its own scale
+            const int4 ya = __ldg((const int4*) (xq2 + (size_t) t * H + b * 32)), yb = __ldg((const int4*) (xq2 + (size_t) t * H + b * 32 + 16));
+            const int yv[8] = {ya.x, ya.y, ya.z, ya.w, yb.x, yb.y, yb.z, yb.w};
+            int s2 = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s2 = __dp4a(wv[i], yv[i], s2);
+            acc += dw * fmaf((float) s2, xd2[(size_t) t * NB_H + b], (float) s * xd[(size_t) t * NB_H + b]);
+        } else if constexpr (P2 == 1) {   // PP-3: I = 256 dot(w, q1) + dot(w, q2) at d1 / 256
+            const int4 ya = __ldg((const int4*) (xq2 + (size_t) t * H + b * 32)), yb = __ldg((const int4*) (xq2 + (size_t) t * H + b * 32 + 16));
+            const int yv[8] = {ya.x, ya.y, ya.z, ya.w, yb.x, yb.y, yb.z, yb.w};
+            s <<= 8;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) s = __dp4a(wv[i], yv[i], s);
+            acc += dw * (xd[(size_t) t * NB_H + b] * (1.f / 256.f)) * (float) s;
+        } else {
+            acc += dw * xd[(size_t) t * NB_H + b] * (float) s;
+        }
     }
     acc = wsum(acc);
     if (lane == 0) inj[t * HC + row] = 2.f * sigm(acc / (float) HC);
 }
 // grid t, 256 threads: v = silu(pre / 4) -> int8 per 32 (tq [t][R], td [t][NB_R])
-__global__ void __launch_bounds__(256) gr_mid_rows_k(const float* __restrict__ pre, int8_t* __restrict__ tq, float* __restrict__ td) {
+template <int P2 = 0>
+__global__ void __launch_bounds__(256) gr_mid_rows_k(const float* __restrict__ pre, int8_t* __restrict__ tq, float* __restrict__ td, int8_t* __restrict__ tq2 = nullptr,
+                                                     float* __restrict__ td2 = nullptr) {
     const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const float a = pre[(size_t) t * R + tid] / (float) HC;
     const float v = a * sigm(a);
@@ -620,6 +915,16 @@ __global__ void __launch_bounds__(256) gr_mid_rows_k(const float* __restrict__ p
     const float d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
     tq[(size_t) t * R + tid] = (int8_t) __float2int_rn(v * id);
     if (lane == 0) td[t * NB_R + warp] = d;
+    if constexpr (P2 == 2) {   // PP-7: adaptive plane 2
+        const float r = v - (float) __float2int_rn(v * id) * d;
+        const float d2 = wmax(fabsf(r)) / 127.f, i2 = d2 != 0.f ? 1.f / d2 : 0.f;
+        tq2[(size_t) t * R + tid] = (int8_t) max(-127, min(127, __float2int_rn(r * i2)));
+        if (lane == 0) td2[t * NB_R + warp] = d2;
+    }
+    if constexpr (P2 == 1) {
+        const float r = v - (float) __float2int_rn(v * id) * d;
+        tq2[(size_t) t * R + tid] = (int8_t) max(-128, min(127, __float2int_rn(r * (id * 256.f))));
+    }
 }
 // grid (D / 256, t): x[t][d] = mean_s sigmoid(gl[t][s D + d]) * h[t][s D + d] * rstd[t][s] * gamma[s D + d]
 __global__ void __launch_bounds__(256) gr_comb_rows_k(const float* __restrict__ gl, const float* __restrict__ h, const float* __restrict__ rstd,
@@ -1078,6 +1383,8 @@ __global__ void __launch_bounds__(256, 2) moe_q6em_k(const uint8_t* __restrict__
     }
 }
 #include "tc.cuh"
+#include "dual.cuh"
+#include "expert2.cuh"
 struct DpScratch {
     int8_t *q1 = nullptr, *q2 = nullptr;
     float *d1 = nullptr, *d2 = nullptr;
@@ -1136,9 +1443,114 @@ static int moe_dp4a_mode() {
 }
 }  // namespace
 
+extern "C" int wm_act_passes();
+extern "C" int wm_act_np(const void* w);
+extern "C" int wm_act_np_at(const void* w, const char* fn);
+extern "C" int wm_qx_plane2(const int8_t* q, const int8_t** q2, const float** d2);
+extern "C" int wm_act_fixed();
+namespace {
+// X2P-3 (WM_ACT=x2): the chunk GEMMs read both activation planes that quantize_x_q8 wrote into the registered buffer
+// (E091: x = d1 q1 + d2 q2, plane-2 scale adaptive): y = W (d1 q1) + W (d2 q2), the second GEMM accumulating.
+// Same planes and products as the window kernels; the float summation order differs (not bitwise to windows).
+bool chunk_x2() { return wm_act_passes() == 2; }   // not cached: PS-7 switches early prompt chunks to one plane
+// PP-7 (`WM_X2_GEMM`, adaptive x2 only): `fused` (default) = one GEMM over both planes (mmq_x2f_k MODE 2: one weight
+// load, two DP4A chains, v = s1 d1 + s2 d2), the SwiGLU fused too (no up scratch); `two` = X2P-3's two int8 passes
+bool x2_fused() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("WM_X2_GEMM");
+        on = !(e && !strcmp(e, "two"));
+    }
+    return on;
+}
+// PP-7 (`WM_X2F_SW`, x2f only): the fused SwiGLU on two independent chains (MODE 1: integer-exact, bitwise the one
+// chain; 128 registers without the 20 B spill, PP-6); 0 = the one chain
+// PP-11 (`WM_X2F_DP2=0` reverts, x2f only): plain GEMMs with k >= 1024 by DP2A on q16 packed at staging (MODE 3,
+// bitwise mode 0; 6-9% faster at t = 1024, slower at k = 256)
+bool x2f_dp2(int k) {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("WM_X2F_DP2");
+        on = !(e && e[0] == '0');
+    }
+    return on && k >= 1024;
+}
+bool x2f_sw1() {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("WM_X2F_SW");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+// one [t][rows] f32 scratch per device for the SwiGLU up projection under x2
+struct X2Scratch {
+    float* p = nullptr;
+    size_t n = 0;
+};
+X2Scratch g_x2s[8];
+float* x2_scratch(size_t n) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    X2Scratch& b = g_x2s[dev & 7];
+    if (b.n < n) {
+        if (b.p) cudaFree(b.p);
+        b.p = nullptr;
+        b.n = 0;
+        if (cudaMalloc(&b.p, n * sizeof(float))) return nullptr;
+        b.n = n;
+    }
+    return b.p;
+}
+__global__ void x2_swiglu_k(float* __restrict__ a, const float* __restrict__ u, size_t n) {
+    const size_t i = (size_t) blockIdx.x * 256 + threadIdx.x;
+    if (i < n) a[i] = silu(a[i]) * u[i];
+}
+int mmq_x2(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, cudaStream_t s) {
+    const int du = mmq_dual_for(rows, k, t, wm_act_np(w));   // PS-2 / PS-3
+    if (wm_act_np_at(w, __func__) == 1) {   // X2P-4: a weight outside the WM_X2_ONLY families: the int8 GEMM on pass 1
+        if (du) return mmq_dual<DM_I8>(du, w, nullptr, xq, nullptr, xd, nullptr, y, rows, k, t, s);
+        return mmq_r8<false>(w, xq, xd, y, rows, k, t, s);
+    }
+    const int8_t* q2;
+    const float* d2;
+    if (wm_qx_plane2(xq, &q2, &d2)) return 2;   // not a registered Qx buffer: refuse rather than drop plane 2
+    if (wm_act_fixed()) {   // PP-3
+        if (du && x2f_dp2(k)) return mmq_dual<DM_DP2>(du, w, nullptr, xq, q2, xd, nullptr, y, rows, k, t, s);
+        if (du) return mmq_dual<DM_FIX>(du, w, nullptr, xq, q2, xd, nullptr, y, rows, k, t, s);
+        if (x2f_dp2(k)) return mmq_x2f<false, 3>(w, nullptr, xq, q2, xd, y, rows, k, t, s);   // PP-11
+        return mmq_x2f<false>(w, nullptr, xq, q2, xd, y, rows, k, t, s);
+    }
+    if (x2_fused() && du) return mmq_dual<DM_ADA>(du, w, nullptr, xq, q2, xd, d2, y, rows, k, t, s);
+    if (x2_fused()) return mmq_x2f<false, 2>(w, nullptr, xq, q2, xd, y, rows, k, t, s, d2);   // PP-7
+    const int r = mmq_r8<false>(w, xq, xd, y, rows, k, t, s);
+    return r ? r : mmq_r8<true>(w, q2, d2, y, rows, k, t, s);
+}
+}  // namespace
 extern "C" {
+// PP-11 test hook: one fixed-scale two-plane GEMM in an explicit MODE (0 one DP4A chain, 1 two chains, 3 DP2A) on raw
+// planes, plain (u = null) or SwiGLU, regardless of WM_ACT / WM_X2F_DP2 (the dispatch switches are cached per process)
+int wm_test_mmq_x2f(int mode, const uint8_t* w, const uint8_t* u, const int8_t* q1, const int8_t* q2, const float* xd, float* y, int rows, int k, int t,
+                    void* s) {
+    if (k % KS) return 1;
+    cudaStream_t st = (cudaStream_t) s;
+    const bool sw = u != nullptr;
+    switch (mode) {
+        case 0: return sw ? mmq_x2f<true, 0>(w, u, q1, q2, xd, y, rows, k, t, st) : mmq_x2f<false, 0>(w, u, q1, q2, xd, y, rows, k, t, st);
+        case 1: return sw ? mmq_x2f<true, 1>(w, u, q1, q2, xd, y, rows, k, t, st) : mmq_x2f<false, 1>(w, u, q1, q2, xd, y, rows, k, t, st);
+        case 3: return sw ? mmq_x2f<true, 3>(w, u, q1, q2, xd, y, rows, k, t, st) : mmq_x2f<false, 3>(w, u, q1, q2, xd, y, rows, k, t, st);
+        default: return 1;
+    }
+}
+// PS test and bench hook: set the opt-in switches in-process (order of g_ps_sw; -1 = read the environment again)
+void wm_ps_set(int dual, int upc, int roll, int dp2) {
+    const int v[4] = {dual, upc, roll, dp2};
+    for (int i = 0; i < 4; ++i) g_ps_sw[i].v = v[i];
+}
+unsigned long long wm_ps_count(int i) { return i >= 0 && i < 4 ? g_ps_n[i] : 0; }
 int wm_mmq_q8p(const uint8_t* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, void* s) {
     if (k % KS) return 1;
+    if (chunk_x2()) return mmq_x2(w, xq, xd, y, rows, k, t, (cudaStream_t) s);
     if (tc_on()) {  // T006: INT8 tensor cores (sm_75+, bitwise)
         mmq_tc_k<false><<<dim3((t + 63) / 64, (rows + 127) / 128), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
         return (int) cudaGetLastError();
@@ -1153,20 +1565,50 @@ int wm_mmq_q8p(const uint8_t* w, const int8_t* xq, const float* xd, float* y, in
         const char* e = getenv("WM_MMQ_R8");  // Q6R-5: 8 rows per thread (bitwise); 0 = the 4 x 4 tile
         r8 = !(e && e[0] == '0');
     }
+    const int du = mmq_dual_for(rows, k, t, 1);   // PS-2 / PS-3
+    if (du) return mmq_dual<DM_I8>(du, w, nullptr, xq, nullptr, xd, nullptr, y, rows, k, t, (cudaStream_t) s);
     if (m128 && rows >= 1024)
         mmq_q8p_k<false, 128><<<dim3((rows + 127) / 128, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
     else if (r8)
-        mmq_r8_k<<<dim3((t + NBT - 1) / NBT, (rows + 127) / 128), 256, 0, (cudaStream_t) s>>>(w, xq, xd, y, rows, k, t);
+        return mmq_r8<false>(w, xq, xd, y, rows, k, t, (cudaStream_t) s);
     else
         mmq_q8p_k<false><<<dim3((rows + MB - 1) / MB, (t + NBT - 1) / NBT), 256, 0, (cudaStream_t) s>>>(w, nullptr, xq, xd, y, rows, k, t);
     return (int) cudaGetLastError();
 }
 int wm_mmq_q8p_swiglu(const uint8_t* gate, const uint8_t* up, const int8_t* xq, const float* xd, float* a, int rows, int k, int t, void* s) {
     if (k % KS) return 1;
+    const int du = mmq_dual_for(rows, k, t, wm_act_np(gate));   // PS-2 / PS-3
+    if (chunk_x2() && wm_act_fixed() && wm_act_np_at(gate, __func__) == 2) {   // PP-3: fused SwiGLU, no scratch
+        const int8_t* q2;
+        const float* d2;
+        if (wm_qx_plane2(xq, &q2, &d2)) return 2;
+        if (du && x2f_dp2(k)) return mmq_dual<DM_DP2>(du, gate, up, xq, q2, xd, nullptr, a, rows, k, t, (cudaStream_t) s);
+        if (du) return mmq_dual<DM_FIX>(du, gate, up, xq, q2, xd, nullptr, a, rows, k, t, (cudaStream_t) s);
+        if (x2f_sw1()) return mmq_x2f<true, 1>(gate, up, xq, q2, xd, a, rows, k, t, (cudaStream_t) s);   // PP-7
+        return mmq_x2f<true>(gate, up, xq, q2, xd, a, rows, k, t, (cudaStream_t) s);
+    }
+    if (chunk_x2() && !wm_act_fixed() && x2_fused() && wm_act_np_at(gate, __func__) == 2) {   // PP-7: adaptive, fused
+        const int8_t* q2;
+        const float* d2;
+        if (wm_qx_plane2(xq, &q2, &d2)) return 2;
+        if (du) return mmq_dual<DM_ADA>(du, gate, up, xq, q2, xd, d2, a, rows, k, t, (cudaStream_t) s);
+        return mmq_x2f<true, 2>(gate, up, xq, q2, xd, a, rows, k, t, (cudaStream_t) s, d2);
+    }
+    if (chunk_x2()) {
+        const size_t n = (size_t) t * rows;
+        float* u = x2_scratch(n);
+        if (u == nullptr) return 2;
+        int r = mmq_x2(gate, xq, xd, a, rows, k, t, (cudaStream_t) s);
+        if (!r) r = mmq_x2(up, xq, xd, u, rows, k, t, (cudaStream_t) s);
+        if (r) return r;
+        x2_swiglu_k<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) s>>>(a, u, n);
+        return (int) cudaGetLastError();
+    }
     if (tc_on()) {
         mmq_tc_k<true><<<dim3((t + 63) / 64, (rows + 63) / 64), 256, 0, (cudaStream_t) s>>>(gate, up, xq, xd, a, rows, k, t);
         return (int) cudaGetLastError();
     }
+    if (du) return mmq_dual<DM_I8>(du, gate, up, xq, nullptr, xd, nullptr, a, rows, k, t, (cudaStream_t) s);
     static int sw2 = -1;
     if (sw2 < 0) {
         const char* e = getenv("WM_MMQ_SW2");  // E110: 2 blocks per SM (168 -> 128 registers): 5.25 -> 3.88 ms at T=1024
@@ -1252,15 +1694,50 @@ int wm_gated_add_rows(float* y, const float* x, const float* lg, int rr, int ne,
 }
 // A4 GatedResidual over t rows. Scratch: xq [t][H] int8, xd [t][NB_H], rstd [t][4], pre [t][256], tq [t][256],
 // td [t][8], gl [t][H]. Outputs x [t][D] and inj [t][4]. wd / wu in the planes layout, wi native Q8_0.
+// PS-1 (WM_GR_UPC): the up projection writes x itself (gr_upc); gl is then unused unless the tensor-core path runs
+// (wm_gr_gl_needed), and the down projection may take the dual tile (WM_MMQ_DUAL).
+int wm_gr_gl_needed() { return !gr_upc_on() || tc_on(); }
 int wm_gr_chunk_inj(float* h, const float* o, const float* nw, const uint8_t* wd, const uint8_t* wu, const uint8_t* wi, int8_t* xq, float* xd,
                     float* rstd, float* pre, int8_t* tq, float* td, float* gl, float* x, float* inj, int t, float eps, void* s) {
     cudaStream_t st = (cudaStream_t) s;
+    const int upc = gr_upc_on(), du = mmq_dual_for(R, H, t, wm_act_np(wd));
+    if (wm_act_fixed() && wm_act_np_at(wd, __func__) == 2) {   // PP-3: x2f planes; plane 2 of xq / tq right after plane 1's t rows
+        int8_t *xq2 = xq + (size_t) t * H, *tq2 = tq + (size_t) t * R;
+        gr_norm_rows_k<1><<<dim3(HC, t), 256, 0, st>>>(h, nw, rstd, eps, xq, xd, o, inj, xq2);
+        if (du && x2f_dp2(H)) mmq_dual<DM_DP2>(du, wd, nullptr, xq, xq2, xd, nullptr, pre, R, H, t, st);
+        else if (du) mmq_dual<DM_FIX>(du, wd, nullptr, xq, xq2, xd, nullptr, pre, R, H, t, st);
+        else if (x2f_dp2(H)) mmq_x2f<false, 3>(wd, nullptr, xq, xq2, xd, pre, R, H, t, st);   // PP-11
+        else mmq_x2f<false>(wd, nullptr, xq, xq2, xd, pre, R, H, t, st);
+        if (wi != nullptr) gr_inj_rows_k<1><<<t, 128, 0, st>>>(wi, xq, xd, inj, xq2);
+        gr_mid_rows_k<1><<<t, 256, 0, st>>>(pre, tq, td, tq2);
+        if (upc) return gr_upc<DM_FIX>(upc, wu, tq, tq2, td, nullptr, h, rstd, nw, x, t, st);
+        mmq_x2f<false>(wu, nullptr, tq, tq2, td, gl, H, R, t, st);
+        gr_comb_rows_k<<<dim3(D / 256, t), 256, 0, st>>>(gl, h, rstd, nw, x);
+        return (int) cudaGetLastError();
+    }
+    if (chunk_x2() && !wm_act_fixed() && wm_act_np_at(wd, __func__) == 2) {
+        // PP-7: adaptive x2 planes (the scratch holds plane 2 after plane 1's t rows, scales likewise), fused GEMMs
+        if (!x2_fused()) return 3;   // the two-pass GEMMs have no chunk GR: the engine runs the window GR instead
+        int8_t *xq2 = xq + (size_t) t * H, *tq2 = tq + (size_t) t * R;
+        float *xd2 = xd + (size_t) t * NB_H, *td2 = td + (size_t) t * NB_R;
+        gr_norm_rows_k<2><<<dim3(HC, t), 256, 0, st>>>(h, nw, rstd, eps, xq, xd, o, inj, xq2, xd2);
+        if (du) mmq_dual<DM_ADA>(du, wd, nullptr, xq, xq2, xd, xd2, pre, R, H, t, st);
+        else mmq_x2f<false, 2>(wd, nullptr, xq, xq2, xd, pre, R, H, t, st, xd2);
+        if (wi != nullptr) gr_inj_rows_k<2><<<t, 128, 0, st>>>(wi, xq, xd, inj, xq2, xd2);
+        gr_mid_rows_k<2><<<t, 256, 0, st>>>(pre, tq, td, tq2, td2);
+        if (upc) return gr_upc<DM_ADA>(upc, wu, tq, tq2, td, td2, h, rstd, nw, x, t, st);
+        mmq_x2f<false, 2>(wu, nullptr, tq, tq2, td, gl, H, R, t, st, td2);
+        gr_comb_rows_k<<<dim3(D / 256, t), 256, 0, st>>>(gl, h, rstd, nw, x);
+        return (int) cudaGetLastError();
+    }
     gr_norm_rows_k<<<dim3(HC, t), 256, 0, st>>>(h, nw, rstd, eps, xq, xd, o, inj);
     const bool tc = tc_on();
     if (tc) mmq_tc_k<false><<<dim3((t + 63) / 64, (R + 127) / 128), 256, 0, st>>>(wd, nullptr, xq, xd, pre, R, H, t);
+    else if (du) mmq_dual<DM_I8>(du, wd, nullptr, xq, nullptr, xd, nullptr, pre, R, H, t, st);
     else mmq_q8p_k<false><<<dim3(R / MB, (t + NBT - 1) / NBT), 256, 0, st>>>(wd, nullptr, xq, xd, pre, R, H, t);
     if (wi != nullptr) gr_inj_rows_k<<<t, 128, 0, st>>>(wi, xq, xd, inj);
     gr_mid_rows_k<<<t, 256, 0, st>>>(pre, tq, td);
+    if (upc && !tc) return gr_upc<DM_I8>(upc, wu, tq, nullptr, td, nullptr, h, rstd, nw, x, t, st);
     if (tc) mmq_tc_k<false><<<dim3((t + 63) / 64, (H + 127) / 128), 256, 0, st>>>(wu, nullptr, tq, td, gl, H, R, t);
     else mmq_q8p_k<false><<<dim3(H / MB, (t + NBT - 1) / NBT), 256, 0, st>>>(wu, nullptr, tq, td, gl, H, R, t);
     gr_comb_rows_k<<<dim3(D / 256, t), 256, 0, st>>>(gl, h, rstd, nw, x);
@@ -1291,6 +1768,8 @@ int wm_moe_gate_up_dp(const void* gate, const void* up, const int* offs, const i
     const uint8_t *g8 = (const uint8_t*) gate, *u8 = (const uint8_t*) up;
     if (tc)
         moe_tc_k<true><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim);
+    else if (fr && moe_dp2_on())  // PS-5
+        ++g_ps_n[3], moe_q6pf2_k<8><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim);
     else if (fr)
         moe_q6pf_k<true, 8><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim, Flat{});
     else if (nt == 8 && fu)
@@ -1328,7 +1807,13 @@ int wm_moe_down_dp(const void* down, const int* offs, const int* perm, const flo
         // Q6R-4: expert-major super-tiles; pairs per chunk as the tiled kernel chose them (16 from 12 per expert)
         moe_tiles_k<<<1, 256, 0, st>>>(offs, Q6R_S, d.stiles, d.nst);
         const size_t ms = (size_t) t * 8 / Q6R_S + 256;
-        if (t * 8 / 256 >= 12)
+        if (moe_dp2_on()) {  // PS-5
+            ++g_ps_n[3];
+            if (t * 8 / 256 >= 12)
+                moe_q6em2_k<16, 1><<<dim3(dim / 128, ms), 256, 0, st>>>(d8, offs, perm, d.stiles, d.nst, d.q1, d.q2, d.d2, yp, dim, ff);
+            else
+                moe_q6em2_k<8, 1><<<dim3(dim / 128, ms), 256, 0, st>>>(d8, offs, perm, d.stiles, d.nst, d.q1, d.q2, d.d2, yp, dim, ff);
+        } else if (t * 8 / 256 >= 12)
             moe_q6em_k<16><<<dim3(dim / 128, ms), 256, 0, st>>>(d8, offs, perm, d.stiles, d.nst, d.q1, d.q2, d.d2, yp, dim, ff);
         else
             moe_q6em_k<8><<<dim3(dim / 128, ms), 256, 0, st>>>(d8, offs, perm, d.stiles, d.nst, d.q1, d.q2, d.d2, yp, dim, ff);

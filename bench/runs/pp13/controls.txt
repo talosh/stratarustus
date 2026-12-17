@@ -1,0 +1,4 @@
+src-2k exact13 == exact: byte-identical
+src-8k exact13 == exact: byte-identical
+src-2k QSA f16 == f32 (dense): byte-identical
+src-2k x2f_f16_q16 == x2f11: byte-identical

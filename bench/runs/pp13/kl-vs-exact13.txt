@@ -1,0 +1,27 @@
+## src-2k vs exact13
+a32_f16_q16    n=256 KL mean 3.578e-03 p50 1.449e-03 max 3.476e-02; top-1 96.88%  top-5 overlap 95.94%
+a32_f32_q16    n=256 KL mean 0.000e+00 p50 0.000e+00 max 0.000e+00; top-1 100.00%  top-5 overlap 100.00%
+a32_k16_q16    n=256 KL mean 4.413e-03 p50 1.626e-03 max 4.316e-02; top-1 95.70%  top-5 overlap 95.78%
+a32_v16_q16    n=256 KL mean 3.453e-03 p50 1.049e-03 max 4.488e-02; top-1 98.05%  top-5 overlap 95.78%
+x2f_f16_q16    n=256 KL mean 1.013e-02 p50 4.171e-03 max 1.295e-01; top-1 94.53%  top-5 overlap 93.52%
+x2f_f16_q32    n=256 KL mean 1.013e-02 p50 4.171e-03 max 1.295e-01; top-1 94.53%  top-5 overlap 93.52%
+x2f_f32_q16    n=256 KL mean 9.869e-03 p50 4.277e-03 max 9.875e-02; top-1 94.14%  top-5 overlap 93.75%
+x2f_k16_q16    n=256 KL mean 1.020e-02 p50 4.780e-03 max 9.642e-02; top-1 93.36%  top-5 overlap 94.14%
+x2f_v16_q16    n=256 KL mean 1.058e-02 p50 4.459e-03 max 1.708e-01; top-1 94.53%  top-5 overlap 93.91%
+## src-8k vs exact13
+a32_f16_q16    n=256 KL mean 3.306e-03 p50 7.774e-05 max 9.538e-02; top-1 98.83%  top-5 overlap 93.52%
+a32_f16_q32    n=256 KL mean 3.758e-03 p50 6.074e-05 max 1.542e-01; top-1 98.44%  top-5 overlap 95.08%
+a32_f32_q16    n=256 KL mean 2.281e-03 p50 4.920e-05 max 7.345e-02; top-1 99.22%  top-5 overlap 94.84%
+a32_f32_q32    n=256 KL mean 0.000e+00 p50 0.000e+00 max 0.000e+00; top-1 100.00%  top-5 overlap 100.00%
+a32_k16_q16    n=256 KL mean 3.543e-03 p50 5.501e-05 max 1.731e-01; top-1 98.83%  top-5 overlap 93.75%
+a32_k16_q32    n=256 KL mean 3.083e-03 p50 5.279e-05 max 5.291e-02; top-1 99.61%  top-5 overlap 93.83%
+a32_v16_q16    n=256 KL mean 2.752e-03 p50 5.650e-05 max 1.780e-01; top-1 99.22%  top-5 overlap 94.77%
+a32_v16_q32    n=256 KL mean 3.403e-03 p50 4.832e-05 max 1.892e-01; top-1 99.22%  top-5 overlap 95.00%
+x2f_f16_q16    n=256 KL mean 4.323e-03 p50 1.087e-04 max 1.179e-01; top-1 98.83%  top-5 overlap 92.89%
+x2f_f16_q32    n=256 KL mean 6.209e-03 p50 6.788e-05 max 2.133e-01; top-1 98.83%  top-5 overlap 93.59%
+x2f_f32_q16    n=256 KL mean 4.377e-03 p50 8.145e-05 max 2.600e-01; top-1 98.05%  top-5 overlap 93.67%
+x2f_f32_q32    n=256 KL mean 3.595e-03 p50 6.728e-05 max 7.578e-02; top-1 98.83%  top-5 overlap 94.22%
+x2f_k16_q16    n=256 KL mean 5.488e-03 p50 8.589e-05 max 1.499e-01; top-1 98.83%  top-5 overlap 93.36%
+x2f_k16_q32    n=256 KL mean 4.128e-03 p50 9.634e-05 max 1.159e-01; top-1 98.05%  top-5 overlap 93.13%
+x2f_v16_q16    n=256 KL mean 5.441e-03 p50 7.795e-05 max 2.433e-01; top-1 98.05%  top-5 overlap 93.98%
+x2f_v16_q32    n=256 KL mean 5.082e-03 p50 7.860e-05 max 9.738e-02; top-1 97.66%  top-5 overlap 93.75%

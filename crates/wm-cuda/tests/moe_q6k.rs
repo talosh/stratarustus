@@ -272,3 +272,103 @@ fn fused_route_gate_up_bit_identical() {
         }
     }
 }
+
+/// T046: the fused window expert block (route + gate/up + down in one persistent launch) is bit-identical to the three
+/// launches for t = 1..8 rows, ff 256 (H2 card shard) and 512, with the full grid and with small grids (more items per
+/// CTA, counters reused across launches); then the time of each inside a CUDA graph, as decode runs them.
+#[test]
+fn fused_window_expert_block_bit_identical() {
+    let Some(dev) = gpu_tests_enabled() else {
+        return;
+    };
+    let Ok(p) = std::env::var("WM_GGUF") else {
+        eprintln!("skipped: set WM_GGUF");
+        return;
+    };
+    set_device(dev).unwrap();
+    moe_fused_init().unwrap();
+    let g = wm_core::gguf::GgufFile::open(&p).unwrap();
+    let get = |n: &str| g.tensor_data(g.tensor(n).unwrap());
+    let (dim, ne, k, rr) = (2048usize, 256usize, 8usize, 257usize);
+    let (gb, ub, db) = (get("blk.7.ffn_gate_exps.weight"), get("blk.7.ffn_up_exps.weight"), get("blk.7.ffn_down_exps.weight"));
+    let rb_d = row_bytes(Q6_K, dim);
+    let rb_f = row_bytes(Q6_K, 512);
+    let mut seed = 46u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+    let bits = |v: Vec<f32>| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+    for ff in [256usize, 512] {
+        let (gs, us, ds) = if ff == 256 {
+            let (mut gs, mut us, mut ds) = (vec![], vec![], vec![]);
+            for e in 0..ne {
+                gs.extend_from_slice(&gb[(e * 512) * rb_d..(e * 512 + 256) * rb_d]);
+                us.extend_from_slice(&ub[(e * 512) * rb_d..(e * 512 + 256) * rb_d]);
+            }
+            for r in 0..ne * dim {
+                ds.extend_from_slice(&db[r * rb_f..r * rb_f + 210]);
+            }
+            (gs, us, ds)
+        } else {
+            (gb.to_vec(), ub.to_vec(), db.to_vec())
+        };
+        let gp = DeviceBuffer::from_slice(&q6k_split8(&gs)).unwrap();
+        let up = DeviceBuffer::from_slice(&q6k_split8(&us)).unwrap();
+        let dp = DeviceBuffer::from_slice(&q6k_split8(&ds)).unwrap();
+        for t in 1..=8usize {
+            let x: Vec<f32> = (0..t * dim).map(|_| rnd()).collect();
+            let mut lg: Vec<f32> = (0..t * rr).map(|_| rnd() * 4.0).collect();
+            if t == 3 {
+                let top = lg[rr..2 * rr - 1].iter().cloned().fold(f32::MIN, f32::max);
+                for i in [5usize, 99, 201] {
+                    lg[rr + i] = top; // exact ties in row 1
+                }
+            }
+            let (dx, dl) = (DeviceBuffer::from_slice(&x).unwrap(), DeviceBuffer::from_slice(&lg).unwrap());
+            let (mut i0, mut w0) = (DeviceBuffer::<i32>::new(t * 8).unwrap(), DeviceBuffer::<f32>::new(t * 8).unwrap());
+            let (mut a0, mut y0) = (DeviceBuffer::<f32>::new(t * k * ff).unwrap(), DeviceBuffer::<f32>::new(t * dim).unwrap());
+            moe_route_rows(&dl, rr, ne, k, &mut i0, &mut w0, t).unwrap();
+            moe_gate_up_q6k_pt(&gp, &up, &i0, &dx, &mut a0, ff, dim, k, t).unwrap();
+            moe_down_q6k_pt(&dp, &i0, &w0, &a0, &mut y0, ff, dim, k, t).unwrap();
+            let (r_i, r_w, r_a, r_y) = (i0.to_vec().unwrap(), bits(w0.to_vec().unwrap()), bits(a0.to_vec().unwrap()), bits(y0.to_vec().unwrap()));
+            for cap in [0usize, 1, 7, 40] {
+                for _rep in 0..2 {
+                    let (mut i1, mut w1) = (DeviceBuffer::<i32>::new(t * 8).unwrap(), DeviceBuffer::<f32>::new(t * 8).unwrap());
+                    let (mut a1, mut y1) = (DeviceBuffer::<f32>::new(t * k * ff).unwrap(), DeviceBuffer::<f32>::new(t * dim).unwrap());
+                    moe_fused_q6k_pt(&gp, &up, &dp, &dl, rr, ne, k, &mut i1, &mut w1, &dx, &mut a1, &mut y1, ff, dim, t, cap).unwrap();
+                    synchronize().unwrap();
+                    assert_eq!(r_i, i1.to_vec().unwrap(), "ff {ff} t {t} cap {cap}: ids");
+                    assert_eq!(r_w, bits(w1.to_vec().unwrap()), "ff {ff} t {t} cap {cap}: weights");
+                    assert_eq!(r_a, bits(a1.to_vec().unwrap()), "ff {ff} t {t} cap {cap}: gate/up");
+                    assert_eq!(r_y, bits(y1.to_vec().unwrap()), "ff {ff} t {t} cap {cap}: down");
+                }
+            }
+            if ff == 256 && [1usize, 2, 4, 6].contains(&t) {
+              // decode-like routing: the rows' logits differ by small noise, so they share most experts
+              let base: Vec<f32> = (0..rr).map(|_| rnd() * 4.0).collect();
+              let lc: Vec<f32> = (0..t * rr).map(|i| base[i % rr] + 0.15 * rnd()).collect();
+              let dl = DeviceBuffer::from_slice(&lc).unwrap();
+              for cap_t in [0usize, 288] {
+                const N: usize = 20;
+                let mut times = [0f32; 2];
+                for (v, slot) in [(0usize, 0usize), (1, 1), (1, 1), (0, 0)] {
+                    capture_begin().unwrap();
+                    for _ in 0..N {
+                        if v == 0 {
+                            moe_route_rows(&dl, rr, ne, k, &mut i0, &mut w0, t).unwrap();
+                            moe_gate_up_q6k_pt(&gp, &up, &i0, &dx, &mut a0, ff, dim, k, t).unwrap();
+                            moe_down_q6k_pt(&dp, &i0, &w0, &a0, &mut y0, ff, dim, k, t).unwrap();
+                        } else {
+                            moe_fused_q6k_pt(&gp, &up, &dp, &dl, rr, ne, k, &mut i0, &mut w0, &dx, &mut a0, &mut y0, ff, dim, t, cap_t).unwrap();
+                        }
+                    }
+                    let gr = capture_end().unwrap();
+                    times[slot] += 1e3 * time_ms(30, || gr.launch()).unwrap() / N as f32 / 2.0;
+                }
+                eprintln!("ff {ff} t {t} grid {cap_t}: three launches {:.1} us, fused {:.1} us ({:+.1}%)", times[0], times[1], 100.0 * (times[1] / times[0] - 1.0));
+              }
+            }
+        }
+    }
+}

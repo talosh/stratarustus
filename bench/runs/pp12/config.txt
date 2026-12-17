@@ -1,0 +1,4 @@
+binary: 9f3af7fff16d261c39d3363c1c94d36c7d5a064d2df2c9b3383ff4966d956bb7  target/prec9/release/strata-wm
+commit: 01daf05f8472b7b510de5eb4ec6491d23cb6cf2a + uncommitted
+src-2k: 4598cad25ea77af965ffd2140f6553d837db26372c4d54ae35984abcc44e0f78  /mnt/StorageMedia/agent/stratarustus-ctx/src-2k.tokens
+src-8k: 89e142c66943678a93abd2202d1dc4038006f9e116b98fc9457e90f998f17169  /mnt/StorageMedia/agent/stratarustus-ctx/src-8k.tokens

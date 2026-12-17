@@ -1,0 +1,4 @@
+x3       n=257 KL mean 3.504e-03 p50 1.070e-03 max 3.808e-02; top-1 97.67%  top-5 overlap 96.58% | 
+x3-rp    n=257 KL mean 3.041e-08 p50 1.583e-08 max 3.900e-07; top-1 100.00%  top-5 overlap 99.92% | route replay: 72 (position, layer, card) choices overridden
+act32    n=257 KL mean 3.565e-03 p50 1.434e-03 max 3.476e-02; top-1 96.89%  top-5 overlap 95.88% | 
+act32-rp n=257 KL mean 2.996e-08 p50 1.528e-08 max 3.048e-07; top-1 100.00%  top-5 overlap 99.92% | route replay: 72 (position, layer, card) choices overridden

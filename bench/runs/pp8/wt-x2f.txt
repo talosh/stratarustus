@@ -1,0 +1,16 @@
+x2 filter (WM_X2_ONLY=attn,gdn,shexp,gr,ple,head): 402 projection buffers, 486 GatedResidual buffers in x2
+engine: H2 split over [0, 1]; resident 13.74 + 13.74 GiB; settings planes=true q6_pad=true router_merged=true route_kernel=warp exchange=mapped graph=true streams=per-device gdn_packed=true attn_packed=true gr_planes=true gpu_argmax=true ar_direct=false add_inject=true attn_score8=true prefill=chunk:auto mtp_kvonly=true win_rowk=true win_xinj=true attn_lat=true attn_hg=true mv_smem=false tok_stage=true win_postwait=same mtp_head_split=false pin_read=true
+captured the token graph (head: true)
+captured the token graph (head: true)
+captured the token graph (head: true)
+window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33)
+captured the token graph (head: true)
+rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3)
+T=1: window 13.21 ms vs 1 serial 13.40 ms (13.21 ms/row)
+T=2: window 16.44 ms vs 2 serial 26.39 ms (8.22 ms/row)
+T=3: window 19.25 ms vs 3 serial 39.55 ms (6.42 ms/row)
+T=4: window 22.21 ms vs 4 serial 52.92 ms (5.55 ms/row)
+T=5: window 26.32 ms vs 5 serial 66.46 ms (5.26 ms/row)
+T=6: window 29.57 ms vs 6 serial 80.16 ms (4.93 ms/row)
+T=7: window 33.20 ms vs 7 serial 94.32 ms (4.74 ms/row)
+T=8: window 37.25 ms vs 8 serial 108.72 ms (4.66 ms/row)

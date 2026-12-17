@@ -1,0 +1,1 @@
+binary: 82f3d208b792962347c484b949866069be298dacf1470ffdc1f044c0902cbf45  target/prec11/release/strata-wm

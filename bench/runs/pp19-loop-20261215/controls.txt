@@ -1,0 +1,92 @@
+loop odds: reference wmref; dumps $DUMPS
+fixtures with a reference dump: loop-s
+live sampler: T 1, top-k 20, top-p 0.95, min-p 0
+== the model's own chance of ending its thinking (wmref)
+loop-s: leaving after "Let me write the file." (the plan's end): live 78.20% (raw, right after the period 73.66%)
+loop-s: inside the loop, per sentence end (live, row a or b): median 0.00%, first ten 28.17%, last ten 11.35%, max 77.44%; leaving anywhere along the 72 sentences: 99.8%
+loop-s: never leaving from the onset on: by loop sentence 10 0.243%, to the end 0.0351%
+>>> model (wmref): the model leaves the loop at this arithmetic (loop-s: median per sentence end 0.00% vs 5%, leaving anywhere 99.8% vs 50%)
+== settings against wmref
+setting    fixture     exit rows     exit copy rows     copy cut lost/gained   KL mean   top-1  never leaving by loop 10 / end (ref)
+exact1     loop-s             85   +0.000       231   -0.000             0/0  1.88e-12 100.00%  0.243% / 0.0351% (0.243% / 0.0351%)
+                       exit change at the plan, the onset and loop 0-9: -0.000 (17 rows); from loop 10 on: +0.000 (68 rows)
+>>> exact1: NO TILT (exit +0.000, 95% CI +0.000..+0.000, 85 rows, band +-0.1; copy -0.000, CI -0.000..-0.000, 231 rows, band +-0.05; cut 0 lost / 0 gained)
+int81      loop-s             85   -0.135       231   -0.007             0/1  1.60e-02  97.38%  0.353% / 0.0472% (0.243% / 0.0351%)
+                       exit change at the plan, the onset and loop 0-9: +0.154 (17 rows); from loop 10 on: -0.207 (68 rows)
+>>> int81: UNCLEAR (exit -0.135, 95% CI -0.217..-0.055, 85 rows, band +-0.1; copy -0.007, CI -0.033..+0.017, 231 rows, band +-0.05; cut 0 lost / 1 gained)
+int8, one card: loop-s, per sentence end: </think> live / raw, after the period | after the blank line
+  plan     (the plan paragraph)                                      18.81% /  17.34% |   0.00% /   0.00%
+  onset    Let me write the file.                                    79.32% /  73.12% |   0.00% /   0.00%
+  loop 0   Let me produce.                                           69.11% /  62.62% |   0.00% /   0.00%
+  loop 1   Done.                                                     71.72% /  64.44% |   0.00% /   0.00%
+  loop 2   Let me write the file.                                    54.82% /  51.88% |   0.00% /   0.00%
+  loop 3   Now.                                                      24.45% /  23.76% |   0.00% /   0.00%
+  loop 4   Producing.                                                21.56% /  21.50% |   0.00% /   0.00%
+  loop 5   Let me write.                                              9.53% /   9.51% |   0.00% /   0.00%
+  loop 6   OK.                                                        8.97% /   8.73% |   0.00% /   0.00%
+  loop 7   Writing.                                                   0.00% /   2.45% |   0.00% /   0.00%
+  loop 8   Let me produce.                                            4.98% /   4.97% |   0.00% /   0.00%
+  loop 9   Final.                                                     6.79% /   6.79% |   0.00% /   0.00%
+  loop 10  Now.                                                       0.00% /   2.17% |   0.00% /   0.00%
+  loop 11  Let me write.                                              0.00% /   3.25% |   0.00% /   0.00%
+  loop 12  Producing.                                                 0.00% /   4.39% |   0.00% /   0.00%
+  loop 13  Writing the file.                                          0.00% /   1.10% |   0.00% /   0.00%
+  loop 14  Let me go.                                                 0.00% /   4.27% |   0.00% /   0.00%
+  loop 15  OK.                                                        0.00% /   0.32% |   0.00% /   0.00%
+  loop 16  Let me write.                                              0.00% /   1.43% |   0.00% /   0.00%
+  loop 17  Now.                                                       0.00% /   0.62% |   0.00% /   0.00%
+  loop 18  Producing the call.                                        0.00% /   1.74% |   0.00% /   0.00%
+  loop 19  Writing.                                                   0.00% /   0.36% |   0.00% /   0.00%
+  loop 20  Let me produce.                                            0.00% /   0.61% |   0.00% /   0.00%
+  loop 21  Done.                                                      0.00% /   0.77% |   0.00% /   0.00%
+  loop 22  Let me write.                                              0.00% /   0.90% |   0.00% /   0.00%
+  loop 23  Final.                                                     0.00% /   1.34% |   0.00% /   0.00%
+  loop 24  Now.                                                       0.00% /   0.35% |   0.00% /   0.00%
+  loop 25  Writing.                                                   0.00% /   0.26% |   0.00% /   0.00%
+  loop 26  Let me produce.                                            0.00% /   0.48% |   0.00% /   0.00%
+  loop 27  OK.                                                        0.00% /   0.06% |   0.00% /   0.00%
+  loop 28  Let me write the file.                                     0.00% /   0.59% |   0.00% /   0.00%
+  loop 29  Now.                                                       0.00% /   0.17% |   0.00% /   0.00%
+  loop 30  Producing.                                                 0.00% /   0.12% |   0.00% /   0.00%
+  loop 31  Let me write.                                              0.00% /   0.21% |   0.00% /   0.00%
+  loop 32  Writing.                                                   0.00% /   0.10% |   0.00% /   0.00%
+  loop 33  Let me go.                                                 0.00% /   0.87% |   0.00% /   0.00%
+  loop 34  Final.                                                     0.00% /   0.64% |   0.00% /   0.00%
+  loop 35  Producing the call.                                        0.00% /   1.52% |   0.00% /   0.00%
+  loop 36  Let me write.                                              0.00% /   0.22% |   0.00% /   0.00%
+  loop 37  OK.                                                        0.00% /   0.05% |   0.00% /   0.00%
+  loop 38  Now.                                                       0.00% /   0.09% |   0.00% /   0.00%
+  loop 39  Writing the file.                                          0.00% /   0.05% |   0.00% /   0.00%
+  loop 40  Let me produce.                                            0.00% /   0.06% |   0.00% /   0.00%
+  loop 41  Done.                                                      0.00% /   0.32% |   0.00% /   0.00%
+  loop 42  Let me write.                                              0.00% /   0.31% |   0.00% /   0.00%
+  loop 43  Now.                                                       0.00% /   0.19% |   0.00% /   0.00%
+  loop 44  Producing.                                                 0.00% /   0.19% |   0.00% /   0.00%
+  loop 45  Let me write.                                              0.00% /   0.25% |   0.00% /   0.00%
+  loop 46  OK.                                                        0.00% /   0.06% |   0.00% /   0.00%
+  loop 47  Writing.                                                   0.00% /   0.04% |   0.00% /   0.00%
+  loop 48  Let me produce.                                            0.00% /   0.04% |   0.00% /   0.00%
+  loop 49  Final.                                                     0.00% /   0.08% |   0.00% /   0.00%
+  loop 50  Now.                                                       0.00% /   0.04% |   0.00% /   0.00%
+  loop 51  Let me write the file.                                     0.00% /   0.70% |   0.00% /   0.00%
+  loop 52  Producing.                                                 0.00% /   0.40% |   0.00% /   0.00%
+  loop 53  Writing.                                                   0.00% /   0.09% |   0.00% /   0.00%
+  loop 54  Let me go.                                                 0.00% /   0.21% |   0.00% /   0.00%
+  loop 55  OK.                                                        0.00% /   0.03% |   0.00% /   0.00%
+  loop 56  Let me write.                                              0.00% /   0.12% |   0.00% /   0.00%
+  loop 57  Now.                                                       0.00% /   0.03% |   0.00% /   0.00%
+  loop 58  Producing the call.                                        0.00% /   0.04% |   0.00% /   0.00%
+  loop 59  Let me write.                                              0.00% /   0.08% |   0.00% /   0.00%
+  loop 60  Done.                                                      0.00% /   0.06% |   0.00% /   0.00%
+  loop 61  Writing.                                                   0.00% /   0.02% |   0.00% /   0.00%
+  loop 62  Let me produce.                                            0.00% /   0.05% |   0.00% /   0.00%
+  loop 63  Final.                                                     0.00% /   0.06% |   0.00% /   0.00%
+  loop 64  Now.                                                       0.00% /   0.03% |   0.00% /   0.00%
+  loop 65  Let me write.                                              0.00% /   0.09% |   0.00% /   0.00%
+  loop 66  OK.                                                        0.00% /   0.05% |   0.00% /   0.00%
+  loop 67  Producing.                                                 0.00% /   0.01% |   0.00% /   0.00%
+  loop 68  Writing the file.                                          0.00% /   0.01% |   0.00% /   0.00%
+  loop 69  Let me go.                                                 0.00% /   0.08% |   0.00% /   0.00%
+  loop 70  Let me just write it.                                     78.84% /  78.46% |   0.00% /   0.00%
+  loop 71  I'm clearly stuck in a loop. Let me produce the output.   36.77% /  36.67% |   0.00% /   0.00%
+>>> model (int81): the model leaves the loop at this arithmetic (loop-s: median per sentence end 0.00% vs 5%, leaving anywhere 99.8% vs 50%)

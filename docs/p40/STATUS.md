@@ -1,6 +1,10 @@
-# STATUS — branch `p40` — 2026-12-15: PARKED (owner). The fast engine runs on one P40 with Q6
+# STATUS — branch `p40-seamless` — 2026-12-17: `seamless` merged in; next is prompt speed
 
 ## State
+
+- **Branch `p40-seamless` = `p40` (1fdfce8) + `seamless` (fae7fbb).** On one card it gives byte-identical logits and ids to
+  `p40`, also with `WM_PS=1` (P015, checked on an RTX 6000 with the Pascal kernels). Not yet run on the P40. The numbers
+  below are `p40`'s, from 2026-12-15.
 
 - **Owner decisions (2026-12-15):** start with **Q6**; reuse the Pascal work already in the repo; MTP after the basics.
 - **The fast engine (`--tp`) now takes one card** with streamed Q6_K experts (P014): packed planar mixers, chunked prompt,
@@ -31,14 +35,13 @@ on the old engine (leave `--tp` out). llama-ctl profile `strata-p40-96k` is defi
 2. Prompt speed. Ideas, not measured: (a) start the next layer's expert copies during this layer's compute: today each
    layer reads the ids back, then copies, then computes; (b) an eviction rule for prompts: chunks walk the layers in a
    cycle, the worst case for least-recently-used; (c) stage embeddings and PLE rows ahead (today two-card only).
-3. Merge `origin/p5k-speed` (PS-1 / 2 / 5 prompt kernels, bitwise, estimated +10% on the P5000, unmeasured there). A trial
-   merge, made before the P014 changes, showed one conflict; `tp.rs` and `prefill.rs` changed on both sides.
+3. Time `WM_PS=1` on the P40 (the PS prompt kernels came with `seamless`; off by default, estimated +10%, never timed on Pascal).
 4. Decode: one host sync per layer remains (the routed ids), so no graphs.
 5. 96K: VRAM left for experts, host RAM with the 21.8 GB Q6 PLE table; a longer, more varied hot list.
 6. Then MTP on one card, serving, the llama-ctl profile.
 
 ## Open
 
-- The two-card path was changed by P014 and **cannot be tested on this host**. Before any merge to main, run it on the
+- The two-card path was changed by P014 and by the merge (P015) and **cannot be tested on this host**. Before any merge to main, run it on the
   2x P5000 host: ids and logits must equal the previous binary's.
 - The ZFS pool holding the models was DEGRADED (one SSD removed, no data errors) when last seen; the owner was told.

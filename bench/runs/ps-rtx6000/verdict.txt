@@ -1,0 +1,459 @@
+Quadro RTX 6000, sm_75, 72 SMs; ratio = time / today's kernel, below 1 is faster
+gemm i8 6176x2048 t=1024  (21 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T4               0.9456 ms   x1.000  (1.000 .. 1.000)  today
+    R8T4 rolled              0.9710 ms   x1.027  (1.021 .. 1.041)  bitwise
+    dual R4T4                1.1481 ms   x1.214  (1.206 .. 1.253)  bitwise
+    dual R4T4 rolled         1.1509 ms   x1.217  (1.210 .. 1.261)  bitwise
+    dual R4T6                0.9556 ms   x1.014  (1.005 .. 1.054)  bitwise
+    dual R4T6 rolled         0.9962 ms   x1.054  (1.041 .. 1.092)  bitwise
+    dual R4T8                0.8853 ms   x0.936  (0.925 .. 0.963)  bitwise
+    dual R4T8 rolled         0.9501 ms   x1.009  (0.998 .. 1.037)  bitwise
+gemm x2f 6176x2048 t=1024  (13 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               1.6354 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              1.6219 ms   x0.989  (0.978 .. 1.062)  bitwise
+    dual R4T4                1.4698 ms   x0.897  (0.878 .. 1.039)  bitwise
+    dual R4T4 rolled         1.4972 ms   x0.914  (0.895 .. 1.058)  bitwise
+    dual R4T6                1.4495 ms   x0.886  (0.868 .. 1.017)  bitwise
+    dual R4T6 rolled         1.4634 ms   x0.894  (0.868 .. 1.026)  bitwise
+    dual R4T8                1.3182 ms   x0.806  (0.785 .. 0.923)  bitwise
+    dual R4T8 rolled         1.3798 ms   x0.844  (0.836 .. 0.968)  bitwise
+gemm x2 6176x2048 t=1024  (12 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               1.7851 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              1.7385 ms   x0.976  (0.970 .. 1.070)  bitwise
+    dual R4T4                1.7010 ms   x0.952  (0.944 .. 1.099)  bitwise
+    dual R4T4 rolled         1.7087 ms   x0.956  (0.947 .. 1.101)  bitwise
+    dual R4T6                1.5657 ms   x0.877  (0.865 .. 0.999)  bitwise
+    dual R4T6 rolled         1.6440 ms   x0.922  (0.906 .. 1.033)  bitwise
+    dual R4T8                1.5118 ms   x0.846  (0.821 .. 0.949)  bitwise
+    dual R4T8 rolled         1.5875 ms   x0.889  (0.883 .. 0.997)  bitwise
+gemm i8 4608x2048 t=1024  (31 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T4               0.7144 ms   x1.000  (1.000 .. 1.000)  today
+    R8T4 rolled              0.7325 ms   x1.028  (1.024 .. 1.049)  bitwise
+    dual R4T4                0.8666 ms   x1.213  (1.196 .. 1.374)  bitwise
+    dual R4T4 rolled         0.8688 ms   x1.222  (1.195 .. 1.399)  bitwise
+    dual R4T6                0.7236 ms   x1.011  (1.001 .. 1.143)  bitwise
+    dual R4T6 rolled         0.7540 ms   x1.057  (1.037 .. 1.188)  bitwise
+    dual R4T8                0.6530 ms   x0.916  (0.899 .. 1.029)  bitwise
+    dual R4T8 rolled         0.7185 ms   x1.005  (0.987 .. 1.125)  bitwise
+gemm x2f 4608x2048 t=1024  (18 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               1.2498 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              1.2289 ms   x0.982  (0.967 .. 1.029)  bitwise
+    dual R4T4                1.1027 ms   x0.878  (0.870 .. 1.025)  bitwise
+    dual R4T4 rolled         1.1289 ms   x0.899  (0.891 .. 1.078)  bitwise
+    dual R4T6                1.1041 ms   x0.879  (0.871 .. 1.048)  bitwise
+    dual R4T6 rolled         1.1201 ms   x0.895  (0.877 .. 1.056)  bitwise
+    dual R4T8                0.9801 ms   x0.782  (0.772 .. 0.914)  bitwise
+    dual R4T8 rolled         1.0495 ms   x0.839  (0.827 .. 0.974)  bitwise
+gemm x2 4608x2048 t=1024  (16 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               1.3524 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              1.3202 ms   x0.977  (0.967 .. 1.023)  bitwise
+    dual R4T4                1.2572 ms   x0.929  (0.908 .. 1.066)  bitwise
+    dual R4T4 rolled         1.2875 ms   x0.950  (0.929 .. 1.131)  bitwise
+    dual R4T6                1.1713 ms   x0.865  (0.845 .. 1.009)  bitwise
+    dual R4T6 rolled         1.2511 ms   x0.922  (0.904 .. 1.064)  bitwise
+    dual R4T8                1.1202 ms   x0.829  (0.808 .. 0.944)  bitwise
+    dual R4T8 rolled         1.1929 ms   x0.885  (0.862 .. 1.010)  bitwise
+gemm i8 2048x2048 t=1024  (62 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T4               0.3506 ms   x1.000  (1.000 .. 1.000)  today
+    R8T4 rolled              0.3586 ms   x1.023  (1.017 .. 1.060)  bitwise
+    dual R4T4                0.4171 ms   x1.185  (1.168 .. 1.332)  bitwise
+    dual R4T4 rolled         0.4192 ms   x1.195  (1.184 .. 1.345)  bitwise
+    dual R4T6                0.3282 ms   x0.936  (0.926 .. 1.043)  bitwise
+    dual R4T6 rolled         0.3461 ms   x0.983  (0.963 .. 1.088)  bitwise
+    dual R4T8                0.3289 ms   x0.938  (0.917 .. 1.039)  bitwise
+    dual R4T8 rolled         0.3531 ms   x1.007  (0.991 .. 1.115)  bitwise
+gemm x2f 2048x2048 t=1024  (38 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               0.5972 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.5873 ms   x0.983  (0.976 .. 1.035)  bitwise
+    dual R4T4                0.5344 ms   x0.895  (0.889 .. 1.022)  bitwise
+    dual R4T4 rolled         0.5361 ms   x0.897  (0.891 .. 1.057)  bitwise
+    dual R4T6                0.5011 ms   x0.838  (0.833 .. 0.984)  bitwise
+    dual R4T6 rolled         0.5124 ms   x0.859  (0.837 .. 0.994)  bitwise
+    dual R4T8                0.4956 ms   x0.831  (0.815 .. 0.958)  bitwise
+    dual R4T8 rolled         0.5165 ms   x0.865  (0.855 .. 0.993)  bitwise
+gemm x2 2048x2048 t=1024  (35 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               0.6445 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.6291 ms   x0.976  (0.972 .. 1.022)  bitwise
+    dual R4T4                0.6145 ms   x0.955  (0.947 .. 1.074)  bitwise
+    dual R4T4 rolled         0.6177 ms   x0.961  (0.945 .. 1.103)  bitwise
+    dual R4T6                0.5324 ms   x0.827  (0.813 .. 0.937)  bitwise
+    dual R4T6 rolled         0.5709 ms   x0.883  (0.868 .. 0.996)  bitwise
+    dual R4T8                0.5687 ms   x0.882  (0.871 .. 0.994)  bitwise
+    dual R4T8 rolled         0.5971 ms   x0.925  (0.910 .. 1.040)  bitwise
+gemm i8 2048x256 t=1024  (311 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T4               0.0691 ms   x1.000  (1.000 .. 1.000)  today
+    R8T4 rolled              0.0697 ms   x1.010  (1.002 .. 1.018)  bitwise
+    dual R4T4                0.0535 ms   x0.772  (0.766 .. 0.830)  bitwise
+    dual R4T4 rolled         0.0533 ms   x0.769  (0.762 .. 0.843)  bitwise
+    dual R4T6                0.0476 ms   x0.689  (0.679 .. 0.752)  bitwise
+    dual R4T6 rolled         0.0475 ms   x0.691  (0.682 .. 0.747)  bitwise
+    dual R4T8                0.0493 ms   x0.715  (0.708 .. 0.775)  bitwise
+    dual R4T8 rolled         0.0495 ms   x0.716  (0.713 .. 0.771)  bitwise
+gemm x2f 2048x256 t=1024  (229 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               0.0923 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.0926 ms   x1.005  (1.002 .. 1.047)  bitwise
+    dual R4T4                0.0724 ms   x0.785  (0.781 .. 0.860)  bitwise
+    dual R4T4 rolled         0.0727 ms   x0.787  (0.784 .. 0.888)  bitwise
+    dual R4T6                0.0678 ms   x0.735  (0.728 .. 0.827)  bitwise
+    dual R4T6 rolled         0.0700 ms   x0.759  (0.752 .. 0.837)  bitwise
+    dual R4T8                0.0740 ms   x0.800  (0.788 .. 0.880)  bitwise
+    dual R4T8 rolled         0.0745 ms   x0.808  (0.802 .. 0.885)  bitwise
+gemm x2 2048x256 t=1024  (220 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               0.0966 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.0945 ms   x0.979  (0.971 .. 1.014)  bitwise
+    dual R4T4                0.0757 ms   x0.784  (0.774 .. 0.861)  bitwise
+    dual R4T4 rolled         0.0753 ms   x0.780  (0.770 .. 0.872)  bitwise
+    dual R4T6                0.0710 ms   x0.734  (0.724 .. 0.815)  bitwise
+    dual R4T6 rolled         0.0738 ms   x0.763  (0.747 .. 0.842)  bitwise
+    dual R4T8                0.0787 ms   x0.813  (0.798 .. 0.894)  bitwise
+    dual R4T8 rolled         0.0815 ms   x0.841  (0.824 .. 0.918)  bitwise
+gemm i8 256x8192 t=1024  (103 launches per sample)  engine's tile: today's kernel
+    today 4x4 (GR)           0.1938 ms   x1.000  (1.000 .. 1.000)  today
+    R8T4                     0.3173 ms   x1.636  (1.565 .. 1.667)  bitwise
+    R8T4 rolled              0.3216 ms   x1.663  (1.613 .. 1.715)  bitwise
+    dual R4T4                0.2207 ms   x1.141  (1.123 .. 1.168)  bitwise
+    dual R4T4 rolled         0.2393 ms   x1.235  (1.180 .. 1.248)  bitwise
+    dual R4T6                0.2928 ms   x1.510  (1.487 .. 1.534)  bitwise
+    dual R4T6 rolled         0.2881 ms   x1.487  (1.471 .. 1.524)  bitwise
+    dual R4T8                0.3264 ms   x1.684  (1.670 .. 1.701)  bitwise
+    dual R4T8 rolled         0.3176 ms   x1.642  (1.627 .. 1.662)  bitwise
+gemm x2f 256x8192 t=1024  (70 launches per sample)  engine's tile: 4 tokens per thread
+    today R8T2               0.2882 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.3051 ms   x1.056  (0.996 .. 1.088)  bitwise
+    dual R4T4                0.3079 ms   x1.064  (0.963 .. 1.110)  bitwise
+    dual R4T4 rolled         0.3091 ms   x1.076  (0.957 .. 1.096)  bitwise
+    dual R4T6                0.4525 ms   x1.579  (1.483 .. 1.600)  bitwise
+    dual R4T6 rolled         0.4330 ms   x1.507  (1.485 .. 1.597)  bitwise
+    dual R4T8                0.5015 ms   x1.763  (1.722 .. 1.835)  bitwise
+    dual R4T8 rolled         0.4585 ms   x1.608  (1.582 .. 1.623)  bitwise
+gemm x2 256x8192 t=1024  (60 launches per sample)  engine's tile: 4 tokens per thread
+    today R8T2               0.3344 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.3246 ms   x0.971  (0.919 .. 0.987)  bitwise
+    dual R4T4                0.3500 ms   x1.045  (0.973 .. 1.067)  bitwise
+    dual R4T4 rolled         0.3469 ms   x1.038  (1.021 .. 1.055)  bitwise
+    dual R4T6                0.4711 ms   x1.410  (1.387 .. 1.450)  bitwise
+    dual R4T6 rolled         0.4830 ms   x1.449  (1.420 .. 1.513)  bitwise
+    dual R4T8                0.5832 ms   x1.749  (1.727 .. 1.785)  bitwise
+    dual R4T8 rolled         0.5646 ms   x1.687  (1.672 .. 1.723)  bitwise
+swiglu i8 256x2048 t=1024  (223 launches per sample)  engine's tile: 8 tokens per thread
+    today 4x4                0.0940 ms   x1.000  (1.000 .. 1.000)  today
+    dual R4T4                0.1142 ms   x1.204  (1.198 .. 1.237)  bitwise
+    dual R4T4 rolled         0.1154 ms   x1.222  (1.213 .. 1.312)  bitwise
+    dual R4T6                0.1183 ms   x1.256  (1.241 .. 1.350)  bitwise
+    dual R4T6 rolled         0.1294 ms   x1.374  (1.358 .. 1.462)  bitwise
+    dual R4T8                0.0887 ms   x0.947  (0.931 .. 1.005)  bitwise
+    dual R4T8 rolled         0.1007 ms   x1.066  (1.057 .. 1.141)  bitwise
+swiglu x2f 256x2048 t=1024  (139 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2 (2 chains)    0.1554 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled (2 chains)   0.1493 ms   x0.961  (0.955 .. 0.990)  bitwise
+    dual R4T4                0.1442 ms   x0.928  (0.921 .. 1.018)  bitwise
+    dual R4T4 rolled         0.1493 ms   x0.961  (0.952 .. 1.087)  bitwise
+    dual R4T6                0.1918 ms   x1.237  (1.221 .. 1.373)  bitwise
+    dual R4T6 rolled         0.1857 ms   x1.196  (1.183 .. 1.308)  bitwise
+    dual R4T8                0.1398 ms   x0.904  (0.892 .. 0.986)  bitwise
+    dual R4T8 rolled         0.1423 ms   x0.922  (0.906 .. 0.997)  bitwise
+swiglu x2 256x2048 t=1024  (128 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               0.1662 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.1619 ms   x0.980  (0.969 .. 1.028)  bitwise
+    dual R4T4                0.1579 ms   x0.952  (0.936 .. 1.062)  bitwise
+    dual R4T4 rolled         0.1643 ms   x0.989  (0.982 .. 1.112)  bitwise
+    dual R4T6                0.2126 ms   x1.280  (1.272 .. 1.406)  bitwise
+    dual R4T6 rolled         0.2118 ms   x1.275  (1.264 .. 1.388)  bitwise
+    dual R4T8                0.1555 ms   x0.936  (0.934 .. 1.017)  bitwise
+    dual R4T8 rolled         0.1671 ms   x1.013  (0.996 .. 1.096)  bitwise
+gr-up+combine i8 t=1024  (53 launches per sample)  engine's tile: 8 tokens per thread
+    today up + combine       0.4249 ms   x1.000  (1.000 .. 1.000)  today
+    fused R4T4               0.2335 ms   x0.550  (0.540 .. 0.582)  bitwise
+    fused R4T4 rolled        0.2228 ms   x0.525  (0.521 .. 0.563)  bitwise
+    fused R4T6               0.2024 ms   x0.477  (0.475 .. 0.518)  bitwise
+    fused R4T6 rolled        0.2031 ms   x0.477  (0.470 .. 0.563)  bitwise
+    fused R4T8               0.1976 ms   x0.466  (0.458 .. 0.544)  bitwise
+    fused R4T8 rolled        0.2089 ms   x0.491  (0.490 .. 0.580)  bitwise
+gr-up+combine x2f t=1024  (44 launches per sample)  engine's tile: 8 tokens per thread
+    today up + combine       0.5116 ms   x1.000  (1.000 .. 1.000)  today
+    up rolled + combine      0.5038 ms   x0.985  (0.980 .. 1.040)  bitwise
+    fused R4T4               0.2867 ms   x0.562  (0.554 .. 0.631)  bitwise
+    fused R4T4 rolled        0.2892 ms   x0.563  (0.554 .. 0.646)  bitwise
+    fused R4T6               0.2884 ms   x0.563  (0.542 .. 0.651)  bitwise
+    fused R4T6 rolled        0.3093 ms   x0.603  (0.585 .. 0.696)  bitwise
+    fused R4T8               0.2974 ms   x0.582  (0.575 .. 0.668)  bitwise
+    fused R4T8 rolled        0.3065 ms   x0.600  (0.597 .. 0.688)  bitwise
+gr-up+combine x2 t=1024  (43 launches per sample)  engine's tile: 8 tokens per thread
+    today up + combine       0.5233 ms   x1.000  (1.000 .. 1.000)  today
+    up rolled + combine      0.5081 ms   x0.969  (0.967 .. 1.035)  bitwise
+    fused R4T4               0.3030 ms   x0.579  (0.575 .. 0.649)  bitwise
+    fused R4T4 rolled        0.3116 ms   x0.595  (0.585 .. 0.679)  bitwise
+    fused R4T6               0.2981 ms   x0.572  (0.552 .. 0.672)  bitwise
+    fused R4T6 rolled        0.3179 ms   x0.609  (0.589 .. 0.705)  bitwise
+    fused R4T8               0.3090 ms   x0.591  (0.584 .. 0.680)  bitwise
+    fused R4T8 rolled        0.3267 ms   x0.624  (0.617 .. 0.714)  bitwise
+experts gate_up uniform t=1024  (12 launches per sample)
+    today                    1.9189 ms   x1.000  (1.000 .. 1.000)  today
+    DP2A                     1.8992 ms   x0.990  (0.984 .. 1.057)  bitwise
+experts down uniform t=1024  (24 launches per sample)
+    today tiles of 16        0.9074 ms   x1.000  (1.000 .. 1.000)  today
+    DP2A 16, pairs x1        0.8569 ms   x0.944  (0.936 .. 0.987)  bitwise
+    DP2A 16, pairs x2        0.8525 ms   x0.936  (0.923 .. 1.065)  bitwise
+    DP2A 16, pairs x4        0.8641 ms   x0.952  (0.924 .. 1.098)  bitwise
+    DP2A 8, pairs x1         0.8769 ms   x0.962  (0.955 .. 1.105)  bitwise
+experts gate_up skewed t=1024  (11 launches per sample)
+    today                    1.9217 ms   x1.000  (1.000 .. 1.000)  today
+    DP2A                     1.9002 ms   x0.989  (0.959 .. 1.116)  bitwise
+experts down skewed t=1024  (24 launches per sample)
+    today tiles of 16        0.9075 ms   x1.000  (1.000 .. 1.000)  today
+    DP2A 16, pairs x1        0.8593 ms   x0.943  (0.930 .. 0.955)  bitwise
+    DP2A 16, pairs x2        0.8544 ms   x0.942  (0.926 .. 1.034)  bitwise
+    DP2A 16, pairs x4        0.8600 ms   x0.948  (0.937 .. 1.098)  bitwise
+    DP2A 8, pairs x1         0.8731 ms   x0.962  (0.950 .. 1.105)  bitwise
+gemm i8 6176x2048 t=512  (41 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T4               0.5505 ms   x1.000  (1.000 .. 1.000)  today
+    R8T4 rolled              0.5646 ms   x1.026  (1.018 .. 1.054)  bitwise
+    dual R4T4                0.6169 ms   x1.121  (1.113 .. 1.256)  bitwise
+    dual R4T4 rolled         0.6237 ms   x1.134  (1.118 .. 1.299)  bitwise
+    dual R4T6                0.6036 ms   x1.097  (1.078 .. 1.238)  bitwise
+    dual R4T6 rolled         0.6222 ms   x1.130  (1.109 .. 1.276)  bitwise
+    dual R4T8                0.5144 ms   x0.935  (0.922 .. 1.060)  bitwise
+    dual R4T8 rolled         0.5552 ms   x1.008  (1.000 .. 1.135)  bitwise
+gemm x2f 6176x2048 t=512  (26 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               0.8768 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.8683 ms   x0.993  (0.987 .. 1.036)  bitwise
+    dual R4T4                0.7825 ms   x0.892  (0.889 .. 1.047)  bitwise
+    dual R4T4 rolled         0.8014 ms   x0.913  (0.903 .. 1.107)  bitwise
+    dual R4T6                0.8959 ms   x1.021  (1.010 .. 1.217)  bitwise
+    dual R4T6 rolled         0.9053 ms   x1.032  (1.020 .. 1.213)  bitwise
+    dual R4T8                0.7621 ms   x0.868  (0.844 .. 1.011)  bitwise
+    dual R4T8 rolled         0.7905 ms   x0.908  (0.888 .. 1.048)  bitwise
+gemm x2 6176x2048 t=512  (24 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               0.9478 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.9245 ms   x0.976  (0.972 .. 1.034)  bitwise
+    dual R4T4                0.8973 ms   x0.945  (0.934 .. 1.093)  bitwise
+    dual R4T4 rolled         0.9125 ms   x0.963  (0.958 .. 1.134)  bitwise
+    dual R4T6                0.9742 ms   x1.028  (1.024 .. 1.195)  bitwise
+    dual R4T6 rolled         1.0067 ms   x1.063  (1.055 .. 1.225)  bitwise
+    dual R4T8                0.8563 ms   x0.904  (0.900 .. 1.040)  bitwise
+    dual R4T8 rolled         0.9080 ms   x0.962  (0.957 .. 1.095)  bitwise
+gemm i8 4608x2048 t=512  (59 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T4               0.3911 ms   x1.000  (1.000 .. 1.000)  today
+    R8T4 rolled              0.4006 ms   x1.026  (1.015 .. 1.100)  bitwise
+    dual R4T4                0.4730 ms   x1.205  (1.194 .. 1.429)  bitwise
+    dual R4T4 rolled         0.4701 ms   x1.200  (1.188 .. 1.422)  bitwise
+    dual R4T6                0.4245 ms   x1.088  (1.071 .. 1.257)  bitwise
+    dual R4T6 rolled         0.4436 ms   x1.139  (1.122 .. 1.313)  bitwise
+    dual R4T8                0.3593 ms   x0.918  (0.906 .. 1.066)  bitwise
+    dual R4T8 rolled         0.3944 ms   x1.006  (0.994 .. 1.165)  bitwise
+gemm x2f 4608x2048 t=512  (35 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               0.6672 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.6570 ms   x0.986  (0.978 .. 1.030)  bitwise
+    dual R4T4                0.5897 ms   x0.884  (0.878 .. 1.061)  bitwise
+    dual R4T4 rolled         0.6034 ms   x0.905  (0.899 .. 1.120)  bitwise
+    dual R4T6                0.6465 ms   x0.968  (0.960 .. 1.173)  bitwise
+    dual R4T6 rolled         0.6491 ms   x0.972  (0.967 .. 1.162)  bitwise
+    dual R4T8                0.5277 ms   x0.790  (0.779 .. 0.941)  bitwise
+    dual R4T8 rolled         0.5639 ms   x0.844  (0.838 .. 1.009)  bitwise
+gemm x2 4608x2048 t=512  (32 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               0.7282 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.7005 ms   x0.962  (0.958 .. 1.026)  bitwise
+    dual R4T4                0.6636 ms   x0.911  (0.906 .. 1.076)  bitwise
+    dual R4T4 rolled         0.6796 ms   x0.933  (0.927 .. 1.147)  bitwise
+    dual R4T6                0.6740 ms   x0.925  (0.919 .. 1.122)  bitwise
+    dual R4T6 rolled         0.7215 ms   x0.987  (0.976 .. 1.183)  bitwise
+    dual R4T8                0.6017 ms   x0.826  (0.800 .. 0.977)  bitwise
+    dual R4T8 rolled         0.6458 ms   x0.886  (0.858 .. 1.043)  bitwise
+gemm i8 2048x2048 t=512  (113 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T4               0.1939 ms   x1.000  (1.000 .. 1.000)  today
+    R8T4 rolled              0.1961 ms   x1.011  (0.999 .. 1.058)  bitwise
+    dual R4T4                0.2269 ms   x1.169  (1.160 .. 1.326)  bitwise
+    dual R4T4 rolled         0.2292 ms   x1.181  (1.171 .. 1.346)  bitwise
+    dual R4T6                0.2091 ms   x1.079  (1.073 .. 1.223)  bitwise
+    dual R4T6 rolled         0.2194 ms   x1.130  (1.117 .. 1.269)  bitwise
+    dual R4T8                0.1782 ms   x0.918  (0.910 .. 1.031)  bitwise
+    dual R4T8 rolled         0.1918 ms   x0.989  (0.985 .. 1.104)  bitwise
+gemm x2f 2048x2048 t=512  (71 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               0.3174 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.3138 ms   x0.989  (0.979 .. 1.071)  bitwise
+    dual R4T4                0.2856 ms   x0.900  (0.888 .. 1.051)  bitwise
+    dual R4T4 rolled         0.2924 ms   x0.921  (0.909 .. 1.089)  bitwise
+    dual R4T6                0.3212 ms   x1.010  (0.999 .. 1.172)  bitwise
+    dual R4T6 rolled         0.3211 ms   x1.013  (0.998 .. 1.165)  bitwise
+    dual R4T8                0.2606 ms   x0.823  (0.807 .. 0.948)  bitwise
+    dual R4T8 rolled         0.2756 ms   x0.869  (0.845 .. 0.996)  bitwise
+gemm x2 2048x2048 t=512  (64 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               0.3487 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.3379 ms   x0.970  (0.965 .. 0.999)  bitwise
+    dual R4T4                0.3215 ms   x0.921  (0.914 .. 1.041)  bitwise
+    dual R4T4 rolled         0.3292 ms   x0.944  (0.936 .. 1.086)  bitwise
+    dual R4T6                0.3311 ms   x0.952  (0.937 .. 1.080)  bitwise
+    dual R4T6 rolled         0.3558 ms   x1.021  (1.002 .. 1.147)  bitwise
+    dual R4T8                0.2993 ms   x0.863  (0.841 .. 0.970)  bitwise
+    dual R4T8 rolled         0.3190 ms   x0.914  (0.899 .. 1.027)  bitwise
+gemm i8 2048x256 t=512  (400 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T4               0.0377 ms   x1.000  (1.000 .. 1.000)  today
+    R8T4 rolled              0.0389 ms   x1.027  (1.007 .. 1.032)  bitwise
+    dual R4T4                0.0300 ms   x0.793  (0.777 .. 0.803)  bitwise
+    dual R4T4 rolled         0.0300 ms   x0.796  (0.789 .. 0.804)  bitwise
+    dual R4T6                0.0295 ms   x0.781  (0.774 .. 0.791)  bitwise
+    dual R4T6 rolled         0.0302 ms   x0.800  (0.789 .. 0.822)  bitwise
+    dual R4T8                0.0263 ms   x0.697  (0.688 .. 0.713)  bitwise
+    dual R4T8 rolled         0.0265 ms   x0.701  (0.695 .. 0.718)  bitwise
+gemm x2f 2048x256 t=512  (400 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               0.0511 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.0509 ms   x1.000  (0.988 .. 1.023)  bitwise
+    dual R4T4                0.0402 ms   x0.787  (0.776 .. 0.844)  bitwise
+    dual R4T4 rolled         0.0407 ms   x0.801  (0.794 .. 0.877)  bitwise
+    dual R4T6                0.0433 ms   x0.849  (0.842 .. 0.935)  bitwise
+    dual R4T6 rolled         0.0437 ms   x0.869  (0.855 .. 0.941)  bitwise
+    dual R4T8                0.0391 ms   x0.770  (0.764 .. 0.834)  bitwise
+    dual R4T8 rolled         0.0407 ms   x0.798  (0.795 .. 0.865)  bitwise
+gemm x2 2048x256 t=512  (379 launches per sample)  engine's tile: 8 tokens per thread
+    today R8T2               0.0536 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.0516 ms   x0.963  (0.961 .. 0.971)  bitwise
+    dual R4T4                0.0416 ms   x0.776  (0.767 .. 0.818)  bitwise
+    dual R4T4 rolled         0.0412 ms   x0.769  (0.768 .. 0.835)  bitwise
+    dual R4T6                0.0456 ms   x0.851  (0.838 .. 0.909)  bitwise
+    dual R4T6 rolled         0.0469 ms   x0.874  (0.864 .. 0.931)  bitwise
+    dual R4T8                0.0415 ms   x0.775  (0.771 .. 0.823)  bitwise
+    dual R4T8 rolled         0.0437 ms   x0.815  (0.813 .. 0.867)  bitwise
+gemm i8 256x8192 t=512  (124 launches per sample)  engine's tile: today's kernel
+    today 4x4 (GR)           0.1550 ms   x1.000  (1.000 .. 1.000)  today
+    R8T4                     0.3064 ms   x1.973  (1.937 .. 1.997)  bitwise
+    R8T4 rolled              0.3169 ms   x2.044  (1.999 .. 2.052)  bitwise
+    dual R4T4                0.1949 ms   x1.256  (1.230 .. 1.259)  bitwise
+    dual R4T4 rolled         0.1805 ms   x1.162  (1.141 .. 1.168)  bitwise
+    dual R4T6                0.2504 ms   x1.614  (1.581 .. 1.632)  bitwise
+    dual R4T6 rolled         0.2417 ms   x1.559  (1.525 .. 1.567)  bitwise
+    dual R4T8                0.3219 ms   x2.076  (2.032 .. 2.077)  bitwise
+    dual R4T8 rolled         0.3179 ms   x2.050  (2.006 .. 2.058)  bitwise
+gemm x2f 256x8192 t=512  (82 launches per sample)  engine's tile: 4 tokens per thread
+    today R8T2               0.2397 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.2489 ms   x1.036  (1.022 .. 1.046)  bitwise
+    dual R4T4                0.2656 ms   x1.102  (1.095 .. 1.119)  bitwise
+    dual R4T4 rolled         0.2429 ms   x1.010  (1.004 .. 1.022)  bitwise
+    dual R4T6                0.3617 ms   x1.509  (1.497 .. 1.520)  bitwise
+    dual R4T6 rolled         0.3654 ms   x1.526  (1.513 .. 1.537)  bitwise
+    dual R4T8                0.4865 ms   x2.032  (2.019 .. 2.036)  bitwise
+    dual R4T8 rolled         0.4567 ms   x1.906  (1.893 .. 1.909)  bitwise
+gemm x2 256x8192 t=512  (74 launches per sample)  engine's tile: 4 tokens per thread
+    today R8T2               0.2672 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.2719 ms   x1.018  (1.003 .. 1.026)  bitwise
+    dual R4T4                0.3044 ms   x1.134  (1.112 .. 1.146)  bitwise
+    dual R4T4 rolled         0.2853 ms   x1.068  (1.061 .. 1.080)  bitwise
+    dual R4T6                0.4193 ms   x1.566  (1.557 .. 1.588)  bitwise
+    dual R4T6 rolled         0.3991 ms   x1.489  (1.480 .. 1.504)  bitwise
+    dual R4T8                0.5633 ms   x2.111  (2.097 .. 2.113)  bitwise
+    dual R4T8 rolled         0.5627 ms   x2.101  (2.090 .. 2.110)  bitwise
+swiglu i8 256x2048 t=512  (267 launches per sample)  engine's tile: 4 tokens per thread
+    today 4x4                0.0753 ms   x1.000  (1.000 .. 1.000)  today
+    dual R4T4                0.0585 ms   x0.776  (0.770 .. 0.779)  bitwise
+    dual R4T4 rolled         0.0632 ms   x0.835  (0.825 .. 0.855)  bitwise
+    dual R4T6                0.0701 ms   x0.928  (0.896 .. 0.946)  bitwise
+    dual R4T6 rolled         0.0804 ms   x1.062  (1.026 .. 1.088)  bitwise
+    dual R4T8                0.0808 ms   x1.074  (1.048 .. 1.093)  bitwise
+    dual R4T8 rolled         0.0835 ms   x1.113  (1.093 .. 1.136)  bitwise
+swiglu x2f 256x2048 t=512  (159 launches per sample)  engine's tile: 4 tokens per thread
+    today R8T2 (2 chains)    0.1273 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled (2 chains)   0.1202 ms   x0.944  (0.933 .. 0.954)  bitwise
+    dual R4T4                0.0709 ms   x0.557  (0.549 .. 0.570)  bitwise
+    dual R4T4 rolled         0.0744 ms   x0.586  (0.573 .. 0.600)  bitwise
+    dual R4T6                0.1090 ms   x0.853  (0.830 .. 0.892)  bitwise
+    dual R4T6 rolled         0.1098 ms   x0.853  (0.839 .. 0.897)  bitwise
+    dual R4T8                0.1295 ms   x1.020  (0.989 .. 1.050)  bitwise
+    dual R4T8 rolled         0.1246 ms   x0.984  (0.952 .. 1.005)  bitwise
+swiglu x2 256x2048 t=512  (143 launches per sample)  engine's tile: 4 tokens per thread
+    today R8T2               0.1358 ms   x1.000  (1.000 .. 1.000)  today
+    R8T2 rolled              0.1302 ms   x0.956  (0.950 .. 0.974)  bitwise
+    dual R4T4                0.0747 ms   x0.550  (0.544 .. 0.558)  bitwise
+    dual R4T4 rolled         0.0800 ms   x0.589  (0.575 .. 0.597)  bitwise
+    dual R4T6                0.1155 ms   x0.846  (0.805 .. 0.866)  bitwise
+    dual R4T6 rolled         0.1251 ms   x0.911  (0.891 .. 0.930)  bitwise
+    dual R4T8                0.1478 ms   x1.090  (1.059 .. 1.107)  bitwise
+    dual R4T8 rolled         0.1462 ms   x1.077  (1.055 .. 1.090)  bitwise
+gr-up+combine i8 t=512  (101 launches per sample)  engine's tile: 8 tokens per thread
+    today up + combine       0.2197 ms   x1.000  (1.000 .. 1.000)  today
+    fused R4T4               0.1230 ms   x0.560  (0.557 .. 0.578)  bitwise
+    fused R4T4 rolled        0.1180 ms   x0.538  (0.531 .. 0.580)  bitwise
+    fused R4T6               0.1157 ms   x0.528  (0.519 .. 0.585)  bitwise
+    fused R4T6 rolled        0.1164 ms   x0.529  (0.522 .. 0.624)  bitwise
+    fused R4T8               0.1077 ms   x0.491  (0.483 .. 0.576)  bitwise
+    fused R4T8 rolled        0.1132 ms   x0.517  (0.513 .. 0.601)  bitwise
+gr-up+combine x2f t=512  (85 launches per sample)  engine's tile: 8 tokens per thread
+    today up + combine       0.2644 ms   x1.000  (1.000 .. 1.000)  today
+    up rolled + combine      0.2609 ms   x0.988  (0.983 .. 1.025)  bitwise
+    fused R4T4               0.1536 ms   x0.581  (0.576 .. 0.641)  bitwise
+    fused R4T4 rolled        0.1553 ms   x0.587  (0.576 .. 0.668)  bitwise
+    fused R4T6               0.1640 ms   x0.621  (0.606 .. 0.716)  bitwise
+    fused R4T6 rolled        0.1738 ms   x0.659  (0.645 .. 0.761)  bitwise
+    fused R4T8               0.1627 ms   x0.614  (0.610 .. 0.698)  bitwise
+    fused R4T8 rolled        0.1666 ms   x0.631  (0.626 .. 0.713)  bitwise
+gr-up+combine x2 t=512  (82 launches per sample)  engine's tile: 8 tokens per thread
+    today up + combine       0.2717 ms   x1.000  (1.000 .. 1.000)  today
+    up rolled + combine      0.2642 ms   x0.971  (0.965 .. 1.028)  bitwise
+    fused R4T4               0.1618 ms   x0.593  (0.591 .. 0.671)  bitwise
+    fused R4T4 rolled        0.1646 ms   x0.604  (0.595 .. 0.696)  bitwise
+    fused R4T6               0.1693 ms   x0.625  (0.602 .. 0.722)  bitwise
+    fused R4T6 rolled        0.1794 ms   x0.662  (0.649 .. 0.759)  bitwise
+    fused R4T8               0.1704 ms   x0.630  (0.620 .. 0.711)  bitwise
+    fused R4T8 rolled        0.1775 ms   x0.654  (0.644 .. 0.737)  bitwise
+experts gate_up uniform t=512  (19 launches per sample)
+    today                    1.0617 ms   x1.000  (1.000 .. 1.000)  today
+    DP2A                     1.0501 ms   x0.989  (0.986 .. 1.025)  bitwise
+experts down uniform t=512  (43 launches per sample)
+    today tiles of 16        0.5205 ms   x1.000  (1.000 .. 1.000)  today
+    DP2A 16, pairs x1        0.4835 ms   x0.929  (0.909 .. 0.973)  bitwise
+    DP2A 16, pairs x2        0.4800 ms   x0.923  (0.896 .. 1.060)  bitwise
+    DP2A 16, pairs x4        0.4866 ms   x0.936  (0.918 .. 1.112)  bitwise
+    DP2A 8, pairs x1         0.4903 ms   x0.943  (0.934 .. 1.105)  bitwise
+experts gate_up skewed t=512  (20 launches per sample)
+    today                    1.0582 ms   x1.000  (1.000 .. 1.000)  today
+    DP2A                     1.0511 ms   x0.993  (0.981 .. 1.026)  bitwise
+experts down skewed t=512  (43 launches per sample)
+    today tiles of 16        0.5178 ms   x1.000  (1.000 .. 1.000)  today
+    DP2A 16, pairs x1        0.4815 ms   x0.930  (0.909 .. 0.987)  bitwise
+    DP2A 16, pairs x2        0.4791 ms   x0.925  (0.900 .. 1.068)  bitwise
+    DP2A 16, pairs x4        0.4863 ms   x0.941  (0.918 .. 1.095)  bitwise
+    DP2A 8, pairs x1         0.4869 ms   x0.941  (0.933 .. 1.085)  bitwise
+
+==================== VERDICT: split (and x2) ====================
+(this card is not a P5000: good for correctness, NOT a basis for choosing P5000 defaults)
+switch                      verdict                  saves ms   1024 rows    512 rows   
+WM_PS=1 (all three)         *** CLEAR WINNER ***          521      x0.883      x0.903
+WM_PS=1 WM_ROLL=1           *** CLEAR WINNER ***          440      x0.903      x0.916
+WM_GR_UPC=8                 *** CLEAR WINNER ***          267      x0.591      x0.627
+WM_MMQ_DUAL=8               *** CLEAR WINNER ***          203      x0.897      x0.925
+WM_ROLL=1                   winner                         68      x0.973      x0.981
+WM_MOE_DP2=1                winner                         52      x0.975      x0.971
+>>> TEST NEXT IN THE ENGINE, split (and x2): WM_PS=1
+    hint: gemm x2 2048x2048 t=1024: 6 tokens per thread is 6% faster than the engine's choice (adjust DUAL_COST in dual.cuh)
+    hint: gemm x2 2048x256 t=1024: 6 tokens per thread is 10% faster than the engine's choice (adjust DUAL_COST in dual.cuh)
+    hint: gemm x2 256x8192 t=1024: today's kernel beats the dual tile: exclude the shape in mmq_dual_for (dual.cuh)
+    hint: gr-up+combine x2 t=1024: 6 tokens per thread is 4% faster than the engine's choice (adjust DUAL_COST in dual.cuh)
+    hint: gemm x2 256x8192 t=512: today's kernel beats the dual tile: exclude the shape in mmq_dual_for (dual.cuh)
+    hint: gr-up+combine x2 t=512: 4 tokens per thread is 5% faster than the engine's choice (adjust DUAL_COST in dual.cuh)
+
+==================== VERDICT: x2f ====================
+(this card is not a P5000: good for correctness, NOT a basis for choosing P5000 defaults)
+switch                      verdict                  saves ms   1024 rows    512 rows   
+WM_PS=1 (all three)         *** CLEAR WINNER ***          572      x0.868      x0.886
+WM_PS=1 WM_ROLL=1           *** CLEAR WINNER ***          529      x0.884      x0.890
+WM_GR_UPC=8                 *** CLEAR WINNER ***          267      x0.581      x0.615
+WM_MMQ_DUAL=8               *** CLEAR WINNER ***          253      x0.864      x0.892
+WM_MOE_DP2=1                winner                         52      x0.975      x0.971
+WM_ROLL=1                   no difference                  10      x0.997      x0.996
+>>> TEST NEXT IN THE ENGINE, x2f: WM_PS=1
+    hint: gemm x2f 2048x256 t=1024: 6 tokens per thread is 8% faster than the engine's choice (adjust DUAL_COST in dual.cuh)
+    hint: gemm x2f 256x8192 t=1024: today's kernel beats the dual tile: exclude the shape in mmq_dual_for (dual.cuh)
+    hint: gr-up+combine x2f t=1024: 4 tokens per thread is 4% faster than the engine's choice (adjust DUAL_COST in dual.cuh)
+    hint: gemm x2f 256x8192 t=512: today's kernel beats the dual tile: exclude the shape in mmq_dual_for (dual.cuh)
+    hint: gr-up+combine x2f t=512: 4 tokens per thread is 6% faster than the engine's choice (adjust DUAL_COST in dual.cuh)
+
+==================== VERDICT: int8 (the default mode) ====================
+(this card is not a P5000: good for correctness, NOT a basis for choosing P5000 defaults)
+switch                      verdict                  saves ms   1024 rows    512 rows   
+WM_PS=1 (all three)         *** CLEAR WINNER ***          426      x0.876      x0.877
+WM_PS=1 WM_ROLL=1           *** CLEAR WINNER ***          342      x0.900      x0.901
+WM_GR_UPC=8                 *** CLEAR WINNER ***          289      x0.465      x0.490
+WM_MMQ_DUAL=8               *** CLEAR WINNER ***           85      x0.923      x0.903
+WM_MOE_DP2=1                winner                         52      x0.975      x0.971
+WM_ROLL=1                   LOSER                         -21      x1.025      x1.022
+>>> TEST NEXT IN THE ENGINE, int8 (the default mode): WM_PS=1
+    hint: gemm i8 2048x256 t=1024: 6 tokens per thread is 3% faster than the engine's choice (adjust DUAL_COST in dual.cuh)
+every candidate bitwise equal to today's kernels

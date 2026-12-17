@@ -1,0 +1,3 @@
+binary: 110c7a0823e70d6d5f93954dc1531f2f0cf9bf2b8b9ad026cc11b86fc70b962b  target/prec10/release/strata-wm
+donor: /mnt/ssd_cache/Strata-data-0229/models/qwen4-35b-a3b/trunk40-UD-Q8_K_XL.gguf (prepared 747aaa8ccd832133)
+fixture: 4598cad25ea77af965ffd2140f6553d837db26372c4d54ae35984abcc44e0f78  /mnt/StorageMedia/agent/stratarustus-ctx/src-2k.tokens

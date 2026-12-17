@@ -99,6 +99,8 @@ pub(crate) struct PfState {
     stage_e: Vec<f32>,
     /// C5: the first prompt row the drafter pass must see (rows below never re-enter its window)
     mtp_from: usize,
+    /// PS-7 (`WM_ACT_PREFILL_TAIL`): chunks that end at or before this position run one int8 plane (0: none)
+    tail_from: usize,
     /// E101: the second row half of a pipelined chunk (`WM_PF_PIPE`): its own scratch and inject weights per card,
     /// and the exchange that overlaps one half's card-to-card copies with the other half's compute
     half: Option<Half>,
@@ -186,7 +188,7 @@ impl<'a> TpEngine<'a> {
 
     pub(crate) fn chunked_prefill_on(&self) -> bool {
         if std::env::var("WM_PREFILL").as_deref() == Ok("window")
-            || matches!(std::env::var("WM_ACT").as_deref(), Ok("f32" | "x2" | "x3"))
+            || matches!(std::env::var("WM_ACT").as_deref(), Ok("f32" | "x3"))
             || self.reference.n_used() != 8
             || self.reference.n_expert() != 256
         {
@@ -242,7 +244,7 @@ impl<'a> TpEngine<'a> {
             Ok(devs) => Some(cu::Allreduce2::new(devs, if half.is_some() { D } else { cap * D }).map_err(e)?),
             Err(_) => None,
         };
-        st.pf = Some(PfState { cap, sc, ar, offs, perm, inj, gr, qsa, dense, mtp_dense: None, stage_x: vec![], stage_e: vec![], mtp_from: 0, half });
+        st.pf = Some(PfState { cap, sc, ar, offs, perm, inj, gr, qsa, dense, mtp_dense: None, stage_x: vec![], stage_e: vec![], mtp_from: 0, tail_from: 0, half });
         Ok(())
     }
 
@@ -278,7 +280,12 @@ impl<'a> TpEngine<'a> {
         self.pf_state(st, (if self.pipe() { cap.div_ceil(2) } else { cap }).max(16))?;
         cu::mem_log("after prefill scratch", &self.devs);
         let t_pf = t0.elapsed().as_secs_f64();
-        st.pf.as_mut().unwrap().mtp_from = (st.pos + tokens.len()).saturating_sub(mtp::MTP_WIN);
+        let end = st.pos + tokens.len();
+        {
+            let p = st.pf.as_mut().unwrap();
+            p.mtp_from = end.saturating_sub(mtp::MTP_WIN);
+            p.tail_from = cu::act_prefill_tail().map_or(0, |n| end.saturating_sub(n));
+        }
         // E103: fault in the call's PLE n-gram table rows from background threads while the chunks run
         // (`WM_PLE_PREFETCH=0` disables; value = threads, default 24)
         let nth = std::env::var("WM_PLE_PREFETCH").ok().and_then(|v| v.parse().ok()).unwrap_or(24usize);
@@ -379,6 +386,10 @@ impl<'a> TpEngine<'a> {
                 (t_rel - t_run) * 1e3,
                 (t_end - t_rel) * 1e3
             );
+            let n = cu::ps_count();
+            if n.iter().any(|&v| v > 0) {
+                eprintln!("[pf] PS kernel launches so far: dual {}, GR up + combine {}, rolled {}, experts {}", n[0], n[1], n[2], n[3]);
+            }
         }
         r.map(|_| fed)
     }
@@ -401,6 +412,7 @@ impl<'a> TpEngine<'a> {
         }
         let k = self.reference.n_used();
         let ne = self.reference.n_expert();
+        let phase = cu::PrefillPhase::enter(pos0 + t <= st.pf.as_ref().unwrap().tail_from);
         for (li, pair) in self.layers.iter().enumerate() {
             let p = st.pf.as_mut().unwrap();
             for c in 0..self.nc() {
@@ -430,7 +442,7 @@ impl<'a> TpEngine<'a> {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc) = (&pair[c], &mut p.sc[c]);
                 gr_chunk_inj(&l.ffn_hc, sc, &mut p.gr[c], &mut p.inj[c], t, false)?;
-                moe_chunk(l, sc, &mut p.offs[c], &mut p.perm[c], t, k, ne, self.store.as_ref().map(|s| (s, li)))?;
+                moe_chunk(l, sc, &mut p.offs[c], &mut p.perm[c], t, k, ne, (li, c, pos0), self.store.as_ref().map(|s| (s, li)))?;
             }
             if let Some(ar) = p.ar.as_mut() {
                 let (a, b) = p.sc.split_at_mut(1);
@@ -442,10 +454,11 @@ impl<'a> TpEngine<'a> {
                 cu::hc_inject_rows(&mut sc.h, &sc.y, &p.inj[c], t).map_err(e)?;
             }
         }
+        phase.leave()?;
         st.pos = pos0 + t;
         st.ple.pos = st.pos.saturating_sub(1);
         // E096: the drafter's prompt rows as a batched pass over the chunk (`WM_MTP_PREFILL=windows` reverts)
-        if self.has_mtp() && std::env::var("WM_MTP_PREFILL").as_deref() != Ok("windows") {
+        if self.has_mtp() && st.mtp.is_some() && std::env::var("WM_MTP_PREFILL").as_deref() != Ok("windows") {
             // C5: with the ring, only chunks reaching the last MTP_WIN prompt rows (earlier rows never re-enter a window)
             let (lo, hi) = if mtp::ring_on() { (st.pf.as_ref().unwrap().mtp_from, usize::MAX) } else { (0, cu::ATTN_MAX_CTX) };
             if pos0 < hi && pos0 + t > lo {
@@ -456,7 +469,7 @@ impl<'a> TpEngine<'a> {
             return Ok(());
         }
         // the drafter's cache: its rows from the chunk's residuals (card 0), in sub-batches of the window size
-        if self.has_mtp() {
+        if self.has_mtp() && st.mtp.is_some() {
             self.win_state_pub(st)?;
             cu::set_device(self.devs[0]).map_err(e)?;
             let mut j0 = 0;
@@ -531,6 +544,7 @@ impl<'a> TpEngine<'a> {
         }
         let k = self.reference.n_used();
         let ne = self.reference.n_expert();
+        let phase = cu::PrefillPhase::enter(pos0 + t <= st.pf.as_ref().unwrap().tail_from);
         let nl = self.layers.len();
         for li in 0..=nl {
             let p = st.pf.as_mut().unwrap();
@@ -602,16 +616,17 @@ impl<'a> TpEngine<'a> {
                     let l = &self.layers[li][c];
                     let (s, ij, g) = if h == 0 { (&mut sc[c], &mut inj[c], &mut gr[c]) } else { (&mut hf.sc[c], &mut hf.inj[c], &mut hf.gr[c]) };
                     gr_chunk_inj(&l.ffn_hc, s, g, ij, n, false)?;
-                    moe_chunk(l, s, &mut offs[c], &mut perm[c], n, k, ne, None)?;
+                    moe_chunk(l, s, &mut offs[c], &mut perm[c], n, k, ne, (li, c, pos0 + rows[h].0), None)?;
                 }
                 let (a, b) = if h == 0 { sc.split_at(1) } else { hf.sc.split_at(1) };
                 hf.x.start(h, &a[0].y, &b[0].y, n * D).map_err(e)?;
             }
         }
+        phase.leave()?;
         st.pos = pos0 + t;
         st.ple.pos = st.pos.saturating_sub(1);
         let (lo, hi) = if mtp::ring_on() { (st.pf.as_ref().unwrap().mtp_from, usize::MAX) } else { (0, cu::ATTN_MAX_CTX) };
-        if self.has_mtp() && pos0 < hi {
+        if self.has_mtp() && st.mtp.is_some() && pos0 < hi {
             for (h, &(r0, n)) in rows.iter().enumerate() {
                 let p0 = pos0 + r0;
                 if p0 >= hi {
@@ -648,9 +663,20 @@ impl<'a> TpEngine<'a> {
                 })
                 .fold(f64::INFINITY, f64::min)
         };
-        // one card: full-width rows in one scratch (estimate from the buffer sizes: ~0.30 MiB per row)
-        let per = if self.nc() == 1 { 0.30 } else { 0.235 };
-        let pick = |free: f64| [2048usize, 1024, 512, 256, 128].into_iter().find(|&c| per * c as f64 + 96.0 <= free).unwrap_or(64);
+        // PP-4: two activation planes add a plane-2 row to the chunk Qx (4096 + 512 B) and to the chunk GatedResidual
+        // scratch (8192 + 256 B) per row and card (both halves together); PP-7 (x2, fused): also the GR plane-2 scales
+        // (1024 + 32 B); X2P-3 (x2, `WM_X2_GEMM=two`): no chunk GR planes, its 2 KiB SwiGLU scratch instead
+        // one card: full-width rows in one scratch (p40: ~0.30 MiB per row, estimated from the buffer sizes)
+        let per_row = (if self.nc() == 1 { 0.30 } else { 0.235 })
+            + match std::env::var("WM_ACT").as_deref() {
+                Ok("x2f") if cu::act_split() => 0.0135, // PP-15: adaptive x2 chunk scratch
+                Ok("x2f") => 0.0125,
+                Ok("x2") if std::env::var("WM_X2_GEMM").as_deref() == Ok("two") => 0.0065,
+                Ok("x2") => 0.0135,
+                _ => 0.0,
+            }
+            - if cu::gr_gl_needed() { 0.0 } else { 0.03125 }; // PS-1: no [t][8192] gate buffer in the GatedResidual scratch
+        let pick = |free: f64| [2048usize, 1024, 512, 256, 128].into_iter().find(|&c| per_row * c as f64 + 96.0 <= free).unwrap_or(64);
         let mut free = min_free();
         let mut c = pick(free);
         // short of the full chunk: in-process guests (the embedding service) give their memory back first
@@ -855,8 +881,9 @@ impl<'a> TpEngine<'a> {
     /// spare (default 384: the decode state that grows later), make every paged layer resident (rows uploaded from the
     /// host copy, pages and host copy released): the paged decode path's resolve and misses go away. `WM_KV_PROMOTE=0`
     /// keeps the pools. Later prompts over a promoted state take the resident path.
-    fn kv_promote(&self, st: &mut TpState, end: usize) -> R<bool> {
-        if std::env::var("WM_KV_PROMOTE").as_deref() == Ok("0") {
+    pub(super) fn kv_promote(&self, st: &mut TpState, end: usize) -> R<bool> {
+        // SC-1: a background session keeps its KV on the host until it is adopted
+        if !st.promote || std::env::var("WM_KV_PROMOTE").as_deref() == Ok("0") {
             return Ok(false);
         }
         let fixed = std::env::var("WM_KV_PROMOTE_MARGIN").ok().and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20);
@@ -881,7 +908,7 @@ impl<'a> TpEngine<'a> {
             // the decode state still to come: GDN verify banks (4 per layer with MTP, V1 sizes them to the window),
             // plus 64 MiB for window scratch and captured graphs (C10, 96K with MTP: decode after the promotion used
             // 147-149 MiB per card, 94 of them banks; earlier 96)
-            let banks: usize = if self.mtp.is_some() {
+            let banks: usize = if self.mtp.is_some() && st.mtp.is_some() {
                 st.layers
                     .iter()
                     .map(|p| match &p[c].mix {
@@ -1069,7 +1096,7 @@ fn gr_fuse() -> bool {
     *FUSE.get_or_init(|| std::env::var("WM_GR_FUSE").as_deref() != Ok("0"))
 }
 fn gr_chunk_inj(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffer<f32>, t: usize, from_y: bool) -> R<()> {
-    if !gr_fuse() || !g.planes || std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows") {
+    if !gr_fuse() || !g.planes || gr_rows_on() {
         cu::hc_inject_rows(&mut sc.h, if from_y { &sc.y } else { &sc.o }, inj, t).map_err(e)?;
         return gr_chunk(g, sc, s, inj, t);
     }
@@ -1077,10 +1104,21 @@ fn gr_chunk_inj(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut 
     cu::gr_chunk_inj(&mut sc.h, o, &g.norm, &g.down, &g.up, g.inject.as_ref(), s, &mut sc.x, inj, t, EPS).map_err(e)
 }
 fn gr_chunk(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffer<f32>, t: usize) -> R<()> {
-    if !g.planes || std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows") {
+    if !g.planes || gr_rows_on() {
         return gr_rows(g, sc, inj, t);
     }
     cu::gr_chunk(&sc.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), s, &mut sc.x, inj, t, EPS).map_err(e)
+}
+
+/// `WM_PREFILL_GR=rows`, and X2P-3: under `WM_ACT=x2` the chunk GatedResidual runs the window kernels, which carry
+/// both activation planes (the GEMM-form chunk kernels quantise to one plane).
+fn gr_rows_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // PP-7: adaptive x2 has its own chunk GR on the fused GEMM; the two-pass GEMMs (`WM_X2_GEMM=two`) keep the window GR
+    *ON.get_or_init(|| {
+        std::env::var("WM_PREFILL_GR").as_deref() == Ok("rows")
+            || (std::env::var("WM_ACT").as_deref() == Ok("x2") && std::env::var("WM_X2_GEMM").as_deref() == Ok("two"))
+    })
 }
 
 /// GatedResidual over t rows in sub-batches of 8 (the window kernels); keeps each row's inject weights in `inj`.
@@ -1160,14 +1198,25 @@ fn ple_rows_on() -> bool {
 
 /// Routed + shared experts over the chunk.
 #[allow(clippy::too_many_arguments)]
-fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>, perm: &mut DeviceBuffer<i32>, t: usize, k: usize, ne: usize, store: Option<(&std::cell::RefCell<stream::ExpertStore>, usize)>) -> R<()> {
+/// `at` = (layer, card, first position of the rows), for the PP-12 route dump.
+#[allow(clippy::too_many_arguments)]
+fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>, perm: &mut DeviceBuffer<i32>, t: usize, k: usize, ne: usize, at: (usize, usize, usize), store: Option<(&std::cell::RefCell<stream::ExpertStore>, usize)>) -> R<()> {
     let rr = l.router.rows();
+    if super::route::replay().is_some() {
+        return Err("WM_ROUTE_REPLAY covers single-token decode only (chunked prefill would run unforced)".into());
+    }
+    if super::donor::on() {
+        return Err("WM_DOWN_DONOR covers single-token decode only (chunked prefill would use the Q6_K down rows)".into());
+    }
     if rr != ne + 1 || !l.padded || k != 8 || ne != 256 {
         return Err("chunked prefill needs the merged router, 256 experts top-8 and padded experts (defaults)".into());
     }
     let ff = l.ff;
     gemm_any(&l.router, &sc.x, &mut sc.qx, &mut sc.logits_r, t, true)?;
     cu::moe_route_rows(&sc.logits_r, rr, ne, k, &mut sc.ids, &mut sc.wts, t).map_err(e)?;
+    if super::route::dump_on() {
+        super::route::observe(at.0, at.1, at.2, t, &sc.logits_r, rr, ne, &sc.ids, &sc.wts)?;
+    }
     cu::moe_sort(&sc.ids, t, offs, perm).map_err(e)?;
     if let Some((st, li)) = store {
         // p40: the experts these rows use, each in a slot; the one host sync of the layer
