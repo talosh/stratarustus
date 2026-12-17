@@ -864,6 +864,16 @@ fn generate(args: &[String]) -> Result<(), String> {
         wm_ref::ple_prefetch(&m, &[], &prompt, 24);
         eprintln!("ple warm: rows of {} tokens read in {:.2} s", prompt.len(), tw.elapsed().as_secs_f64());
     }
+    // P021 (`WM_PLE_RESIDENT=1`): read the whole PLE table into the page cache before the first prompt
+    if std::env::var("WM_PLE_RESIDENT").as_deref() == Ok("1") {
+        let m = wm_ref::Model::load(&ggufs)?;
+        let tw = std::time::Instant::now();
+        let n = wm_ref::ple_load_all(&m, 8);
+        eprintln!("ple resident: {:.1} GiB read in {:.1} s", n as f64 / (1u64 << 30) as f64, tw.elapsed().as_secs_f64());
+    }
+    // major page faults of this process so far (field 12 of /proc/self/stat; the name in field 2 may hold spaces)
+    let majflt = || std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| s.rsplit_once(')')?.1.split_whitespace().nth(9)?.parse::<u64>().ok()).unwrap_or(0);
+    let faults0 = majflt();
     // `WM_PROFILE_PREFILL=1`: cudaProfilerStart / Stop around the prompt (nvprof --profile-from-start off)
     let prof_pf = std::env::var("WM_PROFILE_PREFILL").as_deref() == Ok("1");
     if prof_pf {
@@ -901,6 +911,7 @@ fn generate(args: &[String]) -> Result<(), String> {
     }
     let prompt_logits = last.clone();
     let pf = t1.elapsed().as_secs_f64();
+    let faults1 = majflt();
     if prof_pf {
         wm_cuda::profiler(false);
     }
@@ -1050,6 +1061,9 @@ fn generate(args: &[String]) -> Result<(), String> {
         }
     }
     let decode_seconds = decode_start.elapsed().as_secs_f64();
+    if std::env::var_os("WM_PF_TIME").is_some() {
+        eprintln!("major faults: {} in the prompt, {} in decode", faults1 - faults0, majflt() - faults1);
+    }
     if prof {
         wm_cuda::profiler(false);
     }

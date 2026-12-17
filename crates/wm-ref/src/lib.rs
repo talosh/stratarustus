@@ -966,6 +966,28 @@ pub fn ple_prefetch(m: &Model, hist: &[i64], new: &[u32], nth: usize) {
     });
 }
 
+/// P021: read the whole PLE table through its mapping, so that it is in the page cache for the prompts that follow
+/// (reclaimable: a host without the room for it gets slower, not out of memory). `nth` threads, one contiguous part
+/// each. Returns the table's size in bytes, 0 without a table.
+pub fn ple_load_all(m: &Model, nth: usize) -> usize {
+    let Some(p) = m.layers.iter().find_map(|l| l.ple.as_ref()) else { return 0 };
+    let data = p.table.data;
+    let per = data.len().div_ceil(nth.max(1)).max(1);
+    std::thread::scope(|sc| {
+        for part in data.chunks(per) {
+            sc.spawn(move || {
+                let mut acc = 0u8;
+                for b in part.iter().step_by(4096).chain(part.last()) {
+                    // SAFETY: a reference into the mapped table; volatile so the loads are not elided
+                    acc ^= unsafe { std::ptr::read_volatile(b) };
+                }
+                std::hint::black_box(acc);
+            });
+        }
+    });
+    data.len()
+}
+
 /// The token's concatenated PLE n-gram embedding [16 x 128] for layer `layer` at `st.pos` (the table rows), so an
 /// engine can run the rest of the PLE block on the device. Call `State::push_token` first.
 pub fn ple_embedding(m: &Model, layer: usize, st: &State) -> Option<Vec<f32>> {
