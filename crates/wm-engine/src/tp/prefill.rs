@@ -386,6 +386,9 @@ impl<'a> TpEngine<'a> {
                 (t_rel - t_run) * 1e3,
                 (t_end - t_rel) * 1e3
             );
+            if let Some((n, b)) = self.store.as_ref().map(|s| s.borrow().ahead_stats()).filter(|a| a.0 > 0) {
+                eprintln!("[pf] experts copied ahead so far: {n} ({:.2} GiB)", b as f64 / (1u64 << 30) as f64);
+            }
             let n = cu::ps_count();
             if n.iter().any(|&v| v > 0) {
                 eprintln!("[pf] PS kernel launches so far: dual {}, GR up + combine {}, rolled {}, experts {}", n[0], n[1], n[2], n[3]);
@@ -397,15 +400,18 @@ impl<'a> TpEngine<'a> {
     fn prefill_chunk(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
         let t = tokens.len();
         let pos0 = st.pos;
+        let ple_late = ple_ahead_on() && self.nc() == 1;
         // host side: embeddings, PLE rows, positions (as prepare_window_sync)
         {
-            let pv = self.stage_host(st, tokens, pos0);
+            let pv = self.stage_host(st, tokens, pos0, !ple_late);
             let p = st.pf.as_mut().unwrap();
             for c in 0..self.nc() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let sc = &mut p.sc[c];
                 sc.x.slice_mut(0, t * D).copy_from(&p.stage_x).map_err(e)?;
-                sc.emb.slice_mut(0, t * D).copy_from(&p.stage_e).map_err(e)?;
+                if !ple_late {
+                    sc.emb.slice_mut(0, t * D).copy_from(&p.stage_e).map_err(e)?;
+                }
                 sc.pos.slice_mut(0, t).copy_from(&pv).map_err(e)?;
                 cu::expand_streams(&mut sc.h, &sc.x, t).map_err(e)?;
             }
@@ -419,6 +425,12 @@ impl<'a> TpEngine<'a> {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc, ls) = (&pair[c], &mut p.sc[c], &mut st.layers[li][c]);
                 if let (Some(pb), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
+                    if ple_late {
+                        p.stage_e.clear();
+                        p.stage_e.resize(t * D, 0.0);
+                        wm_ref::ple_embeddings(&self.reference, st.ple.tokens(), pos0, &mut p.stage_e, ple_threads());
+                        sc.emb.slice_mut(0, t * D).copy_from(&p.stage_e).map_err(e)?;
+                    }
                     let (kr, vr) = (pb.key.rows(), pb.value.rows());
                     let mut key = sc.work.slice_mut(0, t * kr);
                     gemm_any(&pb.key, &sc.emb, &mut sc.qx, &mut key, t, false)?;
@@ -524,7 +536,7 @@ impl<'a> TpEngine<'a> {
                 slot.done[c].record_on(up).map_err(e)?;
             }
         } else {
-            let pv = self.stage_host(st, tokens, pos0);
+            let pv = self.stage_host(st, tokens, pos0, true);
             let p = st.pf.as_mut().unwrap();
             let PfState { sc, half, stage_x, stage_e, .. } = p;
             let hf = half.as_mut().ok_or("E101: no half state")?;
@@ -692,7 +704,7 @@ impl<'a> TpEngine<'a> {
 
     /// Host side of a chunk: token embeddings into `stage_x`, PLE n-gram rows into `stage_e` (E103: gathered from
     /// threads, `WM_PLE_THREADS`, default 12), positions; pushes the tokens into the PLE history.
-    fn stage_host(&self, st: &mut TpState, tokens: &[u32], pos0: usize) -> Vec<i32> {
+    fn stage_host(&self, st: &mut TpState, tokens: &[u32], pos0: usize, ple_rows: bool) -> Vec<i32> {
         let t = tokens.len();
         for &tok in tokens {
             st.ple.push_token(tok);
@@ -704,10 +716,11 @@ impl<'a> TpEngine<'a> {
         for &tok in tokens {
             p.stage_x.extend_from_slice(&self.reference.embedding(tok));
         }
-        p.stage_e.clear();
-        p.stage_e.resize(t * D, 0.0);
-        let nth = std::env::var("WM_PLE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12usize);
-        wm_ref::ple_embeddings(&self.reference, ple.tokens(), pos0, &mut p.stage_e, nth);
+        if ple_rows {
+            p.stage_e.clear();
+            p.stage_e.resize(t * D, 0.0);
+            wm_ref::ple_embeddings(&self.reference, ple.tokens(), pos0, &mut p.stage_e, ple_threads());
+        }
         (0..t).map(|j| (pos0 + j) as i32).collect()
     }
 
@@ -1191,6 +1204,23 @@ fn moe_dump(l: &TpLayer, sc: &PrefillScratch, t: usize, ff: usize) -> R<()> {
 }
 
 /// T018: the PLE block over all rows of a half in three launches (bitwise); `WM_PLE_ROWS=0`: two per row.
+/// P016 (`WM_EXPERT_AHEAD=1`, one card with streamed experts): copy the next layer's cold experts during this layer's
+/// expert kernels
+fn expert_ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WM_EXPERT_AHEAD").as_deref() == Ok("1"))
+}
+/// P017 (`WM_PLE_AHEAD=1`, one card): gather the chunk's PLE table rows just before the layer that reads them, when the
+/// layers before it are already running on the card, instead of before layer 0 with the card idle
+fn ple_ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WM_PLE_AHEAD").as_deref() == Ok("1"))
+}
+
+fn ple_threads() -> usize {
+    std::env::var("WM_PLE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
+}
+
 fn ple_rows_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("WM_PLE_ROWS").as_deref() != Ok("0"))
@@ -1223,8 +1253,16 @@ fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>,
         let o = offs.slice(0, ne + 1).to_vec().map_err(e)?;
         let ids: Vec<i32> = (0..ne).filter(|&x| o[x + 1] > o[x]).map(|x| x as i32).collect();
         let mut st = st.borrow_mut();
+        // P016: a chunk this large uses nearly every expert, so the next layer's can be copied while this one computes
+        let ahead = expert_ahead_on() && t >= 256;
+        if ahead {
+            st.mark()?;
+        }
         let v = st.slots(li, &ids, true)?;
         cu::moe_rows_slots(&v, offs, perm, &sc.x, &sc.wts, &mut sc.act, &mut sc.work, &mut sc.y, ff, D, t).map_err(e)?;
+        if ahead {
+            st.look_ahead(li + 1)?;
+        }
     } else {
         cu::moe_gate_up_g(&l.gate_exps, &l.up_exps, offs, perm, &sc.x, &mut sc.act, ff, D, t).map_err(e)?;
         cu::moe_down_g(&l.down_exps, offs, perm, &sc.wts, &sc.act, &mut sc.work, &mut sc.y, ff, D, k, t).map_err(e)?;

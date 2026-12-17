@@ -92,6 +92,12 @@ pub struct ExpertStore<'a> {
     copied: cu::Event,
     /// misses served through the mapping (the rest came from page-locked memory)
     mapped_misses: u64,
+    /// P016: compute stream before the running layer's kernels / look-ahead copies done, and whether one is in flight
+    before: cu::Event,
+    ahead_done: cu::Event,
+    ahead_pending: bool,
+    /// experts and bytes copied by look-aheads
+    ahead: (u64, u64),
 }
 
 impl<'a> ExpertStore<'a> {
@@ -113,6 +119,10 @@ impl<'a> ExpertStore<'a> {
             reached: cu::Event::new().map_err(e)?,
             copied: cu::Event::new().map_err(e)?,
             mapped_misses: 0,
+            before: cu::Event::new().map_err(e)?,
+            ahead_done: cu::Event::new().map_err(e)?,
+            ahead_pending: false,
+            ahead: (0, 0),
             pool,
             src,
             res: Residency::new(plan),
@@ -243,8 +253,50 @@ impl<'a> ExpertStore<'a> {
         };
         Ok(cu::SlotView { pool: &self.pool[self.res.plan().class_of[layer]], blob: self.src[layer].blob(), slot })
     }
+    /// P016: mark the point on the compute stream that the copies of the next `look_ahead` wait for. Call it before the
+    /// running layer's expert kernels are launched, or the copies would wait for those kernels too.
+    pub fn mark(&mut self) -> R<()> {
+        self.before.record().map_err(e)
+    }
+    /// P016: start copying the page-locked experts of `layer` that have no slot, beside the kernels launched since
+    /// `mark`. They go into slots the running request does not use. The next `slots` / `prepare` waits for them.
+    pub fn look_ahead(&mut self, layer: usize) -> R<()> {
+        if layer >= self.src.len() {
+            return Ok(());
+        }
+        let ne = self.res.plan().n_expert;
+        // experts read through the mapping need the host for every copy: they stay with the request
+        let ids: Vec<i32> = (0..ne).filter(|&x| self.ram_at[layer * ne + x].is_some()).map(|x| x as i32).collect();
+        let take = self.res.request_ahead(layer, &ids);
+        if take.is_empty() {
+            return Ok(());
+        }
+        let r = (|| -> R<()> {
+            self.before.wait_on(self.copy).map_err(e)?;
+            for &(x, l) in &take {
+                self.copy_in(layer, x as usize, l)?;
+            }
+            self.ahead_done.record_on(self.copy).map_err(e)
+        })();
+        if let Err(x) = r {
+            take.iter().for_each(|&(x, _)| self.res.forget(layer, x));
+            return Err(format!("layer {layer}: expert look-ahead: {x}"));
+        }
+        self.ahead_pending = true;
+        self.ahead.0 += take.len() as u64;
+        self.ahead.1 += (take.len() * self.src[layer].blob()) as u64;
+        Ok(())
+    }
+    /// (experts, bytes) copied by look-aheads so far
+    pub fn ahead_stats(&self) -> (u64, u64) {
+        self.ahead
+    }
     /// A slot for every expert of `ids`, the copies of the missing ones enqueued.
     fn locate(&mut self, layer: usize, ids: &[i32]) -> R<Vec<Loc>> {
+        if self.ahead_pending {
+            self.ahead_done.wait().map_err(e)?;
+            self.ahead_pending = false;
+        }
         let locs = self.res.request(layer, ids)?;
         if locs.iter().any(|l| l.miss) {
             if let Err(x) = self.fetch(layer, ids, &locs) {
@@ -274,6 +326,7 @@ impl Drop for ExpertStore<'_> {
         // copies in flight read the page-locked buffers
         if cu::set_device(self.dev).is_ok() {
             let _ = self.copied.synchronize();
+            let _ = self.ahead_done.synchronize();
             let _ = self.ring.iter().try_for_each(|(_, ev)| ev.synchronize());
         }
     }

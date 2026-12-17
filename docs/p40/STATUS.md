@@ -31,14 +31,14 @@ on the old engine (leave `--tp` out). llama-ctl profile `strata-p40-96k` is defi
 
 ## Next actions
 
-1. Profile a ~1,900-token prompt first (expert copies against compute). Then close P014: KL on more long prompts, interleaved prompt timings at 701 and ~1,900 tokens, then 8K / 32K (`WM_MAX_CTX`).
-2. Prompt speed. Ideas, not measured: (a) start the next layer's expert copies during this layer's compute: today each
-   layer reads the ids back, then copies, then computes; (b) an eviction rule for prompts: chunks walk the layers in a
-   cycle, the worst case for least-recently-used; (c) stage embeddings and PLE rows ahead (today two-card only).
-3. Time `WM_PS=1` on the P40 (the PS prompt kernels came with `seamless`; off by default, estimated +10%, never timed on Pascal).
+1. **On the P40: `bench/p40/p016.sh check`, then `speed`, then `ram`** (P016-P018, written 2026-12-17, never run on a GPU).
+   Do not believe a `speed` or `ram` number before `check` says `same` on every line.
+   New flags, off by default: `WM_EXPERT_AHEAD=1` (next layer's experts copied during this layer's compute),
+   `WM_PLE_AHEAD=1` (PLE rows gathered while layer 0 runs).
+2. Close P014: KL on more long prompts, then 8K / 32K (`WM_MAX_CTX`).
+3. 96K: VRAM left for experts, host RAM with the 21.8 GB Q6 PLE table (P018 first).
 4. Decode: one host sync per layer remains (the routed ids), so no graphs.
-5. 96K: VRAM left for experts, host RAM with the 21.8 GB Q6 PLE table; a longer, more varied hot list.
-6. Then MTP on one card, serving, the llama-ctl profile.
+5. Then MTP on one card, serving, the llama-ctl profile.
 
 ## Open
 

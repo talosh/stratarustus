@@ -284,6 +284,42 @@ impl Residency {
         }
         Ok(out)
     }
+    /// P016: slots for experts of `layer`, which the next request is expected to use, without ending the request that
+    /// is running now: none of its slots is handed out. Returns the experts that have to be copied in. A hint: it stops
+    /// when only protected slots are left, and the real `request` for `layer` brings in whatever it left out.
+    pub fn request_ahead(&mut self, layer: usize, experts: &[i32]) -> Vec<(i32, Loc)> {
+        let (class, ne) = (self.plan.class_of[layer], self.plan.n_expert);
+        let nf = self.plan.classes[class].fixed.len();
+        let lru = &mut self.lru[class];
+        // the ones already in a slot first, so that no other one evicts them
+        for &e in experts {
+            let s = self.slot[layer * ne + e as usize];
+            if s != NONE && s as usize >= nf {
+                let i = s as usize - nf;
+                lru.stamp[i] = self.clock;
+                lru.place(i as u32, true);
+            }
+        }
+        let mut out = vec![];
+        for &e in experts {
+            let at = layer * ne + e as usize;
+            if self.slot[at] != NONE {
+                continue;
+            }
+            let v = lru.next[lru.key.len()] as usize;
+            if v == lru.key.len() || lru.stamp[v] == self.clock {
+                break;
+            }
+            if let Some(old) = lru.key[v].replace((layer as u16, e as u16)) {
+                self.slot[old.0 as usize * ne + old.1 as usize] = NONE;
+            }
+            self.slot[at] = (nf + v) as u32;
+            lru.stamp[v] = self.clock;
+            lru.place(v as u32, true);
+            out.push((e, Loc { class, slot: nf + v, miss: true }));
+        }
+        out
+    }
     /// The slot of this cold expert does not hold its bytes (a copy failed): free it, first to be reused.
     pub fn forget(&mut self, layer: usize, expert: i32) {
         let (class, at) = (self.plan.class_of[layer], layer * self.plan.n_expert + expert as usize);
@@ -473,6 +509,45 @@ mod tests {
                 }
             }
             assert_eq!(res.stats.uses(), 600 * 8);
+        }
+    }
+
+    /// P016: a look-ahead never touches a slot of the running request, and what it brings in is there for the next one.
+    #[test]
+    fn look_ahead_leaves_the_running_request_alone() {
+        let mut r = Rng(16);
+        for round in 0..60 {
+            let (layers, ne) = (2 + r.below(5), 12 + r.below(20));
+            let blobs = vec![100; layers];
+            let vram = 8 * 100 + r.below(layers * ne * 100);
+            let cfg = TierCfg { vram, ram: 0, hot: if round % 2 == 0 { shuffled(&mut r, layers, ne) } else { vec![] }, fixed_share: r.below(11) as f64 / 10.0 };
+            let plan = Plan::new(&blobs, ne, 8, &cfg).unwrap();
+            let mut content: Vec<Option<Key>> = vec![None; plan.classes[0].slots()];
+            plan.classes[0].fixed.iter().zip(&mut content).for_each(|(k, m)| *m = Some(*k));
+            let mut res = Residency::new(plan);
+            for step in 0..800 {
+                let l = step % layers;
+                let ids: Vec<i32> = (0..8).map(|_| r.below(ne) as i32).collect();
+                let locs = res.request(l, &ids).unwrap();
+                for (&e, loc) in ids.iter().zip(&locs) {
+                    if loc.miss {
+                        content[loc.slot] = Some((l as u16, e as u16));
+                    }
+                }
+                let next = (l + 1) % layers;
+                let ahead = res.request_ahead(next, &(0..ne as i32).collect::<Vec<_>>());
+                for (e, loc) in &ahead {
+                    assert!(!locs.iter().any(|q| q.slot == loc.slot), "round {round} step {step}: slot {} is in use", loc.slot);
+                    content[loc.slot] = Some((next as u16, *e as u16));
+                }
+                for (&e, loc) in ids.iter().zip(&locs) {
+                    assert_eq!(content[loc.slot], Some((l as u16, e as u16)), "round {round} step {step}: the running request lost an expert");
+                }
+                if let Some(&(e, loc)) = ahead.first() {
+                    let got = res.request(next, &[e]).unwrap()[0];
+                    assert_eq!((got.slot, got.miss), (loc.slot, false), "round {round} step {step}: prefetched and not found");
+                }
+            }
         }
     }
 
