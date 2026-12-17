@@ -33,7 +33,8 @@ on the old engine (leave `--tp` out). llama-ctl profile `strata-p40-96k` is defi
 
 Best known setup (P016-P021, measured on the P40 2026-12-17, 2K context): **975 t/s prompt, 19.8 ms (50 t/s) decode**, with
 `WM_EXPERT_AHEAD=1 WM_PLE_AHEAD=1 WM_PS=1 WM_PLE_RESIDENT=1 WM_Q8_PLANES=1`, `--expert-vram 19 --expert-ram 7.3
---expert-fixed 0.93`, ZFS ARC capped at 512 MiB. The flags are still opt-in.
+--expert-fixed 0.93`, ZFS ARC capped at 512 MiB. The flags are still opt-in. With `--expert-vram 18.32 --expert-fixed
+0.9645` it needs 700 MiB less VRAM at +0.7% decode (P023): ~2.6 GiB free, for the 96K KV.
 
 1. Long context on one card: 8K, 32K, then 96K (`WM_MAX_CTX`). Never run past 2K. VRAM and RAM budgets will move.
 2. Close P014: KL on more long prompts.
