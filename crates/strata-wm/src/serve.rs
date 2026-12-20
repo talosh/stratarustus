@@ -66,9 +66,29 @@ fn thought_positions(ids: &[u32]) -> Vec<usize> {
     at.reverse();
     at
 }
+/// The shortest leading block worth an anchor checkpoint (tokens).
+const CKPT_ANCHOR_MIN: usize = 2048;
+/// The anchor: just after the <|im_start|> of the first turn whose role differs from the first turn's (the end of the
+/// leading system block: system prompt and tools), when that block holds at least `CKPT_ANCHOR_MIN` tokens. Conversations
+/// that share a system prompt, and a conversation and its compacted form (protected system messages, then the memory),
+/// diverge just after it; it is kept while it is valid, so a switch between them reads only what follows it.
+fn anchor_position(ids: &[u32]) -> Option<usize> {
+    if ids.len() < 2 || ids[0] != IM_START {
+        return None;
+    }
+    let role = ids[1];
+    let i = (1..ids.len().saturating_sub(1)).find(|&i| ids[i] == IM_START && ids[i + 1] != role)?;
+    (i + 1 >= CKPT_ANCHOR_MIN).then_some(i + 1)
+}
+/// The checkpoints eviction spares: the anchor and those at the newest thoughts.
+fn ckpt_spared(ids: &[u32]) -> Vec<usize> {
+    let mut v = thought_positions(ids);
+    v.extend(anchor_position(ids));
+    v
+}
 /// Where a request that has `fed` tokens already takes its checkpoints, ascending: just after the <|im_start|> of each of
 /// the prompt's last `keep` turns of the same role as its last one (the reply asked for) and of its last replies with a
-/// thought, at least one row before the end.
+/// thought, and at the anchor, at least one row before the end.
 fn ckpt_positions(ids: &[u32], fed: usize, keep: usize) -> Vec<usize> {
     let n = ids.len();
     let Some(last) = ids[..n.saturating_sub(1)].iter().rposition(|&t| t == IM_START) else {
@@ -77,12 +97,19 @@ fn ckpt_positions(ids: &[u32], fed: usize, keep: usize) -> Vec<usize> {
     let role = ids[last + 1];
     let mut at: Vec<usize> = (0..=last).rev().filter(|&i| ids[i] == IM_START && ids[i + 1] == role).take(keep).map(|i| i + 1).collect();
     at.extend(thought_positions(ids));
+    if !anchor_off() {
+        at.extend(anchor_position(ids));
+    }
     at.sort_unstable();
     at.dedup();
     at.retain(|&p| p > fed + CKPT_MIN && p + 1 < n);
     at
 }
-/// Which held checkpoint makes room for a new one (None: there is room): the oldest that is not at a thought.
+/// `WM_CKPT_ANCHOR=0`: no anchor checkpoint (as before).
+fn anchor_off() -> bool {
+    std::env::var("WM_CKPT_ANCHOR").as_deref() == Ok("0")
+}
+/// Which held checkpoint makes room for a new one (None: there is room): the oldest that is not spared (anchor, thoughts).
 fn ckpt_evict(held: &[usize], thoughts: &[usize], keep: usize) -> Option<usize> {
     if held.len() < keep + thoughts.len() {
         return None;
@@ -92,7 +119,7 @@ fn ckpt_evict(held: &[usize], thoughts: &[usize], keep: usize) -> Option<usize> 
 
 #[cfg(test)]
 mod ckpt_tests {
-    use super::{ckpt_evict, ckpt_positions, thought_positions, IM_START as S, THINK as T, THINK_END as E};
+    use super::{anchor_position, ckpt_evict, ckpt_positions, thought_positions, CKPT_ANCHOR_MIN, IM_START as S, THINK as T, THINK_END as E};
     const A: u32 = 1; // assistant
     const U: u32 = 2; // user (tool results)
     /// system, user, then `replies` x (assistant, tool result), then the header of the reply asked for
@@ -145,6 +172,35 @@ mod ckpt_tests {
     fn only_the_newest_thoughts() {
         let (ids, heads) = thinking(&[true; 9]);
         assert_eq!(thought_positions(&ids), heads[5..9]);
+    }
+    /// system block of `sys` tokens (two system turns), then a user turn and replies
+    fn with_system(sys: usize) -> (Vec<u32>, usize) {
+        let mut ids = vec![S, 3];
+        ids.extend(std::iter::repeat(9).take(sys / 2));
+        ids.extend([S, 3]);
+        ids.extend(std::iter::repeat(9).take(sys - sys / 2));
+        let anchor = ids.len() + 1;
+        ids.extend([S, U, 9, S, A, 7, T, 9, E, S, U, 9, S, A, 7]);
+        (ids, anchor)
+    }
+    #[test]
+    fn anchor_after_the_system_block() {
+        let (ids, a) = with_system(CKPT_ANCHOR_MIN + 100);
+        assert_eq!(anchor_position(&ids), Some(a));
+        assert!(ckpt_positions(&ids, 0, 4).contains(&a));
+        assert!(!ckpt_positions(&ids, a, 4).contains(&a), "not when it is fed already");
+        let (short, _) = with_system(100);
+        assert_eq!(anchor_position(&short), None, "a short system block gets none");
+        assert_eq!(anchor_position(&[9, 9, 9]), None);
+        // a compacted form (same system block, then a memory turn) diverges after the anchor
+        let (mut b, ab) = with_system(CKPT_ANCHOR_MIN + 100);
+        b.truncate(ab);
+        b.extend([4, 4, 4, S, A, 7]);
+        assert_eq!(anchor_position(&b), Some(a));
+    }
+    #[test]
+    fn eviction_spares_the_anchor() {
+        assert_eq!(ckpt_evict(&[3000, 20000, 30000, 40000, 50000], &[3000], 4), Some(1));
     }
     #[test]
     fn eviction_spares_the_thoughts() {
@@ -724,7 +780,7 @@ impl Server<'_> {
             if take_ck && fed == b && !cancelled {
                 let t_c = Instant::now();
                 if let Some(c) = self.en.checkpoint(&mut st)? {
-                    while let Some(i) = ckpt_evict(&self.ckpts.iter().map(|c| c.pos).collect::<Vec<_>>(), &thought_positions(&q.ids), ckpt_keep()) {
+                    while let Some(i) = ckpt_evict(&self.ckpts.iter().map(|c| c.pos).collect::<Vec<_>>(), &if anchor_off() { thought_positions(&q.ids) } else { ckpt_spared(&q.ids) }, ckpt_keep()) {
                         self.ckpts.remove(i);
                     }
                     self.ckpts.push(c);
