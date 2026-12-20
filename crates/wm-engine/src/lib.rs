@@ -907,6 +907,19 @@ impl<'a> AnyEngine<'a> {
             _ => Ok(false),
         }
     }
+    /// SC144-7: bytes per card that KV promotion and growth leave free (H2; a no-op otherwise).
+    pub fn set_reserve(&self, bytes: usize) {
+        if let AnyEngine::Tp(en) = self {
+            en.set_reserve(bytes);
+        }
+    }
+    /// SC144-7: a promoted (resident) KV goes back to paged KV (H2). Returns whether it did.
+    pub fn demote(&self, st: &mut AnyState) -> R<bool> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.demote(s),
+            _ => Ok(false),
+        }
+    }
     /// SC-1: free device memory per card (H2), bytes.
     pub fn free_mem(&self) -> R<Vec<usize>> {
         match self {

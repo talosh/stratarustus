@@ -827,6 +827,11 @@ impl<'a> TpEngine<'a> {
         if self.kv_promote(st, end)? {
             return Ok(());
         }
+        // SC144-6: a background session that only reads its prompt keeps no pool between its pieces
+        if !st.promote && super::bg_pool_lazy() {
+            st.pool_deferred = true;
+            return Ok(());
+        }
         self.kv_pool_setup(st, end)
     }
 
@@ -834,6 +839,7 @@ impl<'a> TpEngine<'a> {
     /// the dynamic slots hold) loaded from the host copy, the residency map rebuilt (after a prompt; C10: after a
     /// demotion).
     pub(super) fn kv_pool_setup(&self, st: &mut TpState, end: usize) -> R<()> {
+        st.pool_deferred = false;
         for pair in st.layers.iter_mut() {
             for (c, ls) in pair.iter_mut().enumerate() {
                 if let MixState::Attn(a) = &mut ls.mix {
@@ -888,6 +894,8 @@ impl<'a> TpEngine<'a> {
                 })
                 .sum()
         };
+        let reserve = self.reserve();
+        let hmin = if reserve > 0 { 8192 } else { 1024 };
         let mut room = [0usize; 2];
         for c in 0..2 {
             // the decode state still to come: GDN verify banks (4 per layer with MTP, V1 sizes them to the window),
@@ -904,8 +912,10 @@ impl<'a> TpEngine<'a> {
             } else {
                 0
             };
-            let margin = fixed.unwrap_or(banks + (64 << 20));
-            let (need, need_min) = (need_with(st, c, 0), need_with(st, c, 1024));
+            // SC144-7: plus the background reserve; while it is set, only an 8K headroom or more is worth a promotion
+            // (a smaller one would demote again within a few requests)
+            let margin = fixed.unwrap_or(banks + (64 << 20)) + reserve;
+            let (need, need_min) = (need_with(st, c, 0), need_with(st, c, hmin));
             cu::set_device(self.devs[c]).map_err(e)?;
             let mut free = cu::mem_info().0;
             // short: in-process guests (the embedding service) give their memory back first
@@ -926,7 +936,7 @@ impl<'a> TpEngine<'a> {
             }
             room[c] = free - margin;
         }
-        let Some(&h) = super::KV_HEADROOMS.iter().find(|&&h| (0..2).all(|c| need_with(st, c, h) <= room[c])) else {
+        let Some(&h) = super::KV_HEADROOMS.iter().filter(|&&h| h == 0 || h >= hmin).find(|&&h| (0..2).all(|c| need_with(st, c, h) <= room[c])) else {
             return Ok(false);
         };
         // uploads queued on both cards (one sync per card at the end); the host copies retire with the state
@@ -1309,14 +1319,20 @@ impl<'a> TpEngine<'a> {
             if let Some([g6, u6, d6]) = &m.q6 {
                 // E102: Q6_K drafter experts: the trunk's grouped kernels (V9: card 0's ff half, card 1 the other)
                 let fe = m.ff_card();
-                if let (Some((_, q1)), Some(s1)) = (&m.split, ms.s1.as_mut()) {
+                // SC144-5: the drafter's shared card-1 scratch, else the state's own
+                let mut shared = m.s1.as_ref().map(|x| x.lock()).transpose().map_err(|_| "drafter card-1 scratch: lock poisoned")?;
+                let mut s1 = match shared.as_deref_mut() {
+                    Some(x) => Some(x),
+                    None => ms.s1.as_mut(),
+                };
+                if let (Some((_, q1)), Some(s1)) = (&m.split, s1.as_mut()) {
                     s1.start(q1, &sc.x.slice(j0 * D, nn * D), &sc.ids.slice(j0 * 8, nn * 8), &sc.wts.slice(j0 * 8, nn * 8), nn, k, true)?;
                 }
                 let (offs, perm) = (&mut p.offs[0], &mut p.perm[0]);
                 cu::moe_sort(&sc.ids.slice(j0 * 8, nn * 8), nn, offs, perm).map_err(e)?;
                 cu::moe_gate_up_g(g6, u6, offs, perm, &sc.x.slice(j0 * D, nn * D), &mut sc.act, fe, D, nn).map_err(e)?;
                 cu::moe_down_g(d6, offs, perm, &sc.wts.slice(j0 * 8, nn * 8), &sc.act, &mut sc.work, &mut sc.y.slice_mut(j0 * D, nn * D), fe, D, k, nn).map_err(e)?;
-                if let Some(s1) = ms.s1.as_mut() {
+                if let Some(s1) = s1.as_mut() {
                     s1.finish(&mut sc.y.slice_mut(j0 * D, nn * D), nn)?;
                 }
             } else if grouped {

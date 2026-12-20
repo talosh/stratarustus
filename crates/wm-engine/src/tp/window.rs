@@ -136,6 +136,7 @@ impl<'a> TpEngine<'a> {
         assert!((1..=WMAX).contains(&t));
         assert!(st.pos + t <= st.cap, "context limit {} (state capacity)", st.cap);
         assert!(st.win.as_ref().unwrap().pending.is_none(), "accept the previous window first");
+        self.kv_pool_ready(st)?;
         st.win.as_mut().unwrap().pending = Some((st.pos, st.ple.n_tokens(), t));
         self.kv_grow(st, st.pos + t)?;
         // V1: GDN checkpoint banks grow to the largest window used (MTP depth 3: 4 rows), not WMAX. Allocated outside any
