@@ -1,14 +1,15 @@
-# STATUS — 2026-12-20 (rc2-144k: seamless at 147,456, stable background view, anchor checkpoint, pacing, l03d5, thinking T 0.98)
+# STATUS — 2026-12-20 (rc2-144k: seamless at 147,456, stable background view, anchor checkpoint, pacing, exact MTP depth 3, thinking T 0.98)
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
 - **Profile `rc2-144k`** (new in `llama-ctl`, `trainctl`, `llama-guard.sh`; backups `*.bak-20261220`): context 147,456, KV auto,
   engine `seamless-144k` 5b2668d0 (`beaada0`), `seamless.py` 21c2c2ab (`db9ba25`), upstream patch 0003, config
-  `serve/strata-rc2-144k.json`: l03d5 (`WM_MTP_DEPTH=5 WM_SPEC_LENIENT=0.3`, lossy, owner's choice) and
+  `serve/strata-rc2-144k.json`: exact MTP acceptance at depth 3 (`WM_SPEC_LENIENT` unset; 06:00-today ran l03d5, switched back by
+  the owner because replies repeated themselves a lot; config `6f484a84`, backup `*.bak-20261220-before-exact`) and
   `sampling_thinking: {temperature: 0.98}` (non-thinking keeps the card's 0.7 / 0.8 / 20 / presence 1.5);
   `STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.25` in run-rc2.sh. Install / rollback: `tools/seamless/deploy_sc144.sh`
   (files `*.bak-before-sc144`), then `llama-ctl use rc2-96k`. The other rc2 profiles share the new engine and seamless.py
-  with their old configs. Smoke: staging `bench/runs/sc144/final-smoke` PASS; production HTTP 200, thinking at T=0.98, lenient active.
+  with their old configs. Smoke: staging `bench/runs/sc144/final-smoke` PASS; production after the exact switch: smoke PASS (thinking T=0.98, non-thinking T=0.7, no lenient line).
 - **Ledger SC144-1..4** (EXPERIMENTS.md, runs `bench/runs/sc144/`):
   - SC144-1: 144K with background compaction runs on the P5000s (118/118, 0 failed compactions, 15.7 GB per card, sessions 254-300 MiB).
   - SC144-3: the background view stops before the oldest thought still held: switches adopted 0/7 -> 7/7 (production log

@@ -2,6 +2,13 @@
 
 **Production runs q6-rc2 with embeddings since 2026-12-13** (owner-approved cutover). It replaces nothing: the previous profiles and the upstream installation are untouched and stay available as rollback. Changes to services, units and the host's control scripts remain the owner's decision; nothing in this repository installs or changes them by itself. Qualification: [Q6_RC2_PROPOSAL.md](Q6_RC2_PROPOSAL.md) (RC2) and [Q6_PRODUCTION_QUALIFICATION.md](Q6_PRODUCTION_QUALIFICATION.md) (RC1). Host paths are placeholders; `$PROD_RC2` is the install directory.
 
+**Update, 2026-12-20 (owner-directed): `rc2-144k` back to exact MTP acceptance.** The owner saw l03d5 repeat itself a lot.
+`serve/strata-rc2-144k.json` now has `WM_MTP_DEPTH=3` and no `WM_SPEC_LENIENT` (SHA-256 `6f484a84...`; backup
+`serve/strata-rc2-144k.json.bak-20261220-before-exact`); restarted with `sudo llama-ctl restart rc2-144k` (`llama-ctl use` on the
+already-selected profile does not restart). Engine environment confirmed `WM_MTP_DEPTH=3`, no lenient variable; VRAM 14.8 GB per card;
+`bench/serve/sc144_smoke.py` against :8080 PASS (thinking T=0.98, non-thinking T=0.7, no `[spec]` lenient line). Rollback: restore
+the backup and `sudo llama-ctl restart rc2-144k`.
+
 **Latest deployment, 2026-12-20 06:00 (owner-directed): profile `rc2-144k`.** `tools/seamless/deploy_sc144.sh install` with
 `PACE=1`: engine 5b2668d0 (SHA-256 `5b2668d0a9ccfd9786828a7cff6d3735b3364abf6fdefe637fe88a7f00c91395`, 0 VEX/EVEX), `terminal/serve/seamless.py`
 `21c2c2ab...`, upstream patch 0003 into `terminal/` (`patch -p2`; `server.py` `abdc6862...`), `serve/strata-rc2-144k.json` (`476952bf...`),
