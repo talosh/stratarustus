@@ -1,4 +1,34 @@
-# STATUS — 2026-12-16 (seamless oversize histories + ChatUS 0.5.62 deployed)
+# STATUS — 2026-12-20 (rc2-144k: seamless at 147,456, stable background view, anchor checkpoint, pacing, l03d5, thinking T 0.98)
+
+## In production (since 2026-12-20 06:00, owner-directed)
+
+- **Profile `rc2-144k`** (new in `llama-ctl`, `trainctl`, `llama-guard.sh`; backups `*.bak-20261220`): context 147,456, KV auto,
+  engine `seamless-144k` 5b2668d0 (`beaada0`), `seamless.py` 21c2c2ab (`db9ba25`), upstream patch 0003, config
+  `serve/strata-rc2-144k.json`: l03d5 (`WM_MTP_DEPTH=5 WM_SPEC_LENIENT=0.3`, lossy, owner's choice) and
+  `sampling_thinking: {temperature: 0.98}` (non-thinking keeps the card's 0.7 / 0.8 / 20 / presence 1.5);
+  `STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.25` in run-rc2.sh. Install / rollback: `tools/seamless/deploy_sc144.sh`
+  (files `*.bak-before-sc144`), then `llama-ctl use rc2-96k`. The other rc2 profiles share the new engine and seamless.py
+  with their old configs. Smoke: staging `bench/runs/sc144/final-smoke` PASS; production HTTP 200, thinking at T=0.98, lenient active.
+- **Ledger SC144-1..4** (EXPERIMENTS.md, runs `bench/runs/sc144/`):
+  - SC144-1: 144K with background compaction runs on the P5000s (118/118, 0 failed compactions, 15.7 GB per card, sessions 254-300 MiB).
+  - SC144-3: the background view stops before the oldest thought still held: switches adopted 0/7 -> 7/7 (production log
+    2026-12-16..20: ~150-180 full re-reads were this).
+  - SC144-4: anchor checkpoint after the system block: conversation switches 11 s -> 0.4-0.9 s first token; restore = cold read;
+    not byte-identical to the previous build (chunk alignment, as Q6F-I1).
+  - SC144-2: paced share works mechanically; speed under production pressure UNVERIFIED (trial).
+- Production log baseline for the trial (96K, 2026-12-16..20): replies ~105 t/s without a job, ~77 at share 0.25, ~52 after the
+  step to 0.5; 244 of 519 compactions reached the urgent mark; 815 prompts >8K re-read from scratch (40M tokens).
+
+## Next
+
+1. Review the trial after a day: re-reads (`-> fresh` with common >4K), adopt rate, urgent switches, reply speed by phase
+   (`bench/serve/sc144_analyse.py` on the journal and engine.log).
+2. Remaining re-reads: park the previous conversation instead of dropping it (another conversation or a tiny request evicts
+   the whole state; needs a demote-to-paged path for a promoted foreground) and checkpoints inside background sessions.
+3. Pace A/B under production pressure (interleaved), if the trial looks good.
+
+## Previous state (2026-12-16)
+
 
 ## In production
 
