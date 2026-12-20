@@ -104,6 +104,17 @@ def trim_thoughts(messages: list, keep: int) -> list:
     return strip_thoughts(messages, 0, at) if at else messages
 
 
+def stable_part(messages: list, keep: int) -> list:
+    """The messages before the oldest one that still holds a thought (all of them when `keep` is 0: nothing is trimmed
+    later). A thought still held is left out by a later request once newer ones arrive, which changes the tokens there;
+    a background session that held them could not be adopted (the engine adopts exact prefixes only, and a recurrent
+    state cannot be rewound), and the switch read the whole conversation again (production log, 2026-12-16..20)."""
+    if keep <= 0:
+        return messages
+    at = _thoughts(messages)
+    return messages[:at[0]] if at else messages
+
+
 def _marks(messages: list) -> set:
     """What identifies a conversation's messages after a client has rewritten others: tool call ids, long texts."""
     out = set()
@@ -171,6 +182,7 @@ class Job:
         self.seen = time.monotonic()                           # ... and when one last did
         self.now = n_view                                      # prompt tokens of its newest request
         self.shadow_n, self.catchups, self.repl = 0, 0, None
+        self.fed, self.total, self.bg_s = 0, 0, 0.0             # prompt progress (JP), background engine-seconds
         # the memory is written in as many passes as it takes for each prompt to fit the context
         self.recs, self.pos, self.upto, self.prev, self.passes = [], 0, 0, "", 0
         self.t_pass = self.t0
@@ -194,6 +206,16 @@ class Seamless:
         self.shares = [(int(ctx * full[0]), full[1]), (int(ctx * tight[0]), tight[1])]
         self.share, self.share_proc = self.share_base, None         # what the engine was last told, and which engine
         # a request this long waits for its conversation's running job instead of going out as it is
+        # SC144-2, STRATA_SEAMLESS_PACE=1: instead of the steps above, the share that finishes the job by
+        # STRATA_SEAMLESS_PACE_AT of the way from its start to the urgent mark at the conversation's measured growth
+        self.pace = os.environ.get("STRATA_SEAMLESS_PACE", "0").strip().lower() in ("1", "true", "on", "yes")
+        self.pace_at = _env_float("STRATA_SEAMLESS_PACE_AT", 0.7)
+        self.pace_min = _env_float("STRATA_SEAMLESS_PACE_MIN", 0.2)
+        self.pace_max = _env_float("STRATA_SEAMLESS_PACE_MAX", 0.75)
+        self.gen_tps = _env_float("STRATA_SEAMLESS_GEN_TPS", 70.0)    # background generation, tokens per engine-second
+        self.pf_tps = _env_float("STRATA_SEAMLESS_PF_TPS", 1100.0)    # background prompt reading, tokens per engine-second
+        self.last_growth, self.last_shadow = 30.0, 0                 # from the previous job: tokens/s, tokens rebuilt
+        self.pace_t, self.pace_set = time.monotonic(), 0.0
         self.hold = int(ctx * _env_float("STRATA_SEAMLESS_HOLD", 0.85))
         self.wait_s = _env_int("STRATA_SEAMLESS_WAIT_S", 300)       # ... for this long at most; 0: never
         self.urgent = _env_int("STRATA_SEAMLESS_URGENT", int(ctx * 0.75))  # past this: no minimum gap; switch as soon
@@ -552,6 +574,13 @@ class Seamless:
             n += 1
         return a[:max(0, n - 2)]
 
+    def _stable_view(self, j: Job, latest: list) -> list:
+        """What the background reads: the shadow up to its oldest thought still held (STRATA_SEAMLESS_STABLE=0: all of it)."""
+        out = self._shadow(j, latest)
+        if os.environ.get("STRATA_SEAMLESS_STABLE", "1").strip() == "0":
+            return out
+        return stable_part(out, getattr(j, "keep", self.keep_thoughts))
+
     def _shadow(self, j: Job, latest: list) -> list:
         out = j.repl + strip_thoughts(latest, j.b_orig, j.strip_to)[j.b_orig:]
         return trim_thoughts(out, getattr(j, "keep", self.keep_thoughts)) if self.prewarm else out
@@ -603,6 +632,8 @@ class Seamless:
             k = l.split()
             if k[0] == "JT" and len(k) > 2:
                 j.tokens.append(int(k[2]))
+            elif k[0] == "JP" and len(k) > 3:
+                j.fed, j.total = int(k[2]), int(k[3])
             elif k[0] in ("JDONE", "JERR"):
                 j.done = l
 
@@ -644,7 +675,7 @@ class Seamless:
             with self.lock:
                 latest = j.latest
             j.strip_to = strip_point(latest, getattr(j, "keep", self.keep_thoughts))
-            ids = self._stable_ids(j, self._shadow(j, latest))
+            ids = self._stable_ids(j, self._stable_view(j, latest))
             j.shadow_n, j.done, j.tokens = len(ids), None, []
             j.jid = f"sc{self.n}p0"
             j.state, j.t_state = "REBUILDING", time.monotonic()
@@ -656,7 +687,7 @@ class Seamless:
             with self.lock:
                 latest = j.latest
             if ok and j.catchups < 2 and len(latest) > len(j.src):
-                ids = self._stable_ids(j, self._shadow(j, latest))
+                ids = self._stable_ids(j, self._stable_view(j, latest))
                 if len(ids) - j.shadow_n > 1024:            # CATCHING_UP: messages arrived meanwhile; extend the session
                     j.catchups += 1
                     j.src = latest
@@ -669,6 +700,10 @@ class Seamless:
 
     def _commit(self, j: Job, shadow_ok: bool, partial: bool = False):
         key = prefix_hashes(j.src[:j.b_orig])[-1]
+        if getattr(j, "growth", 0) > 1:
+            self.last_growth = j.growth
+        if j.shadow_n:
+            self.last_shadow = j.shadow_n
         rec = {"key": key, "k": j.b_orig, "strip_to": getattr(j, "strip_to", 0), "replacement": j.repl, "created": time.time(), "n": self.n,
                "memory_tokens": len(self.svc.tok.encode(j.memory)), "shadow_tokens": j.shadow_n}
         with self.lock:
@@ -687,7 +722,13 @@ class Seamless:
         if proc is not self.share_proc:                   # a new engine starts with its own setting
             self.share, self.share_proc = self.share_base, proc
         j, want = self.job, self.share_base
-        if j is not None and j.state != "PLANNED":
+        t = time.monotonic()
+        dt, self.pace_t = t - self.pace_t, t
+        if j is not None and j.state in ("COMPACTING", "REBUILDING", "CATCHING_UP"):
+            j.bg_s += dt * self.share
+        if j is not None and j.state != "PLANNED" and self.pace:
+            want = self._paced(j, t)
+        elif j is not None and j.state != "PLANNED":
             for mark, share in self.shares:
                 if j.now >= mark:
                     want = max(want, share)
@@ -696,6 +737,31 @@ class Seamless:
             self._send(f"JSHARE {want:g}")
             log(f"background share {self.share:g} -> {want:g}" + (f" (prompt {j.now} of {self.ctx} tokens)" if j is not None else ""))
             self.share = want
+
+    def _paced(self, j: Job, t: float) -> float:
+        """SC144-2: the share that finishes `j` when the conversation is `pace_at` of the way to the urgent mark.
+        Work is counted in engine-seconds (memory tokens at `gen_tps`, rebuilt tokens at `pf_tps`), and its rate is the
+        job's own (work done per background engine-second so far); growth is the conversation's own since the job
+        started (the previous job's until a minute has passed). Changed at most every 15 s, in steps of 0.05."""
+        if t - self.pace_set < 15 and self.share != self.share_base:
+            return self.share
+        mem_est = max(self.mem_tokens, len(j.tokens))
+        shadow = j.total or self.last_shadow or int(j.n_view * 0.8)
+        c_mem, c_pf = mem_est / self.gen_tps, shadow / self.pf_tps
+        done = len(j.tokens) / self.gen_tps if j.state == "COMPACTING" else c_mem + j.fed / self.pf_tps
+        rate = done / j.bg_s if j.bg_s > 10 and done > 0 else 1.0
+        need = max(0.0, c_mem + c_pf - done) / max(rate, 0.05)          # background engine-seconds still needed
+        age = t - j.t0
+        growth = (j.now - j.n_view) / age if age > 60 and j.now > j.n_view else self.last_growth
+        j.growth = max(growth, 1.0)
+        target = j.n_view + self.pace_at * max(0, self.urgent - j.n_view)
+        left = max(10.0, (target - j.now) / j.growth)
+        want = min(self.pace_max, max(self.pace_min, need / left))
+        want = round(want * 20) / 20
+        if want != self.share:
+            self.pace_set = t
+            log(f"#{self.n} pace: need {need:.0f} s of engine, {left:.0f} s left at {j.growth:.0f} tokens/s -> share {want:g}")
+        return want
 
     def _worker(self):
         while True:

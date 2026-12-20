@@ -147,5 +147,67 @@ class Prewarm(unittest.TestCase):
         self.assertEqual(self.follow([("done", {"finish": "stop"})], ctx=None)[1], [])
 
 
+
+class StablePart(unittest.TestCase):
+    """SC144-3: what the background reads is never changed by a later request's thought trimming."""
+
+    def test_stops_before_the_oldest_held_thought(self):
+        conv = sc.trim_thoughts(conversation(6), 2)
+        part = sc.stable_part(conv, 2)
+        self.assertEqual(thoughts(part), [])
+        self.assertEqual(conv[len(part)].get("reasoning_content"), "t5")
+
+    def test_a_later_view_starts_with_it(self):
+        for later in range(6, 12):
+            part = sc.stable_part(sc.trim_thoughts(conversation(6), 2), 2)
+            view = sc.trim_thoughts(conversation(later), 2)
+            self.assertEqual(view[:len(part)], part, later)
+
+    def test_keep_zero_reads_everything(self):
+        conv = conversation(4)
+        self.assertEqual(sc.stable_part(conv, 0), conv)
+
+    def test_no_thoughts(self):
+        conv = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}]
+        self.assertEqual(sc.stable_part(conv, 2), conv)
+
+
+class Pace(unittest.TestCase):
+    """SC144-2: the paced share."""
+
+    def job(self, s, now, age, state="COMPACTING", made=0, fed=0, total=0, bg_s=0.0, n_view=45000):
+        import time as _t
+        return types.SimpleNamespace(tokens=[0] * made, total=total, fed=fed, n_view=n_view, state=state, bg_s=bg_s,
+                                     t0=_t.monotonic() - age, now=now)
+
+    def make(self, ctx):
+        os.environ["STRATA_SEAMLESS_DIR"] = tempfile.mkdtemp()
+        os.environ["STRATA_SEAMLESS"] = "off"
+        svc = types.SimpleNamespace(encode_prompt=None, engine=types.SimpleNamespace(max_context=ctx, proc=None))
+        s = sc.Seamless(svc)
+        s.pace_set = -1e9
+        return s
+
+    def test_slack_gives_the_floor_and_tight_gives_more(self):
+        import time as _t
+        roomy = self.make(147456)
+        a = roomy._paced(self.job(roomy, 46000, 30), _t.monotonic())
+        tight = self.make(98304)
+        b = tight._paced(self.job(tight, 60000, 300, made=1000, bg_s=20.0), _t.monotonic())
+        self.assertEqual(a, roomy.pace_min)
+        self.assertGreater(b, a)
+        self.assertLessEqual(b, tight.pace_max)
+
+    def test_past_the_target_gives_the_cap(self):
+        import time as _t
+        s = self.make(98304)
+        self.assertEqual(s._paced(self.job(s, 73000, 400, made=500, bg_s=60.0), _t.monotonic()), s.pace_max)
+
+    def test_rebuild_nearly_done_relaxes(self):
+        import time as _t
+        s = self.make(98304)
+        w = s._paced(self.job(s, 55000, 200, state="REBUILDING", made=4096, fed=40000, total=44000, bg_s=80.0), _t.monotonic())
+        self.assertEqual(w, s.pace_min)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
