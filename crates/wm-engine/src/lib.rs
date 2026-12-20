@@ -1054,17 +1054,24 @@ impl<'a> AnyEngine<'a> {
             _ => Ok(false),
         }
     }
-    /// T028: whether (and in windows of how many rows) a short piece of prompt can go through decode's windows.
     /// SC: see `TpEngine::mem_log`
     pub fn mem_log(&self, label: &str) {
         if let AnyEngine::Tp(en) = self {
             en.mem_log(label);
         }
     }
+    /// T028: whether (and in windows of how many rows) a short piece of prompt can go through decode's windows.
     pub fn short_window(&self, st: &AnyState) -> Option<usize> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.short_window(s),
             _ => None,
+        }
+    }
+    /// SC144-8: whether `restore` accepts this checkpoint for this state (same buffer layout).
+    pub fn checkpoint_fits(&self, st: &mut AnyState, ck: &TpCheckpoint) -> bool {
+        match (self, st) {
+            (AnyEngine::Tp(_), AnyState::Tp(s)) => TpEngine::checkpoint_fits(s, ck),
+            _ => false,
         }
     }
     /// Q6F-I1: rewind to a checkpoint taken from this state.

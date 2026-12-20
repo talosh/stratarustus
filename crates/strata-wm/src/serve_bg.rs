@@ -610,7 +610,23 @@ impl Server<'_> {
         let s = self.bg.pool.remove(i);
         let old_st = std::mem::replace(&mut self.st, Some(s.st));
         let old_held = std::mem::replace(&mut self.resident, s.held);
-        self.ckpts.clear();
+        // SC144-8: a checkpoint at a position both states hold is a state of that prefix, valid for the adopted state
+        // too (the anchor after the system block: a later switch away and back restores it instead of reading the
+        // whole prompt); the others go. `WM_CKPT_KEEP_ADOPT=0`: none kept, as before.
+        // V1: the old state's pictures are not in the adopted one (text only): nothing at or after the first of them
+        let keep_to = if std::env::var("WM_CKPT_KEEP_ADOPT").as_deref() == Ok("0") { 0 } else { crate::vision::common_cells(common(&old_held, &self.resident), &self.spans, &[]) };
+        let (before, mut kept) = (self.ckpts.len(), vec![]);
+        if let Some(st) = self.st.as_mut() {
+            for c in std::mem::take(&mut self.ckpts) {
+                if c.pos > 0 && c.pos <= keep_to && self.en.checkpoint_fits(st, &c) {
+                    kept.push(c);
+                }
+            }
+        }
+        if before > 0 {
+            eprintln!("[bg] adoption keeps {} of {before} checkpoints (at or below {keep_to})", kept.len());
+        }
+        self.ckpts = kept;
         self.spans.clear(); // V1: the adopted session holds text only
         if self.bg.cfg.keep_old {
             if let Some(st) = old_st {

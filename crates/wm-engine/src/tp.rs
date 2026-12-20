@@ -796,6 +796,13 @@ impl<'a> TpEngine<'a> {
         Self::ck_bufs(st).iter().map(|(_, b)| b.len() * 4).sum()
     }
 
+    /// SC144-8: whether `restore` accepts this checkpoint for this state (same buffer layout: a checkpoint taken from
+    /// another state, e.g. the foreground before an adoption, fits when both were built with the same options).
+    pub fn checkpoint_fits(st: &mut TpState, ck: &TpCheckpoint) -> bool {
+        let bufs = Self::ck_bufs(st);
+        bufs.len() == ck.bufs.len() && bufs.iter().zip(&ck.bufs).all(|((_, b), h)| b.len() == h.len())
+    }
+
     /// T023: whether each card holds the whole KV of `cap` positions and keeps `WM_KV_RESERVE` MiB free (default 4096: the
     /// prompt scratch, verify banks, graphs and guests such as vision and embeddings). A 16 GB card never does with this
     /// model, so it keeps paging.
