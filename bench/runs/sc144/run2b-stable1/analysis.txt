@@ -1,0 +1,11 @@
+engine served: {'fresh': 3, 'resume': 96, 'restore': 155, 'adopt': 7}
+request after a background prefill: {'adopt': 7}
+fresh reads >8K sharing >4K: 0 (0 tokens)
+bg session MiB/card: [(266, 288), (266, 288), (262, 288)] ... 14 sessions
+{}
+seamless events: {'planned': 7, 'DONE': 7}
+compaction s: median 58 max 67
+decode None         n=  90 median  127.0 p10  108.2
+decode COMPACTING   n=  20 median   66.5 p10   64.1
+decode REBUILDING   n=   8 median   67.8 p10   61.6
+  prompt  20-40K n=  38 decode median   84.4 min   61.6
