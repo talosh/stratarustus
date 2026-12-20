@@ -1,6 +1,14 @@
-# STATUS — 2026-12-20 (rc2-144k: seamless at 147,456, stable background view, anchor checkpoint, pacing, exact MTP depth 3, thinking T 0.98)
+# STATUS — 2026-12-21 (rc2-144k: seamless at 147,456 with the SC144-5..8 memory changes, exact MTP depth 3, thinking T 0.98)
 
 ## In production (since 2026-12-20 06:00, owner-directed)
+
+- **2026-12-21 23:43: engine `seamless-mem` 302df9b1 (`d91e210`)** in the q6-rc2 install (backup `bin/strata-wm.bak-before-sc144mem`,
+  `VERSION.bak-before-sc144mem`; config unchanged). SC144-5 shared drafter card-1 scratch, SC144-6 background page pool
+  only before generating (sessions 72 / 56 MiB per card, were 276 / 300), SC144-7 background reserve (= `WM_BG_MIN_FREE_MB`
+  492) while jobs run + foreground demotion when a session is short, SC144-8 checkpoints kept across an adoption. Short
+  staging checks only (owner: the long check runs in production); production smoke PASS. **Next: review the production log**
+  (refused compactions, `foreground KV demoted`, crashes, `adoption keeps`, restores after switches, decode t/s while paged)
+  against the 2026-12-20 day (83 refused compactions, 2 crashes, 23 large re-reads in 12.7 h).
 
 - **Profile `rc2-144k`** (new in `llama-ctl`, `trainctl`, `llama-guard.sh`; backups `*.bak-20261220`): context 147,456, KV auto,
   engine `seamless-144k` 5b2668d0 (`beaada0`), `seamless.py` 21c2c2ab (`db9ba25`), upstream patch 0003, config

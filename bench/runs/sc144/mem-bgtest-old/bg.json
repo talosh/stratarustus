@@ -1,0 +1,40 @@
+{
+ "ctx": 147456,
+ "env": {
+  "WM_KV_STORAGE": "auto",
+  "WM_MTP_DEPTH": "3",
+  "WM_GRAPH": "1",
+  "WM_BG_MTP": "1",
+  "WM_BG_MIN_FREE_MB": "492",
+  "WM_MEM_LOG": "1",
+  "WM_Q8_PLANES": "1"
+ },
+ "fault": null,
+ "info": "READY 147456 stop",
+ "parity": {
+  "same_ids": false,
+  "same_as_cold": false,
+  "cold_vs_ref_first_diff": 55,
+  "n": 64,
+  "resume": 3999,
+  "expect_resume": 3999,
+  "ref_ttft_s": 0.311150741064921,
+  "adopt_ttft_s": 0.45315206912346184,
+  "ref_tps": 89.72820251123709,
+  "adopt_tps": 93.38708791254882,
+  "job_ms": 4338.0,
+  "job_tokens": 4000,
+  "jack": "JACK p1 1 0 4000"
+ },
+ "memory": {
+  "before": "JS mode=FULL_SPEED fg=0 pool=- jobs=0 share=0.25 chunk=128 free=1465,1459 slices=0 adopted=0 failed=0",
+  "with_session": "JS mode=FULL_SPEED fg=1507 pool=1:3999 jobs=0 share=0.25 chunk=128 free=1081,1051 slices=8 adopted=0 failed=0",
+  "after_adopt": "JS mode=FULL_SPEED fg=4263 pool=- jobs=0 share=0.25 chunk=128 free=1319,1313 slices=8 adopted=1 failed=0"
+ },
+ "bggen": {
+  "same_ids": false,
+  "n": 64,
+  "first_diff": 25
+ },
+ "stat_end": "JS mode=FULL_SPEED fg=3063 pool=- jobs=0 share=0.25 chunk=128 free=1325,1319 slices=78 adopted=1 failed=0"
+}
