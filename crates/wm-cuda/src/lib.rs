@@ -1231,13 +1231,16 @@ impl AttnDevState {
         })
     }
     /// C2: logical capacity `cap`, host-backed, with a pool of `n_slots` 4-row pages (slots below `KV_FIXED` hold
-    /// positions < ATTN_MAX_CTX permanently).
-    pub fn with_heads_paged(nh: usize, nkv: usize, cap: usize, n_slots: usize) -> Result<Self> {
+    /// positions < ATTN_MAX_CTX permanently). SC144-6: `pool == false` leaves the pool unallocated (`pool_alloc`
+    /// before the first decode step).
+    pub fn with_heads_paged(nh: usize, nkv: usize, cap: usize, n_slots: usize, pool: bool) -> Result<Self> {
         let cap = cap.div_ceil(4) * 4;
         let mut st = Self::with_heads_ctx(nh, nkv, 4)?;
         st.cap = cap;
         st.paged = Some(KvPaged::new(cap, n_slots)?);
-        st.pool_alloc()?;
+        if pool {
+            st.pool_alloc()?;
+        }
         Ok(st)
     }
     /// (page table, host K segment table, host V segment table) for the prep kernels; nulls when resident.

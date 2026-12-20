@@ -35,6 +35,10 @@ pub(crate) struct Mtp {
     /// V9 (`WM_MTP_SPLIT`, default on with two cards): the routed experts split by ff halves like the trunk's: `q6` holds
     /// card 0's half, this card 1's (device, gate, up, down); each drafter pass sends its MoE input rows to card 1
     pub(super) split: Option<(i32, [DeviceBuffer<u8>; 3])>,
+    /// SC144-5 (`WM_MTP_SPLIT1_SHARED=0`: one per state): card 1's V9 scratch, shared by every state. States never run
+    /// drafter passes at the same time (a background slice waits for the foreground's work first), so one is enough:
+    /// ~44 MiB on card 1 per extra session.
+    pub(super) s1: Option<std::sync::Mutex<Split1>>,
     pub(super) ff: usize,
     pub(super) n_exp: usize,
     pub(super) n_used: usize,
@@ -374,6 +378,7 @@ impl Mtp {
             blob,
             q6,
             split,
+            s1: None,
             ff,
             n_exp,
             n_used: reference.n_used(),
@@ -383,6 +388,13 @@ impl Mtp {
             dvocab,
         };
         m.bytes += m.qkv.bytes();
+        if let Some((d1, _)) = &m.split {
+            if split1_shared() {
+                cu::set_device(dev).map_err(e)?;
+                let _m = cu::mem::scope(cu::mem::Tag::MtpState);
+                m.s1 = Some(std::sync::Mutex::new(Split1::new(*d1)?));
+            }
+        }
         if m.ff > 512 || m.n_used > 8 || m.router.rows() != m.n_exp {
             return Err(format!("mtp: unsupported shape ff {} k {} router rows {}", m.ff, m.n_used, m.router.rows()));
         }
@@ -422,8 +434,8 @@ impl MtpState {
             ],
             next_stage: 0,
             s1: match &m.split {
-                Some((d1, _)) => Some(Split1::new(*d1)?),
-                None => None,
+                Some((d1, _)) if m.s1.is_none() => Some(Split1::new(*d1)?),
+                _ => None,
             },
             ev_ready: cu::Event::new().map_err(e)?,
             ev_done: cu::Event::new().map_err(e)?,
@@ -665,12 +677,17 @@ impl<'a> TpEngine<'a> {
         }
         if let Some([g6, u6, d6]) = &m.q6 {
             let fe = m.ff_card();
-            if let (Some((_, q1)), Some(s1)) = (&m.split, ms.s1.as_mut()) {
+            let mut shared = m.s1.as_ref().map(|x| x.lock()).transpose().map_err(|_| "drafter card-1 scratch: lock poisoned")?;
+            let mut s1 = match shared.as_deref_mut() {
+                Some(x) => Some(x),
+                None => ms.s1.as_mut(),
+            };
+            if let (Some((_, q1)), Some(s1)) = (&m.split, s1.as_mut()) {
                 s1.start(q1, &s.x, &s.ids, &s.wts, t, k, false)?;
             }
             cu::moe_gate_up_q6k_pt(g6, u6, &s.ids, &s.x, &mut s.act, fe, D, k, t).map_err(e)?;
             cu::moe_down_q6k_pt(d6, &s.ids, &s.wts, &s.act, &mut s.y, fe, D, k, t).map_err(e)?;
-            if let Some(s1) = ms.s1.as_mut() {
+            if let Some(s1) = s1.as_mut() {
                 s1.finish(&mut s.y, t)?;
             }
         } else {
@@ -1036,4 +1053,10 @@ impl Split1 {
         cu::copy_h2d_async(&mut self.y0, &self.hy, 0, t * D).map_err(e)?;
         cu::axpy(y, &self.y0, 1.0, t * D).map_err(e)
     }
+}
+
+/// SC144-5: one card-1 V9 scratch for every state (default; `WM_MTP_SPLIT1_SHARED=0`: one per state, read once).
+pub(super) fn split1_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WM_MTP_SPLIT1_SHARED").as_deref() != Ok("0"))
 }

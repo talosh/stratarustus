@@ -51,6 +51,9 @@ pub struct TpEngine<'a> {
     pub add_inject: bool,
     /// E078 (opt-in, `WM_MTP=<mtp-rt dir>`): the MTP drafter on card 0.
     mtp: Option<mtp::Mtp>,
+    /// SC144-7: bytes per card that KV promotion and growth leave free (the server sets it while background work is
+    /// queued, so a promoted foreground KV does not take what the background needs; 0: the C8 / C10 margins only)
+    reserve: std::sync::atomic::AtomicUsize,
 }
 
 /// C10: resident KV rows for a state that must hold positions < `upto`: the occupancy plus `WM_KV_GROW` positions
@@ -99,6 +102,13 @@ impl Lap {
 }
 
 /// Q6F-I1: a host copy of a state's recurrent and ring buffers at position `pos` (`TpEngine::checkpoint`).
+/// SC144-6: background sessions allocate their page pool only before they decode (default; `WM_BG_POOL_LAZY=0`:
+/// at creation and after every prompt piece, as before). Read once.
+pub(crate) fn bg_pool_lazy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WM_BG_POOL_LAZY").as_deref() != Ok("0"))
+}
+
 /// SC-1: where a state keeps its attention KV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvStorage {
@@ -214,6 +224,9 @@ pub struct TpState {
     kv_retired: Vec<cu::KvPaged>,
     /// C10: the position at which the paged KV was promoted (0: not promoted); the host copies hold rows below it
     kv_promoted_at: usize,
+    /// SC144-6: a paged state whose page pool is not allocated yet (a background session that has only read its
+    /// prompt): `kv_pool_ready` sets it up before the first decode step
+    pool_deferred: bool,
     /// E078: the drafter's KV cache and scratch (when the engine has one).
     mtp: Option<mtp::MtpState>,
     /// Host time to enqueue the last token (up to the logits download), µs: diagnostic for launch-bound decode.
@@ -509,6 +522,7 @@ impl<'a> TpEngine<'a> {
             cu::qsa_comp_init().map_err(e)?;
         }
         Ok(TpEngine {
+            reserve: std::sync::atomic::AtomicUsize::new(0),
             devs,
             layers,
             out_hc: [o0, o1],
@@ -739,6 +753,22 @@ impl<'a> TpEngine<'a> {
         Ok(false)
     }
 
+    /// SC144-7: bytes per card that promotion and growth of a resident KV leave free from now on.
+    pub fn set_reserve(&self, bytes: usize) {
+        self.reserve.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub(super) fn reserve(&self) -> usize {
+        self.reserve.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// SC144-7: a promoted (resident) KV goes back to paged KV, giving its memory back. Returns whether it did.
+    pub fn demote(&self, st: &mut TpState) -> R<bool> {
+        if st.kv_promoted_at == 0 || Self::kv_paged(st) {
+            return Ok(false);
+        }
+        self.kv_demote(st)?;
+        Ok(true)
+    }
+
     /// SC-1: free device memory per card, bytes.
     pub fn free_mem(&self) -> R<[usize; 2]> {
         let cur = cu::cur_device();
@@ -806,6 +836,8 @@ impl<'a> TpEngine<'a> {
         };
         let resident = std::env::var("WM_KV_RESIDENT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(16384).max(4 * 514);
         let n_slots = cu::KV_FIXED + resident.div_ceil(4);
+        // SC144-6: a session that cannot be promoted yet (background) gets its pool only when it decodes
+        let lazy = paged && !opts.promote && bg_pool_lazy();
         let mut layers = vec![];
         for pair in &self.layers {
             let mut st = vec![];
@@ -815,7 +847,7 @@ impl<'a> TpEngine<'a> {
                 st.push(LayerState {
                     mix: match l.mixer {
                         Mixer::Gdn { .. } | Mixer::GdnPacked { .. } => MixState::Gdn(cu::GdnDevState::with_heads(8, 16).map_err(e)?),
-                        Mixer::Attn { .. } | Mixer::AttnPacked { .. } if paged => MixState::Attn(cu::AttnDevState::with_heads_paged(8, 1, cap, n_slots).map_err(e)?),
+                        Mixer::Attn { .. } | Mixer::AttnPacked { .. } if paged => MixState::Attn(cu::AttnDevState::with_heads_paged(8, 1, cap, n_slots, !lazy).map_err(e)?),
                         Mixer::Attn { .. } | Mixer::AttnPacked { .. } => MixState::Attn(cu::AttnDevState::with_heads_ctx(8, 1, cap).map_err(e)?),
                     },
                     ple: if l.ple.is_some() { Some(cu::PleDevState::new().map_err(e)?) } else { None },
@@ -847,7 +879,7 @@ impl<'a> TpEngine<'a> {
             }
             _ => None,
         };
-        Ok(TpState { layers, img: None, mrope: vec![], ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, mtp, topk: vec![], tok: None, promote: opts.promote, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, img: None, mrope: vec![], ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, pool_deferred: lazy, mtp, topk: vec![], tok: None, promote: opts.promote, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
     }
 
     /// V1: the rotary positions of cells 0 .. tab.len() / 3 (t, h, w), or None for the identity (text). The table is
@@ -1128,8 +1160,9 @@ impl<'a> TpEngine<'a> {
                         if i == last + 1 && cu::guest_release(self.devs[c]) == 0 {
                             break;
                         }
-                        // keep a floor free for the decode state allocated later (window scratch, graphs)
-                        let floor = std::env::var("WM_KV_GROW_FLOOR").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32) << 20;
+                        // keep a floor free for the decode state allocated later (window scratch, graphs); SC144-7:
+                        // plus the background reserve
+                        let floor = (std::env::var("WM_KV_GROW_FLOOR").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32) << 20) + self.reserve();
                         if cu::mem_info().0 < rows * row + floor {
                             continue;
                         }
@@ -1182,6 +1215,28 @@ impl<'a> TpEngine<'a> {
         if std::env::var("WM_MEM_LOG").is_ok() {
             eprintln!("[mem] C10: resident KV demoted to paged at {end} positions (promoted at {p0})");
         }
+        Ok(())
+    }
+
+    /// SC144-6: a deferred page pool is set up (fixed rows and the most recent pages from the host copy) before the
+    /// state decodes. Captured graphs go: they would hold the released pool's addresses.
+    pub(super) fn kv_pool_ready(&self, st: &mut TpState) -> R<()> {
+        if !st.pool_deferred {
+            return Ok(());
+        }
+        if Self::kv_paged(st) {
+            st.graph = None;
+            st.graph_nohead = None;
+            if let Some(w) = st.win.as_mut() {
+                w.drop_graphs();
+            }
+            let end = st.pos;
+            self.kv_pool_setup(st, end)?;
+            if std::env::var("WM_MEM_LOG").is_ok() {
+                eprintln!("[mem] SC144-6: deferred page pool set up at {end} positions");
+            }
+        }
+        st.pool_deferred = false;
         Ok(())
     }
 
@@ -1405,6 +1460,7 @@ impl<'a> TpEngine<'a> {
     fn prepare(&self, st: &mut TpState, token: u32) -> R<()> {
         let pos = st.pos;
         assert!(pos < st.cap, "context limit {} (state capacity)", st.cap);
+        self.kv_pool_ready(st)?;
         self.kv_grow(st, pos + 1)?;
         st.ple.push_token(token);
         st.ple.pos = pos;

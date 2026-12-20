@@ -93,6 +93,11 @@ pub(super) struct Cfg {
     pub sessions: usize,
     /// free device memory (MiB, every card) a new background session needs
     pub min_free_mb: usize,
+    /// SC144-7: while a job is queued, KV promotion and growth of the foreground leave this much free (MiB, every
+    /// card; default `min_free_mb`; 0: off)
+    pub reserve_mb: usize,
+    /// SC144-7: a session refused for memory demotes a promoted foreground KV to paged before giving up
+    pub demote: bool,
     /// a GEN adopts a pool session only when it agrees with it for at least this many tokens more
     pub adopt_min: usize,
     /// keep the old foreground state in the pool after an adoption
@@ -113,6 +118,8 @@ impl Cfg {
             win_rows: num("WM_BG_WIN_ROWS", 8.0).clamp(0.0, 256.0) as usize,
             sessions: num("WM_BG_SESSIONS", 1.0).clamp(0.0, 8.0) as usize,
             min_free_mb: num("WM_BG_MIN_FREE_MB", 1536.0) as usize,
+            reserve_mb: num("WM_BG_RESERVE_MB", num("WM_BG_MIN_FREE_MB", 1536.0)) as usize,
+            demote: std::env::var("WM_BG_DEMOTE").as_deref() != Ok("0"),
             adopt_min: num("WM_BG_ADOPT_MIN", 64.0) as usize,
             keep_old: std::env::var("WM_BG_KEEP_OLD").as_deref() == Ok("1"),
             fault: std::env::var("WM_BG_FAULT").unwrap_or_default(),
@@ -135,11 +142,13 @@ pub(super) struct Bg {
     pub slices: u64,
     pub adopted: u64,
     pub failed: u64,
+    /// SC144-7: the reserve last given to the engine (bytes)
+    pub reserve_set: usize,
 }
 
 impl Bg {
     pub fn new() -> Self {
-        Bg { cfg: Cfg::from_env(), pool: vec![], jobs: VecDeque::new(), next_sess: 1, mode: Mode::FullSpeed, fg_s: 0.0, bg_s: 0.0, slices: 0, adopted: 0, failed: 0 }
+        Bg { cfg: Cfg::from_env(), pool: vec![], jobs: VecDeque::new(), next_sess: 1, mode: Mode::FullSpeed, fg_s: 0.0, bg_s: 0.0, slices: 0, adopted: 0, failed: 0, reserve_set: 0 }
     }
     fn sess_mut(&mut self, id: u64) -> Option<&mut Sess> {
         self.pool.iter_mut().find(|s| s.id == id)
@@ -330,6 +339,17 @@ impl Server<'_> {
         self.out.line(&format!("JACK {id} {sess} {reused} {}", ids.len()));
         eprintln!("[bg] job {id} on session {sess}: {} tokens, {reused} held", ids.len());
         self.bg.jobs.push_back(Job { id, ids, work, sess, t0: Instant::now(), catch_up: reused > 0 });
+        self.bg_reserve_sync();
+    }
+
+    /// SC144-7: the engine keeps `reserve_mb` free from the foreground's KV promotion and growth while a job is queued.
+    fn bg_reserve_sync(&mut self) {
+        let want = if self.bg.jobs.is_empty() { 0 } else { self.bg.cfg.reserve_mb << 20 };
+        if want != self.bg.reserve_set {
+            self.en.set_reserve(want);
+            self.bg.reserve_set = want;
+            eprintln!("[bg] foreground KV reserve {} MiB", want >> 20);
+        }
     }
 
     /// A new pool session, when there is room (sessions and device memory); else the idle least recently used one is
@@ -352,12 +372,25 @@ impl Server<'_> {
         // memory: every card needs the room; idle sessions are released for it, least recently used first (16 GB
         // cards: the sessions of earlier jobs can hold what a new one needs)
         let need = self.bg.cfg.min_free_mb << 20;
+        let mut demoted = false;
         let free = loop {
             let free = self.en.free_mem()?;
             let Some(f) = free.iter().copied().find(|&f| f < need) else {
                 break free;
             };
             let Some(i) = (0..self.bg.pool.len()).filter(|&i| !self.bg.busy(self.bg.pool[i].id)).min_by_key(|&i| self.bg.pool[i].used) else {
+                // SC144-7: a promoted foreground KV gives its memory back (it decodes from paged KV until a later
+                // prompt can promote it again with the reserve left free)
+                if self.bg.cfg.demote && !demoted {
+                    if let Some(st) = self.st.as_mut() {
+                        if self.en.demote(st)? {
+                            demoted = true;
+                            self.en.sync()?;
+                            eprintln!("[bg] foreground KV demoted to paged for a background session ({} MiB free on a card before)", f >> 20);
+                            continue;
+                        }
+                    }
+                }
                 return Err(format!("memory: {} MiB free on a card, a background session needs {} MiB (WM_BG_MIN_FREE_MB)", f >> 20, need >> 20));
             };
             let old = self.bg.pool.remove(i);
@@ -398,6 +431,7 @@ impl Server<'_> {
         if self.bg.jobs.is_empty() && self.bg.mode != Mode::Recovery {
             self.bg.mode = Mode::FullSpeed;
         }
+        self.bg_reserve_sync();
     }
 
     fn bg_fail(&mut self, m: String) {
@@ -407,6 +441,7 @@ impl Server<'_> {
         self.bg.mode = Mode::Recovery;
         self.out.line(&format!("JERR {} {m}", j.id));
         eprintln!("[bg] job {} failed: {m}; its session is dropped, the foreground is untouched", j.id);
+        self.bg_reserve_sync();
     }
 
     /// One slice of the first job (`idle`: the foreground is idle). Returns true when there was work.
