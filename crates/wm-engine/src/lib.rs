@@ -915,6 +915,13 @@ impl<'a> AnyEngine<'a> {
             en.set_reserve(bytes);
         }
     }
+    /// SC144-9: set a state aside, keeping its history (H2). False: it cannot be (nothing changed).
+    pub fn park(&self, st: &mut AnyState) -> R<bool> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.park(s),
+            _ => Ok(false),
+        }
+    }
     /// SC144-7: a promoted (resident) KV goes back to paged KV (H2). Returns whether it did.
     pub fn demote(&self, st: &mut AnyState) -> R<bool> {
         match (self, st) {

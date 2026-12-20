@@ -821,11 +821,11 @@ impl Server<'_> {
         let no_spans = vec![];
         let req_spans = placed.as_ref().map_or(&no_spans, |p| &p.spans);
         // SC-2: a background session that holds more of this prompt than the foreground becomes the foreground
-        // (text only: a background session holds no pictures)
+        // (a job's session holds text only: it is used when the request's pictures all come after it)
         self.bg_take_lines();
         self.bg.fg_s = 0.0;
         self.bg.bg_s = 0.0;
-        let adopted = if placed.is_none() { self.bg_adopt(&q.ids) } else { None };
+        let adopted = self.bg_adopt(&q.ids, req_spans);
         // prefix reuse: continue when the prompt extends what the state holds (V1: pictures compare by key)
         let common = self.resident.iter().zip(&q.ids).take_while(|(a, b)| a == b).count();
         let common = crate::vision::common_cells(common, &self.spans, req_spans);
@@ -871,7 +871,15 @@ impl Server<'_> {
             crate::vision::truncate(&mut self.spans, p);
             eprintln!("[serve] checkpoint restored at {p} (common {common}) in {:.1} ms", t_r.elapsed().as_secs_f64() * 1e3);
         } else if !reuse || self.st.is_none() {
-            self.fresh_state()?;
+            // SC144-9: the conversation this request leaves is parked, not dropped, when it is worth keeping; a new
+            // state that does not fit next to it costs the parked one, never the request
+            self.bg_park(common);
+            if let Err(m) = self.fresh_state() {
+                if !self.bg_unpark() {
+                    return Err(m);
+                }
+                self.fresh_state()?;
+            }
         }
         let start = self.resident.len();
         if start > 0 {
