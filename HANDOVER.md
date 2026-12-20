@@ -8,6 +8,18 @@ The saved continuation through `0b3a2a4` is integrated into `main` in the worksp
 `continuation.bundle` and temporary checkpoint clone preserve that older tip. Use `git log --oneline`
 for current checkpoints and see [STATUS.md](STATUS.md) for their validation.
 
+## 144K staging and the SC144 runs (2026-12-20)
+
+- Staging copy of the production install, outside Git: `/mnt/StorageMedia/agent/stg144/` (production's server and a copied
+  binary, 147,456 on :8097, embeddings :8098, no API key, its own HOME and seamless records). `stgrun2.sh NAME HOURS <soak args>`
+  or `stgrun2.sh NAME 0 --cmd <command>` does a whole run under the GPU lock (start, run, stop, logs into
+  `bench/runs/sc144/NAME/raw/`, `bench/serve/sc144_analyse.py`). It needs production off (`sudo llama-ctl use off`).
+  Never edit a run script while it runs (bash reads it as it goes): copy it.
+- Soak like the owner's agent: `seamless_soak.py --task --think --chunk-chars 2500 --pause 8` (~60 tokens/s growth, thoughts sent
+  back). The default task soak grows ~300 tokens/s, faster than a background read at share 0.25 can follow.
+- Production re-reads: `grep -o -- '-> [a-z]*' serve/logs/engine.log | sort | uniq -c`; `-> fresh` with a large `common` is a re-read
+  a checkpoint or adoption should have saved.
+
 ## Production (q6-rc2 with embeddings, since 2026-12-13)
 
 - Latest update (2026-12-16): production `terminal/serve/` has seamless oversize-history support from `stratarustus` `7a91377`; `/health` reports both `seamless_wait: true` and `seamless_oversize: true`. ChatUS `main` is `5a992c9` / 0.5.62 at `/usr/local/bin/chatus`. Backups: `serve/{server.py,seamless.py,seamless_memory.md}.bak-before-7a91377` and `/usr/local/bin/chatus.bak-before-5a992c9`. `defer_mcp = false` was absent from ChatUS config.
