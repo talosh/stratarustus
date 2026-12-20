@@ -1,0 +1,92 @@
+Subject: serve: a `sampling_thinking` block in the run config, for thinking replies only
+
+The run config's `sampling` block sets defaults for both thinking states. Qwen4's model card has different
+values for each (thinking 1.0 / 0.95 / 20, presence 0; non-thinking 0.7 / 0.8 / 20, presence 1.5), and a client
+that sends no sampling (chatus) gets the card. To change only the thinking replies (owner, 2026-12-20:
+temperature 0.98, presence_penalty 0.1) the config gets `sampling_thinking`, validated like `sampling`
+(sampling_defaults_from_config) and merged over it when the reply thinks: card < sampling < sampling_thinking <
+shared Chat settings < the request's own fields. Without the block nothing changes.
+Test: serve/test_sampling_thinking.py; serve/test_server.py 460/460 with the patch.
+Production: the q6-rc2 install's terminal/ is a git archive of the pin; apply this patch there to deploy it.
+
+diff --git a/terminal/serve/server.py b/terminal/serve/server.py
+index ad00bc815..9496c706d 100644
+--- a/terminal/serve/server.py
++++ b/terminal/serve/server.py
+@@ -4609,6 +4609,7 @@ class Service:
+         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
+         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
+         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
++        self.sampling_thinking = {}   # the run config's `sampling_thinking` block: over `sampling`, thinking replies only (patch 0003)
+         self.model_arch = None                        # the config's family ("qwen4exp", "qwen35moe"): None = no model-card defaults
+         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
+         self.shared_path = None                       # where they are kept between starts (next to the config)
+@@ -6478,7 +6479,7 @@ class Service:
+             self.model_arch, thinking,
+             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
+         )
+-        defaults = {**card, **self.sampling_defaults, **self.shared}
++        defaults = {**card, **self.sampling_defaults, **(self.sampling_thinking if thinking else {}), **self.shared}
+         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
+             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+             sampling = {**defaults, **req_values}
+@@ -10252,6 +10253,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
+                   sampling_defaults=sampling_defaults,
+                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
+     svc.launch_attestation = launch_attestation
++    if a.engine == "strata" and cfg.get("sampling_thinking"):     # patch 0003: defaults for thinking replies only
++        svc.sampling_thinking = sampling_defaults_from_config({"sampling": cfg.get("sampling_thinking")})
++        print("[strata] sampling defaults for thinking replies from the config: "
++              + ", ".join(f"{k}={v}" for k, v in svc.sampling_thinking.items()), flush=True)
+     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
+         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
+     svc.offline = a.offline
+diff --git a/terminal/serve/test_sampling_thinking.py b/terminal/serve/test_sampling_thinking.py
+new file mode 100644
+index 000000000..f1c514748
+--- /dev/null
++++ b/terminal/serve/test_sampling_thinking.py
+@@ -0,0 +1,43 @@
++"""Patch 0003: the run config's `sampling_thinking` block applies to thinking replies only, over `sampling` and the
++model card; the request's own fields and the shared Chat settings still win."""
++import unittest
++
++from serve.server_parts.http_api import model_card_sampling, sampling_defaults_from_config
++
++
++def merged(thinking, cfg, request=None, shared=None, arch="qwen4exp"):
++    """The same merge as Service.generate (server.py: `defaults = {**card, **sampling, **thinking-only, **shared}`)."""
++    card = model_card_sampling(arch, thinking)
++    sampling = sampling_defaults_from_config(cfg)
++    only = sampling_defaults_from_config({"sampling": cfg.get("sampling_thinking") or {}})
++    defaults = {**card, **sampling, **(only if thinking else {}), **(shared or {})}
++    return {**defaults, **{k: v for k, v in (request or {}).items() if v is not None}}
++
++
++class SamplingThinking(unittest.TestCase):
++    cfg = {"sampling_thinking": {"temperature": 0.98, "presence_penalty": 0.1}}
++
++    def test_thinking_gets_the_block(self):
++        s = merged(True, self.cfg)
++        self.assertEqual((s["temperature"], s["presence_penalty"], s["top_p"], s["top_k"]), (0.98, 0.1, 0.95, 20))
++
++    def test_non_thinking_keeps_the_card(self):
++        s = merged(False, self.cfg)
++        self.assertEqual((s["temperature"], s["presence_penalty"], s["top_p"]), (0.7, 1.5, 0.8))
++
++    def test_request_wins(self):
++        self.assertEqual(merged(True, self.cfg, request={"temperature": 0.3})["temperature"], 0.3)
++        self.assertEqual(merged(True, self.cfg, request={"temperature": 0})["temperature"], 0)
++
++    def test_bad_value_refuses(self):
++        with self.assertRaises(SystemExit):
++            sampling_defaults_from_config({"sampling": {"temperature": -1}})
++
++    def test_wired_into_the_service(self):
++        src = open(__file__.replace("test_sampling_thinking.py", "server.py"), encoding="utf-8").read()
++        self.assertIn("**(self.sampling_thinking if thinking else {})", src)
++        self.assertIn('cfg.get("sampling_thinking")', src)
++
++
++if __name__ == "__main__":
++    unittest.main()
