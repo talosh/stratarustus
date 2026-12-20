@@ -168,6 +168,8 @@ def main():
     ap.add_argument("--other-every-s", type=float, default=90.0)
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--task", action="store_true", help="one user message, then tool calls only")
+    ap.add_argument("--think", action="store_true", help="with --task: thinking on, and every scripted reply carries a "
+                    "thought that the client sends back (as chatus does; the server keeps the newest ones)")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -268,7 +270,7 @@ def task_main(a, log, rng, corpus):
                                         f"When everything is read, the report goes to {target}. Don't stop to ask me anything."}]
     url, hdrs = a.url + "/v1/chat/completions", {"X-Strata-Seamless": "1"}
     base = {"tools": tools, "stream": True, "stream_options": {"include_usage": True},
-            "chat_template_kwargs": {"enable_thinking": False}}
+            "chat_template_kwargs": {"enable_thinking": bool(getattr(a, "think", False))}}
     facts, asked, replaced_seen, turn = [], 0, 0, 0
     pos = rng.randrange(len(corpus))
     end = time.monotonic() + a.hours * 3600
@@ -286,10 +288,16 @@ def task_main(a, log, rng, corpus):
             body = f"IMPORTANT: the code for locker {n} is {code}.\n\n{body}"
             facts.append((len(msgs), f"the code for locker {n}", str(code)))
         cid = f"call_{turn:05d}"
-        msgs += [{"role": "assistant", "content": "", "tool_calls": [{"id": cid, "type": "function",
-                  "function": {"name": "read_notes", "arguments": json.dumps({"path": path})}}]},
+        reply = {"role": "assistant", "content": "", "tool_calls": [{"id": cid, "type": "function",
+                 "function": {"name": "read_notes", "arguments": json.dumps({"path": path})}}]}
+        if getattr(a, "think", False):                   # a thought of ~150 tokens, different every turn
+            reply["reasoning_content"] = (f"Step {turn}. I have read {turn - 1} parts so far and noted {len(facts)} locker codes. "
+                                          + corpus[(pos * 7) % max(1, len(corpus) - 700):][:600]
+                                          + f" Next I read {path} and keep going until every part is read.")
+        msgs += [reply,
                  {"role": "tool", "tool_call_id": cid, "content": body}]
-        st, text, usage, ttft, wall, hdr = http(url, {"messages": msgs, "max_tokens": 120, "temperature": 0.7, **base},
+        st, text, usage, ttft, wall, hdr = http(url, {"messages": msgs, "max_tokens": 200 if getattr(a, "think", False) else 120,
+                                                      "temperature": 0.7, **base},
                                                 headers=hdrs, stream=True)
         log.put(kind="main", turn=turn, status=st, prompt_tokens=(usage or {}).get("prompt_tokens"), ttft_s=round(ttft or -1, 2),
                 wall_s=round(wall, 2), think=False, messages=len(msgs), seamless_header=hdr, empty=False,

@@ -1,0 +1,7 @@
+engine served: {'fresh': 44, 'resume': 209, 'adopt': 2, 'restore': 9}
+request after a background prefill: {'resume': 3, 'adopt': 2, 'fresh': 1}
+fresh reads >8K sharing >4K: 0 (0 tokens)
+bg session MiB/card: [(276, 300), (254, 286), (262, 290)] ... 6 sessions
+{}
+seamless events: {'planned': 4, 'DONE': 4, 'urgent at': 1}
+compaction s: median 568 max 823
