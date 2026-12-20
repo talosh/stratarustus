@@ -1037,6 +1037,13 @@ impl<'a> AnyEngine<'a> {
             _ => Ok(None),
         }
     }
+    /// SC144-8: whether `restore` accepts this checkpoint for this state (same buffer layout).
+    pub fn checkpoint_fits(&self, st: &mut AnyState, ck: &TpCheckpoint) -> bool {
+        match (self, st) {
+            (AnyEngine::Tp(_), AnyState::Tp(s)) => TpEngine::checkpoint_fits(s, ck),
+            _ => false,
+        }
+    }
     /// Q6F-I1: rewind to a checkpoint taken from this state.
     pub fn restore(&self, st: &mut AnyState, ck: &TpCheckpoint) -> R<()> {
         match (self, st) {
