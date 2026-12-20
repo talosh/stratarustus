@@ -2,6 +2,9 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
+- **2026-12-21: engine 725f326f (`65d175d`) adds SC144-9 parking** (the conversation an unrelated request leaves is parked as a pool
+  session and adopted when it returns; `WM_PARK=0` off) **and SC144-10** (`run-rc2.sh`, 144k only: compaction START 65536, RETAIN 12288).
+  Both tested in production (owner); look for `foreground conversation parked`, `adopted parked session`, compactions per hour.
 - **2026-12-21 23:43: engine `seamless-mem` 302df9b1 (`d91e210`)** in the q6-rc2 install (backup `bin/strata-wm.bak-before-sc144mem`,
   `VERSION.bak-before-sc144mem`; config unchanged). SC144-5 shared drafter card-1 scratch, SC144-6 background page pool
   only before generating (sessions 72 / 56 MiB per card, were 276 / 300), SC144-7 background reserve (= `WM_BG_MIN_FREE_MB`
