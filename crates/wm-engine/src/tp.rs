@@ -1036,6 +1036,11 @@ impl<'a> TpEngine<'a> {
     /// C10: back from promoted (resident) KV to paged KV: rows written since the promotion go to the host copies kept
     /// in `kv_retired`, the resident buffers are freed, and the decode pools are set up as after a paged prompt.
     fn kv_demote(&self, st: &mut TpState) -> R<()> {
+        self.kv_demote_opt(st, true)
+    }
+
+    /// C10 / SC144-9: `kv_demote`; `pool == false` leaves the page pool unallocated (deferred: a parked state).
+    fn kv_demote_opt(&self, st: &mut TpState, pool: bool) -> R<()> {
         let (p0, end) = (st.kv_promoted_at, st.pos);
         let mut retired = std::mem::take(&mut st.kv_retired).into_iter();
         for pair in st.layers.iter_mut() {
@@ -1063,11 +1068,42 @@ impl<'a> TpEngine<'a> {
         if let Some(w) = st.win.as_mut() {
             w.drop_graphs();
         }
-        self.kv_pool_setup(st, end)?;
+        if pool {
+            self.kv_pool_setup(st, end)?;
+        } else {
+            st.pool_deferred = true;
+        }
         if std::env::var("WM_MEM_LOG").is_ok() {
             eprintln!("[mem] C10: resident KV demoted to paged at {end} positions (promoted at {p0})");
         }
         Ok(())
+    }
+
+    /// SC144-9: set a state aside (a parked conversation): a promoted KV goes back to its host copy, the page pool, the
+    /// verify banks and everything `trim` drops are released; the history (host KV, recurrent, ring, PLE and indexer
+    /// state) stays, so the state can be adopted later and decode on. False (nothing changed) for a resident-only
+    /// state, whose KV has no host copy.
+    pub fn park(&self, st: &mut TpState) -> R<bool> {
+        if st.kv_promoted_at > 0 && !Self::kv_paged(st) {
+            self.kv_demote_opt(st, false)?;
+        }
+        if !Self::kv_paged(st) {
+            return Ok(false);
+        }
+        self.trim(st);
+        for pair in st.layers.iter_mut() {
+            for (c, ls) in pair.iter_mut().enumerate() {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                match &mut ls.mix {
+                    MixState::Attn(a) if a.paged.is_some() => a.pool_release().map_err(e)?,
+                    MixState::Gdn(g) => g.bank.clear(),
+                    _ => {}
+                }
+            }
+        }
+        st.pool_deferred = true;
+        self.sync()?;
+        Ok(true)
     }
 
     /// SC144-6: a deferred page pool is set up (fixed rows and the most recent pages from the host copy) before the

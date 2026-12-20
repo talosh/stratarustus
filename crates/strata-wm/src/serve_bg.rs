@@ -56,6 +56,11 @@ pub(super) struct Sess {
     pub held: Vec<u32>,
     pub id: u64,
     pub used: Instant,
+    /// SC144-9: a foreground conversation set aside for an unrelated request (adopted when it comes back); it does not
+    /// count against `sessions`, never hosts a job, and goes first when memory is short
+    pub parked: bool,
+    /// SC144-9: the parked conversation's own checkpoints (valid for `st`)
+    pub ckpts: Vec<wm_engine::TpCheckpoint>,
 }
 
 pub(super) enum Work {
@@ -98,6 +103,10 @@ pub(super) struct Cfg {
     pub reserve_mb: usize,
     /// SC144-7: a session refused for memory demotes a promoted foreground KV to paged before giving up
     pub demote: bool,
+    /// SC144-9: park the foreground conversation instead of dropping it when an unrelated request needs a fresh state
+    pub park: bool,
+    /// SC144-9: ... when it holds at least this many tokens
+    pub park_min: usize,
     /// a GEN adopts a pool session only when it agrees with it for at least this many tokens more
     pub adopt_min: usize,
     /// keep the old foreground state in the pool after an adoption
@@ -120,6 +129,8 @@ impl Cfg {
             min_free_mb: num("WM_BG_MIN_FREE_MB", 1536.0) as usize,
             reserve_mb: num("WM_BG_RESERVE_MB", num("WM_BG_MIN_FREE_MB", 1536.0)) as usize,
             demote: std::env::var("WM_BG_DEMOTE").as_deref() != Ok("0"),
+            park: std::env::var("WM_PARK").as_deref() != Ok("0"),
+            park_min: num("WM_PARK_MIN", 8192.0) as usize,
             adopt_min: num("WM_BG_ADOPT_MIN", 64.0) as usize,
             keep_old: std::env::var("WM_BG_KEEP_OLD").as_deref() == Ok("1"),
             fault: std::env::var("WM_BG_FAULT").unwrap_or_default(),
@@ -319,7 +330,7 @@ impl Server<'_> {
             .bg
             .pool
             .iter()
-            .filter(|s| !self.bg.busy(s.id) && s.held.len() < ids.len() && common(&s.held, &ids) == s.held.len())
+            .filter(|s| !s.parked && !self.bg.busy(s.id) && s.held.len() < ids.len() && common(&s.held, &ids) == s.held.len())
             .max_by_key(|s| s.held.len())
             .map(|s| s.id);
         let sess = match best {
@@ -342,6 +353,50 @@ impl Server<'_> {
         self.bg_reserve_sync();
     }
 
+    /// SC144-9: instead of dropping the foreground conversation for a request that shares little of it (`common`
+    /// tokens), set it aside as a parked pool session (one at most) with its checkpoints. True: it was parked and
+    /// `self.st` is empty; false: nothing changed (too short, parking off, or the state cannot be parked).
+    pub(super) fn bg_park(&mut self, common: usize) -> bool {
+        let n = self.resident.len();
+        if !self.bg.cfg.park || n < self.bg.cfg.park_min || common * 2 >= n {
+            return false;
+        }
+        let Some(mut st) = self.st.take() else { return false };
+        let t = Instant::now();
+        match self.en.park(&mut st) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.st = Some(st);
+                return false;
+            }
+            Err(m) => {
+                // the state is in an unknown condition: dropped, as without parking
+                eprintln!("[bg] parking failed ({m}); the conversation is dropped");
+                return false;
+            }
+        }
+        if let Some(i) = self.bg.pool.iter().position(|s| s.parked) {
+            let old = self.bg.pool.remove(i);
+            eprintln!("[bg] parked session {} released ({} tokens): a newer conversation is parked", old.id, old.held.len());
+        }
+        let id = self.bg.next_sess;
+        self.bg.next_sess += 1;
+        let (held, ckpts) = (std::mem::take(&mut self.resident), std::mem::take(&mut self.ckpts));
+        eprintln!("[bg] foreground conversation parked as session {id}: {} tokens, {} checkpoints, in {:.0} ms", held.len(), ckpts.len(), t.elapsed().as_secs_f64() * 1e3);
+        self.bg.pool.push(Sess { st, held, id, used: Instant::now(), parked: true, ckpts });
+        true
+    }
+
+    /// SC144-9: drop the parked conversation (its memory is needed now).
+    pub(super) fn bg_unpark(&mut self) -> bool {
+        let Some(i) = self.bg.pool.iter().position(|s| s.parked) else { return false };
+        let old = self.bg.pool.remove(i);
+        eprintln!("[bg] parked session {} released for memory ({} tokens)", old.id, old.held.len());
+        drop(old);
+        let _ = self.en.sync();
+        true
+    }
+
     /// SC144-7: the engine keeps `reserve_mb` free from the foreground's KV promotion and growth while a job is queued.
     fn bg_reserve_sync(&mut self) {
         let want = if self.bg.jobs.is_empty() { 0 } else { self.bg.cfg.reserve_mb << 20 };
@@ -361,8 +416,8 @@ impl Server<'_> {
         if self.bg.cfg.sessions == 0 {
             return Err("background sessions are off (WM_BG_SESSIONS=0)".into());
         }
-        if self.bg.pool.len() >= self.bg.cfg.sessions {
-            let Some(i) = (0..self.bg.pool.len()).filter(|&i| !self.bg.busy(self.bg.pool[i].id)).min_by_key(|&i| self.bg.pool[i].used) else {
+        if self.bg.pool.iter().filter(|s| !s.parked).count() >= self.bg.cfg.sessions {
+            let Some(i) = (0..self.bg.pool.len()).filter(|&i| !self.bg.pool[i].parked && !self.bg.busy(self.bg.pool[i].id)).min_by_key(|&i| self.bg.pool[i].used) else {
                 return Err("every background session is busy".into());
             };
             let old = self.bg.pool.remove(i);
@@ -378,7 +433,8 @@ impl Server<'_> {
             let Some(f) = free.iter().copied().find(|&f| f < need) else {
                 break free;
             };
-            let Some(i) = (0..self.bg.pool.len()).filter(|&i| !self.bg.busy(self.bg.pool[i].id)).min_by_key(|&i| self.bg.pool[i].used) else {
+            // SC144-9: a parked conversation goes first (it saves a re-read only if it comes back)
+            let Some(i) = (0..self.bg.pool.len()).filter(|&i| !self.bg.busy(self.bg.pool[i].id)).min_by_key(|&i| (!self.bg.pool[i].parked, self.bg.pool[i].used)) else {
                 // SC144-7: a promoted foreground KV gives its memory back (it decodes from paged KV until a later
                 // prompt can promote it again with the reserve left free)
                 if self.bg.cfg.demote && !demoted {
@@ -408,7 +464,7 @@ impl Server<'_> {
             "[bg] session {id} created: {} MiB of device memory per card",
             free.iter().zip(&after).map(|(a, b)| (a.saturating_sub(*b) >> 20).to_string()).collect::<Vec<_>>().join(" / ")
         );
-        self.bg.pool.push(Sess { st, held: vec![], id, used: Instant::now() });
+        self.bg.pool.push(Sess { st, held: vec![], id, used: Instant::now(), parked: false, ckpts: vec![] });
         Ok(id)
     }
 
@@ -592,8 +648,15 @@ impl Server<'_> {
         } else {
             self.ckpts.iter().map(|c| c.pos).filter(|&p| p <= fg_common && p + 1 < prompt.len()).max().unwrap_or(0)
         };
+        // SC144-9: a parked conversation that the prompt leaves inside: adopted when one of its own checkpoints lies in
+        // the common part (the request then restores it, as it would have without the unrelated request in between)
+        let parked = self.bg.pool.iter().filter(|s| s.parked).find_map(|s| {
+            let c = common(&s.held, prompt);
+            let p = s.ckpts.iter().map(|k| k.pos).filter(|&p| p <= c && p + 1 < prompt.len()).max()?;
+            (c < s.held.len() && p >= fg + self.bg.cfg.adopt_min).then_some((s.id, p))
+        });
         let cand: Vec<(u64, &[u32])> = self.bg.pool.iter().map(|s| (s.id, s.held.as_slice())).collect();
-        let (sid, held) = pick_adopt(prompt, &cand, fg, self.bg.cfg.adopt_min)?;
+        let (sid, held) = pick_adopt(prompt, &cand, fg, self.bg.cfg.adopt_min).or(parked)?;
         if self.bg.cfg.fault == "adopt" {
             eprintln!("[bg] fault injection: adopt refused; the foreground goes on as before");
             return None;
@@ -608,6 +671,7 @@ impl Server<'_> {
         }
         let i = self.bg.pool.iter().position(|s| s.id == sid)?;
         let s = self.bg.pool.remove(i);
+        let (was_parked, own_ckpts) = (s.parked, s.ckpts);
         let old_st = std::mem::replace(&mut self.st, Some(s.st));
         let old_held = std::mem::replace(&mut self.resident, s.held);
         // SC144-8: a checkpoint at a position both states hold is a state of that prefix, valid for the adopted state
@@ -626,11 +690,22 @@ impl Server<'_> {
             eprintln!("[bg] adoption keeps {} of {before} checkpoints (at or below {keep_to})", kept.len());
         }
         self.ckpts = kept;
+        // SC144-9: a parked conversation's own checkpoints come back with it
+        if !own_ckpts.is_empty() {
+            let n = own_ckpts.len();
+            for c in own_ckpts {
+                if !self.ckpts.iter().any(|k| k.pos == c.pos) {
+                    self.ckpts.push(c);
+                }
+            }
+            self.ckpts.sort_by_key(|c| c.pos);
+            eprintln!("[bg] the parked conversation comes back with {n} checkpoints of its own");
+        }
         if self.bg.cfg.keep_old {
             if let Some(st) = old_st {
                 let id = self.bg.next_sess;
                 self.bg.next_sess += 1;
-                self.bg.pool.push(Sess { st, held: old_held, id, used: Instant::now() });
+                self.bg.pool.push(Sess { st, held: old_held, id, used: Instant::now(), parked: false, ckpts: vec![] });
             }
         } else {
             drop(old_st); // released: its memory goes back before the new foreground reads the rest of the prompt
@@ -647,7 +722,8 @@ impl Server<'_> {
         };
         self.bg.adopted += 1;
         eprintln!(
-            "[bg] adopted session {sid}: {held} of {} prompt tokens held (foreground could reuse {fg}); KV promoted {promoted} in {:.0} ms",
+            "[bg] adopted {}session {sid}: {held} of {} prompt tokens held (foreground could reuse {fg}); KV promoted {promoted} in {:.0} ms",
+            if was_parked { "parked " } else { "" },
             prompt.len(),
             t.elapsed().as_secs_f64() * 1e3
         );

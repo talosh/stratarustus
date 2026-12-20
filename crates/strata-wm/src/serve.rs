@@ -740,7 +740,15 @@ impl Server<'_> {
             self.resident.truncate(p);
             eprintln!("[serve] checkpoint restored at {p} (common {common}) in {:.1} ms", t_r.elapsed().as_secs_f64() * 1e3);
         } else if !reuse || self.st.is_none() {
-            self.fresh_state()?;
+            // SC144-9: the conversation this request leaves is parked, not dropped, when it is worth keeping; a new
+            // state that does not fit next to it costs the parked one, never the request
+            self.bg_park(common);
+            if let Err(m) = self.fresh_state() {
+                if !self.bg_unpark() {
+                    return Err(m);
+                }
+                self.fresh_state()?;
+            }
         }
         let start = self.resident.len();
         if start > 0 {
