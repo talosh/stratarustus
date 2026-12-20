@@ -1,0 +1,4 @@
+run anchor-off 2026-12-20T05:40:25Z
+engine 5b2668d0a9ccfd97 seamless.py 21c2c2aba9d0b905
+WM_CKPT_ANCHOR=0
+soak: --hours 0 --cmd upstream/.venv/bin/python -I bench/serve/anchor_test.py --url http://127.0.0.1:8097 --log /mnt/StorageMedia/agent/stg144/serve/logs/engine.log --out /mnt/StorageMedia/dev/stratarustus-seamless/bench/runs/sc144/anchor-off
