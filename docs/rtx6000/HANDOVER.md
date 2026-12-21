@@ -53,6 +53,7 @@ Bitwise unless the row says otherwise: output ids do not depend on them. "Force"
 | `WM_PREFILL_CHUNK=N` | 4096 on sm_70+ with room, else 2048 | | T049: rows per prompt chunk, up to 8192 (sm_61: 2048) |
 | `WM_BG_SPEC=0` | on, sm_70+ | `=1` | T050: background generation drafts and verifies like the foreground's |
 | `WM_NVLINK=0` | on where peer access has native atomics | - | T048: exchanges go straight into the other card's memory over NVLink |
+| `WM_TIGHT=1` / `0` | auto: on for Pascal and for cards of 20 GiB or less, **off on the 24 GB RTX 6000** | `=1` | T068 (SC144-11 from the P5000 line): background jobs may demote the foreground's KV mid-reply (`WM_BG_FG_DEMOTE`), reserve = `WM_BG_MIN_FREE_MB` + 64 MiB kept `WM_BG_RESERVE_HOLD_S` (120) s after a generation job, `WM_PARK_SLOTS` 2 and the conversation a parked one replaces is parked in turn. Each part has its own override |
 
 Kernel scratch is per card and per stream slot (`set_side`). A new grow-on-demand buffer used by a kernel that can run on
 the side stream needs both slots.

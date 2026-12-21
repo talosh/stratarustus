@@ -162,6 +162,22 @@ pub struct TpCheckpoint {
     /// T028b: one pinned block per card instead (the buffers back to back, in `ck_bufs` order)
     pin: Option<[cu::PinnedHost<f32>; 2]>,
 }
+impl TpCheckpoint {
+    /// SC144-11: a copy, for when a parked conversation and the adopted one both hold its prefix (the caller has
+    /// synchronised the cards). None when the pinned block cannot be allocated: that checkpoint is then not copied.
+    pub fn try_clone(&self) -> Option<TpCheckpoint> {
+        let pin = match &self.pin {
+            None => None,
+            Some([a, b]) => {
+                let (mut na, mut nb) = (cu::PinnedHost::<f32>::new(a.as_slice().len()).ok()?, cu::PinnedHost::<f32>::new(b.as_slice().len()).ok()?);
+                na.as_mut_slice().copy_from_slice(a.as_slice());
+                nb.as_mut_slice().copy_from_slice(b.as_slice());
+                Some([na, nb])
+            }
+        };
+        Some(TpCheckpoint { pos: self.pos, bufs: self.bufs.clone(), pin })
+    }
+}
 /// T028b: blocks of dropped checkpoints, for the next ones (a server keeps a few checkpoints and replaces them as it goes).
 struct CkPin([cu::PinnedHost<f32>; 2]);
 // SAFETY: pinned host memory belongs to the process, not to a thread; a pooled block has one owner and no pending copies
