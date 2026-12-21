@@ -1,0 +1,71 @@
+{
+ "ctx": 147456,
+ "env": {
+  "WM_GRAPH": "1",
+  "WM_Q8_PLANES": "1"
+ },
+ "fault": null,
+ "info": "READY 147456 stop",
+ "parity": {
+  "same_ids": false,
+  "same_as_cold": false,
+  "cold_vs_ref_first_diff": 13,
+  "n": 64,
+  "resume": 3999,
+  "expect_resume": 3999,
+  "ref_ttft_s": 0.16323443600413157,
+  "adopt_ttft_s": 0.2198214289965108,
+  "ref_tps": 206.72511109232056,
+  "adopt_tps": 176.32356598943218,
+  "job_ms": 1787.0,
+  "job_tokens": 4000,
+  "jack": "JACK p1 1 0 4000"
+ },
+ "memory": {
+  "before": "JS mode=FULL_SPEED fg=0 pool=- jobs=0 share=0.25 chunk=128 free=7949,7943 slices=0 adopted=0 failed=0",
+  "with_session": "JS mode=FULL_SPEED fg=1507 pool=1:3999 jobs=0 share=0.25 chunk=128 free=6349,6359 slices=8 adopted=0 failed=0",
+  "after_adopt": "JS mode=FULL_SPEED fg=4263 pool=- jobs=0 share=0.25 chunk=128 free=7859,7851 slices=8 adopted=1 failed=0"
+ },
+ "bggen": {
+  "same_ids": false,
+  "n": 64,
+  "first_diff": 25
+ },
+ "isolate": {
+  "error": null,
+  "same_ids": true,
+  "n": 400,
+  "alone_tps": 267.873317937734,
+  "with_bg_tps": 200.482389974043,
+  "ratio": 0.7484223942775976,
+  "alone_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 16.6,
+   "p99_ms": 16.9,
+   "max_ms": 17.6
+  },
+  "with_bg_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 27.9,
+   "p99_ms": 32.2,
+   "max_ms": 50.4
+  },
+  "bg_rows_during_fg": 248,
+  "bg_done": "JDONE i1 0 23999 14115 length",
+  "stat": "JS mode=FULL_SPEED fg=4399 pool=3:23999 jobs=0 share=0.25 chunk=128 free=6245,6253 slices=156 adopted=1 failed=0"
+ },
+ "catchup": {
+  "first": "JACK c1 4 0 4000",
+  "second": "JACK c2 4 3999 4300",
+  "reused": 3999,
+  "resume": 4299,
+  "expect_resume": 4299,
+  "second_ms": 190.0
+ },
+ "stop": {
+  "done": "JDONE s1 0 4608 2080 cancel",
+  "fg_after_ok": true,
+  "stat": "JS mode=FULL_SPEED fg=1615 pool=5:4608 jobs=0 share=0.25 chunk=128 free=6329,6339 slices=174 adopted=2 failed=0"
+ },
+ "stat_end": "JS mode=FULL_SPEED fg=1615 pool=5:4608 jobs=0 share=0.25 chunk=128 free=6329,6339 slices=174 adopted=2 failed=0"
+}

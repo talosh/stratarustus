@@ -1,0 +1,86 @@
+01:25:42 one task, tool calls only, for 0.33 h -> bench/runs/sc145-soak/task-think-pic
+01:28:00 turn 27: compacted (replaced 32), prompt 11408: the task OK
+01:28:00 turn 27: compacted (replaced 32), prompt 11408: locker 1 OK
+01:29:25 turn 42: compacted (replaced 60), prompt 12502: the task OK
+01:29:25 turn 42: compacted (replaced 60), prompt 12502: locker 2 OK
+01:30:35 turn 55: compacted (replaced 90), prompt 10811: the task OK
+01:30:35 turn 55: compacted (replaced 90), prompt 10811: locker 3 OK
+01:32:05 turn 71: compacted (replaced 120), prompt 12398: the task OK
+01:32:06 turn 71: compacted (replaced 120), prompt 12398: locker 4 OK
+01:33:18 turn 84: compacted (replaced 148), prompt 12650: the task OK
+01:33:18 turn 84: compacted (replaced 148), prompt 12650: locker 5 OK
+01:34:52 turn 101: compacted (replaced 174), prompt 12164: the task OK
+01:34:52 turn 101: compacted (replaced 174), prompt 12164: locker 6 OK
+01:36:20 turn 116: compacted (replaced 208), prompt 11357: the task OK
+01:36:20 turn 116: compacted (replaced 208), prompt 11357: locker 7 OK
+01:37:51 turn 132: compacted (replaced 242), prompt 12859: the task OK
+01:37:51 turn 132: compacted (replaced 242), prompt 12859: locker 8 OK
+01:39:04 turn 144: compacted (replaced 268), prompt 11526: the task OK
+01:39:05 turn 144: compacted (replaced 268), prompt 11526: locker 9 OK
+01:40:27 turn 159: compacted (replaced 298), prompt 11920: the task OK
+01:40:27 turn 159: compacted (replaced 298), prompt 11920: locker 10 OK
+01:41:42 turn 172: compacted (replaced 324), prompt 12454: the task OK
+01:41:42 turn 172: compacted (replaced 324), prompt 12454: locker 11 OK
+01:43:00 turn 185: compacted (replaced 350), prompt 12587: the task OK
+01:43:00 turn 185: compacted (replaced 350), prompt 12587: locker 12 OK
+01:44:22 turn 199: compacted (replaced 376), prompt 11964: the task OK
+01:44:22 turn 199: compacted (replaced 376), prompt 11964: locker 13 OK
+{
+ "main_turns": 212,
+ "main_ok": 212,
+ "main_failed": [],
+ "empty_replies": 0,
+ "ttft_p50_s": null,
+ "ttft_p95_s": null,
+ "ttft_p99_s": null,
+ "ttft_max_s": null,
+ "max_prompt_tokens": 24351,
+ "task_recall": "13/13",
+ "recall": "13/13",
+ "recall_by_age": {
+  "3-5": [
+   2,
+   2
+  ],
+  "6+": [
+   11,
+   11
+  ]
+ },
+ "other": "12/12",
+ "other_failed": [],
+ "embed_failures": 0,
+ "engine_pids": [
+  1514080
+ ],
+ "seamless_end": {
+  "records": 13,
+  "compactions": 13,
+  "failed": 0,
+  "rewritten": 623,
+  "job": {
+   "n": 14,
+   "state": "COMPACTING",
+   "s": 1.2,
+   "view_tokens": 20539,
+   "memory_tokens_so_far": 0
+  },
+  "error": null
+ },
+ "gpu_mib_first10min": [
+  16674,
+  17926
+ ],
+ "gpu_mib_last10min": [
+  16853,
+  18100
+ ],
+ "engine_rss_mb_first_last": [
+  40660,
+  48032
+ ],
+ "server_rss_mb_first_last": [
+  214,
+  218
+ ]
+}

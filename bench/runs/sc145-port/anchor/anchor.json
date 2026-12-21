@@ -1,0 +1,56 @@
+{
+ "rows": [
+  {
+   "req": "A1",
+   "ttft_s": 3.7113243310013786,
+   "wall_s": 4.049443916999735,
+   "engine": "fresh",
+   "gen": "[serve] GEN prompt 12831 max_new 48 greedy resident 0 common 0 -> fresh"
+  },
+  {
+   "req": "B1",
+   "ttft_s": 0.07786931800364982,
+   "wall_s": 0.30236842799786245,
+   "engine": "restore 12812",
+   "gen": "[serve] GEN prompt 12828 max_new 48 greedy resident 12878 common 12814 -> restore 12812"
+  },
+  {
+   "req": "A2",
+   "ttft_s": 0.2259638950054068,
+   "wall_s": 0.4571888350037625,
+   "engine": "restore 12812",
+   "gen": "[serve] GEN prompt 12897 max_new 48 greedy resident 12875 common 12814 -> restore 12812"
+  },
+  {
+   "req": "B2",
+   "ttft_s": 0.1754553369974019,
+   "wall_s": 0.4412465700006578,
+   "engine": "restore 12812",
+   "gen": "[serve] GEN prompt 12895 max_new 48 greedy resident 12944 common 12814 -> restore 12812"
+  },
+  {
+   "req": "A3",
+   "ttft_s": 0.33708709399797954,
+   "wall_s": 0.5488132129976293,
+   "engine": "restore 12812",
+   "gen": "[serve] GEN prompt 12960 max_new 48 greedy resident 12942 common 12814 -> restore 12812"
+  },
+  {
+   "req": "B3",
+   "ttft_s": 0.28727373800211353,
+   "wall_s": 0.466148637002334,
+   "engine": "restore 12812",
+   "gen": "[serve] GEN prompt 12959 max_new 48 greedy resident 13007 common 12814 -> restore 12812"
+  },
+  {
+   "req": "B3-cold",
+   "ttft_s": 3.657522418005101,
+   "wall_s": 3.8340804309991654,
+   "engine": "fresh",
+   "gen": "[serve] GEN prompt 12959 max_new 48 greedy resident 35 common 16 -> fresh"
+  }
+ ],
+ "b3_after_anchor_equals_cold": true,
+ "b3": "**Adverse selection risk** — your maker order gets filled precisely when the market is moving against you, meaning an informed taker is picking you off.",
+ "b3_cold": "**Adverse selection risk** — your maker order gets filled precisely when the market is moving against you, meaning an informed taker is picking you off."
+}

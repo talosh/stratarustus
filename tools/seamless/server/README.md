@@ -5,6 +5,8 @@ Files for `terminal/serve/` of the Strata server that production runs (not part 
 - `seamless.py`, `seamless_memory.md`: copy next to `server.py`.
 - `server-seamless.patch`: `cd terminal && patch -p1 < .../server-seamless.patch` (re-apply after a server update,
   like the `/v1/feed` patch).
+- `server-seamless-pictures.patch`: on top of it, `cd terminal && patch -p2 < .../server-seamless-pictures.patch`
+  (lets a read-ahead carry pictures; without it a conversation with a picture is re-read on every request).
 - The engine must have background sessions (`seamless-rtx` or `seamless`).
 
 Opt-in per request: header `X-Strata-Seamless: 1` (chatus on the ikuri branch sends it when `/health` reports
@@ -19,4 +21,4 @@ does not fit, a request waits for its conversation's running job, up to `_WAIT_S
 cancelled, and one silent for `_ORPHAN_S` (300) yields the slot. A history too long for one summary prompt is summarised
 in passes, each folded into the memory of the ones before it (`/health`: `"seamless_oversize": true`); `_WAIT_S` and `_MAX_S` are per pass.
 
-Tests without an engine: `python3 test_keep_thoughts.py`, `python3 test_jobs.py`. Live test: `bench/serve/seamless_live.py`.
+Tests without an engine: `python3 test_keep_thoughts.py`, `python3 test_jobs.py`, `python3 test_pictures.py`. Live test: `bench/serve/seamless_live.py`.

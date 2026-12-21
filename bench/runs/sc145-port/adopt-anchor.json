@@ -1,0 +1,74 @@
+{
+ "kept": {
+  "anchor": 2504,
+  "job": "JDONE a1 0 3908 1790 length",
+  "a_resume": 0,
+  "adopt_resume": 3908,
+  "b_resume": 2504,
+  "b_ids": [
+   320,
+   220,
+   16,
+   21,
+   710,
+   26355,
+   14208,
+   11,
+   220,
+   16,
+   17,
+   23,
+   1901,
+   4941,
+   11,
+   220
+  ],
+  "lines": [
+   "[serve] GEN prompt 5015 max_new 16 greedy resident 0 common 0 -> fresh",
+   "[bg] adoption keeps 1 of 3 checkpoints (at or below 2506)",
+   "[bg] adopted session 1: 3908 of 3912 prompt tokens held (foreground could reuse 2504); KV promoted false in 0 ms",
+   "[serve] GEN prompt 3912 max_new 16 greedy resident 3908 common 3908 -> adopt",
+   "[serve] GEN prompt 3509 max_new 16 greedy resident 3927 common 2506 -> restore 2504"
+  ]
+ },
+ "control": {
+  "anchor": 2504,
+  "job": "JDONE a1 0 3908 1789 length",
+  "a_resume": 0,
+  "adopt_resume": 3908,
+  "b_resume": 0,
+  "b_ids": [
+   320,
+   220,
+   16,
+   21,
+   710,
+   26355,
+   14208,
+   11,
+   220,
+   16,
+   17,
+   23,
+   1901,
+   4941,
+   11,
+   220
+  ],
+  "lines": [
+   "[serve] GEN prompt 5015 max_new 16 greedy resident 0 common 0 -> fresh",
+   "[bg] adoption keeps 0 of 3 checkpoints (at or below 0)",
+   "[bg] adopted session 1: 3908 of 3912 prompt tokens held (foreground could reuse 2504); KV promoted false in 0 ms",
+   "[serve] GEN prompt 3912 max_new 16 greedy resident 3908 common 3908 -> adopt",
+   "[serve] GEN prompt 3509 max_new 16 greedy resident 3927 common 2506 -> fresh"
+  ]
+ },
+ "verdict": {
+  "anchor": 2504,
+  "b_resume_kept": 2504,
+  "b_resume_control": 0,
+  "restored_with_keep": true,
+  "fresh_in_control": true,
+  "same_ids": true
+ }
+}

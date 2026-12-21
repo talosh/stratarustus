@@ -1,0 +1,200 @@
+{
+ "summary": {
+  "turns": 8,
+  "request_tokens_read_after_turn_1": 120857,
+  "read_ahead_tokens_read": 132944,
+  "ttft_after_turn_1_mean_s": 5.671
+ },
+ "rows": [
+  {
+   "turn": 1,
+   "ttft_s": 4.167,
+   "prompt_tokens": 13615,
+   "gen": [
+    {
+     "prompt": 13615,
+     "max_new": 40,
+     "how": "fresh",
+     "reused": 0,
+     "read": 13615
+    },
+    {
+     "prompt": 13424,
+     "max_new": 0,
+     "how": "fresh",
+     "reused": 0,
+     "read": 13424
+    }
+   ],
+   "read_ahead": [
+    "[seamless] 01:15:35 read ahead: 13424 tokens, 13423 read, 3.65 s"
+   ]
+  },
+  {
+   "turn": 2,
+   "ttft_s": 4.181,
+   "prompt_tokens": 14517,
+   "gen": [
+    {
+     "prompt": 14517,
+     "max_new": 40,
+     "how": "fresh",
+     "reused": 0,
+     "read": 14517
+    },
+    {
+     "prompt": 14326,
+     "max_new": 0,
+     "how": "fresh",
+     "reused": 0,
+     "read": 14326
+    }
+   ],
+   "read_ahead": []
+  },
+  {
+   "turn": 3,
+   "ttft_s": 4.568,
+   "prompt_tokens": 15427,
+   "gen": [
+    {
+     "prompt": 15427,
+     "max_new": 40,
+     "how": "fresh",
+     "reused": 0,
+     "read": 15427
+    },
+    {
+     "prompt": 15236,
+     "max_new": 0,
+     "how": "fresh",
+     "reused": 0,
+     "read": 15236
+    }
+   ],
+   "read_ahead": [
+    "[seamless] 01:15:44 read ahead: 14326 tokens, 14325 read, 4.01 s"
+   ]
+  },
+  {
+   "turn": 4,
+   "ttft_s": 5.139,
+   "prompt_tokens": 16332,
+   "gen": [
+    {
+     "prompt": 16332,
+     "max_new": 40,
+     "how": "fresh",
+     "reused": 0,
+     "read": 16332
+    },
+    {
+     "prompt": 16141,
+     "max_new": 0,
+     "how": "fresh",
+     "reused": 0,
+     "read": 16141
+    }
+   ],
+   "read_ahead": [
+    "[seamless] 01:15:53 read ahead: 15236 tokens, 15235 read, 4.38 s"
+   ]
+  },
+  {
+   "turn": 5,
+   "ttft_s": 5.718,
+   "prompt_tokens": 17250,
+   "gen": [
+    {
+     "prompt": 17250,
+     "max_new": 40,
+     "how": "fresh",
+     "reused": 0,
+     "read": 17250
+    },
+    {
+     "prompt": 17059,
+     "max_new": 0,
+     "how": "fresh",
+     "reused": 0,
+     "read": 17059
+    }
+   ],
+   "read_ahead": [
+    "[seamless] 01:16:02 read ahead: 16141 tokens, 16140 read, 4.60 s"
+   ]
+  },
+  {
+   "turn": 6,
+   "ttft_s": 6.168,
+   "prompt_tokens": 18181,
+   "gen": [
+    {
+     "prompt": 18181,
+     "max_new": 40,
+     "how": "fresh",
+     "reused": 0,
+     "read": 18181
+    },
+    {
+     "prompt": 17990,
+     "max_new": 0,
+     "how": "fresh",
+     "reused": 0,
+     "read": 17990
+    }
+   ],
+   "read_ahead": [
+    "[seamless] 01:16:12 read ahead: 17059 tokens, 17058 read, 4.87 s"
+   ]
+  },
+  {
+   "turn": 7,
+   "ttft_s": 6.696,
+   "prompt_tokens": 19109,
+   "gen": [
+    {
+     "prompt": 19109,
+     "max_new": 40,
+     "how": "fresh",
+     "reused": 0,
+     "read": 19109
+    },
+    {
+     "prompt": 18918,
+     "max_new": 0,
+     "how": "fresh",
+     "reused": 0,
+     "read": 18918
+    }
+   ],
+   "read_ahead": [
+    "[seamless] 01:16:23 read ahead: 17990 tokens, 17989 read, 5.16 s"
+   ]
+  },
+  {
+   "turn": 8,
+   "ttft_s": 7.224,
+   "prompt_tokens": 20041,
+   "gen": [
+    {
+     "prompt": 20041,
+     "max_new": 40,
+     "how": "fresh",
+     "reused": 0,
+     "read": 20041
+    },
+    {
+     "prompt": 19850,
+     "max_new": 0,
+     "how": "fresh",
+     "reused": 0,
+     "read": 19850
+    }
+   ],
+   "read_ahead": [
+    "[seamless] 01:16:34 read ahead: 18918 tokens, 18917 read, 5.39 s"
+   ]
+  }
+ ]
+}
