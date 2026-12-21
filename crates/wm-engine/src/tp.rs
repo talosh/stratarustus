@@ -800,6 +800,10 @@ impl<'a> TpEngine<'a> {
     /// another state, e.g. the foreground before an adoption, fits when both were built with the same options).
     pub fn checkpoint_fits(st: &mut TpState, ck: &TpCheckpoint) -> bool {
         let bufs = Self::ck_bufs(st);
+        // T028b: a pinned checkpoint holds one block per card (the check `restore` makes); else one vector per buffer
+        if let Some(pin) = &ck.pin {
+            return (0..2).all(|c| bufs.iter().filter(|(d, _)| *d == c).map(|(_, b)| b.len()).sum::<usize>() == pin[c].as_slice().len());
+        }
         bufs.len() == ck.bufs.len() && bufs.iter().zip(&ck.bufs).all(|((_, b), h)| b.len() == h.len())
     }
 
