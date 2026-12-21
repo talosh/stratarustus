@@ -1,8 +1,8 @@
 # STATUS — branches `seamless-rtx` / `seamless-rtx-nvlink` (2x Quadro RTX 6000) — 2026-12-21
 
-Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T052). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T055). Switches and gates: `docs/rtx6000/HANDOVER.md`.
 
-**In production since 2026-12-21 06:53 UTC** (`/nvme/stratarustus-prod`, unit `stratarustus@144k`): `seamless-rtx-nvlink`
+**In production since 2026-12-21 06:53 UTC** (off 07:00–07:58 for the T053–T055 screens, then the same build restored) (`/nvme/stratarustus-prod`, unit `stratarustus@144k`): `seamless-rtx-nvlink`
 7b06fff, with START 65536 / RETAIN 12288 at 144k (T051, set in `bin/run.sh`) and the memory fix (T052). Checked there:
 health, text, code (drafter), picture, seamless header and settings, live feed, NVLink line in the log.
 Replaced files are kept as `*.pre-20261221`. To roll back:
@@ -41,6 +41,10 @@ Background job generation (idle engine): 140–156 → 200–263 t/s (`sc147-bgs
 Next levers (not done): the prompt pass is kernel-bound (cards 97–99% busy); decode cards are 71–77% busy, with the
 drafter serial on card 0 and host gaps between windows. Card memory runs at 6500 of 7001 MHz under CUDA load: raising it
 needs the owner's permission.
+
+Screened and rejected (T053–T055, identical output): pinning to one CPU socket, ptxas load-cache flags, LTO with one
+codegen unit. One benchmark process ran greedy decode with logprobs at 32K 16% slow (86 vs 102 t/s); four more of the same
+binary did not (`sc155-repeat`). The CPU governor is `schedutil`: trying `performance` needs the owner's permission.
 
 Unexplained: one empty greedy reply to a recall question in a low-threshold soak (`sc148-final`, turn 372); not seen
 again in `sc150`/`sc152` except as the T052 misses.
