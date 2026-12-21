@@ -1,6 +1,22 @@
 # STATUS — branches `seamless-rtx` / `seamless-rtx-nvlink` (2x Quadro RTX 6000) — 2026-12-21
 
-Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T051). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T052). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+
+**In production since 2026-12-21 06:53 UTC** (`/nvme/stratarustus-prod`, unit `stratarustus@144k`): `seamless-rtx-nvlink`
+7b06fff, with START 65536 / RETAIN 12288 at 144k (T051, set in `bin/run.sh`) and the memory fix (T052). Checked there:
+health, text, code (drafter), picture, seamless header and settings, live feed, NVLink line in the log.
+Replaced files are kept as `*.pre-20261221`. To roll back:
+
+    P=/nvme/stratarustus-prod
+    for f in bin/strata-wm bin/run.sh terminal/serve/{server.py,seamless.py,seamless_memory.md} VERSION; do
+        cp -p $P/$f.pre-20261221 $P/$f; done
+    sudo -n llama-ctl use 144k q6
+
+To undo only the thresholds: remove the `if [ "$1" = 144k ]` block from `bin/run.sh` and restart.
+
+**Memory could drop older facts (T052, fixed).** A rewritten memory sometimes said "as recorded previously" instead of
+carrying values over; the previous memory is discarded, so they were gone. It had happened once in real use here (four
+memories of one conversation). The `seamless-mem` branch has the same prompt and code path: port it there.
 
 - **`seamless-rtx`**: the SC144 port from `seamless-mem` (anchor checkpoint, stable view, paced share, lazy background
   pool, checkpoints kept across adoption, parking), picture-aware, plus the fix for read-aheads of conversations with
@@ -9,7 +25,7 @@ Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T051). Switches and gates: `docs/r
   generation (T050). All output-identical to the previous production binary for greedy and sampled requests; background
   summaries are sampled with the same accept rule as replies.
 
-Production binary → this build, A B B A, 2 reps, identical output (`bench/runs/sc149-headline`):
+Previous production binary → this build, A B B A, 2 reps, identical output (`bench/runs/sc149-headline`):
 
 | | 8K | 32K | 64K | 112K |
 |---|---|---|---|---|
@@ -25,6 +41,9 @@ Background job generation (idle engine): 140–156 → 200–263 t/s (`sc147-bgs
 Next levers (not done): the prompt pass is kernel-bound (cards 97–99% busy); decode cards are 71–77% busy, with the
 drafter serial on card 0 and host gaps between windows. Card memory runs at 6500 of 7001 MHz under CUDA load: raising it
 needs the owner's permission.
+
+Unexplained: one empty greedy reply to a recall question in a low-threshold soak (`sc148-final`, turn 372); not seen
+again in `sc150`/`sc152` except as the T052 misses.
 
 ---
 Below: the 2026-12-13 record of branch `rtx6000-s2`.
