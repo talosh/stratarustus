@@ -42,8 +42,9 @@ def main():
     exe, trunk, ple, emb, out = sys.argv[1:6]
     ctx = int(sys.argv[sys.argv.index("--ctx") + 1]) if "--ctx" in sys.argv else 147456
     rounds = int(sys.argv[sys.argv.index("--rounds") + 1]) if "--rounds" in sys.argv else 2
+    backend = sys.argv[sys.argv.index("--backend") + 1] if "--backend" in sys.argv else "cpu"  # cuda: the GPU path (on demand, card 1)
     cfg = out + ".embed.toml"
-    open(cfg, "w").write(f'[server]\nlisten = "127.0.0.1:18095"\n[model]\npath = "{emb}"\n[device]\nbackend = "cpu"\n')
+    open(cfg, "w").write(f'[server]\nlisten = "127.0.0.1:18095"\n[model]\npath = "{emb}"\n[device]\nbackend = "{backend}"\n')
     big = bt.tokens(f"{bt.FX}/mix-32k.tokens")[:30000]
     env = dict(os.environ, STRATA_EMBED_CONFIG=cfg, _LOG=out + ".log")
     e = bt.Eng(exe, trunk, ple, ctx, env)
