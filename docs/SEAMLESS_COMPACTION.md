@@ -289,9 +289,11 @@ fixed (the module waits for every job it sent).
 - **M2 sessions**: done as SC-1 (per-state options, adoption, per-card memory checks). Isolation is by construction
   (separate `TpState`), with a sync at every switch because of the shared kernel scratch.
 - **Next**:
-  1. Server integration: done (§6.5). Next there: an archive the model can search (the client holds the originals
-     today), and porting `seamless.py` into the Rust API frontend (`crates/strata-api`, branch production-rust-api).
-  2. ikuri / chatus: done (the opt-in header); chatus's own idle compaction stays as it is.
+  1. Server integration: route `J*` lines in `terminal/serve/server.py` (or a socket of their own, so the request
+     reader does not change), and an opt-in session id on chat requests so a client's full-history resend maps to
+     the compacted view instead of undoing it.
+  2. ikuri / chatus: chatus already writes incremental summaries; with the server side it can request the memory as a
+     background job and have the next prompt prepared, instead of waiting for both.
   3. Pascal run on the P5000 machine (production uses the split-mode prompt path there; check `WM_BG_CHUNK` and
      `WM_BG_GAP_MS` against its slower prompt rate).
   4. Longer stability runs (the brief's 1 to 72 hours); repeated compaction cycles beyond the two measured here.
