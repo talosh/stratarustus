@@ -39,12 +39,22 @@ Previous production binary → this build, A B B A, 2 reps, identical output (`b
 Background job generation (idle engine): 140–156 → 200–263 t/s (`sc147-bgspec`).
 
 Next levers (not done): the prompt pass is kernel-bound (cards 97–99% busy); decode cards are 71–77% busy, with the
-drafter serial on card 0 and host gaps between windows. Card memory runs at 6500 of 7001 MHz under CUDA load: raising it
-needs the owner's permission.
+drafter serial on card 0 and host gaps between windows.
 
 Screened and rejected (T053–T055, identical output): pinning to one CPU socket, ptxas load-cache flags, LTO with one
-codegen unit. One benchmark process ran greedy decode with logprobs at 32K 16% slow (86 vs 102 t/s); four more of the same
-binary did not (`sc155-repeat`). The CPU governor is `schedutil`: trying `performance` needs the owner's permission.
+codegen unit.
+
+Memory clock (T056): stays at 6500 of 7001 MHz under CUDA load; no driver tool can change it on this card. Do not set
+application clocks (`nvidia-smi -ac`): it caps the core clock and costs 7–12%.
+
+CPU governor (T057): **set to `performance` on 2026-12-21, kept for now (owner); a reboot brings back `schedutil`.**
+Greedy decode with logprobs at 32K / 112K: 102 / 89 t/s in every process, against 86 / 77 in 2 of 3 under `schedutil`;
+other engine rates unchanged. To undo:
+`echo schedutil | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`.
+
+Next tests (evening of 2026-12-21): finish the second governor round (a schedutil process took 4.5 min against about 1,
+cause unknown); measure turn latency and time to first token over HTTP under both governors (it can be switched with
+production running); if `performance` stays, make it survive a reboot (needs a unit or boot setting: ask first).
 
 Unexplained: one empty greedy reply to a recall question in a low-threshold soak (`sc148-final`, turn 372); not seen
 again in `sc150`/`sc152` except as the T052 misses.
