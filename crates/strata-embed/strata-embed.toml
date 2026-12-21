@@ -20,7 +20,7 @@ truncate = true                    # cut inputs over max_tokens; false = 400 err
 max_tokens = 0                     # per input incl. [CLS]/[SEP]; 0 = model context (512)
 
 [device]
-backend = "cuda"                   # cuda or cpu
+backend = "cpu"                    # cpu (default since EM7, 2026-12-21) or cuda
 gpu = 1                            # physical card; the process sees only this one
 act = "x2"                         # x2 (two int8 planes, ~exact), int8 (fastest, 1-cos ~1.6e-4), f32 (reference)
 weights = "q8"                     # q8 (as stored) or q4 (4-bit at load: -10 MiB, 1-cos ~2e-2; opt-in)
@@ -30,4 +30,6 @@ max_batch_tokens = 1024            # rows per device pass; scratch is sized for 
 max_batch_seqs = 64
 min_free_mib = 384                 # load only if this much stays free on the card; else CPU fallback
 cpu_fallback = true
-cpu_threads = 2
+cpu_threads = 6                    # EM7 SSE serving path: threads (8 x 430 tokens ~2.1 s at 6 on the X5680s)
+cpu_kernel = "sse"                 # sse (serving path) or reference (the f32 reference, ~9x slower)
+cpu_nice = 10                      # nice of the embedding threads: the engine's threads keep their cores

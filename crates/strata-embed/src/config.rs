@@ -61,6 +61,10 @@ pub struct Device {
     pub min_free_mib: usize,
     pub cpu_fallback: bool,
     pub cpu_threads: usize,
+    /// EM7: sse (the serving path) or reference (the f32 reference, slow)
+    pub cpu_kernel: String,
+    /// EM7: nice value of the CPU threads (the engine's threads keep their cores)
+    pub cpu_nice: i32,
 }
 
 impl Default for Config {
@@ -93,7 +97,8 @@ impl Default for ModelCfg {
 impl Default for Device {
     fn default() -> Self {
         Device {
-            backend: "cuda".into(),
+            // EM7 (2026-12-21, owner): embeddings run on the CPU unless `backend = "cuda"`
+            backend: "cpu".into(),
             gpu: 1,
             act: "x2".into(),
             weights: "q8".into(),
@@ -103,7 +108,9 @@ impl Default for Device {
             max_batch_seqs: 64,
             min_free_mib: 384,
             cpu_fallback: true,
-            cpu_threads: 2,
+            cpu_threads: 6,
+            cpu_kernel: "sse".into(),
+            cpu_nice: 10,
         }
     }
 }
@@ -142,6 +149,8 @@ impl Config {
                 "--max-batch-seqs" => self.device.max_batch_seqs = num(val()?)?,
                 "--min-free-mib" => self.device.min_free_mib = num(val()?)?,
                 "--cpu-threads" => self.device.cpu_threads = num(val()?)?,
+                "--cpu-kernel" => self.device.cpu_kernel = val()?,
+                "--cpu-nice" => self.device.cpu_nice = val()?.parse().map_err(|_| format!("{a}: not a number"))?,
                 "--no-cpu-fallback" => self.device.cpu_fallback = false,
                 "--enabled" => self.enabled = val()? != "false",
                 _ => rest.push(a.clone()),
@@ -183,6 +192,12 @@ impl Config {
             shared_context: false,
             cpu_fallback: d.cpu_fallback,
             cpu_threads: d.cpu_threads.max(1),
+            cpu_sse: match d.cpu_kernel.as_str() {
+                "sse" => true,
+                "reference" => false,
+                k => return Err(format!("device.cpu_kernel: '{k}' (sse, reference)")),
+            },
+            cpu_nice: d.cpu_nice,
         };
         Ok(o)
     }
