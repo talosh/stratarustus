@@ -1,4 +1,34 @@
-# STATUS — branch `rtx6000-s2` (2x Quadro RTX 6000) — 2026-12-13
+# STATUS — branches `seamless-rtx` / `seamless-rtx-nvlink` (2x Quadro RTX 6000) — 2026-12-21
+
+Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T051). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+
+- **`seamless-rtx`**: the SC144 port from `seamless-mem` (anchor checkpoint, stable view, paced share, lazy background
+  pool, checkpoints kept across adoption, parking), picture-aware, plus the fix for read-aheads of conversations with
+  pictures (they re-read everything). T047.
+- **`seamless-rtx-nvlink`**: on top, exchanges over NVLink (T048), 4096-row prompt chunks (T049), speculative background
+  generation (T050). All output-identical to the previous production binary for greedy and sampled requests; background
+  summaries are sampled with the same accept rule as replies.
+
+Production binary → this build, A B B A, 2 reps, identical output (`bench/runs/sc149-headline`):
+
+| | 8K | 32K | 64K | 112K |
+|---|---|---|---|---|
+| Prompt t/s | 3581 → 3745 | 3744 → 3952 | 3670 → 3873 | 3519 → 3709 |
+
+| Decode t/s | short prose / code / JSON | 32K | 112K |
+|---|---|---|---|
+| Greedy (drafter on) | 219 / 275 / 222 → 232 / 292 / 234 | 100 → 102 | 87.5 → 89.9 |
+| Sampled T 0.7 | 205 / 262 / 235 → 216 / 279 / 249 | 186 → 194 | 138 → 145 |
+
+Background job generation (idle engine): 140–156 → 200–263 t/s (`sc147-bgspec`).
+
+Next levers (not done): the prompt pass is kernel-bound (cards 97–99% busy); decode cards are 71–77% busy, with the
+drafter serial on card 0 and host gaps between windows. Card memory runs at 6500 of 7001 MHz under CUDA load: raising it
+needs the owner's permission.
+
+---
+Below: the 2026-12-13 record of branch `rtx6000-s2`.
+
 
 Ledger: `docs/rtx6000/EXPERIMENTS.md` (T005–T027). Switches, measuring and gates: `docs/rtx6000/HANDOVER.md`.
 Based on `main` 206f1ff (RC2).

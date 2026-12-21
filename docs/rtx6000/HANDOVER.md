@@ -6,8 +6,11 @@ The general guide is `HANDOVER.md` at the top of the repository. This page holds
 - Fat binary: `WM_CUDA_ARCH=sm_61,sm_75 cargo build --release -p strata-wm`. Kernels are chosen at run time by compute
   capability (7.0 and up, or 7.5 and up for the tensor cores), so one binary serves both machines.
 - Run with `WM_Q8_PLANES=1 WM_GRAPH=1`, as production does. The parallel graph branches (T009, T013) exist only with graphs.
-- No NVLink; the cards exchange through pinned host memory. Do not enable PCIe peer copies without measuring: they were
-  pathological on the P5000 machine.
+- NVLink (T048): where both cards report peer access with native atomics, the exchanges are peer writes (`[nvlink]` line at
+  start); else pinned host memory. Never enable peer access on the P5000 machine: over its PCIe it was about 2000x slower.
+  Check the link: `nvidia-smi nvlink -s` / `-e`, `bench/kern/nvlink_bench.cu`.
+- Speed A/B and output identity over the serve protocol: `bench/serve/engine_ab.py`; a background job beside the
+  foreground: `bench/serve/bgspec_interleave.py`.
 
 ## Which card runs what
 `kernels/cc.cuh` (`wm_cc`, `wm_turing`, `wm_on`) and `cu::turing` / `cu::on` / `cu::compute_capability` are the only places that
