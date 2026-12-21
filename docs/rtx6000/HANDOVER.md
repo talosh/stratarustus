@@ -47,7 +47,7 @@ Bitwise unless the row says otherwise: output ids do not depend on them. "Force"
 | `WM_STATE_KEEP=0` | on, all | - | T029: a new conversation empties the state in place |
 | `WM_TOPK_PIN=0` | on, all | - | T034: sampled read-back behind the head, through pinned memory |
 | `WM_SPEC_SAMPLE=0` | T >= 0.95, all | `=1` | T035/T036: drafts drawn from the drafter's distribution (`WM_MTP_MIN_S` 0.9: their chain cut); same distribution, other text per seed |
-| `WM_PREFILL_CHUNK=N` | 2048 | | T010: rows per prompt chunk, up to 8192 (sm_61: 2048) |
+| `WM_PREFILL_CHUNK=N` | 4096 on sm_70+ with room, else 2048 | | T049: rows per prompt chunk, up to 8192 (sm_61: 2048) |
 | `WM_NVLINK=0` | on where peer access has native atomics | - | T048: exchanges go straight into the other card's memory over NVLink |
 
 Kernel scratch is per card and per stream slot (`set_side`). A new grow-on-demand buffer used by a kernel that can run on
