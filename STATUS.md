@@ -2,6 +2,8 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
+- **Ready to deploy (branch `seamless-mem-t052`, 2026-12-22): seamless memory fix SC144-13 / T052** — a rewritten memory could say "see previous memory" and lose every older fact (`docs/SEAMLESS_MEMORY_FIX.md`). Server-side only: `deploy_sc144.sh install` (now also installs `seamless_memory.md`), then `llama-ctl use rc2-144k`. Offline tests pass; replay + soak evidence from the RTX line.
+
 - **2026-12-21 late: engine b5dd04ee (EM7, branch `embed-cpu` = `seamless-mem` + EM7)**: embeddings on the CPU through the new
   SSE serving path (6 threads, nice 10): query ~15 ms, 8 x 430 tokens ~2.1 s (reference path 56 ms / 19 s), 1 - cos vs
   reference 3.8e-13, LLM decode unaffected (-0.6%, noise). GPU embedding path kept, opt-in. docs/EMBED.md.

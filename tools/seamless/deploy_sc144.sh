@@ -10,13 +10,15 @@ R=$(cd "$(dirname "$0")/../.." && pwd)
 BAK=bak-before-sc144
 ENGINE=${ENGINE:-$R/target/release/strata-wm}
 CONFIG=${CONFIG:?CONFIG: the rc2-144k run config to install}
-files=(bin/strata-wm terminal/serve/seamless.py terminal/serve/server.py run-rc2.sh VERSION)
+files=(bin/strata-wm terminal/serve/seamless.py terminal/serve/seamless_memory.md terminal/serve/server.py run-rc2.sh VERSION)
 
 case "${1:-}" in
 install)
     for f in "${files[@]}"; do [ -e "$P/$f.$BAK" ] || cp -p "$P/$f" "$P/$f.$BAK"; done
     install -m 755 "$ENGINE" "$P/bin/strata-wm"
     install -m 644 "$R/tools/seamless/server/seamless.py" "$P/terminal/serve/seamless.py"
+    # the memory prompt is read from beside seamless.py (T052: it must be installed with it)
+    install -m 644 "$R/tools/seamless/server/seamless_memory.md" "$P/terminal/serve/seamless_memory.md"
     if ! grep -q "sampling_thinking" "$P/terminal/serve/server.py"; then
         (cd "$P/terminal" && patch -p2 --no-backup-if-mismatch < "$R/patches/upstream/0003-serve-sampling-thinking.patch")
     fi
@@ -26,7 +28,7 @@ install)
         sed -i 's/^export STRATA_SEAMLESS_PREWARM=1$/export STRATA_SEAMLESS_PREWARM=1 STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.25/' "$P/run-rc2.sh"
     fi
     echo "q6-rc2 + seamless-144k $(git -C "$R" rev-parse --short HEAD); engine sha256 $(sha256sum "$P/bin/strata-wm" | cut -d' ' -f1); seamless.py $(sha256sum "$P/terminal/serve/seamless.py" | cut -c1-16); upstream patch 0003 (sampling_thinking); profile rc2-144k (serve/strata-rc2-144k.json). Rollback: tools/seamless/deploy_sc144.sh rollback, then llama-ctl use rc2-96k." > "$P/VERSION"
-    sha256sum "$P/bin/strata-wm" "$P/terminal/serve/seamless.py" "$P/terminal/serve/server.py" "$P/serve/strata-rc2-144k.json"
+    sha256sum "$P/bin/strata-wm" "$P/terminal/serve/seamless.py" "$P/terminal/serve/seamless_memory.md" "$P/terminal/serve/server.py" "$P/serve/strata-rc2-144k.json"
     ;;
 rollback)
     for f in "${files[@]}"; do [ -e "$P/$f.$BAK" ] && cp -p "$P/$f.$BAK" "$P/$f"; done

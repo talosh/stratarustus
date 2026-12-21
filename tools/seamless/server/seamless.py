@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -162,6 +163,21 @@ def _cut_middle(text: str, share: float) -> str:
     return text[:keep] + f"\n[... {len(text) - 2 * keep} characters left out here: too long to summarise whole ...]\n" + text[-keep:]
 
 
+# A memory that points back to the one it replaces ("Locker 1 ... 48 as recorded previously", "omitted here for space
+# but present in prior memory") has lost those values. Citation tags in brackets do not count.
+POINTS_BACK = re.compile(r"\b(?:recorded|listed|noted|captured|given|detailed)\s+(?:previously|earlier|above|before)\b"
+                         r"|\bpreviously (?:found|recorded|listed|noted|captured)\b|\bas previously\b"
+                         r"|\bsee (?:the )?(?:previous|earlier|prior)\b|\b(?:previous|prior|earlier) (?:working )?memory\b"
+                         r"|\bomitted (?:here )?(?:for|to save) (?:space|brevity|length)\b", re.I)
+
+
+def points_back(memory: str, previous: str) -> str:
+    """The phrase with which `memory` newly refers to `previous` instead of carrying it over, or ""."""
+    bare = lambda t: POINTS_BACK.findall(re.sub(r"\[[^\]\n]*\]", "", t))
+    found = bare(memory)
+    return found[-1] if previous and len(found) > len(bare(previous)) else ""
+
+
 def clean_summary(text: str) -> str:
     text = text.split("<|im_end|>")[0]
     if "</think>" in text:
@@ -186,6 +202,7 @@ class Job:
         # the memory is written in as many passes as it takes for each prompt to fit the context
         self.recs, self.pos, self.upto, self.prev, self.passes = [], 0, 0, "", 0
         self.t_pass = self.t0
+        self.retries = 0                                         # memory passes written again
         self.q: queue.Queue = queue.Queue()
 
 
@@ -424,7 +441,7 @@ class Seamless:
             if j is None or self.wait_s <= 0 or len(orig) < j.b_orig or prefix_hashes(orig[:j.b_orig])[-1] != j.cut_key:
                 return False
         t0 = beat = since = time.monotonic()
-        passes = j.passes
+        passes = j.passes, j.retries
         log(f"#{self.n} a request is waiting for this job ({j.state})")
         waiting(0)
         while True:
@@ -439,8 +456,8 @@ class Seamless:
                     self._commit(j, False, partial=True)
                     done = True
                     break
-            if j.passes != passes:                        # the limit is per pass of a long history
-                passes, since = j.passes, now
+            if (j.passes, j.retries) != passes:           # the limit is per pass of a long history
+                passes, since = (j.passes, j.retries), now
             if cancel.is_set() or now - since > self.wait_s:
                 done = False
                 break
@@ -546,9 +563,9 @@ class Seamless:
 
     def _summary_send(self, j: Job):
         ids = self._summary_ids(j)
-        j.jid = f"sc{self.n}s" + (str(j.passes) if j.passes else "")
+        j.jid = f"sc{self.n}s" + (str(j.passes) if j.passes else "") + "r" * j.retries
         j.done, j.tokens, j.t_pass = None, [], time.monotonic()
-        self._send(f"JOB {j.jid} gen {int(self.mem_tokens * 1.5)} temperature=0.6 top_p=0.95 top_k=20 seed={self.n} "
+        self._send(f"JOB {j.jid} gen {int(self.mem_tokens * 1.5)} temperature=0.6 top_p=0.95 top_k=20 seed={self.n + 1000 * j.retries} "
                    + ",".join(map(str, ids)))
         part = "" if j.passes == 0 and j.upto == len(j.recs) else f" (part {j.passes + 1}: messages {j.pos + 1}-{j.upto} of {len(j.recs)})"
         log(f"#{self.n} COMPACTING: memory from {len(ids)} prompt tokens{part}")
@@ -665,9 +682,15 @@ class Seamless:
             heads = sum(1 for h in HEADINGS if h in mem)
             if len(mem) < 40 or heads < 3:
                 return self._fail(j, f"the memory lacks its sections ({heads} of 5, {len(mem)} chars)")
+            back = points_back(mem, j.prev)
+            if back and not j.retries:                    # once: a second memory is taken as it is
+                j.retries = 1
+                self._journal("rewrite", j, why=f"the memory points back to the one it replaces: {back}", memory=mem)
+                log(f"#{self.n} the memory points back to the one it replaces ({back!r}): writing it again")
+                return self._summary_send(j)
             j.pos = j.upto
             if j.pos < len(j.recs):                       # more history than one prompt holds: fold in the next part
-                j.prev, j.passes = mem, j.passes + 1
+                j.prev, j.passes, j.retries = mem, j.passes + 1, 0
                 return self._summary_send(j)
             j.memory = mem
             t_mem = time.monotonic() - j.t_state
