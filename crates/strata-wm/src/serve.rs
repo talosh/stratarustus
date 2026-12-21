@@ -1077,19 +1077,27 @@ fn start_embed(cfg_path: Option<&str>, args: &[String], gpu: i32) -> Result<(), 
     let model = Model::load(std::path::Path::new(&cfg.model.path), cfg.pooling()?)?;
     let mut opt = cfg.options(model.hp.ctx)?;
     opt.shared_context = true;
-    eprintln!(
-        "[embed] {} loaded in {:.0} ms; cuda:{} {} (act {}, weights {}), cpu fallback {}",
-        model.name,
-        t0.elapsed().as_secs_f64() * 1e3,
-        opt.gpu,
-        if opt.residency == strata_embed::service::Residency::Resident { "resident" } else { "on demand" },
-        opt.act.name(),
-        opt.weights.name(),
-        opt.cpu_fallback
-    );
+    let on_gpu = opt.backend == strata_embed::service::Backend::Cuda;
+    if on_gpu {
+        eprintln!(
+            "[embed] {} loaded in {:.0} ms; cuda:{} {} (act {}, weights {}), cpu fallback {}",
+            model.name,
+            t0.elapsed().as_secs_f64() * 1e3,
+            opt.gpu,
+            if opt.residency == strata_embed::service::Residency::Resident { "resident" } else { "on demand" },
+            opt.act.name(),
+            opt.weights.name(),
+            opt.cpu_fallback
+        );
+    } else {
+        // EM7: CPU only (the default): no CUDA state, nothing on the cards
+        eprintln!("[embed] {} loaded in {:.0} ms; CPU only ({} threads, kernel {})", model.name, t0.elapsed().as_secs_f64() * 1e3, opt.cpu_threads, if opt.cpu_sse { "sse" } else { "reference" });
+    }
     let dev = opt.gpu;
     let svc = Service::start(std::sync::Arc::new(model), opt);
-    wm_cuda::guest_register(dev, Box::new(svc.releaser()));
+    if on_gpu {
+        wm_cuda::guest_register(dev, Box::new(svc.releaser()));
+    }
     std::thread::Builder::new()
         .name("embed-http".into())
         .spawn(move || {
@@ -1140,8 +1148,12 @@ pub fn serve(args: &[String]) -> Result<(), String> {
                 embed_args.extend(["--listen".to_string(), format!("127.0.0.1:{p}")]);
                 i += 2;
             }
-            "--embed-listen" | "--embed-model" | "--embed-gpu" | "--embed-act" | "--embed-residency" | "--embed-idle-release" | "--embed-min-free-mib" => {
+            "--embed-listen" | "--embed-model" | "--embed-gpu" | "--embed-act" | "--embed-residency" | "--embed-idle-release" | "--embed-min-free-mib" | "--embed-backend" | "--embed-cpu-threads" | "--embed-cpu-nice" | "--embed-cpu-kernel" => {
                 let k = match a {
+                    "--embed-backend" => "--backend",
+                    "--embed-cpu-threads" => "--cpu-threads",
+                    "--embed-cpu-nice" => "--cpu-nice",
+                    "--embed-cpu-kernel" => "--cpu-kernel",
                     "--embed-listen" => "--listen",
                     "--embed-model" => "--model",
                     "--embed-gpu" => "--gpu",

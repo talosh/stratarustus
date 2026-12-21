@@ -3,6 +3,7 @@
 //! requests, which destroys the CUDA context, so an idle service holds no VRAM. When the GPU cannot
 //! be used (no device, too little free memory) requests run on the CPU if `cpu_fallback` is set.
 use crate::cpu::Cpu;
+use crate::cpu_sse::CpuSse;
 use crate::gpu::{Act, Gpu, Weights};
 use crate::model::Model;
 use std::sync::mpsc;
@@ -43,6 +44,10 @@ pub struct Options {
     pub shared_context: bool,
     pub cpu_fallback: bool,
     pub cpu_threads: usize,
+    /// EM7: the SSE serving path (false: the f32 reference)
+    pub cpu_sse: bool,
+    /// EM7: nice value of the CPU threads
+    pub cpu_nice: i32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -119,6 +124,29 @@ impl Service {
 
 fn worker(m: Arc<Model>, opt: Options, rx: mpsc::Receiver<Job>, st: Arc<Mutex<Status>>) {
     let cpu = Cpu { threads: opt.cpu_threads };
+    // EM7: the serving CPU path: weights packed at start on the CPU backend, on the first fallback otherwise
+    crate::cpu_sse::set_nice(opt.cpu_nice);
+    let mut sse: Option<CpuSse> = None;
+    let mk_sse = |sse: &mut Option<CpuSse>, st: &Arc<Mutex<Status>>| {
+        if opt.cpu_sse && sse.is_none() {
+            let t0 = Instant::now();
+            let c = CpuSse::new(&m, opt.cpu_threads, opt.cpu_nice);
+            eprintln!(
+                "[embed] CPU (SSE) ready in {:.0} ms: {} threads at nice {}, weights {:.1} MiB f32",
+                t0.elapsed().as_secs_f64() * 1e3,
+                c.threads(),
+                opt.cpu_nice,
+                c.weight_bytes as f64 / 1048576.0
+            );
+            let mut s = st.lock().unwrap();
+            s.device = format!("cpu ({} threads)", c.threads());
+            s.weight_bytes = c.weight_bytes;
+            *sse = Some(c);
+        }
+    };
+    if opt.backend == Backend::Cpu {
+        mk_sse(&mut sse, &st);
+    }
     let mut gpu: Option<Gpu> = None;
     let mut last_use = Instant::now();
     // after a failed load, requests go to the CPU for RETRY without re-creating a context each time
@@ -215,7 +243,16 @@ fn worker(m: Arc<Model>, opt: Options, rx: mpsc::Receiver<Job>, st: Arc<Mutex<St
                 vectors: v,
                 backend: format!("cuda:{}", opt.gpu_label),
             }),
-            None => Ok(Output { vectors: cpu.embed(&m, &seqs, normalize), backend: "cpu".into() }),
+            None => {
+                mk_sse(&mut sse, &st);
+                Ok(Output {
+                    vectors: match sse.as_ref() {
+                        Some(c) => c.embed(&m, &seqs, normalize),
+                        None => cpu.embed(&m, &seqs, normalize),
+                    },
+                    backend: "cpu".into(),
+                })
+            }
         };
         if let Err(e) = &res {
             // a device fault leaves the context unusable: drop it, the next request reloads

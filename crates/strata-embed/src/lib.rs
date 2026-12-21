@@ -3,6 +3,7 @@
 #[cfg(feature = "server")]
 pub mod config;
 pub mod cpu;
+pub mod cpu_sse;
 pub mod gpu;
 pub mod model;
 #[cfg(feature = "server")]

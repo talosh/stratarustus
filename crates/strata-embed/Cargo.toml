@@ -21,6 +21,8 @@ server = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio", "dep
 
 [dependencies]
 wm-core = { path = "../wm-core" }
+# EM7: per-thread nice for the CPU pool (setpriority / gettid)
+libc = "0.2"
 http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", features = ["http1", "server"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }

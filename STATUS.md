@@ -2,6 +2,9 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
+- **2026-12-21 late: engine b5dd04ee (EM7, branch `embed-cpu` = `seamless-mem` + EM7)**: embeddings on the CPU through the new
+  SSE serving path (6 threads, nice 10): query ~15 ms, 8 x 430 tokens ~2.1 s (reference path 56 ms / 19 s), 1 - cos vs
+  reference 3.8e-13, LLM decode unaffected (-0.6%, noise). GPU embedding path kept, opt-in. docs/EMBED.md.
 - **2026-12-21 evening: engine 5d513ba8 (SC144-11)**: background jobs can demote the foreground KV mid-reply, reserve 556 MiB
   held 120 s after a summary job, two parking slots (side conversation kept); **embeddings on CPU** (SC144-12,
   `serve/embed-cpu.toml`). Staging short checks PASS; production smoke PASS. Next: production log review (refusals,

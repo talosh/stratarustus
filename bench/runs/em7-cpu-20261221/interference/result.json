@@ -1,0 +1,85 @@
+{
+ "ctx": 147456,
+ "runs": [
+  {
+   "round": 0,
+   "arm": "quiet",
+   "decode_tps": 107.74801454185939,
+   "same_ids": true,
+   "embed_batches": 0,
+   "embed_batch_s": []
+  },
+  {
+   "round": 0,
+   "arm": "loaded",
+   "decode_tps": 107.02898513429264,
+   "same_ids": true,
+   "embed_batches": 12,
+   "embed_batch_s": [
+    2.539,
+    2.53,
+    2.369,
+    2.468,
+    2.6,
+    2.383,
+    2.304,
+    2.612,
+    2.443,
+    2.199,
+    2.329,
+    2.459
+   ]
+  },
+  {
+   "round": 1,
+   "arm": "quiet",
+   "decode_tps": 108.62817985026369,
+   "same_ids": true,
+   "embed_batches": 0,
+   "embed_batch_s": []
+  },
+  {
+   "round": 1,
+   "arm": "loaded",
+   "decode_tps": 108.14544969647939,
+   "same_ids": true,
+   "embed_batches": 12,
+   "embed_batch_s": [
+    2.238,
+    2.25,
+    2.293,
+    2.326,
+    2.241,
+    2.257,
+    2.215,
+    2.431,
+    2.6,
+    2.235,
+    2.33,
+    2.273
+   ]
+  }
+ ],
+ "embed_sanity": {
+  "backend": "cpu",
+  "rel": 0.8101109410321321,
+  "unrel": 0.2941546736826991
+ },
+ "summary": {
+  "quiet_tps": [
+   107.74801454185939,
+   108.62817985026369
+  ],
+  "loaded_tps": [
+   107.02898513429264,
+   108.14544969647939
+  ],
+  "loaded_vs_quiet": 0.9944459714492753,
+  "all_same_ids": true,
+  "embed_sanity": {
+   "backend": "cpu",
+   "rel": 0.8101109410321321,
+   "unrel": 0.2941546736826991
+  }
+ }
+}

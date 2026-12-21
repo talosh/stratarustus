@@ -12,7 +12,33 @@ The standalone binary remains for `check` / `bench` and for running without the 
 llama.cpp's `llama-embed.service` on 2026-12-11 (stopped and masked; unit backed up outside /etc): embeddings on
 127.0.0.1:8095 are now the engine's job and exist while `strata-wm --serve` runs.
 
-## In the engine (default)
+## On the CPU (default since 2026-12-21, EM7)
+
+The owner moved embeddings off the cards (SC144-12): `device.backend = "cpu"` is the default, and production sets it
+explicitly (`serve/embed-cpu.toml`). The CPU serving path (`src/cpu_sse.rs`; `cpu.rs` stays the f32 reference):
+
+- weights expanded from Q8_0 to f32 once at start (the values the reference dequantises per row; 81 MiB, ~40 ms);
+- linear layers as a blocked GEMM, 4 x 8 SSE micro-kernel, over a persistent pool (`cpu_threads`, default 6, at
+  `cpu_nice` 10; threads spin 100 us between rounds, then sleep); every input of a request goes through each layer
+  together (passes of up to 4096 tokens);
+- attention per (input, head, 64 queries) with the same kernel, K / V packed once per (input, head) and layer;
+- exp (Cephes) and GELU through erfc (Numerical Recipes `erfcc`) vectorised, LayerNorm as the reference (f64 sums).
+
+Accuracy (`strata-embed check`, 13 inputs): 1 - cos vs the reference <= 3.8e-13, max |diff| 2.0e-7; batched =
+one by one exactly. Speed (`bench/runs/em7-cpu-20261221`, host loaded by other jobs, load average 7-11):
+
+| | query (~20 tokens) | 8 x ~430 tokens |
+|---|---|---|
+| reference, 6 threads | 56 ms | 19.0 s |
+| SSE path, 6 threads | 14-16 ms | 2.13-2.16 s |
+| SSE path, 8 threads | 12-14 ms | 1.7-2.0 s |
+
+LLM decode at 30K with embedding batches posted back to back: 107.0 / 108.1 vs 107.7 / 108.6 t/s quiet (-0.6%,
+same ids); a batch takes 2.2-2.6 s over HTTP meanwhile (`interference/`). The GPU path below remains, opt-in
+(`backend = "cuda"`). Flags for the engine host: `--embed-backend`, `--embed-cpu-threads`, `--embed-cpu-nice`,
+`--embed-cpu-kernel`.
+
+## In the engine on the GPU (opt-in since EM7; the default before)
 
 `strata-wm --serve` loads the embedding model (CPU side, ~50 ms) after the LLM and serves the same API on its own
 threads. The device state lives on the engine's second card **inside the engine's CUDA context** (no second context:
