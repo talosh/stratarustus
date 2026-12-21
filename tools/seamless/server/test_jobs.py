@@ -499,5 +499,59 @@ class TooLong(Base):
         self.assertGreater(time.monotonic() - t0, s.wait_s)
 
 
+class PointsBack(Base):
+    GOOD = "## Objectives\n- port the parser\n## Facts\n- codes 1, 2\n## Identifiers\n- none\n## Decisions\n- none\n## Pending\n- go on"
+    BACK = GOOD.replace("codes 1, 2", "codes 1 through 48 as recorded previously")
+
+    def write(self, j, memory):
+        for c in memory:
+            self.s.on_line(f"JT {j.jid} {ord(c)}")
+        self.s.on_line(f"JDONE {j.jid} 1 1 1 stop")
+        self.s._step()
+
+    def second(self):
+        """A conversation that already has a memory, and the job for its next compaction."""
+        orig = task(300)
+        self.request(orig)
+        self.finish()
+        orig += [m for n in range(300, 600) for m in step(n)]
+        self.request(orig)
+        self.s._step()
+        self.assertEqual(self.s.job.state, "COMPACTING")
+        self.assertTrue(self.s.job.prev)
+        return self.s.job
+
+    def jobs(self):
+        return [l.split() for l in self.sent if l.startswith("JOB ") and l.split()[2] == "gen"]
+
+    def test_it_is_written_again_with_another_seed(self):
+        j = self.second()
+        self.write(j, self.BACK)
+        self.assertEqual(j.state, "COMPACTING")
+        a, b = self.jobs()[-2:]
+        self.assertNotEqual(a[1], b[1])
+        self.assertNotEqual([w for w in a if w.startswith("seed=")], [w for w in b if w.startswith("seed=")])
+        self.assertEqual(a[-1], b[-1])                       # the same prompt
+        self.write(j, self.GOOD)
+        self.assertEqual(j.state, "REBUILDING")
+        self.assertEqual(j.memory, self.GOOD)
+
+    def test_the_second_one_is_taken_as_it_is(self):
+        j = self.second()
+        self.write(j, self.BACK)
+        self.write(j, self.BACK)
+        self.assertEqual(j.state, "REBUILDING")
+        self.assertEqual(self.s.stats["failed"], 0)
+
+    def test_words_the_old_memory_already_had_do_not_count(self):
+        self.assertEqual(sc.points_back(self.BACK, self.BACK), "")
+        self.assertEqual(sc.points_back(self.BACK, ""), "")
+        self.assertEqual(sc.points_back(self.GOOD, self.GOOD), "")
+        self.assertTrue(sc.points_back(self.BACK, self.GOOD))
+        lost = self.GOOD + "\n- benchmark table omitted here for space but was present in prior memory"
+        self.assertTrue(sc.points_back(lost, self.GOOD))
+        self.assertEqual(sc.points_back(self.GOOD + "\n- not a bug [m55 from previous memory]", self.GOOD), "")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

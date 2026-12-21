@@ -21,4 +21,8 @@ does not fit, a request waits for its conversation's running job, up to `_WAIT_S
 cancelled, and one silent for `_ORPHAN_S` (300) yields the slot. A history too long for one summary prompt is summarised
 in passes, each folded into the memory of the ones before it (`/health`: `"seamless_oversize": true`); `_WAIT_S` and `_MAX_S` are per pass.
 
+The memory replaces the previous one, so a memory that points back to it ("as recorded previously", "omitted here
+for space") has lost what it did not write out. The prompt says so, and such a memory is written once more with
+another seed (journal kind `rewrite`; T052, replay: `bench/serve/memory_replay.py`).
+
 Tests without an engine: `python3 test_keep_thoughts.py`, `python3 test_jobs.py`, `python3 test_pictures.py`. Live test: `bench/serve/seamless_live.py`.
