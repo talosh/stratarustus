@@ -2,6 +2,10 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
+- **2026-12-21 evening: engine 5d513ba8 (SC144-11)**: background jobs can demote the foreground KV mid-reply, reserve 556 MiB
+  held 120 s after a summary job, two parking slots (side conversation kept); **embeddings on CPU** (SC144-12,
+  `serve/embed-cpu.toml`). Staging short checks PASS; production smoke PASS. Next: production log review (refusals,
+  waits, anchor re-reads, `the conversation left for a parked one`, paged decode t/s after mid-reply demotion).
 - **2026-12-21: engine 725f326f (`65d175d`) adds SC144-9 parking** (the conversation an unrelated request leaves is parked as a pool
   session and adopted when it returns; `WM_PARK=0` off) **and SC144-10** (`run-rc2.sh`, 144k only: compaction START 65536, RETAIN 12288).
   Both tested in production (owner); look for `foreground conversation parked`, `adopted parked session`, compactions per hour.

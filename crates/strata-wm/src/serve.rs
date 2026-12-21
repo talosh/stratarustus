@@ -43,6 +43,11 @@ const VOCAB: usize = 248320;
 const IM_START: u32 = 248045;
 /// Q6F-I1: rows a request must feed before its checkpoint position for a checkpoint to be taken.
 const CKPT_MIN: usize = 0;
+/// SC144-11: background jobs may demote the foreground's KV between decode steps (`WM_BG_FG_DEMOTE=0`: no).
+fn bg_fg_demote() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_BG_FG_DEMOTE").as_deref() != Ok("0"))
+}
 /// Q6F-I1: `WM_CKPT=0` disables prompt-end checkpoints.
 fn ckpt_off() -> bool {
     std::env::var("WM_CKPT").as_deref() == Ok("0")
@@ -706,6 +711,7 @@ impl Server<'_> {
         }
         // SC-2: a background session that holds more of this prompt than the foreground becomes the foreground
         self.bg_take_lines();
+        self.bg_reserve_sync(); // SC144-11: the reserve held after a generation job expires here
         self.bg.fg_s = 0.0;
         self.bg.bg_s = 0.0;
         let adopted = self.bg_adopt(&q.ids);
@@ -743,11 +749,12 @@ impl Server<'_> {
             // SC144-9: the conversation this request leaves is parked, not dropped, when it is worth keeping; a new
             // state that does not fit next to it costs the parked one, never the request
             self.bg_park(common);
-            if let Err(m) = self.fresh_state() {
+            let mut r = self.fresh_state();
+            while let Err(m) = r {
                 if !self.bg_unpark() {
                     return Err(m);
                 }
-                self.fresh_state()?;
+                r = self.fresh_state();
             }
         }
         let start = self.resident.len();
@@ -897,8 +904,16 @@ impl Server<'_> {
                 finish = "cancel";
                 break;
             }
-            // SC-2: a background slice between decode steps, within its share of the time
-            self.bg_between(mark.elapsed().as_secs_f64());
+            // SC-2: a background slice between decode steps, within its share of the time. SC144-11: the state is
+            // back in `self.st` meanwhile, so a job that needs memory can demote its promoted KV (it decodes on from
+            // paged KV; demotion drops the captured graphs). `WM_BG_FG_DEMOTE=0`: as before (refused mid-reply).
+            if bg_fg_demote() {
+                self.st = Some(st);
+                self.bg_between(mark.elapsed().as_secs_f64());
+                st = self.st.take().ok_or("the foreground state went away during a background slice")?;
+            } else {
+                self.bg_between(mark.elapsed().as_secs_f64());
+            }
             mark = Instant::now();
             let room = max_new - made; // tokens still allowed; a window of d drafts emits up to d + 1
             let mut drafts: Vec<u32> = std::mem::take(&mut next_drafts).into_iter().map(|x| x.0).collect();

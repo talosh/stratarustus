@@ -142,6 +142,8 @@ impl StateOpts {
     }
 }
 
+/// SC144-11: cloned when a parked conversation and the adopted one both hold its prefix
+#[derive(Clone)]
 pub struct TpCheckpoint {
     pub pos: usize,
     bufs: Vec<Vec<f32>>,
