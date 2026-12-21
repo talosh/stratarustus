@@ -68,8 +68,8 @@ pub(super) struct Sess {
 pub(super) enum Work {
     /// feed `ids[..ids.len() - 1]`, `chunk` rows per slice (0: the configured sizes)
     Prefill { chunk: usize },
-    /// feed the prompt, then generate
-    Gen { q: Req, seq: Vec<u32>, cur: Option<u32>, made: usize, rng: Rng },
+    /// feed the prompt, then generate; `nd`: the drafts for the next step (T050)
+    Gen { q: Req, seq: Vec<u32>, cur: Option<u32>, made: usize, rng: Rng, nd: Drafts },
 }
 
 pub(super) struct Job {
@@ -87,6 +87,8 @@ pub(super) struct Job {
 pub(super) struct Cfg {
     /// share of wall time background slices may take while the foreground decodes (0: none; idle time is always used)
     pub share: f64,
+    /// background generation drafts and verifies like the foreground's
+    pub spec: bool,
     /// prompt rows per background slice while the foreground decodes
     pub chunk: usize,
     /// ... and while it is idle (a GEN that arrives waits for at most one such slice)
@@ -123,6 +125,8 @@ impl Cfg {
         let num = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
         Cfg {
             share: num("WM_BG_SHARE", 0.25).clamp(0.0, 0.9),
+            // T050: speculative decoding for background jobs; on after Pascal (`WM_BG_SPEC=0` / `1`: never / always)
+            spec: std::env::var("WM_BG_SPEC").ok().map_or(wm_engine::after_pascal(), |v| v != "0"),
             chunk: num("WM_BG_CHUNK", 128.0).clamp(8.0, 4096.0) as usize,
             chunk_idle: num("WM_BG_CHUNK_IDLE", 512.0).clamp(8.0, 8192.0) as usize,
             chunk_max: num("WM_BG_CHUNK_MAX", 8192.0).clamp(8.0, 8192.0) as usize,
@@ -232,7 +236,7 @@ pub(super) fn parse_job(line: &str) -> Result<(String, Work, Vec<u32>), (String,
             }
             let ids = q.ids.clone();
             let rng = Rng(if q.seed != 0 { q.seed } else { 0x5eed ^ std::process::id() as u64 ^ Instant::now().elapsed().as_nanos() as u64 });
-            Ok((id.clone(), Work::Gen { seq: ids.clone(), q, cur: None, made: 0, rng }, ids))
+            Ok((id.clone(), Work::Gen { seq: ids.clone(), q, cur: None, made: 0, rng, nd: Drafts::default() }, ids))
         }
         Some(k) => Err(err(format!("unknown job kind {k}"))),
         None => Err(err("JOB needs a kind".into())),
@@ -571,25 +575,48 @@ impl Server<'_> {
             }
             return Ok(());
         }
-        let Work::Gen { q, seq, cur, made, rng } = &mut job.work else {
+        let Work::Gen { q, seq, cur, made, rng, nd } = &mut job.work else {
             let j = bg.jobs.pop_front().unwrap();
             self.bg_finish(j, "length");
             return Ok(());
         };
-        // one generated token: the first from the prompt's last token
+        // one step: a generated token (the first from the prompt's last one) or, with drafts, one verified window
+        // (T050: the foreground's speculative step and its accept rule)
+        let st = &mut sess.st;
+        let fast = q.fast();
+        let dev_top = !fast && q.logprobs < 0 && std::env::var("WM_GPU_TOPK").as_deref() != Ok("0");
+        let depth = if bg.cfg.spec && self.mtp && en.state_has_mtp(st) { q.mtp_depth.unwrap_or(self.depth) } else { 0 };
+        let dq = (!q.greedy() && q.spec.unwrap_or_else(|| spec_sample(q.temperature))).then(|| Req { temperature: q.temperature * q.draft_t.unwrap_or(1.0), ..q.clone() });
+        let chain_min = q.mtp_min.unwrap_or(if dq.is_some() { 0.9 } else { self.chain_min });
+        // tokens this step may still emit: the request's, and the context's
+        let room = (q.max_new - *made).min(self.max_ctx.saturating_sub(sess.held.len() + 2)).max(1);
         let feed = cur.unwrap_or(job.ids[n - 1]);
-        let tok = if q.greedy() && !q.edits_logits() {
-            en.forward_greedy(&mut sess.st, feed)?
+        let mut drafts: Vec<u32> = std::mem::take(&mut nd.toks).into_iter().map(|x| x.0).collect();
+        drafts.truncate((room - 1).min(depth));
+        let mut win = vec![feed];
+        win.extend_from_slice(&drafts);
+        let toks = if drafts.is_empty() {
+            let tok = if fast {
+                en.forward_greedy(st, feed)?
+            } else if dev_top {
+                let r = en.forward_topk(st, feed, dev_k(q, seq))?;
+                draw(&row_dist(en, st, q, &r, false, 0, seq)?, rng, None)
+            } else {
+                let lg = en.forward(st, feed)?.logits;
+                draw(&dist(&lg, q, seq), rng, None)
+            };
+            vec![tok]
         } else {
-            let lg = en.forward(&mut sess.st, feed)?.logits;
-            draw(&dist(&lg, q, seq), rng, None)
+            let lenient = q.lenient.unwrap_or_else(lenient_default).clamp(0.0, 1.0) as f64;
+            let spec = Spec { q, fast, dev_top, lp: false, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature) };
+            spec.window(en, st, &win, seq, &nd.qd, rng, &mut Lenient::default(), &mut None, &mut [0f64; 4])?.0
         };
-        en.sync()?;
-        sess.held.push(feed);
-        seq.push(tok);
+        let keep = toks.len(); // the state holds win[..keep]
+        sess.held.extend_from_slice(&win[..keep]);
+        seq.extend_from_slice(&toks);
+        let tok = *toks.last().unwrap();
         *cur = Some(tok);
-        *made += 1;
-        let line = format!("JT {} {tok}", job.id);
+        *made += keep;
         let end = if EOS.contains(&tok) {
             Some("stop")
         } else if *made >= q.max_new || sess.held.len() + 2 > self.max_ctx {
@@ -597,7 +624,13 @@ impl Server<'_> {
         } else {
             None
         };
-        self.out.line(&line);
+        if end.is_none() && depth > 0 {
+            let w: &[u32] = if drafts.is_empty() { &[] } else { &win };
+            nd.next(en, st, w, if drafts.is_empty() { 0 } else { keep }, tok, depth, chain_min, dq.as_ref(), rng)?;
+        }
+        en.sync()?;
+        let lines: Vec<String> = toks.iter().map(|t| format!("JT {} {t}", job.id)).collect();
+        self.out.lines(&lines);
         if let Some(fin) = end {
             let j = self.bg.jobs.pop_front().unwrap();
             self.bg_finish(j, fin);
