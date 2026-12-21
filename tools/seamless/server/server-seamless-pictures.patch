@@ -1,0 +1,21 @@
+Subject: seamless: a read-ahead of a prompt with pictures (prefill_only with an embeddings file -> GENI 0 prefill=1)
+
+Apply after server-seamless.patch: cd terminal && patch -p2 < .../server-seamless-pictures.patch
+
+--- a/terminal/serve/server.py	2026-12-21 01:12:00.315300442 +0000
++++ b/terminal/serve/server.py	2026-12-21 01:12:00.317300557 +0000
+@@ -2946,9 +2946,12 @@
+         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))} {embeddings}" if embeddings else \
+             f"GEN {int(max_new)}{self.sampling_keys(sampling or {}, hy4=getattr(self, 'hy4_engine', False), inkling=getattr(self, 'inkling_engine', False), ling32=getattr(self, 'ling32_engine', False), split=getattr(self, 'split_engine', False), q4s=getattr(self, 'q4s_engine', False))}"
+         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
+-            if embeddings or int(max_new) != 0:
+-                raise ValueError("prefill_only is a text prompt and max_new 0")
++            if int(max_new) != 0 or (embeddings and prefill_only is not True):
++                raise ValueError("prefill_only takes max_new 0, and pictures only as a plain read")
+             head = "GEN 0 prefill=1" if prefill_only is True else f"GEN 0 {prefill_only}"   # (a string: the feed keys of /v1/feed)
++            if embeddings:                               # stratarustus: a read-ahead of a prompt with pictures
++                ik = (sampling or {}).get("strata_img_keys")
++                head = "GENI 0 prefill=1" + (" img_keys=" + ",".join(ik) if ik else "") + f" {embeddings}"
+         line = f"{head} {','.join(str(int(t)) for t in ids)}\n"   # (a bad id stays the request's own ValueError)
+         try:
+             self.proc.stdin.write(line)

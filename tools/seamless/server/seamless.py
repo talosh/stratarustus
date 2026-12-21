@@ -115,6 +115,23 @@ def stable_part(messages: list, keep: int) -> list:
     return messages[:at[0]] if at else messages
 
 
+def _has_picture(m: dict) -> bool:
+    c = m.get("content")
+    return isinstance(c, list) and any(isinstance(x, dict) and x.get("type") == "image" for x in c)
+
+
+def before_pictures(messages: list) -> list:
+    """The messages before the first one holding a picture (and before the tool results it sits among). A background job
+    reads text only, one token per picture where the request has hundreds of cells and their embeddings: what it read
+    from a picture on would never match, and the session could not be adopted."""
+    for i, m in enumerate(messages):
+        if _has_picture(m):
+            while i > 0 and messages[i].get("role") == "tool":
+                i -= 1
+            return messages[:i]
+    return messages
+
+
 def _marks(messages: list) -> set:
     """What identifies a conversation's messages after a client has rewritten others: tool call ids, long texts."""
     out = set()
@@ -294,39 +311,68 @@ class Seamless:
         if finish == "stop":
             threading.Thread(target=self._read_ahead, args=(ctx, got), daemon=True, name="seamless-prewarm").start()
 
-    def _next_ids(self, ctx: dict, reply: dict) -> list[int]:
-        """The tokens the next request's prompt starts with: two probe messages rendered after the reply, cut where they differ."""
+    def _next_ids(self, ctx: dict, reply: dict) -> tuple[list, list[int], int]:
+        """What the next request's prompt starts with: two probe messages rendered after the reply, cut where they differ.
+        -> (the first probe's messages, its tokens, the cut)"""
         convert = getattr(sys.modules[type(self.svc).__module__], "openai_to_messages")
         msgs = ctx["orig"] + convert({"messages": [{"role": "user", "content": "-"}, reply]})[0][-1:]
         calls = reply.get("tool_calls")
         def probe(t):
             nxt = {"role": "tool", "tool_call_id": calls[0]["id"], "content": t} if calls else {"role": "user", "content": t}
-            return self.svc.encode_prompt(self._view(msgs + [nxt], ctx["keep"]), ctx["tools"], ctx["kw"], store=False)
-        a, b = probe("a"), probe("b")
+            view = self._view(msgs + [nxt], ctx["keep"])
+            return view, self.svc.encode_prompt(view, ctx["tools"], ctx["kw"], store=False)
+        (view, a), (_, b) = probe("a"), probe("b")
         n = 0
         for x, y in zip(a, b):
             if x != y:
                 break
             n += 1
-        return a[:max(0, n - 2)]
+        return view, a, max(0, n - 2)
+
+    def _with_pictures(self, ctx: dict, view: list, ids: list[int], cut: int):
+        """The read-ahead of a view with pictures, prepared as the request will be: every picture's cells in place of its
+        one pad, the embeddings file and the pictures' keys. The probe's tail after the cut holds no picture, so the cut
+        is the same count from the end. -> (ids, embeddings file or None, keys)"""
+        images_of = getattr(sys.modules[type(self.svc).__module__], "images_of", None)
+        if images_of is None or not images_of(view):
+            return ids[:cut], None, None
+        emb_of = self.svc.embeddings
+        full = self.svc.prepare(view, ctx["tools"], ctx["kw"], cancel=threading.Event())[0]
+        emb, emb_of.path = getattr(emb_of, "path", None), None
+        keys, emb_of.keys = getattr(emb_of, "keys", None), None
+        tail = len(ids) - cut
+        if emb is None or tail <= 0 or full[len(full) - tail:] != ids[cut:]:
+            if emb is not None:
+                Path(emb).unlink(missing_ok=True)
+            return [], None, None                  # not as expected: no read-ahead rather than one that misleads
+        return full[:len(full) - tail], emb, keys
 
     def _read_ahead(self, ctx: dict, events: list):
         svc = self.svc
+        emb = None
         try:
-            ids = self._next_ids(ctx, reply_message(events))
+            view, probe_ids, cut = self._next_ids(ctx, reply_message(events))
+            if cut < 2 or self.seq != ctx["seq"]:
+                return
+            ids, emb, keys = self._with_pictures(ctx, view, probe_ids, cut)
             if len(ids) < 2:
                 return
+            extra = {"strata_img_keys": keys} if emb and keys else {}
             with svc.fifo:
                 if self.seq != ctx["seq"]:
                     return                                # the next request is here already: it reads for itself
                 t0 = time.monotonic()
                 svc.last_request_at = time.time()
-                for _ in svc.engine.generate(ids, 0, {}, threading.Event(), prefill_only=True):
+                for _ in svc.engine.generate(ids, 0, extra, threading.Event(), embeddings=emb, prefill_only=True):
                     pass
                 reused = svc.engine.reused or 0
-            log(f"read ahead: {len(ids)} tokens, {max(0, len(ids) - 1 - reused)} read, {time.monotonic() - t0:.2f} s")
+            log(f"read ahead: {len(ids)} tokens, {max(0, len(ids) - 1 - reused)} read, {time.monotonic() - t0:.2f} s"
+                + (" (with pictures)" if emb else ""))
         except Exception as e:                            # only a head start is lost
             log(f"read ahead failed: {type(e).__name__}: {e}")
+        finally:
+            if emb is not None:
+                Path(emb).unlink(missing_ok=True)
 
     def _compacted(self, messages: list) -> list:
         """The compacted form of `messages` (the newest record whose original prefix they start with), else as they are."""
@@ -576,7 +622,7 @@ class Seamless:
 
     def _stable_view(self, j: Job, latest: list) -> list:
         """What the background reads: the shadow up to its oldest thought still held (STRATA_SEAMLESS_STABLE=0: all of it)."""
-        out = self._shadow(j, latest)
+        out = before_pictures(self._shadow(j, latest))
         if os.environ.get("STRATA_SEAMLESS_STABLE", "1").strip() == "0":
             return out
         return stable_part(out, getattr(j, "keep", self.keep_thoughts))
