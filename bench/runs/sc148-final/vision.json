@@ -1,0 +1,162 @@
+{
+ "quadrants": {
+  "ok": true,
+  "seconds": 0.32,
+  "usage": {
+   "prompt_tokens": 309,
+   "completion_tokens": 20,
+   "total_tokens": 329,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "top-left: red\ntop-right: green\nbottom-left: blue\nbottom-right: yellow"
+ },
+ "ocr": {
+  "ok": true,
+  "seconds": 0.28,
+  "usage": {
+   "prompt_tokens": 259,
+   "completion_tokens": 35,
+   "total_tokens": 294,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "INVOICE 4471-B\nTotal due: 318.25 EUR\nPay by 2026-12-31"
+ },
+ "photo": {
+  "ok": true,
+  "seconds": 0.81,
+  "usage": {
+   "prompt_tokens": 963,
+   "completion_tokens": 26,
+   "total_tokens": 989,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": " Two men, one is bald and wearing a black suit, the other has white hair and is also in a black suit."
+ },
+ "webcam": {
+  "ok": false,
+  "seconds": 0.75,
+  "usage": {
+   "prompt_tokens": 883,
+   "completion_tokens": 33,
+   "total_tokens": 916,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "Two men walk past a blue and white electric bus on a city street. The bus has \"cero emisiones\" (zero emissions) written on its side."
+ },
+ "multi": {
+  "ok": true,
+  "seconds": 0.43,
+  "usage": {
+   "prompt_tokens": 534,
+   "completion_tokens": 51,
+   "total_tokens": 585,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "Picture A is a color block design with four equal squares: red (top-left), green (top-right), blue (bottom-left), and yellow (bottom-right).\nThe total amount in Picture B is 318.25 EUR."
+ },
+ "turn1": {
+  "ok": true,
+  "seconds": 0.2,
+  "usage": {
+   "prompt_tokens": 262,
+   "completion_tokens": 6,
+   "total_tokens": 268,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "4471-B"
+ },
+ "multiturn": {
+  "ok": true,
+  "seconds": 0.14,
+  "usage": {
+   "prompt_tokens": 290,
+   "completion_tokens": 7,
+   "total_tokens": 297,
+   "prompt_tokens_details": {
+    "cached_tokens": 267
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "318.25"
+ },
+ "sameswap": {
+  "ok": true,
+  "seconds": 0.31,
+  "usage": {
+   "prompt_tokens": 290,
+   "completion_tokens": 7,
+   "total_tokens": 297,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "742.60"
+ },
+ "changed": {
+  "ok": true,
+  "seconds": 0.27,
+  "usage": {
+   "prompt_tokens": 321,
+   "completion_tokens": 2,
+   "total_tokens": 323,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "red"
+ },
+ "text": {
+  "ok": true,
+  "seconds": 0.1,
+  "usage": {
+   "prompt_tokens": 39,
+   "completion_tokens": 4,
+   "total_tokens": 43,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "391"
+ }
+}

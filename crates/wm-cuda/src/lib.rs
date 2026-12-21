@@ -634,7 +634,8 @@ pub fn peer_link(devs: [i32; 2]) -> Result<bool> {
     if let Some(&(_, on)) = g.iter().find(|(d, _)| *d == devs) {
         return Ok(on);
     }
-    let mut on = devs[0] != devs[1] && std::env::var("WM_NVLINK").as_deref() != Ok("0");
+    // never on Pascal: the P5000s report peer access over PCIe, and using it is about 2000x slower (HARDWARE.md)
+    let mut on = devs[0] != devs[1] && compute_capability() >= 70 && std::env::var("WM_NVLINK").as_deref() != Ok("0");
     for c in 0..2 {
         if on {
             let (mut access, mut atomics) = (0, 0);

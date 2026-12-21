@@ -253,6 +253,9 @@ def main():
                         replaced=replaced, prompt_tokens=(u2 or {}).get("prompt_tokens"))
                 print(f"{now()} turn {turn}: compacted (replaced {replaced}), prompt {(usage or {}).get('prompt_tokens')}: "
                       f"recall locker {facts.index(f) + 1} {'OK' if ok else 'MISS ' + repr(str(t2)[:40])}", flush=True)
+                if not ok:   # the whole request, to replay against another build
+                    with open(os.path.join(a.out, f"miss-{turn}.json"), "w") as fh:
+                        json.dump({"status": st2, "answer": t2, "header": h2, "messages": msgs[:-1] if st2 == 200 else msgs}, fh)
         if time.monotonic() >= next_other:
             other(a, log, rng)
             next_other = time.monotonic() + a.other_every_s * rng.uniform(0.7, 1.3)

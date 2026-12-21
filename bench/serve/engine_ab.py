@@ -26,7 +26,7 @@ def ids(path):
     return [int(x) for x in path.read_text().replace("\n", ",").split(",") if x.strip()]
 
 
-def script():
+def script(long_ctx=False):
     """(kind, label, request line). Every prompt starts with its own token, so nothing is reused between them."""
     p = ROOT / "bench/m5/prompts"
     j = lambda x: ",".join(map(str, x))
@@ -41,10 +41,15 @@ def script():
     out.append(("prefill", "mix-32k-again", f"GEN 1 {j(long)}"))
     out.append(("greedy", "at-32k", f"GEN 160 logprobs=5 {j(long + [198, 785])}"))
     out.append(("sampled", "at-32k", f"GEN 200 temperature=0.7 top_k=20 top_p=0.8 seed=11 {j(long + [198, 785, 1150])}"))
+    if long_ctx:  # --long: ~112K tokens, the three mix fixtures back to back
+        big = [5000] + ids(CTX / "mix-64k.tokens") + ids(CTX / "mix-32k.tokens") + ids(CTX / "mix-16k.tokens")
+        out.append(("prefill", "112k", f"GEN 1 {j(big)}"))
+        out.append(("greedy", "at-112k", f"GEN 160 logprobs=5 {j(big + [198, 785])}"))
+        out.append(("sampled", "at-112k", f"GEN 200 temperature=0.7 top_k=20 top_p=0.8 seed=11 {j(big + [198, 785, 1150])}"))
     return out
 
 
-def run(exe, env_extra, extra_args, reps, log):
+def run(exe, env_extra, extra_args, reps, log, long_ctx=False):
     cmd = [exe, "--serve", "--max-context", "147456", "--no-embed", "--vram-reserve-mib", "700", "--layer-split", "auto", *extra_args, *W]
     env = {**os.environ, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "WM_Q8_PLANES": "1", "WM_GRAPH": "1", "WM_SPEC_LENIENT": "0", **env_extra}
     with open(log, "w") as err:
@@ -54,7 +59,7 @@ def run(exe, env_extra, extra_args, reps, log):
                 break
         rows = []
         for rep in range(reps):
-            for kind, label, req in script():
+            for kind, label, req in script(long_ctx):
                 t = time.time()
                 p.stdin.write(req + "\n")
                 p.stdin.flush()
@@ -91,6 +96,7 @@ def main():
     ap.add_argument("--order", default="abba")
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--long", action="store_true", help="add a ~112K-token prompt and decode at that length")
     args, extra = ap.parse_known_args()
     arms = {}
     for a in args.arm:
@@ -102,7 +108,7 @@ def main():
     runs = []
     for i, name in enumerate(args.order):
         exe, env = arms[name]
-        rows = run(exe, env, extra, args.reps, out / f"engine-{i}-{name}.log")
+        rows = run(exe, env, extra, args.reps, out / f"engine-{i}-{name}.log", args.long)
         runs.append((name, rows))
         print(f"run {i} ({name}) done", flush=True)
     # identity: every run must give the same lines for every request
@@ -113,7 +119,7 @@ def main():
         for r in rows:
             table.setdefault((r["kind"], r["label"]), {}).setdefault(name, []).append(rate(r))
     summary = {"arms": {k: {"exe": v[0], "env": v[1]} for k, v in arms.items()}, "order": args.order, "reps": args.reps,
-               "extra_args": extra, "differ": differ, "rates": {}}
+               "extra_args": extra, "long": args.long, "differ": differ, "rates": {}}
     names = sorted(arms)
     print(f"{'kind':8} {'label':14} " + " ".join(f"{n:>9}" for n in names) + "   change (t/s, median)")
     for key, by in table.items():
