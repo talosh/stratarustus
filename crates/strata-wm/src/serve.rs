@@ -932,8 +932,7 @@ impl Server<'_> {
         // SC-2: a background session that holds more of this prompt than the foreground becomes the foreground
         // (a job's session holds text only: it is used when the request's pictures all come after it)
         self.bg_take_lines();
-        self.bg.fg_s = 0.0;
-        self.bg.bg_s = 0.0;
+        self.bg_new_request();
         let adopted = self.bg_adopt(&q.ids, req_spans);
         // prefix reuse: continue when the prompt extends what the state holds (V1: pictures compare by key)
         let common = self.resident.iter().zip(&q.ids).take_while(|(a, b)| a == b).count();

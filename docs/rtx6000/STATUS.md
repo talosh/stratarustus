@@ -1,4 +1,40 @@
-# STATUS — branches `seamless-rtx` / `seamless-rtx-nvlink` (2x Quadro RTX 6000) — 2026-12-21
+# STATUS — branch `seamless-rtx-em7` (from `seamless-rtx-nvlink`; 2x Quadro RTX 6000) — 2026-12-22
+
+Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T067). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+
+## 2026-12-22 overnight (T056–T067)
+
+**Deployed (see the last paragraph for the time):**
+- **EM7 (T058).** The P5000 line's CPU embedding service, ported (commit 4ed9a2b): embeddings run on the CPU by default
+  (6 threads, nice 10); the GPU backend is opt-in (`backend="cuda"`). While eight 430-token embedding batches ran back to back, decode at 30K
+  context was 254–256 t/s on the CPU backend (-0.4%, noise) against 156–159 t/s on the GPU backend (**-39%**); batch 1.79 s against 0.03 s. Vectors
+  agree with the GPU's to 1-cos <= 3.8e-13.
+- **Background jobs on sm_70+ (T064–T066, `serve_bg.rs`).** While the foreground decodes, a job (compaction prefill) is fed in 512-row slices
+  instead of 8-row windows (4.2x the rows per unit of decode loss: 5632 against 1328 rows during one long reply, same -25% decode tax). Two things
+  make that safe for short replies: the share accounting carries the background's overshoot into the next request (`WM_BG_CARRY`), and
+  the idle slice right after a request is a ramp of 8-row windows for 0.3 s, then 512 rows, then 1024 rows after 5 s of quiet (`WM_BG_RAMP`).
+  14 short resumed replies with a job queued: -33.0% against alone with the old windows, **-18.9%** now; first-token wait 241 -> 26 ms; idle job 2234 -> 2548 t/s.
+  Soak (4 x 20 min, a b b a, T067): compaction time, recall and failures equal; decode during compaction median 205 -> 210 / 241 t/s; the price is the
+  slowest 10% of decode at 94 t/s instead of 136 (the slice pauses, up to ~250 ms between tokens; a voice stream would hear it).
+  Revert only this: `WM_BG_WIN_ROWS=8 WM_BG_CHUNK=128 WM_BG_CARRY=0 WM_BG_RAMP=0` in `bin/run.sh`. Pascal is unchanged (`after_pascal()` gate).
+- Output identical to the previous production binary (`engine_ab`, sc165-final-ab; speed -0.1 to -0.8%, within noise).
+
+**Rejected / explained:** idle slices of 2048 / 4096 rows (job +50–58% t/s but an arriving request waits 600 / 1100 ms, T059); `WM_BG_CHUNK` has no effect
+while the foreground decodes (T060, the job goes through windows); longer windows (T061); keeping the prompt-pass buffers (`WM_PF_KEEP`, 5–35 ms per call, ~1 GB per card, T063);
+GPU memory clock (cannot be raised on this card, T056); `performance` governor (helps only decode with logprobs, T057; set at runtime, lost on reboot).
+
+**What the real production logs said** (2026-12-20 11:54 → 12-21 06:52, the old build): 22 compactions (median job 93 s, max 634); decode 173 t/s with no job,
+~105 while one runs (-38%); 82 big fresh re-reads (3.3M tokens, ~900 s) that the SC144 port already removed (0 in every soak since). **110 replies a day
+ended with "reached max tokens while still thinking" (requests with max_tokens 100–300 and thinking on): proposal, not done** — give `reasoning_budget()`
+in `serve/server.py` an automatic budget of about half of `max_tokens` when the client sets none.
+
+**Open:** (1) governor `performance` should survive a reboot (a service or boot setting: ask the owner); (2) HTTP-level response time under both governors;
+(3) the new background slices have not seen real traffic; (4) `seamless-mem` (P5000) still has the T052 memory-loss bug; (5) the 2nd governor round (T057), one unexplained 4.5 min process.
+
+**BUILD NOTE:** always `export WM_CUDA_ARCH=sm_61,sm_75` before `cargo build --release -p strata-wm` (default is sm_61 only, which runs Pascal kernels on RTX:
+outputs differ, pictures fail). Check any new binary with `engine_ab.py` (must say IDENTICAL).
+
+## 2026-12-21 (production before the overnight work)
 
 Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T055). Switches and gates: `docs/rtx6000/HANDOVER.md`.
 

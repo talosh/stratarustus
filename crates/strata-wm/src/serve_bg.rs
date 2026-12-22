@@ -119,6 +119,16 @@ pub(super) struct Cfg {
     pub fault: String,
     /// between two foreground decode steps, background slices stop once they took this long (the gap they add)
     pub gap_ms: f64,
+    /// T065: a request's share accounting starts with the background's overshoot of the previous requests (a slice runs
+    /// whole, so the first slice of every request was free: 512 rows cost a short reply a third of its speed), and slices
+    /// run while the foreground is idle do not count against it (`WM_BG_CARRY=0` reverts; sm_70+ only)
+    pub carry: bool,
+    /// T066: while the foreground is idle, the first `ramp_s` seconds after its last decode step feed the job through
+    /// 8-row windows (a request that follows at once waits about 10 ms, not a whole slice), then `chunk_idle` rows, and
+    /// after `far_s` quiet seconds `chunk_far` rows. Needs `carry` (sm_70+); `WM_BG_RAMP=0` turns the ramp off
+    pub ramp_s: f64,
+    pub far_s: f64,
+    pub chunk_far: usize,
 }
 impl Cfg {
     pub fn from_env() -> Self {
@@ -127,10 +137,12 @@ impl Cfg {
             share: num("WM_BG_SHARE", 0.25).clamp(0.0, 0.9),
             // T050: speculative decoding for background jobs; on after Pascal (`WM_BG_SPEC=0` / `1`: never / always)
             spec: std::env::var("WM_BG_SPEC").ok().map_or(wm_engine::after_pascal(), |v| v != "0"),
-            chunk: num("WM_BG_CHUNK", 128.0).clamp(8.0, 4096.0) as usize,
+            // T064: sm_70+ feeds a job in 512-row slices while the foreground decodes (4.2x the rows per decode tax of the
+            // 8-row windows; a slice pauses the foreground for about 250 ms); Pascal keeps 128 rows and the windows
+            chunk: num("WM_BG_CHUNK", if wm_engine::after_pascal() { 512.0 } else { 128.0 }).clamp(8.0, 4096.0) as usize,
             chunk_idle: num("WM_BG_CHUNK_IDLE", 512.0).clamp(8.0, 8192.0) as usize,
             chunk_max: num("WM_BG_CHUNK_MAX", 8192.0).clamp(8.0, 8192.0) as usize,
-            win_rows: num("WM_BG_WIN_ROWS", 8.0).clamp(0.0, 256.0) as usize,
+            win_rows: num("WM_BG_WIN_ROWS", if wm_engine::after_pascal() { 0.0 } else { 8.0 }).clamp(0.0, 256.0) as usize,
             sessions: num("WM_BG_SESSIONS", 1.0).clamp(0.0, 8.0) as usize,
             min_free_mb: num("WM_BG_MIN_FREE_MB", 1536.0) as usize,
             reserve_mb: num("WM_BG_RESERVE_MB", num("WM_BG_MIN_FREE_MB", 1536.0)) as usize,
@@ -141,6 +153,10 @@ impl Cfg {
             keep_old: std::env::var("WM_BG_KEEP_OLD").as_deref() == Ok("1"),
             fault: std::env::var("WM_BG_FAULT").unwrap_or_default(),
             gap_ms: num("WM_BG_GAP_MS", 40.0).clamp(1.0, 1000.0),
+            carry: std::env::var("WM_BG_CARRY").as_deref() != Ok("0") && wm_engine::after_pascal(),
+            ramp_s: if std::env::var("WM_BG_RAMP").as_deref() == Ok("0") { 0.0 } else { num("WM_BG_RAMP_S", 0.3) },
+            far_s: num("WM_BG_FAR_S", 5.0),
+            chunk_far: num("WM_BG_CHUNK_FAR", 1024.0).clamp(8.0, 8192.0) as usize,
         }
     }
 }
@@ -161,11 +177,13 @@ pub(super) struct Bg {
     pub failed: u64,
     /// SC144-7: the reserve last given to the engine (bytes)
     pub reserve_set: usize,
+    /// T066: when the foreground last decoded or began a request
+    pub last_fg: Instant,
 }
 
 impl Bg {
     pub fn new() -> Self {
-        Bg { cfg: Cfg::from_env(), pool: vec![], jobs: VecDeque::new(), next_sess: 1, mode: Mode::FullSpeed, fg_s: 0.0, bg_s: 0.0, slices: 0, adopted: 0, failed: 0, reserve_set: 0 }
+        Bg { cfg: Cfg::from_env(), pool: vec![], jobs: VecDeque::new(), next_sess: 1, mode: Mode::FullSpeed, fg_s: 0.0, bg_s: 0.0, slices: 0, adopted: 0, failed: 0, reserve_set: 0, last_fg: Instant::now() }
     }
     fn sess_mut(&mut self, id: u64) -> Option<&mut Sess> {
         self.pool.iter_mut().find(|s| s.id == id)
@@ -525,7 +543,9 @@ impl Server<'_> {
             }
         }
         self.bg.slices += 1;
-        self.bg.bg_s += t.elapsed().as_secs_f64();
+        if !(idle && self.bg.cfg.carry) {
+            self.bg.bg_s += t.elapsed().as_secs_f64();
+        }
         true
     }
 
@@ -536,12 +556,18 @@ impl Server<'_> {
         // the foreground's work is finished before a background session uses the shared kernel scratch
         self.en.sync()?;
         let asked = matches!(self.bg.jobs.front().map(|j| &j.work), Some(Work::Prefill { chunk }) if *chunk > 0);
+        // T066: how long the foreground has been quiet (idle slices only, with `carry`)
+        let quiet = self.bg.last_fg.elapsed().as_secs_f64();
+        let ramp = idle && self.bg.cfg.carry && self.bg.cfg.ramp_s > 0.0;
         let chunk = match self.bg.jobs.front().map(|j| &j.work) {
             Some(Work::Prefill { chunk }) if *chunk > 0 => *chunk,
+            _ if idle && ramp && quiet >= self.bg.cfg.far_s => self.bg.cfg.chunk_far,
             _ if idle => self.bg.cfg.chunk_idle,
             _ => self.bg.cfg.chunk,
         }
         .min(self.bg.cfg.chunk_max);
+        // windows: between foreground tokens (`win_rows`), or just after the foreground's last one (the ramp)
+        let (use_win, win_n) = if idle { (ramp && quiet < self.bg.cfg.ramp_s, 8) } else { (self.bg.cfg.win_rows > 0, self.bg.cfg.win_rows) };
         let en = &self.en;
         let bg = &mut self.bg;
         let job = bg.jobs.front_mut().unwrap();
@@ -552,10 +578,10 @@ impl Server<'_> {
         // the prompt: all but its last token
         if fed + 1 < n {
             // between foreground tokens: decode's windows where the session allows them (resident KV), else a chunk
-            let win = if idle || asked || bg.cfg.win_rows == 0 { None } else { en.short_window(&sess.st) };
+            let win = if asked || !use_win { None } else { en.short_window(&sess.st) };
             let b = match win {
                 Some(w) => {
-                    let b = (fed + bg.cfg.win_rows).min(n - 1);
+                    let b = (fed + win_n).min(n - 1);
                     en.feed_rows(&mut sess.st, &job.ids[fed..b], job.ids[b], w)?;
                     b
                 }
@@ -638,11 +664,22 @@ impl Server<'_> {
         Ok(())
     }
 
+    /// A foreground request begins: the busy-time counters restart (T065: with `carry`, the background's overshoot of the
+    /// share so far, at most a second, is the new request's starting debt).
+    pub(super) fn bg_new_request(&mut self) {
+        let b = &mut self.bg;
+        let ratio = b.cfg.share / (1.0 - b.cfg.share);
+        b.bg_s = if b.cfg.carry { (b.bg_s - ratio * b.fg_s).clamp(0.0, 1.0) } else { 0.0 };
+        b.fg_s = 0.0;
+        b.last_fg = Instant::now();
+    }
+
     /// Between foreground decode steps: a background slice if the share allows it. `fg`: the foreground's busy time
     /// since the last call.
     pub(super) fn bg_between(&mut self, fg: f64) {
         self.bg_take_lines();
         self.bg.fg_s += fg;
+        self.bg.last_fg = Instant::now();
         // as many slices as the share allows, until they add `gap_ms` to the foreground's token gap
         let t = Instant::now();
         while !self.bg.jobs.is_empty()
