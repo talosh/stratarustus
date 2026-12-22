@@ -39,6 +39,8 @@ def now():
 def http(url, body=None, headers=None, timeout=900, stream=False, cancel_after=None):
     """-> (status, text, usage, ttft, wall, header) for a chat request; a JSON body otherwise."""
     h = {"Content-Type": "application/json", **(headers or {})}
+    if os.environ.get("SOAK_API_KEY"):                      # a server that wants a key (the Rust one always does)
+        h.setdefault("Authorization", "Bearer " + os.environ["SOAK_API_KEY"])
     req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, headers=h)
     t0 = time.monotonic()
     try:
