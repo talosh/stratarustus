@@ -148,10 +148,11 @@ impl Cfg {
             chunk_max: num("WM_BG_CHUNK_MAX", 8192.0).clamp(8.0, 8192.0) as usize,
             win_rows: num("WM_BG_WIN_ROWS", if wm_engine::after_pascal() { 0.0 } else { 8.0 }).clamp(0.0, 256.0) as usize,
             sessions: num("WM_BG_SESSIONS", 1.0).clamp(0.0, 8.0) as usize,
-            min_free_mb: num("WM_BG_MIN_FREE_MB", 1536.0) as usize,
+            // 16 GB cards: 492 MiB, what a background session needs there (P5000 line, SC144-1 / SC144-7 measurement); 24 GB: 1536
+            min_free_mb: num("WM_BG_MIN_FREE_MB", if tight() { 492.0 } else { 1536.0 }) as usize,
             // SC144-11: the threshold plus 64 MiB (small allocations after promotion took the margin: 483-487 MiB free
             // against 492 in production 2026-12-21)
-            reserve_mb: num("WM_BG_RESERVE_MB", num("WM_BG_MIN_FREE_MB", 1536.0) + if tight() { 64.0 } else { 0.0 }) as usize,
+            reserve_mb: num("WM_BG_RESERVE_MB", num("WM_BG_MIN_FREE_MB", if tight() { 492.0 } else { 1536.0 }) + if tight() { 64.0 } else { 0.0 }) as usize,
             reserve_hold_s: num("WM_BG_RESERVE_HOLD_S", if tight() { 120.0 } else { 0.0 }),
             park_slots: num("WM_PARK_SLOTS", if tight() { 2.0 } else { 1.0 }) as usize,
             demote: std::env::var("WM_BG_DEMOTE").as_deref() != Ok("0"),
