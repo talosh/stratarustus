@@ -8,7 +8,7 @@
 // Known gaps (Python accepts, this refuses or differs): NaN / Infinity in tool arguments, integers beyond 64 bits (they become floats),
 // lone UTF-16 surrogates in JSON strings.
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 type R<T> = Result<T, String>;
 
@@ -289,6 +289,29 @@ impl Lenient {
 }
 
 const LENIENT_MAX: usize = 1 << 20;
+
+/// `lenient_json`: the JSON array or object `text` was meant to be, read past the slips of `Lenient` (None for anything else).
+/// Valid JSON is not its business: callers try the strict reader first.
+pub fn lenient_json(text: &str) -> Option<Value> {
+    let mut t = text.trim_matches(crate::mini_re::py_space);
+    let fence = crate::mini_re::Re::new("```[ \t]*(?:json)?[ \t]*\r?\n\\s*", "I");
+    let owned;
+    if let Some(m) = fence.match_at(t, 0) {
+        let rest = t[m[0].unwrap().1..].trim_end_matches(crate::mini_re::py_space);
+        owned = rest.strip_suffix("```").map_or(rest, |r| r.trim_end_matches(crate::mini_re::py_space)).to_string();
+        t = &owned;
+    }
+    if !(t.starts_with('[') || t.starts_with('{')) || t.len() > LENIENT_MAX {
+        return None;
+    }
+    let mut r = Lenient::new(t);
+    let v = r.value(0).ok()?;
+    let rest: String = r.s[r.i.min(r.s.len())..].iter().collect();
+    if !rest.trim_matches(|c: char| "]}) \t\r\n".contains(c)).is_empty() {
+        return None;
+    }
+    Some(v)
+}
 
 /// `cut_arguments`: the members a call's arguments got before the text ended inside them.
 fn cut_arguments(text: &str) -> Option<Map<String, Value>> {
@@ -867,6 +890,92 @@ impl ChainCache {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------- tools the conversation called
+
+fn result_text(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .map(|p| match p {
+                Value::Object(o) => o.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+                other => other.to_string().trim_matches('"').to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+fn refusal(text: &str) -> bool {
+    static R: std::sync::OnceLock<crate::mini_re::Re> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        crate::mini_re::Re::new(
+            r"NoSuchTool|rejected before execution|unavailable tool|unknown tool|no such tool|tool '?[\w.:-]+'? (?:does not exist|is not available|not found)",
+            "I",
+        )
+    })
+    .search(text, 0)
+    .is_some()
+}
+
+/// `_history_call_names` (Chat Completions part): the tool names the conversation's own assistant turns called, in order. A name every
+/// call of which the client refused (its result says the tool does not exist) is left out (#6120).
+pub fn history_call_names(messages: &[Value]) -> Vec<String> {
+    let mut calls: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let mut results: HashMap<String, String> = HashMap::new();
+    for m in messages {
+        let Some(m) = m.as_object() else { continue };
+        let role = m.get("role").and_then(Value::as_str);
+        if role == Some("tool") {
+            if let Some(id) = m.get("tool_call_id").and_then(Value::as_str) {
+                results.insert(id.to_string(), result_text(m.get("content").unwrap_or(&Value::Null)));
+            }
+        }
+        if role != Some("assistant") {
+            continue;
+        }
+        for call in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+            calls.push((
+                call.pointer("/function/name").and_then(Value::as_str).map(String::from),
+                call.get("id").and_then(Value::as_str).map(String::from),
+            ));
+        }
+    }
+    let mut kept: Vec<(Option<String>, bool)> = Vec::new();
+    for (name, id) in &calls {
+        let refused = id.as_ref().and_then(|i| results.get(i)).is_some_and(|t| refusal(t));
+        match kept.iter_mut().find(|(n, _)| n == name) {
+            Some(e) => e.1 = e.1 || !refused,
+            None => kept.push((name.clone(), !refused)),
+        }
+    }
+    let mut names: Vec<String> = Vec::new();
+    for (name, _) in &calls {
+        if let Some(n) = name {
+            if kept.iter().any(|(k, ok)| k.as_ref() == Some(n) && *ok) && !names.contains(n) {
+                names.push(n.clone());
+            }
+        }
+    }
+    names
+}
+
+/// `with_history_tools`: a tool the conversation called earlier counts as declared even when this turn's `tools` no longer lists it
+/// (nothing is added when the request declared no tools at all). The tools are flat (`name`, `parameters`).
+pub fn with_history_tools(mut tools: Vec<Value>, names: &[String]) -> Vec<Value> {
+    if tools.is_empty() {
+        return tools;
+    }
+    let mut have: HashSet<String> = tools.iter().filter_map(|t| t.get("name").and_then(Value::as_str).map(String::from)).collect();
+    for name in names {
+        if !name.is_empty() && have.insert(name.clone()) {
+            tools.push(serde_json::json!({"name": name, "parameters": {"type": "object", "properties": {}}}));
+        }
+    }
+    tools
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,6 +991,22 @@ mod tests {
         assert_eq!(sha(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         assert_eq!(sha(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert_eq!(sha(&[b'a'; 1000]), "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
+    }
+
+    #[test]
+    fn history_tools_rule() {
+        let m: Vec<Value> = serde_json::from_str(r#"[
+          {"role":"user","content":"go"},
+          {"role":"assistant","content":null,"tool_calls":[{"id":"a","function":{"name":"edit"}},{"id":"b","function":{"name":"read"}},{"id":"c","function":{"name":"gone"}}]},
+          {"role":"tool","tool_call_id":"a","content":"ok"},
+          {"role":"tool","tool_call_id":"b","content":[{"type":"text","text":"fine"}]},
+          {"role":"tool","tool_call_id":"c","content":"AI_NoSuchToolError: Model tried to call unavailable tool 'gone'"}]"#).unwrap();
+        assert_eq!(history_call_names(&m), vec!["edit".to_string(), "read".to_string()]);
+        let tools = vec![serde_json::json!({"name":"read","parameters":{}})];
+        let out = with_history_tools(tools.clone(), &history_call_names(&m));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1]["name"], "edit");
+        assert_eq!(with_history_tools(Vec::new(), &["x".to_string()]).len(), 0);
     }
 
     #[test]

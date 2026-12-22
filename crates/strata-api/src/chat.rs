@@ -6,7 +6,8 @@ use crate::{
 use hyper::StatusCode;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, VecDeque};
+use crate::toolparse::{py_dumps, Call, Ev, Parser};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -270,9 +271,10 @@ pub async fn handle(api: Api, headers: hyper::HeaderMap, body: hyper::body::Byte
 }
 
 /// The engine request for a prepared prompt: the output limit and the sampling settings (the Python server's defaults by thinking mode).
-pub fn generate_for(request: &mut Request, prompt_ids: Vec<u32>, thinking: bool, available: usize) -> Result<Generate, ApiError> {
+pub fn generate_for(request: &mut Request, prompt_ids: Vec<u32>, thinking: bool, context: usize) -> Result<Generate, ApiError> {
+    let available = context.saturating_sub(prompt_ids.len());
     if available == 0 {
-        return Err(bad("prompt exceeds the engine context"));
+        return Err(bad(format!("request exceeds the context window: prompt ({} tokens) leaves no room to answer in the context ({context}); requests are never truncated", prompt_ids.len())));
     }
     if [request.max_completion_tokens, request.max_tokens]
         .into_iter()
@@ -304,9 +306,11 @@ pub fn generate_for(request: &mut Request, prompt_ids: Vec<u32>, thinking: bool,
         }),
         min_p: request.min_p,
         seed: request.seed,
+        // the model card's presence penalty is not applied to a request that asks for temperature 0: a penalty makes the
+        // engine sample from its logits, so the answer would no longer be the greedy one (Python: `model_card_sampling(.., greedy)`)
         presence_penalty: request
             .presence_penalty
-            .or(Some(if thinking { 0.0 } else { 1.5 })),
+            .or(Some(if thinking || request.temperature.is_some_and(|t| t <= 0.0) { 0.0 } else { 1.5 })),
         frequency_penalty: request.frequency_penalty,
         repetition_penalty: request.repetition_penalty,
         penalty_last_n: request.penalty_last_n,
@@ -354,9 +358,8 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         return Err(bad("forced tool_choice currently requires thinking off")); // TODO(G2): the Python server opens the call after the thinking
     }
     let seam_header = seam.as_ref().map(|(replaced, base)| crate::seamless::header(*replaced, base, prompt_ids.len(), None));
-    let available = api.context().saturating_sub(prompt_ids.len());
-    let generation = generate_for(&mut request, prompt_ids, thinking, available)?;
-    let (events, stop) = submit(&api, &generation)?;
+    let generation = generate_for(&mut request, prompt_ids, thinking, api.context())?;
+    let (events, stop) = submit(&api, &generation, true)?;
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -373,13 +376,18 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         tokenizer,
         events,
         stop: Some(stop),
-        output: Output::new(thinking, stops, tools),
+        output: Output::new(thinking, stops, tools, &crate::normalize::history_call_names(&view)),
         utf8: Vec::new(),
         probabilities: VecDeque::new(),
         seen: 0,
+        thinking: 0,
+        carry: Vec::new(),
+        ended: false,
     };
     if let Some(opening) = forced {
-        reader.output.push(&opening, false);
+        // without thinking the prompt ends where the forced call opens: the parser reads it as if the model had written it
+        let deltas = reader.output.push(&opening);
+        reader.carry = deltas.into_iter().map(|d| (d, None)).collect();
     }
     if request.stream {
         let (out, rx) = mpsc::channel(8);
@@ -391,9 +399,11 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         ));
         Ok(with_header(sse_response(ReceiverStream::new(rx)), &seam_header))
     } else {
+        // The Python server builds this reply from the same chunks the stream sends (`openai_collect`): the calls are merged by index, a
+        // call the output ended inside is dropped unless the turn is `tool_calls`, and reasoning equal to the answer is not sent twice.
         let mut answer = String::new();
         let mut reasoning = String::new();
-        let mut calls = Vec::new();
+        let mut calls: Vec<(String, String, String)> = Vec::new();
         let mut logprobs = Map::new();
         loop {
             let (deltas, done) = reader.next().await?;
@@ -405,19 +415,37 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
                 match delta {
                     Delta::Text(Channel::Content, text) => answer.push_str(&text),
                     Delta::Text(Channel::Reasoning, text) => reasoning.push_str(&text),
-                    Delta::Tool(call) => calls.push(response.tool(calls.len(), &call)),
+                    Delta::ToolStart(id, name) => calls.push((id, name, String::new())),
+                    Delta::ToolArgs(id, text) => {
+                        if let Some(c) = calls.iter_mut().find(|c| c.0 == id) {
+                            c.2.push_str(&text);
+                        }
+                    }
+                    Delta::Tool(call) => {
+                        if !calls.iter().any(|c| c.0 == call.id) {
+                            let args = py_dumps(&Value::Object(call.arguments.clone()));
+                            calls.push((call.id, call.name, args));
+                        }
+                    }
                 }
             }
             if let Some((finish, usage)) = done {
-                let mut message = json!({"role": "assistant", "content": answer});
+                if finish != "tool_calls" {
+                    calls.retain(|c| serde_json::from_str::<Value>(&c.2).is_ok());
+                }
+                if !reasoning.trim().is_empty() && reasoning.trim() == answer.trim() {
+                    reasoning.clear();
+                }
+                let mut message = json!({"role": "assistant", "content": if answer.is_empty() && !calls.is_empty() { Value::Null } else { json!(answer) }});
                 if !reasoning.is_empty() {
                     message["reasoning_content"] = json!(reasoning);
                 }
                 if !calls.is_empty() {
-                    if answer.is_empty() {
-                        message["content"] = Value::Null;
-                    }
-                    message["tool_calls"] = json!(calls);
+                    let tool_calls: Vec<Value> = calls
+                        .iter()
+                        .map(|(id, name, args)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}}))
+                        .collect();
+                    message["tool_calls"] = json!(tool_calls);
                 }
                 let mut choice = json!({"index": 0, "message": message, "finish_reason": finish});
                 if request.logprobs {
@@ -442,9 +470,9 @@ struct Completion {
 }
 
 impl Completion {
-    fn tool(&self, index: usize, call: &Call) -> Value {
-        json!({"id": format!("call_{}_{index}", &self.id[9..]), "type": "function",
-            "function": {"name": call.name, "arguments": call.arguments.to_string()}})
+    fn tool(&self, call: &Call) -> Value {
+        json!({"id": call.id, "type": "function",
+            "function": {"name": call.name, "arguments": py_dumps(&Value::Object(call.arguments.clone()))}})
     }
 
     fn chunk(&self, choices: Value, usage: Option<Value>) -> String {
@@ -475,6 +503,7 @@ async fn stream(
     let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut index = 0;
+    let mut streamed: HashMap<String, usize> = HashMap::new();
     loop {
         let result = tokio::select! {
             _ = out.closed() => return,
@@ -514,8 +543,19 @@ async fn stream(
             let delta = match delta {
                 Delta::Text(Channel::Content, text) => json!({"content": text}),
                 Delta::Text(Channel::Reasoning, text) => json!({"reasoning_content": text}),
+                Delta::ToolStart(id, name) => {
+                    streamed.insert(id.clone(), index);
+                    index += 1;
+                    json!({"tool_calls": [{"index": index - 1, "id": id, "type": "function", "function": {"name": name, "arguments": ""}}]})
+                }
+                Delta::ToolArgs(id, text) => match streamed.get(&id) {
+                    Some(n) => json!({"tool_calls": [{"index": n, "function": {"arguments": text}}]}),
+                    None => continue,
+                },
+                // a call that was streamed is finished; its arguments went out in pieces
+                Delta::Tool(call) if streamed.contains_key(&call.id) => continue,
                 Delta::Tool(call) => {
-                    let mut tool = response.tool(index, &call);
+                    let mut tool = response.tool(&call);
                     tool["index"] = json!(index);
                     index += 1;
                     json!({"tool_calls": [tool]})
@@ -565,6 +605,12 @@ struct Reader {
     probabilities: VecDeque<(String, Value)>,
     /// token events read so far
     seen: usize,
+    /// tokens written while thinking (Python: counted as the token arrives, so the `</think>` token counts too)
+    thinking: usize,
+    /// deltas made before the first token (the opening of a forced call), sent with the first read
+    carry: Vec<AnnotatedDelta>,
+    /// a stop token (`<|im_end|>`, `<|endoftext|>`) was read: the Python server's finish is "stop" only then, "length" otherwise
+    ended: bool,
 }
 
 type Terminal = (&'static str, Value);
@@ -572,14 +618,23 @@ type AnnotatedDelta = (Delta, Option<Vec<Value>>);
 
 impl Reader {
     async fn next(&mut self) -> Result<(Vec<AnnotatedDelta>, Option<Terminal>), ApiError> {
+        if !self.carry.is_empty() {
+            return Ok((std::mem::take(&mut self.carry), None));
+        }
         match self.events.recv().await.ok_or_else(unavailable)? {
             Event::Token {
                 id: 248044 | 248046,
                 ..
-            } => Ok((Vec::new(), None)),
+            } => {
+                self.ended = true;
+                Ok((Vec::new(), None))
+            }
             Event::Token { id, probabilities } => {
                 if !self.output.stopped {
                     self.seen += 1;
+                    if self.output.reasoning_now() {
+                        self.thinking += 1;
+                    }
                 }
                 let bytes = self.tokenizer.bytes(id).ok_or(api_error(
                     StatusCode::BAD_GATEWAY,
@@ -589,7 +644,7 @@ impl Reader {
                 let (text, consumed) = decode_prefix(&self.utf8);
                 self.utf8.drain(..consumed);
                 if let Some(probabilities) =
-                    probabilities.filter(|_| !self.output.tool && !self.output.stopped)
+                    probabilities.filter(|_| !self.output.in_call() && !self.output.stopped)
                 {
                     let alternatives: Vec<_> = probabilities.alternatives.into_iter()
                         .filter_map(|(id, value)| {
@@ -600,14 +655,14 @@ impl Reader {
                         "token": text, "bytes": bytes, "logprob": probabilities.logprob, "top_logprobs": alternatives
                     })));
                 }
-                let deltas = self.output.push(&text, false);
+                let deltas = self.output.push(&text);
                 if self.output.stopped {
                     if let Some(stop) = self.stop.take() {
                         let _ = stop.send(());
                     }
                 }
                 let deltas = self.annotate(deltas);
-                if self.output.tool || self.output.stopped {
+                if self.output.in_call() || self.output.stopped {
                     self.probabilities.clear();
                 }
                 Ok((deltas, None))
@@ -624,17 +679,22 @@ impl Reader {
                         "engine cancelled generation",
                     ));
                 }
-                let deltas = self.output.push(&String::from_utf8_lossy(&self.utf8), true);
+                // the engine's reason, or "stop" when a stop string ended the reply
+                let reason = if self.output.stopped || self.ended { "stop" } else { "length" };
+                let mut deltas = Vec::new();
+                if !self.utf8.is_empty() {
+                    let rest = String::from_utf8_lossy(&self.utf8).into_owned();
+                    deltas.extend(self.output.push(&rest));
+                }
+                deltas.extend(self.output.finish(reason));
                 // a stop string ends the reply where it was found: the tokens read so far are the reply's (the engine may have made more before the STOP arrived)
                 let completion_tokens = if self.output.stopped { self.seen } else { completion_tokens };
-                let finish = if self.output.calls > 0 {
-                    "tool_calls"
-                } else if self.output.truncated {
-                    "length"
-                } else if self.output.stopped || finish_reason != "length" {
-                    "stop"
-                } else {
-                    "length"
+                // Python: "tool_calls" only for a turn that ended on its own with every announced call finished; a call cut off keeps the engine's reason
+                let finish = if self.output.whole() && reason == "stop" { "tool_calls" } else if reason == "cancel" { "stop" } else { reason };
+                let finish: &'static str = match finish {
+                    "tool_calls" => "tool_calls",
+                    "length" => "length",
+                    _ => "stop",
                 };
                 Ok((
                     self.annotate(deltas),
@@ -643,7 +703,8 @@ impl Reader {
                         json!({
                             "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
                             "total_tokens": prompt_tokens + completion_tokens,
-                            "prompt_tokens_details": {"cached_tokens": reused_tokens}
+                            "prompt_tokens_details": {"cached_tokens": reused_tokens},
+                            "completion_tokens_details": {"reasoning_tokens": self.thinking}
                         }),
                     )),
                 ))
@@ -657,7 +718,7 @@ impl Reader {
             .map(|delta| {
                 let entries = match &delta {
                     Delta::Text(_, text) => self.take_probabilities(text),
-                    Delta::Tool(_) => None,
+                    _ => None,
                 };
                 (delta, entries)
             })
@@ -742,189 +803,166 @@ impl Channel {
 
 enum Delta {
     Text(Channel, String),
+    /// stream_tools: the model has started writing a call
+    ToolStart(String, String),
+    /// stream_tools: a piece of that call's JSON arguments
+    ToolArgs(String, String),
     Tool(Call),
 }
 
-struct Call {
-    name: String,
-    arguments: Value,
+/// The Python server's `StopMatcher`: the answer's text cut at the first stop string; what could still be the start of one is held back.
+struct StopMatcher {
+    stops: Vec<String>,
+    held: String,
+    hit: bool,
 }
 
+impl StopMatcher {
+    fn push(&mut self, text: &str) -> String {
+        if self.hit {
+            return String::new();
+        }
+        let buf = format!("{}{}", self.held, text);
+        let first = self.stops.iter().filter_map(|s| buf.find(s.as_str()).map(|i| (i, s))).min_by_key(|(i, _)| *i);
+        if let Some((i, _)) = first {
+            self.held.clear();
+            self.hit = true;
+            return buf[..i].to_string();
+        }
+        let mut keep = 0;
+        for s in &self.stops {
+            let max = s.len().saturating_sub(1).min(buf.len());
+            for k in (keep + 1..=max).rev() {
+                if s.is_char_boundary(k) && buf.is_char_boundary(buf.len() - k) && buf.ends_with(&s[..k]) {
+                    keep = k;
+                    break;
+                }
+            }
+        }
+        self.held = buf[buf.len() - keep..].to_string();
+        buf[..buf.len() - keep].to_string()
+    }
+
+    fn flush(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+}
+
+/// The reply as the client sees it: the parser's events (reasoning, answer, tool calls), the answer cut at a stop string.
 struct Output {
-    buffer: String,
-    channel: Channel,
-    tool: bool,
-    parse_tools: bool,
-    tools: Arc<Vec<Value>>,
-    stops: Vec<String>,
+    parser: Parser,
+    matcher: Option<StopMatcher>,
     stopped: bool,
+    /// calls announced (`ToolStart`) and calls finished (`Call`), by id: a turn is `tool_calls` only when every announced call finished
+    started: Vec<String>,
+    finished: HashSet<String>,
     calls: usize,
-    /// the newlines right after `</think>` or a finished call are not part of the answer (the Python parser's `lead`)
-    lead: bool,
-    /// the turn ended inside a call: it is dropped from the answer and the finish reason is `length`
-    truncated: bool,
 }
 
 impl Output {
-    fn new(thinking: bool, stops: Vec<String>, tools: Arc<Vec<Value>>) -> Self {
+    fn new(thinking: bool, stops: Vec<String>, tools: Arc<Vec<Value>>, history: &[String]) -> Self {
+        // the parser takes flat tool dicts (name, parameters), as the Python server hands them over: the declared tools and
+        // the ones the conversation called before (a client's tool set changes between turns)
+        let flat: Vec<Value> = tools.iter().map(|t| tool_function(t).clone()).collect();
+        let flat = crate::normalize::with_history_tools(flat, history);
         Self {
-            buffer: String::new(),
-            channel: if thinking {
-                Channel::Reasoning
-            } else {
-                Channel::Content
-            },
-            tool: false,
-            parse_tools: !tools.is_empty(),
-            tools,
-            stops,
+            parser: Parser::new(thinking, &flat, true, true, false).streaming(),
+            matcher: (!stops.is_empty()).then(|| StopMatcher { stops, held: String::new(), hit: false }),
             stopped: false,
+            started: Vec::new(),
+            finished: HashSet::new(),
             calls: 0,
-            lead: false,
-            truncated: false,
         }
     }
 
-    fn push(&mut self, text: &str, end: bool) -> Vec<Delta> {
+    /// Reasoning is being written (counted when a token arrives, before it is fed: the `</think>` token counts).
+    fn reasoning_now(&self) -> bool {
+        self.parser.reasoning_now()
+    }
+
+    fn in_call(&self) -> bool {
+        self.parser.in_call()
+    }
+
+    fn cut(&mut self, events: Vec<Ev>) -> Vec<Delta> {
         let mut deltas = Vec::new();
-        if self.stopped {
-            return deltas;
-        }
-        self.buffer.push_str(text);
-        loop {
-            if self.tool {
-                if let Some(close) = self.buffer.find(CALL_END) {
-                    if let Some(call) = parse_call(&self.buffer[..close], &self.tools) {
-                        self.calls += 1;
-                        deltas.push(Delta::Tool(call));
-                    } else {
-                        deltas.push(Delta::Text(
-                            self.channel,
-                            format!("{CALL}{}", &self.buffer[..close + CALL_END.len()]),
-                        ));
-                    }
-                    self.buffer.drain(..close + CALL_END.len());
-                    self.tool = false;
-                    self.lead = true;
-                    continue;
-                }
-                if end {
-                    self.truncated = true;
-                    self.buffer.clear();
-                }
+        for event in events {
+            if self.stopped {
                 break;
             }
-            if self.lead && matches!(self.channel, Channel::Content) {
-                let stripped = self.buffer.trim_start_matches('\n').len();
-                let cut = self.buffer.len() - stripped;
-                self.buffer.drain(..cut);
-                if self.buffer.is_empty() {
-                    break;
-                }
-                self.lead = false;
-            }
-            // `<think>` is plain text wherever it appears (the prompt already opened the thinking); `</think>` ends the reasoning only while
-            // reasoning (the Python parser's stray-tag rule for a second one in the answer is not ported: it is kept as text here)
-            let mut markers: Vec<(usize, &str)> = Vec::new();
-            if matches!(self.channel, Channel::Reasoning) {
-                markers.push((1, THINK_END));
-            }
-            if self.parse_tools {
-                markers.push((2, CALL));
-            }
-            if matches!(self.channel, Channel::Content) {
-                markers.extend(self.stops.iter().map(|s| (3, s.as_str())));
-            }
-            let found = markers
-                .iter()
-                .filter_map(|(kind, marker)| self.buffer.find(marker).map(|index| (index, *kind, marker.len())))
-                .min();
-            if let Some((start, kind, length)) = found {
-                // the newlines before a call are dropped (a streamed answer and a whole one must agree, so they are held back until it is known)
-                let before = if kind == 2 && matches!(self.channel, Channel::Content) { self.buffer[..start].trim_end_matches('\n') } else { &self.buffer[..start] };
-                if !before.is_empty() {
-                    deltas.push(Delta::Text(self.channel, before.into()));
-                }
-                self.buffer.drain(..start + length);
-                match kind {
-                    1 => {
-                        self.channel = Channel::Content;
-                        self.lead = true;
-                    }
-                    2 if self.parse_tools => self.tool = true,
-                    _ => {
-                        self.buffer.clear();
-                        self.stopped = true;
-                        break;
+            match event {
+                Ev::Content(text) => {
+                    let text = match self.matcher.as_mut() {
+                        Some(m) => {
+                            let out = m.push(&text);
+                            self.stopped = m.hit;
+                            out
+                        }
+                        None => text,
+                    };
+                    if !text.is_empty() {
+                        deltas.push(Delta::Text(Channel::Content, text));
                     }
                 }
-                continue;
+                other => {
+                    // a stop string does not run across a tool call or thinking
+                    if let Some(held) = self.matcher.as_mut().map(StopMatcher::flush).filter(|h| !h.is_empty()) {
+                        deltas.push(Delta::Text(Channel::Content, held));
+                    }
+                    match other {
+                        Ev::Reasoning(text) => {
+                            if !text.is_empty() {
+                                deltas.push(Delta::Text(Channel::Reasoning, text))
+                            }
+                        }
+                        Ev::ToolStart { id, name } => {
+                            self.started.push(id.clone());
+                            self.calls += 1;
+                            deltas.push(Delta::ToolStart(id, name));
+                        }
+                        Ev::ToolArgs { id, text } => deltas.push(Delta::ToolArgs(id, text)),
+                        Ev::Call(call) => {
+                            if !self.started.contains(&call.id) {
+                                self.calls += 1;
+                            }
+                            self.finished.insert(call.id.clone());
+                            deltas.push(Delta::Tool(call));
+                        }
+                        Ev::Content(_) => unreachable!(),
+                    }
+                }
             }
-            let held = if end {
-                0
-            } else {
-                markers
-                    .iter()
-                    .map(|(_, marker)| *marker)
-                    .flat_map(|marker| {
-                        marker
-                            .char_indices()
-                            .skip(1)
-                            .map(move |(n, _)| &marker[..n])
-                    })
-                    .filter(|prefix| self.buffer.ends_with(prefix))
-                    .map(str::len)
-                    .max()
-                    .unwrap_or(0)
-            };
-            let mut held = held;
-            if !end && self.parse_tools && matches!(self.channel, Channel::Content) {
-                held += self.buffer[..self.buffer.len() - held].len() - self.buffer[..self.buffer.len() - held].trim_end_matches('\n').len();
-            }
-            let emit = self.buffer.len() - held;
-            if emit > 0 {
-                deltas.push(Delta::Text(
-                    self.channel,
-                    self.buffer.drain(..emit).collect(),
-                ));
-            }
-            break;
         }
         deltas
     }
-}
 
-fn parse_call(body: &str, tools: &[Value]) -> Option<Call> {
-    let (name, mut params) = body.trim().strip_prefix("<function=")?.split_once('>')?;
-    let name = name.trim();
-    let schema = tools
-        .iter()
-        .map(tool_function)
-        .find(|tool| tool["name"] == name)?;
-    let mut args = Map::new();
-    loop {
-        params = params.trim_start();
-        if params.trim_end() == "</function>" {
-            break;
+    fn push(&mut self, text: &str) -> Vec<Delta> {
+        if self.stopped {
+            return Vec::new();
         }
-        let (key, tail) = params.strip_prefix("<parameter=")?.split_once('>')?;
-        let (raw, rest) = tail.split_once("</parameter>")?;
-        params = rest;
-        let raw = raw.strip_prefix('\n').unwrap_or(raw);
-        let raw = raw.strip_suffix('\n').unwrap_or(raw);
-        let key = key.trim();
-        let is_string = schema["parameters"]["properties"][key]["type"] == "string";
-        let value = if is_string {
-            Value::String(raw.into())
-        } else {
-            serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.into()))
-        };
-        args.insert(key.into(), value);
+        let events = self.parser.feed(text);
+        self.cut(events)
     }
-    Some(Call {
-        name: name.into(),
-        arguments: Value::Object(args),
-    })
+
+    /// The end of the turn: what the parser and the stop matcher still hold.
+    fn finish(&mut self, reason: &str) -> Vec<Delta> {
+        let mut deltas = Vec::new();
+        if !self.stopped {
+            let events = self.parser.finish(Some(reason));
+            deltas.extend(self.cut(events));
+        }
+        if !self.stopped {
+            if let Some(held) = self.matcher.as_mut().map(StopMatcher::flush).filter(|h| !h.is_empty()) {
+                deltas.push(Delta::Text(Channel::Content, held));
+            }
+        }
+        deltas
+    }
+
+    /// Python: `tool_calls` only when the turn ended on its own and every call that was announced was finished.
+    fn whole(&self) -> bool {
+        self.calls > 0 && self.started.iter().all(|id| self.finished.contains(id))
+    }
 }
 
 #[cfg(test)]
@@ -964,4 +1002,26 @@ fn qwen4_prompt_oracle() {
             .collect();
         assert_eq!(decoded, fixture.decoded, "decoded bytes {index}");
     }
+}
+
+/// `strata-api --parse`: the output parser alone, for the differential check against the Python server's OutputParser
+/// (bench/serve/parser_oracle.py). One JSON object per line in (`text`, `tools`, `thinking`, `finish`), one out (`got`).
+pub fn parse_lines(input: &str) -> String {
+    let mut out = String::new();
+    for line in input.lines().filter(|l| !l.trim().is_empty()) {
+        let row: Value = serde_json::from_str(line).expect("a JSON line");
+        let tools: Vec<Value> = row["tools"].as_array().cloned().unwrap_or_default();
+        let thinking = row["thinking"].as_bool().unwrap_or(false);
+        let text = row["text"].as_str().unwrap_or("");
+        let finish = row["finish"].as_str().unwrap_or("stop");
+        let w = crate::toolparse::parse_whole(text, &tools, thinking, finish);
+        let calls: Vec<Value> = w.calls.into_iter().map(|c| json!([c.name, Value::Object(c.arguments)])).collect();
+        let mut got = json!({"content": w.content, "reasoning": w.reasoning, "calls": calls, "unread": w.unread, "notes": w.notes});
+        if std::env::var("PARSE_STREAM").is_ok_and(|v| v == "1") {
+            got["announced"] = json!(w.announced.iter().map(|(n, a)| json!([n, a])).collect::<Vec<_>>());
+        }
+        out.push_str(&json!({"name": row["name"], "got": got}).to_string());
+        out.push('\n');
+    }
+    out
 }

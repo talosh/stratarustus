@@ -1,0 +1,5 @@
+rust_reply_check.py --corpus: parser_oracle specimens through the Python (production code, mock engine, STRATA_TOOL_MARKUP_RETRY=0) and the Rust server, JSON and stream
+seed 21, 500 specimens: 1000/1000 equal
+seed 22, 500 specimens: 1000/1000 equal
+seed 23, 500 specimens: 1000/1000 equal
+seed 9, 300 specimens + the 44 hand-written cases: 644/644 equal (reply-corpus-1.json)

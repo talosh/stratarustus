@@ -1,9 +1,11 @@
 mod chat;
 mod engine;
 mod prompt;
+mod mini_re;
 mod normalize;
 mod seamless;
 mod tokenizer;
+mod toolparse;
 
 use engine::{Engine, Event, Job};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited, StreamBody};
@@ -41,6 +43,7 @@ struct Api {
     context: Arc<AtomicUsize>,
     tokenizer: Option<Arc<tokenizer::Tokenizer>>,
     seamless: Option<Arc<seamless::Seamless>>,
+    started: u64,
     jobs: mpsc::Sender<Job>,
     shutdown: watch::Sender<bool>,
     slot: Arc<Semaphore>,
@@ -75,10 +78,14 @@ impl Api {
     }
 
     fn model(&self) -> Value {
+        let context = self.context();
         json!({
-            "id": self.model.as_ref(), "object": "model", "owned_by": "strata",
-            "max_model_len": self.context(), "context_length": self.context(),
-            "status": { "value": "loaded" }
+            "id": self.model.as_ref(), "object": "model", "created": self.started, "owned_by": "strata",
+            "status": { "value": "loaded" },
+            "max_model_len": context, "context_length": context, "max_context_length": context,
+            "limit": {"context": context, "output": context.saturating_sub(8)},
+            "meta": {"n_ctx": context, "llamaswap": {"max_output_tokens": context.saturating_sub(8)}},
+            "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}
         })
     }
 }
@@ -127,7 +134,11 @@ fn health(api: &Api) -> HttpResponse {
         status,
         json!({
             "status": label, "model": api.model.as_ref(), "max_context": context,
-            "loaded": loaded, "family": "qwen4", "api_key": true, "service": "strata"
+            "loaded": loaded, "family": "qwen4", "api_key": true, "service": "strata",
+            // what this server does (the Python server's fields): no pictures yet, the seamless view and `strata_base` yes
+            "images": false, "image_generation": false,
+            "seamless": if api.seamless.is_some() { "opt-in" } else { "off" },
+            "seamless_base": api.seamless.is_some(),
         }),
     )
 }
@@ -314,31 +325,56 @@ fn unavailable() -> ApiError {
     api_error(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable")
 }
 
+/// Queue a generation for the engine: like the Python server's single request turn, a request waits for the one before
+/// it (a stream sends keep-alive comments meanwhile) and a client that goes away while queued never takes the turn.
 fn submit(
     api: &Api,
     request: &Generate,
+    queue: bool,
 ) -> Result<(mpsc::Receiver<Event>, tokio::sync::oneshot::Sender<()>), ApiError> {
     let context = api.context();
     if context == 0 {
         return Err(unavailable());
     }
     let command = request.command(context)?;
-    let slot = api
-        .slot
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| api_error(StatusCode::TOO_MANY_REQUESTS, "engine busy"))?;
+    // the internal route does not queue: a busy engine is a 429 at once
+    let early = if queue {
+        None
+    } else {
+        Some(api.slot.clone().try_acquire_owned().map_err(|_| api_error(StatusCode::TOO_MANY_REQUESTS, "engine busy"))?)
+    };
     let (events, rx) = mpsc::channel(32);
     let (stop, stop_request) = tokio::sync::oneshot::channel();
-    api.jobs
-        .try_send(Job {
-            command,
-            logprobs: request.logprobs.is_some(),
-            events,
-            slot,
-            stop_request,
-        })
-        .map_err(|_| unavailable())?;
+    let logprobs = request.logprobs.is_some();
+    let api = api.clone();
+    tokio::spawn(async move {
+        let wait = Duration::from_secs(
+            env::var("STRATA_API_QUEUE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(3600),
+        );
+        let slot = match early {
+            Some(slot) => slot,
+            None => tokio::select! {
+                slot = api.slot.clone().acquire_owned() => match slot {
+                    Ok(slot) => slot,
+                    Err(_) => return,
+                },
+                _ = events.closed() => return,
+                _ = tokio::time::sleep(wait) => {
+                    let _ = events.send(Event::Error { message: "engine busy" }).await;
+                    return;
+                }
+            },
+        };
+        let job = Job { command, logprobs, events: events.clone(), slot, stop_request };
+        tokio::select! {
+            sent = api.jobs.send(job) => {
+                if sent.is_err() {
+                    let _ = events.send(Event::Error { message: "engine unavailable" }).await;
+                }
+            }
+            _ = events.closed() => {}
+        }
+    });
     Ok((rx, stop))
 }
 
@@ -363,7 +399,7 @@ fn sse_response(
 }
 
 async fn generate(api: Api, request: Generate) -> Result<HttpResponse, ApiError> {
-    let (mut rx, _stop) = submit(&api, &request)?;
+    let (mut rx, _stop) = submit(&api, &request, false)?;
     if request.stream {
         return Ok(sse_response(
             ReceiverStream::new(rx).map(|event| Some(event_json(&event))),
@@ -402,6 +438,12 @@ fn event_json(event: &Event) -> String {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--parse")) {
+        let mut input = String::new();
+        io::Read::read_to_string(&mut io::stdin(), &mut input)?;
+        print!("{}", chat::parse_lines(&input));
+        return Ok(());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--prepare")) {
         return prepare_mode().await;
     }
@@ -507,6 +549,7 @@ async fn start_api(
         context,
         tokenizer: None,
         seamless: None,
+        started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         jobs,
         shutdown,
         slot: Arc::new(Semaphore::new(1)),
@@ -542,8 +585,7 @@ async fn prepare_mode() -> Result<(), Box<dyn std::error::Error>> {
                 match r {
                     Ok(p) => {
                         let thinking = p.effort != "off";
-                        let available = 147456usize.saturating_sub(p.ids.len());
-                        let line = chat::generate_for(&mut request, p.ids.clone(), thinking, available).and_then(|g| g.command(147456));
+                        let line = chat::generate_for(&mut request, p.ids.clone(), thinking, 147456).and_then(|g| g.command(147456));
                         match line {
                             Ok(l) => serde_json::json!({"ids": p.ids, "effort": p.effort, "forced": p.forced, "gen": l.trim_end().rsplit_once(' ').map(|x| x.0).unwrap_or(""), "ms": took.as_secs_f64() * 1e3}),
                             Err(err) => serde_json::json!({"ids": p.ids, "effort": p.effort, "forced": p.forced, "gen_error": err.1, "ms": took.as_secs_f64() * 1e3}),

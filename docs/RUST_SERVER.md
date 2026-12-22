@@ -82,9 +82,7 @@ port. Nobody here calls `/v1/messages` or `/v1/responses`. The web UI and MCP ar
 - Preparation time, same requests (`corpus-3.json`; Python's figure is the whole HTTP request incl. the mock engine, so it is an upper bound):
   91,827-token tool loop Rust 116 ms against Python 210 ms; 31,671 tokens 40 ms against 78 ms; small requests under 1 ms. A cold encode is
   1.3 us/token in Rust; the bigger saving is not parsing and not re-rendering what did not change (design point 2), which is still to do.
-- Known gaps, in order of how much they block: the generation side of a forced call with thinking on; pictures (`GENI`); seamless;
-  the engine protocol's newer lines (the crate speaks the 2026-12-10 `GEN` form: no `JOB`, no `RESUME`, no `PP` accounting); `/metrics`, `/props`;
-  per-message caches.
+- Known gaps: see the feature inventory below.
 
 - **Normalisation and hash chain in Rust** (`crates/strata-api/src/normalize.rs`; `bench/serve/rust_chain_check.py`): the server's message
   normalisation (parts, refusals, images, tool-argument repair incl. cut / single-quoted / non-JSON text, tool-result reordering, late
@@ -111,19 +109,51 @@ port. Nobody here calls `/v1/messages` or `/v1/responses`. The web UI and MCP ar
   with a 400 naming them (`UNSUPPORTED` in `chat.rs`). Prompt ids **and the whole GEN line** (output limit, sampling defaults by thinking
   mode, penalties) equal Python's on **119 / 119** request shapes (`bench/runs/rust-server/g1/corpus-5.json`), tool order stabilisation included.
   `smoke::chat_with_seamless_...` is an HTTP test (mock engine): whole history and tail give the engine the same prompt.
-- **G2, the answer side** (`bench/serve/rust_reply_check.py`, `bench/runs/rust-server/g2/reply-1.json`): the same scripted engine replies
-  (thinking, tool calls with typed parameters, two calls, unknown function, multi-line parameters, stop strings, Unicode, a cut call) through the
-  Python and the Rust server, JSON and stream: **41 / 44 equal** after porting the Python parser's newline rules (after `</think>` and a call, before a call),
-  truncated calls (dropped, `finish_reason` length), `<think>` as plain text, and stop-string token counts. The first run was 18 / 44. Open: the
-  Python server streams a call's arguments while the model writes them (Rust sends a call when it is complete); a stop string made of newlines is
-  counted one token later by Python.
-- **Scale of what is left, measured from the Python source:** `OutputParser` alone is 1,285 lines (tool-name aliases for namespaced and MCP tools,
-  recovery of calls written in other forms, calls inside the reasoning, stray `</think>`, code-fence tracking, argument repair); `server.py` is 10.7K lines
-  (reasoning budgets, structured output, logprobs and bias validation, the Responses and Messages APIs, MCP, pictures, the job machinery of seamless).
-  The differential harnesses above are what makes porting these safe one piece at a time: each piece is added with its cases to the corpus.
+- **The output parser** (`crates/strata-api/src/toolparse.rs`, a literal port of the Python `OutputParser` and its call-body functions, with a
+  small backtracking regex engine in `mini_re.rs` that has Python's semantics: no AVX-using regex crate is needed). Its oracle is the Python
+  parser itself: `bench/serve/parser_oracle.py dump` runs production's real `OutputParser` over its own parser corpus (`test_tool_corpus.py`,
+  the golden file) and seeded mutations of it (truncation, duplicated and dropped characters, a second call, Unicode and code-fence noise,
+  random thinking mode and finish reason), `strata-api --parse` runs the same text through the Rust port, and `compare` checks answer text,
+  reasoning text, calls (name and arguments), the unread count and the repair notes. **Equal on every specimen: 1,281 (the corpus), 18,422 mutants
+  whole, 3,721 and 43,005 in the server's `stream_tools` mode with the text fed 1, 3, 4, 5, 7 and 9 characters at a time, and the announced
+  call's streamed argument text of a call that was cut.** The old Rust parser was equal on 391 of the first 1,281. Not ported: the compaction
+  of the scanned body (memory only). Rust-only additions: none; where Rust differs from Python it is a bug of the port.
+- **G2, the answer side through HTTP** (`bench/serve/rust_reply_check.py`; `bench/runs/rust-server/g2/reply-2.json` and `reply-corpus-1.json`): the
+  same scripted engine replies through the Python and the Rust server, JSON and stream, compared as a client sees them (content, reasoning, calls,
+  `finish_reason`, usage). The 44 hand-written cases are **44 / 44 equal** (the first run was 18 / 44), and 3,644 more comparisons
+  (1,822 parser-corpus specimens, four seeds, each as JSON and as stream) are **all equal**. What was ported to get there: streamed tool-call arguments
+  (`tool_start` / `tool_args`, as the Python server sends them), the stop-string matcher (cut at the first stop string, a held tail, no match across a
+  call), Python's finish rule (`stop` only when a stop token was read, `tool_calls` only when every announced call finished), the
+  non-streaming reply being built from the stream's chunks (`openai_collect`: a call the output ended inside is dropped unless the turn is
+  `tool_calls`; reasoning equal to the answer is not sent twice), `reasoning_tokens` counted by parser state, and the rule that a tool the
+  conversation called earlier counts as declared (`with_history_tools`). The Python server's markup retry is off in the corpus runs
+  (`STRATA_TOOL_MARKUP_RETRY=0`), because it sends a second request to the engine that a script cannot answer; it is not ported.
+- **Scale of what is left, measured from the Python source:** `server.py` is 10.7K lines. Besides the parts above, what a request can still reach
+  and Rust does not do: see the inventory below.
+
+## Feature inventory (Rust against the Python server, 2026-12-23)
+
+| Area | State |
+|---|---|
+| `/v1/chat/completions`, text, thinking, stop strings, `stream_options`, usage, logprobs | done, equal on the corpus |
+| tools: typed parameters, recovery forms, aliases, calls in the reasoning, streamed arguments, history tools | done, equal on the corpus |
+| request queue (one turn at a time, keep-alive comments, a gone client never takes the turn) | done |
+| prompt, sampling and the GEN line | done, equal on 119 request shapes |
+| seamless: request side (`strata_base`, view, header, hash chain with cache) | done |
+| seamless: the compaction jobs (`JOB` lines, summary, rebuild, journal, pacing, `/v1/seamless`) | **not done** (largest remaining piece) |
+| pictures (`GENI`, picture keys, the elastic reader) | not done |
+| forced `tool_choice` with thinking on | not done (a 400 names it) |
+| reasoning budget (`reasoning_budget_tokens`), loop recovery, the reasoning-close retry, the tool-markup retry | not done |
+| `/v1/responses`, `/v1/messages` (+ `count_tokens`), `/completion` | not done |
+| `/props`, `/metrics`, `/metrics/prometheus`, `/slots`, `/v1/status`, `/v1/feed`, `/v1/vram`, `/v1/telemetry` | not done (`/health`, `/v1/models` done) |
+| embeddings proxy, MCP, structured output (`response_format`), `logit_bias` validation, `/v1/images/generations`, the web UI routes | not done |
+| the engine protocol's newer lines (`JOB`, `RESUME`, `PP` accounting) | not done |
+
+Fields the Rust server does not act on are refused with a 400 that names them, never ignored.
 
 ## First steps (this branch, `rust-server`)
 
 1. ~~G0~~, ~~G1 (text)~~: done.
 2. Per-message render and token cache keyed by the message hash (design point 2); the corpus must stay equal.
-3. Bring the engine protocol up to the current `--serve` line and drive the real engine from the Rust server on staging (G2).
+3. Drive the real engine from the Rust server (`bench/serve/rust_real_gate.py`; gate 1 found the differences now fixed, a second run is due).
+4. The seamless job machine, then pictures.

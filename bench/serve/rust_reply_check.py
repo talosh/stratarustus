@@ -14,6 +14,10 @@ ap.add_argument("--work", required=True)
 ap.add_argument("--out", required=True)
 ap.add_argument("--py-port", type=int, default=8099)
 ap.add_argument("--rs-port", type=int, default=8098)
+ap.add_argument("--corpus", help="parser_oracle.py dump: also send N of its specimens (the retries of the Python server that would send a second request are off)")
+ap.add_argument("--corpus-n", type=int, default=150)
+ap.add_argument("--corpus-seed", type=int, default=5)
+ap.add_argument("--corpus-only", action="store_true", help="only the corpus cases")
 a = ap.parse_args()
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.makedirs(a.work, exist_ok=True)
@@ -59,15 +63,30 @@ cases = [
     ("think-in-answer-off", "<think>inner</think>visible" + END, {"reasoning_effort": "off"}),
     ("long-answer", " ".join(f"word{i}" for i in range(200)) + END, {"reasoning_effort": "off"}),
 ]
-for n, t, ex in cases:
-    pass
+if a.corpus:
+    import random
+    rows = [json.loads(l) for l in open(a.corpus)]
+    rng = random.Random(a.corpus_seed)
+    rng.shuffle(rows)
+    picked = []
+    for r in rows:
+        if r["thinking"] and "</think>" not in r["text"]:
+            continue                 # the Python server would close the thinking and ask again: a second request the script has no answer for
+        if len(picked) >= a.corpus_n:
+            break
+        tools = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t.get("parameters") or {"type": "object", "properties": {}}}} for t in r["tools"]]
+        extra = {"tools": tools} if tools else {}
+        if not r["thinking"]:
+            extra["reasoning_effort"] = "off"
+        picked.append(("c:" + r["name"][:40], r["text"] + (END if r["finish"] == "stop" else ""), extra))
+    cases = picked if a.corpus_only else cases + picked
 ids = [enc(t) for _, t, _ in cases]
 script_path = os.path.join(a.work, "script.json")
 # each case runs twice (JSON and stream) on each server: the same script is handed out twice in turn
 json.dump([x for x in ids for _ in (0, 1)], open(script_path, "w"))
 
 env = {**os.environ, "MOCK_SCRIPT": script_path}
-subprocess.run([HERE + "/mock_server.sh", "start", a.work + "/py", str(a.py_port)], env=env, check=True, capture_output=True)
+subprocess.run([HERE + "/mock_server.sh", "start", a.work + "/py", str(a.py_port)] + (["STRATA_TOOL_MARKUP_RETRY=0"] if a.corpus else []), env=env, check=True, capture_output=True)
 rs_env = {**os.environ, "STRATA_API_KEY": "test-only-key", "STRATA_API_TOKENIZER": d, "Q4S_MOCK_END_IDS": "248046,248044", "Q4S_MOCK_SCRIPT": script_path}
 rs = subprocess.Popen([a.rust, f"127.0.0.1:{a.rs_port}", "mock", "--", "python3", a.prod + "/terminal/tools/q4s_mock_engine.py", "--serve", "--max-ctx", "147456"],
                       env=rs_env, stdout=subprocess.DEVNULL, stderr=open(a.work + "/rust.log", "w"))
@@ -127,7 +146,13 @@ try:
                 body["stream"] = True; body["stream_options"] = {"include_usage": True}
             res = {}
             for who, port, key in (("python", a.py_port, False), ("rust", a.rs_port, True)):
+                gens_before = sum(1 for l in open(a.work + "/py/gens.log") if l.startswith("GEN")) if who == "python" else 0
                 code, text_out = post(port, body, key)
+                if who == "python":
+                    made = sum(1 for l in open(a.work + "/py/gens.log") if l.startswith("GEN")) - gens_before
+                    if made != 1:
+                        print(f"DESYNC: the Python server sent {made} requests to the engine for case {name}; the cases after it would get the wrong script")
+                        json.dump({"desync": name}, open(a.out, "w")); sys.exit(2)
                 try:
                     res[who] = (code, (summarise_sse if stream else summarise_json)(text_out) if code == 200 else text_out[:200])
                 except Exception as e:
