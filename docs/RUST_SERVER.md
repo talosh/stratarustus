@@ -128,6 +128,19 @@ port. Nobody here calls `/v1/messages` or `/v1/responses`. The web UI and MCP ar
   `tool_calls`; reasoning equal to the answer is not sent twice), `reasoning_tokens` counted by parser state, and the rule that a tool the
   conversation called earlier counts as declared (`with_history_tools`). The Python server's markup retry is off in the corpus runs
   (`STRATA_TOOL_MARKUP_RETRY=0`), because it sends a second request to the engine that a script cannot answer; it is not ported.
+- **G4, the seamless compaction jobs** (`crates/strata-api/src/jobs.rs`, `engine.rs` side channel; `bench/serve/rust_seam_jobs_check.py`,
+  `bench/runs/rust-server/g4/jobs.json`): a port of the job half of T069 `seamless.py` (planning in `observe`, the worker that ticks every 200 ms,
+  the summary prompts in passes, the points-back rewrite, `_stable_ids` probes, catch-up, the urgent switch, `JSHARE` pacing, the wait of a request
+  for its conversation's job with early-opened SSE, `/v1/seamless`, the journal and records files in the same formats). The engine client got a
+  side channel: `JOB` / `JSTOP` / `JSHARE` / `JSTAT` lines are written between and during replies, and `JACK` / `JP` / `JT` / `JDONE` / `JERR` / `JS`
+  lines are read at any time, with a counter of engine processes so a job knows its engine restarted. The check runs the T069 Python server and the
+  Rust server on one engine mock that speaks the job lines (`bench/serve/mock_jobs_engine.py`), the same conversations in the same order, and
+  compares after every step: every line sent to the engine (JOB lines with their token ids; GEN lines by output limit and prompt ids), the
+  `X-Strata-Seamless` header, the wait comments of a stream, `records.json`, the journal, `/v1/seamless`. **66 / 66 equal**: two compactions in a row
+  (the second carries the first memory), a `strata_base` request against the first, a memory without its sections (job fails, planned again), a
+  memory that points back (written again), and waiting requests as JSON and as stream (4.4 s each; early header `on; job=waiting`).
+  Differences on purpose: the read-ahead after a reply (`STRATA_SEAMLESS_PREWARM`) is not ported; the job lines are handled at the tick. Needs
+  the real engine next (G3-style soak with the job lines) before it counts.
 - **Scale of what is left, measured from the Python source:** `server.py` is 10.7K lines. Besides the parts above, what a request can still reach
   and Rust does not do: see the inventory below.
 
@@ -140,14 +153,14 @@ port. Nobody here calls `/v1/messages` or `/v1/responses`. The web UI and MCP ar
 | request queue (one turn at a time, keep-alive comments, a gone client never takes the turn) | done |
 | prompt, sampling and the GEN line | done, equal on 119 request shapes |
 | seamless: request side (`strata_base`, view, header, hash chain with cache) | done |
-| seamless: the compaction jobs (`JOB` lines, summary, rebuild, journal, pacing, `/v1/seamless`) | **not done** (largest remaining piece) |
+| seamless: the compaction jobs (`JOB` lines, summary, rebuild, journal, pacing, wait, `/v1/seamless`) | done, equal to Python on the job mock (66 / 66); real-engine soak pending |
 | pictures (`GENI`, picture keys, the elastic reader) | not done |
 | forced `tool_choice` with thinking on | not done (a 400 names it) |
 | reasoning budget (`reasoning_budget_tokens`), loop recovery, the reasoning-close retry, the tool-markup retry | not done |
 | `/v1/responses`, `/v1/messages` (+ `count_tokens`), `/completion` | not done |
 | `/props`, `/metrics`, `/metrics/prometheus`, `/slots`, `/v1/status`, `/v1/feed`, `/v1/vram`, `/v1/telemetry` | not done (`/health`, `/v1/models` done) |
 | embeddings proxy, MCP, structured output (`response_format`), `logit_bias` validation, `/v1/images/generations`, the web UI routes | not done |
-| the engine protocol's newer lines (`JOB`, `RESUME`, `PP` accounting) | not done |
+| the engine protocol's newer lines (`JOB` etc. done; `RESUME`, `PP` accounting not) | partly |
 
 Fields the Rust server does not act on are refused with a 400 that names them, never ignored.
 
@@ -156,4 +169,4 @@ Fields the Rust server does not act on are refused with a 400 that names them, n
 1. ~~G0~~, ~~G1 (text)~~: done.
 2. Per-message render and token cache keyed by the message hash (design point 2); the corpus must stay equal.
 3. Drive the real engine from the Rust server (`bench/serve/rust_real_gate.py`; gate 1 found the differences now fixed, a second run is due).
-4. The seamless job machine, then pictures.
+4. ~~The seamless job machine~~ (mock-equal); a real-engine soak of it (`bench/serve/seamless_soak.py` against the Rust server), then pictures.

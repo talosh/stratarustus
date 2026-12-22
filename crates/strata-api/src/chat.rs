@@ -1,4 +1,5 @@
 use crate::prompt::{self, Message, TemplateOptions};
+use crate::seamless::{History, Seamless};
 use crate::tokenizer::Tokenizer;
 use crate::{
     api_error,     json_response, sse_response, submit, unavailable, Api, ApiError, Event, Generate, HttpResponse,
@@ -249,6 +250,13 @@ pub async fn handle(api: Api, headers: hyper::HeaderMap, body: hyper::body::Byte
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
     let all = std::env::var("STRATA_SEAMLESS").is_ok_and(|m| m.trim().eq_ignore_ascii_case("all"));
+    // `X-Strata-Keep-Thoughts: n` (digits only, under 7): the thinking of the newest n replies stays; 0 keeps all (`Seamless.wanted`)
+    let keep_header = headers
+        .get("x-strata-keep-thoughts")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && k.len() < 7 && k.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|k| k.parse::<usize>().ok());
     let seam = api.seamless.clone().filter(|_| all || header_on || opted_in);
     let Some(seam) = seam else {
         if base.is_some() {
@@ -256,17 +264,22 @@ pub async fn handle(api: Api, headers: hyper::HeaderMap, body: hyper::body::Byte
         }
         return complete(api, request, messages.to_vec(), None).await;
     };
+    let keep = keep_header.unwrap_or_else(|| seam.keep_default());
     let wrapper = json!({ "strata_base": base });
     let seam2 = seam.clone();
     let viewed = tokio::task::spawn_blocking(move || {
-        let history = seam2.expand(&wrapper, messages)?;
-        seam2.view(&history)
+        let history = Arc::new(seam2.expand(&wrapper, messages)?);
+        let view = seam2.view(&history)?;
+        Ok::<_, crate::seamless::BaseLost>((history, view))
     })
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "seamless view failed"))?;
     match viewed {
         Err(lost) => Ok(base_lost(lost.0)),
-        Ok(view) => complete(api, request, view.messages, Some((view.replaced, view.base_key))).await,
+        Ok((history, view)) => {
+            let sc = SeamCtx { seam: seam.clone(), history, replaced: view.replaced, base_key: view.base_key, keep };
+            complete(api, request, view.messages, Some(sc)).await
+        }
     }
 }
 
@@ -322,7 +335,16 @@ pub fn generate_for(request: &mut Request, prompt_ids: Vec<u32>, thinking: bool,
     })
 }
 
-pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Option<(usize, String)>) -> Result<HttpResponse, ApiError> {
+/// The seamless side of a request: what `complete` needs to plan a compaction and to wait for one.
+pub struct SeamCtx {
+    pub seam: Arc<Seamless>,
+    pub history: Arc<History>,
+    pub replaced: usize,
+    pub base_key: String,
+    pub keep: usize,
+}
+
+pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Option<SeamCtx>) -> Result<HttpResponse, ApiError> {
     if !api.loaded() {
         return Err(unavailable());
     }
@@ -347,19 +369,111 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         ));
     }
     stops.retain(|stop| !stop.is_empty());
-    let Prepared {
-        ids: prompt_ids,
-        effort,
-        forced,
-        tools,
-    } = prepare(&tokenizer, &mut request, &view).await?;
+    let prep = prepare(&tokenizer, &mut request, &view).await?;
+    let Some(sc) = seam else {
+        return Ok(finish(&api, request, tokenizer, stops, prep, &view, None, None).await?.expect("a response"));
+    };
+    // `Seamless.prepared`: plan a compaction from this prompt; a prompt that is nearly or entirely too long waits for the compaction of
+    // its conversation and is prepared again from the result
+    let n = prep.ids.len();
+    {
+        let (s, h, v, t, e, keep) = (sc.seam.clone(), sc.history.clone(), view.clone(), prep.tools.clone(), prep.effort, sc.keep);
+        let _ = tokio::task::spawn_blocking(move || s.observe(&h, &v, &t, e, n, keep)).await;
+    }
+    if n < sc.seam.hold() && n < api.context() {
+        let header = Some((sc.replaced, sc.base_key.clone(), sc.seam.clone()));
+        return Ok(finish(&api, request, tokenizer, stops, prep, &view, header, None).await?.expect("a response"));
+    }
+    if request.stream && sc.seam.wait_begin(&sc.history).is_some() {
+        // the stream is opened now, so that the client sees the wait; what comes after is written into it (errors as SSE error events)
+        let (out, rx) = mpsc::channel(8);
+        let _ = out.send(Some(": strata-seamless waiting 0".into())).await;
+        tokio::spawn(async move {
+            let tail = async {
+                // the headers are out already ("on; job=waiting"), so the compaction's own header cannot be sent
+                let (view, prep, _) = settle(&mut request, &tokenizer, &sc, view, prep, Some(&out)).await?;
+                finish(&api, request, tokenizer, stops, prep, &view, None, Some(out.clone())).await
+            };
+            if let Err(error) = tail.await {
+                let _ = out.send(Some(json!({"error": {"type": "server_error", "message": error.1}}).to_string())).await;
+                let _ = out.send(Some("[DONE]".into())).await;
+            }
+        });
+        return Ok(with_header(sse_response(ReceiverStream::new(rx)), &Some("on; job=waiting".to_string())));
+    }
+    let (view, prep, header) = settle(&mut request, &tokenizer, &sc, view, prep, None).await?;
+    Ok(finish(&api, request, tokenizer, stops, prep, &view, header.map(|(r, b)| (r, b, sc.seam.clone())), None).await?.expect("a response"))
+}
+
+/// The wait for the conversation's job and the newer view and prompt it gives (`Seamless.prepared`'s second half). Returns the view and
+/// prompt to answer, and the (replaced, base key) of the compaction they come from. `beat` is where the wait is shown (SSE comments).
+async fn settle(
+    request: &mut Request,
+    tokenizer: &Arc<Tokenizer>,
+    sc: &SeamCtx,
+    view: Vec<Value>,
+    prep: Prepared,
+    beat: Option<&mpsc::Sender<Option<String>>>,
+) -> Result<(Vec<Value>, Prepared, Option<(usize, String)>), ApiError> {
+    let had = sc.replaced;
+    let viewed = |s: Arc<Seamless>, h: Arc<History>| async move { tokio::task::spawn_blocking(move || s.view(&h)).await.ok().and_then(Result::ok) };
+    let mut newer = viewed(sc.seam.clone(), sc.history.clone()).await; // a job may have finished while this prompt was rendered
+    if newer.as_ref().is_none_or(|v| v.replaced == had) {
+        if let Some(mut wait) = sc.seam.wait_begin(&sc.history) {
+            let mut last_beat = std::time::Instant::now();
+            let done = loop {
+                let gone = beat.is_some_and(|out| out.is_closed());
+                if let Some(done) = sc.seam.wait_poll(&mut wait, gone) {
+                    break done;
+                }
+                if last_beat.elapsed().as_secs_f64() >= 5.0 {
+                    last_beat = std::time::Instant::now();
+                    if let Some(out) = beat {
+                        let _ = out.send(Some(format!(": strata-seamless waiting {}", wait.seconds() as u64))).await;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            };
+            if done {
+                newer = viewed(sc.seam.clone(), sc.history.clone()).await;
+            }
+        }
+    }
+    match newer {
+        Some(v) if v.replaced != had => {
+            // the compaction landed: the prompt is made again from it
+            let mut prep = prep;
+            request.tools = (*prep.tools).clone();
+            let again = prepare(tokenizer, request, &v.messages).await?;
+            let n = again.ids.len();
+            let (s, h, vm, t, e, keep) = (sc.seam.clone(), sc.history.clone(), v.messages.clone(), again.tools.clone(), again.effort, sc.keep);
+            let _ = tokio::task::spawn_blocking(move || s.observe(&h, &vm, &t, e, n, keep)).await;
+            prep = again;
+            Ok((v.messages, prep, Some((v.replaced, v.base_key))))
+        }
+        _ => Ok((view, prep, Some((sc.replaced, sc.base_key.clone())))),
+    }
+}
+
+/// The engine request for a prepared prompt and its answer: a JSON body, or (`out` given) the stream written into `out`.
+async fn finish(
+    api: &Api,
+    mut request: Request,
+    tokenizer: Arc<Tokenizer>,
+    stops: Vec<String>,
+    prep: Prepared,
+    view: &[Value],
+    seam: Option<(usize, String, Arc<Seamless>)>,
+    out: Option<mpsc::Sender<Option<String>>>,
+) -> Result<Option<HttpResponse>, ApiError> {
+    let Prepared { ids: prompt_ids, effort, forced, tools } = prep;
     let thinking = effort != "off";
     if thinking && forced.is_some() {
         return Err(bad("forced tool_choice currently requires thinking off")); // TODO(G2): the Python server opens the call after the thinking
     }
-    let seam_header = seam.as_ref().map(|(replaced, base)| crate::seamless::header(*replaced, base, prompt_ids.len(), None));
+    let seam_header = seam.as_ref().map(|(replaced, base, s)| s.header_for(*replaced, base, prompt_ids.len()));
     let generation = generate_for(&mut request, prompt_ids, thinking, api.context())?;
-    let (events, stop) = submit(&api, &generation, true)?;
+    let (events, stop) = submit(api, &generation, true)?;
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -370,13 +484,13 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ),
         created: created.as_secs(),
-        model: api.model,
+        model: api.model.clone(),
     };
     let mut reader = Reader {
         tokenizer,
         events,
         stop: Some(stop),
-        output: Output::new(thinking, stops, tools, &crate::normalize::history_call_names(&view)),
+        output: Output::new(thinking, stops, tools, &crate::normalize::history_call_names(view)),
         utf8: Vec::new(),
         probabilities: VecDeque::new(),
         seen: 0,
@@ -390,14 +504,15 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         reader.carry = deltas.into_iter().map(|d| (d, None)).collect();
     }
     if request.stream {
+        let include_usage = request.stream_options.is_some_and(|s| s.include_usage);
+        if let Some(out) = out {
+            // the stream is open already (the wait): this is its body
+            stream(reader, response, include_usage, out).await;
+            return Ok(None);
+        }
         let (out, rx) = mpsc::channel(8);
-        tokio::spawn(stream(
-            reader,
-            response,
-            request.stream_options.is_some_and(|s| s.include_usage),
-            out,
-        ));
-        Ok(with_header(sse_response(ReceiverStream::new(rx)), &seam_header))
+        tokio::spawn(stream(reader, response, include_usage, out));
+        Ok(Some(with_header(sse_response(ReceiverStream::new(rx)), &seam_header)))
     } else {
         // The Python server builds this reply from the same chunks the stream sends (`openai_collect`): the calls are merged by index, a
         // call the output ended inside is dropped unless the turn is `tool_calls`, and reasoning equal to the answer is not sent twice.
@@ -451,13 +566,13 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
                 if request.logprobs {
                     choice["logprobs"] = Value::Object(logprobs);
                 }
-                return Ok(with_header(json_response(
+                return Ok(Some(with_header(json_response(
                     StatusCode::OK,
                     json!({
                         "id": response.id, "created": response.created, "model": response.model.as_ref(),
                         "object": "chat.completion", "usage": usage, "choices": [choice]
                     }),
-                ), &seam_header));
+                ), &seam_header)));
             }
         }
     }

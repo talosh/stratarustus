@@ -1,13 +1,24 @@
 // The request side of seamless compaction, ported from tools/seamless/server/seamless.py (this repository):
 //   Seamless.expand, Seamless.view / _compacted, strip_thoughts, header, and the records file (records.json).
-// The background jobs (observe's planning, the worker, the engine's J* lines) are not here yet.
+// The background jobs (observe's planning, the worker, the engine's J* lines) are in jobs.rs, as more methods of `Seamless`.
 // `bench/serve/rust_seam_check.py` compares view, replaced count and base key with the Python module on scenarios built from real
 // record shapes, including the strata_base protocol (docs/SEAMLESS_BASE_PROTOCOL.md).
+use crate::jobs::{Config, Machine};
 use crate::normalize::ChainCache;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+
+/// marks the stub messages that stand for a base (T069)
+pub const BASE_FIELD: &str = "_strata_base";
+
+/// the working-memory prompt (tools/seamless/server/seamless_memory.md); STRATA_SEAMLESS_PROMPT_FILE replaces it
+pub fn memory_prompt() -> String {
+    std::env::var_os("STRATA_SEAMLESS_PROMPT_FILE")
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .unwrap_or_else(|| include_str!("../../../tools/seamless/server/seamless_memory.md").to_string())
+}
 
 /// 409 `strata_base_unknown`: the request builds on a compaction this server does not hold.
 #[derive(Debug, PartialEq)]
@@ -43,17 +54,42 @@ pub struct Seamless {
     dir: PathBuf,
     records: Mutex<Vec<Record>>,
     cache: ChainCache,
+    pub(crate) machine: Machine,
 }
 
 impl Seamless {
-    pub fn open(dir: PathBuf, hash_keep: usize) -> std::io::Result<Self> {
+    pub fn open(dir: PathBuf, hash_keep: usize, context: usize) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let records = std::fs::read(dir.join("records.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Ok(Seamless { dir, records: Mutex::new(records), cache: ChainCache::new(hash_keep) })
+        Ok(Seamless { dir, records: Mutex::new(records), cache: ChainCache::new(hash_keep), machine: Machine::new(Config::from_env(context, memory_prompt())) })
     }
 
     pub fn with_records(records: Vec<Record>, hash_keep: usize) -> Self {
-        Seamless { dir: PathBuf::new(), records: Mutex::new(records), cache: ChainCache::new(hash_keep) }
+        Seamless {
+            dir: PathBuf::new(),
+            records: Mutex::new(records),
+            cache: ChainCache::new(hash_keep),
+            machine: Machine::new(Config::from_env(131072, memory_prompt())),
+        }
+    }
+
+    pub(crate) fn dir_path(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    pub(crate) fn records_lock(&self) -> std::sync::MutexGuard<'_, Vec<Record>> {
+        self.records.lock().unwrap()
+    }
+
+    /// A finished compaction: it replaces the record with the same key and length, then the file is written.
+    pub(crate) fn replace_record(&self, rec: Record) {
+        self.records.lock().unwrap().retain(|r| !(r.key == rec.key && r.k == rec.k));
+        self.records.lock().unwrap().push(rec);
+        if !self.dir.as_os_str().is_empty() {
+            if let Err(e) = self.save() {
+                crate::jobs::log(&format!("records.json not written: {e}"));
+            }
+        }
     }
 
     pub fn record_count(&self) -> usize {
@@ -89,7 +125,7 @@ impl Seamless {
     }
 
     /// `prefix_hashes` of a history: None for the stand-ins before the last one.
-    fn hashes(&self, h: &History) -> Vec<Option<String>> {
+    pub(crate) fn hashes(&self, h: &History) -> Vec<Option<String>> {
         if h.stubs == 0 {
             return self.cache.chain(&h.messages, b"").0.into_iter().map(Some).collect();
         }
@@ -119,6 +155,7 @@ impl Seamless {
         };
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
         records[b].extra.insert("used".into(), serde_json::json!(now));
+        self.machine.counted_rewrite();
         let r = &records[b];
         // kept = strip_thoughts(whole, k, strip_to)[k:]; the whole list is the stand-ins and `messages`
         let from = r.k - h.stubs;

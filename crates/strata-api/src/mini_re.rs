@@ -27,6 +27,8 @@ enum Node {
     Word(bool),
     Start,
     End,
+    /// `\b`: between a word character and a non-word one (or the edge of the text)
+    WordEdge,
     Group(Box<Node>, Option<usize>),
     Look(Box<Node>, bool),
     Alt(Vec<Node>),
@@ -151,6 +153,7 @@ impl<'a> Parser<'a> {
             'n' => Node::Char('\n'),
             't' => Node::Char('\t'),
             'r' => Node::Char('\r'),
+            'b' => Node::WordEdge,
             other => Node::Char(other),
         }
     }
@@ -296,6 +299,11 @@ impl Re {
                 _ => false,
             },
             Node::Start => i == 0 && k(i, caps),
+            Node::WordEdge => {
+                let before = s[..i].chars().next_back().is_some_and(is_word);
+                let after = s[i..].chars().next().is_some_and(is_word);
+                before != after && k(i, caps)
+            }
             Node::End => (i == s.len() || (i + 1 == s.len() && s.as_bytes()[i] == b'\n')) && k(i, caps),
             Node::Group(inner, index) => {
                 let index = *index;

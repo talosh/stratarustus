@@ -22,7 +22,8 @@ else:
     json.dump([[248046]], open(f"{out}/script.json", "w"))         # every reply: <|im_end|> at once
 PY
   printf 'STRATA\0\1' > "$OUT/model.strata"; printf 'GGUF' > "$OUT/ple.gguf"
-  printf '#!/bin/sh\nexec python3 %s/terminal/tools/q4s_mock_engine.py "$@"\n' "$P" > "$OUT/engine"; chmod +x "$OUT/engine"
+  # MOCK_ENGINE=<file.py>: another mock (bench/serve/mock_jobs_engine.py also speaks the background-job lines)
+  printf '#!/bin/sh\nexec python3 %s "$@"\n' "${MOCK_ENGINE:-$P/terminal/tools/q4s_mock_engine.py}" > "$OUT/engine"; chmod +x "$OUT/engine"
   : > "$OUT/gens.log"
   cd "$P/terminal"
   env "$@" STRATA_SEAMLESS_DIR="$OUT/seamless" STRATA_DATA_DIR="$OUT/data" Q4S_MOCK_SCRIPT="$OUT/script.json" Q4S_MOCK_RECORD="$OUT/gens.log" Q4S_MOCK_END_IDS=248046,248044 \

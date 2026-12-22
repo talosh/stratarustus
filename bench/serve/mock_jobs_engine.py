@@ -9,7 +9,8 @@ be compared byte for byte. It does no model work:
                                             one per GEN in turn, the last one repeats), RESUME for a common prefix, PP, STAT, DONE
   STOP                                     ends the running GEN (DONE ... cancel)
   JOB <id> prefill [chunk=N] <ids>         JACK, a few JP lines, JDONE <id> 0 <held> <ms> stop
-  JOB <id> gen <max_new> [keys] <ids>      JACK, JT lines of the memory ($MOCK_MEMORY_IDS: a JSON list of token ids; $MOCK_MEMORY_BAD: that
+  JOB <id> gen <max_new> [keys] <ids>      JACK, JT lines of the memory ($MOCK_MEMORY_IDS: a JSON list of token ids, or $MOCK_MEMORIES: a list
+                                            of them, one per memory job in turn; $MOCK_MEMORY_BAD: that
                                             many first jobs get the text of $MOCK_MEMORY_BAD_IDS instead), JDONE <id> <n> <held> <ms> stop
   JSTOP <id>                               the job ends with JDONE ... cancel
   JSTAT                                    JS running=<n>
@@ -36,6 +37,11 @@ def env_ids(name, default):
     return json.loads(raw) if raw else default
 
 
+def env_get(name):
+    """$MOCK_<name>, or $Q4S_MOCK_<name> (what mock_server.sh sets for upstream's mock)"""
+    return os.environ.get("MOCK_" + name) or os.environ.get("Q4S_MOCK_" + name)
+
+
 def main():
     args = sys.argv[1:]
     if "--serve" not in args:
@@ -51,14 +57,16 @@ def main():
             opts[args[i]] = True
             i += 1
     ctx = int(opts.get("--max-ctx", opts.get("--max-context", 147456)))
-    record = open(os.environ["MOCK_RECORD"], "a", encoding="utf-8") if os.environ.get("MOCK_RECORD") else None
+    record = open(env_get("RECORD"), "a", encoding="utf-8") if env_get("RECORD") else None
     scripts = []
-    if os.environ.get("MOCK_SCRIPT"):
-        data = json.loads(open(os.environ["MOCK_SCRIPT"], encoding="utf-8").read())
+    if env_get("SCRIPT"):
+        data = json.loads(open(env_get("SCRIPT"), encoding="utf-8").read())
         scripts = data if data and isinstance(data[0], list) else [data]
     memory = env_ids("MOCK_MEMORY_IDS", [ord(c) for c in "## Objectives\nx\n## Facts\nx\n## Identifiers\nx\n## Decisions\nx\n## Pending\nx"])
     bad_ids = env_ids("MOCK_MEMORY_BAD_IDS", [ord("n"), ord("o")])
     bad_left = [int(os.environ.get("MOCK_MEMORY_BAD", "0"))]
+    memories = env_ids("MOCK_MEMORIES", None)       # a list of token-id lists, one per memory job in turn (the last repeats)
+    n_mem = [0]
     delay = float(os.environ.get("MOCK_JOB_DELAY", "0"))
     say("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=mock.strata layers=40 vocab=248320 chunk=256 session_reuse=1 "
         "tier=A vram_ranks=256 host_ranks=0 spec=off images=0 loop=0 vram_experts=10240 host_experts=0 embed_host=0")
@@ -125,10 +133,12 @@ def main():
                 finish = "cancel" if cancelled.is_set() else "stop"
                 say(f"JDONE {jid} 0 {total} {(time.monotonic() - t0) * 1000:.0f} {finish}")
             elif kind == "gen":
-                text = memory
                 if bad_left[0] > 0:
                     bad_left[0] -= 1
                     text = bad_ids
+                else:
+                    text = memories[min(n_mem[0], len(memories) - 1)] if memories else memory
+                    n_mem[0] += 1
                 made = 0
                 for tok in text:
                     if cancelled.is_set():

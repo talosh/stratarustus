@@ -3,6 +3,7 @@ mod engine;
 mod prompt;
 mod mini_re;
 mod normalize;
+mod jobs;
 mod seamless;
 mod tokenizer;
 mod toolparse;
@@ -145,8 +146,8 @@ fn health(api: &Api) -> HttpResponse {
             "seamless": if api.seamless.is_some() { "opt-in" } else { "off" },
             "seamless_base": api.seamless.is_some(),
             // the compaction jobs (an oversize request admitted while one runs, a request waiting for one) are not in the Rust server yet
-            "seamless_oversize": false,
-            "seamless_wait": false,
+            "seamless_oversize": api.seamless.is_some(),
+            "seamless_wait": api.seamless.is_some(),
         }),
     )
 }
@@ -155,6 +156,13 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
     let path = request.uri().path();
     match (request.method(), path) {
         (&Method::GET, "/health" | "/api/health") => Ok(health(&api)),
+        (&Method::GET, "/v1/seamless") => Ok(json_response(
+            StatusCode::OK,
+            match &api.seamless {
+                Some(seam) => seam.status(),
+                None => json!({"mode": env::var("STRATA_SEAMLESS").unwrap_or_else(|_| "opt-in".into()), "started": false}),
+            },
+        )),
         (&Method::GET, "/v1/models" | "/models") => {
             api.authorize(request.headers())?;
             let data = if api.loaded() {
@@ -386,11 +394,14 @@ fn submit(
     Ok((rx, stop))
 }
 
+/// `None` is a keep-alive comment; `Some(text)` is a data event, except that text starting with ": " (never JSON, never `[DONE]`) is
+/// written as the comment it is (the seamless wait: `: strata-seamless waiting 5`).
 fn sse_response(
     stream: impl tokio_stream::Stream<Item = Option<String>> + Send + 'static,
 ) -> HttpResponse {
     let stream = stream.map(|data| {
         let bytes = match data {
+            Some(comment) if comment.starts_with(": ") => Bytes::from(format!("{comment}\n\n")),
             Some(data) => Bytes::from(format!("data: {data}\n\n")),
             None => Bytes::from_static(b": keep-alive\n\n"),
         };
@@ -508,9 +519,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     api.seamless = match env::var_os("STRATA_SEAMLESS_DIR") {
         Some(dir) if env::var("STRATA_SEAMLESS").map_or(true, |m| m.trim().to_ascii_lowercase() != "off") => {
             let hash_keep = env::var("STRATA_SEAMLESS_HASH_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-            let store = seamless::Seamless::open(dir.into(), hash_keep)?;
+            let store = Arc::new(seamless::Seamless::open(dir.into(), hash_keep, api.context.load(std::sync::atomic::Ordering::Acquire))?);
             eprintln!("[seamless] {} records", store.record_count());
-            Some(Arc::new(store))
+            // the compaction jobs need the tokenizer (they render prompts) and the engine's job lines
+            if let Some(tokenizer) = api.tokenizer.clone() {
+                if let Some(lines) = api.job_lines.lock().unwrap().take() {
+                    store.start_worker(
+                        jobs::Env { tokenizer, bg: api.bg.clone(), engine_gen: api.engine_gen.clone(), slot: api.slot.clone() },
+                        lines,
+                    );
+                }
+            }
+            Some(store)
         }
         _ => None,
     };
