@@ -1,6 +1,7 @@
 mod chat;
 mod engine;
 mod prompt;
+mod normalize;
 mod tokenizer;
 
 use engine::{Engine, Event, Job};
@@ -390,6 +391,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--prepare")) {
         return prepare_mode().await;
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--chain")) {
+        return chain_mode();
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--bench-chain")) {
+        return bench_chain(env::args_os().nth(2).ok_or_else(|| io::Error::other("--bench-chain FILE"))?);
+    }
     let usage = || {
         io::Error::other(
         "usage: strata-api <loopback-address:port> <model-id> -- <engine> [args...] (STRATA_API_KEY required, STRATA_API_TOKENIZER points to the pack tokenizer directory for chat)"
@@ -506,6 +513,63 @@ async fn prepare_mode() -> Result<(), Box<dyn std::error::Error>> {
             },
         };
         writeln!(out, "{answer}")?;
+    }
+    Ok(())
+}
+
+/// `strata-api --chain`: one chat request (JSON) per stdin line -> `{"messages": [...normalised...], "chain": [hex...]}` or `{"error": ".."}`.
+/// `bench/serve/rust_chain_check.py` compares both with the Python server's `openai_to_messages` and `seamless.prefix_hashes`.
+fn chain_mode() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, Write};
+    let stdin = io::stdin();
+    let mut out = io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let answer = match serde_json::from_str::<serde_json::Value>(&line) {
+            Err(err) => serde_json::json!({"error": format!("request: {err}")}),
+            Ok(request) => match normalize::normalize(&request) {
+                Ok(messages) => {
+                    let started = std::time::Instant::now();
+                    let chain = normalize::chain(&messages, b"");
+                    serde_json::json!({"messages": messages, "chain": chain, "chain_ms": started.elapsed().as_secs_f64() * 1e3})
+                }
+                Err(err) => serde_json::json!({"error": err}),
+            },
+        };
+        writeln!(out, "{answer}")?;
+    }
+    Ok(())
+}
+
+/// `strata-api --bench-chain FILE`: the cost of a big request body (parse, normalise, hash chain) in this process, three passes.
+fn bench_chain(file: std::ffi::OsString) -> Result<(), Box<dyn std::error::Error>> {
+    let raw = std::fs::read(&file)?;
+    println!("body {:.1} MB", raw.len() as f64 / 1e6);
+    let cache = normalize::ChainCache::new(3);
+    for pass in 0..4 {
+        let t = std::time::Instant::now();
+        let mut request: serde_json::Value = serde_json::from_slice(&raw)?;
+        let parse = t.elapsed();
+        if pass >= 2 {
+            // the next turn of a tool loop: the same history parsed anew, plus what the last step added
+            let list = request["messages"].as_array_mut().unwrap();
+            for k in 0..2 * (pass - 1) {
+                list.push(serde_json::json!({"role": if k % 2 == 0 { "assistant" } else { "user" }, "content": format!("step {pass} {k}")}));
+            }
+        }
+        let t = std::time::Instant::now();
+        let messages = Arc::new(normalize::normalize(&request).map_err(io::Error::other)?);
+        let norm = t.elapsed();
+        let t = std::time::Instant::now();
+        let (chain, taken) = cache.chain(&messages, b"");
+        let hash = t.elapsed();
+        println!(
+            "pass {pass}: parse {:.3} s  normalise {:.3} s  chain {:.3} s (from cache: {taken} of {})  last {}",
+            parse.as_secs_f64(), norm.as_secs_f64(), hash.as_secs_f64(), messages.len(), &chain[chain.len() - 1][..12]
+        );
     }
     Ok(())
 }

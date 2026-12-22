@@ -86,6 +86,25 @@ port. Nobody here calls `/v1/messages` or `/v1/responses`. The web UI and MCP ar
   the engine protocol's newer lines (the crate speaks the 2026-12-10 `GEN` form: no `JOB`, no `RESUME`, no `PP` accounting); `/metrics`, `/props`;
   per-message caches.
 
+- **Normalisation and hash chain in Rust** (`crates/strata-api/src/normalize.rs`; `bench/serve/rust_chain_check.py`): the server's message
+  normalisation (parts, refusals, images, tool-argument repair incl. cut / single-quoted / non-JSON text, tool-result reordering, late
+  system to user), Python's canonical JSON (float repr, escapes, sorted keys), a portable SHA-256 and the per-conversation chain cache.
+  **110 / 110 requests equal to Python** (normalised messages and the whole chain; 42 of them are edge cases that only touch this layer),
+  and the final hash of the 28,000-message history is identical (`4dd54ca6e87a`). Known gaps: NaN / Infinity in tool arguments, integers
+  past 64 bits, lone UTF-16 surrogates.
+- **Cost at 66 MB / 28k messages, this host** (`bench/runs/rust-server/g4/scale-bench-chain.txt`, same body as the Python numbers above):
+
+  | | Python (server code, fixed) | Rust |
+  |---|---|---|
+  | JSON parse | 0.35 s | 0.16 s |
+  | normalise | 0.21 s | 0.15 s |
+  | chain, first sight | 0.94 s | 0.62 s |
+  | chain, next turn (cache) | ~0.1 s | 0.075 s |
+  | **next turn, whole history** | 0.85 s measured end to end | **0.39 s** |
+  | next turn as a tail (`strata_base`) | 0.08 s | not measured (nothing to parse) |
+
+  The remaining Rust cost is parse and normalise copying the whole history; a request that carries `strata_base` skips both.
+
 ## First steps (this branch, `rust-server`)
 
 1. ~~G0~~, ~~G1 (text)~~: done.

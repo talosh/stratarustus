@@ -1,0 +1,776 @@
+{
+ "requests": 110,
+ "different": 0,
+ "results": [
+  {
+   "name": "plain",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.016784
+  },
+  {
+   "name": "system",
+   "same": true,
+   "note": "",
+   "messages": 2,
+   "rust_chain_ms": 0.008619
+  },
+  {
+   "name": "multi",
+   "same": true,
+   "note": "",
+   "messages": 6,
+   "rust_chain_ms": 0.027
+  },
+  {
+   "name": "effort-low",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.0041849999999999995
+  },
+  {
+   "name": "effort-medium",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.0041919999999999995
+  },
+  {
+   "name": "effort-high",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004013
+  },
+  {
+   "name": "effort-xhigh",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003947
+  },
+  {
+   "name": "effort-max",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003933
+  },
+  {
+   "name": "effort-off",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003871
+  },
+  {
+   "name": "effort-none",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003895
+  },
+  {
+   "name": "effort-minimal",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.007221999999999999
+  },
+  {
+   "name": "effort-disabled",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003856
+  },
+  {
+   "name": "effort-bogus",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003743
+  },
+  {
+   "name": "effort-reasoning-obj",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.00376
+  },
+  {
+   "name": "kw-enable-thinking-false",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003777
+  },
+  {
+   "name": "kw-enable-thinking-true-low",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.00376
+  },
+  {
+   "name": "kw-conflict",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.00377
+  },
+  {
+   "name": "kw-preserve-false",
+   "same": true,
+   "note": "",
+   "messages": 5,
+   "rust_chain_ms": 0.019111
+  },
+  {
+   "name": "kw-preserve-true",
+   "same": true,
+   "note": "",
+   "messages": 5,
+   "rust_chain_ms": 0.021988999999999998
+  },
+  {
+   "name": "reasoning-history-off",
+   "same": true,
+   "note": "",
+   "messages": 3,
+   "rust_chain_ms": 0.012181
+  },
+  {
+   "name": "empty-assistant",
+   "same": true,
+   "note": "",
+   "messages": 3,
+   "rust_chain_ms": 0.011324
+  },
+  {
+   "name": "null-assistant",
+   "same": true,
+   "note": "",
+   "messages": 3,
+   "rust_chain_ms": 0.011151999999999999
+  },
+  {
+   "name": "empty-user",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.0040149999999999995
+  },
+  {
+   "name": "unicode",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.005332
+  },
+  {
+   "name": "unicode-system",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.018712999999999997
+  },
+  {
+   "name": "special-tokens-in-text",
+   "same": true,
+   "note": "",
+   "messages": 3,
+   "rust_chain_ms": 0.014406
+  },
+  {
+   "name": "code",
+   "same": true,
+   "note": "",
+   "messages": 3,
+   "rust_chain_ms": 0.024256
+  },
+  {
+   "name": "content-parts",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004286
+  },
+  {
+   "name": "developer-role",
+   "same": true,
+   "note": "",
+   "messages": 2,
+   "rust_chain_ms": 0.007857
+  },
+  {
+   "name": "two-users",
+   "same": true,
+   "note": "",
+   "messages": 2,
+   "rust_chain_ms": 0.007854
+  },
+  {
+   "name": "two-systems",
+   "same": true,
+   "note": "",
+   "messages": 3,
+   "rust_chain_ms": 0.011826
+  },
+  {
+   "name": "system-late",
+   "same": true,
+   "note": "",
+   "messages": 3,
+   "rust_chain_ms": 0.01163
+  },
+  {
+   "name": "tools-declared",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004342
+  },
+  {
+   "name": "tools-auto",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.00435
+  },
+  {
+   "name": "tools-none",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004296
+  },
+  {
+   "name": "tools-required",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004191
+  },
+  {
+   "name": "tools-forced",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.0044399999999999995
+  },
+  {
+   "name": "tools-forced-thinking",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004244
+  },
+  {
+   "name": "tools-system",
+   "same": true,
+   "note": "",
+   "messages": 2,
+   "rust_chain_ms": 0.008060999999999999
+  },
+  {
+   "name": "tool-loop",
+   "same": true,
+   "note": "",
+   "messages": 7,
+   "rust_chain_ms": 0.037731999999999995
+  },
+  {
+   "name": "tool-loop-preserve-false",
+   "same": true,
+   "note": "",
+   "messages": 7,
+   "rust_chain_ms": 0.034644
+  },
+  {
+   "name": "tool-args-string",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.021279
+  },
+  {
+   "name": "tool-args-unicode",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.019035
+  },
+  {
+   "name": "tool-args-nested",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017716000000000003
+  },
+  {
+   "name": "tool-args-undeclared-name",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017280999999999998
+  },
+  {
+   "name": "tool-args-empty",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017134
+  },
+  {
+   "name": "tool-no-declared-tools",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017073
+  },
+  {
+   "name": "tool-result-multiline",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.021692
+  },
+  {
+   "name": "tool-result-parts",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017554
+  },
+  {
+   "name": "sampling-kw",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.0040620000000000005
+  },
+  {
+   "name": "stop-strings",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.0038369999999999997
+  },
+  {
+   "name": "max-completion",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003778
+  },
+  {
+   "name": "logprobs",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.0037519999999999997
+  },
+  {
+   "name": "logit-bias",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003731
+  },
+  {
+   "name": "bad-role",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003835
+  },
+  {
+   "name": "no-messages",
+   "same": true,
+   "note": "",
+   "messages": 0,
+   "rust_chain_ms": 0.000284
+  },
+  {
+   "name": "bad-tool-choice",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004009
+  },
+  {
+   "name": "tool-choice-unknown-word",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003918
+  },
+  {
+   "name": "tool-choice-required-no-tools",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.0039299999999999995
+  },
+  {
+   "name": "tool-choice-required-off",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003765
+  },
+  {
+   "name": "tool-choice-required-one-tool-off",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003905
+  },
+  {
+   "name": "tool-choice-flat-named-off",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003909999999999999
+  },
+  {
+   "name": "tool-choice-anthropic-any-off",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003921
+  },
+  {
+   "name": "tool-choice-anthropic-tool-off",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004123
+  },
+  {
+   "name": "n-2",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004091
+  },
+  {
+   "name": "args-cut-string",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.018455
+  },
+  {
+   "name": "args-cut-number",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017096999999999998
+  },
+  {
+   "name": "args-cut-after-key",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017152
+  },
+  {
+   "name": "args-cut-escape",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.01727
+  },
+  {
+   "name": "args-trailing-comma",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017158
+  },
+  {
+   "name": "args-single-quotes",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017663
+  },
+  {
+   "name": "args-not-json",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017422
+  },
+  {
+   "name": "args-empty-obj-text",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.016888
+  },
+  {
+   "name": "args-json-list",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017299000000000002
+  },
+  {
+   "name": "args-json-number",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017036000000000003
+  },
+  {
+   "name": "args-bare-cut",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017279
+  },
+  {
+   "name": "args-whitespace",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.016904
+  },
+  {
+   "name": "args-nested-cut",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.016956000000000002
+  },
+  {
+   "name": "args-unicode-keys",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017994
+  },
+  {
+   "name": "args-floats",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.023869
+  },
+  {
+   "name": "args-declared-arguments-param",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.016964
+  },
+  {
+   "name": "args-object",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.019214
+  },
+  {
+   "name": "args-list-raw",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.018428
+  },
+  {
+   "name": "args-number-raw",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.02093
+  },
+  {
+   "name": "args-null",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.016798999999999998
+  },
+  {
+   "name": "call-flat",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017385
+  },
+  {
+   "name": "call-namespaced-tool",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017142
+  },
+  {
+   "name": "tool-results-reordered",
+   "same": true,
+   "note": "",
+   "messages": 6,
+   "rust_chain_ms": 0.027699
+  },
+  {
+   "name": "tool-results-dup-ids",
+   "same": true,
+   "note": "",
+   "messages": 5,
+   "rust_chain_ms": 0.02196
+  },
+  {
+   "name": "tool-results-missing",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.018466
+  },
+  {
+   "name": "tool-results-unknown-id",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017252999999999998
+  },
+  {
+   "name": "tool-results-no-ids",
+   "same": true,
+   "note": "",
+   "messages": 5,
+   "rust_chain_ms": 0.021268
+  },
+  {
+   "name": "tool-after-user",
+   "same": true,
+   "note": "",
+   "messages": 3,
+   "rust_chain_ms": 0.011254
+  },
+  {
+   "name": "messages-as-string",
+   "same": true,
+   "note": "",
+   "messages": 3,
+   "rust_chain_ms": 0.011263
+  },
+  {
+   "name": "tool-calls-as-string",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.017235999999999998
+  },
+  {
+   "name": "developer-first-late",
+   "same": true,
+   "note": "",
+   "messages": 5,
+   "rust_chain_ms": 0.018751999999999998
+  },
+  {
+   "name": "content-refusal",
+   "same": true,
+   "note": "",
+   "messages": 3,
+   "rust_chain_ms": 0.011459
+  },
+  {
+   "name": "content-refusal-empty",
+   "same": true,
+   "note": "",
+   "messages": 3,
+   "rust_chain_ms": 0.01127
+  },
+  {
+   "name": "content-untyped-part",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004073
+  },
+  {
+   "name": "content-bad-text",
+   "same": true,
+   "note": "",
+   "messages": 0,
+   "rust_chain_ms": null
+  },
+  {
+   "name": "content-number",
+   "same": true,
+   "note": "",
+   "messages": 0,
+   "rust_chain_ms": null
+  },
+  {
+   "name": "content-system-parts",
+   "same": true,
+   "note": "",
+   "messages": 2,
+   "rust_chain_ms": 0.007722
+  },
+  {
+   "name": "images-openai",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.006048
+  },
+  {
+   "name": "images-anthropic",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.006757
+  },
+  {
+   "name": "images-in-tool-and-assistant",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.019087
+  },
+  {
+   "name": "reasoning-fields",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.015155
+  },
+  {
+   "name": "roles-odd",
+   "same": true,
+   "note": "",
+   "messages": 4,
+   "rust_chain_ms": 0.015078000000000001
+  },
+  {
+   "name": "empty-tool-calls-list",
+   "same": true,
+   "note": "",
+   "messages": 3,
+   "rust_chain_ms": 0.011171
+  },
+  {
+   "name": "long-tools",
+   "same": true,
+   "note": "",
+   "messages": 333,
+   "rust_chain_ms": 3.809733
+  },
+  {
+   "name": "long-unicode",
+   "same": true,
+   "note": "",
+   "messages": 119,
+   "rust_chain_ms": 1.253213
+  }
+ ]
+}
