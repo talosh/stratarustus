@@ -10,6 +10,20 @@ request of 28k messages. The server parsed it (0.6 s), then hashed all 28k messa
 each call). About 3 s before prefill, growing with the chat. Reproduced here with a synthetic 88 MB / 28k-message body:
 parse 0.49 s, one plain pass 1.36 s (`bench/serve/server_overhead.py` measures the server end to end).
 
+## Measured on the real server (CPU only, upstream's mock engine, the real tokenizer and template; `bench/serve/server_scale.py`)
+
+A 28,000-message history (66 MB body) with a compaction record that replaces all but the last 42 messages (view: 49,255 tokens,
+the same in every row), the server's wall time per request with the engine replying at once (`bench/runs/rust-server/g0/`):
+
+| | cold (first sight) | same body again | next turn (parsed anew + 1 message) |
+|---|---|---|---|
+| production code, 2026-12-22 | 3.84 s | 2.54 s | **2.62 s** |
+| with the hash chain taken over (Part 1, no client change) | 2.28 s | 0.86 s | **0.85 s** |
+| next turn as a tail with `strata_base` (Part 2, 100 KB body) | | | **0.08 s** |
+
+What remains of the 0.85 s is the JSON parse of the 66 MB body and the server's own normalisation of every message
+(`openai_to_messages`); Part 2 removes them with the body.
+
 ## Part 1: the hash chain is taken over, not recomputed (no client change)
 
 `prefix_hashes` is a cumulative chain, so a request that continues a conversation seen a moment ago needs only the hashes of
