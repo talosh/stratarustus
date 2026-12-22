@@ -139,6 +139,9 @@ fn health(api: &Api) -> HttpResponse {
             "images": false, "image_generation": false,
             "seamless": if api.seamless.is_some() { "opt-in" } else { "off" },
             "seamless_base": api.seamless.is_some(),
+            // the compaction jobs (an oversize request admitted while one runs, a request waiting for one) are not in the Rust server yet
+            "seamless_oversize": false,
+            "seamless_wait": false,
         }),
     )
 }

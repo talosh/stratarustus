@@ -104,6 +104,9 @@ TOOLS = [{"type": "function", "function": {
     {"type": "function", "function": {
         "name": "run_shell", "description": "Run a shell command.",
         "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}}]
+WRITE_TOOLS = [{"type": "function", "function": {
+    "name": "write_file", "description": "Write a text file.",
+    "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}}]
 NO_THINK = {"chat_template_kwargs": {"enable_thinking": False}}
 
 
@@ -158,6 +161,23 @@ def build_cases():
             "name": "get_weather", "arguments": json.dumps({"city": "Paris", "days": 1})}}]},
         {"role": "tool", "tool_call_id": "call_1", "content": "Paris: 14C, light rain."},
     ], tools=TOOLS, **NO_THINK))
+    add("tool-big-write-stream", chat([{"role": "user", "content": "Write a Python module with six small, documented functions for working with "
+                                       "temperatures (convert, average, min, max, format, parse) and save it with write_file as temps.py."}],
+                                      tools=WRITE_TOOLS, max_tokens=1400, stream=True, stream_options={"include_usage": True}, **NO_THINK),
+        stream=True)
+    add("tool-big-write-json", chat([{"role": "user", "content": "Write a Python module with six small, documented functions for working with "
+                                      "temperatures (convert, average, min, max, format, parse) and save it with write_file as temps.py."}],
+                                     tools=WRITE_TOOLS, max_tokens=1400, **NO_THINK))
+    add("tool-history-undeclared", chat([
+        {"role": "user", "content": "Check the weather in Oslo."},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {
+            "name": "get_weather", "arguments": json.dumps({"city": "Oslo"})}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "Oslo: -2C, snow."},
+        {"role": "assistant", "content": "It is -2C and snowing in Oslo."},
+        {"role": "user", "content": "Now check the weather in Rome with the same tool."},
+    ], tools=[TOOLS[1]], max_tokens=300, **NO_THINK))
+    add("stop-string-stream", chat([{"role": "user", "content": "Count from 1 to 20, comma separated."}], stop=["12"], stream=True,
+                                   stream_options={"include_usage": True}, **NO_THINK), stream=True)
     add("tool-thinking", chat([{"role": "user", "content": "Use a tool to list /tmp."}], tools=TOOLS, max_tokens=900))
     add("logprobs", chat([{"role": "user", "content": "Say hello."}], logprobs=True, top_logprobs=3, max_tokens=6,
                          **NO_THINK))
