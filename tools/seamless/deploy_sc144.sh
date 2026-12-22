@@ -22,6 +22,10 @@ install)
     if ! grep -q "sampling_thinking" "$P/terminal/serve/server.py"; then
         (cd "$P/terminal" && patch -p2 --no-backup-if-mismatch < "$R/patches/upstream/0003-serve-sampling-thinking.patch")
     fi
+    # SC144-14: the strata_base protocol (409 for an unknown base, the hook in the chat handler, /health seamless_base)
+    if ! grep -q "strata_base_lost" "$P/terminal/serve/server.py"; then
+        (cd "$P/terminal" && patch -p1 --no-backup-if-mismatch < "$R/tools/seamless/server/server-seamless-base.patch")
+    fi
     install -m 644 "$CONFIG" "$P/serve/strata-rc2-144k.json"
     sed -i 's/(96k | 112k | 128k; default 96k)/(96k | 112k | 128k | 144k; default 96k)/; s/(choices: 96k 112k 128k)/(choices: 96k 112k 128k 144k)/' "$P/run-rc2.sh"
     if [ "${PACE:-0}" = 1 ] && ! grep -q STRATA_SEAMLESS_PACE "$P/run-rc2.sh"; then
