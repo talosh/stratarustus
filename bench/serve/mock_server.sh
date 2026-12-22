@@ -15,7 +15,11 @@ out, port, p = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 json.dump({"exe": f"{out}/engine", "arch": "qwen4exp_q4_lite", "tokenizer": f"{p}/pack/tokenizer",
            "model_name": "qwen4-35b-a3b-mock", "args": ["--model", f"{out}/model.strata", "--ple-gguf", f"{out}/ple.gguf", "--max-ctx", "147456"],
            "host": "127.0.0.1", "port": port, "open_browser": False}, open(f"{out}/run.json", "w"))
-json.dump([[248046]], open(f"{out}/script.json", "w"))           # every reply: <|im_end|> at once
+import os, shutil
+if os.environ.get("MOCK_SCRIPT"):                                  # a JSON list of token-id lists, one per request in turn
+    shutil.copy(os.environ["MOCK_SCRIPT"], f"{out}/script.json")
+else:
+    json.dump([[248046]], open(f"{out}/script.json", "w"))         # every reply: <|im_end|> at once
 PY
   printf 'STRATA\0\1' > "$OUT/model.strata"; printf 'GGUF' > "$OUT/ple.gguf"
   printf '#!/bin/sh\nexec python3 %s/terminal/tools/q4s_mock_engine.py "$@"\n' "$P" > "$OUT/engine"; chmod +x "$OUT/engine"

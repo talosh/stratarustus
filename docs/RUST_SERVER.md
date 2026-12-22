@@ -105,6 +105,23 @@ port. Nobody here calls `/v1/messages` or `/v1/responses`. The web UI and MCP ar
 
   The remaining Rust cost is parse and normalise copying the whole history; a request that carries `strata_base` skips both.
 
+- **Request path on the normalised messages** (`chat::parse` / `handle`): the body is parsed once, normalised, run through the seamless view
+  (`X-Strata-Seamless`, `strata_base`, 409 `strata_base_unknown`, the response header) and rendered from the view. The 2 MB body limit is 1 GB, the request is
+  permissive like the Python one (unknown fields ignored), and the fields the Python server acts on that Rust does not do yet are refused
+  with a 400 naming them (`UNSUPPORTED` in `chat.rs`). Prompt ids **and the whole GEN line** (output limit, sampling defaults by thinking
+  mode, penalties) equal Python's on **119 / 119** request shapes (`bench/runs/rust-server/g1/corpus-5.json`), tool order stabilisation included.
+  `smoke::chat_with_seamless_...` is an HTTP test (mock engine): whole history and tail give the engine the same prompt.
+- **G2, the answer side** (`bench/serve/rust_reply_check.py`, `bench/runs/rust-server/g2/reply-1.json`): the same scripted engine replies
+  (thinking, tool calls with typed parameters, two calls, unknown function, multi-line parameters, stop strings, Unicode, a cut call) through the
+  Python and the Rust server, JSON and stream: **41 / 44 equal** after porting the Python parser's newline rules (after `</think>` and a call, before a call),
+  truncated calls (dropped, `finish_reason` length), `<think>` as plain text, and stop-string token counts. The first run was 18 / 44. Open: the
+  Python server streams a call's arguments while the model writes them (Rust sends a call when it is complete); a stop string made of newlines is
+  counted one token later by Python.
+- **Scale of what is left, measured from the Python source:** `OutputParser` alone is 1,285 lines (tool-name aliases for namespaced and MCP tools,
+  recovery of calls written in other forms, calls inside the reasoning, stray `</think>`, code-fence tracking, argument repair); `server.py` is 10.7K lines
+  (reasoning budgets, structured output, logprobs and bias validation, the Responses and Messages APIs, MCP, pictures, the job machinery of seamless).
+  The differential harnesses above are what makes porting these safe one piece at a time: each piece is added with its cases to the corpus.
+
 ## First steps (this branch, `rust-server`)
 
 1. ~~G0~~, ~~G1 (text)~~: done.

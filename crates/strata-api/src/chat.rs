@@ -13,7 +13,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
-const THINK: &str = "<think>";
 const THINK_END: &str = "</think>";
 const CALL: &str = "<tool_call>";
 const CALL_END: &str = "</tool_call>";
@@ -327,13 +326,7 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         StatusCode::SERVICE_UNAVAILABLE,
         "Qwen4 tokenizer is not loaded",
     ))?;
-    if request
-        .model
-        .as_deref()
-        .is_some_and(|model| model != api.model.as_ref())
-    {
-        return Err(api_error(StatusCode::NOT_FOUND, "model not found"));
-    }
+    // The model name in the request is not checked: the Python server serves whatever name a client sends.
     if request.n.is_some_and(|n| n != 1) || (!request.stream && request.stream_options.is_some()) {
         return Err(bad(
             "expected one choice and stream_options only when streaming",
@@ -383,6 +376,7 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         output: Output::new(thinking, stops, tools),
         utf8: Vec::new(),
         probabilities: VecDeque::new(),
+        seen: 0,
     };
     if let Some(opening) = forced {
         reader.output.push(&opening, false);
@@ -417,7 +411,7 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
             if let Some((finish, usage)) = done {
                 let mut message = json!({"role": "assistant", "content": answer});
                 if !reasoning.is_empty() {
-                    message["reasoning_content"] = json!(reasoning.trim());
+                    message["reasoning_content"] = json!(reasoning);
                 }
                 if !calls.is_empty() {
                     if answer.is_empty() {
@@ -569,6 +563,8 @@ struct Reader {
     output: Output,
     utf8: Vec<u8>,
     probabilities: VecDeque<(String, Value)>,
+    /// token events read so far
+    seen: usize,
 }
 
 type Terminal = (&'static str, Value);
@@ -582,6 +578,9 @@ impl Reader {
                 ..
             } => Ok((Vec::new(), None)),
             Event::Token { id, probabilities } => {
+                if !self.output.stopped {
+                    self.seen += 1;
+                }
                 let bytes = self.tokenizer.bytes(id).ok_or(api_error(
                     StatusCode::BAD_GATEWAY,
                     "engine returned an invalid token",
@@ -626,8 +625,12 @@ impl Reader {
                     ));
                 }
                 let deltas = self.output.push(&String::from_utf8_lossy(&self.utf8), true);
+                // a stop string ends the reply where it was found: the tokens read so far are the reply's (the engine may have made more before the STOP arrived)
+                let completion_tokens = if self.output.stopped { self.seen } else { completion_tokens };
                 let finish = if self.output.calls > 0 {
                     "tool_calls"
+                } else if self.output.truncated {
+                    "length"
                 } else if self.output.stopped || finish_reason != "length" {
                     "stop"
                 } else {
@@ -756,6 +759,10 @@ struct Output {
     stops: Vec<String>,
     stopped: bool,
     calls: usize,
+    /// the newlines right after `</think>` or a finished call are not part of the answer (the Python parser's `lead`)
+    lead: bool,
+    /// the turn ended inside a call: it is dropped from the answer and the finish reason is `length`
+    truncated: bool,
 }
 
 impl Output {
@@ -773,6 +780,8 @@ impl Output {
             stops,
             stopped: false,
             calls: 0,
+            lead: false,
+            truncated: false,
         }
     }
 
@@ -796,38 +805,52 @@ impl Output {
                     }
                     self.buffer.drain(..close + CALL_END.len());
                     self.tool = false;
+                    self.lead = true;
                     continue;
                 }
                 if end {
-                    deltas.push(Delta::Text(self.channel, format!("{CALL}{}", self.buffer)));
+                    self.truncated = true;
                     self.buffer.clear();
                 }
                 break;
             }
-            let mut markers = vec![THINK, THINK_END];
+            if self.lead && matches!(self.channel, Channel::Content) {
+                let stripped = self.buffer.trim_start_matches('\n').len();
+                let cut = self.buffer.len() - stripped;
+                self.buffer.drain(..cut);
+                if self.buffer.is_empty() {
+                    break;
+                }
+                self.lead = false;
+            }
+            // `<think>` is plain text wherever it appears (the prompt already opened the thinking); `</think>` ends the reasoning only while
+            // reasoning (the Python parser's stray-tag rule for a second one in the answer is not ported: it is kept as text here)
+            let mut markers: Vec<(usize, &str)> = Vec::new();
+            if matches!(self.channel, Channel::Reasoning) {
+                markers.push((1, THINK_END));
+            }
             if self.parse_tools {
-                markers.push(CALL);
+                markers.push((2, CALL));
             }
             if matches!(self.channel, Channel::Content) {
-                markers.extend(self.stops.iter().map(String::as_str));
+                markers.extend(self.stops.iter().map(|s| (3, s.as_str())));
             }
             let found = markers
                 .iter()
-                .enumerate()
-                .filter_map(|(kind, marker)| {
-                    self.buffer
-                        .find(marker)
-                        .map(|index| (index, kind, marker.len()))
-                })
+                .filter_map(|(kind, marker)| self.buffer.find(marker).map(|index| (index, *kind, marker.len())))
                 .min();
             if let Some((start, kind, length)) = found {
-                if start > 0 {
-                    deltas.push(Delta::Text(self.channel, self.buffer[..start].into()));
+                // the newlines before a call are dropped (a streamed answer and a whole one must agree, so they are held back until it is known)
+                let before = if kind == 2 && matches!(self.channel, Channel::Content) { self.buffer[..start].trim_end_matches('\n') } else { &self.buffer[..start] };
+                if !before.is_empty() {
+                    deltas.push(Delta::Text(self.channel, before.into()));
                 }
                 self.buffer.drain(..start + length);
                 match kind {
-                    0 => self.channel = Channel::Reasoning,
-                    1 => self.channel = Channel::Content,
+                    1 => {
+                        self.channel = Channel::Content;
+                        self.lead = true;
+                    }
                     2 if self.parse_tools => self.tool = true,
                     _ => {
                         self.buffer.clear();
@@ -842,6 +865,7 @@ impl Output {
             } else {
                 markers
                     .iter()
+                    .map(|(_, marker)| *marker)
                     .flat_map(|marker| {
                         marker
                             .char_indices()
@@ -853,6 +877,10 @@ impl Output {
                     .max()
                     .unwrap_or(0)
             };
+            let mut held = held;
+            if !end && self.parse_tools && matches!(self.channel, Channel::Content) {
+                held += self.buffer[..self.buffer.len() - held].len() - self.buffer[..self.buffer.len() - held].trim_end_matches('\n').len();
+            }
             let emit = self.buffer.len() - held;
             if emit > 0 {
                 deltas.push(Delta::Text(
