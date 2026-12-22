@@ -24,6 +24,9 @@ mid-reply, the reserve gets 64 MiB of slack and is held 120 s after a summary jo
 and for cards of 20 GiB or less, **off here** (24 GB: the whole KV fits resident, so there is nothing to demote). Checked with paged KV
 (what a 16 GB card does): the job that was refused ran, the reply identical to the reference; A and B both resume after parking (9730 / 8524, one slot: 9730 / 0).
 Default behaviour identical to production. Branch `seamless-rtx-sc1411`. Overrides: `WM_TIGHT`, `WM_BG_FG_DEMOTE`, `WM_BG_RESERVE_MB`, `WM_BG_RESERVE_HOLD_S`, `WM_PARK_SLOTS`.
+16 GB emulation (T070, `bench/serve/vram_stub.py`): the engine fits 15.9 GB cards, the **vision reader must be elastic**
+(`STRATA_VISION_ELASTIC=true`; resident it takes 1.2 GB and the engine dies of OOM), a background session needs 492 MiB there (`WM_TIGHT`
+sets `WM_BG_MIN_FREE_MB` to it; at 1536 every compaction was refused). A long-context soak under the stub is still to run.
 Bring-up on the new machine: look for `[bg] WM_TIGHT on (15 GiB per card ...)` in the engine log, then run `bench/serve/midreply_demote_test.py` and `park2_test.py` there.
 
 **P5000 line:** the memory-loss fix (T052) is on branch `seamless-mem-t052` (`docs/SEAMLESS_MEMORY_FIX.md` there).
@@ -36,6 +39,12 @@ GPU memory clock (cannot be raised on this card, T056); `performance` governor (
 ~105 while one runs (-38%); 82 big fresh re-reads (3.3M tokens, ~900 s) that the SC144 port already removed (0 in every soak since). **110 replies a day
 ended with "reached max tokens while still thinking" (requests with max_tokens 100–300 and thinking on): proposal, not done** — give `reasoning_budget()`
 in `serve/server.py` an automatic budget of about half of `max_tokens` when the client sets none.
+
+**Server cost per request (T069, both lines):** the hash chain of the history is taken over from the last request (75 MB / 28k messages: next
+request 0.11 s, was 2.7 s+), and the `strata_base` protocol lets the client send only what follows the compacted part
+(`docs/SEAMLESS_BASE_PROTOCOL.md`, prompt for chatus `docs/prompts/chatus-seamless-base.md`). Offline 71 tests; staging end to end under the stub. **Not deployed to
+production** (the owner asked for the branches): `tools/seamless/server/seamless.py`, `seamless_memory.md`, and `patch -p1 < server-seamless-base.patch` in `terminal/`.
+Rust server: `docs/RUST_SERVER.md`, branch `rust-server`.
 
 **Open:** (1) governor `performance` should survive a reboot (a service or boot setting: ask the owner); (2) HTTP-level response time under both governors;
 (3) the new background slices have not seen real traffic; (4) `seamless-mem` (P5000) still has the T052 memory-loss bug; (5) the 2nd governor round (T057), one unexplained 4.5 min process.

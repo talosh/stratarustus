@@ -1,0 +1,1 @@
+{"reply_tokens": 300, "job": "JDONE d1 0 3999 3086 length", "job_ran": true, "adopt_resume": 3999, "expect_resume": 3999, "first_diff_vs_resident_ref": null, "ref_tps": 240.33033934051528} demoted: 1 oom: False

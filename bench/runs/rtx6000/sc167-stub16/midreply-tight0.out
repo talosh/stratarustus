@@ -1,0 +1,1 @@
+{"reply_tokens": 300, "job": "JERR d1 memory: 633 MiB free on a card, a background session needs 827 MiB (WM_BG_MIN_FREE_MB)", "job_ran": false, "adopt_resume": 0, "expect_resume": 3999, "first_diff_vs_resident_ref": null, "ref_tps": 239.08207439328584} demoted: 0 oom: False
