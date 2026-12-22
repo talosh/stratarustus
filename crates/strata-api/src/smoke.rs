@@ -268,3 +268,82 @@ async fn shutdown_reaps_an_active_engine() {
     .unwrap();
     assert!(!api.loaded());
 }
+
+// The chat route with seamless: needs the real Qwen4 tokenizer files (STRATA_API_TOKENIZER); skipped without them.
+const MOCK_CHAT: &str = r#"
+set -eu
+printf 'INFO engine=mock\nREADY 147456 stop\n'
+while read -r cmd rest; do
+    printf '%s\n' "$rest" | awk '{print $NF}' >> "$MOCK_GENS"
+    printf 'T 248046\nDONE 1 1 1 1 stop 0 0 0 0 0\n'
+done
+"#;
+
+fn chat_message(i: usize) -> serde_json::Value {
+    let role = if i % 2 == 0 { "user" } else { "assistant" };
+    serde_json::json!({"role": role, "content": format!("message number {i} with some words to tokenize")})
+}
+
+async fn chat(api: &Api, extra: &str, body: serde_json::Value) -> String {
+    let body = body.to_string();
+    let (mut client, server) = tokio::io::duplex(1 << 16);
+    tokio::spawn(serve_connection(api.clone(), server));
+    client
+        .write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer test-only-key\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+#[tokio::test]
+async fn chat_with_seamless_whole_and_tail_give_the_same_prompt() {
+    let Some(tokenizer) = std::env::var_os("STRATA_API_TOKENIZER") else {
+        eprintln!("skipped: STRATA_API_TOKENIZER is not set");
+        return;
+    };
+    let gens = std::env::temp_dir().join(format!("strata-api-gens-{}", std::process::id()));
+    std::env::set_var("MOCK_GENS", &gens);
+    let _ = std::fs::remove_file(&gens);
+    let (mut api, _worker) =
+        start_api("smoke".into(), "test-only-key".into(), &"sh".into(), &["-c".into(), MOCK_CHAT.into()], None).await.unwrap();
+    api.tokenizer = Some(Arc::new(tokenizer::Tokenizer::load(std::path::Path::new(&tokenizer)).unwrap()));
+    let history: Vec<serde_json::Value> = (0..30).map(chat_message).collect();
+    // a record that replaces the first 20 messages by a memory
+    let normalised = normalize::normalize(&serde_json::json!({"messages": history})).unwrap();
+    let key = normalize::chain(&normalised[..20], b"").pop().unwrap();
+    let record: seamless::Record = serde_json::from_value(serde_json::json!({
+        "key": key, "k": 20, "strip_to": 0, "created": 1.0,
+        "replacement": [{"role": "user", "content": "[Working memory carried over] the first twenty messages were about words."}]
+    }))
+    .unwrap();
+    api.seamless = Some(Arc::new(seamless::Seamless::with_records(vec![record], 3)));
+    let opt_in = "X-Strata-Seamless: 1\r\n";
+
+    let whole = chat(&api, opt_in, serde_json::json!({"model": "smoke", "messages": history, "max_tokens": 4})).await;
+    assert!(whole.starts_with("HTTP/1.1 200"), "{whole}");
+    let lower = whole.to_lowercase();
+    assert!(lower.contains(&format!("x-strata-seamless: compacted; replaced=20; prompt=")) && lower.contains(&format!("base={key}")), "{whole}");
+    let tail = chat(&api, opt_in, serde_json::json!({"model": "smoke", "messages": history[20..], "max_tokens": 4, "strata_base": {"key": key, "k": 20}})).await;
+    assert!(tail.starts_with("HTTP/1.1 200"), "{tail}");
+    let header = |r: &str| r.lines().find(|l| l.to_lowercase().starts_with("x-strata-seamless")).unwrap().to_lowercase();
+    assert_eq!(header(&whole), header(&tail));
+    let sent: Vec<String> = std::fs::read_to_string(&gens).unwrap().lines().map(str::to_string).collect();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1], "the engine got different prompts for the whole history and for the tail");
+
+    let lost = chat(&api, opt_in, serde_json::json!({"model": "smoke", "messages": history[20..], "strata_base": {"key": "f".repeat(64), "k": 20}})).await;
+    assert!(lost.starts_with("HTTP/1.1 409") && lost.contains("strata_base_unknown"), "{lost}");
+    let off = chat(&api, "", serde_json::json!({"model": "smoke", "messages": history[20..], "strata_base": {"key": key, "k": 20}})).await;
+    assert!(off.starts_with("HTTP/1.1 409"), "{off}");
+    let unsupported = chat(&api, "", serde_json::json!({"model": "smoke", "messages": history, "response_format": {"type": "json_object"}})).await;
+    assert!(unsupported.starts_with("HTTP/1.1 400") && unsupported.contains("response_format"), "{unsupported}");
+    let _ = std::fs::remove_file(&gens);
+}
