@@ -34,7 +34,23 @@ for path in a.extra:
 def gens_count():
     return sum(1 for _ in open(a.gens))
 
-results, py, py_ms = [], [], []
+results, py, py_ms, gen_words = [], [], [], {}
+ENGINE_DEFAULTS = {"min_p": 0.0, "seed": 0.0, "penalty_last_n": 64.0, "penalty_present": 0.0, "penalty_freq": 0.0, "penalty_repeat": 1.0, "pen_from": -1.0}
+
+
+def gen_keys(words):
+    """max_new and the GEN keys as the engine reads them: numbers as numbers, the engine's own defaults filled in
+    (serve.rs parse_gen), so a key one side leaves out and the other writes at its default compares equal."""
+    out = {"max_new": float(words[0])}
+    for w in words[1:]:
+        k, v = w.split("=", 1)
+        try:
+            out[k] = float(v)
+        except ValueError:
+            out[k] = v
+    for k, v in ENGINE_DEFAULTS.items():
+        out.setdefault(k, v)
+    return out
 for c in C:
     before = gens_count()
     t0 = time.perf_counter()
@@ -51,6 +67,7 @@ for c in C:
         lines = open(a.gens).read().splitlines()
         assert len(lines) == before + 1, (c["name"], before, len(lines))
         ids = [int(x) for x in lines[-1].split()[-1].split(",")]
+        gen_words[len(py)] = lines[-1].split()[1:-1]          # max_new and the key=value words
     py.append((code, ids))
 
 proc = subprocess.run([a.rust, "--prepare"], input="\n".join(json.dumps(c["req"]) for c in C) + "\n", capture_output=True, text=True, env={**os.environ, "STRATA_API_TOKENIZER": a.tokenizer})
@@ -62,7 +79,13 @@ summary, bad = [], 0
 for c, (code, ids), r in zip(C, py, rs):
     if code == 200:
         ok = "ids" in r and r["ids"] == ids
-        note = "" if ok else (r.get("error") or f"first diff at {next((i for i, (x, y) in enumerate(zip(r['ids'], ids)) if x != y), min(len(r['ids']), len(ids)))} (rust {len(r['ids'])} ids, python {len(ids)})")
+        if ok and "gen" in r and c.get("py", c["req"]) == c["req"]:      # (a request sent to Python without keys its mock engine refuses has no GEN to compare)
+            rw = r["gen"].split()[1:]       # drop "GEN"
+            pw = gen_words[len(summary)]
+            if gen_keys(rw) != gen_keys(pw):
+                ok = False
+                gen_note = f"GEN differs: python {' '.join(pw)} | rust {' '.join(rw)}"
+        note = "" if ok else (r.get("error") or locals().get("gen_note") or f"first diff at {next((i for i, (x, y) in enumerate(zip(r['ids'], ids)) if x != y), min(len(r['ids']), len(ids)))} (rust {len(r['ids'])} ids, python {len(ids)})")
     else:
         ok = "error" in r
         note = "" if ok else f"python refused ({code}), rust accepted"

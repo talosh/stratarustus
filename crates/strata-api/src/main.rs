@@ -540,7 +540,15 @@ async fn prepare_mode() -> Result<(), Box<dyn std::error::Error>> {
                 let r = chat::prepare(&tokenizer, &mut request, &parsed.messages).await;
                 let took = t.elapsed();
                 match r {
-                    Ok(p) => serde_json::json!({"ids": p.ids, "effort": p.effort, "forced": p.forced, "ms": took.as_secs_f64() * 1e3}),
+                    Ok(p) => {
+                        let thinking = p.effort != "off";
+                        let available = 147456usize.saturating_sub(p.ids.len());
+                        let line = chat::generate_for(&mut request, p.ids.clone(), thinking, available).and_then(|g| g.command(147456));
+                        match line {
+                            Ok(l) => serde_json::json!({"ids": p.ids, "effort": p.effort, "forced": p.forced, "gen": l.trim_end().rsplit_once(' ').map(|x| x.0).unwrap_or(""), "ms": took.as_secs_f64() * 1e3}),
+                            Err(err) => serde_json::json!({"ids": p.ids, "effort": p.effort, "forced": p.forced, "gen_error": err.1, "ms": took.as_secs_f64() * 1e3}),
+                        }
+                    }
                     Err(err) => serde_json::json!({"error": err.1}),
                 }
             }

@@ -270,6 +270,55 @@ pub async fn handle(api: Api, headers: hyper::HeaderMap, body: hyper::body::Byte
     }
 }
 
+/// The engine request for a prepared prompt: the output limit and the sampling settings (the Python server's defaults by thinking mode).
+pub fn generate_for(request: &mut Request, prompt_ids: Vec<u32>, thinking: bool, available: usize) -> Result<Generate, ApiError> {
+    if available == 0 {
+        return Err(bad("prompt exceeds the engine context"));
+    }
+    if [request.max_completion_tokens, request.max_tokens]
+        .into_iter()
+        .flatten()
+        .any(|n| n < -1)
+    {
+        return Err(bad("invalid output token limit"));
+    }
+    let max_tokens = request
+        .max_completion_tokens
+        .filter(|n| *n != 0)
+        .or(request.max_tokens)
+        .filter(|n| *n > 0)
+        .map_or(available, |n| available.min(n as usize));
+    if request.top_logprobs.is_some() && !request.logprobs {
+        return Err(bad("top_logprobs requires logprobs"));
+    }
+    Ok(Generate {
+        prompt_ids,
+        max_tokens,
+        temperature: request
+            .temperature
+            .or(Some(if thinking { 1.0 } else { 0.7 })),
+        top_p: request.top_p.or(Some(if thinking { 0.95 } else { 0.8 })),
+        top_k: Some(match request.top_k {
+            Some(1..=64) => request.top_k.unwrap() as u8,
+            Some(_) => 64,
+            None => 20,
+        }),
+        min_p: request.min_p,
+        seed: request.seed,
+        presence_penalty: request
+            .presence_penalty
+            .or(Some(if thinking { 0.0 } else { 1.5 })),
+        frequency_penalty: request.frequency_penalty,
+        repetition_penalty: request.repetition_penalty,
+        penalty_last_n: request.penalty_last_n,
+        logit_bias: request.logit_bias.take(),
+        logprobs: request
+            .logprobs
+            .then_some(request.top_logprobs.unwrap_or(0)),
+        ..Generate::default()
+    })
+}
+
 pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Option<(usize, String)>) -> Result<HttpResponse, ApiError> {
     if !api.loaded() {
         return Err(unavailable());
@@ -313,51 +362,7 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
     }
     let seam_header = seam.as_ref().map(|(replaced, base)| crate::seamless::header(*replaced, base, prompt_ids.len(), None));
     let available = api.context().saturating_sub(prompt_ids.len());
-    if available == 0 {
-        return Err(bad("prompt exceeds the engine context"));
-    }
-    if [request.max_completion_tokens, request.max_tokens]
-        .into_iter()
-        .flatten()
-        .any(|n| n < -1)
-    {
-        return Err(bad("invalid output token limit"));
-    }
-    let max_tokens = request
-        .max_completion_tokens
-        .filter(|n| *n != 0)
-        .or(request.max_tokens)
-        .filter(|n| *n > 0)
-        .map_or(available, |n| available.min(n as usize));
-    if request.top_logprobs.is_some() && !request.logprobs {
-        return Err(bad("top_logprobs requires logprobs"));
-    }
-    let generation = Generate {
-        prompt_ids,
-        max_tokens,
-        temperature: request
-            .temperature
-            .or(Some(if thinking { 1.0 } else { 0.7 })),
-        top_p: request.top_p.or(Some(if thinking { 0.95 } else { 0.8 })),
-        top_k: Some(match request.top_k {
-            Some(1..=64) => request.top_k.unwrap() as u8,
-            Some(_) => 64,
-            None => 20,
-        }),
-        min_p: request.min_p,
-        seed: request.seed,
-        presence_penalty: request
-            .presence_penalty
-            .or(Some(if thinking { 0.0 } else { 1.5 })),
-        frequency_penalty: request.frequency_penalty,
-        repetition_penalty: request.repetition_penalty,
-        penalty_last_n: request.penalty_last_n,
-        logit_bias: request.logit_bias,
-        logprobs: request
-            .logprobs
-            .then_some(request.top_logprobs.unwrap_or(0)),
-        ..Generate::default()
-    };
+    let generation = generate_for(&mut request, prompt_ids, thinking, available)?;
     let (events, stop) = submit(&api, &generation)?;
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
