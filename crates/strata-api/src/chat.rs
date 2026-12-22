@@ -81,29 +81,113 @@ fn tool_function(tool: &Value) -> &Value {
     tool.get("function").unwrap_or(tool)
 }
 
-fn choose_tool(choice: Option<&Value>, tools: &[Value]) -> Result<Option<String>, ApiError> {
-    match choice {
-        None => Ok(None),
-        Some(choice) if *choice == "auto" || *choice == "none" => Ok(None),
-        Some(choice) if *choice == "required" && tools.len() > 1 => Ok(Some(format!("{CALL}\n"))),
-        Some(choice) => {
-            let name = if *choice == "required" && tools.len() == 1 {
-                tool_function(&tools[0])["name"].as_str()
-            } else if choice["type"] == "function" {
-                choice["function"]["name"].as_str()
-            } else {
-                None
-            };
-            let name = name
-                .filter(|name| {
-                    tools
-                        .iter()
-                        .any(|tool| tool_function(tool)["name"] == *name)
-                })
-                .ok_or_else(|| bad("tool_choice must select an available function"))?;
-            Ok(Some(format!("{CALL}\n<function={name}>\n")))
+/// `tool_choice` -> the text that opens the call the reply must make, or None (the model decides). The same rules as the Python server's
+/// `frontend.forced_call` (qwen4 pack), which never refuses a request for its choice: a shape it does not know, a name that is not one
+/// of the tools, or "required" with no tools act as "auto". `none` is handled by the caller (no tools offered).
+fn choose_tool(choice: Option<&Value>, tools: &[Value]) -> Option<String> {
+    let names: Vec<&str> = tools.iter().filter_map(|tool| tool_function(tool)["name"].as_str()).collect();
+    let (kind, name): (&str, Option<&str>) = match choice {
+        None => ("auto", None),
+        Some(Value::String(word)) => match word.as_str() {
+            "auto" | "none" | "required" => (word.as_str(), None),
+            _ => ("unknown", None),
+        },
+        Some(Value::Object(object)) => match object.get("type").and_then(Value::as_str) {
+            Some(kind @ ("auto" | "none")) => (kind, None),
+            Some("any" | "required") => ("required", None),
+            Some("function" | "tool") => {
+                let name = object
+                    .get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| object.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()));
+                match name {
+                    Some(name) => ("named", Some(name)),
+                    None => ("unknown", None),
+                }
+            }
+            _ => ("unknown", None),
+        },
+        Some(_) => ("unknown", None),
+    };
+    let (kind, name) = if kind == "required" && names.len() == 1 { ("named", Some(names[0])) } else { (kind, name) };
+    match kind {
+        "required" if !names.is_empty() => Some(format!("{CALL}\n")),
+        "named" if name.is_some_and(|name| names.contains(&name)) => Some(format!("{CALL}\n<function={}>\n", name.unwrap())),
+        _ => None,
+    }
+}
+
+/// What a request becomes before the engine is touched: the prompt token ids and the settings that shaped them.
+/// `complete` and the `--prepare` oracle mode both call this, so the oracle checks the code that serves.
+pub struct Prepared {
+    pub ids: Vec<u32>,
+    pub effort: &'static str,
+    pub forced: Option<String>,
+    pub tools: Arc<Vec<Value>>,
+}
+
+pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request) -> Result<Prepared, ApiError> {
+    if request
+        .tool_choice
+        .as_ref()
+        .is_some_and(|choice| *choice == "none")
+    {
+        request.tools.clear();
+    }
+    for tool in &request.tools {
+        if tool.get("type").is_some_and(|kind| *kind != "function")
+            || !tool_function(tool)["name"]
+                .as_str()
+                .is_some_and(prompt::valid_name)
+        {
+            return Err(bad("expected a named function tool"));
         }
     }
+    let forced = choose_tool(request.tool_choice.as_ref(), &request.tools);
+    let effort = request
+        .chat_template_kwargs
+        .effort(
+            request
+                .reasoning_effort
+                .as_ref()
+                .filter(|v| !v.is_null() && **v != "")
+                .or_else(|| request.reasoning.as_ref()?.effort.as_ref()),
+        )
+        .map_err(bad)?;
+    let thinking = effort != "off";
+    let encode_with = tokenizer.clone();
+    let tools = Arc::new(std::mem::take(&mut request.tools));
+    let prompt_tools = tools.clone();
+    // With thinking on, the call's opening is written after the thinking ends (the generation side), not into the prompt.
+    let opening = forced.clone().filter(|_| !thinking);
+    // The Python server does not pass `preserve_thinking` on to the template (frontend.openai_to_messages keeps only
+    // enable_thinking and the effort words), so the reasoning of earlier turns is always kept. Same here, until the owner says otherwise.
+    let preserve = true;
+    let messages = std::mem::take(&mut request.messages);
+    let ids = tokio::task::spawn_blocking(move || {
+        let mut prompt = prompt::render(
+            &encode_with,
+            &messages,
+            &prompt_tools,
+            effort,
+            preserve,
+        )?;
+        if let Some(opening) = opening {
+            prompt.text.push_str(&opening);
+        }
+        Ok(encode_with.encode(&prompt.text, &prompt.plain))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "prompt encoding failed"))?
+    .map_err(bad)?;
+    Ok(Prepared {
+        ids,
+        effort,
+        forced,
+        tools,
+    })
 }
 
 pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, ApiError> {
@@ -137,61 +221,16 @@ pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, Ap
         ));
     }
     stops.retain(|stop| !stop.is_empty());
-    if request
-        .tool_choice
-        .as_ref()
-        .is_some_and(|choice| *choice == "none")
-    {
-        request.tools.clear();
-    }
-    for tool in &request.tools {
-        if tool.get("type").is_some_and(|kind| *kind != "function")
-            || !tool_function(tool)["name"]
-                .as_str()
-                .is_some_and(prompt::valid_name)
-        {
-            return Err(bad("expected a named function tool"));
-        }
-    }
-    let forced = choose_tool(request.tool_choice.as_ref(), &request.tools)?;
-    let effort = request
-        .chat_template_kwargs
-        .effort(
-            request
-                .reasoning_effort
-                .as_ref()
-                .filter(|v| !v.is_null() && **v != "")
-                .or_else(|| request.reasoning.as_ref()?.effort.as_ref()),
-        )
-        .map_err(bad)?;
+    let Prepared {
+        ids: prompt_ids,
+        effort,
+        forced,
+        tools,
+    } = prepare(&tokenizer, &mut request).await?;
     let thinking = effort != "off";
     if thinking && forced.is_some() {
-        return Err(bad("forced tool_choice currently requires thinking off"));
+        return Err(bad("forced tool_choice currently requires thinking off")); // TODO(G2): the Python server opens the call after the thinking
     }
-    let encode_with = tokenizer.clone();
-    let tools = Arc::new(request.tools);
-    let prompt_tools = tools.clone();
-    let opening = forced.clone();
-    let preserve = request
-        .chat_template_kwargs
-        .preserve_thinking
-        .unwrap_or(true);
-    let prompt_ids = tokio::task::spawn_blocking(move || {
-        let mut prompt = prompt::render(
-            &encode_with,
-            &request.messages,
-            &prompt_tools,
-            effort,
-            preserve,
-        )?;
-        if let Some(opening) = opening {
-            prompt.text.push_str(&opening);
-        }
-        Ok(encode_with.encode(&prompt.text, &prompt.plain))
-    })
-    .await
-    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "prompt encoding failed"))?
-    .map_err(bad)?;
     let available = api.context().saturating_sub(prompt_ids.len());
     if available == 0 {
         return Err(bad("prompt exceeds the engine context"));

@@ -387,6 +387,9 @@ fn event_json(event: &Event) -> String {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--prepare")) {
+        return prepare_mode().await;
+    }
     let usage = || {
         io::Error::other(
         "usage: strata-api <loopback-address:port> <model-id> -- <engine> [args...] (STRATA_API_KEY required, STRATA_API_TOKENIZER points to the pack tokenizer directory for chat)"
@@ -479,3 +482,30 @@ async fn start_api(
 
 #[cfg(test)]
 mod smoke;
+
+/// `strata-api --prepare`: the oracle mode. Reads one chat request per line (JSON) on stdin, prepares each one with the code that
+/// serves (`chat::prepare`) and prints `{"ids":[...],"effort":"..","forced":..}` or `{"error":".."}` per line. No engine, no port.
+/// STRATA_API_TOKENIZER points to the pack's tokenizer directory. `bench/serve/rust_corpus_check.py` compares this with the GEN lines
+/// the Python server sent to the mock engine.
+async fn prepare_mode() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, Write};
+    let dir = env::var_os("STRATA_API_TOKENIZER").ok_or_else(|| io::Error::other("STRATA_API_TOKENIZER is not set"))?;
+    let tokenizer = Arc::new(tokenizer::Tokenizer::load(std::path::Path::new(&dir))?);
+    let stdin = io::stdin();
+    let mut out = io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let answer = match serde_json::from_str::<chat::Request>(&line) {
+            Err(err) => serde_json::json!({"error": format!("request: {err}")}),
+            Ok(mut request) => match { let t = std::time::Instant::now(); let r = chat::prepare(&tokenizer, &mut request).await; (r, t.elapsed()) } {
+                (Ok(p), took) => serde_json::json!({"ids": p.ids, "effort": p.effort, "forced": p.forced, "ms": took.as_secs_f64() * 1e3}),
+                (Err(err), _) => serde_json::json!({"error": err.1}),
+            },
+        };
+        writeln!(out, "{answer}")?;
+    }
+    Ok(())
+}

@@ -67,8 +67,27 @@ port. Nobody here calls `/v1/messages` or `/v1/responses`. The web UI and MCP ar
 | G6 A/B | interleaved Python / Rust runs of the chatus tool loop at 20K-140K context: time to first token, tokens per second, CPU use of the server; a month-end style soak of 2 h |
 | G7 engine in process (optional) | only if G6 shows the pipe and the formatting still cost measurable time |
 
+## Where it stands (2026-12-22)
+
+- **G0 done** (above). **G1 done for text**: `bench/serve/rust_corpus_check.py` posts 67 request shapes (effort words, template kwargs,
+  history reasoning, tool loops with string / object / nested / unicode arguments, tool results as parts, `tool_choice` in OpenAI and
+  Anthropic shapes, special tokens inside text, CJK / emoji / combining marks, a 91,827-token and a 31,671-token tool loop) to the real Python
+  server (production code, mock engine, `bench/serve/mock_server.sh`) and compares the GEN line's token ids with `strata-api --prepare`:
+  **67 / 67 equal**, and the requests Python refuses are refused (`bench/runs/rust-server/g1/corpus-3.json`).
+- What the comparison found in the 2026-12-10 crate, now fixed: the loader refused the production pack (it says `pre: qwen35` + `ignore_merges`
+  and 248,077 tokens, not `qwen4` / 248,320); `preserve_thinking=false` changed the prompt (the Python server ignores that kwarg, so the
+  reasoning of earlier turns is always kept: parity wins, noted in `chat::prepare`); `tool_choice` with an unknown shape or name was a 400 (Python:
+  acts as "auto"), and `required` / a named function with thinking on was refused (Python allows it and opens the call after the thinking:
+  the Rust `complete` still refuses this, TODO for G2).
+- Preparation time, same requests (`corpus-3.json`; Python's figure is the whole HTTP request incl. the mock engine, so it is an upper bound):
+  91,827-token tool loop Rust 116 ms against Python 210 ms; 31,671 tokens 40 ms against 78 ms; small requests under 1 ms. A cold encode is
+  1.3 us/token in Rust; the bigger saving is not parsing and not re-rendering what did not change (design point 2), which is still to do.
+- Known gaps, in order of how much they block: the generation side of a forced call with thinking on; pictures (`GENI`); seamless;
+  the engine protocol's newer lines (the crate speaks the 2026-12-10 `GEN` form: no `JOB`, no `RESUME`, no `PP` accounting); `/metrics`, `/props`;
+  per-message caches.
+
 ## First steps (this branch, `rust-server`)
 
-1. G0: run `server_overhead.py` and write the table here (needs the staging server; GPU is free of production only during tests).
-2. G1: the tee wrapper and the corpus.
-3. Bring `crates/strata-api` up to the current line: build it (standalone workspace), port its tests, add the oracle comparison for ids.
+1. ~~G0~~, ~~G1 (text)~~: done.
+2. Per-message render and token cache keyed by the message hash (design point 2); the corpus must stay equal.
+3. Bring the engine protocol up to the current `--serve` line and drive the real engine from the Rust server on staging (G2).

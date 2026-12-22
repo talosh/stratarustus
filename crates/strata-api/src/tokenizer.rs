@@ -58,10 +58,10 @@ impl Tokenizer {
         let vocab: HashMap<String, u32> = read(dir, "vocab.json")?;
         let types: Vec<u8> = read(dir, "token_type.json")?;
         if metadata.model != "gpt2"
-            || metadata.pre != "qwen4"
+            || !matches!(metadata.pre.as_str(), "qwen4" | "qwen35") // the pack says qwen35 + ignore_merges; llama.cpp's name for it is qwen4
             || !metadata.ignore_merges
             || metadata.add_bos_token
-            || metadata.vocab_size != crate::VOCAB_SIZE as usize
+            || metadata.vocab_size > crate::VOCAB_SIZE as usize // the engine pads the vocabulary (248320); the pack holds the real 248077
             || vocab.len() != metadata.vocab_size
             || types.len() != vocab.len()
         {

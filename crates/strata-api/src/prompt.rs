@@ -16,6 +16,7 @@ const TOOL_TAGS: &[&str] = &[
 pub struct TemplateOptions {
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    #[allow(dead_code)] // accepted and ignored, as the Python server does (see chat::prepare)
     pub preserve_thinking: Option<bool>,
 }
 
