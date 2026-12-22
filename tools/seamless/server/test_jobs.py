@@ -553,5 +553,169 @@ class PointsBack(Base):
         self.assertEqual(sc.points_back(self.GOOD + "\n- not a bug [m55 from previous memory]", self.GOOD), "")
 
 
+def plain_chain(messages):
+    import hashlib
+    out, h = [], b""
+    for m in messages:
+        h = hashlib.sha256(h + sc._canon(m).encode("utf-8")).digest()
+        out.append(h.hex())
+    return out
+
+
+class HashCache(unittest.TestCase):
+    """T069: the hash chain of a conversation is taken over from the last request, not computed again."""
+
+    def setUp(self):
+        sc._CHAINS.clear()
+
+    def test_same_as_the_plain_chain(self):
+        a = task(200)
+        self.assertEqual(sc.prefix_hashes(a), plain_chain(a))
+        b = a + step(200) + step(201)
+        self.assertEqual(sc.prefix_hashes(b), plain_chain(b))                 # a continuation
+        c = [dict(m) for m in b]
+        c[100] = dict(c[100], content="changed")
+        self.assertEqual(sc.prefix_hashes(c), plain_chain(c))                 # a rewrite in the middle
+        self.assertEqual(sc.prefix_hashes(b[:150]), plain_chain(b[:150]))     # a shorter list
+        self.assertEqual(sc.prefix_hashes(task(5)), plain_chain(task(5)))     # short lists skip the cache
+
+    def test_only_what_is_new_is_hashed(self):
+        a = task(300)
+        sc.prefix_hashes(a)
+        calls = []
+        real = sc._canon
+        sc._canon = lambda m: (calls.append(1), real(m))[1]
+        try:
+            b = [dict(m) for m in a] + step(300)             # a new parse of the same history plus a turn
+            self.assertEqual(sc.prefix_hashes(b), plain_chain(b))
+        finally:
+            sc._canon = real
+        self.assertEqual(len(calls), 2 + len(b))             # the 2 new messages here, then plain_chain's own pass
+
+    def test_fields_the_hash_ignores_do_not_matter(self):
+        a = task(100)
+        sc.prefix_hashes(a)
+        b = [dict(m, reasoning_content="thinking") for m in a]
+        self.assertEqual(sc.prefix_hashes(b), plain_chain(a))
+
+    def test_a_changed_message_changes_the_rest(self):
+        a = task(100)
+        h = sc.prefix_hashes(a)
+        b = [dict(m) for m in a]
+        b[50]["content"] = "other"
+        hb = sc.prefix_hashes(b)
+        self.assertEqual(hb[:50], h[:50])
+        self.assertTrue(all(x != y for x, y in zip(hb[50:], h[50:])))
+
+    def test_a_message_changed_after_it_was_hashed_does_not_poison_the_cache(self):
+        parts = [{"type": "text", "text": "look"}, {"type": "image", "source": "strata-tool-media:x"}]
+        a = task(60)
+        a[10] = {"role": "user", "content": parts}
+        ha = sc.prefix_hashes(a)
+        parts[1].clear()
+        parts[1].update(type="text", text="[image omitted]")      # what the server's prepare() does to such a part
+        b = task(60)
+        b[10] = {"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "text", "text": "[image omitted]"}]}
+        self.assertEqual(sc.prefix_hashes(b), plain_chain(b))
+        self.assertNotEqual(sc.prefix_hashes(b)[10], ha[10])
+
+    def test_other_conversations_keep_their_place(self):
+        a, b = task(100, text="one"), task(100, text="two")
+        sc.prefix_hashes(a)
+        sc.prefix_hashes(b)
+        self.assertEqual(len(sc._CHAINS), 2)
+        c = [dict(m) for m in a] + step(100)
+        self.assertEqual(sc.prefix_hashes(c), plain_chain(c))
+        self.assertEqual(len(sc._CHAINS), 2)                 # a's conversation was continued, not added
+
+
+class Bases(Base):
+    """T069: after a compaction the client may send only the messages after the first k, with the base's key."""
+
+    def setUp(self):
+        sc._CHAINS.clear()
+        super().setUp()
+
+    def compacted(self):
+        orig = task(300)
+        self.request(orig)
+        self.finish()
+        orig += step(300)
+        view = self.request(orig)
+        self.assertTrue(self.s.local.replaced)
+        return orig, view
+
+    def base_of(self, orig):
+        k = self.s.local.replaced
+        return {"key": sc.prefix_hashes(orig[:k])[-1], "k": k}
+
+    def test_the_header_carries_the_key(self):
+        orig, view = self.compacted()
+        base = self.base_of(orig)
+        h = self.s.header(orig, view, 1234)
+        self.assertIn(f"replaced={base['k']}", h)
+        self.assertIn(f"base={base['key']}", h)
+
+    def test_the_view_is_the_same_with_the_whole_history_or_the_tail(self):
+        orig, view = self.compacted()
+        base = self.base_of(orig)
+        grown = orig + step(301) + [{"role": "user", "content": "and now"}]
+        whole = self.s.view(self.s.expand({}, grown))
+        tail = grown[base["k"]:]
+        sc._CHAINS.clear()
+        partial = self.s.view(self.s.expand({"strata_base": base}, tail))
+        self.assertEqual(partial, whole)
+        self.assertEqual(self.s.local.replaced, base["k"])
+        self.assertEqual(self.s.local.base_key, base["key"])
+
+    def test_the_hash_chain_agrees_with_the_whole_history(self):
+        orig, _ = self.compacted()
+        base = self.base_of(orig)
+        grown = orig + step(301)
+        full = sc.prefix_hashes(grown)
+        sc._CHAINS.clear()
+        virtual = self.s.expand({"strata_base": base}, grown[base["k"]:])
+        self.assertEqual(len(virtual), len(grown))
+        part = sc.prefix_hashes(virtual)
+        self.assertEqual(part[base["k"] - 1:], full[base["k"] - 1:])
+        self.assertTrue(all(x is None for x in part[:base["k"] - 1]))
+
+    def test_a_job_planned_from_a_tail_matches_one_from_the_whole(self):
+        orig, _ = self.compacted()
+        base = self.base_of(orig)
+        grown = orig + [m for n in range(301, 700) for m in step(n)]
+        virtual = self.s.expand({"strata_base": base}, grown[base["k"]:])
+        view = self.s.view(virtual)
+        self.s.observe(virtual, view, None, {}, len(encode(view, None, {})))
+        j = self.s.job
+        self.assertIsNotNone(j)
+        self.assertGreater(j.b_orig, base["k"])
+        self.assertEqual(j.cut_key, sc.prefix_hashes(grown[:j.b_orig])[-1])    # the key the whole history would give
+        self.s._step()
+        self.assertEqual(j.state, "COMPACTING")
+        self.assertTrue(j.prev)                                                # the previous memory is in the summary prompt
+
+    def test_an_unknown_base_is_refused(self):
+        orig, _ = self.compacted()
+        with self.assertRaises(sc.BaseLost):
+            self.s.expand({"strata_base": {"key": "0" * 64, "k": 5}}, orig[5:])
+        for bad in ({"key": "abc", "k": 5}, {"key": "0" * 64, "k": 0}, {"key": "0" * 64, "k": True}, "x", {}):
+            with self.assertRaises(sc.BaseLost):
+                self.s.expand({"strata_base": bad}, orig)
+
+    def test_without_a_base_nothing_changes(self):
+        orig, _ = self.compacted()
+        self.assertIs(self.s.expand({}, orig), orig)
+        self.assertIs(self.s.expand({"strata_base": None}, orig), orig)
+
+    def test_a_record_that_went_away_is_noticed_in_the_view(self):
+        orig, _ = self.compacted()
+        base = self.base_of(orig)
+        virtual = self.s.expand({"strata_base": base}, orig[base["k"]:])
+        self.s.records.clear()
+        with self.assertRaises(sc.BaseLost):
+            self.s.view(virtual)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
