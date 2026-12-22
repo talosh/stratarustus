@@ -2,6 +2,7 @@ mod chat;
 mod engine;
 mod prompt;
 mod normalize;
+mod seamless;
 mod tokenizer;
 
 use engine::{Engine, Event, Job};
@@ -394,6 +395,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--chain")) {
         return chain_mode();
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--seam")) {
+        return seam_mode();
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--bench-chain")) {
         return bench_chain(env::args_os().nth(2).ok_or_else(|| io::Error::other("--bench-chain FILE"))?);
     }
@@ -571,5 +575,31 @@ fn bench_chain(file: std::ffi::OsString) -> Result<(), Box<dyn std::error::Error
             parse.as_secs_f64(), norm.as_secs_f64(), hash.as_secs_f64(), messages.len(), &chain[chain.len() - 1][..12]
         );
     }
+    Ok(())
+}
+
+/// `strata-api --seam`: stdin is one JSON scenario `{"records": [...], "cases": [{"request": {...}}]}`; per case the view the model would be
+/// sent, the replaced count and the base key, or `{"error": "BaseLost"}`. `bench/serve/rust_seam_check.py` compares with the Python module.
+fn seam_mode() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read;
+    let mut text = String::new();
+    io::stdin().read_to_string(&mut text)?;
+    let scenario: serde_json::Value = serde_json::from_str(&text)?;
+    let records: Vec<seamless::Record> = serde_json::from_value(scenario["records"].clone())?;
+    let seam = seamless::Seamless::with_records(records, 3);
+    let mut out = Vec::new();
+    for case in scenario["cases"].as_array().ok_or_else(|| io::Error::other("cases"))? {
+        let request = &case["request"];
+        let answer = match normalize::normalize(request) {
+            Err(err) => serde_json::json!({"error": err}),
+            Ok(messages) => match seam.expand(request, Arc::new(messages)).and_then(|h| seam.view(&h)) {
+                Ok(v) => serde_json::json!({"view": v.messages, "replaced": v.replaced, "base_key": v.base_key,
+                                            "header": seamless::header(v.replaced, &v.base_key, 1234, None)}),
+                Err(e) => serde_json::json!({"error": "BaseLost", "why": e.0}),
+            },
+        };
+        out.push(answer);
+    }
+    println!("{}", serde_json::to_string(&out)?);
     Ok(())
 }

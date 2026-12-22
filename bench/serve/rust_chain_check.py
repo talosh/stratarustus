@@ -2,7 +2,7 @@
 """G4 groundwork: does the Rust normalisation + hash chain equal the Python server's, message by message?
 
 For every request of the corpus: Python = production's `frontend.openai_to_messages` (family qwen4) and our `seamless.prefix_hashes`
-(cache off); Rust = `strata-api --chain`. Compared: the normalised messages (as sorted JSON), the chain, and whether the request is
+(cache off; the `--seamless` directory is searched last, so with production's terminal dir first the reference is production's own plain `prefix_hashes`); Rust = `strata-api --chain`. Compared: the normalised messages (as sorted JSON), the chain, and whether the request is
 refused. Needs no GPU and no server.
 
     rust_chain_check.py --terminal /nvme/stratarustus-prod/terminal --seamless tools/seamless/server \
@@ -20,9 +20,9 @@ ap.add_argument("--extra", nargs="*", default=[], help="files with one request (
 a = ap.parse_args()
 os.environ["STRATA_SEAMLESS_HASH_KEEP"] = "0"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, a.seamless)
-sys.path.insert(0, a.terminal + "/serve")
 sys.path.insert(0, a.terminal)
+sys.path.insert(0, a.terminal + "/serve")
+sys.path.insert(0, a.seamless)
 import corpus_requests, seamless as sc  # noqa: E402
 from frontend import openai_to_messages, use_family  # noqa: E402
 use_family("qwen4")

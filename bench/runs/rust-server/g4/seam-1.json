@@ -1,0 +1,326 @@
+{
+ "cases": 40,
+ "different": 0,
+ "results": [
+  {
+   "records": "records",
+   "case": "whole",
+   "same": true,
+   "note": "",
+   "replaced": 91,
+   "error": null
+  },
+  {
+   "records": "records",
+   "case": "whole-newer-turns",
+   "same": true,
+   "note": "",
+   "replaced": 91,
+   "error": null
+  },
+  {
+   "records": "records",
+   "case": "whole-short-older-record",
+   "same": true,
+   "note": "",
+   "replaced": 61,
+   "error": null
+  },
+  {
+   "records": "records",
+   "case": "whole-before-any-record",
+   "same": true,
+   "note": "",
+   "replaced": 0,
+   "error": null
+  },
+  {
+   "records": "records",
+   "case": "edited-early",
+   "same": true,
+   "note": "",
+   "replaced": 0,
+   "error": null
+  },
+  {
+   "records": "records",
+   "case": "edited-after-cut",
+   "same": true,
+   "note": "",
+   "replaced": 91,
+   "error": null
+  },
+  {
+   "records": "records",
+   "case": "tail-newest-base",
+   "same": true,
+   "note": "",
+   "replaced": 91,
+   "error": null
+  },
+  {
+   "records": "records",
+   "case": "tail-older-base",
+   "same": true,
+   "note": "",
+   "replaced": 91,
+   "error": null
+  },
+  {
+   "records": "records",
+   "case": "tail-base-with-newer-turns",
+   "same": true,
+   "note": "",
+   "replaced": 91,
+   "error": null
+  },
+  {
+   "records": "records",
+   "case": "tail-unknown-key",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "records",
+   "case": "tail-wrong-k",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "records",
+   "case": "tail-decoy",
+   "same": true,
+   "note": "",
+   "replaced": 71,
+   "error": null
+  },
+  {
+   "records": "records",
+   "case": "base-short-key",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "records",
+   "case": "base-k-string",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "records",
+   "case": "base-k-zero",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "records",
+   "case": "base-k-bool",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "records",
+   "case": "base-k-float",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "records",
+   "case": "base-not-object",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "records",
+   "case": "base-null",
+   "same": true,
+   "note": "",
+   "replaced": 91,
+   "error": null
+  },
+  {
+   "records": "records",
+   "case": "base-edited-tail",
+   "same": true,
+   "note": "",
+   "replaced": 91,
+   "error": null
+  },
+  {
+   "records": "no-records",
+   "case": "whole",
+   "same": true,
+   "note": "",
+   "replaced": 0,
+   "error": null
+  },
+  {
+   "records": "no-records",
+   "case": "whole-newer-turns",
+   "same": true,
+   "note": "",
+   "replaced": 0,
+   "error": null
+  },
+  {
+   "records": "no-records",
+   "case": "whole-short-older-record",
+   "same": true,
+   "note": "",
+   "replaced": 0,
+   "error": null
+  },
+  {
+   "records": "no-records",
+   "case": "whole-before-any-record",
+   "same": true,
+   "note": "",
+   "replaced": 0,
+   "error": null
+  },
+  {
+   "records": "no-records",
+   "case": "edited-early",
+   "same": true,
+   "note": "",
+   "replaced": 0,
+   "error": null
+  },
+  {
+   "records": "no-records",
+   "case": "edited-after-cut",
+   "same": true,
+   "note": "",
+   "replaced": 0,
+   "error": null
+  },
+  {
+   "records": "no-records",
+   "case": "tail-newest-base",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "no-records",
+   "case": "tail-older-base",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "no-records",
+   "case": "tail-base-with-newer-turns",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "no-records",
+   "case": "tail-unknown-key",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "no-records",
+   "case": "tail-wrong-k",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "no-records",
+   "case": "tail-decoy",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "no-records",
+   "case": "base-short-key",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "no-records",
+   "case": "base-k-string",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "no-records",
+   "case": "base-k-zero",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "no-records",
+   "case": "base-k-bool",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "no-records",
+   "case": "base-k-float",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "no-records",
+   "case": "base-not-object",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  },
+  {
+   "records": "no-records",
+   "case": "base-null",
+   "same": true,
+   "note": "",
+   "replaced": 0,
+   "error": null
+  },
+  {
+   "records": "no-records",
+   "case": "base-edited-tail",
+   "same": true,
+   "note": "",
+   "replaced": null,
+   "error": "BaseLost"
+  }
+ ]
+}
