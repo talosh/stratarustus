@@ -1,0 +1,270 @@
+//! Exercise HTTP/1.1 in process over a duplex pipe, with a real child process but no sockets or GPUs.
+use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::time::timeout;
+
+const MOCK: &str = r#"
+set -eu
+printf 'INFO engine=mock\nREADY 16 stop\n'
+stopped=0
+while read -r cmd max temperature top_p top_k min_p seed ids; do
+    test "$cmd" = GEN
+    case "$ids" in
+        1) printf 'T 11\nT 12\nDONE 2 1 1 1 length 0 0 %s 0 0\n' "$stopped" ;;
+        2) printf 'T 13\n'
+           read -r stop
+           test "$stop" = STOP
+           stopped=1
+           printf 'DONE 1 1 1 1 cancel 0 0 0 0 0\n' ;;
+        3) exit 1 ;;
+        *) exit 2 ;;
+    esac
+done
+"#;
+
+const NORMAL: &str = r#"{"prompt_ids":[1],"max_tokens":2}"#;
+const STREAM: &str = r#"{"prompt_ids":[1],"max_tokens":2,"stream":true}"#;
+
+async fn request(api: &Api, method: &str, path: &str, auth: &str, body: &str) -> DuplexStream {
+    let (mut client, server) = tokio::io::duplex(4096);
+    tokio::spawn(serve_connection(api.clone(), server));
+    client
+        .write_all(
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                 {auth}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    client
+}
+
+async fn read_request(api: &Api, method: &str, path: &str, auth: &str, body: &str) -> String {
+    let mut client = request(api, method, path, auth, body).await;
+    let mut response = String::new();
+    client.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+async fn generate_request(api: &Api, body: &str) -> String {
+    const BEARER: &str = "Authorization: Bearer test-only-key\r\n";
+    read_request(api, "POST", "/internal/generate", BEARER, body).await
+}
+
+#[tokio::test]
+async fn http_and_engine_protocol() {
+    timeout(Duration::from_secs(10), exercise()).await.unwrap();
+}
+
+async fn exercise() {
+    let (api, _worker) = start_api(
+        "smoke".into(),
+        "test-only-key".into(),
+        &"sh".into(),
+        &["-c".into(), MOCK.into()],
+        None,
+    )
+    .await
+    .unwrap();
+    let response = read_request(&api, "GET", "/health", "", "").await;
+    assert!(response.starts_with("HTTP/1.1 200") && response.contains(r#""max_context":16"#));
+    let response = read_request(&api, "GET", "/v1/models", "", "").await;
+    assert!(response.starts_with("HTTP/1.1 401"));
+    let response = read_request(
+        &api,
+        "GET",
+        "/v1/models/smoke",
+        "x-api-key: test-only-key\r\n",
+        "",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200") && response.contains(r#""id":"smoke""#));
+    let response = generate_request(&api, r#"{"prompt_ids":[1],"max_tokens":16}"#).await;
+    assert!(response.starts_with("HTTP/1.1 400"));
+    let response = generate_request(&api, NORMAL).await;
+    assert!(response.starts_with("HTTP/1.1 200") && response.contains(r#""token_ids":[11,12]"#));
+    let response = generate_request(&api, STREAM).await;
+    assert!(response.contains("text/event-stream") && response.contains(r#""type":"done""#));
+    assert_eq!(response.matches(r#""type":"token""#).count(), 2);
+
+    let mut client = request(
+        &api,
+        "POST",
+        "/internal/generate",
+        "Authorization: Bearer test-only-key\r\n",
+        r#"{"prompt_ids":[2],"max_tokens":2,"stream":true}"#,
+    )
+    .await;
+    let mut output = Vec::new();
+    while !output.windows(7).any(|bytes| bytes == b"\"id\":13") {
+        output.push(client.read_u8().await.unwrap());
+    }
+    assert!(generate_request(&api, NORMAL)
+        .await
+        .starts_with("HTTP/1.1 429"));
+    drop(client);
+    let response = loop {
+        let response = generate_request(&api, NORMAL).await;
+        if !response.starts_with("HTTP/1.1 429") {
+            break response;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(response.starts_with("HTTP/1.1 200") && response.contains(r#""reused_tokens":1"#));
+
+    let response = generate_request(&api, r#"{"prompt_ids":[3],"max_tokens":2}"#).await;
+    assert!(response.starts_with("HTTP/1.1 502"));
+    let response = read_request(&api, "GET", "/health", "", "").await;
+    assert!(response.starts_with("HTTP/1.1 503"));
+    assert!(generate_request(&api, NORMAL)
+        .await
+        .starts_with("HTTP/1.1 503"));
+}
+
+#[tokio::test]
+async fn child_is_restarted_after_failure() {
+    let (api, _worker) = start_api(
+        "smoke".into(),
+        "test-only-key".into(),
+        &"sh".into(),
+        &["-c".into(), MOCK.into()],
+        Some(Duration::from_millis(100)),
+    )
+    .await
+    .unwrap();
+    let failed = generate_request(&api, r#"{"prompt_ids":[3],"max_tokens":2}"#).await;
+    assert!(failed.starts_with("HTTP/1.1 502"));
+    assert!(read_request(&api, "GET", "/health", "", "")
+        .await
+        .starts_with("HTTP/1.1 503"));
+    timeout(Duration::from_secs(3), async {
+        while !api.loaded() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(generate_request(&api, NORMAL)
+        .await
+        .starts_with("HTTP/1.1 200"));
+}
+
+#[tokio::test]
+#[ignore = "requires STRATA_API_TOKENIZER pointing to the Q6 pack tokenizer directory"]
+async fn chat_http_with_q6_tokenizer() {
+    timeout(Duration::from_secs(20), exercise_chat())
+        .await
+        .unwrap();
+}
+
+async fn exercise_chat() {
+    const CHAT_MOCK: &str = r#"
+set -eu
+printf 'READY 2048 stop\n'
+while read -r line; do
+    case "$line" in STOP) continue ;; GEN\ *) ;; *) exit 2 ;; esac
+    case "$line" in *" 248045,"*) ;; *) exit 3 ;; esac
+    case "$line" in
+        "GEN 31 "*)
+            for id in 7730 31626 248069 15666 10838 100 103 498 48964 60; do
+                printf 'T %s\n' "$id"
+            done
+            read -r stop
+            test "$stop" = STOP
+            printf 'DONE 10 23 1 1 cancel 0 0 12 0 0\n'
+            ;;
+        "GEN 32 "*)
+            for id in 248069 248058 198 27 1628 28 20377 29 198 27 15704 28 8656 29 198 57590 198 510 15704 29 198 510 1628 29 198 248059 248046; do
+                printf 'T %s\n' "$id"
+            done
+            printf 'DONE 26 78 1 1 stop 0 0 0 0 0\n'
+            ;;
+        "GEN 33 "*)
+            case "$line" in *" logprobs=2 logit_bias=7730:-100 "*) ;; *) exit 5 ;; esac
+            printf 'T 248069\nLP -1\nT 15666\nLP -0.5 15666:-0.5 57590:-1.5\nT 248046\nLP -0.25\nDONE 3 23 1 1 stop 0 0 0 0 0\n'
+            ;;
+        *) exit 4 ;;
+    esac
+done
+"#;
+    let (mut api, _worker) = start_api(
+        "smoke".into(),
+        "test-only-key".into(),
+        &"sh".into(),
+        &["-c".into(), CHAT_MOCK.into()],
+        None,
+    )
+    .await
+    .unwrap();
+    let pack = env::var_os("STRATA_API_TOKENIZER").unwrap();
+    api.tokenizer = Some(Arc::new(
+        tokenizer::Tokenizer::load(std::path::Path::new(&pack)).unwrap(),
+    ));
+    const AUTH: &str = "Authorization: Bearer test-only-key\r\n";
+    const PATH: &str = "/v1/chat/completions";
+    let body = r#"{"model":"smoke","messages":[{"role":"user","content":"Hi"}],"max_tokens":31,"temperature":0,"stop":" [STOP]"}"#;
+    let reply = read_request(&api, "POST", PATH, AUTH, body).await;
+    let json: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(json["choices"][0]["message"]["content"], "Answer 🧪");
+    assert_eq!(
+        json["choices"][0]["message"]["reasoning_content"],
+        "Our reasoning"
+    );
+    assert_eq!(json["choices"][0]["finish_reason"], "stop");
+    assert_eq!(json["usage"]["prompt_tokens_details"]["cached_tokens"], 12);
+
+    let body = r#"{"model":"smoke","messages":[{"role":"user","content":"Look it up"}],"temperature":0,"max_tokens":32,"stream":true,"stream_options":{"include_usage":true},"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]}"#;
+    let reply = read_request(&api, "POST", PATH, AUTH, body).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(
+        reply.contains(r#""arguments":"{\"city\":\"Paris\"}""#),
+        "{reply}"
+    );
+    assert!(reply.contains(r#""finish_reason":"tool_calls""#));
+    assert!(reply.contains(r#""completion_tokens":26"#));
+    assert!(reply.contains("data: [DONE]\n\n"));
+    assert!(!reply.contains("<|im_end|>"));
+    let body = r#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":33,"temperature":0,
+                   "logprobs":true,"top_logprobs":2,"logit_bias":{"7730":-100}}"#;
+    let reply = read_request(&api, "POST", PATH, AUTH, body).await;
+    let json: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let entry = &json["choices"][0]["logprobs"]["content"][0];
+    assert_eq!(entry["token"], "Answer");
+    assert_eq!(entry["logprob"], -0.5);
+    assert_eq!(entry["top_logprobs"][1]["token"], "Paris");
+}
+
+#[tokio::test]
+async fn shutdown_reaps_an_active_engine() {
+    let (api, worker) = start_api(
+        "smoke".into(),
+        "test-only-key".into(),
+        &"sh".into(),
+        &["-c".into(), MOCK.into()],
+        Some(Duration::from_millis(100)),
+    )
+    .await
+    .unwrap();
+    let mut client = request(
+        &api,
+        "POST",
+        "/internal/generate",
+        "Authorization: Bearer test-only-key\r\n",
+        r#"{"prompt_ids":[2],"max_tokens":2,"stream":true}"#,
+    )
+    .await;
+    timeout(Duration::from_secs(3), async {
+        let mut output = Vec::new();
+        while !output.windows(7).any(|bytes| bytes == b"\"id\":13") {
+            output.push(client.read_u8().await.unwrap());
+        }
+        api.shutdown.send_replace(true);
+        worker.await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(!api.loaded());
+}

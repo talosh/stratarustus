@@ -1,0 +1,310 @@
+use serde::Serialize;
+use std::ffi::OsString;
+use std::io;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit};
+use tokio::time::timeout;
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
+const PROGRESS_TIMEOUT: Duration = Duration::from_secs(120);
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct Job {
+    pub command: String,
+    pub logprobs: bool,
+    pub events: mpsc::Sender<Event>,
+    pub slot: OwnedSemaphorePermit,
+    pub stop_request: oneshot::Receiver<()>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    Token {
+        id: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        probabilities: Option<Probabilities>,
+    },
+    Done {
+        completion_tokens: usize,
+        prompt_tokens: usize,
+        finish_reason: String,
+        reused_tokens: usize,
+    },
+    Error {
+        message: &'static str,
+    },
+}
+
+#[derive(Serialize)]
+pub struct Probabilities {
+    pub logprob: f64,
+    pub alternatives: Vec<(u32, f64)>,
+}
+
+pub struct Engine {
+    child: Child,
+    input: ChildStdin,
+    output: Lines<BufReader<ChildStdout>>,
+}
+
+impl Engine {
+    pub async fn start(program: &OsString, args: &[OsString]) -> io::Result<(Self, usize)> {
+        let mut child = Command::new(program)
+            .args(args)
+            .env_remove("STRATA_API_KEY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut engine = Self {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()).lines(),
+            child,
+        };
+        let context = timeout(STARTUP_TIMEOUT, engine.read_ready()).await??;
+        Ok((engine, context))
+    }
+
+    async fn read_ready(&mut self) -> io::Result<usize> {
+        loop {
+            let line = self.read_line().await?;
+            if let Some(ready) = line.strip_prefix("READY ") {
+                return match ready.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    [context, "stop"] => context
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 1)
+                        .ok_or_else(|| io::Error::other("invalid engine context")),
+                    _ => Err(io::Error::other("engine lacks STOP capability")),
+                };
+            }
+            if !line.starts_with("INFO ") {
+                return Err(io::Error::other("unexpected engine startup output"));
+            }
+        }
+    }
+
+    async fn read_line(&mut self) -> io::Result<String> {
+        self.output
+            .next_line()
+            .await?
+            .ok_or_else(|| io::Error::other("engine output closed"))
+    }
+
+    pub async fn run(
+        mut self,
+        jobs: &mut mpsc::Receiver<Job>,
+        context: &AtomicUsize,
+        shutdown: &mut watch::Receiver<bool>,
+    ) {
+        loop {
+            let mut job = tokio::select! {
+                _ = shutdown.wait_for(|stop| *stop) => break,
+                _ = self.child.wait() => break,
+                job = jobs.recv() => match job {
+                    Some(job) => job,
+                    None => break,
+                },
+            };
+            if job.events.is_closed() {
+                continue;
+            }
+            let result = tokio::select! {
+                _ = shutdown.wait_for(|stop| *stop) => break,
+                result = self.generate(&mut job) => result,
+            };
+            match result {
+                Ok(Some(event)) => {
+                    drop(job.slot);
+                    let _ = timeout(PROGRESS_TIMEOUT, job.events.send(event)).await;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    context.store(0, Ordering::Release);
+                    eprintln!("engine unavailable: {error}");
+                    let _ = job.events.try_send(Event::Error {
+                        message: "engine unavailable",
+                    });
+                    break;
+                }
+            }
+        }
+        context.store(0, Ordering::Release);
+        if let Err(error) = self.child.kill().await {
+            eprintln!("could not terminate engine: {error}");
+        }
+    }
+
+    async fn generate(&mut self, job: &mut Job) -> io::Result<Option<Event>> {
+        timeout(
+            PROGRESS_TIMEOUT,
+            self.input.write_all(job.command.as_bytes()),
+        )
+        .await??;
+        let mut can_stop = true;
+        loop {
+            let line = tokio::select! {
+                line = timeout(PROGRESS_TIMEOUT, self.read_line()) => line??,
+                stop = &mut job.stop_request, if can_stop => {
+                    if stop.is_ok() {
+                        return timeout(STOP_TIMEOUT, self.stop()).await?.map(Some);
+                    }
+                    can_stop = false;
+                    continue;
+                }
+                _ = job.events.closed() => {
+                    timeout(STOP_TIMEOUT, self.stop()).await??;
+                    return Ok(None);
+                }
+            };
+            let Some(mut event) = parse_event(&line)? else {
+                continue;
+            };
+            if let Event::Token { probabilities, .. } = &mut event {
+                if job.logprobs {
+                    let line = timeout(PROGRESS_TIMEOUT, self.read_line()).await??;
+                    *probabilities = parse_probabilities(&line)?;
+                }
+            } else {
+                return Ok(Some(event));
+            }
+            if timeout(PROGRESS_TIMEOUT, job.events.send(event))
+                .await?
+                .is_err()
+            {
+                timeout(STOP_TIMEOUT, self.stop()).await??;
+                return Ok(None);
+            }
+        }
+    }
+
+    async fn stop(&mut self) -> io::Result<Event> {
+        self.input.write_all(b"STOP\n").await?;
+        loop {
+            let line = self.read_line().await?;
+            if line.starts_with("LP ") {
+                continue;
+            }
+            if let Some(event @ (Event::Done { .. } | Event::Error { .. })) = parse_event(&line)? {
+                return Ok(event);
+            }
+        }
+    }
+}
+
+pub async fn supervise(
+    mut engine: Engine,
+    mut jobs: mpsc::Receiver<Job>,
+    context: Arc<AtomicUsize>,
+    restart: Option<(OsString, Vec<OsString>, Duration)>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let Some((program, args, initial_delay)) = restart else {
+        engine.run(&mut jobs, &context, &mut shutdown).await;
+        return;
+    };
+    let mut delay = initial_delay;
+    loop {
+        let started = tokio::time::Instant::now();
+        engine.run(&mut jobs, &context, &mut shutdown).await;
+        if started.elapsed() >= Duration::from_secs(300) {
+            delay = initial_delay;
+        }
+        loop {
+            if jobs.is_closed() {
+                return;
+            }
+            // Reject any request admitted just before the child cleared readiness.
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => return,
+                _ = tokio::time::sleep(delay) => {}
+                pending = jobs.recv() => {
+                    let Some(pending) = pending else { return; };
+                    let _ = pending.events.try_send(Event::Error { message: "engine restarting" });
+                    continue;
+                }
+            }
+            delay = (delay * 2).min(Duration::from_secs(30));
+            let replacement = tokio::select! {
+                _ = shutdown.wait_for(|stop| *stop) => return,
+                result = Engine::start(&program, &args) => result,
+            };
+            match replacement {
+                Ok((replacement, capacity)) => {
+                    // A job admitted against the previous engine must not run on the new child.
+                    while let Ok(pending) = jobs.try_recv() {
+                        let _ = pending.events.try_send(Event::Error {
+                            message: "engine restarted",
+                        });
+                    }
+                    engine = replacement;
+                    context.store(capacity, Ordering::Release);
+                    break;
+                }
+                Err(error) => eprintln!("could not restart engine: {error}"),
+            }
+        }
+    }
+}
+
+fn parse_event(line: &str) -> io::Result<Option<Event>> {
+    let invalid = || io::Error::other("invalid engine event");
+    let fields: Vec<_> = line.split_whitespace().collect();
+    match fields.as_slice() {
+        ["T", id] => Ok(Some(Event::Token {
+            id: id.parse().map_err(|_| invalid())?,
+            probabilities: None,
+        })),
+        ["DONE", made, prompt, _, _, finish @ ("stop" | "length" | "cancel"), _, _, reused, ..] => {
+            Ok(Some(Event::Done {
+                completion_tokens: made.parse().map_err(|_| invalid())?,
+                prompt_tokens: prompt.parse().map_err(|_| invalid())?,
+                finish_reason: (*finish).to_owned(),
+                reused_tokens: reused.parse().map_err(|_| invalid())?,
+            }))
+        }
+        ["ERR", ..] => Ok(Some(Event::Error {
+            message: "engine rejected generation",
+        })),
+        ["INFO" | "PP" | "STAT" | "RESUME", ..] => Ok(None),
+        _ => Err(invalid()),
+    }
+}
+
+fn parse_probabilities(line: &str) -> io::Result<Option<Probabilities>> {
+    let invalid = || io::Error::other("invalid engine log probabilities");
+    let mut fields = line
+        .strip_prefix("LP ")
+        .ok_or_else(invalid)?
+        .split_whitespace();
+    let logprob: f64 = fields
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(invalid)?;
+    let alternatives = fields
+        .map(|entry| {
+            let (id, value) = entry.split_once(':').ok_or_else(invalid)?;
+            let id = id
+                .parse()
+                .ok()
+                .filter(|id| *id < crate::VOCAB_SIZE)
+                .ok_or_else(invalid)?;
+            let value = value.parse::<f64>().map_err(|_| invalid())?;
+            Ok((id, value))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    if !logprob.is_finite() || alternatives.iter().any(|(_, value)| !value.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some(Probabilities {
+        logprob,
+        alternatives,
+    }))
+}
