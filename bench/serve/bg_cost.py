@@ -54,12 +54,32 @@ def run(exe, env_extra, log, tag):
         t1 = time.monotonic()
         jp = [l.split() for l in g["jlines"] if l.startswith("JP l1")]
         fed = int(jp[-1][2]) if jp else 0
+        gp = bt.gap_stats(g["gaps"])
+        r["alone_gaps"] = bt.gap_stats(a["gaps"])
         r["loaded"] = {"tps": g["decode_tps"], "same_ids": g["ids"] == ref, "job_tokens_during": fed, "fg_wall_s": round(t1 - t0, 2),
-                       "job_tps_during": round(fed / (t1 - t0))}
+                       "job_tps_during": round(fed / (t1 - t0)), "gaps": gp}
         t = time.monotonic()
         e.until(lambda l: l.startswith("JDONE l1"), 600, what="JDONE l1")
         r["after_s"] = round(time.monotonic() - t, 2)
         r["loaded"]["job_total_s"] = round(time.monotonic() - t0, 2)
+        # arrival: a normal short turn (the conversation so far, the reply it got, a 2-token tail; 4 new tokens) arrives at
+        # spaced moments while an idle background job runs, each extending the engine's resident state so that it resumes;
+        # time to its first token
+        jb3 = [8003] + bt.tokens(f"{bt.FX}/mix-64k.tokens")[:60000]
+        e.gen(fgp, 0, "prefill=1")
+        e.send(f"JOB a1 prefill {J(jb3)}")
+        ttft, finished, cur = [], False, list(fgp)
+        for k in range(8):
+            time.sleep(0.9 + 0.13 * k)
+            cur = cur + [198, 785 + k]
+            g2 = e.gen(cur, 4)
+            ttft.append(round(g2["ttft_s"] * 1e3))
+            r.setdefault("arrive_resume", []).append(g2["resume"])
+            cur = cur + g2["ids"]
+            finished = finished or any(l.startswith("JDONE a1") for l in g2["jlines"])
+        if not finished:
+            e.until(lambda l: l.startswith("JDONE a1"), 600, what="JDONE a1")
+        r["arrive_ttft_ms"] = ttft
         r["stat"] = e.stat()
     finally:
         e.close()
@@ -84,15 +104,18 @@ def main():
             r = run(a.exe, arms[n], f"{a.out}.{rep}{i}{n}.log", n)
             r.update(arm=n, env=arms[n], rep=rep)
             res.append(r)
+            json.dump(res, open(a.out + ".partial", "w"), indent=1)
             print(n, arms[n], "alone", round(r["alone_tps"], 1), "| idle job", r["idle_job"]["tps"], "t/s |",
                   "loaded fg", round(r["loaded"]["tps"], 1), "t/s", f"({r['loaded']['tps'] / r['alone_tps'] - 1:+.1%})",
-                  "job read", r["loaded"]["job_tokens_during"], "tok meanwhile", "| ids same", r["loaded"]["same_ids"], flush=True)
+                  "job read", r["loaded"]["job_tokens_during"], "tok meanwhile | token gap p95/p99/max ms", r["loaded"]["gaps"].get("p95_ms"), r["loaded"]["gaps"].get("p99_ms"), r["loaded"]["gaps"].get("max_ms"), "| ids same", r["loaded"]["same_ids"], "| arrival TTFT ms", r["arrive_ttft_ms"], flush=True)
     json.dump(res, open(a.out, "w"), indent=1)
-    print("\narm   idle job t/s   fg loaded vs alone   job tokens during fg   job total s")
+    print("\narm   idle job t/s   fg loaded vs alone   job tokens during fg   job total s   gap p99 ms   gap max ms   TTFT median / max ms")
     for n in sorted(arms):
         rs = [r for r in res if r["arm"] == n]
         print(f"{n:4s}  {statistics.median(r['idle_job']['tps'] for r in rs):10.0f}   {statistics.median(r['loaded']['tps'] / r['alone_tps'] - 1 for r in rs):+18.1%}   "
-              f"{statistics.median(r['loaded']['job_tokens_during'] for r in rs):20.0f}   {statistics.median(r['loaded']['job_total_s'] for r in rs):10.1f}   {arms[n]}")
+              f"{statistics.median(r['loaded']['job_tokens_during'] for r in rs):20.0f}   {statistics.median(r['loaded']['job_total_s'] for r in rs):10.1f}   "
+              f"{statistics.median(r['loaded']['gaps'].get('p99_ms', 0) for r in rs):9.0f}   {statistics.median(r['loaded']['gaps'].get('max_ms', 0) for r in rs):9.0f}   "
+              f"{statistics.median(statistics.median(r['arrive_ttft_ms']) for r in rs):8.0f} / {max(max(r['arrive_ttft_ms']) for r in rs):5.0f}   {arms[n]}")
 
 
 if __name__ == "__main__":

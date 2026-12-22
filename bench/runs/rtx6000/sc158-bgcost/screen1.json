@@ -1,0 +1,142 @@
+[
+ {
+  "alone_tps": 211.4519036336041,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 13.47,
+   "tps": 2228,
+   "jdone": "JDONE i1 0 30000 13405 length"
+  },
+  "loaded": {
+   "tps": 158.54675128007327,
+   "same_ids": true,
+   "job_tokens_during": 1328,
+   "fg_wall_s": 17.15,
+   "job_tps_during": 77,
+   "job_total_s": 30.24
+  },
+  "after_s": 13.09,
+  "stat": "JS mode=FULL_SPEED fg=31500 pool=2:30000 jobs=0 share=0.25 chunk=128 free=6215,6223 slices=281 adopted=0 failed=0",
+  "arm": "a",
+  "env": {},
+  "rep": 0
+ },
+ {
+  "alone_tps": 211.20703315764487,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 9.05,
+   "tps": 3316,
+   "jdone": "JDONE i1 0 30000 8983 length"
+  },
+  "loaded": {
+   "tps": 158.35335155027548,
+   "same_ids": true,
+   "job_tokens_during": 1328,
+   "fg_wall_s": 17.19,
+   "job_tps_during": 77,
+   "job_total_s": 25.93
+  },
+  "after_s": 8.74,
+  "stat": "JS mode=FULL_SPEED fg=31500 pool=2:30000 jobs=0 share=0.25 chunk=128 free=6215,6223 slices=195 adopted=0 failed=0",
+  "arm": "b",
+  "env": {
+   "WM_BG_CHUNK_IDLE": "2048"
+  },
+  "rep": 0
+ },
+ {
+  "alone_tps": 211.2281689760291,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 8.58,
+   "tps": 3499,
+   "jdone": "JDONE i1 0 30000 8506 length"
+  },
+  "loaded": {
+   "tps": 158.51395936616535,
+   "same_ids": true,
+   "job_tokens_during": 1328,
+   "fg_wall_s": 17.17,
+   "job_tps_during": 77,
+   "job_total_s": 25.42
+  },
+  "after_s": 8.25,
+  "stat": "JS mode=FULL_SPEED fg=31500 pool=2:30000 jobs=0 share=0.25 chunk=128 free=6215,6223 slices=181 adopted=0 failed=0",
+  "arm": "c",
+  "env": {
+   "WM_BG_CHUNK_IDLE": "4096"
+  },
+  "rep": 0
+ },
+ {
+  "alone_tps": 211.22219259486332,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 8.57,
+   "tps": 3499,
+   "jdone": "JDONE i1 0 30000 8504 length"
+  },
+  "loaded": {
+   "tps": 158.5524077927727,
+   "same_ids": true,
+   "job_tokens_during": 1328,
+   "fg_wall_s": 17.17,
+   "job_tps_during": 77,
+   "job_total_s": 25.43
+  },
+  "after_s": 8.25,
+  "stat": "JS mode=FULL_SPEED fg=31500 pool=2:30000 jobs=0 share=0.25 chunk=128 free=6215,6223 slices=181 adopted=0 failed=0",
+  "arm": "c",
+  "env": {
+   "WM_BG_CHUNK_IDLE": "4096"
+  },
+  "rep": 0
+ },
+ {
+  "alone_tps": 211.05254447118338,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 9.06,
+   "tps": 3312,
+   "jdone": "JDONE i1 0 30000 8992 length"
+  },
+  "loaded": {
+   "tps": 158.3286099672178,
+   "same_ids": true,
+   "job_tokens_during": 1328,
+   "fg_wall_s": 17.19,
+   "job_tps_during": 77,
+   "job_total_s": 25.95
+  },
+  "after_s": 8.76,
+  "stat": "JS mode=FULL_SPEED fg=31500 pool=2:30000 jobs=0 share=0.25 chunk=128 free=6215,6223 slices=195 adopted=0 failed=0",
+  "arm": "b",
+  "env": {
+   "WM_BG_CHUNK_IDLE": "2048"
+  },
+  "rep": 0
+ },
+ {
+  "alone_tps": 210.51093939235815,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 13.56,
+   "tps": 2212,
+   "jdone": "JDONE i1 0 30000 13500 length"
+  },
+  "loaded": {
+   "tps": 158.0106585342898,
+   "same_ids": true,
+   "job_tokens_during": 1328,
+   "fg_wall_s": 17.22,
+   "job_tps_during": 77,
+   "job_total_s": 30.32
+  },
+  "after_s": 13.1,
+  "stat": "JS mode=FULL_SPEED fg=31500 pool=2:30000 jobs=0 share=0.25 chunk=128 free=6215,6223 slices=281 adopted=0 failed=0",
+  "arm": "a",
+  "env": {},
+  "rep": 0
+ }
+]
