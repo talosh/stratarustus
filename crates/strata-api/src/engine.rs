@@ -14,6 +14,19 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(300);
 const PROGRESS_TIMEOUT: Duration = Duration::from_secs(120);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The lines of the engine's background jobs (seamless compaction): they come at any time, also while a reply is written.
+const JOB_PREFIXES: [&str; 6] = ["JACK ", "JP ", "JT ", "JDONE ", "JERR ", "JS "];
+
+pub fn is_job_line(line: &str) -> bool {
+    JOB_PREFIXES.iter().any(|p| line.starts_with(p))
+}
+
+/// The side channel to the engine: lines to write between and during replies (`JOB`, `JSTOP`, `JSTAT`, `JSHARE`), and the job lines read.
+pub struct Side {
+    pub commands: mpsc::UnboundedReceiver<String>,
+    pub lines: mpsc::UnboundedSender<String>,
+}
+
 pub struct Job {
     pub command: String,
     pub logprobs: bool,
@@ -100,24 +113,47 @@ impl Engine {
     pub async fn run(
         mut self,
         jobs: &mut mpsc::Receiver<Job>,
+        side: &mut Side,
         context: &AtomicUsize,
         shutdown: &mut watch::Receiver<bool>,
     ) {
         loop {
-            let mut job = tokio::select! {
-                _ = shutdown.wait_for(|stop| *stop) => break,
-                _ = self.child.wait() => break,
-                job = jobs.recv() => match job {
-                    Some(job) => job,
-                    None => break,
-                },
+            enum Next {
+                Stop,
+                Command(Option<String>),
+                Line(Option<String>),
+                Job(Option<Job>),
+            }
+            let next = tokio::select! {
+                _ = async { let _ = shutdown.wait_for(|stop| *stop).await; } => Next::Stop,
+                _ = self.child.wait() => Next::Stop,
+                command = side.commands.recv() => Next::Command(command),
+                line = self.output.next_line() => Next::Line(line.ok().flatten()),
+                job = jobs.recv() => Next::Job(job),
+            };
+            let mut job = match next {
+                Next::Stop | Next::Job(None) => break,
+                Next::Job(Some(job)) => job,
+                Next::Command(None) | Next::Line(None) => break,
+                Next::Command(Some(command)) => {
+                    if self.write_command(&command).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                Next::Line(Some(line)) => {
+                    if is_job_line(&line) {
+                        let _ = side.lines.send(line);
+                    }
+                    continue;
+                }
             };
             if job.events.is_closed() {
                 continue;
             }
             let result = tokio::select! {
                 _ = shutdown.wait_for(|stop| *stop) => break,
-                result = self.generate(&mut job) => result,
+                result = self.generate(&mut job, side) => result,
             };
             match result {
                 Ok(Some(event)) => {
@@ -141,7 +177,27 @@ impl Engine {
         }
     }
 
-    async fn generate(&mut self, job: &mut Job) -> io::Result<Option<Event>> {
+    async fn write_command(&mut self, command: &str) -> io::Result<()> {
+        timeout(PROGRESS_TIMEOUT, async {
+            self.input.write_all(command.as_bytes()).await?;
+            self.input.write_all(b"\n").await
+        })
+        .await?
+    }
+
+    /// The next line of the reply being read: job lines that arrive between its lines go to the side channel.
+    async fn read_foreground(&mut self, side: &Side) -> io::Result<String> {
+        loop {
+            let line = self.read_line().await?;
+            if is_job_line(&line) {
+                let _ = side.lines.send(line);
+                continue;
+            }
+            return Ok(line);
+        }
+    }
+
+    async fn generate(&mut self, job: &mut Job, side: &mut Side) -> io::Result<Option<Event>> {
         timeout(
             PROGRESS_TIMEOUT,
             self.input.write_all(job.command.as_bytes()),
@@ -151,24 +207,34 @@ impl Engine {
         loop {
             let line = tokio::select! {
                 line = timeout(PROGRESS_TIMEOUT, self.read_line()) => line??,
+                command = side.commands.recv() => {
+                    if let Some(command) = command {
+                        self.write_command(&command).await?;
+                    }
+                    continue;
+                }
                 stop = &mut job.stop_request, if can_stop => {
                     if stop.is_ok() {
-                        return timeout(STOP_TIMEOUT, self.stop()).await?.map(Some);
+                        return timeout(STOP_TIMEOUT, self.stop(side)).await?.map(Some);
                     }
                     can_stop = false;
                     continue;
                 }
                 _ = job.events.closed() => {
-                    timeout(STOP_TIMEOUT, self.stop()).await??;
+                    timeout(STOP_TIMEOUT, self.stop(side)).await??;
                     return Ok(None);
                 }
             };
+            if is_job_line(&line) {
+                let _ = side.lines.send(line);
+                continue;
+            }
             let Some(mut event) = parse_event(&line)? else {
                 continue;
             };
             if let Event::Token { probabilities, .. } = &mut event {
                 if job.logprobs {
-                    let line = timeout(PROGRESS_TIMEOUT, self.read_line()).await??;
+                    let line = timeout(PROGRESS_TIMEOUT, self.read_foreground(side)).await??;
                     *probabilities = parse_probabilities(&line)?;
                 }
             } else {
@@ -178,16 +244,16 @@ impl Engine {
                 .await?
                 .is_err()
             {
-                timeout(STOP_TIMEOUT, self.stop()).await??;
+                timeout(STOP_TIMEOUT, self.stop(side)).await??;
                 return Ok(None);
             }
         }
     }
 
-    async fn stop(&mut self) -> io::Result<Event> {
+    async fn stop(&mut self, side: &Side) -> io::Result<Event> {
         self.input.write_all(b"STOP\n").await?;
         loop {
-            let line = self.read_line().await?;
+            let line = self.read_foreground(side).await?;
             if line.starts_with("LP ") {
                 continue;
             }
@@ -201,18 +267,20 @@ impl Engine {
 pub async fn supervise(
     mut engine: Engine,
     mut jobs: mpsc::Receiver<Job>,
+    mut side: Side,
+    generation: Arc<std::sync::atomic::AtomicU64>,
     context: Arc<AtomicUsize>,
     restart: Option<(OsString, Vec<OsString>, Duration)>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let Some((program, args, initial_delay)) = restart else {
-        engine.run(&mut jobs, &context, &mut shutdown).await;
+        engine.run(&mut jobs, &mut side, &context, &mut shutdown).await;
         return;
     };
     let mut delay = initial_delay;
     loop {
         let started = tokio::time::Instant::now();
-        engine.run(&mut jobs, &context, &mut shutdown).await;
+        engine.run(&mut jobs, &mut side, &context, &mut shutdown).await;
         if started.elapsed() >= Duration::from_secs(300) {
             delay = initial_delay;
         }
@@ -245,6 +313,9 @@ pub async fn supervise(
                         });
                     }
                     engine = replacement;
+                    // commands written for the previous engine's jobs mean nothing to this one
+                    while side.commands.try_recv().is_ok() {}
+                    generation.fetch_add(1, Ordering::AcqRel);
                     context.store(capacity, Ordering::Release);
                     break;
                 }

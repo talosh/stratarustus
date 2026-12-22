@@ -347,3 +347,40 @@ async fn chat_with_seamless_whole_and_tail_give_the_same_prompt() {
     assert!(unsupported.starts_with("HTTP/1.1 400") && unsupported.contains("response_format"), "{unsupported}");
     let _ = std::fs::remove_file(&gens);
 }
+
+/// A mock of the engine that also speaks the background-job lines (bench/serve/mock_jobs_engine.py): the commands written through
+/// `Api::bg` reach it, and its job lines come back on `Api::job_lines`, whether the engine is idle or a reply is being read.
+#[tokio::test]
+async fn job_lines_pass_through_while_idle_and_while_generating() {
+    let mock = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/serve/mock_jobs_engine.py");
+    let (api, _worker) = start_api("smoke".into(), "test-only-key".into(), &"python3".into(), &[mock.into(), "--serve".into()], None)
+        .await
+        .unwrap();
+    let mut lines = api.job_lines.lock().unwrap().take().unwrap();
+    // idle: a prefill job answers with JACK, JP and JDONE
+    api.bg.send("JOB t1 prefill 1,2,3,4".into()).unwrap();
+    let mut got = Vec::new();
+    while !got.iter().any(|l: &String| l.starts_with("JDONE t1")) {
+        got.push(timeout(Duration::from_secs(5), lines.recv()).await.unwrap().unwrap());
+    }
+    assert_eq!(got.first().map(String::as_str), Some("JACK t1"));
+    assert!(got.iter().any(|l| l.starts_with("JP t1 4 4")), "{got:?}");
+    // a generation job's tokens, then the same during a foreground reply: the reply is not disturbed and no job line is lost
+    api.bg.send("JOB t2 gen 8 temperature=0.6 5,6,7".into()).unwrap();
+    let reply = generate_request(&api, r#"{"prompt_ids":[1,2,3],"max_tokens":4}"#).await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let mut tokens = 0;
+    loop {
+        let l = timeout(Duration::from_secs(5), lines.recv()).await.unwrap().unwrap();
+        if l.starts_with("JT t2 ") {
+            tokens += 1;
+        }
+        if l.starts_with("JDONE t2 ") {
+            assert!(l.ends_with(" stop"), "{l}");
+            break;
+        }
+    }
+    assert!(tokens > 10, "the memory's tokens arrived ({tokens})");
+    // the engine generation counter starts at 1
+    assert_eq!(api.engine_gen.load(std::sync::atomic::Ordering::Acquire), 1);
+}

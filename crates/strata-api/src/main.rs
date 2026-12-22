@@ -47,6 +47,11 @@ struct Api {
     jobs: mpsc::Sender<Job>,
     shutdown: watch::Sender<bool>,
     slot: Arc<Semaphore>,
+    /// lines for the engine's background jobs (`JOB`, `JSTOP`, `JSHARE`, `JSTAT`), and the job lines it sends back (taken once by the job worker)
+    bg: mpsc::UnboundedSender<String>,
+    job_lines: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<String>>>>,
+    /// counts the engine processes started: a job belongs to one of them
+    engine_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Api {
@@ -539,9 +544,14 @@ async fn start_api(
     let (shutdown, stopping) = watch::channel(false);
     let context = Arc::new(AtomicUsize::new(context));
     let restart = restart_delay.map(|delay| (program.clone(), args.to_vec(), delay));
+    let (bg, commands) = mpsc::unbounded_channel();
+    let (lines, job_lines) = mpsc::unbounded_channel();
+    let engine_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let worker = tokio::spawn(engine::supervise(
         engine,
         rx,
+        engine::Side { commands, lines },
+        engine_gen.clone(),
         context.clone(),
         restart,
         stopping,
@@ -556,6 +566,9 @@ async fn start_api(
         jobs,
         shutdown,
         slot: Arc::new(Semaphore::new(1)),
+        bg,
+        job_lines: Arc::new(std::sync::Mutex::new(Some(job_lines))),
+        engine_gen,
     };
     Ok((api, worker))
 }
