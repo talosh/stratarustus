@@ -1,0 +1,39 @@
+--- a/serve/server.py	2026-12-22 15:26:11.569163819 +0000
++++ b/serve/server.py	2026-12-22 15:26:11.593165203 +0000
+@@ -8558,6 +8558,8 @@
+                 print(f"[strata] 503: {e}", flush=True)
+                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
+                            else {"error": {"type": "server_error", "message": str(e)}})
++            except seamless_mod.BaseLost as e:             # T069: the client's base is unknown here; it sends the whole history
++                self._json(409, {"error": {"type": "strata_base_lost", "code": "strata_base_unknown", "message": str(e)}})
+             except ValueError as e:
+                 print(f"[strata] 400 invalid request: {e}", flush=True)
+                 if path == "/v1/responses":
+@@ -8971,12 +8973,14 @@
+             cancel = threading.Event()
+             self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+             seam = None if use_mcp else svc.seam(self.headers, req)
++            if seam is None and isinstance(req, dict) and req.get("strata_base") is not None:
++                raise seamless_mod.BaseLost("strata_base needs the seamless compaction (X-Strata-Seamless: 1): send the whole history")
+             self._seam_hdr = None
+             held = False                              # the stream was opened early, to wait for a compaction
+             if seam is None:
+                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
+             else:
+-                orig_messages, asked, waits = messages, max_new, []
++                orig_messages, asked, waits = seam.expand(req, messages), max_new, []   # T069: strata_base
+ 
+                 def waiting(seconds):
+                     first = not waits
+@@ -9301,8 +9305,10 @@
+             if messages[-1].get("role") != "user" or images_of(messages):
+                 raise ValueError("feed: text only, and the last message must be the user's")
+             seam = svc.seam(self.headers, req)
++            if seam is None and req.get("strata_base") is not None:
++                raise seamless_mod.BaseLost("strata_base needs the seamless compaction (X-Strata-Seamless: 1): send the whole history")
+             if seam is not None:
+-                messages = seam.view(messages)
++                messages = seam.view(seam.expand(req, messages))
+             ids = svc.encode_prompt(messages, tools, kw, store=False)
+             one = lambda t: svc.tok.encode(t, parse_special=True)
+             opening, (close,) = one("<|im_start|>user"), one("<|im_end|>")
