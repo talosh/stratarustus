@@ -80,6 +80,23 @@ def run(exe, env_extra, log, tag):
         if not finished:
             e.until(lambda l: l.startswith("JDONE a1"), 600, what="JDONE a1")
         r["arrive_ttft_ms"] = ttft
+        # short replies: 14 resumed turns of 150 new tokens each (a tool-call reply), back to back, alone and with a 60K-token
+        # job queued; throughput = tokens / wall including each turn's first-token wait
+        def turns(cur, k, tag):
+            t0, made, firsts = time.monotonic(), 0, []
+            for i in range(k):
+                cur = cur + [198, 785 + i]
+                g3 = e.gen(cur, 150, f"temperature=1.0 top_k=20 top_p=0.95 seed={20 + i} {NOEOS}")
+                made += len(g3["ids"]); cur = cur + g3["ids"]; firsts.append(g3["ttft_s"])
+                if any(l.startswith("JDONE sh1") for l in g3["jlines"]):
+                    r["short_job_finished"] = True
+            return cur, made / (time.monotonic() - t0), sorted(firsts)[len(firsts) // 2]
+        base = [7003] + bt.tokens(f"{bt.FX}/mix-32k.tokens")[:30000]
+        e.gen(base, 0, "prefill=1")
+        cur, r["short_alone_tps"], r["short_alone_ttft_s"] = turns(base, 14, "alone")
+        jb4 = [8004] + bt.tokens(f"{bt.FX}/mix-64k.tokens")[:60000]
+        e.send(f"JOB sh1 prefill {J(jb4)}")
+        cur, r["short_loaded_tps"], r["short_loaded_ttft_s"] = turns(cur, 14, "loaded")
         r["stat"] = e.stat()
     finally:
         e.close()
@@ -107,15 +124,17 @@ def main():
             json.dump(res, open(a.out + ".partial", "w"), indent=1)
             print(n, arms[n], "alone", round(r["alone_tps"], 1), "| idle job", r["idle_job"]["tps"], "t/s |",
                   "loaded fg", round(r["loaded"]["tps"], 1), "t/s", f"({r['loaded']['tps'] / r['alone_tps'] - 1:+.1%})",
-                  "job read", r["loaded"]["job_tokens_during"], "tok meanwhile | token gap p95/p99/max ms", r["loaded"]["gaps"].get("p95_ms"), r["loaded"]["gaps"].get("p99_ms"), r["loaded"]["gaps"].get("max_ms"), "| ids same", r["loaded"]["same_ids"], "| arrival TTFT ms", r["arrive_ttft_ms"], flush=True)
+                  "job read", r["loaded"]["job_tokens_during"], "tok meanwhile | token gap p95/p99/max ms", r["loaded"]["gaps"].get("p95_ms"), r["loaded"]["gaps"].get("p99_ms"), r["loaded"]["gaps"].get("max_ms"), "| ids same", r["loaded"]["same_ids"], "| arrival TTFT ms", r["arrive_ttft_ms"],
+                  "| SHORT replies alone", round(r["short_alone_tps"], 1), "loaded", round(r["short_loaded_tps"], 1), f"({r['short_loaded_tps'] / r['short_alone_tps'] - 1:+.1%})", flush=True)
     json.dump(res, open(a.out, "w"), indent=1)
-    print("\narm   idle job t/s   fg loaded vs alone   job tokens during fg   job total s   gap p99 ms   gap max ms   TTFT median / max ms")
+    print("\narm   idle job t/s   fg loaded vs alone   job tokens during fg   job total s   gap p99 ms   gap max ms   TTFT median / max ms   short replies loaded vs alone")
     for n in sorted(arms):
         rs = [r for r in res if r["arm"] == n]
         print(f"{n:4s}  {statistics.median(r['idle_job']['tps'] for r in rs):10.0f}   {statistics.median(r['loaded']['tps'] / r['alone_tps'] - 1 for r in rs):+18.1%}   "
               f"{statistics.median(r['loaded']['job_tokens_during'] for r in rs):20.0f}   {statistics.median(r['loaded']['job_total_s'] for r in rs):10.1f}   "
               f"{statistics.median(r['loaded']['gaps'].get('p99_ms', 0) for r in rs):9.0f}   {statistics.median(r['loaded']['gaps'].get('max_ms', 0) for r in rs):9.0f}   "
-              f"{statistics.median(statistics.median(r['arrive_ttft_ms']) for r in rs):8.0f} / {max(max(r['arrive_ttft_ms']) for r in rs):5.0f}   {arms[n]}")
+              f"{statistics.median(statistics.median(r['arrive_ttft_ms']) for r in rs):8.0f} / {max(max(r['arrive_ttft_ms']) for r in rs):5.0f}   "
+              f"{statistics.median(r['short_loaded_tps'] / r['short_alone_tps'] - 1 for r in rs):+19.1%}   {arms[n]}")
 
 
 if __name__ == "__main__":
