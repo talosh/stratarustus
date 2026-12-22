@@ -1,0 +1,12 @@
+{"resume_park": [0, 0, 9730, 0, 8848], "resume_control": [0, 0, 0, 0, 8848], "lens": [9715, 8509, 10039, 8833], "same_ids": false, "side_parked_on_return": false, "reserve_held_after_gen_job": true}
+park: [serve] GEN prompt 9715 max_new 16 greedy resident 0 common 0 -> fresh
+park: [serve] GEN prompt 8509 max_new 16 greedy resident 9730 common 3 -> fresh
+park: [bg] foreground conversation parked as session 1: 9730 tokens, 3 checkpoints, in 66 ms
+park: [bg] the parked conversation comes back with 3 checkpoints of its own
+park: [bg] adopted parked session 1: 9730 of 10039 prompt tokens held (foreground could reuse 0); KV promoted true in 43 ms
+park: [serve] GEN prompt 10039 max_new 16 greedy resident 9730 common 9730 -> adopt
+park: [serve] GEN prompt 8833 max_new 16 greedy resident 10054 common 3 -> fresh
+park: [bg] foreground conversation parked as session 2: 10054 tokens, 4 checkpoints, in 25 ms
+park: [bg] foreground KV reserve 1536 MiB
+park: [bg] foreground KV reserve 0 MiB
+park: [serve] GEN prompt 8957 max_new 8 greedy resident 8848 common 8848 -> resume

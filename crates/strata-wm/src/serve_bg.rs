@@ -219,10 +219,15 @@ impl Bg {
 /// RTX 6000 (no memory pressure there: 0 refusals in a day; the demotion drops the captured graphs).
 pub(super) fn tight() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| match std::env::var("WM_TIGHT").as_deref() {
-        Ok("1") => true,
-        Ok("0") => false,
-        _ => !wm_engine::after_pascal() || wm_cuda::mem_info().1 <= 20usize << 30,
+    *V.get_or_init(|| {
+        let total = wm_cuda::mem_info().1;
+        let on = match std::env::var("WM_TIGHT").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => !wm_engine::after_pascal() || total <= 20usize << 30,
+        };
+        eprintln!("[bg] WM_TIGHT {} ({} GiB per card; mid-reply demotion, reserve slack + hold, two parking slots)", if on { "on" } else { "off" }, total >> 30);
+        on
     })
 }
 

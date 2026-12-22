@@ -19,6 +19,15 @@ Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T067). Switches and gates: `docs/r
   Revert only this: `WM_BG_WIN_ROWS=8 WM_BG_CHUNK=128 WM_BG_CARRY=0 WM_BG_RAMP=0` in `bin/run.sh`. Pascal is unchanged (`after_pascal()` gate).
 - Output identical to the previous production binary (`engine_ab`, sc165-final-ab; speed -0.1 to -0.8%, within noise).
 
+**Option for the 16 GB Turing machine (T068, SC144-11 from the P5000 line): `WM_TIGHT`.** Background jobs may demote the reply's KV
+mid-reply, the reserve gets 64 MiB of slack and is held 120 s after a summary job, two conversations are parked. Auto: on for Pascal
+and for cards of 20 GiB or less, **off here** (24 GB: the whole KV fits resident, so there is nothing to demote). Checked with paged KV
+(what a 16 GB card does): the job that was refused ran, the reply identical to the reference; A and B both resume after parking (9730 / 8524, one slot: 9730 / 0).
+Default behaviour identical to production. Branch `seamless-rtx-sc1411`. Overrides: `WM_TIGHT`, `WM_BG_FG_DEMOTE`, `WM_BG_RESERVE_MB`, `WM_BG_RESERVE_HOLD_S`, `WM_PARK_SLOTS`.
+Bring-up on the new machine: look for `[bg] WM_TIGHT on (15 GiB per card ...)` in the engine log, then run `bench/serve/midreply_demote_test.py` and `park2_test.py` there.
+
+**P5000 line:** the memory-loss fix (T052) is on branch `seamless-mem-t052` (`docs/SEAMLESS_MEMORY_FIX.md` there).
+
 **Rejected / explained:** idle slices of 2048 / 4096 rows (job +50–58% t/s but an arriving request waits 600 / 1100 ms, T059); `WM_BG_CHUNK` has no effect
 while the foreground decodes (T060, the job goes through windows); longer windows (T061); keeping the prompt-pass buffers (`WM_PF_KEEP`, 5–35 ms per call, ~1 GB per card, T063);
 GPU memory clock (cannot be raised on this card, T056); `performance` governor (helps only decode with logprobs, T057; set at runtime, lost on reboot).
