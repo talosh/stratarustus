@@ -23,7 +23,7 @@ a = ap.parse_args()
 import os as _os
 sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import corpus_requests
-C = [c for c in corpus_requests.build(a.long_tokens) if not c.get('norm_only')]
+C = corpus_requests.build(a.long_tokens)
 
 for path in a.extra:
     for j, line in enumerate(open(path)):

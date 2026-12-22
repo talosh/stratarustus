@@ -1,7 +1,7 @@
 use crate::prompt::{self, Message, TemplateOptions};
 use crate::tokenizer::Tokenizer;
 use crate::{
-    json_response, sse_response, submit, unavailable, Api, ApiError, Event, Generate, HttpResponse,
+    api_error,     json_response, sse_response, submit, unavailable, Api, ApiError, Event, Generate, HttpResponse,
 };
 use hyper::StatusCode;
 use serde::Deserialize;
@@ -20,9 +20,9 @@ const CALL_END: &str = "</tool_call>";
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Request {
     model: Option<String>,
+    #[serde(default)]
     messages: Vec<Message>,
     #[serde(default)]
     tools: Vec<Value>,
@@ -53,6 +53,9 @@ pub struct Request {
     top_logprobs: Option<u8>,
     #[serde(rename = "user")]
     _user: Option<String>,
+    /// every other field: ignored, as the Python server does, except the ones in `UNSUPPORTED`
+    #[serde(flatten)]
+    extra: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -73,8 +76,8 @@ enum Stops {
     Many(Vec<String>),
 }
 
-fn bad(message: &'static str) -> ApiError {
-    ApiError(StatusCode::BAD_REQUEST, message)
+fn bad(message: impl Into<std::borrow::Cow<'static, str>>) -> ApiError {
+    api_error(StatusCode::BAD_REQUEST, message)
 }
 
 fn tool_function(tool: &Value) -> &Value {
@@ -128,7 +131,8 @@ pub struct Prepared {
     pub tools: Arc<Vec<Value>>,
 }
 
-pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request) -> Result<Prepared, ApiError> {
+pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[Value]) -> Result<Prepared, ApiError> {
+    request.messages = serde_json::from_value(Value::Array(view.to_vec())).map_err(|_| bad("unsupported message (role, content or tool call)"))?;
     if request
         .tool_choice
         .as_ref()
@@ -137,11 +141,7 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request) -> Resul
         request.tools.clear();
     }
     for tool in &request.tools {
-        if tool.get("type").is_some_and(|kind| *kind != "function")
-            || !tool_function(tool)["name"]
-                .as_str()
-                .is_some_and(prompt::valid_name)
-        {
+        if !tool_function(tool)["name"].as_str().is_some_and(|name| !name.is_empty()) {
             return Err(bad("expected a named function tool"));
         }
     }
@@ -177,10 +177,10 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request) -> Resul
         if let Some(opening) = opening {
             prompt.text.push_str(&opening);
         }
-        Ok(encode_with.encode(&prompt.text, &prompt.plain))
+        Ok::<Vec<u32>, &'static str>(encode_with.encode(&prompt.text, &prompt.plain))
     })
     .await
-    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "prompt encoding failed"))?
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "prompt encoding failed"))?
     .map_err(bad)?;
     Ok(Prepared {
         ids,
@@ -190,11 +190,91 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request) -> Resul
     })
 }
 
-pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, ApiError> {
+/// Fields the Python server acts on that this one does not do yet: refused, so that nothing is silently ignored.
+const UNSUPPORTED: [&str; 26] = [
+    "response_format", "reasoning_budget_tokens", "thinking_budget", "thinking_budget_tokens", "thinking_token_budget", "strata_default_thinking_budget",
+    "strata_effort", "stop_sequences", "allowed_token_ids", "loop_passes", "ignore_eos", "n_predict", "strata_mcp", "strata_prefix",
+    "strata_min_completion_tokens", "return_progress", "reserve_mib", "max_output_tokens", "functions", "function_call", "thinking", "output_config",
+    "loop_cd_omega", "loop_cd_thinking", "parallel_tool_calls_required", "image_generation",
+];
+
+pub struct Parsed {
+    pub request: Request,
+    pub messages: Arc<Vec<Value>>,
+    base: Option<Value>,
+    opted_in: bool,
+}
+
+/// The body of a chat request -> typed settings, the normalised whole history, and the seamless fields. Runs off the async threads.
+pub fn parse(body: &[u8]) -> Result<Parsed, ApiError> {
+    let mut raw: Value = serde_json::from_slice(body).map_err(|_| bad("invalid request body"))?;
+    let Some(object) = raw.as_object_mut() else { return Err(bad("invalid request body")) };
+    let messages = crate::normalize::normalize(&Value::Object(object.clone())).map_err(bad)?;
+    if messages.is_empty() {
+        return Err(bad("messages must be a non-empty list: send at least one message"));
+    }
+    object.remove("messages");
+    let tools = crate::normalize::tools_of(&Value::Object(object.clone())).map_err(bad)?;
+    object.insert("tools".into(), Value::Array(tools));
+    let base = object.remove("strata_base").filter(|b| !b.is_null());
+    let opted_in = object.remove("strata_seamless").is_some_and(|v| v == true);
+    let request: Request = serde_json::from_value(raw).map_err(|_| bad("invalid request body"))?;
+    if let Some(field) = UNSUPPORTED.iter().find(|f| request.extra.contains_key(**f)) {
+        return Err(bad(format!("the field \"{field}\" is not supported by this server yet")));
+    }
+    Ok(Parsed { request, messages: Arc::new(messages), base, opted_in })
+}
+
+fn base_lost(why: String) -> HttpResponse {
+    json_response(
+        StatusCode::CONFLICT,
+        json!({"error": {"type": "strata_base_lost", "code": "strata_base_unknown", "message": why}}),
+    )
+}
+
+fn with_header(mut response: HttpResponse, header: &Option<String>) -> HttpResponse {
+    if let Some(value) = header.as_deref().and_then(|v| v.parse().ok()) {
+        response.headers_mut().insert("X-Strata-Seamless", value);
+    }
+    response
+}
+
+/// A chat request from the wire: parse, seamless (view of the history), then `complete`.
+pub async fn handle(api: Api, headers: hyper::HeaderMap, body: hyper::body::Bytes) -> Result<HttpResponse, ApiError> {
+    let Parsed { request, messages, base, opted_in } = tokio::task::spawn_blocking(move || parse(&body))
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "request parsing failed"))??;
+    let header_on = headers
+        .get("x-strata-seamless")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
+    let all = std::env::var("STRATA_SEAMLESS").is_ok_and(|m| m.trim().eq_ignore_ascii_case("all"));
+    let seam = api.seamless.clone().filter(|_| all || header_on || opted_in);
+    let Some(seam) = seam else {
+        if base.is_some() {
+            return Ok(base_lost("strata_base needs seamless compaction on this server (send X-Strata-Seamless: 1) and a compaction it holds: send the whole history".into()));
+        }
+        return complete(api, request, messages.to_vec(), None).await;
+    };
+    let wrapper = json!({ "strata_base": base });
+    let seam2 = seam.clone();
+    let viewed = tokio::task::spawn_blocking(move || {
+        let history = seam2.expand(&wrapper, messages)?;
+        seam2.view(&history)
+    })
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "seamless view failed"))?;
+    match viewed {
+        Err(lost) => Ok(base_lost(lost.0)),
+        Ok(view) => complete(api, request, view.messages, Some((view.replaced, view.base_key))).await,
+    }
+}
+
+pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Option<(usize, String)>) -> Result<HttpResponse, ApiError> {
     if !api.loaded() {
         return Err(unavailable());
     }
-    let tokenizer = api.tokenizer.clone().ok_or(ApiError(
+    let tokenizer = api.tokenizer.clone().ok_or(api_error(
         StatusCode::SERVICE_UNAVAILABLE,
         "Qwen4 tokenizer is not loaded",
     ))?;
@@ -203,7 +283,7 @@ pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, Ap
         .as_deref()
         .is_some_and(|model| model != api.model.as_ref())
     {
-        return Err(ApiError(StatusCode::NOT_FOUND, "model not found"));
+        return Err(api_error(StatusCode::NOT_FOUND, "model not found"));
     }
     if request.n.is_some_and(|n| n != 1) || (!request.stream && request.stream_options.is_some()) {
         return Err(bad(
@@ -226,11 +306,12 @@ pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, Ap
         effort,
         forced,
         tools,
-    } = prepare(&tokenizer, &mut request).await?;
+    } = prepare(&tokenizer, &mut request, &view).await?;
     let thinking = effort != "off";
     if thinking && forced.is_some() {
         return Err(bad("forced tool_choice currently requires thinking off")); // TODO(G2): the Python server opens the call after the thinking
     }
+    let seam_header = seam.as_ref().map(|(replaced, base)| crate::seamless::header(*replaced, base, prompt_ids.len(), None));
     let available = api.context().saturating_sub(prompt_ids.len());
     if available == 0 {
         return Err(bad("prompt exceeds the engine context"));
@@ -309,7 +390,7 @@ pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, Ap
             request.stream_options.is_some_and(|s| s.include_usage),
             out,
         ));
-        Ok(sse_response(ReceiverStream::new(rx)))
+        Ok(with_header(sse_response(ReceiverStream::new(rx)), &seam_header))
     } else {
         let mut answer = String::new();
         let mut reasoning = String::new();
@@ -343,13 +424,13 @@ pub async fn complete(api: Api, mut request: Request) -> Result<HttpResponse, Ap
                 if request.logprobs {
                     choice["logprobs"] = Value::Object(logprobs);
                 }
-                return Ok(json_response(
+                return Ok(with_header(json_response(
                     StatusCode::OK,
                     json!({
                         "id": response.id, "created": response.created, "model": response.model.as_ref(),
                         "object": "chat.completion", "usage": usage, "choices": [choice]
                     }),
-                ));
+                ), &seam_header));
             }
         }
     }
@@ -496,7 +577,7 @@ impl Reader {
                 ..
             } => Ok((Vec::new(), None)),
             Event::Token { id, probabilities } => {
-                let bytes = self.tokenizer.bytes(id).ok_or(ApiError(
+                let bytes = self.tokenizer.bytes(id).ok_or(api_error(
                     StatusCode::BAD_GATEWAY,
                     "engine returned an invalid token",
                 ))?;
@@ -534,7 +615,7 @@ impl Reader {
                 finish_reason,
             } => {
                 if finish_reason == "cancel" && !self.output.stopped {
-                    return Err(ApiError(
+                    return Err(api_error(
                         StatusCode::BAD_GATEWAY,
                         "engine cancelled generation",
                     ));
@@ -559,7 +640,7 @@ impl Reader {
                     )),
                 ))
             }
-            Event::Error { message } => Err(ApiError(StatusCode::BAD_GATEWAY, message)),
+            Event::Error { message } => Err(api_error(StatusCode::BAD_GATEWAY, message)),
         }
     }
     fn annotate(&mut self, deltas: Vec<Delta>) -> Vec<AnnotatedDelta> {

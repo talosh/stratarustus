@@ -479,6 +479,67 @@ fn order_tool_results(messages: &mut Vec<Value>, ids: &mut Vec<(Value, Vec<Value
     }
 }
 
+// ------------------------------------------------------------------------------------------------------------------ tools
+
+const TOOL_ORDERS_MAX: usize = 64;
+static TOOL_ORDERS: std::sync::Mutex<Vec<(Vec<String>, Vec<String>)>> = std::sync::Mutex::new(Vec::new()); // (sorted names, first order), oldest first
+
+/// `_stable_tool_order`: the same set of tools comes back in the order it was first seen (a client's MCP servers register in varying
+/// order; the template renders the tools before the system prompt, so a swap would move the shared prefix back and cost a full re-read).
+fn stable_tool_order(tools: Vec<Value>, name_of: impl Fn(&Value) -> String) -> Vec<Value> {
+    if tools.len() < 2 {
+        return tools;
+    }
+    let names: Vec<String> = tools.iter().map(&name_of).collect();
+    let mut key = names.clone();
+    key.sort();
+    if key.windows(2).any(|w| w[0] == w[1]) {
+        return tools;
+    }
+    let mut orders = TOOL_ORDERS.lock().unwrap();
+    match orders.iter().position(|(k, _)| *k == key) {
+        None => {
+            orders.push((key, names));
+            if orders.len() > TOOL_ORDERS_MAX {
+                orders.remove(0);
+            }
+            tools
+        }
+        Some(i) => {
+            let entry = orders.remove(i);
+            let pos = |n: &str| entry.1.iter().position(|x| x == n).unwrap_or(usize::MAX);
+            let mut sorted = tools;
+            sorted.sort_by_key(|t| pos(&name_of(t)));
+            orders.push(entry);
+            sorted
+        }
+    }
+}
+
+/// `_tool_list` + the unwrapping of `openai_to_messages`: the request's tools as the template gets them (function bodies), in their stable order.
+pub fn tools_of(req: &Value) -> R<Vec<Value>> {
+    let shape = "{\"type\": \"function\", \"function\": {\"name\": ..., \"parameters\": {...}}}";
+    let value = req.get("tools");
+    if !truthy(value) {
+        return Ok(Vec::new());
+    }
+    let list = object_list(value, "tools").map_err(|_| format!("tools must be a list of tool objects, each {shape}"))?;
+    let mut tools = Vec::new();
+    for (i, t) in list.into_iter().enumerate() {
+        let function = if t.get("type").and_then(Value::as_str) == Some("function") { t.get("function").cloned().unwrap_or(Value::Object(t.clone())) } else { Value::Object(t.clone()) };
+        let Some(f) = function.as_object().filter(|f| f.get("name").and_then(Value::as_str).is_some_and(|n| !n.is_empty())) else {
+            return Err(format!("tools[{i}] has no name: each tool must be {shape}"));
+        };
+        if let Some(schema) = f.get("parameters") {
+            if !schema.is_null() && !schema.is_object() {
+                return Err(format!("tools[{i}] ({}): \"parameters\" must be an object (the JSON schema of its parameters)", f["name"].as_str().unwrap_or("")));
+            }
+        }
+        tools.push(function);
+    }
+    Ok(stable_tool_order(tools, |t| t["name"].as_str().unwrap_or("").to_string()))
+}
+
 // ------------------------------------------------------------------------------------------------------ canonical JSON
 
 /// Python's `json.dumps(v, ensure_ascii=False, sort_keys=sort)` with the default separators.
@@ -531,7 +592,7 @@ fn write_str(s: &str, out: &mut String) {
 }
 
 /// Python's `repr(float)`.
-fn py_float(f: f64) -> String {
+pub fn py_float(f: f64) -> String {
     if f == 0.0 {
         return if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
     }

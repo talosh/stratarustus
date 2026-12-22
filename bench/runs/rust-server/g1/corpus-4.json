@@ -1,0 +1,1077 @@
+{
+ "requests": 119,
+ "different": 0,
+ "results": [
+  {
+   "name": "plain",
+   "python": 200,
+   "tokens": 23,
+   "same": true,
+   "note": "",
+   "python_ms": 36.1,
+   "rust_ms": 0.44
+  },
+  {
+   "name": "system",
+   "python": 200,
+   "tokens": 32,
+   "same": true,
+   "note": "",
+   "python_ms": 3.4,
+   "rust_ms": 0.26
+  },
+  {
+   "name": "multi",
+   "python": 200,
+   "tokens": 57,
+   "same": true,
+   "note": "",
+   "python_ms": 3.3,
+   "rust_ms": 0.22
+  },
+  {
+   "name": "effort-low",
+   "python": 200,
+   "tokens": 23,
+   "same": true,
+   "note": "",
+   "python_ms": 2.9,
+   "rust_ms": 0.16
+  },
+  {
+   "name": "effort-medium",
+   "python": 200,
+   "tokens": 23,
+   "same": true,
+   "note": "",
+   "python_ms": 2.7,
+   "rust_ms": 0.15
+  },
+  {
+   "name": "effort-high",
+   "python": 200,
+   "tokens": 23,
+   "same": true,
+   "note": "",
+   "python_ms": 2.7,
+   "rust_ms": 0.14
+  },
+  {
+   "name": "effort-xhigh",
+   "python": 200,
+   "tokens": 24,
+   "same": true,
+   "note": "",
+   "python_ms": 2.6,
+   "rust_ms": 0.12
+  },
+  {
+   "name": "effort-max",
+   "python": 200,
+   "tokens": 24,
+   "same": true,
+   "note": "",
+   "python_ms": 2.7,
+   "rust_ms": 0.13
+  },
+  {
+   "name": "effort-off",
+   "python": 200,
+   "tokens": 24,
+   "same": true,
+   "note": "",
+   "python_ms": 3.1,
+   "rust_ms": 0.13
+  },
+  {
+   "name": "effort-none",
+   "python": 200,
+   "tokens": 24,
+   "same": true,
+   "note": "",
+   "python_ms": 3.0,
+   "rust_ms": 0.12
+  },
+  {
+   "name": "effort-minimal",
+   "python": 200,
+   "tokens": 24,
+   "same": true,
+   "note": "",
+   "python_ms": 2.6,
+   "rust_ms": 0.12
+  },
+  {
+   "name": "effort-disabled",
+   "python": 200,
+   "tokens": 24,
+   "same": true,
+   "note": "",
+   "python_ms": 2.6,
+   "rust_ms": 0.1
+  },
+  {
+   "name": "effort-bogus",
+   "python": 400,
+   "tokens": null,
+   "same": true,
+   "note": "",
+   "python_ms": 1.3,
+   "rust_ms": 0
+  },
+  {
+   "name": "effort-reasoning-obj",
+   "python": 200,
+   "tokens": 23,
+   "same": true,
+   "note": "",
+   "python_ms": 2.7,
+   "rust_ms": 0.12
+  },
+  {
+   "name": "kw-enable-thinking-false",
+   "python": 200,
+   "tokens": 24,
+   "same": true,
+   "note": "",
+   "python_ms": 2.8,
+   "rust_ms": 0.12
+  },
+  {
+   "name": "kw-enable-thinking-true-low",
+   "python": 200,
+   "tokens": 23,
+   "same": true,
+   "note": "",
+   "python_ms": 2.8,
+   "rust_ms": 0.11
+  },
+  {
+   "name": "kw-conflict",
+   "python": 200,
+   "tokens": 24,
+   "same": true,
+   "note": "",
+   "python_ms": 2.5,
+   "rust_ms": 0.11
+  },
+  {
+   "name": "kw-preserve-false",
+   "python": 200,
+   "tokens": 57,
+   "same": true,
+   "note": "",
+   "python_ms": 3.3,
+   "rust_ms": 0.15
+  },
+  {
+   "name": "kw-preserve-true",
+   "python": 200,
+   "tokens": 57,
+   "same": true,
+   "note": "",
+   "python_ms": 3.1,
+   "rust_ms": 0.15
+  },
+  {
+   "name": "reasoning-history-off",
+   "python": 200,
+   "tokens": 41,
+   "same": true,
+   "note": "",
+   "python_ms": 3.1,
+   "rust_ms": 0.12
+  },
+  {
+   "name": "empty-assistant",
+   "python": 200,
+   "tokens": 29,
+   "same": true,
+   "note": "",
+   "python_ms": 2.5,
+   "rust_ms": 0.16
+  },
+  {
+   "name": "null-assistant",
+   "python": 200,
+   "tokens": 29,
+   "same": true,
+   "note": "",
+   "python_ms": 2.7,
+   "rust_ms": 0.21
+  },
+  {
+   "name": "empty-user",
+   "python": 200,
+   "tokens": 22,
+   "same": true,
+   "note": "",
+   "python_ms": 2.5,
+   "rust_ms": 0.12
+  },
+  {
+   "name": "unicode",
+   "python": 200,
+   "tokens": 86,
+   "same": true,
+   "note": "",
+   "python_ms": 3.3,
+   "rust_ms": 0.16
+  },
+  {
+   "name": "unicode-system",
+   "python": 200,
+   "tokens": 232,
+   "same": true,
+   "note": "",
+   "python_ms": 3.2,
+   "rust_ms": 0.39
+  },
+  {
+   "name": "special-tokens-in-text",
+   "python": 200,
+   "tokens": 166,
+   "same": true,
+   "note": "",
+   "python_ms": 3.6,
+   "rust_ms": 0.34
+  },
+  {
+   "name": "code",
+   "python": 200,
+   "tokens": 447,
+   "same": true,
+   "note": "",
+   "python_ms": 3.8,
+   "rust_ms": 0.61
+  },
+  {
+   "name": "content-parts",
+   "python": 200,
+   "tokens": 26,
+   "same": true,
+   "note": "",
+   "python_ms": 3.3,
+   "rust_ms": 0.16
+  },
+  {
+   "name": "developer-role",
+   "python": 200,
+   "tokens": 30,
+   "same": true,
+   "note": "",
+   "python_ms": 2.8,
+   "rust_ms": 0.11
+  },
+  {
+   "name": "two-users",
+   "python": 200,
+   "tokens": 29,
+   "same": true,
+   "note": "",
+   "python_ms": 3.3,
+   "rust_ms": 0.09
+  },
+  {
+   "name": "two-systems",
+   "python": 200,
+   "tokens": 35,
+   "same": true,
+   "note": "",
+   "python_ms": 2.9,
+   "rust_ms": 0.15
+  },
+  {
+   "name": "system-late",
+   "python": 200,
+   "tokens": 36,
+   "same": true,
+   "note": "",
+   "python_ms": 3.0,
+   "rust_ms": 0.26
+  },
+  {
+   "name": "tools-declared",
+   "python": 200,
+   "tokens": 325,
+   "same": true,
+   "note": "",
+   "python_ms": 4.6,
+   "rust_ms": 0.75
+  },
+  {
+   "name": "tools-shuffled-set-seen-before",
+   "python": 200,
+   "tokens": 325,
+   "same": true,
+   "note": "",
+   "python_ms": 3.6,
+   "rust_ms": 0.68
+  },
+  {
+   "name": "tools-shuffled-again",
+   "python": 200,
+   "tokens": 325,
+   "same": true,
+   "note": "",
+   "python_ms": 2.9,
+   "rust_ms": 0.69
+  },
+  {
+   "name": "tools-new-set-order-one",
+   "python": 200,
+   "tokens": 259,
+   "same": true,
+   "note": "",
+   "python_ms": 3.2,
+   "rust_ms": 0.58
+  },
+  {
+   "name": "tools-new-set-order-two",
+   "python": 200,
+   "tokens": 259,
+   "same": true,
+   "note": "",
+   "python_ms": 2.9,
+   "rust_ms": 0.56
+  },
+  {
+   "name": "tools-duplicate-names",
+   "python": 200,
+   "tokens": 330,
+   "same": true,
+   "note": "",
+   "python_ms": 3.9,
+   "rust_ms": 0.69
+  },
+  {
+   "name": "tools-no-name",
+   "python": 400,
+   "tokens": null,
+   "same": true,
+   "note": "",
+   "python_ms": 1.4,
+   "rust_ms": 0
+  },
+  {
+   "name": "tools-bad-schema",
+   "python": 400,
+   "tokens": null,
+   "same": true,
+   "note": "",
+   "python_ms": 1.3,
+   "rust_ms": 0
+  },
+  {
+   "name": "tools-anthropic-shape",
+   "python": 200,
+   "tokens": 155,
+   "same": true,
+   "note": "",
+   "python_ms": 2.9,
+   "rust_ms": 0.43
+  },
+  {
+   "name": "tools-odd-name",
+   "python": 200,
+   "tokens": 147,
+   "same": true,
+   "note": "",
+   "python_ms": 3.1,
+   "rust_ms": 0.41
+  },
+  {
+   "name": "tools-auto",
+   "python": 200,
+   "tokens": 325,
+   "same": true,
+   "note": "",
+   "python_ms": 3.5,
+   "rust_ms": 0.68
+  },
+  {
+   "name": "tools-none",
+   "python": 200,
+   "tokens": 26,
+   "same": true,
+   "note": "",
+   "python_ms": 2.7,
+   "rust_ms": 0.24
+  },
+  {
+   "name": "tools-required",
+   "python": 200,
+   "tokens": 325,
+   "same": true,
+   "note": "",
+   "python_ms": 3.2,
+   "rust_ms": 0.66
+  },
+  {
+   "name": "tools-forced",
+   "python": 200,
+   "tokens": 334,
+   "same": true,
+   "note": "",
+   "python_ms": 4.2,
+   "rust_ms": 0.67
+  },
+  {
+   "name": "tools-forced-thinking",
+   "python": 200,
+   "tokens": 325,
+   "same": true,
+   "note": "",
+   "python_ms": 3.1,
+   "rust_ms": 0.66
+  },
+  {
+   "name": "tools-system",
+   "python": 200,
+   "tokens": 332,
+   "same": true,
+   "note": "",
+   "python_ms": 3.4,
+   "rust_ms": 0.68
+  },
+  {
+   "name": "tool-loop",
+   "python": 200,
+   "tokens": 514,
+   "same": true,
+   "note": "",
+   "python_ms": 4.7,
+   "rust_ms": 0.92
+  },
+  {
+   "name": "tool-loop-preserve-false",
+   "python": 200,
+   "tokens": 514,
+   "same": true,
+   "note": "",
+   "python_ms": 4.4,
+   "rust_ms": 0.88
+  },
+  {
+   "name": "tool-args-string",
+   "python": 200,
+   "tokens": 386,
+   "same": true,
+   "note": "",
+   "python_ms": 3.7,
+   "rust_ms": 0.73
+  },
+  {
+   "name": "tool-args-unicode",
+   "python": 200,
+   "tokens": 496,
+   "same": true,
+   "note": "",
+   "python_ms": 4.2,
+   "rust_ms": 0.77
+  },
+  {
+   "name": "tool-args-nested",
+   "python": 200,
+   "tokens": 395,
+   "same": true,
+   "note": "",
+   "python_ms": 3.6,
+   "rust_ms": 0.74
+  },
+  {
+   "name": "tool-args-undeclared-name",
+   "python": 200,
+   "tokens": 366,
+   "same": true,
+   "note": "",
+   "python_ms": 3.7,
+   "rust_ms": 0.69
+  },
+  {
+   "name": "tool-args-empty",
+   "python": 200,
+   "tokens": 353,
+   "same": true,
+   "note": "",
+   "python_ms": 3.5,
+   "rust_ms": 0.68
+  },
+  {
+   "name": "tool-no-declared-tools",
+   "python": 200,
+   "tokens": 68,
+   "same": true,
+   "note": "",
+   "python_ms": 3.3,
+   "rust_ms": 0.29
+  },
+  {
+   "name": "tool-result-multiline",
+   "python": 200,
+   "tokens": 569,
+   "same": true,
+   "note": "",
+   "python_ms": 3.9,
+   "rust_ms": 0.94
+  },
+  {
+   "name": "tool-result-parts",
+   "python": 200,
+   "tokens": 367,
+   "same": true,
+   "note": "",
+   "python_ms": 3.6,
+   "rust_ms": 0.71
+  },
+  {
+   "name": "sampling-kw",
+   "python": 200,
+   "tokens": 23,
+   "same": true,
+   "note": "",
+   "python_ms": 2.6,
+   "rust_ms": 0.19
+  },
+  {
+   "name": "stop-strings",
+   "python": 200,
+   "tokens": 23,
+   "same": true,
+   "note": "",
+   "python_ms": 2.8,
+   "rust_ms": 0.15
+  },
+  {
+   "name": "max-completion",
+   "python": 200,
+   "tokens": 23,
+   "same": true,
+   "note": "",
+   "python_ms": 2.6,
+   "rust_ms": 0.22
+  },
+  {
+   "name": "logprobs",
+   "python": 200,
+   "tokens": 23,
+   "same": true,
+   "note": "",
+   "python_ms": 2.6,
+   "rust_ms": 0.13
+  },
+  {
+   "name": "logit-bias",
+   "python": 200,
+   "tokens": 23,
+   "same": true,
+   "note": "",
+   "python_ms": 2.6,
+   "rust_ms": 0.19
+  },
+  {
+   "name": "bad-role",
+   "python": 400,
+   "tokens": null,
+   "same": true,
+   "note": "",
+   "python_ms": 2.5,
+   "rust_ms": 0
+  },
+  {
+   "name": "no-messages",
+   "python": 400,
+   "tokens": null,
+   "same": true,
+   "note": "",
+   "python_ms": 1.3,
+   "rust_ms": 0
+  },
+  {
+   "name": "bad-tool-choice",
+   "python": 200,
+   "tokens": 322,
+   "same": true,
+   "note": "",
+   "python_ms": 2.8,
+   "rust_ms": 0.66
+  },
+  {
+   "name": "tool-choice-unknown-word",
+   "python": 200,
+   "tokens": 322,
+   "same": true,
+   "note": "",
+   "python_ms": 3.2,
+   "rust_ms": 0.65
+  },
+  {
+   "name": "tool-choice-required-no-tools",
+   "python": 200,
+   "tokens": 23,
+   "same": true,
+   "note": "",
+   "python_ms": 2.6,
+   "rust_ms": 0.22
+  },
+  {
+   "name": "tool-choice-required-off",
+   "python": 200,
+   "tokens": 325,
+   "same": true,
+   "note": "",
+   "python_ms": 3.8,
+   "rust_ms": 0.66
+  },
+  {
+   "name": "tool-choice-required-one-tool-off",
+   "python": 200,
+   "tokens": 182,
+   "same": true,
+   "note": "",
+   "python_ms": 3.3,
+   "rust_ms": 0.46
+  },
+  {
+   "name": "tool-choice-flat-named-off",
+   "python": 200,
+   "tokens": 331,
+   "same": true,
+   "note": "",
+   "python_ms": 3.2,
+   "rust_ms": 0.61
+  },
+  {
+   "name": "tool-choice-anthropic-any-off",
+   "python": 200,
+   "tokens": 325,
+   "same": true,
+   "note": "",
+   "python_ms": 3.2,
+   "rust_ms": 0.66
+  },
+  {
+   "name": "tool-choice-anthropic-tool-off",
+   "python": 200,
+   "tokens": 331,
+   "same": true,
+   "note": "",
+   "python_ms": 3.3,
+   "rust_ms": 0.67
+  },
+  {
+   "name": "n-2",
+   "python": 200,
+   "tokens": 23,
+   "same": true,
+   "note": "",
+   "python_ms": 2.6,
+   "rust_ms": 0.18
+  },
+  {
+   "name": "args-cut-string",
+   "python": 200,
+   "tokens": 368,
+   "same": true,
+   "note": "",
+   "python_ms": 3.4,
+   "rust_ms": 0.67
+  },
+  {
+   "name": "args-cut-number",
+   "python": 200,
+   "tokens": 355,
+   "same": true,
+   "note": "",
+   "python_ms": 3.9,
+   "rust_ms": 0.66
+  },
+  {
+   "name": "args-cut-after-key",
+   "python": 200,
+   "tokens": 367,
+   "same": true,
+   "note": "",
+   "python_ms": 4.0,
+   "rust_ms": 0.67
+  },
+  {
+   "name": "args-cut-escape",
+   "python": 200,
+   "tokens": 367,
+   "same": true,
+   "note": "",
+   "python_ms": 3.7,
+   "rust_ms": 0.71
+  },
+  {
+   "name": "args-trailing-comma",
+   "python": 200,
+   "tokens": 367,
+   "same": true,
+   "note": "",
+   "python_ms": 3.5,
+   "rust_ms": 0.71
+  },
+  {
+   "name": "args-single-quotes",
+   "python": 200,
+   "tokens": 390,
+   "same": true,
+   "note": "",
+   "python_ms": 4.1,
+   "rust_ms": 0.7
+  },
+  {
+   "name": "args-not-json",
+   "python": 200,
+   "tokens": 368,
+   "same": true,
+   "note": "",
+   "python_ms": 3.7,
+   "rust_ms": 0.72
+  },
+  {
+   "name": "args-empty-obj-text",
+   "python": 200,
+   "tokens": 355,
+   "same": true,
+   "note": "",
+   "python_ms": 3.6,
+   "rust_ms": 0.65
+  },
+  {
+   "name": "args-json-list",
+   "python": 200,
+   "tokens": 372,
+   "same": true,
+   "note": "",
+   "python_ms": 3.6,
+   "rust_ms": 0.71
+  },
+  {
+   "name": "args-json-number",
+   "python": 200,
+   "tokens": 367,
+   "same": true,
+   "note": "",
+   "python_ms": 3.6,
+   "rust_ms": 0.71
+  },
+  {
+   "name": "args-bare-cut",
+   "python": 200,
+   "tokens": 368,
+   "same": true,
+   "note": "",
+   "python_ms": 3.8,
+   "rust_ms": 0.7
+  },
+  {
+   "name": "args-whitespace",
+   "python": 200,
+   "tokens": 355,
+   "same": true,
+   "note": "",
+   "python_ms": 3.5,
+   "rust_ms": 0.69
+  },
+  {
+   "name": "args-nested-cut",
+   "python": 200,
+   "tokens": 355,
+   "same": true,
+   "note": "",
+   "python_ms": 3.5,
+   "rust_ms": 0.64
+  },
+  {
+   "name": "args-unicode-keys",
+   "python": 200,
+   "tokens": 401,
+   "same": true,
+   "note": "",
+   "python_ms": 3.8,
+   "rust_ms": 0.72
+  },
+  {
+   "name": "args-floats",
+   "python": 200,
+   "tokens": 472,
+   "same": true,
+   "note": "",
+   "python_ms": 4.2,
+   "rust_ms": 0.78
+  },
+  {
+   "name": "args-declared-arguments-param",
+   "python": 200,
+   "tokens": 200,
+   "same": true,
+   "note": "",
+   "python_ms": 3.7,
+   "rust_ms": 0.48
+  },
+  {
+   "name": "args-object",
+   "python": 200,
+   "tokens": 380,
+   "same": true,
+   "note": "",
+   "python_ms": 3.5,
+   "rust_ms": 0.73
+  },
+  {
+   "name": "args-list-raw",
+   "python": 200,
+   "tokens": 376,
+   "same": true,
+   "note": "",
+   "python_ms": 3.7,
+   "rust_ms": 0.72
+  },
+  {
+   "name": "args-number-raw",
+   "python": 200,
+   "tokens": 367,
+   "same": true,
+   "note": "",
+   "python_ms": 3.7,
+   "rust_ms": 0.71
+  },
+  {
+   "name": "args-null",
+   "python": 200,
+   "tokens": 355,
+   "same": true,
+   "note": "",
+   "python_ms": 3.6,
+   "rust_ms": 0.69
+  },
+  {
+   "name": "call-flat",
+   "python": 200,
+   "tokens": 367,
+   "same": true,
+   "note": "",
+   "python_ms": 3.6,
+   "rust_ms": 0.67
+  },
+  {
+   "name": "call-namespaced-tool",
+   "python": 200,
+   "tokens": 292,
+   "same": true,
+   "note": "",
+   "python_ms": 3.9,
+   "rust_ms": 0.57
+  },
+  {
+   "name": "tool-results-reordered",
+   "python": 200,
+   "tokens": 419,
+   "same": true,
+   "note": "",
+   "python_ms": 3.8,
+   "rust_ms": 0.73
+  },
+  {
+   "name": "tool-results-dup-ids",
+   "python": 200,
+   "tokens": 401,
+   "same": true,
+   "note": "",
+   "python_ms": 4.3,
+   "rust_ms": 0.74
+  },
+  {
+   "name": "tool-results-missing",
+   "python": 200,
+   "tokens": 392,
+   "same": true,
+   "note": "",
+   "python_ms": 3.7,
+   "rust_ms": 0.74
+  },
+  {
+   "name": "tool-results-unknown-id",
+   "python": 200,
+   "tokens": 367,
+   "same": true,
+   "note": "",
+   "python_ms": 3.5,
+   "rust_ms": 0.71
+  },
+  {
+   "name": "tool-results-no-ids",
+   "python": 200,
+   "tokens": 377,
+   "same": true,
+   "note": "",
+   "python_ms": 3.7,
+   "rust_ms": 0.71
+  },
+  {
+   "name": "tool-after-user",
+   "python": 200,
+   "tokens": 37,
+   "same": true,
+   "note": "",
+   "python_ms": 3.0,
+   "rust_ms": 0.26
+  },
+  {
+   "name": "messages-as-string",
+   "python": 200,
+   "tokens": 37,
+   "same": true,
+   "note": "",
+   "python_ms": 2.9,
+   "rust_ms": 0.22
+  },
+  {
+   "name": "tool-calls-as-string",
+   "python": 200,
+   "tokens": 367,
+   "same": true,
+   "note": "",
+   "python_ms": 3.4,
+   "rust_ms": 0.66
+  },
+  {
+   "name": "developer-first-late",
+   "python": 200,
+   "tokens": 50,
+   "same": true,
+   "note": "",
+   "python_ms": 3.1,
+   "rust_ms": 0.25
+  },
+  {
+   "name": "content-refusal",
+   "python": 200,
+   "tokens": 38,
+   "same": true,
+   "note": "",
+   "python_ms": 2.7,
+   "rust_ms": 0.19
+  },
+  {
+   "name": "content-refusal-empty",
+   "python": 200,
+   "tokens": 29,
+   "same": true,
+   "note": "",
+   "python_ms": 2.8,
+   "rust_ms": 0.21
+  },
+  {
+   "name": "content-untyped-part",
+   "python": 200,
+   "tokens": 25,
+   "same": true,
+   "note": "",
+   "python_ms": 3.1,
+   "rust_ms": 0.16
+  },
+  {
+   "name": "content-bad-text",
+   "python": 400,
+   "tokens": null,
+   "same": true,
+   "note": "",
+   "python_ms": 1.3,
+   "rust_ms": 0
+  },
+  {
+   "name": "content-number",
+   "python": 400,
+   "tokens": null,
+   "same": true,
+   "note": "",
+   "python_ms": 1.2,
+   "rust_ms": 0
+  },
+  {
+   "name": "content-system-parts",
+   "python": 200,
+   "tokens": 29,
+   "same": true,
+   "note": "",
+   "python_ms": 2.8,
+   "rust_ms": 0.2
+  },
+  {
+   "name": "images-openai",
+   "python": 400,
+   "tokens": null,
+   "same": true,
+   "note": "",
+   "python_ms": 2.1,
+   "rust_ms": 0
+  },
+  {
+   "name": "images-anthropic",
+   "python": 400,
+   "tokens": null,
+   "same": true,
+   "note": "",
+   "python_ms": 2.0,
+   "rust_ms": 0
+  },
+  {
+   "name": "images-in-tool-and-assistant",
+   "python": 400,
+   "tokens": null,
+   "same": true,
+   "note": "",
+   "python_ms": 2.7,
+   "rust_ms": 0
+  },
+  {
+   "name": "reasoning-fields",
+   "python": 200,
+   "tokens": 46,
+   "same": true,
+   "note": "",
+   "python_ms": 2.9,
+   "rust_ms": 0.25
+  },
+  {
+   "name": "roles-odd",
+   "python": 400,
+   "tokens": null,
+   "same": true,
+   "note": "",
+   "python_ms": 2.4,
+   "rust_ms": 0
+  },
+  {
+   "name": "empty-tool-calls-list",
+   "python": 200,
+   "tokens": 37,
+   "same": true,
+   "note": "",
+   "python_ms": 2.8,
+   "rust_ms": 0.22
+  },
+  {
+   "name": "long-tools",
+   "python": 200,
+   "tokens": 91827,
+   "same": true,
+   "note": "",
+   "python_ms": 218.2,
+   "rust_ms": 116.81
+  },
+  {
+   "name": "long-unicode",
+   "python": 200,
+   "tokens": 31671,
+   "same": true,
+   "note": "",
+   "python_ms": 77.6,
+   "rust_ms": 40.21
+  }
+ ]
+}

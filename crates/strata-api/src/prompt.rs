@@ -138,6 +138,7 @@ fn json_text(value: &Value) -> String {
                 }
                 out.push('}');
             }
+            Value::Number(n) if n.is_f64() => out.push_str(&crate::normalize::py_float(n.as_f64().unwrap())),
             scalar => out.push_str(&scalar.to_string()),
         }
     }
@@ -292,9 +293,6 @@ pub fn render(
         if assistant {
             for call in &message.tool_calls {
                 let function = &call.function;
-                if !valid_name(&function.name) {
-                    return Err("invalid tool function name");
-                }
                 let arguments = match &function.arguments {
                     Value::String(source) if source.trim().is_empty() => Value::Null,
                     Value::String(source) => {

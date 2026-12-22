@@ -1,5 +1,5 @@
 {
- "requests": 110,
+ "requests": 119,
  "different": 0,
  "results": [
   {
@@ -7,56 +7,56 @@
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.016784
+   "rust_chain_ms": 0.013273
   },
   {
    "name": "system",
    "same": true,
    "note": "",
    "messages": 2,
-   "rust_chain_ms": 0.008619
+   "rust_chain_ms": 0.008722
   },
   {
    "name": "multi",
    "same": true,
    "note": "",
    "messages": 6,
-   "rust_chain_ms": 0.027
+   "rust_chain_ms": 0.023998
   },
   {
    "name": "effort-low",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.0041849999999999995
+   "rust_chain_ms": 0.0042
   },
   {
    "name": "effort-medium",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.0041919999999999995
+   "rust_chain_ms": 0.004149
   },
   {
    "name": "effort-high",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.004013
+   "rust_chain_ms": 0.004007
   },
   {
    "name": "effort-xhigh",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003947
+   "rust_chain_ms": 0.003948
   },
   {
    "name": "effort-max",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003933
+   "rust_chain_ms": 0.003926
   },
   {
    "name": "effort-off",
@@ -70,630 +70,693 @@
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003895
+   "rust_chain_ms": 0.003846
   },
   {
    "name": "effort-minimal",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.007221999999999999
+   "rust_chain_ms": 0.004104
   },
   {
    "name": "effort-disabled",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003856
+   "rust_chain_ms": 0.00388
   },
   {
    "name": "effort-bogus",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003743
+   "rust_chain_ms": 0.003832
   },
   {
    "name": "effort-reasoning-obj",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.00376
+   "rust_chain_ms": 0.003856
   },
   {
    "name": "kw-enable-thinking-false",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003777
+   "rust_chain_ms": 0.0038720000000000004
   },
   {
    "name": "kw-enable-thinking-true-low",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.00376
+   "rust_chain_ms": 0.004173
   },
   {
    "name": "kw-conflict",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.00377
+   "rust_chain_ms": 0.0038959999999999997
   },
   {
    "name": "kw-preserve-false",
    "same": true,
    "note": "",
    "messages": 5,
-   "rust_chain_ms": 0.019111
+   "rust_chain_ms": 0.019896
   },
   {
    "name": "kw-preserve-true",
    "same": true,
    "note": "",
    "messages": 5,
-   "rust_chain_ms": 0.021988999999999998
+   "rust_chain_ms": 0.022912000000000002
   },
   {
    "name": "reasoning-history-off",
    "same": true,
    "note": "",
    "messages": 3,
-   "rust_chain_ms": 0.012181
+   "rust_chain_ms": 0.012183
   },
   {
    "name": "empty-assistant",
    "same": true,
    "note": "",
    "messages": 3,
-   "rust_chain_ms": 0.011324
+   "rust_chain_ms": 0.011512
   },
   {
    "name": "null-assistant",
    "same": true,
    "note": "",
    "messages": 3,
-   "rust_chain_ms": 0.011151999999999999
+   "rust_chain_ms": 0.011132
   },
   {
    "name": "empty-user",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.0040149999999999995
+   "rust_chain_ms": 0.004012
   },
   {
    "name": "unicode",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.005332
+   "rust_chain_ms": 0.005307
   },
   {
    "name": "unicode-system",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.018712999999999997
+   "rust_chain_ms": 0.018125
   },
   {
    "name": "special-tokens-in-text",
    "same": true,
    "note": "",
    "messages": 3,
-   "rust_chain_ms": 0.014406
+   "rust_chain_ms": 0.013868
   },
   {
    "name": "code",
    "same": true,
    "note": "",
    "messages": 3,
-   "rust_chain_ms": 0.024256
+   "rust_chain_ms": 0.020825
   },
   {
    "name": "content-parts",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.004286
+   "rust_chain_ms": 0.004252
   },
   {
    "name": "developer-role",
    "same": true,
    "note": "",
    "messages": 2,
-   "rust_chain_ms": 0.007857
+   "rust_chain_ms": 0.007693000000000001
   },
   {
    "name": "two-users",
    "same": true,
    "note": "",
    "messages": 2,
-   "rust_chain_ms": 0.007854
+   "rust_chain_ms": 0.007551
   },
   {
    "name": "two-systems",
    "same": true,
    "note": "",
    "messages": 3,
-   "rust_chain_ms": 0.011826
+   "rust_chain_ms": 0.011473
   },
   {
    "name": "system-late",
    "same": true,
    "note": "",
    "messages": 3,
-   "rust_chain_ms": 0.01163
+   "rust_chain_ms": 0.011434999999999999
   },
   {
    "name": "tools-declared",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.004342
+   "rust_chain_ms": 0.004391
+  },
+  {
+   "name": "tools-shuffled-set-seen-before",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004408
+  },
+  {
+   "name": "tools-shuffled-again",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004155
+  },
+  {
+   "name": "tools-new-set-order-one",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004025
+  },
+  {
+   "name": "tools-new-set-order-two",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.0039759999999999995
+  },
+  {
+   "name": "tools-duplicate-names",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004340999999999999
+  },
+  {
+   "name": "tools-no-name",
+   "same": true,
+   "note": "",
+   "messages": 0,
+   "rust_chain_ms": null
+  },
+  {
+   "name": "tools-bad-schema",
+   "same": true,
+   "note": "",
+   "messages": 0,
+   "rust_chain_ms": null
+  },
+  {
+   "name": "tools-anthropic-shape",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.004133
+  },
+  {
+   "name": "tools-odd-name",
+   "same": true,
+   "note": "",
+   "messages": 1,
+   "rust_chain_ms": 0.003994
   },
   {
    "name": "tools-auto",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.00435
+   "rust_chain_ms": 0.004142000000000001
   },
   {
    "name": "tools-none",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.004296
+   "rust_chain_ms": 0.004089
   },
   {
    "name": "tools-required",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.004191
+   "rust_chain_ms": 0.004083
   },
   {
    "name": "tools-forced",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.0044399999999999995
+   "rust_chain_ms": 0.0040609999999999995
   },
   {
    "name": "tools-forced-thinking",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.004244
+   "rust_chain_ms": 0.004932000000000001
   },
   {
    "name": "tools-system",
    "same": true,
    "note": "",
    "messages": 2,
-   "rust_chain_ms": 0.008060999999999999
+   "rust_chain_ms": 0.007933
   },
   {
    "name": "tool-loop",
    "same": true,
    "note": "",
    "messages": 7,
-   "rust_chain_ms": 0.037731999999999995
+   "rust_chain_ms": 0.039128
   },
   {
    "name": "tool-loop-preserve-false",
    "same": true,
    "note": "",
    "messages": 7,
-   "rust_chain_ms": 0.034644
+   "rust_chain_ms": 0.035614999999999994
   },
   {
    "name": "tool-args-string",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.021279
+   "rust_chain_ms": 0.023032
   },
   {
    "name": "tool-args-unicode",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.019035
+   "rust_chain_ms": 0.019854
   },
   {
    "name": "tool-args-nested",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017716000000000003
+   "rust_chain_ms": 0.018645
   },
   {
    "name": "tool-args-undeclared-name",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017280999999999998
+   "rust_chain_ms": 0.017842999999999998
   },
   {
    "name": "tool-args-empty",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017134
+   "rust_chain_ms": 0.017483
   },
   {
    "name": "tool-no-declared-tools",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017073
+   "rust_chain_ms": 0.017247
   },
   {
    "name": "tool-result-multiline",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.021692
+   "rust_chain_ms": 0.024066
   },
   {
    "name": "tool-result-parts",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017554
+   "rust_chain_ms": 0.017606
   },
   {
    "name": "sampling-kw",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.0040620000000000005
+   "rust_chain_ms": 0.004214
   },
   {
    "name": "stop-strings",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.0038369999999999997
+   "rust_chain_ms": 0.003835
   },
   {
    "name": "max-completion",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003778
+   "rust_chain_ms": 0.003785
   },
   {
    "name": "logprobs",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.0037519999999999997
+   "rust_chain_ms": 0.0037340000000000003
   },
   {
    "name": "logit-bias",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003731
+   "rust_chain_ms": 0.0037790000000000002
   },
   {
    "name": "bad-role",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003835
+   "rust_chain_ms": 0.0038510000000000003
   },
   {
    "name": "no-messages",
    "same": true,
    "note": "",
    "messages": 0,
-   "rust_chain_ms": 0.000284
+   "rust_chain_ms": 0.000279
   },
   {
    "name": "bad-tool-choice",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.004009
+   "rust_chain_ms": 0.004173
   },
   {
    "name": "tool-choice-unknown-word",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003918
+   "rust_chain_ms": 0.0041659999999999996
   },
   {
    "name": "tool-choice-required-no-tools",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.0039299999999999995
+   "rust_chain_ms": 0.0044859999999999995
   },
   {
    "name": "tool-choice-required-off",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003765
+   "rust_chain_ms": 0.004339
   },
   {
    "name": "tool-choice-required-one-tool-off",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003905
+   "rust_chain_ms": 0.004127
   },
   {
    "name": "tool-choice-flat-named-off",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003909999999999999
+   "rust_chain_ms": 0.00421
   },
   {
    "name": "tool-choice-anthropic-any-off",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.003921
+   "rust_chain_ms": 0.003991000000000001
   },
   {
    "name": "tool-choice-anthropic-tool-off",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.004123
+   "rust_chain_ms": 0.003979000000000001
   },
   {
    "name": "n-2",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.004091
+   "rust_chain_ms": 0.0039009999999999995
   },
   {
    "name": "args-cut-string",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.018455
+   "rust_chain_ms": 0.018599
   },
   {
    "name": "args-cut-number",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017096999999999998
+   "rust_chain_ms": 0.017648
   },
   {
    "name": "args-cut-after-key",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017152
+   "rust_chain_ms": 0.017741
   },
   {
    "name": "args-cut-escape",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.01727
+   "rust_chain_ms": 0.017893
   },
   {
    "name": "args-trailing-comma",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017158
+   "rust_chain_ms": 0.01828
   },
   {
    "name": "args-single-quotes",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017663
+   "rust_chain_ms": 0.018283999999999998
   },
   {
    "name": "args-not-json",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017422
+   "rust_chain_ms": 0.017848
   },
   {
    "name": "args-empty-obj-text",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.016888
+   "rust_chain_ms": 0.017358
   },
   {
    "name": "args-json-list",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017299000000000002
+   "rust_chain_ms": 0.017658
   },
   {
    "name": "args-json-number",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017036000000000003
+   "rust_chain_ms": 0.019152
   },
   {
    "name": "args-bare-cut",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017279
+   "rust_chain_ms": 0.017979
   },
   {
    "name": "args-whitespace",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.016904
+   "rust_chain_ms": 0.01738
   },
   {
    "name": "args-nested-cut",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.016956000000000002
+   "rust_chain_ms": 0.017699
   },
   {
    "name": "args-unicode-keys",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017994
+   "rust_chain_ms": 0.018473
   },
   {
    "name": "args-floats",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.023869
+   "rust_chain_ms": 0.024802
   },
   {
    "name": "args-declared-arguments-param",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.016964
+   "rust_chain_ms": 0.017720999999999997
   },
   {
    "name": "args-object",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.019214
+   "rust_chain_ms": 0.018927
   },
   {
    "name": "args-list-raw",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.018428
+   "rust_chain_ms": 0.018499
   },
   {
    "name": "args-number-raw",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.02093
+   "rust_chain_ms": 0.021035
   },
   {
    "name": "args-null",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.016798999999999998
+   "rust_chain_ms": 0.017435000000000003
   },
   {
    "name": "call-flat",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017385
+   "rust_chain_ms": 0.017873999999999998
   },
   {
    "name": "call-namespaced-tool",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017142
+   "rust_chain_ms": 0.017396000000000002
   },
   {
    "name": "tool-results-reordered",
    "same": true,
    "note": "",
    "messages": 6,
-   "rust_chain_ms": 0.027699
+   "rust_chain_ms": 0.032359
   },
   {
    "name": "tool-results-dup-ids",
    "same": true,
    "note": "",
    "messages": 5,
-   "rust_chain_ms": 0.02196
+   "rust_chain_ms": 0.022826000000000003
   },
   {
    "name": "tool-results-missing",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.018466
+   "rust_chain_ms": 0.018933
   },
   {
    "name": "tool-results-unknown-id",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017252999999999998
+   "rust_chain_ms": 0.017700999999999998
   },
   {
    "name": "tool-results-no-ids",
    "same": true,
    "note": "",
    "messages": 5,
-   "rust_chain_ms": 0.021268
+   "rust_chain_ms": 0.021573000000000002
   },
   {
    "name": "tool-after-user",
    "same": true,
    "note": "",
    "messages": 3,
-   "rust_chain_ms": 0.011254
+   "rust_chain_ms": 0.011459
   },
   {
    "name": "messages-as-string",
    "same": true,
    "note": "",
    "messages": 3,
-   "rust_chain_ms": 0.011263
+   "rust_chain_ms": 0.011418
   },
   {
    "name": "tool-calls-as-string",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.017235999999999998
+   "rust_chain_ms": 0.018051
   },
   {
    "name": "developer-first-late",
    "same": true,
    "note": "",
    "messages": 5,
-   "rust_chain_ms": 0.018751999999999998
+   "rust_chain_ms": 0.018684
   },
   {
    "name": "content-refusal",
    "same": true,
    "note": "",
    "messages": 3,
-   "rust_chain_ms": 0.011459
+   "rust_chain_ms": 0.011348
   },
   {
    "name": "content-refusal-empty",
    "same": true,
    "note": "",
    "messages": 3,
-   "rust_chain_ms": 0.01127
+   "rust_chain_ms": 0.011191
   },
   {
    "name": "content-untyped-part",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.004073
+   "rust_chain_ms": 0.0040550000000000004
   },
   {
    "name": "content-bad-text",
@@ -714,63 +777,63 @@
    "same": true,
    "note": "",
    "messages": 2,
-   "rust_chain_ms": 0.007722
+   "rust_chain_ms": 0.007719
   },
   {
    "name": "images-openai",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.006048
+   "rust_chain_ms": 0.006061
   },
   {
    "name": "images-anthropic",
    "same": true,
    "note": "",
    "messages": 1,
-   "rust_chain_ms": 0.006757
+   "rust_chain_ms": 0.0067789999999999994
   },
   {
    "name": "images-in-tool-and-assistant",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.019087
+   "rust_chain_ms": 0.019303
   },
   {
    "name": "reasoning-fields",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.015155
+   "rust_chain_ms": 0.015466
   },
   {
    "name": "roles-odd",
    "same": true,
    "note": "",
    "messages": 4,
-   "rust_chain_ms": 0.015078000000000001
+   "rust_chain_ms": 0.015489999999999999
   },
   {
    "name": "empty-tool-calls-list",
    "same": true,
    "note": "",
    "messages": 3,
-   "rust_chain_ms": 0.011171
+   "rust_chain_ms": 0.011193
   },
   {
    "name": "long-tools",
    "same": true,
    "note": "",
    "messages": 333,
-   "rust_chain_ms": 3.809733
+   "rust_chain_ms": 3.842412
   },
   {
    "name": "long-unicode",
    "same": true,
    "note": "",
    "messages": 119,
-   "rust_chain_ms": 1.253213
+   "rust_chain_ms": 1.262217
   }
  ]
 }

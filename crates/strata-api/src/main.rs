@@ -31,7 +31,8 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
 const VOCAB_SIZE: u32 = 248320; // Qwen4, strata-wm/src/serve.rs
-const BODY_LIMIT: usize = 2 * 1024 * 1024;
+// A conversation is sent whole until the client uses `strata_base`: 75 MB / 28k messages has been measured in use.
+const BODY_LIMIT: usize = 1024 * 1024 * 1024;
 
 #[derive(Clone)]
 struct Api {
@@ -39,6 +40,7 @@ struct Api {
     key: Arc<str>,
     context: Arc<AtomicUsize>,
     tokenizer: Option<Arc<tokenizer::Tokenizer>>,
+    seamless: Option<Arc<seamless::Seamless>>,
     jobs: mpsc::Sender<Job>,
     shutdown: watch::Sender<bool>,
     slot: Arc<Semaphore>,
@@ -60,7 +62,7 @@ impl Api {
         {
             Ok(())
         } else {
-            Err(ApiError(StatusCode::UNAUTHORIZED, "invalid API key"))
+            Err(api_error(StatusCode::UNAUTHORIZED, "invalid API key"))
         }
     }
 
@@ -81,7 +83,12 @@ impl Api {
     }
 }
 
-struct ApiError(StatusCode, &'static str);
+pub(crate) struct ApiError(StatusCode, std::borrow::Cow<'static, str>);
+
+/// An error with a fixed or a built message.
+pub(crate) fn api_error(status: StatusCode, message: impl Into<std::borrow::Cow<'static, str>>) -> ApiError {
+    ApiError(status, message.into())
+}
 
 type HttpResponse = Response<UnsyncBoxBody<Bytes, Infallible>>;
 
@@ -147,16 +154,17 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
             if api.loaded() && id == api.model.as_ref() {
                 Ok(json_response(StatusCode::OK, api.model()))
             } else {
-                Err(ApiError(StatusCode::NOT_FOUND, "model not found"))
+                Err(api_error(StatusCode::NOT_FOUND, "model not found"))
             }
         }
         (&Method::POST, "/internal/generate") => {
             generate(api.clone(), request_json(&api, request).await?).await
         }
         (&Method::POST, "/v1/chat/completions" | "/chat/completions") => {
-            chat::complete(api.clone(), request_json(&api, request).await?).await
+            let (headers, body) = read_body(&api, request).await?;
+            chat::handle(api.clone(), headers, body).await
         }
-        _ => Err(ApiError(StatusCode::NOT_FOUND, "route not found")),
+        _ => Err(api_error(StatusCode::NOT_FOUND, "route not found")),
     }
 }
 
@@ -164,22 +172,27 @@ async fn request_json<T: serde::de::DeserializeOwned>(
     api: &Api,
     request: Request<Incoming>,
 ) -> Result<T, ApiError> {
+    let (_, body) = read_body(api, request).await?;
+    serde_json::from_slice(&body).map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid request body"))
+}
+
+async fn read_body(api: &Api, request: Request<Incoming>) -> Result<(HeaderMap, Bytes), ApiError> {
     api.authorize(request.headers())?;
+    let headers = request.headers().clone();
     let body = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(120),
         Limited::new(request.into_body(), BODY_LIMIT).collect(),
     )
     .await
-    .map_err(|_| ApiError(StatusCode::REQUEST_TIMEOUT, "request body timed out"))?
+    .map_err(|_| api_error(StatusCode::REQUEST_TIMEOUT, "request body timed out"))?
     .map_err(|err| {
         if err.is::<http_body_util::LengthLimitError>() {
-            ApiError(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
+            api_error(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")
         } else {
-            ApiError(StatusCode::BAD_REQUEST, "could not read request body")
+            api_error(StatusCode::BAD_REQUEST, "could not read request body")
         }
     })?;
-    serde_json::from_slice(&body.to_bytes())
-        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid request body"))
+    Ok((headers, body.to_bytes()))
 }
 
 async fn serve_connection(api: Api, io: impl AsyncRead + AsyncWrite + Unpin) {
@@ -216,7 +229,7 @@ struct Generate {
 
 impl Generate {
     fn command(&self, context: usize) -> Result<String, ApiError> {
-        let bad = |msg| ApiError(StatusCode::BAD_REQUEST, msg);
+        let bad = |msg| api_error(StatusCode::BAD_REQUEST, msg);
         if self.prompt_ids.is_empty() || self.prompt_ids.iter().any(|id| *id >= VOCAB_SIZE) {
             return Err(bad("expected nonempty Qwen4 prompt token IDs"));
         }
@@ -298,7 +311,7 @@ impl Generate {
 }
 
 fn unavailable() -> ApiError {
-    ApiError(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable")
+    api_error(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable")
 }
 
 fn submit(
@@ -314,7 +327,7 @@ fn submit(
         .slot
         .clone()
         .try_acquire_owned()
-        .map_err(|_| ApiError(StatusCode::TOO_MANY_REQUESTS, "engine busy"))?;
+        .map_err(|_| api_error(StatusCode::TOO_MANY_REQUESTS, "engine busy"))?;
     let (events, rx) = mpsc::channel(32);
     let (stop, stop_request) = tokio::sync::oneshot::channel();
     api.jobs
@@ -376,7 +389,7 @@ async fn generate(api: Api, request: Generate) -> Result<HttpResponse, ApiError>
                 }
                 return Ok(json_response(StatusCode::OK, body));
             }
-            Event::Error { message } => return Err(ApiError(StatusCode::BAD_GATEWAY, message)),
+            Event::Error { message } => return Err(api_error(StatusCode::BAD_GATEWAY, message)),
         }
     }
     Err(unavailable())
@@ -442,6 +455,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ = interrupt.recv() => return Ok(()),
     };
     api.tokenizer = tokenizer;
+    api.seamless = match env::var_os("STRATA_SEAMLESS_DIR") {
+        Some(dir) if env::var("STRATA_SEAMLESS").map_or(true, |m| m.trim().to_ascii_lowercase() != "off") => {
+            let hash_keep = env::var("STRATA_SEAMLESS_HASH_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+            let store = seamless::Seamless::open(dir.into(), hash_keep)?;
+            eprintln!("[seamless] {} records", store.record_count());
+            Some(Arc::new(store))
+        }
+        _ => None,
+    };
     eprintln!("strata-api listening on {}", listener.local_addr()?);
     let result = loop {
         tokio::select! {
@@ -484,6 +506,7 @@ async fn start_api(
         key: key.into(),
         context,
         tokenizer: None,
+        seamless: None,
         jobs,
         shutdown,
         slot: Arc::new(Semaphore::new(1)),
@@ -509,12 +532,18 @@ async fn prepare_mode() -> Result<(), Box<dyn std::error::Error>> {
         if line.trim().is_empty() {
             continue;
         }
-        let answer = match serde_json::from_str::<chat::Request>(&line) {
-            Err(err) => serde_json::json!({"error": format!("request: {err}")}),
-            Ok(mut request) => match { let t = std::time::Instant::now(); let r = chat::prepare(&tokenizer, &mut request).await; (r, t.elapsed()) } {
-                (Ok(p), took) => serde_json::json!({"ids": p.ids, "effort": p.effort, "forced": p.forced, "ms": took.as_secs_f64() * 1e3}),
-                (Err(err), _) => serde_json::json!({"error": err.1}),
-            },
+        let answer = match chat::parse(line.as_bytes()) {
+            Err(err) => serde_json::json!({"error": err.1}),
+            Ok(parsed) => {
+                let mut request = parsed.request;
+                let t = std::time::Instant::now();
+                let r = chat::prepare(&tokenizer, &mut request, &parsed.messages).await;
+                let took = t.elapsed();
+                match r {
+                    Ok(p) => serde_json::json!({"ids": p.ids, "effort": p.effort, "forced": p.forced, "ms": took.as_secs_f64() * 1e3}),
+                    Err(err) => serde_json::json!({"error": err.1}),
+                }
+            }
         };
         writeln!(out, "{answer}")?;
     }
@@ -534,7 +563,7 @@ fn chain_mode() -> Result<(), Box<dyn std::error::Error>> {
         }
         let answer = match serde_json::from_str::<serde_json::Value>(&line) {
             Err(err) => serde_json::json!({"error": format!("request: {err}")}),
-            Ok(request) => match normalize::normalize(&request) {
+            Ok(request) => match normalize::normalize(&request).and_then(|m| normalize::tools_of(&request).map(|_| m)) {
                 Ok(messages) => {
                     let started = std::time::Instant::now();
                     let chain = normalize::chain(&messages, b"");
