@@ -455,7 +455,7 @@ class Arm:
                 env["STRATA_API_VISION"] = str(w / "vision.json")
                 env["STRATA_API_PYTHON"] = str(PROD / "venv/bin/python")      # Pillow, for WebP and turned JPEGs
             cmd = ["flock", "--nonblock", "--no-fork", str(DATA / "gpu.lock"), str(binary), f"127.0.0.1:{self.port}",
-                   MODEL, "--", str(PROD / "bin/strata-wm")] + ENGINE_ARGS
+                   MODEL, "--", os.environ.get("STRATA_WM_BIN") or str(PROD / "bin/strata-wm")] + ENGINE_ARGS
             self.proc = subprocess.Popen(cmd, cwd=PROD, env=env, stdout=log_file, stderr=subprocess.STDOUT,
                                          start_new_session=True)
         began = time.time()
