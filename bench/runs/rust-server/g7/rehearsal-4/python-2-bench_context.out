@@ -1,0 +1,27 @@
+
+running 2 tests
+test bench_context::bench_replay_final ... ok
+0.5.64 turn {"error":null,"estimate_before":70444,"maintenance_during_turn":["segment"],"prompt_tokens":70661,"reply":"OK","reply_done_s":19.124931671,"server_id":"4c2c7c3d03ee","server_prompt_ms":18886.9,"server_reused":0,"ttft_s":19.112737514,"turn":1}
+0.5.64 gap after turn 1: ["segment"]
+0.5.64 turn {"error":null,"estimate_before":74407,"maintenance_during_turn":["segment"],"prompt_tokens":73601,"reply":"OK","reply_done_s":1.120577487,"server_id":"d40bc9ceee63","server_prompt_ms":947.6,"server_reused":70657,"ttft_s":1.104990848,"turn":2}
+0.5.64 gap after turn 2: ["segment"]
+0.5.64 turn {"error":null,"estimate_before":77348,"maintenance_during_turn":["segment"],"prompt_tokens":76537,"reply":"OK","reply_done_s":1.141303234,"server_id":"716cd18efce6","server_prompt_ms":958.2,"server_reused":73597,"ttft_s":1.125714246,"turn":3}
+0.5.64 gap after turn 3: ["segment"]
+0.5.64 turn {"error":null,"estimate_before":80278,"maintenance_during_turn":["segment"],"prompt_tokens":79489,"reply":"OK","reply_done_s":1.14816984,"server_id":"1f1727cb988c","server_prompt_ms":971.2,"server_reused":76533,"ttft_s":1.132324481,"turn":4}
+0.5.64 gap after turn 4: ["segment"]
+test bench_context::bench_context ... FAILED
+
+failures:
+
+failures:
+    bench_context::bench_context
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 652 filtered out; finished in 56.17s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running unittests src/main.rs (/tmp/claude-1001/s/592477851625/scratchpad/g7/chatus-target/debug/deps/chatus-08b53571adfb1a95)
+
+thread 'bench_context::bench_context' (1719057) panicked at src/bench_context.rs:455:9:
+turn 5 left work pending (tool call?)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+error: test failed, to rerun pass `--bin chatus`

@@ -1,0 +1,43 @@
+{
+ "health": {
+  "status": "ok",
+  "model": "qwen4-35b-a3b-ud-q6_k_xl",
+  "max_context": 147456,
+  "loaded": true,
+  "family": "qwen4",
+  "api_key": false,
+  "service": "strata",
+  "images": true,
+  "image_generation": false,
+  "seamless": "opt-in",
+  "seamless_base": true,
+  "seamless_oversize": true,
+  "seamless_wait": true
+ },
+ "models": [
+  "qwen4-35b-a3b-ud-q6_k_xl"
+ ],
+ "props": {
+  "n_ctx": 147456,
+  "vision": true
+ },
+ "text": [
+  200,
+  "Paris"
+ ],
+ "picture": [
+  200,
+  " STRATAITA 743"
+ ],
+ "metrics": {
+  "state": "idle",
+  "requests": 2,
+  "last": {
+   "finish": "stop",
+   "prompt_tokens": 198,
+   "output_tokens": 8
+  }
+ },
+ "prometheus_lines": 97,
+ "embedding_dims": 384
+}
