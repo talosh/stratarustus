@@ -48,6 +48,8 @@ production** (the owner asked for the branches): `tools/seamless/server/seamless
 **Rust server (`docs/RUST_SERVER.md`; T071-T089): every route and setting the Python server has for this engine**, refused at the start where it is another engine's. On the final
 binary with the real engine (T089): 38 / 39 gate cases equal (the 39th holds a Python object address), chatus's `bench_context` passes, live routes equal in kind, 20 min agent soak
 199 / 199 turns, recall 32 / 32, 15 compactions, none failed. First token of a warm follow-up 69-85 ms against 79-141 ms (32K-100K), decode equal. 66 MB chat: 0.23 s a turn (Python 2.62 s).
+**In production here since 2026-12-23 12:53 UTC** (strata-api c51152bd, engine unchanged: seamless-rtx-em7 f83a3dd). Back to Python: `tools/serve/cutover.sh disable; llama-ctl use 144k q6`.
+The merged engine is not installed here: same output and speed, so nothing to gain yet but the embedding review fixes.
 Switch: `tools/serve/cutover.sh install | enable | disable | uninstall | status`, then `llama-ctl use 144k q6`.
 
 **Open:** (1) governor `performance` should survive a reboot (a service or boot setting: ask the owner); (2) HTTP-level response time under both governors;
