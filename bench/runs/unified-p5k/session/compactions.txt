@@ -1,0 +1,7 @@
+[seamless] 13:43:46 #1 planned: prompt 20220 tokens, 24 messages, summarise view[1:16] (originals [..16]), keep 8 messages
+[seamless] 13:43:52 #1 COMPACTING: memory from 12892 prompt tokens
+[seamless] 13:44:29 #1 the memory met its limit at 300 tokens: going on for up to 100 more
+[seamless] 13:44:29 #1 REBUILDING: memory 329 tokens in 37.0 s; reading the compacted conversation (9466 tokens) in the background
+[seamless] 13:45:08 #1 DONE in 81.9 s: 20220 -> about 15047 tokens; the next request switches over
+[seamless] 13:45:45 #2 planned: prompt 27615 tokens, 50 messages, summarise view[2:29] (originals [..42]), keep 8 messages
+[seamless] 13:45:51 #2 COMPACTING: memory from 20304 prompt tokens

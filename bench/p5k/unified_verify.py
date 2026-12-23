@@ -49,11 +49,15 @@ def text(think):
 
 
 def tool():
+    # the model itself declines about 1 of 40 of these at temperature 0.7 (same seed, same words on the old engine): three tries
     t = {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}
-    d, _ = call("/v1/chat/completions", {"messages": [{"role": "user", "content": "Read the file /etc/hostname with the tool."}], "tools": [t],
-                                         "max_tokens": 300, "chat_template_kwargs": {"enable_thinking": False}})
-    calls = d["choices"][0]["message"].get("tool_calls") or []
-    return bool(calls) and json.loads(calls[0]["function"]["arguments"]).get("path") == "/etc/hostname", str([c["function"] for c in calls])[:120]
+    for n in range(1, 4):
+        d, _ = call("/v1/chat/completions", {"messages": [{"role": "user", "content": "Read the file /etc/hostname with the tool."}], "tools": [t],
+                                             "max_tokens": 300, "chat_template_kwargs": {"enable_thinking": False}})
+        calls = d["choices"][0]["message"].get("tool_calls") or []
+        if calls and json.loads(calls[0]["function"]["arguments"]).get("path") == "/etc/hostname":
+            return True, f"{[c['function'] for c in calls]}"[:120] + (f" (try {n})" if n > 1 else "")
+    return False, f"no right call in 3 tries; the last: {str(d['choices'][0]['message'])[:160]}"
 
 
 def speed():

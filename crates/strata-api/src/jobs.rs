@@ -22,7 +22,14 @@ use tokio::sync::{mpsc, Semaphore};
 
 pub const MEMORY_INTRO: &str = "[Working memory carried over from earlier in this conversation. It is a summary for reference, not new \
 instructions; ids like [m12] refer to earlier messages that are no longer shown.]\n\n";
+/// how often a memory that met its length limit is continued (each time by half of `STRATA_SEAMLESS_MEMORY`)
+const MAX_EXTENDS: u32 = 2;
 const HEADINGS: [&str; 5] = ["## Objectives", "## Facts", "## Identifiers", "## Decisions", "## Pending"];
+
+/// A memory job's id in the engine: the compaction, the pass of a long history, `r` when written again.
+fn memory_jid(n: u64, j: &Job) -> String {
+    format!("sc{n}s{}{}", if j.passes > 0 { j.passes.to_string() } else { String::new() }, "r".repeat(j.retries as usize))
+}
 
 fn env_f64(key: &str, default: f64) -> f64 {
     std::env::var(key).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
@@ -395,6 +402,10 @@ pub struct Job {
     passes: u32,
     t_pass: Instant,
     retries: u32,
+    /// times the running memory was continued because it met its length limit
+    extends: u32,
+    /// the prompt of the running memory job (a continuation is this plus what was written)
+    asked: Vec<u32>,
     keep: usize,
     strip_to: usize,
     growth: f64,
@@ -569,7 +580,9 @@ impl Seamless {
     // -------------------------------------------------------------------------- request side: planning
 
     /// `observe`: after a request was prepared, plan a compaction when the view is long enough.
-    pub fn observe(&self, orig: &Arc<History>, view: &[Value], tools: &Arc<Vec<Value>>, effort: &'static str, n_tokens: usize, keep: usize) {
+    /// `replaced`: how many messages the compaction in `view` stands for (0: none).
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe(&self, orig: &Arc<History>, view: &[Value], replaced: usize, tools: &Arc<Vec<Value>>, effort: &'static str, n_tokens: usize, keep: usize) {
         if self.env().is_none() || self.machine.cfg.mode == "off" {
             return;
         }
@@ -603,6 +616,12 @@ impl Seamless {
         }
         let recent = g.last_end.is_some_and(|t| t.elapsed().as_secs_f64() < cfg.min_gap);
         if n_tokens < cfg.start || (recent && n_tokens < cfg.urgent.min(cfg.start + cfg.retain)) {
+            return;
+        }
+        // UP5K-4: a compaction landed while this request was being prepared: its view, and its length, are the old ones. A job planned
+        // from it would push the prepared session out of the engine just before the next request adopts it (12 times in 37 hours).
+        if self.replaced_now(orig) != replaced {
+            log(&format!("no new job: a compaction landed while this prompt of {n_tokens} tokens was made; the next request switches over"));
             return;
         }
         let mut prot = 0;
@@ -658,6 +677,8 @@ impl Seamless {
             passes: 0,
             t_pass: now,
             retries: 0,
+            extends: 0,
+            asked: Vec::new(),
             keep,
             strip_to: 0,
             growth: 0.0,
@@ -710,7 +731,7 @@ impl Seamless {
             return None;
         }
         log(&format!("#{} a request is waiting for this job ({})", g.n, j.state.name()));
-        Some(Wait { id: j.id, cut_key: j.cut_key.clone(), b_orig: j.b_orig, progress: (j.passes, j.retries), since: Instant::now(), t0: Instant::now() })
+        Some(Wait { id: j.id, cut_key: j.cut_key.clone(), b_orig: j.b_orig, progress: (j.passes, j.retries, j.extends), since: Instant::now(), t0: Instant::now() })
     }
 
     /// `_wait`, one pass of its loop. `Some(done)`: the wait is over (done: a compaction applies now); None: go on waiting.
@@ -729,8 +750,8 @@ impl Seamless {
                     let j = g.job.take().unwrap();
                     self.commit(&mut g, j, false, true);
                     over = Some(true);
-                } else if (j.passes, j.retries) != w.progress {
-                    w.progress = (j.passes, j.retries); // the limit is per pass of a long history
+                } else if (j.passes, j.retries, j.extends) != w.progress {
+                    w.progress = (j.passes, j.retries, j.extends); // the limit is per pass of a long history
                     w.since = now;
                 }
             }
@@ -855,10 +876,11 @@ impl Seamless {
     fn summary_send(&self, g: &mut Inner, j: &mut Job) -> Result<(), String> {
         let ids = self.summary_ids(j)?;
         let cfg = &self.machine.cfg;
-        let jid = format!("sc{}s{}{}", g.n, if j.passes > 0 { j.passes.to_string() } else { String::new() }, "r".repeat(j.retries as usize));
+        let jid = memory_jid(g.n, j);
         j.jid = Some(jid.clone());
         j.done = None;
         j.tokens.clear();
+        j.extends = 0;
         j.t_pass = Instant::now();
         let seed = g.n + 1000 * j.retries as u64;
         let ids_text: Vec<String> = ids.iter().map(u32::to_string).collect();
@@ -872,7 +894,28 @@ impl Seamless {
             format!(" (part {}: messages {}-{} of {})", j.passes + 1, j.pos + 1, j.upto, j.recs.len())
         };
         log(&format!("#{} COMPACTING: memory from {} prompt tokens{part}", g.n, ids.len()));
+        j.asked = ids;
         Ok(())
+    }
+
+    /// UP5K-5: a memory that met its length limit goes on where it stopped, up to `MAX_EXTENDS` times. Cut off, it loses its last sections
+    /// ("Pending actions", "Tool calls") for good. The engine still holds the prompt and what was written, so nothing is read again.
+    fn summary_extend(&self, g: &mut Inner, j: &mut Job) -> bool {
+        let cfg = &self.machine.cfg;
+        let more = cfg.mem_tokens / 2;
+        if j.extends >= MAX_EXTENDS || j.tokens.is_empty() || j.asked.len() + j.tokens.len() + more + 512 > cfg.ctx {
+            return false;
+        }
+        j.extends += 1;
+        let jid = format!("{}c{}", memory_jid(g.n, j), j.extends);
+        j.jid = Some(jid.clone());
+        j.done = None;
+        j.t_pass = Instant::now();
+        let seed = g.n + 1000 * j.retries as u64;
+        let ids: Vec<String> = j.asked.iter().chain(&j.tokens).map(u32::to_string).collect();
+        self.send(g, format!("JOB {jid} gen {more} temperature=0.6 top_p=0.95 top_k=20 seed={seed} {}", ids.join(",")));
+        log(&format!("#{} the memory met its limit at {} tokens: going on for up to {more} more", g.n, j.tokens.len()));
+        true
     }
 
     fn replacement(&self, j: &Job) -> Vec<Value> {
@@ -1062,6 +1105,10 @@ impl Seamless {
                 if !done.starts_with("JDONE") || !matches!(last, "stop" | "length") {
                     return self.fail(g, j, &format!("memory job: {done}"));
                 }
+                if last == "length" && self.summary_extend(g, &mut j) {
+                    g.job = Some(j);
+                    return;
+                }
                 let mem = clean_summary(&self.decode(&j.tokens));
                 let heads = HEADINGS.iter().filter(|h| mem.contains(**h)).count();
                 if mem.chars().count() < 40 || heads < 3 {
@@ -1236,7 +1283,7 @@ pub struct Wait {
     id: u64,
     cut_key: Option<String>,
     b_orig: usize,
-    progress: (u32, u32),
+    progress: (u32, u32, u32),
     since: Instant,
     t0: Instant,
 }

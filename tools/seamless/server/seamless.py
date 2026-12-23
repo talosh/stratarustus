@@ -43,6 +43,7 @@ HERE = Path(__file__).resolve().parent
 J_PREFIXES = ("JACK ", "JP ", "JT ", "JDONE ", "JERR ", "JS ")
 MAKE = threading.Lock()                     # one module per server, however many requests start it
 BASE_FIELD = "_strata_base"                 # marks the stub messages that stand for a base (T069)
+MAX_EXTENDS = 2          # how often a memory that met its length limit is continued (each time by half of STRATA_SEAMLESS_MEMORY)
 HEADINGS = ("## Objectives", "## Facts", "## Identifiers", "## Decisions", "## Pending")
 MEMORY_INTRO = ("[Working memory carried over from earlier in this conversation. It is a summary for reference, not new "
                 "instructions; ids like [m12] refer to earlier messages that are no longer shown.]\n\n")
@@ -287,6 +288,7 @@ class Job:
         self.recs, self.pos, self.upto, self.prev, self.passes = [], 0, 0, "", 0
         self.t_pass = self.t0
         self.retries = 0                                         # memory passes written again
+        self.extends, self.asked = 0, []                         # times the running memory was continued; its prompt
         self.q: queue.Queue = queue.Queue()
 
 
@@ -478,6 +480,11 @@ class Seamless:
             if emb is not None:
                 Path(emb).unlink(missing_ok=True)
 
+    def _replaced_now(self, messages: list) -> int:
+        """How many messages the newest compaction of this history replaces (0: none). The caller holds the lock."""
+        hs = prefix_hashes(messages)
+        return max((r["k"] for r in self.records if r["k"] <= len(hs) and hs[r["k"] - 1] == r["key"]), default=0)
+
     def _compacted(self, messages: list) -> list:
         """The compacted form of `messages` (the newest record whose original prefix they start with), else as they are."""
         with self.lock:
@@ -526,6 +533,11 @@ class Seamless:
                 else:
                     return                                # another conversation: this one's job goes on
             if n_tokens < self.start or (time.monotonic() - self.last_end < self.min_gap and n_tokens < min(self.urgent, self.start + self.retain)):
+                return
+            # UP5K-4: a compaction landed while this request was being prepared: its view, and its length, are the old ones. A
+            # job planned from it would push the prepared session out of the engine just before the next request adopts it.
+            if self._replaced_now(orig) != getattr(self.local, "replaced", 0):
+                log(f"no new job: a compaction landed while this prompt of {n_tokens} tokens was made; the next request switches over")
                 return
             prot = 0
             while prot < len(view) and view[prot].get("role") in ("system", "developer"):
@@ -579,7 +591,7 @@ class Seamless:
             if j is None or self.wait_s <= 0 or len(orig) < j.b_orig or prefix_hashes(orig[:j.b_orig])[-1] != j.cut_key:
                 return False
         t0 = beat = since = time.monotonic()
-        passes = j.passes, j.retries
+        passes = j.passes, j.retries, j.extends
         log(f"#{self.n} a request is waiting for this job ({j.state})")
         waiting(0)
         while True:
@@ -594,8 +606,8 @@ class Seamless:
                     self._commit(j, False, partial=True)
                     done = True
                     break
-            if (j.passes, j.retries) != passes:           # the limit is per pass of a long history
-                passes, since = (j.passes, j.retries), now
+            if (j.passes, j.retries, j.extends) != passes:           # the limit is per pass of a long history
+                passes, since = (j.passes, j.retries, j.extends), now
             if cancel.is_set() or now - since > self.wait_s:
                 done = False
                 break
@@ -702,11 +714,26 @@ class Seamless:
     def _summary_send(self, j: Job):
         ids = self._summary_ids(j)
         j.jid = f"sc{self.n}s" + (str(j.passes) if j.passes else "") + "r" * j.retries
-        j.done, j.tokens, j.t_pass = None, [], time.monotonic()
+        j.done, j.tokens, j.t_pass, j.extends, j.asked = None, [], time.monotonic(), 0, ids
         self._send(f"JOB {j.jid} gen {int(self.mem_tokens * 1.5)} temperature=0.6 top_p=0.95 top_k=20 seed={self.n + 1000 * j.retries} "
                    + ",".join(map(str, ids)))
         part = "" if j.passes == 0 and j.upto == len(j.recs) else f" (part {j.passes + 1}: messages {j.pos + 1}-{j.upto} of {len(j.recs)})"
         log(f"#{self.n} COMPACTING: memory from {len(ids)} prompt tokens{part}")
+
+    def _summary_extend(self, j: Job) -> bool:
+        """UP5K-5: a memory that met its length limit goes on where it stopped, up to MAX_EXTENDS times. Cut off, it loses
+        its last sections ("Pending actions", "Tool calls") for good. The engine still holds the prompt and what was
+        written, so nothing is read again."""
+        more = self.mem_tokens // 2
+        if j.extends >= MAX_EXTENDS or not j.tokens or len(j.asked) + len(j.tokens) + more + 512 > self.ctx:
+            return False
+        j.extends += 1
+        j.jid = f"sc{self.n}s" + (str(j.passes) if j.passes else "") + "r" * j.retries + f"c{j.extends}"
+        j.done, j.t_pass = None, time.monotonic()
+        self._send(f"JOB {j.jid} gen {more} temperature=0.6 top_p=0.95 top_k=20 seed={self.n + 1000 * j.retries} "
+                   + ",".join(map(str, j.asked + j.tokens)))
+        log(f"#{self.n} the memory met its limit at {len(j.tokens)} tokens: going on for up to {more} more")
+        return True
 
     def _replacement(self, j: Job) -> list:
         out = [dict(m) for m in j.base[:j.prot]] + [{"role": "user", "content": MEMORY_INTRO + j.memory}]
@@ -816,6 +843,8 @@ class Seamless:
         elif j.state == "COMPACTING" and j.done:
             if not j.done.startswith("JDONE") or j.done.split()[-1] not in ("stop", "length"):
                 return self._fail(j, f"memory job: {j.done}")
+            if j.done.split()[-1] == "length" and self._summary_extend(j):
+                return
             mem = clean_summary(self.svc.tok.decode(j.tokens))
             heads = sum(1 for h in HEADINGS if h in mem)
             if len(mem) < 40 or heads < 3:

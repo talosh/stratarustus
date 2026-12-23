@@ -142,6 +142,13 @@ impl Seamless {
         out
     }
 
+    /// How many messages the newest compaction of this history replaces (0: none): `view`'s choice, without making the view.
+    pub fn replaced_now(&self, h: &History) -> usize {
+        let hs = self.hashes(h);
+        let records = self.records.lock().unwrap();
+        records.iter().filter(|r| r.k >= 1 && r.k <= hs.len() && hs[r.k - 1].as_deref() == Some(r.key.as_str())).map(|r| r.k).max().unwrap_or(0)
+    }
+
     /// `Seamless.view` / `_compacted`: what the model is sent for the history (the newest record its original prefix starts with).
     pub fn view(&self, h: &History) -> Result<View, BaseLost> {
         let gone = || BaseLost("the compaction this request builds on is gone: send the whole history".into());

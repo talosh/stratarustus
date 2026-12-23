@@ -12,6 +12,8 @@ be compared byte for byte. It does no model work:
   JOB <id> gen <max_new> [keys] <ids>      JACK, JT lines of the memory ($MOCK_MEMORY_IDS: a JSON list of token ids, or $MOCK_MEMORIES: a list
                                             of them, one per memory job in turn; $MOCK_MEMORY_BAD: that
                                             many first jobs get the text of $MOCK_MEMORY_BAD_IDS instead), JDONE <id> <n> <held> <ms> stop
+                                            A memory longer than <max_new> ends with "length"; a job whose id ends in c<n>
+                                            goes on with the rest of it
   JSTOP <id>                               the job ends with JDONE ... cancel
   JSTAT                                    JS running=<n>
   JSHARE <x>                               remembered (and recorded)
@@ -20,6 +22,7 @@ The jobs finish at once: the point is the lines, not the timing. $MOCK_JOB_DELAY
 """
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -66,7 +69,7 @@ def main():
     bad_ids = env_ids("MOCK_MEMORY_BAD_IDS", [ord("n"), ord("o")])
     bad_left = [int(os.environ.get("MOCK_MEMORY_BAD", "0"))]
     memories = env_ids("MOCK_MEMORIES", None)       # a list of token-id lists, one per memory job in turn (the last repeats)
-    n_mem = [0]
+    n_mem, rest = [0], [[]]
     delay = float(os.environ.get("MOCK_JOB_DELAY", "0"))
     say("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=mock.strata layers=40 vocab=248320 chunk=256 session_reuse=1 "
         "tier=A vram_ranks=256 host_ranks=0 spec=off images=0 loop=0 vram_experts=10240 host_experts=0 embed_host=0")
@@ -133,19 +136,22 @@ def main():
                 finish = "cancel" if cancelled.is_set() else "stop"
                 say(f"JDONE {jid} 0 {total} {(time.monotonic() - t0) * 1000:.0f} {finish}")
             elif kind == "gen":
-                if bad_left[0] > 0:
+                if re.search(r"c\d+$", jid[2:]):
+                    text = rest[0]
+                elif bad_left[0] > 0:
                     bad_left[0] -= 1
                     text = bad_ids
                 else:
                     text = memories[min(n_mem[0], len(memories) - 1)] if memories else memory
                     n_mem[0] += 1
-                made = 0
-                for tok in text:
+                made, limit = 0, int(parts[3])
+                rest[0] = text[limit:]
+                for tok in text[:limit]:
                     if cancelled.is_set():
                         break
                     say(f"JT {jid} {tok}")
                     made += 1
-                finish = "cancel" if cancelled.is_set() else "stop"
+                finish = "cancel" if cancelled.is_set() else "length" if rest[0] else "stop"
                 say(f"JDONE {jid} {made} {len(ids)} {(time.monotonic() - t0) * 1000:.0f} {finish}")
             else:
                 say(f"JERR {jid} unknown job kind {kind}")
