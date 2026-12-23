@@ -2,11 +2,25 @@
 
 How to pick up this work cold. Read `AGENTS.md` first.
 
-## Git checkpoint
+## One tree, two machines (since 2026-12-23)
 
-The saved continuation through `0b3a2a4` is integrated into `main` in the workspace. The ignored
-`continuation.bundle` and temporary checkpoint clone preserve that older tip. Use `git log --oneline`
-for current checkpoints and see [STATUS.md](STATUS.md) for their validation.
+- `seamless` (P5000 machine) and `seamless-rtx` (RTX 6000 machine) hold **the same commit**. Work on either, then fast-forward the other. There is no NVLink branch.
+- What differs is chosen when the engine starts, never by branch: `after_pascal()` / `cu::turing` / `kernels/cc.cuh` read the card's compute capability.
+
+| | Pascal (P5000) | Turing (RTX 6000, sm_70+) | Override |
+|---|---|---|---|
+| prompt kernels | DP4A | tensor cores | `WM_TC=0` |
+| exchange between the cards | pinned host memory | peer writes over NVLink, where the link exists | `WM_NVLINK=0` |
+| background jobs | 8-row windows, chunk 128 | 512-row slices with carry and ramp | `WM_BG_WIN_ROWS`, `WM_BG_CHUNK`, `WM_BG_CARRY`, `WM_BG_RAMP` |
+| memory behaviour | tight | roomy; tight on cards up to 20 GiB | `WM_TIGHT` |
+| background KV | paged | auto | `WM_BG_KV` |
+| draft acceptance of sampled replies | exact | engine default 0.3, which is lossy (owner's decision for this line); production's config sets 0 = exact | `WM_SPEC_LENIENT` |
+
+- `WM_CC=61` runs the Pascal path on an RTX card (needs a build with both architectures, the default). It checks tokens, not speed or 16 GB memory.
+- After an engine change: `bench/serve/engine_ab.py` against the last production binary, once plain and once with `WM_CC=61`; both must say IDENTICAL.
+- Server: `crates/strata-api` on both (`docs/RUST_SERVER.md`), switched on by `tools/serve/cutover.sh`. P5000 deployment: `docs/prompts/p5000-unified.md`.
+- Not merged, on purpose: `p40*` (one-card Tesla P40 work), `rtx6000-t1` (unvalidated Q8 at file precision), and starting points replaced since
+  (`production-rust-api`, `preprod-fixes`, `rtx6000`, `rc3-p5k-merge`).
 
 ## 144K staging and the SC144 runs (2026-12-20)
 

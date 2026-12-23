@@ -431,7 +431,7 @@ class Arm:
             config = json.loads((PROD / "config/q6-144k.json").read_text())
             if not PICTURES:
                 config.pop("vision", None)
-            config["exe"] = str(PROD / "bin/strata-wm")
+            config["exe"] = os.environ.get("STRATA_WM_BIN") or str(PROD / "bin/strata-wm")
             config["args"] = [a for a in config["args"]]
             config["log"] = str(w / "engine.log")
             config["port"] = self.port
