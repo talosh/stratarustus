@@ -5,8 +5,11 @@
 use crate::cpu::Cpu;
 use crate::gpu::{Act, Gpu, Weights};
 use crate::model::Model;
+use std::io::Write;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,39 +63,105 @@ pub struct Output {
     pub backend: String,
 }
 
-type Job = (Vec<Vec<u32>>, bool, mpsc::Sender<Result<Output, String>>);
+/// A job: the sequences, whether to normalise, a flag the client's handler sets when it goes away, and where the answer goes.
+type Job = (Vec<Vec<u32>>, bool, Arc<AtomicBool>, mpsc::Sender<Result<Output, String>>);
+
+/// Jobs the queue may hold before a request is refused (STRATA_EMBED_MAX_QUEUE overrides it): a client that retries while the worker
+/// is busy must not pile up work the worker computes in full.
+const MAX_QUEUE: usize = 32;
+/// The worker looks at a job's cancel flag between chunks of this many sequences.
+const CHUNK_SEQS: usize = 32;
 
 pub struct Service {
     tx: Mutex<mpsc::Sender<Job>>,
     pub status: Arc<Mutex<Status>>,
     pub model: Arc<Model>,
+    queued: Arc<AtomicUsize>,
+    alive: Arc<AtomicBool>,
+    max_queue: usize,
+}
+
+/// A write to stderr that cannot panic: under a journald stream that fails, `eprintln!` panics, and a panic on the worker thread would
+/// take the whole embedder down with every later request answered "worker gone".
+fn log(msg: &str) {
+    let _ = writeln!(std::io::stderr(), "{msg}");
+}
+
+/// The status lock survives a panic that held it (the data is plain counters and text).
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Service {
     pub fn start(model: Arc<Model>, opt: Options) -> Service {
+        let max_queue = std::env::var("STRATA_EMBED_MAX_QUEUE").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_QUEUE);
+        Service::start_with_queue(model, opt, max_queue)
+    }
+
+    pub fn start_with_queue(model: Arc<Model>, opt: Options, max_queue: usize) -> Service {
         let (tx, rx) = mpsc::channel::<Job>();
         let status = Arc::new(Mutex::new(Status { device: "none".into(), ..Default::default() }));
         let (m, st) = (model.clone(), status.clone());
+        let queued = Arc::new(AtomicUsize::new(0));
+        let alive = Arc::new(AtomicBool::new(true));
+        let (q, al) = (queued.clone(), alive.clone());
         std::thread::Builder::new()
             .name("embed-worker".into())
-            .spawn(move || worker(m, opt, rx, st))
+            .spawn(move || {
+                // a panic inside a job is caught there; one that gets out of the loop means the worker cannot be trusted: end the
+                // process, so that /health does not say "ok" over a dead worker and the unit's Restart= brings the service back
+                let r = std::panic::catch_unwind(AssertUnwindSafe(|| worker(m, opt, rx, st, q)));
+                al.store(false, Ordering::Release);
+                if r.is_err() {
+                    log("[embed] the worker thread panicked; exiting so that the service is restarted");
+                    std::process::exit(70);
+                }
+            })
             .expect("spawn worker");
-        Service { tx: Mutex::new(tx), status, model }
+        Service { tx: Mutex::new(tx), status, model, queued, alive, max_queue }
     }
 
-    /// Embed pre-tokenised sequences (blocking; call from a blocking context).
-    pub fn embed(&self, seqs: Vec<Vec<u32>>, normalize: bool) -> Result<Output, String> {
+    pub fn worker_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// jobs waiting for the worker
+    pub fn queued(&self) -> usize {
+        self.queued.load(Ordering::Acquire)
+    }
+
+    /// Embed pre-tokenised sequences (blocking; call from a blocking context). `cancel` is set when the client is gone.
+    pub fn embed(&self, seqs: Vec<Vec<u32>>, normalize: bool, cancel: Arc<AtomicBool>) -> Result<Output, String> {
+        if !self.worker_alive() {
+            return Err("worker gone".to_string());
+        }
+        if self.queued.fetch_add(1, Ordering::AcqRel) >= self.max_queue {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            return Err(format!("the embedding queue is full ({} requests waiting); retry shortly", self.max_queue));
+        }
         let (rtx, rrx) = mpsc::channel();
-        self.tx.lock().unwrap().send((seqs, normalize, rtx)).map_err(|_| "worker gone".to_string())?;
+        if lock(&self.tx).send((seqs, normalize, cancel, rtx)).is_err() {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+            return Err("worker gone".to_string());
+        }
         rrx.recv().map_err(|_| "worker gone".to_string())?
     }
 }
 
-fn worker(m: Arc<Model>, opt: Options, rx: mpsc::Receiver<Job>, st: Arc<Mutex<Status>>) {
+/// What the status says when no GPU context exists.
+fn gpu_dropped(s: &mut Status, device: &str) {
+    s.loaded = false;
+    s.arena_bytes = 0;
+    s.weight_bytes = 0;
+    s.device = device.into();
+    s.releases += 1;
+}
+
+fn worker(m: Arc<Model>, opt: Options, rx: mpsc::Receiver<Job>, st: Arc<Mutex<Status>>, queued: Arc<AtomicUsize>) {
     let cpu = Cpu { threads: opt.cpu_threads };
     let mut gpu: Option<Gpu> = None;
     let mut last_use = Instant::now();
-    // after a failed load, requests go to the CPU for RETRY without re-creating a context each time
+    // after a failed load or a device fault, requests go to the CPU for RETRY without re-creating a context each time
     const RETRY: Duration = Duration::from_secs(30);
     let mut retry_at: Option<Instant> = None;
     let load = |gpu: &mut Option<Gpu>, st: &Arc<Mutex<Status>>, retry_at: &mut Option<Instant>| -> Result<(), String> {
@@ -109,27 +178,28 @@ fn worker(m: Arc<Model>, opt: Options, rx: mpsc::Receiver<Job>, st: Arc<Mutex<St
         *retry_at = if r.is_err() { Some(Instant::now() + RETRY) } else { None };
         let t0 = Instant::now();
         let g = r?;
-        let mut s = st.lock().unwrap();
+        let mut s = lock(st);
         s.loaded = true;
         s.device = format!("cuda:{} (act {}, weights {})", opt.gpu_label, opt.act.name(), opt.weights.name());
         s.arena_bytes = g.arena_bytes;
         s.weight_bytes = g.weight_bytes;
         s.loads += 1;
-        eprintln!(
+        s.last_error = None; // an earlier failure is over once the card has loaded
+        log(&format!(
             "[embed] loaded on cuda:{} in {:.0} ms: arena {:.1} MiB (weights {:.1} MiB), act {}",
             opt.gpu_label,
             t0.elapsed().as_secs_f64() * 1e3,
             g.arena_bytes as f64 / 1048576.0,
             g.weight_bytes as f64 / 1048576.0,
             opt.act.name()
-        );
+        ));
         *gpu = Some(g);
         Ok(())
     };
     if opt.residency == Residency::Resident {
         if let Err(e) = load(&mut gpu, &st, &mut retry_at) {
-            eprintln!("[embed] initial load failed: {e}");
-            st.lock().unwrap().last_error = Some(e);
+            log(&format!("[embed] initial load failed: {e}"));
+            lock(&st).last_error = Some(e);
         }
     }
     loop {
@@ -143,43 +213,82 @@ fn worker(m: Arc<Model>, opt: Options, rx: mpsc::Receiver<Job>, st: Arc<Mutex<St
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if gpu.is_some() && opt.residency == Residency::OnDemand && !opt.idle_release.is_zero() && last_use.elapsed() >= opt.idle_release {
                     gpu = None; // Drop resets the device: the process returns all VRAM
-                    let mut s = st.lock().unwrap();
-                    s.loaded = false;
-                    s.releases += 1;
-                    s.arena_bytes = 0;
-                    eprintln!("[embed] idle {:?}: released cuda:{}", opt.idle_release, opt.gpu_label);
+                    gpu_dropped(&mut lock(&st), "none");
+                    log(&format!("[embed] idle {:?}: released cuda:{}", opt.idle_release, opt.gpu_label));
                 }
                 continue;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
-        let (seqs, normalize, reply) = job;
-        st.lock().unwrap().requests += 1;
-        if let Err(e) = load(&mut gpu, &st, &mut retry_at) {
-            if retry_at.is_none() || !e.starts_with("GPU load failed recently") {
-                st.lock().unwrap().last_error = Some(e.clone());
-            }
-            if !opt.cpu_fallback {
-                let _ = reply.send(Err(format!("GPU unavailable: {e}")));
-                continue;
-            }
-            eprintln!("[embed] GPU unavailable, CPU fallback: {e}");
+        queued.fetch_sub(1, Ordering::AcqRel);
+        let (seqs, normalize, cancel, reply) = job;
+        if cancel.load(Ordering::Acquire) {
+            continue; // the client is gone: nothing to compute
         }
-        let res = match gpu.as_mut() {
-            Some(g) => run_gpu(g, &m, &seqs, normalize, opt.max_batch_tokens, opt.max_batch_seqs).map(|v| Output {
-                vectors: v,
-                backend: format!("cuda:{}", opt.gpu_label),
-            }),
-            None => Ok(Output { vectors: cpu.embed(&m, &seqs, normalize), backend: "cpu".into() }),
-        };
-        if let Err(e) = &res {
-            // a device fault leaves the context unusable: drop it, the next request reloads
-            st.lock().unwrap().last_error = Some(e.clone());
-            gpu = None;
-            st.lock().unwrap().loaded = false;
-        }
+        lock(&st).requests += 1;
+        // a panic in one job answers that job with an error and drops the device context; the worker goes on
+        let done = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Err(e) = load(&mut gpu, &st, &mut retry_at) {
+                if retry_at.is_none() || !e.starts_with("GPU load failed recently") {
+                    lock(&st).last_error = Some(e.clone());
+                }
+                if !opt.cpu_fallback {
+                    return Some(Err(format!("GPU unavailable: {e}")));
+                }
+                log(&format!("[embed] GPU unavailable, CPU fallback: {e}"));
+            }
+            // chunks of sequences, so that a job whose client has gone stops between them
+            let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(seqs.len());
+            let mut on_cpu = false;
+            let chunk = if gpu.is_some() { opt.max_batch_seqs.max(CHUNK_SEQS) } else { CHUNK_SEQS };
+            for part in seqs.chunks(chunk) {
+                if cancel.load(Ordering::Acquire) {
+                    return None;
+                }
+                let on_gpu = match gpu.as_mut() {
+                    Some(g) => match run_gpu(g, &m, part, normalize, opt.max_batch_tokens, opt.max_batch_seqs) {
+                        Ok(v) => {
+                            vectors.extend(v);
+                            true
+                        }
+                        Err(e) => {
+                            // a device fault leaves the context unusable: drop it, say so, and do not try the card again for RETRY
+                            lock(&st).last_error = Some(e.clone());
+                            gpu = None;
+                            gpu_dropped(&mut lock(&st), "none");
+                            retry_at = Some(Instant::now() + RETRY);
+                            if !opt.cpu_fallback {
+                                return Some(Err(e));
+                            }
+                            log(&format!("[embed] GPU error, CPU fallback for this and the next requests: {e}"));
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                if !on_gpu {
+                    on_cpu = true;
+                    lock(&st).device = "cpu".into();
+                    vectors.extend(cpu.embed(&m, part, normalize));
+                }
+            }
+            let backend = if on_cpu { "cpu".to_string() } else { format!("cuda:{}", opt.gpu_label) };
+            Some(Ok(Output { vectors, backend }))
+        }));
         last_use = Instant::now();
-        let _ = reply.send(res);
+        match done {
+            Ok(Some(res)) => {
+                let _ = reply.send(res);
+            }
+            Ok(None) => {} // cancelled between chunks
+            Err(_) => {
+                log("[embed] a job panicked; the device context is dropped and the worker goes on");
+                gpu = None;
+                gpu_dropped(&mut lock(&st), "none");
+                lock(&st).last_error = Some("an embedding job panicked".into());
+                let _ = reply.send(Err("the embedding worker hit an internal error; retry".into()));
+            }
+        }
     }
 }
 
@@ -208,4 +317,111 @@ fn run_gpu(g: &mut Gpu, m: &Model, seqs: &[Vec<u32>], normalize: bool, max_t: us
         i = j;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Pooling;
+
+    const MODEL: &str = "/home/agent/ext/embed-models/bge-small-en-v1.5-q8_0.gguf";
+
+    fn service(max_queue: usize) -> Option<Service> {
+        if !std::path::Path::new(MODEL).exists() {
+            eprintln!("skipped: {MODEL} is not here");
+            return None;
+        }
+        let model = Arc::new(Model::load(std::path::Path::new(MODEL), Some(Pooling::Cls)).ok()?);
+        let opt = Options {
+            backend: Backend::Cpu,
+            gpu: 0,
+            gpu_label: "0".into(),
+            act: Act::X2,
+            weights: Weights::Q8,
+            residency: Residency::OnDemand,
+            idle_release: Duration::from_secs(60),
+            max_batch_tokens: 512,
+            max_batch_seqs: 8,
+            min_free_bytes: 0,
+            cpu_fallback: true,
+            cpu_threads: 2,
+        };
+        Some(Service::start_with_queue(model, opt, max_queue))
+    }
+
+    fn not_cancelled() -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(false))
+    }
+
+    /// a long job: many sequences, so the worker stays busy for a while on the CPU
+    fn long_job(svc: &Service) -> Vec<Vec<u32>> {
+        sized_job(svc, 16, 64)
+    }
+
+    fn sized_job(svc: &Service, seqs: usize, len: usize) -> Vec<Vec<u32>> {
+        let (cls, sep) = (svc.model.tok.cls, svc.model.tok.sep);
+        (0..seqs).map(|i| std::iter::once(cls).chain((0..len).map(|j| 1000 + ((i * 7 + j) % 500) as u32)).chain(std::iter::once(sep)).collect()).collect()
+    }
+
+    #[test]
+    fn a_cancelled_job_is_not_computed() {
+        let Some(svc) = service(8) else { return };
+        let seqs = long_job(&svc);
+        let t = Instant::now();
+        let gone = Arc::new(AtomicBool::new(true));
+        assert!(svc.embed(seqs, true, gone).is_err(), "no answer is made for a client that has gone");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}: the job was skipped, not computed", t.elapsed());
+        // the worker is fine afterwards
+        let one = vec![vec![svc.model.tok.cls, 2000, svc.model.tok.sep]];
+        assert!(svc.embed(one, true, not_cancelled()).is_ok());
+    }
+
+    #[test]
+    fn the_queue_is_bounded() {
+        let Some(svc) = service(2) else { return };
+        let svc = Arc::new(svc);
+        let mut running = Vec::new();
+        for _ in 0..3 {
+            let (s, seqs) = (svc.clone(), long_job(&svc));
+            running.push(std::thread::spawn(move || s.embed(seqs, true, not_cancelled())));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // one is being computed, two wait: the fourth is refused at once
+        let one = vec![vec![svc.model.tok.cls, 2000, svc.model.tok.sep]];
+        let refused = svc.embed(one, true, not_cancelled());
+        assert!(refused.as_ref().err().is_some_and(|e| e.contains("queue is full")), "{:?}", refused.as_ref().err());
+        for r in running {
+            assert!(r.join().unwrap().is_ok());
+        }
+        assert_eq!(svc.queued(), 0);
+    }
+
+    #[test]
+    fn a_job_that_stops_midway_leaves_the_worker_alive() {
+        let Some(svc) = service(8) else { return };
+        let svc = Arc::new(svc);
+        let cancel = not_cancelled();
+        let (s, seqs, c) = (svc.clone(), sized_job(&svc, 96, 120), cancel.clone());
+        let h = std::thread::spawn(move || s.embed(seqs, true, c));
+        std::thread::sleep(Duration::from_millis(200));
+        cancel.store(true, Ordering::Release); // the client leaves while the worker is between chunks
+        assert!(h.join().unwrap().is_err());
+        assert!(svc.worker_alive());
+        let one = vec![vec![svc.model.tok.cls, 2000, svc.model.tok.sep]];
+        assert!(svc.embed(one, true, not_cancelled()).is_ok());
+    }
+
+    #[test]
+    fn ids_with_and_without_specials_give_the_same_vector() {
+        let Some(svc) = service(8) else { return };
+        let (cls, sep) = (svc.model.tok.cls, svc.model.tok.sep);
+        let (ids, _) = svc.model.tok.encode("the quick brown fox", 512);
+        assert_eq!((ids.first(), ids.last()), (Some(&cls), Some(&sep)));
+        let text = svc.embed(vec![ids.clone()], true, not_cancelled()).unwrap().vectors;
+        let doubled: Vec<u32> = std::iter::once(cls).chain(ids.iter().copied()).chain(std::iter::once(sep)).collect();
+        let wrong = svc.embed(vec![doubled], true, not_cancelled()).unwrap().vectors;
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        assert!(dot(&text[0], &text[0]) > 0.999);
+        assert!(dot(&text[0], &wrong[0]) < 0.9999, "[CLS][CLS] .. [SEP][SEP] is a different input: the guard in server.rs matters");
+    }
 }

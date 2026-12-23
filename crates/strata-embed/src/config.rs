@@ -183,6 +183,10 @@ impl Config {
             cpu_fallback: d.cpu_fallback,
             cpu_threads: d.cpu_threads.max(1),
         };
+        // the combination the device rejects on every load: refuse it at start, not as a silent CPU fallback
+        if o.backend == Backend::Cuda && o.weights == Weights::Q4 && o.act == Act::F32 {
+            return Err("device: weights = \"q4\" needs act = \"x2\" or \"int8\" (4-bit weights are not available with f32 activations)".into());
+        }
         Ok(o)
     }
 }

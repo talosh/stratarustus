@@ -51,13 +51,39 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     // Hide every other card from the CUDA runtime before it initialises, so the service never touches
-    // them (cudart otherwise maps a little memory on each visible device). An explicit
-    // CUDA_VISIBLE_DEVICES is respected, with `gpu` an index into it.
-    if cfg.device.backend == "cuda" && std::env::var_os("CUDA_VISIBLE_DEVICES").is_none() {
-        std::env::set_var("CUDA_VISIBLE_DEVICES", cfg.device.gpu.to_string());
-        eprintln!("[embed] CUDA_VISIBLE_DEVICES={}", cfg.device.gpu);
-        cfg.gpu_label = Some(cfg.device.gpu.to_string());
-        cfg.device.gpu = 0;
+    // them (cudart otherwise maps a little memory on each visible device). `device.gpu` is the physical card.
+    // An explicit CUDA_VISIBLE_DEVICES (the unit's override) is respected: the card is looked up in its list, and a list of
+    // one card is the card the operator pinned, whatever `gpu` says.
+    if cfg.device.backend == "cuda" {
+        match std::env::var("CUDA_VISIBLE_DEVICES") {
+            Err(_) => {
+                std::env::set_var("CUDA_VISIBLE_DEVICES", cfg.device.gpu.to_string());
+                eprintln!("[embed] CUDA_VISIBLE_DEVICES={}", cfg.device.gpu);
+                cfg.gpu_label = Some(cfg.device.gpu.to_string());
+                cfg.device.gpu = 0;
+            }
+            Ok(list) => {
+                let ids: Vec<&str> = list.split(',').map(str::trim).filter(|x| !x.is_empty()).collect();
+                let wanted = cfg.device.gpu.to_string();
+                let (index, label) = match ids.iter().position(|x| *x == wanted) {
+                    Some(i) => (i as i32, wanted.clone()),
+                    None if ids.len() == 1 => (0, ids[0].to_string()),
+                    None if !ids.is_empty() && (cfg.device.gpu as usize) < ids.len() && ids.iter().any(|x| x.parse::<u32>().is_err()) => {
+                        (cfg.device.gpu, ids[cfg.device.gpu as usize].to_string()) // UUID entries: `gpu` is an index into the list
+                    }
+                    None => {
+                        return Err(format!(
+                            "device.gpu = {} is not in CUDA_VISIBLE_DEVICES={list:?}: name a card from that list, or unset the variable",
+                            cfg.device.gpu
+                        )
+                        .into())
+                    }
+                };
+                eprintln!("[embed] CUDA_VISIBLE_DEVICES={list}: using visible device {index} (card {label})");
+                cfg.gpu_label = Some(label);
+                cfg.device.gpu = index;
+            }
+        }
     }
     let t0 = Instant::now();
     let model = Model::load(std::path::Path::new(&cfg.model.path), cfg.pooling()?)?;
@@ -261,7 +287,11 @@ fn bench(m: &Model, cfg: &Config, reps: usize, out: Option<String>) -> Result<()
                 "{{\"rep\":{rep},\"act\":\"{}\",\"weights\":\"{}\",\"gpu\":{},\"max_batch_tokens\":{max_t},\"load_ms\":{load_ms:.1},\"vram_process_mib\":{},\"arena_mib\":{:.2},\"weights_mib\":{:.2},\"query_tokens\":{},\"query_ms_median\":{:.3},\"query_ms_min\":{:.3},\"batch_tokens\":{chunk_tok},\"batch_ms_median\":{:.2},\"batch_tok_per_s\":{:.0}}}",
                 act.name(),
                 wf.name(),
-                cfg.device.gpu,
+                {
+                    // the physical card (numeric as before; quoted when it is a UUID)
+                    let label = cfg.gpu_label.clone().unwrap_or_else(|| cfg.device.gpu.to_string());
+                    if label.parse::<u32>().is_ok() { label } else { format!("\"{label}\"") }
+                },
                 vram.map(|v| v.to_string()).unwrap_or("null".into()),
                 arena as f64 / 1048576.0,
                 weights as f64 / 1048576.0,
