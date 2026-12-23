@@ -96,7 +96,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     g.PICTURES = True
     results = {}
-    was_up = g.http("GET", "http://127.0.0.1:8080/health", timeout=5)[0] == 200
+    was_up = g.is_up("http://127.0.0.1:8080/health")
     arm = None
     try:
         if was_up:

@@ -116,7 +116,7 @@ def main():
     workload(None, 0, "") if False else None
     global DOCUMENT
     DOCUMENT = g.long_text(max(SIZES.values()))
-    was_up = g.http("GET", "http://127.0.0.1:8080/health", timeout=5)[0] == 200
+    was_up = g.is_up("http://127.0.0.1:8080/health")
     results = []
     try:
         if was_up:

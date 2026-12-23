@@ -35,7 +35,7 @@ os.environ.update({"STRATA_SEAMLESS": "opt-in", "STRATA_SEAMLESS_START": a.start
                    "STRATA_SEAMLESS_MIN_GAP_S": a.min_gap})
 status = g.sh(["sudo", "-n", "llama-ctl", "status"]).stdout
 g.log("llama-ctl: " + (status.splitlines()[0] if status else "no output"))
-was_up = g.http("GET", "http://127.0.0.1:8080/health", timeout=5)[0] == 200
+was_up = g.is_up("http://127.0.0.1:8080/health")      # false when production is down already (a harness ran before with --keep-production-down): not ours to restore
 arm = None
 try:
     if was_up:

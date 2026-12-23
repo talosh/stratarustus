@@ -88,7 +88,9 @@ def chatus(args, out, name):
         g.log(f"{name}: {test}: {'ok' if r.returncode == 0 else 'FAILED'} in {results[test]['seconds']} s")
     try:
         bench = json.loads((out / f"{name}-bench.json").read_text())
-        results["bench"] = {"facts": bench.get("facts_recalled"), "turns": [{k: t.get(k) for k in ("prompt_tokens", "ttft_s", "reply_done_s", "server_reused", "server_prompt_ms", "error")} for t in bench.get("turns", [])]}
+        # chatus 0.5.64 writes the per-turn figures under "rows" ("turns" is their count); older versions wrote the list under "turns"
+        rows = bench.get("rows") if isinstance(bench.get("rows"), list) else bench.get("turns", [])
+        results["bench"] = {"facts": bench.get("facts_recalled"), "turns": [{k: t.get(k) for k in ("prompt_tokens", "ttft_s", "reply_done_s", "server_reused", "server_prompt_ms", "error")} for t in rows]}
     except Exception as error:  # noqa: BLE001
         results["bench"] = {"error": repr(error)}
     return results
@@ -108,7 +110,7 @@ def main():
     args.chatus = Path(args.chatus)
     summary = {}
     counts = {}
-    was_up = g.http("GET", URL + "/health", timeout=5)[0] == 200
+    was_up = g.is_up(URL + "/health")
     server = None
     try:
         for name in args.order.split(","):
@@ -138,7 +140,7 @@ def main():
                 g.log(f"smoke: {summary[label]['smoke']}")
             else:
                 summary[label] = {}
-                if g.http("GET", URL + "/health", timeout=5)[0] != 200:
+                if not g.is_up(URL + "/health"):
                     g.sh(["sudo", "-n", "llama-ctl", "use", "144k", "q6"])
                     g.wait_health(URL, 600)
             summary[label]["chatus"] = chatus(args, out, label)

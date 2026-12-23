@@ -4,6 +4,7 @@ mod prompt;
 mod mini_re;
 mod normalize;
 mod jobs;
+mod jsonsplit;
 mod seamless;
 mod tokenizer;
 mod toolparse;

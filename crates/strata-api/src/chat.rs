@@ -588,7 +588,7 @@ pub fn lap(label: &str, since: &mut std::time::Instant) {
 
 pub fn parse(body: &[u8]) -> Result<Parsed, ApiError> {
     let mut clock = std::time::Instant::now();
-    let mut raw: Value = serde_json::from_slice(body).map_err(|_| bad("invalid request body"))?;
+    let mut raw: Value = crate::jsonsplit::parse(body).map_err(|_| bad("invalid request body"))?;
     lap("json parse", &mut clock);
     if !raw.is_object() {
         return Err(bad("invalid request body"));

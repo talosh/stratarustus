@@ -70,6 +70,14 @@ def http(method, url, body=None, headers=None, timeout=900):
         return error.code, dict(error.headers), error.read()
 
 
+def is_up(url):
+    """Does `url` answer 200? A refused connection is "no" (production is down already, when a harness ran before this one with --keep-production-down)."""
+    try:
+        return http("GET", url, timeout=5)[0] == 200
+    except OSError:
+        return False
+
+
 def wait_health(base, seconds):
     end = time.time() + seconds
     while time.time() < end:
@@ -526,7 +534,7 @@ def main():
         cases = [c for c in cases if c["name"] in wanted]
     status = sh(["sudo", "-n", "llama-ctl", "status"]).stdout
     log("llama-ctl: " + status.splitlines()[0] if status else "llama-ctl: no output")
-    was_up = http("GET", "http://127.0.0.1:8080/health", timeout=5)[0] == 200 if True else False
+    was_up = is_up("http://127.0.0.1:8080/health")
     results = {}
     try:
         if was_up:
