@@ -64,6 +64,16 @@ def run_arm(name, n):
         r = subprocess.run(cmd, capture_output=True, text=True)
         (out / f"{name}-{n}.out").write_text(r.stdout + r.stderr)
         print(f"== {name} {n}\n{r.stdout}{r.stderr[-400:]}", flush=True)
+        if name == "python":
+            pids = [(d / "server.pid").read_text().strip()] if (d / "server.pid").exists() else []
+            if pids:
+                rss = next((int(l.split()[1]) // 1024 for l in open(f"/proc/{pids[0]}/status") if l.startswith("VmRSS:")), None)
+                peak = next((int(l.split()[1]) // 1024 for l in open(f"/proc/{pids[0]}/status") if l.startswith("VmHWM:")), None)
+                print(f"   Python server memory after the run: RSS {rss} MB, peak {peak} MB", flush=True)
+        if name == "rust":
+            rss = next((int(l.split()[1]) // 1024 for l in open(f"/proc/{proc.pid}/status") if l.startswith("VmRSS:")), None)
+            peak = next((int(l.split()[1]) // 1024 for l in open(f"/proc/{proc.pid}/status") if l.startswith("VmHWM:")), None)
+            print(f"   Rust server memory after the run: RSS {rss} MB, peak {peak} MB", flush=True)
     finally:
         stop()
         time.sleep(3)

@@ -20,6 +20,7 @@ ap.add_argument("--tokens", type=int, default=100000)
 ap.add_argument("--port", type=int, default=8196)
 ap.add_argument("--arena-max", type=int, default=0, help="MALLOC_ARENA_MAX for the server (0: not set)")
 ap.add_argument("--seamless", default="opt-in", help="STRATA_SEAMLESS for the server (opt-in or off)")
+ap.add_argument("--jobs", action="store_true", help="the job-capable mock engine with a valid 12K-character memory: real compactions (server-side) run, and the client sends the whole history every turn, as chatus does")
 ap.add_argument("--timing", action="store_true", help="STRATA_API_TIMING=1: per-stage lines in the server log")
 ap.add_argument("--binary", default=str(HERE.parent.parent / "crates/strata-api/target/release/strata-api"))
 a = ap.parse_args()
@@ -37,7 +38,19 @@ if a.timing:
     env["STRATA_API_TIMING"] = "1"
 if a.arena_max:
     env["MALLOC_ARENA_MAX"] = str(a.arena_max)
-proc = subprocess.Popen([a.binary, f"127.0.0.1:{a.port}", "qwen4-35b-a3b-mock", "--", "python3", str(PROD / "terminal/tools/q4s_mock_engine.py"), "--serve", "--max-ctx", "147456"],
+engine = [str(PROD / "terminal/tools/q4s_mock_engine.py")]
+if a.jobs:
+    sys.path.insert(0, str(PROD / "terminal")); sys.path.insert(0, str(PROD / "terminal/tools"))
+    from strata_tokenizer import Tokenizer  # noqa: E402
+    tdir = PROD / "pack/tokenizer"
+    vocab = json.load(open(tdir / "vocab.json"))
+    tok = Tokenizer(sorted(vocab, key=vocab.get), open(tdir / "merges.txt").read().splitlines(), json.load(open(tdir / "token_type.json")), pre="qwen4")
+    corpus = [w for w in (HERE.parent.parent / "ARCHITECTURE.md").read_text().split() if w.isalpha()] or ["alpha"]
+    memory = "".join(f"## {h}\n" + " ".join(corpus[(i * 977 + j) % len(corpus)] for j in range(380)) + "\n" for i, h in enumerate(("Objectives", "Facts", "Identifiers", "Decisions", "Pending")))
+    env["MOCK_MEMORIES"] = json.dumps([tok.encode(memory, parse_special=False)])
+    env["STRATA_SEAMLESS_MIN_GAP_S"] = "0"
+    engine = [str(HERE / "mock_jobs_engine.py")]
+proc = subprocess.Popen([a.binary, f"127.0.0.1:{a.port}", "qwen4-35b-a3b-mock", "--", "python3", *engine, "--serve", "--max-ctx", "147456"],
                         env=env, stdout=open(work / "server.log", "wb"), stderr=subprocess.STDOUT, start_new_session=True)
 url = f"http://127.0.0.1:{a.port}"
 
@@ -77,7 +90,7 @@ try:
         post(messages)
         messages.append({"role": "assistant", "content": "ok"})
         chars += per_turn
-        if chars / 4.2 > a.tokens:                       # a compaction: keep the last ~12K tokens
+        if chars / 4.2 > a.tokens and not a.jobs:        # a client-side cut (what a compaction does to the prompt); with --jobs the server compacts and the client keeps sending everything
             keep = 10
             messages = messages[:1] + messages[-keep * 2:]
             chars = per_turn * keep
