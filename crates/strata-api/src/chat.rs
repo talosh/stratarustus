@@ -1,0 +1,1860 @@
+use crate::prompt::{self, Message};
+use crate::seamless::{History, Seamless};
+use crate::tokenizer::Tokenizer;
+use crate::{
+    api_error,     json_response, sse_response, submit_pass, unavailable, Api, ApiError, Event, Generate, HttpResponse, Turn,
+};
+use hyper::StatusCode;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use crate::toolparse::{py_dumps, Call, Ev, Parser};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
+
+const THINK_END: &str = "</think>";
+/// What the model is made to write when its thinking reaches the budget (serve/server_parts/base.py `REASONING_WRAP_UP`).
+const REASONING_WRAP_UP: &str = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n";
+/// A run of one token this long is a degenerate output, not an answer (`repeat_stop_tokens`, #606).
+const REPEAT_STOP_TOKENS: usize = 256;
+/// No progress chunk for the last tokens of a prompt read (`PP_DONE_TAIL`).
+const PP_DONE_TAIL: usize = 64;
+/// The smallest max_tokens that gets the answer-room budget, and the answer's least reserve (ANSWER_ROOM_MIN_CAP, ANSWER_RESERVE_MIN).
+const ANSWER_ROOM_MIN_CAP: usize = 1024;
+const ANSWER_RESERVE_MIN: usize = 512;
+const CALL: &str = "<tool_call>";
+const CALL_END: &str = "</tool_call>";
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Deserialize)]
+pub struct Request {
+    model: Option<String>,
+    #[serde(default)]
+    messages: Vec<Message>,
+    #[serde(default)]
+    tools: Vec<Value>,
+    tool_choice: Option<Value>,
+    reasoning_effort: Option<Value>,
+    reasoning: Option<Value>,
+    chat_template_kwargs: Option<Value>,
+    max_tokens: Option<Value>,
+    max_completion_tokens: Option<Value>,
+    #[serde(default)]
+    stream: bool,
+    stream_options: Option<StreamOptions>,
+    stop: Option<Stops>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<u32>,
+    min_p: Option<f32>,
+    seed: Option<u64>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    repetition_penalty: Option<f32>,
+    penalty_last_n: Option<i64>,
+    logit_bias: Option<BTreeMap<u32, f32>>,
+    #[serde(default)]
+    logprobs: bool,
+    top_logprobs: Option<u8>,
+    /// every other field: ignored, as the Python server does, except the ones in `UNSUPPORTED`
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+    /// a 400 the Python server raises after the token limits (a logit_bias this engine cannot do, a bad stop, a sampling field of the wrong type): kept
+    /// until `generate_for` has checked the limits, so that a request with two faults gets the message Python gives
+    #[serde(skip)]
+    late: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StreamOptions {
+    #[serde(default)]
+    include_usage: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stops {
+    One(String),
+    Many(Vec<String>),
+}
+
+fn bad(message: impl Into<std::borrow::Cow<'static, str>>) -> ApiError {
+    api_error(StatusCode::BAD_REQUEST, message)
+}
+
+fn tool_function(tool: &Value) -> &Value {
+    tool.get("function").unwrap_or(tool)
+}
+
+/// `tool_choice` -> the text that opens the call the reply must make, or None (the model decides). The same rules as the Python server's
+/// `frontend.forced_call` (qwen4 pack), which never refuses a request for its choice: a shape it does not know, a name that is not one
+/// of the tools, or "required" with no tools act as "auto". `none` is handled by the caller (no tools offered).
+fn choose_tool(choice: Option<&Value>, tools: &[Value]) -> Option<String> {
+    // a set, as in Python: two tools of one name are one name
+    let names: Vec<&str> = tools.iter().filter_map(|tool| tool_function(tool)["name"].as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let (kind, name): (&str, Option<&str>) = match choice {
+        None => ("auto", None),
+        Some(Value::String(word)) => match word.as_str() {
+            "auto" | "none" | "required" => (word.as_str(), None),
+            _ => ("unknown", None),
+        },
+        Some(Value::Object(object)) => match object.get("type").and_then(Value::as_str) {
+            Some(kind @ ("auto" | "none")) => (kind, None),
+            Some("any" | "required") => ("required", None),
+            Some("function" | "tool") => {
+                let name = object
+                    .get("function")
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| object.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()));
+                match name {
+                    Some(name) => ("named", Some(name)),
+                    None => ("unknown", None),
+                }
+            }
+            _ => ("unknown", None),
+        },
+        Some(_) => ("unknown", None),
+    };
+    let (kind, name) = if kind == "required" && names.len() == 1 { ("named", Some(names[0])) } else { (kind, name) };
+    match kind {
+        "required" if !names.is_empty() => Some(format!("{CALL}\n")),
+        "named" if name.is_some_and(|name| names.contains(&name)) => Some(format!("{CALL}\n<function={}>\n", name.unwrap())),
+        _ => None,
+    }
+}
+
+/// Python `repr` of a JSON value, for the error text of a bad budget.
+fn py_repr(value: &Value) -> String {
+    match value {
+        Value::Null => "None".into(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.into(),
+        Value::Number(n) => n.to_string(),
+        Value::String(text) => {
+            let quote = if text.contains('\'') && !text.contains('"') { '"' } else { '\'' };
+            let mut out = String::from(quote);
+            for c in text.chars() {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if c == quote => {
+                        out.push('\\');
+                        out.push(c)
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push(quote);
+            out
+        }
+        Value::Array(items) => format!("[{}]", items.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
+        Value::Object(map) => format!("{{{}}}", map.iter().map(|(k, v)| format!("{}: {}", py_repr(&Value::String(k.clone())), py_repr(v))).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// The request's own thinking budget (Python `reasoning_budget`): `reasoning_budget_tokens`, else the first of the other names that is set;
+/// a whole number, 0 or less meaning none. A 400 for anything else.
+fn explicit_budget(extra: &Map<String, Value>) -> Result<Option<usize>, ApiError> {
+    let mut value = extra.get("reasoning_budget_tokens").filter(|v| !v.is_null());
+    for alias in ["thinking_token_budget", "thinking_budget", "thinking_budget_tokens"] {
+        if value.is_none() {
+            value = extra.get(alias).filter(|v| !v.is_null());
+        }
+    }
+    let Some(value) = value else { return Ok(None) };
+    let whole = match value {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 9e18).map(|f| f as i64)),
+        _ => None,
+    };
+    let Some(whole) = whole else {
+        return Err(bad(format!("reasoning_budget_tokens={}: expected a whole number of tokens (0: no budget)", py_repr(value))));
+    };
+    Ok((whole > 0).then_some(whole as usize))
+}
+
+/// Python truthiness of a JSON value (`bool(req.get(..))`)
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+    }
+}
+
+/// `answer_room` (the run config's switch, default on): STRATA_API_ANSWER_ROOM=0 turns the answer-room budget off.
+fn answer_room() -> bool {
+    !matches!(std::env::var("STRATA_API_ANSWER_ROOM").as_deref(), Ok("0" | "off" | "false"))
+}
+
+/// The most thinking tokens a reply may write before it is closed (Python `_run`): the request's budget, or, when it has none and max_tokens is
+/// large enough, whatever leaves the answer a quarter of max_tokens; never so large that the answer has no room (#984).
+fn thinking_budget(explicit: Option<usize>, max_new: usize, answer_room: bool) -> Option<usize> {
+    let reserve = |m: usize| (ANSWER_RESERVE_MIN.max(m / 4)).min(m / 2);
+    let mut budget = explicit;
+    if budget.is_none() && answer_room && max_new >= ANSWER_ROOM_MIN_CAP {
+        budget = Some(max_new - reserve(max_new));
+    }
+    budget.map(|b| if max_new > 0 && b > max_new - reserve(max_new) { (max_new - reserve(max_new)).max(1) } else { b })
+}
+
+/// What a request becomes before the engine is touched: the prompt token ids and the settings that shaped them.
+/// `complete` and the `--prepare` oracle mode both call this, so the oracle checks the code that serves.
+pub struct Prepared {
+    pub ids: Vec<u32>,
+    pub effort: &'static str,
+    pub forced: Option<String>,
+    pub tools: Arc<Vec<Value>>,
+    /// the request's pictures: their combined embeddings file and keys (the `GENI` line); the file goes when the reply ends
+    pub pictures: Option<Arc<crate::vision::Embeddings>>,
+}
+
+/// The engine's turn, for the picture reader: the reader and the engine must not run on the GPU at the same time (a picture encoded during a running
+/// request left that request stuck reading its prompt), so a picture takes its turn in the same queue as the requests. Python `_turn`.
+async fn take_turn(api: &Api) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    let wait = std::time::Duration::from_secs(std::env::var("STRATA_API_QUEUE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(3600));
+    match tokio::time::timeout(wait, api.slot.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(api_error(StatusCode::SERVICE_UNAVAILABLE, "the inference queue wait deadline expired; retry later")),
+    }
+}
+
+/// The pictures of `sources` read by the reader (downloads first, outside the turn: a slow server held every other request for as long as it took).
+async fn read_pictures(api: &Api, sources: &[String]) -> Result<Vec<crate::vision::Encoded>, ApiError> {
+    let Some(vision) = api.vision.clone() else {
+        return Err(bad("this server was started without the vision encoder (run setup again and choose 'vision'), so it cannot read images"));
+    };
+    let mut datas = Vec::with_capacity(sources.len());
+    for source in sources {
+        datas.push(crate::vision::load(source).await.map_err(bad)?);
+    }
+    let _turn = take_turn(api).await?;
+    vision.encode_all(datas).await.map_err(bad)
+}
+
+/// A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no image encoder, or the reader refuses
+/// that picture - becomes a short note in its place instead of a 400: clients resend the whole history every turn, so one unreadable tool picture
+/// would fail every later request of the conversation. A picture the user sends keeps the 400. (Python `_unreadable_tool_pictures`.)
+async fn leave_out_unreadable_tool_pictures(api: Option<&Api>, messages: &mut [Value]) {
+    for message in messages.iter_mut() {
+        if message["role"] != "tool" {
+            continue;
+        }
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else { continue };
+        for part in parts.iter_mut() {
+            if part["type"] != "image" {
+                continue;
+            }
+            let source = part["source"].as_str().unwrap_or_default().to_string();
+            let why = match api {
+                Some(api) if api.vision.is_some() => read_pictures(api, std::slice::from_ref(&source)).await.err().map(|e| e.1.to_string()),
+                _ => Some("this server has no image encoder".to_string()),
+            };
+            if let Some(why) = why {
+                eprintln!("[strata] a picture a tool returned was left out of the prompt: {why}");
+                *part = json!({"type": "text", "text": format!("[image omitted: {why}]")});
+            }
+        }
+    }
+}
+
+pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[Value], api: Option<&Api>) -> Result<Prepared, ApiError> {
+    let mut clock = std::time::Instant::now();
+    let mut view = view.to_vec();
+    lap("  prepare: copy of the view", &mut clock);
+    if view.iter().any(|m| m["role"] == "tool" && m["content"].as_array().is_some_and(|p| p.iter().any(|x| x["type"] == "image"))) {
+        leave_out_unreadable_tool_pictures(api, &mut view).await;
+    }
+    request.messages = serde_json::from_value(Value::Array(view)).map_err(|_| bad("unsupported message (role, content or tool call)"))?;
+    lap("  prepare: typed messages", &mut clock);
+    if request
+        .tool_choice
+        .as_ref()
+        .is_some_and(|choice| *choice == "none")
+    {
+        request.tools.clear();
+    }
+    for tool in &request.tools {
+        if !tool_function(tool)["name"].as_str().is_some_and(|name| !name.is_empty()) {
+            return Err(bad("expected a named function tool"));
+        }
+    }
+    let forced = choose_tool(request.tool_choice.as_ref(), &request.tools);
+    let effort = prompt::template_effort(request.reasoning_effort.as_ref(), request.reasoning.as_ref(), request.chat_template_kwargs.as_ref(), &py_repr).map_err(bad)?;
+    let thinking = effort != "off";
+    let encode_with = tokenizer.clone();
+    let tools = Arc::new(std::mem::take(&mut request.tools));
+    let prompt_tools = tools.clone();
+    // With thinking on, the call's opening is written after the thinking ends (the generation side), not into the prompt.
+    let opening = forced.clone().filter(|_| !thinking);
+    // The Python server does not pass `preserve_thinking` on to the template (frontend.openai_to_messages keeps only
+    // enable_thinking and the effort words), so the reasoning of earlier turns is always kept. Same here, until the owner says otherwise.
+    let preserve = true;
+    let messages = std::mem::take(&mut request.messages);
+    let (mut ids, images) = tokio::task::spawn_blocking(move || {
+        let mut clock = std::time::Instant::now();
+        let mut prompt = prompt::render(
+            &encode_with,
+            &messages,
+            &prompt_tools,
+            effort,
+            preserve,
+        )?;
+        lap("  prepare: render to text", &mut clock);
+        if let Some(opening) = opening {
+            prompt.text.push_str(&opening);
+        }
+        let ids = encode_with.encode_prompt(&prompt.text, &prompt.plain, true);
+        lap("  prepare: encode", &mut clock);
+        Ok::<(Vec<u32>, Vec<String>), &'static str>((ids, prompt.images))
+    })
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "prompt encoding failed"))?
+    .map_err(bad)?;
+    let mut pictures = None;
+    if !images.is_empty() {
+        let Some(api) = api else { return Err(bad("pictures need the running server")) };
+        let encoded = read_pictures(api, &images).await?;
+        // one <|image_pad|> per picture -> one per image token
+        let pad = tokenizer.token_id("<|image_pad|>").ok_or_else(|| bad("the tokenizer has no <|image_pad|>"))?;
+        let mut out = Vec::with_capacity(ids.len() + encoded.iter().map(|e| e.tokens).sum::<usize>());
+        let mut k = 0;
+        for id in ids.drain(..) {
+            if id == pad {
+                let Some(e) = encoded.get(k) else { return Err(bad("the prompt and its images do not match")) };
+                out.extend(std::iter::repeat_n(pad, e.tokens));
+                k += 1;
+            } else {
+                out.push(id);
+            }
+        }
+        if k != encoded.len() {
+            return Err(bad("the prompt and its images do not match"));
+        }
+        ids = out;
+        pictures = Some(Arc::new(api.vision.as_ref().expect("vision").combine(&encoded).map_err(bad)?));
+    }
+    Ok(Prepared {
+        ids,
+        effort,
+        forced,
+        tools,
+        pictures,
+    })
+}
+
+/// Fields the Python server acts on that this one does not do yet: refused, so that nothing is silently ignored.
+const UNSUPPORTED: [&str; 19] = [
+    "response_format",
+    "strata_effort", "allowed_token_ids", "loop_passes", "ignore_eos", "n_predict", "strata_mcp", "strata_prefix",
+    "strata_min_completion_tokens", "reserve_mib", "max_output_tokens", "functions", "function_call", "thinking", "output_config",
+    "loop_cd_omega", "loop_cd_thinking", "parallel_tool_calls_required", "image_generation",
+];
+
+/// The Python server's `check_request_sampling` and the rules its `sampling_keys` applies after it: a sampling field is a number (an int or a float, never
+/// a bool) or, for top_k, penalty_last_n and seed, an integer (never a bool or a float); some clients send numbers as strings, which are read; anything else
+/// is a 400 that names the field. Ranges are not checked here: a seed or window of 0 or less is unset, a negative top_k is the engine's own 64, and the rest
+/// reach the engine as they are (`Generate::command` leaves out what the engine's defaults already say).
+fn check_request_sampling(object: &mut Map<String, Value>) -> Result<(), String> {
+    if object.get("repeat_penalty").is_some_and(|v| !v.is_null()) && object.get("repetition_penalty").is_none_or(Value::is_null) {
+        object.insert("repetition_penalty".into(), object["repeat_penalty"].clone());
+    }
+    if let Some(window) = object.get("repeat_last_n").and_then(Value::as_i64).filter(|n| *n > 0 && !object["repeat_last_n"].is_boolean()) {
+        if object.get("penalty_last_n").is_none_or(Value::is_null) {
+            object.insert("penalty_last_n".into(), window.into());
+        }
+    }
+    for (key, integer) in [
+        ("temperature", false), ("top_p", false), ("min_p", false), ("presence_penalty", false), ("frequency_penalty", false), ("repetition_penalty", false),
+        ("top_k", true), ("penalty_last_n", true), ("seed", true),
+    ] {
+        let Some(value) = object.get(key).filter(|v| !v.is_null()).cloned() else { continue };
+        let what = if integer { "an integer" } else { "a number" };
+        let mut value = value;
+        if let Value::String(text) = &value {
+            if !text.trim().is_empty() {
+                let text = text.trim();
+                let number: f64 = text.parse().map_err(|_| format!("{key}: {what}"))?;
+                if !number.is_finite() {
+                    return Err(format!("{key}: {what}"));
+                }
+                let whole = text.strip_prefix(['+', '-']).unwrap_or(text).bytes().all(|b| b.is_ascii_digit());
+                value = if whole {
+                    text.parse::<i64>().map(Value::from).or_else(|_| text.parse::<u64>().map(Value::from)).map_err(|_| format!("{key}: {what}"))?
+                } else if integer {
+                    if number != number.trunc() {
+                        return Err(format!("{key}: {what}"));
+                    }
+                    Value::from(number as i64)
+                } else {
+                    Value::from(number)
+                };
+            }
+        }
+        let ok = match &value {
+            Value::Number(n) if integer => n.is_i64() || n.is_u64(),
+            Value::Number(_) => true,
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("{key}: {what}"));
+        }
+        if integer {
+            let n = value.as_i64().unwrap_or(i64::MAX);
+            match key {
+                "top_k" => value = Value::from(n.clamp(0, 1000)),
+                _ if n <= 0 => {
+                    object.remove(key);
+                    continue;
+                }
+                _ => {}
+            }
+        } else if value.as_f64().is_some_and(|f| !f.is_finite()) {
+            return Err(format!("{key}: a finite number"));
+        }
+        object.insert(key.into(), value);
+    }
+    Ok(())
+}
+
+/// The rest of the Python server's request reading that is lenient or has its own message: `stream` is whatever is truthy; `stream_options` counts only as an
+/// object with a truthy `include_usage`; `n` and `user` are ignored; `stop` (or Anthropic's `stop_sequences`) is a string or up to four strings (a list of any
+/// length for `stop_sequences`), the empty ones dropped; `logprobs` is `true` (with `top_logprobs` 0..20, anything else 0) or a whole number from 0 (the
+/// legacy form), and nothing else asks for them; `logit_bias` is `logit_bias.normalize`.
+fn check_request_shapes(object: &mut Map<String, Value>, bias: std::collections::BTreeMap<u32, f64>) -> Option<String> {
+    let mut late: Option<String> = None;
+    fn truthy(v: &Value) -> bool {
+        match v {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+        }
+    }
+    let stream = object.get("stream").is_some_and(truthy);
+    object.insert("stream".into(), stream.into());
+    let usage = object.get("stream_options").and_then(Value::as_object).is_some_and(|o| o.get("include_usage").is_some_and(truthy));
+    match object.get("stream_options").map(Value::is_object) {
+        Some(true) => {
+            object.insert("stream_options".into(), json!({ "include_usage": usage }));
+        }
+        _ => {
+            object.remove("stream_options");
+        }
+    }
+    object.remove("n");
+    object.remove("user");
+
+    // stop_strings (server_parts/core.py)
+    let stop = match (object.remove("stop").filter(|v| !v.is_null()), object.remove("stop_sequences").filter(|v| !v.is_null())) {
+        (Some(stop), _) => {
+            let list = match stop {
+                Value::String(one) => vec![Value::String(one)],
+                Value::Array(list) => list,
+                _ => Vec::from([Value::Null]),
+            };
+            if !list.iter().all(Value::is_string) {
+                late = Some("stop must be a string or a list of strings".into());
+                Vec::new()
+            } else if list.len() > 4 {
+                late = Some("stop takes at most 4 strings".into());
+                Vec::new()
+            } else {
+                list
+            }
+        }
+        (None, Some(Value::Array(list))) if list.iter().all(Value::is_string) => list,
+        (None, Some(_)) => {
+            late = Some("stop_sequences must be a list of strings".into());
+            Vec::new()
+        }
+        (None, None) => Vec::new(),
+    };
+    let stop_error = late.take();
+    object.insert("stop".into(), Value::Array(stop.into_iter().filter(|s| s.as_str() != Some("")).collect()));
+
+    // core.top_logprobs
+    let k = match object.remove("logprobs") {
+        Some(Value::Bool(true)) => Some(match object.get("top_logprobs") {
+            Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.as_i64().unwrap_or(i64::MAX).clamp(0, 20),
+            _ => 0,
+        }),
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.as_i64().filter(|n| *n >= 0).map(|n| n.min(20)),
+        _ => None,
+    };
+    object.insert("logprobs".into(), k.is_some().into());
+    object.insert("top_logprobs".into(), k.map_or(Value::Null, Value::from));
+
+    // logit_bias: Python checks the shape at the start (`normalize_logit_bias`, called by `parse`) and that the engine can do it after the token limits
+    object.remove("logit_bias");
+    if !bias.is_empty() {
+        if !crate::engine::info_lines().iter().any(|line| line.split_whitespace().any(|w| w == "logit_bias=1")) {
+            // (Python raises this before the stop check)
+            late = Some("logit_bias: this engine does not support token biases; use a supporting CUDA/HIP build".into());
+        } else {
+            object.insert("logit_bias".into(), Value::Object(bias.into_iter().map(|(id, b)| (id.to_string(), json!(b))).collect()));
+        }
+    }
+    late.or(stop_error)
+}
+
+/// the model's vocabulary size for `logit_bias` (the tokenizer's token count, set when it is loaded)
+pub static VOCAB_FOR_BIAS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `logit_bias._normalize`: an object of token id -> bias, or a list of [token id, bias] pairs (where `false` bans); token ids are digits (a string or an
+/// integer), unique and inside the vocabulary; biases are finite numbers from -100 to 100.
+fn normalize_logit_bias(value: &Value, vocab: usize) -> Result<std::collections::BTreeMap<u32, f64>, String> {
+    let entries: Vec<(Value, Value)> = match value {
+        Value::Object(o) => o.iter().map(|(k, v)| (Value::String(k.clone()), v.clone())).collect(),
+        Value::Array(list) => {
+            let mut out = Vec::with_capacity(list.len());
+            for entry in list {
+                match entry.as_array().map(Vec::as_slice) {
+                    Some([token, bias]) => out.push((token.clone(), bias.clone())),
+                    _ => return Err("logit_bias: each entry must be [token_id, bias]".into()),
+                }
+            }
+            out
+        }
+        _ => return Err("logit_bias: expected an object or a list of [token_id, bias] pairs".into()),
+    };
+    let pairs = value.is_array();
+    let mut out = std::collections::BTreeMap::new();
+    for (token, bias) in entries {
+        let digits = match &token {
+            Value::String(text) => text.clone(),
+            Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
+            _ => return Err("logit_bias: token IDs must be non-negative integers".into()),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("logit_bias: token IDs must be non-negative integers".into());
+        }
+        let trimmed = digits.trim_start_matches('0');
+        let id = if trimmed.len() > 10 { u64::MAX } else { trimmed.parse::<u64>().unwrap_or(0) };
+        if id > 2147483647 || (vocab > 0 && id >= vocab as u64) {
+            return Err("logit_bias: token ID outside the model vocabulary".into());
+        }
+        let id = id as u32;
+        if out.contains_key(&id) {
+            return Err("logit_bias: duplicate token ID".into());
+        }
+        let bias = if pairs && bias == Value::Bool(false) { json!(-100.0) } else { bias };
+        let ok = match &bias {
+            Value::Number(n) => n.as_f64().filter(|b| b.is_finite() && (-100.0..=100.0).contains(b)),
+            _ => None,
+        };
+        let Some(b) = ok else {
+            return Err("logit_bias: biases must be finite numbers between -100 and 100; false is a pair-list ban".into());
+        };
+        out.insert(id, b);
+    }
+    if vocab > 0 && out.values().filter(|b| **b == -100.0).count() == vocab {
+        return Err("logit_bias: cannot ban the entire vocabulary".into());
+    }
+    Ok(out)
+}
+
+pub struct Parsed {
+    pub request: Request,
+    pub messages: Arc<Vec<Value>>,
+    base: Option<Value>,
+    opted_in: bool,
+}
+
+/// The body of a chat request -> typed settings, the normalised whole history, and the seamless fields. Runs off the async threads.
+/// `STRATA_API_TIMING=1`: one stderr line per stage of the request path (parse, normalise, seamless view, prepare), for finding where a long history spends its time.
+pub fn timing_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STRATA_API_TIMING").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Print the time since `*since` under `label` and restart the clock.
+pub fn lap(label: &str, since: &mut std::time::Instant) {
+    if timing_on() {
+        eprintln!("[timing] {label}: {:.1} ms", since.elapsed().as_secs_f64() * 1e3);
+        *since = std::time::Instant::now();
+    }
+}
+
+pub fn parse(body: &[u8]) -> Result<Parsed, ApiError> {
+    let mut clock = std::time::Instant::now();
+    let mut raw: Value = crate::jsonsplit::parse(body).map_err(|_| bad("invalid request body"))?;
+    lap("json parse", &mut clock);
+    if !raw.is_object() {
+        return Err(bad("invalid request body"));
+    }
+    // Python reads the logit_bias first of all (its shape; whether the engine can do it comes after the token limits)
+    let bias = match raw.get("logit_bias").filter(|v| !v.is_null()) {
+        Some(value) => normalize_logit_bias(value, VOCAB_FOR_BIAS.load(std::sync::atomic::Ordering::Relaxed)).map_err(bad)?,
+        None => Default::default(),
+    };
+    let Some(object) = raw.as_object_mut() else { return Err(bad("invalid request body")) };
+    // the parsed messages are used up: their strings move into the normalised ones (66 MB at the scale of a long chat)
+    let given = object.remove("messages");
+    let messages = crate::normalize::normalize_owned(given, object.get("tools")).map_err(bad)?;
+    lap("normalise", &mut clock);
+    if messages.is_empty() {
+        return Err(bad("messages must be a non-empty list: send at least one message"));
+    }
+    let tools = crate::normalize::tools_of(&Value::Object(object.clone())).map_err(bad)?;
+    object.insert("tools".into(), Value::Array(tools));
+    let base = object.remove("strata_base").filter(|b| !b.is_null());
+    let opted_in = object.remove("strata_seamless").is_some_and(|v| v == true);
+    let mut late = check_request_shapes(object, bias);
+    if let Err(message) = check_request_sampling(object) {
+        // the request is refused (when its turn comes), so the sampling fields are not read; what is left must still read for the typed request
+        for key in ["temperature", "top_p", "top_k", "min_p", "seed", "presence_penalty", "frequency_penalty", "repetition_penalty", "penalty_last_n"] {
+            object.remove(key);
+        }
+        late = late.or(Some(message));
+    }
+    let mut request: Request = serde_json::from_value(raw).map_err(|_| bad("invalid request body"))?;
+    request.late = late;
+    if let Some(field) = UNSUPPORTED.iter().find(|f| request.extra.contains_key(**f)) {
+        return Err(bad(format!("the field \"{field}\" is not supported by this server yet")));
+    }
+    lap("tools and request fields", &mut clock);
+    Ok(Parsed { request, messages: Arc::new(messages), base, opted_in })
+}
+
+fn base_lost(why: String) -> HttpResponse {
+    json_response(
+        StatusCode::CONFLICT,
+        json!({"error": {"type": "strata_base_lost", "code": "strata_base_unknown", "message": why}}),
+    )
+}
+
+fn with_header(mut response: HttpResponse, header: &Option<String>) -> HttpResponse {
+    if let Some(value) = header.as_deref().and_then(|v| v.parse().ok()) {
+        response.headers_mut().insert("X-Strata-Seamless", value);
+    }
+    response
+}
+
+/// A chat request from the wire: parse, seamless (view of the history), then `complete`.
+pub async fn handle(api: Api, headers: hyper::HeaderMap, body: hyper::body::Bytes) -> Result<HttpResponse, ApiError> {
+    let mut clock = std::time::Instant::now();
+    let Parsed { request, messages, base, opted_in } = tokio::task::spawn_blocking(move || parse(&body))
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "request parsing failed"))??;
+    lap("parse (whole, with the hand-over to the pool)", &mut clock);
+    let header_on = headers
+        .get("x-strata-seamless")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
+    let all = std::env::var("STRATA_SEAMLESS").is_ok_and(|m| m.trim().eq_ignore_ascii_case("all"));
+    // `X-Strata-Keep-Thoughts: n` (digits only, under 7): the thinking of the newest n replies stays; 0 keeps all (`Seamless.wanted`)
+    let keep_header = headers
+        .get("x-strata-keep-thoughts")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && k.len() < 7 && k.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|k| k.parse::<usize>().ok());
+    let seam = api.seamless.clone().filter(|_| all || header_on || opted_in);
+    let Some(seam) = seam else {
+        if base.is_some() {
+            return Ok(base_lost("strata_base needs seamless compaction on this server (send X-Strata-Seamless: 1) and a compaction it holds: send the whole history".into()));
+        }
+        return complete(api, request, messages.to_vec(), None).await;
+    };
+    let keep = keep_header.unwrap_or_else(|| seam.keep_default());
+    let wrapper = json!({ "strata_base": base });
+    let seam2 = seam.clone();
+    let viewed = tokio::task::spawn_blocking(move || {
+        let history = Arc::new(seam2.expand(&wrapper, messages)?);
+        let view = seam2.view(&history)?;
+        Ok::<_, crate::seamless::BaseLost>((history, view))
+    })
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "seamless view failed"))?;
+    lap("seamless expand + view", &mut clock);
+    match viewed {
+        Err(lost) => Ok(base_lost(lost.0)),
+        Ok((history, view)) => {
+            let sc = SeamCtx { seam: seam.clone(), history, replaced: view.replaced, base_key: view.base_key, keep };
+            complete(api, request, view.messages, Some(sc)).await
+        }
+    }
+}
+
+/// The engine request for a prepared prompt: the output limit and the sampling settings (the Python server's defaults by thinking mode).
+pub fn generate_for(request: &mut Request, prompt_ids: Vec<u32>, thinking: bool, context: usize) -> Result<Generate, ApiError> {
+    // both are checked, whichever is used (Python: max_completion_tokens first, and it wins when it is not 0 or -1)
+    let limit_new = token_limit(request.max_completion_tokens.as_ref(), "max_completion_tokens")?;
+    let limit_old = token_limit(request.max_tokens.as_ref(), "max_tokens")?;
+    if let Some(message) = request.late.take() {
+        return Err(bad(message));
+    }
+    // What fits (Python `Service.prepare`, "fit_max_tokens"): the room is the context less the engine's margin and the prompt; no limit asked for is the
+    // whole room; a limit over the room is shortened to it, unless the room is less than an answer needs (thinking plus an answer or a call: 1,024
+    // tokens, at most a quarter of a small context): then it is a 400 that says so, which is what makes a client compact its conversation (#5924).
+    let n = prompt_ids.len();
+    let room = context as i64 - CTX_SLACK as i64 - n as i64;
+    let no_room = || bad(format!("request exceeds the context window: prompt ({n} tokens) leaves no room to answer in the context ({context}); requests are never truncated"));
+    // Python: `limit_new or limit_old or 0`: -1 is a limit that means the rest, and it wins over a later one
+    let asked = [limit_new, limit_old].into_iter().flatten().find(|n| *n != 0).filter(|n| *n > 0).map(|n| n as usize);
+    let max_tokens = match asked {
+        _ if room < 1 => return Err(no_room()),
+        None => room as usize,
+        Some(m) if m as i64 > room => {
+            let floor = FIT_MIN_ROOM.min(context.saturating_sub(CTX_SLACK) / 4).max(1);
+            if (room as usize) < floor {
+                return Err(bad(format!(
+                    "request exceeds the context window: the prompt ({n} tokens) leaves {room} of the {context}-token context, fewer than the {floor} an answer needs; \
+                     Strata never truncates requests. Shorten the conversation, or send max_tokens {room} or less"
+                )));
+            }
+            eprintln!("[strata] max_tokens {m} shortened to {room}: the prompt ({n} tokens) leaves that much of the context ({context}); \"fit_max_tokens\": false answers 400 instead");
+            room as usize
+        }
+        Some(m) => m,
+    };
+    Ok(Generate {
+        // the engine's PP lines are always read (`/metrics` shows the prompt's progress); only a stream that asked sends them on (`Passes::progress`)
+        progress: true,
+        // "strata_checkpoint": false - a one-shot call whose turn no later request extends: no conversation checkpoint for it (#830)
+        no_checkpoint: request.extra.get("strata_checkpoint") == Some(&Value::Bool(false)),
+        prompt_ids,
+        max_tokens,
+        temperature: request
+            .temperature
+            .or(Some(if thinking { 1.0 } else { 0.7 })),
+        top_p: request.top_p.or(Some(if thinking { 0.95 } else { 0.8 })),
+        top_k: Some(match request.top_k {
+            Some(1..=64) => request.top_k.unwrap() as u8,
+            Some(_) => 64,
+            None => 20,
+        }),
+        min_p: request.min_p,
+        seed: request.seed,
+        // the model card's presence penalty is not applied to a request that asks for temperature 0: a penalty makes the
+        // engine sample from its logits, so the answer would no longer be the greedy one (Python: `model_card_sampling(.., greedy)`)
+        presence_penalty: request
+            .presence_penalty
+            .or(Some(if thinking || request.temperature.is_some_and(|t| t <= 0.0) { 0.0 } else { 1.5 })),
+        frequency_penalty: request.frequency_penalty,
+        repetition_penalty: request.repetition_penalty,
+        penalty_last_n: request.penalty_last_n,
+        logit_bias: request.logit_bias.take(),
+        logprobs: request
+            .logprobs
+            .then_some(request.top_logprobs.unwrap_or(0)),
+        ..Generate::default()
+    })
+}
+
+/// The seamless side of a request: what `complete` needs to plan a compaction and to wait for one.
+pub struct SeamCtx {
+    pub seam: Arc<Seamless>,
+    pub history: Arc<History>,
+    pub replaced: usize,
+    pub base_key: String,
+    pub keep: usize,
+}
+
+pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Option<SeamCtx>) -> Result<HttpResponse, ApiError> {
+    if !api.loaded() {
+        return Err(unavailable());
+    }
+    let tokenizer = api.tokenizer.clone().ok_or(api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Qwen4 tokenizer is not loaded",
+    ))?;
+    // The model name in the request is not checked: the Python server serves whatever name a client sends.
+    let mut stops = match request.stop.take() {
+        Some(Stops::One(stop)) => vec![stop],
+        Some(Stops::Many(stops)) => stops,
+        None => Vec::new(),
+    };
+    stops.retain(|stop| !stop.is_empty());
+    let mut clock = std::time::Instant::now();
+    let prep = prepare(&tokenizer, &mut request, &view, Some(&api)).await?;
+    lap("prepare (render, encode, pictures)", &mut clock);
+    let Some(sc) = seam else {
+        return Ok(finish(&api, request, tokenizer, stops, prep, &view, None, None).await?.expect("a response"));
+    };
+    // `Seamless.prepared`: plan a compaction from this prompt; a prompt that is nearly or entirely too long waits for the compaction of
+    // its conversation and is prepared again from the result
+    let n = prep.ids.len();
+    {
+        let (s, h, v, t, e, keep) = (sc.seam.clone(), sc.history.clone(), view.clone(), prep.tools.clone(), prep.effort, sc.keep);
+        let _ = tokio::task::spawn_blocking(move || s.observe(&h, &v, &t, e, n, keep)).await;
+    }
+    lap("seamless observe", &mut clock);
+    if n < sc.seam.hold() && n < api.context() {
+        let header = Some((sc.replaced, sc.base_key.clone(), sc.seam.clone()));
+        return Ok(finish(&api, request, tokenizer, stops, prep, &view, header, None).await?.expect("a response"));
+    }
+    if request.stream && sc.seam.wait_begin(&sc.history).is_some() {
+        // the stream is opened now, so that the client sees the wait; what comes after is written into it (errors as SSE error events)
+        let (out, rx) = mpsc::channel(8);
+        let _ = out.send(Some(": strata-seamless waiting 0".into())).await;
+        tokio::spawn(async move {
+            let tail = async {
+                // the headers are out already ("on; job=waiting"), so the compaction's own header cannot be sent
+                let (view, prep, _) = settle(&api, &mut request, &tokenizer, &sc, view, prep, Some(&out)).await?;
+                finish(&api, request, tokenizer, stops, prep, &view, None, Some(out.clone())).await
+            };
+            if let Err(error) = tail.await {
+                let _ = out.send(Some(json!({"error": {"type": "server_error", "message": error.1}}).to_string())).await;
+                let _ = out.send(Some("[DONE]".into())).await;
+            }
+        });
+        return Ok(with_header(sse_response(ReceiverStream::new(rx)), &Some("on; job=waiting".to_string())));
+    }
+    let (view, prep, header) = settle(&api, &mut request, &tokenizer, &sc, view, prep, None).await?;
+    Ok(finish(&api, request, tokenizer, stops, prep, &view, header.map(|(r, b)| (r, b, sc.seam.clone())), None).await?.expect("a response"))
+}
+
+/// The wait for the conversation's job and the newer view and prompt it gives (`Seamless.prepared`'s second half). Returns the view and
+/// prompt to answer, and the (replaced, base key) of the compaction they come from. `beat` is where the wait is shown (SSE comments).
+async fn settle(
+    api: &Api,
+    request: &mut Request,
+    tokenizer: &Arc<Tokenizer>,
+    sc: &SeamCtx,
+    view: Vec<Value>,
+    prep: Prepared,
+    beat: Option<&mpsc::Sender<Option<String>>>,
+) -> Result<(Vec<Value>, Prepared, Option<(usize, String)>), ApiError> {
+    let had = sc.replaced;
+    let viewed = |s: Arc<Seamless>, h: Arc<History>| async move { tokio::task::spawn_blocking(move || s.view(&h)).await.ok().and_then(Result::ok) };
+    let mut newer = viewed(sc.seam.clone(), sc.history.clone()).await; // a job may have finished while this prompt was rendered
+    if newer.as_ref().is_none_or(|v| v.replaced == had) {
+        if let Some(mut wait) = sc.seam.wait_begin(&sc.history) {
+            let mut last_beat = std::time::Instant::now();
+            let done = loop {
+                let gone = beat.is_some_and(|out| out.is_closed());
+                if let Some(done) = sc.seam.wait_poll(&mut wait, gone) {
+                    break done;
+                }
+                if last_beat.elapsed().as_secs_f64() >= 5.0 {
+                    last_beat = std::time::Instant::now();
+                    if let Some(out) = beat {
+                        let _ = out.send(Some(format!(": strata-seamless waiting {}", wait.seconds() as u64))).await;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            };
+            if done {
+                newer = viewed(sc.seam.clone(), sc.history.clone()).await;
+            }
+        }
+    }
+    match newer {
+        Some(v) if v.replaced != had => {
+            // the compaction landed: the prompt is made again from it
+            let mut prep = prep;
+            request.tools = (*prep.tools).clone();
+            let again = prepare(tokenizer, request, &v.messages, Some(api)).await?;
+            let n = again.ids.len();
+            let (s, h, vm, t, e, keep) = (sc.seam.clone(), sc.history.clone(), v.messages.clone(), again.tools.clone(), again.effort, sc.keep);
+            let _ = tokio::task::spawn_blocking(move || s.observe(&h, &vm, &t, e, n, keep)).await;
+            prep = again;
+            Ok((v.messages, prep, Some((v.replaced, v.base_key))))
+        }
+        _ => Ok((view, prep, Some((sc.replaced, sc.base_key.clone())))),
+    }
+}
+
+/// A reply's token limit (Python `token_limit`, #4037): a whole number, 1 or more, or -1 / 0 for no cap. A whole number written as a float (4096.0) or as
+/// a string of digits with an optional sign ("1024") is converted; a boolean, a fraction, any other string or type is refused. None (absent or null) stays None.
+fn token_limit(value: Option<&Value>, name: &str) -> Result<Option<i64>, ApiError> {
+    let refuse = || bad(format!("{name} must be a whole number, 1 or more, or -1 or 0 for no cap"));
+    let number = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 9.0e18).map(|f| f as i64)),
+        Some(Value::String(text)) => {
+            let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                None
+            } else {
+                text.parse::<i64>().ok()
+            }
+        }
+        Some(_) => None,
+    };
+    match number {
+        Some(n) if n >= -1 => Ok(Some(n)),
+        _ => Err(refuse()),
+    }
+}
+
+/// `CTX_SLACK` and `FIT_MIN_ROOM` of the Python server (server_parts/base.py)
+const CTX_SLACK: usize = 8;
+const FIT_MIN_ROOM: usize = 1024;
+
+/// The engine request for a prepared prompt and its answer: a JSON body, or (`out` given) the stream written into `out`.
+async fn finish(
+    api: &Api,
+    mut request: Request,
+    tokenizer: Arc<Tokenizer>,
+    stops: Vec<String>,
+    prep: Prepared,
+    view: &[Value],
+    seam: Option<(usize, String, Arc<Seamless>)>,
+    out: Option<mpsc::Sender<Option<String>>>,
+) -> Result<Option<HttpResponse>, ApiError> {
+    let Prepared { ids: prompt_ids, effort, forced, tools, pictures } = prep;
+    let thinking = effort != "off";
+    let seam_header = seam.as_ref().map(|(replaced, base, s)| s.header_for(*replaced, base, prompt_ids.len()));
+    let mut generation = generate_for(&mut request, prompt_ids, thinking, api.context())?;
+    generation.embeddings = pictures;
+    // the thinking budget (a 400 for a bad one, before the request is queued), and the forced call's opening: with thinking on it is written
+    // after the thinking, a pass later (without thinking the prompt ends with it)
+    let max_new = generation.max_tokens;
+    let budget = if thinking { thinking_budget(explicit_budget(&request.extra)?, max_new, answer_room()) } else { None };
+    let (turn_tx, turn_rx) = oneshot::channel();
+    // `/metrics`: this request is the running one from the moment it has the engine's turn (see `submit_pass`)
+    let live = api.metrics.prepare();
+    generation.metrics_id = Some(live.id());
+    let (events, stop) = submit_pass(api, &generation, true, Turn::Share(turn_tx))?;
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let response = Completion {
+        id: format!(
+            "chatcmpl-{:x}-{:x}",
+            created.as_nanos(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ),
+        created: created.as_secs(),
+        model: api.model.clone(),
+    };
+    let mut reader = Reader {
+        tokenizer,
+        events,
+        stop: Some(stop),
+        output: Output::new(thinking, stops, tools, &crate::normalize::history_call_names(view)),
+        utf8: Vec::new(),
+        probabilities: VecDeque::new(),
+        seen: 0,
+        thinking: 0,
+        carry: Vec::new(),
+        ended: false,
+        passes: Passes {
+            api: api.clone(),
+            live,
+            generation,
+            max_new,
+            count: 0,
+            seg: Vec::new(),
+            budget,
+            thought: 0,
+            force: forced.clone().filter(|_| thinking),
+            tail: String::new(),
+            run: None,
+            end: None,
+            turn: Some(turn_rx),
+            slot: None,
+            first: None,
+            done: 0,
+            progress: request.stream && truthy(request.extra.get("return_progress")),
+            spent: Spent::default(),
+        },
+    };
+    if let Some(opening) = forced.filter(|_| !thinking) {
+        // without thinking the prompt ends where the forced call opens: the parser reads it as if the model had written it
+        let deltas = reader.output.push(&opening);
+        reader.carry = deltas.into_iter().map(|d| (d, None)).collect();
+    }
+    if request.stream {
+        let include_usage = request.stream_options.is_some_and(|s| s.include_usage);
+        if let Some(out) = out {
+            // the stream is open already (the wait): this is its body
+            stream(reader, response, include_usage, out).await;
+            return Ok(None);
+        }
+        let (out, rx) = mpsc::channel(8);
+        tokio::spawn(stream(reader, response, include_usage, out));
+        Ok(Some(with_header(sse_response(ReceiverStream::new(rx)), &seam_header)))
+    } else {
+        // The Python server builds this reply from the same chunks the stream sends (`openai_collect`): the calls are merged by index, a
+        // call the output ended inside is dropped unless the turn is `tool_calls`, and reasoning equal to the answer is not sent twice.
+        let mut answer = String::new();
+        let mut reasoning = String::new();
+        let mut calls: Vec<(String, String, String)> = Vec::new();
+        let mut logprobs = Map::new();
+        loop {
+            let (deltas, done) = reader.next().await?;
+            for (delta, entries) in deltas {
+                if let (Delta::Text(channel, _), Some(entries)) = (&delta, entries) {
+                    let part = logprobs.entry(channel.key()).or_insert_with(|| json!([]));
+                    part.as_array_mut().unwrap().extend(entries);
+                }
+                match delta {
+                    Delta::Text(Channel::Content, text) => answer.push_str(&text),
+                    Delta::Text(Channel::Reasoning, text) => reasoning.push_str(&text),
+                    Delta::ToolStart(id, name) => calls.push((id, name, String::new())),
+                    Delta::ToolArgs(id, text) => {
+                        if let Some(c) = calls.iter_mut().find(|c| c.0 == id) {
+                            c.2.push_str(&text);
+                        }
+                    }
+                    Delta::Tool(call) => {
+                        if !calls.iter().any(|c| c.0 == call.id) {
+                            let args = py_dumps(&Value::Object(call.arguments.clone()));
+                            calls.push((call.id, call.name, args));
+                        }
+                    }
+                    Delta::Progress(_) => {}
+                }
+            }
+            if let Some((finish, usage, timed)) = done {
+                if finish != "tool_calls" {
+                    calls.retain(|c| serde_json::from_str::<Value>(&c.2).is_ok());
+                }
+                if !reasoning.trim().is_empty() && reasoning.trim() == answer.trim() {
+                    reasoning.clear();
+                }
+                let mut message = json!({"role": "assistant", "content": if answer.is_empty() && !calls.is_empty() { Value::Null } else { json!(answer) }});
+                if !reasoning.is_empty() {
+                    message["reasoning_content"] = json!(reasoning);
+                }
+                if !calls.is_empty() {
+                    let tool_calls: Vec<Value> = calls
+                        .iter()
+                        .map(|(id, name, args)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}}))
+                        .collect();
+                    message["tool_calls"] = json!(tool_calls);
+                }
+                let mut choice = json!({"index": 0, "message": message, "finish_reason": finish});
+                if request.logprobs {
+                    choice["logprobs"] = Value::Object(logprobs);
+                }
+                let mut body = json!({
+                    "id": response.id, "created": response.created, "model": response.model.as_ref(),
+                    "object": "chat.completion", "usage": usage, "choices": [choice]
+                });
+                if let Some(timed) = timed {
+                    body["timings"] = timed;
+                }
+                return Ok(Some(with_header(json_response(StatusCode::OK, body), &seam_header)));
+            }
+        }
+    }
+}
+
+struct Completion {
+    id: String,
+    created: u64,
+    model: Arc<str>,
+}
+
+impl Completion {
+    fn tool(&self, call: &Call) -> Value {
+        json!({"id": call.id, "type": "function",
+            "function": {"name": call.name, "arguments": py_dumps(&Value::Object(call.arguments.clone()))}})
+    }
+
+    fn chunk_value(&self, choices: Value, usage: Option<Value>) -> Value {
+        let mut value = json!({"id": self.id, "created": self.created, "model": self.model.as_ref(),
+            "object": "chat.completion.chunk", "choices": choices});
+        if let Some(usage) = usage {
+            value["usage"] = usage;
+        }
+        value
+    }
+
+    fn chunk(&self, choices: Value, usage: Option<Value>) -> String {
+        self.chunk_value(choices, usage).to_string()
+    }
+
+    fn delta(&self, delta: Value, finish: Option<&str>) -> String {
+        self.chunk(json!([{"index": 0, "delta": delta, "finish_reason": finish}]), None)
+    }
+}
+
+async fn stream(
+    mut reader: Reader,
+    response: Completion,
+    include_usage: bool,
+    out: mpsc::Sender<Option<String>>,
+) {
+    let mut opened = false;
+    let period = std::time::Duration::from_secs(10);
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut index = 0;
+    let mut streamed: HashMap<String, usize> = HashMap::new();
+    loop {
+        let result = tokio::select! {
+            _ = out.closed() => return,
+            _ = heartbeat.tick() => {
+                if out.send(None).await.is_err() { return; }
+                continue;
+            }
+            result = reader.next() => result,
+        };
+        let (deltas, done) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = out
+                    .send(Some(
+                        json!({"error": {"type":"server_error","message":error.1}}).to_string(),
+                    ))
+                    .await;
+                let _ = out.send(Some("[DONE]".into())).await;
+                return;
+            }
+        };
+        if !opened && (!deltas.is_empty() || done.is_some()) {
+            opened = true;
+            let role = response.delta(json!({"role": "assistant", "content": ""}), None);
+            if out.send(Some(role)).await.is_err() {
+                return;
+            }
+        }
+        for (delta, entries) in deltas {
+            let logprobs = match (&delta, entries) {
+                (Delta::Text(channel, _), Some(entries)) => Some(json!({(channel.key()): entries})),
+                _ => None,
+            };
+            let delta = match delta {
+                Delta::Text(Channel::Content, text) => json!({"content": text}),
+                Delta::Text(Channel::Reasoning, text) => json!({"reasoning_content": text}),
+                Delta::ToolStart(id, name) => {
+                    streamed.insert(id.clone(), index);
+                    index += 1;
+                    json!({"tool_calls": [{"index": index - 1, "id": id, "type": "function", "function": {"name": name, "arguments": ""}}]})
+                }
+                Delta::ToolArgs(id, text) => match streamed.get(&id) {
+                    Some(n) => json!({"tool_calls": [{"index": n, "function": {"arguments": text}}]}),
+                    None => continue,
+                },
+                // a call that was streamed is finished; its arguments went out in pieces
+                Delta::Tool(call) if streamed.contains_key(&call.id) => continue,
+                Delta::Tool(call) => {
+                    let mut tool = response.tool(&call);
+                    tool["index"] = json!(index);
+                    index += 1;
+                    json!({"tool_calls": [tool]})
+                }
+                Delta::Progress(progress) => {
+                    // an empty delta with llama.cpp's field beside the choices
+                    let mut chunk = response.chunk_value(json!([{"index": 0, "delta": {}, "finish_reason": null}]), None);
+                    chunk["prompt_progress"] = progress;
+                    if out.send(Some(chunk.to_string())).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            let mut choice = json!({"index": 0, "delta": delta, "finish_reason": null});
+            if let Some(logprobs) = logprobs {
+                choice["logprobs"] = logprobs;
+            }
+            if out
+                .send(Some(
+                    response.chunk(json!([choice]), None),
+                ))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        if let Some((finish, usage, timed)) = done {
+            // the finish chunk carries llama.cpp's `timings`; the usage rides on it too unless the client asked for its own chunk (stream_options)
+            let mut last = response.chunk_value(json!([{"index": 0, "delta": {}, "finish_reason": finish}]), None);
+            if !include_usage {
+                last["usage"] = usage.clone();
+            }
+            if let Some(timed) = timed {
+                last["timings"] = timed;
+            }
+            if out.send(Some(last.to_string())).await.is_ok() {
+                if include_usage
+                    && out
+                        .send(Some(response.chunk(json!([]), Some(usage))))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+                let _ = out.send(Some("[DONE]".into())).await;
+            }
+            return;
+        }
+    }
+}
+
+struct Reader {
+    tokenizer: Arc<Tokenizer>,
+    events: mpsc::Receiver<Event>,
+    stop: Option<oneshot::Sender<()>>,
+    output: Output,
+    utf8: Vec<u8>,
+    probabilities: VecDeque<(String, Value)>,
+    /// token events read so far
+    seen: usize,
+    /// tokens written while thinking (Python: counted as the token arrives, so the `</think>` token counts too)
+    thinking: usize,
+    /// deltas made before the first token (the opening of a forced call), sent with the first read
+    carry: Vec<AnnotatedDelta>,
+    /// a stop token (`<|im_end|>`, `<|endoftext|>`) was read: the Python server's finish is "stop" only then, "length" otherwise
+    ended: bool,
+    /// a reply can take several engine passes (Python `_run`'s loop): the thinking closed at its budget, a forced call opened after the thinking
+    passes: Passes,
+}
+
+/// Why the current pass is being ended by the reader (the engine is told to stop, and its remaining tokens are read and dropped).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum End {
+    /// the thinking budget is reached at a clean point: write the wrap-up (and the forced call's opening), then go on
+    Wrap,
+    /// the thinking is over and a forced call is due: write its opening, then go on
+    Opens,
+    /// one token repeated `REPEAT_STOP_TOKENS` times: the reply ends here as "length"
+    Repeated,
+}
+
+/// The state `Reader` keeps to run a reply over several passes, and to count it as one (Python's `n`, `thought`, `seg`, `force`, `tail`).
+struct Passes {
+    api: Api,
+    /// this request as `/metrics` shows it while it runs, and its record when it ends
+    live: crate::metrics::Running,
+    /// the pass being read: its prompt (grown by each pass's tokens and the extra ones written between passes) and its limit
+    generation: Generate,
+    max_new: usize,
+    /// tokens of the whole reply (Python `n`): read from the engine, and written by the server between passes
+    count: usize,
+    /// this pass's tokens that the reply keeps (the stop token and what the engine made after a STOP are not in it)
+    seg: Vec<u32>,
+    budget: Option<usize>,
+    /// thinking tokens counted against the budget
+    thought: usize,
+    /// the opening of a forced call, still to write once the thinking is over
+    force: Option<String>,
+    /// the last two characters written (the newlines before a forced call's opening)
+    tail: String,
+    run: Option<(u32, usize)>,
+    end: Option<End>,
+    /// the engine's turn, handed over by the first pass's submit and then held until the reply ends
+    turn: Option<oneshot::Receiver<Arc<tokio::sync::OwnedSemaphorePermit>>>,
+    slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    /// the first pass's prompt and reused tokens: what the usage reports (a later pass reads the earlier ones' output as prompt)
+    first: Option<(usize, usize)>,
+    done: usize,
+    /// `return_progress` on a stream: the engine's PP lines become `prompt_progress` chunks
+    progress: bool,
+    /// what the engine's DONE lines add up to over the passes (llama.cpp's `timings`)
+    spent: Spent,
+}
+
+/// The engine's own clock summed over a reply's passes (Python `request_stats`).
+#[derive(Default)]
+struct Spent {
+    prompt_ms: f64,
+    decode_ms: f64,
+    generated: usize,
+    drafted: usize,
+    accepted: usize,
+}
+
+/// Python `round(x, digits)` for the figures of `timings`
+fn round_to(x: f64, digits: i32) -> f64 {
+    let m = 10f64.powi(digits);
+    (x * m).round() / m
+}
+
+/// llama.cpp's `timings` for the reply (Python `request_timings`): `prompt_tokens` and the reused prefix are the first pass's, `predicted_n` is
+/// the reply's token count, the clocks and the engine's own count of tokens are summed over the passes.
+fn timings(prompt_tokens: usize, cache_n: usize, predicted_n: usize, spent: &Spent) -> Value {
+    let prompt_n = prompt_tokens.saturating_sub(cache_n);
+    let (prompt_ms, decode_ms) = (spent.prompt_ms, spent.decode_ms);
+    let per = |n: usize, ms: f64, digits: i32| (n > 0).then(|| json!(round_to(ms / n as f64, digits))).unwrap_or(Value::Null);
+    let rate = |n: usize, ms: f64| (n > 0 && ms > 0.0).then(|| json!(round_to(n as f64 / (ms / 1000.0), 1))).unwrap_or(Value::Null);
+    json!({
+        "cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round_to(prompt_ms, 1),
+        "prompt_per_token_ms": per(prompt_n, prompt_ms, 3), "prompt_per_second": rate(prompt_n, prompt_ms),
+        "predicted_n": predicted_n, "predicted_ms": round_to(decode_ms, 1),
+        "predicted_per_token_ms": per(spent.generated, decode_ms, 3), "predicted_per_second": rate(spent.generated, decode_ms),
+        "draft_n": spent.drafted, "draft_n_accepted": spent.accepted,
+    })
+}
+
+type Terminal = (&'static str, Value, Option<Value>);
+type AnnotatedDelta = (Delta, Option<Vec<Value>>);
+
+impl Reader {
+    /// The next deltas and, when the reply is over, its end. A reply that fails (the engine died or refused) is recorded as an error for `/metrics`.
+    async fn next(&mut self) -> Result<(Vec<AnnotatedDelta>, Option<Terminal>), ApiError> {
+        let result = self.next_inner().await;
+        if result.is_err() {
+            self.passes.live.finish(crate::metrics::Ended { finish: "error", ..Default::default() });
+        }
+        result
+    }
+
+    async fn next_inner(&mut self) -> Result<(Vec<AnnotatedDelta>, Option<Terminal>), ApiError> {
+        if !self.carry.is_empty() {
+            return Ok((std::mem::take(&mut self.carry), None));
+        }
+        match self.events.recv().await.ok_or_else(unavailable)? {
+            Event::Token { id, .. } if self.passes.end.is_some() => {
+                // after the reader's own decision to end the pass: what the engine made before it read the STOP is dropped
+                let _ = id;
+                Ok((Vec::new(), None))
+            }
+            Event::Token {
+                id: id @ (248044 | 248046),
+                ..
+            } => {
+                self.passes.count += 1;
+                self.passes.live.token(self.passes.count);
+                if self.passes.force.is_some() && self.output.parser.holds_think_end() {
+                    // #537: the held `</think>` was the end of the thinking: the call opens there
+                    self.passes.end = Some(End::Opens);
+                } else {
+                    self.ended = true;
+                }
+                let _ = id;
+                Ok((Vec::new(), None))
+            }
+            Event::Token { id, probabilities } => {
+                self.passes.count += 1;
+                self.passes.live.token(self.passes.count);
+                if !self.output.stopped {
+                    self.seen += 1;
+                    if self.output.reasoning_now() {
+                        self.thinking += 1;
+                    }
+                }
+                self.passes.seg.push(id);
+                // #606: a run of one token
+                let run = match self.passes.run {
+                    Some((token, n)) if token == id => n + 1,
+                    _ => 1,
+                };
+                self.passes.run = Some((id, run));
+                if run >= REPEAT_STOP_TOKENS {
+                    self.passes.end = Some(End::Repeated);
+                    self.send_stop();
+                    return Ok((Vec::new(), None));
+                }
+                let bytes = self.tokenizer.bytes(id).ok_or(api_error(
+                    StatusCode::BAD_GATEWAY,
+                    "engine returned an invalid token",
+                ))?;
+                self.utf8.extend_from_slice(bytes);
+                let (text, consumed) = decode_prefix(&self.utf8);
+                self.utf8.drain(..consumed);
+                self.passes.tail = format!("{}{}", self.passes.tail, text).chars().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect();
+                if let Some(probabilities) =
+                    probabilities.filter(|_| !self.output.in_call() && !self.output.stopped)
+                {
+                    let alternatives: Vec<_> = probabilities.alternatives.into_iter()
+                        .filter_map(|(id, value)| {
+                            let bytes = self.tokenizer.bytes(id)?;
+                            Some(json!({"token": String::from_utf8_lossy(bytes), "bytes": bytes, "logprob": value}))
+                        }).collect();
+                    self.probabilities.push_back((text.clone(), json!({
+                        "token": text, "bytes": bytes, "logprob": probabilities.logprob, "top_logprobs": alternatives
+                    })));
+                }
+                let deltas = self.output.push(&text);
+                if self.output.stopped {
+                    self.send_stop();
+                } else {
+                    let clean = self.output.parser.clean() && self.utf8.is_empty();
+                    // the thinking budget: counted after the token is read, closed at a clean point
+                    if self.passes.budget.is_some() && self.output.parser.is_reasoning() {
+                        self.passes.thought += 1;
+                        if self.passes.thought >= self.passes.budget.unwrap_or(usize::MAX) && clean {
+                            self.passes.end = Some(End::Wrap);
+                        }
+                    }
+                    if self.passes.end.is_none() && self.passes.force.is_some() {
+                        if deltas.iter().any(|d| matches!(d, Delta::ToolStart(..) | Delta::Tool(_))) {
+                            self.passes.force = None; // the model is writing a call of its own
+                        } else if self.output.parser.is_content() && clean {
+                            self.passes.end = Some(End::Opens);
+                        }
+                    }
+                    if self.passes.end.is_some() {
+                        self.send_stop();
+                    }
+                }
+                let deltas = self.annotate(deltas);
+                if self.output.in_call() || self.output.stopped {
+                    self.probabilities.clear();
+                }
+                Ok((deltas, None))
+            }
+            Event::Progress { read, total, cache, ms } => {
+                self.passes.live.progress(read, total);
+                // Python `prompt_progress`: nothing to say before the first line or for the last 64 tokens of the read
+                if !self.passes.progress || total == 0 || total - read.min(total) <= PP_DONE_TAIL {
+                    return Ok((Vec::new(), None));
+                }
+                Ok((vec![(Delta::Progress(json!({"total": total, "cache": cache, "processed": read, "time_ms": ms})), None)], None))
+            }
+            Event::Done {
+                completion_tokens,
+                prompt_tokens,
+                reused_tokens,
+                finish_reason,
+                prompt_ms,
+                decode_ms,
+                drafted,
+                accepted,
+            } => {
+                self.passes.spent.prompt_ms += prompt_ms;
+                self.passes.spent.decode_ms += decode_ms;
+                self.passes.spent.generated += completion_tokens;
+                self.passes.spent.drafted += drafted;
+                self.passes.spent.accepted += accepted;
+                self.passes.done += 1;
+                if self.passes.first.is_none() {
+                    self.passes.first = Some((prompt_tokens, reused_tokens));
+                }
+                if finish_reason == "cancel" && !self.output.stopped && self.passes.end.is_none() {
+                    return Err(api_error(
+                        StatusCode::BAD_GATEWAY,
+                        "engine cancelled generation",
+                    ));
+                }
+                let mut deltas = Vec::new();
+                // the pass was ended by the reader to write something into the reply: do that and read the next pass
+                if matches!(self.passes.end, Some(End::Wrap | End::Opens)) && !self.output.stopped {
+                    if self.continue_reply(&mut deltas)? {
+                        return Ok((self.annotate(deltas), None));
+                    }
+                }
+                // the engine's reason, or "stop" when a stop string ended the reply
+                let reason = if self.output.stopped || self.ended { "stop" } else { "length" };
+                if !self.utf8.is_empty() {
+                    let rest = String::from_utf8_lossy(&self.utf8).into_owned();
+                    deltas.extend(self.output.push(&rest));
+                }
+                deltas.extend(self.output.finish(reason));
+                // a stop string ends the reply where it was found: the tokens read so far are the reply's (the engine may have made more before the STOP arrived).
+                // A reply of several passes, or one the reader ended itself, counts the tokens it read and wrote (Python `n`).
+                let completion_tokens = if self.passes.done > 1 || self.passes.end.is_some() {
+                    self.passes.count
+                } else if self.output.stopped {
+                    self.seen
+                } else {
+                    completion_tokens
+                };
+                // later passes read the earlier ones' output as prompt: the usage keeps the first pass's figures
+                let (prompt_tokens, reused_tokens) = self.passes.first.unwrap_or((prompt_tokens, reused_tokens));
+                let timed = timings(prompt_tokens, reused_tokens, completion_tokens, &self.passes.spent);
+                // the turn is given up here, not when the client has read the last chunk
+                self.passes.slot = None;
+                // Python: "tool_calls" only for a turn that ended on its own with every announced call finished; a call cut off keeps the engine's reason
+                let finish = if self.output.whole() && reason == "stop" { "tool_calls" } else if reason == "cancel" { "stop" } else { reason };
+                let finish: &'static str = match finish {
+                    "tool_calls" => "tool_calls",
+                    "length" => "length",
+                    _ => "stop",
+                };
+                self.passes.live.finish(crate::metrics::Ended {
+                    // the record keeps the engine's word (Python's `finish`); "tool_calls" is only what the reply tells the client
+                    finish: if finish == "tool_calls" { "stop" } else { finish },
+                    prompt_tokens: Some(prompt_tokens),
+                    reused: Some(reused_tokens),
+                    completion_tokens: Some(completion_tokens),
+                    prompt_ms: self.passes.spent.prompt_ms,
+                    decode_ms: self.passes.spent.decode_ms,
+                    generated: self.passes.spent.generated,
+                    drafted: self.passes.spent.drafted,
+                    accepted: self.passes.spent.accepted,
+                    cancelled: false,
+                });
+                Ok((
+                    self.annotate(deltas),
+                    Some((
+                        finish,
+                        json!({
+                            "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": {"cached_tokens": reused_tokens},
+                            "completion_tokens_details": {"reasoning_tokens": self.thinking}
+                        }),
+                        Some(timed),
+                    )),
+                ))
+            }
+            Event::Error { message } => Err(api_error(StatusCode::BAD_GATEWAY, message)),
+            Event::Refused { message } => Err(api_error(StatusCode::BAD_REQUEST, message)),
+        }
+    }
+    fn send_stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+
+    /// Write what the reader ended the pass for (the wrap-up that closes the thinking, or a forced call's opening) as if the model had written it,
+    /// and send the next pass: the same prompt, the tokens of this pass, and the extra ones. Returns false when the reply ends instead: no room
+    /// left to answer (it ends as "length", as without a budget), or a stop string was met in the extra text. Nothing here awaits, so a read that
+    /// is dropped (the stream's heartbeat) cannot leave it half done.
+    fn continue_reply(&mut self, deltas: &mut Vec<Delta>) -> Result<bool, ApiError> {
+        let wrap = self.passes.end == Some(End::Wrap);
+        let text = if wrap {
+            self.passes.budget = None;
+            format!("{REASONING_WRAP_UP}{}", self.passes.force.take().unwrap_or_default())
+        } else {
+            let newlines = self.passes.tail.chars().rev().take_while(|c| *c == '\n').count();
+            format!("{}{}", "\n".repeat(2usize.saturating_sub(newlines)), self.passes.force.take().unwrap_or_default())
+        };
+        self.passes.force = None;
+        let extra = self.tokenizer.encode(&text, &[]);
+        if (self.passes.max_new as i64) - (self.passes.count as i64) - (extra.len() as i64) < 1 {
+            return Ok(false); // no room left to answer
+        }
+        for &token in &extra {
+            self.passes.count += 1;
+            if self.output.reasoning_now() {
+                self.thinking += 1;
+            }
+            let bytes = self.tokenizer.bytes(token).ok_or(api_error(StatusCode::BAD_GATEWAY, "engine returned an invalid token"))?;
+            deltas.extend(self.output.push(&String::from_utf8_lossy(bytes)));
+        }
+        if self.output.stopped {
+            return Ok(false);
+        }
+        // the next pass reads everything so far as its prompt; the engine's own cache has most of it
+        let passes = &mut self.passes;
+        passes.generation.prompt_ids.append(&mut passes.seg);
+        passes.generation.prompt_ids.extend_from_slice(&extra);
+        passes.generation.max_tokens = passes.max_new - passes.count;
+        passes.end = None;
+        passes.run = None;
+        if passes.slot.is_none() {
+            passes.slot = passes.turn.take().and_then(|mut turn| turn.try_recv().ok());
+        }
+        let slot = passes.slot.clone().ok_or_else(unavailable)?;
+        let (events, stop) = submit_pass(&passes.api, &passes.generation, true, Turn::Held(slot))?;
+        self.events = events;
+        self.stop = Some(stop);
+        self.ended = false;
+        Ok(true)
+    }
+
+    fn annotate(&mut self, deltas: Vec<Delta>) -> Vec<AnnotatedDelta> {
+        deltas
+            .into_iter()
+            .map(|delta| {
+                let entries = match &delta {
+                    Delta::Text(_, text) => self.take_probabilities(text),
+                    _ => None,
+                };
+                (delta, entries)
+            })
+            .collect()
+    }
+
+    // Delimiters and stop holdback can consume source tokens without emitting them.
+    // Attach entries only when their decoded pieces spell the entire outgoing delta.
+    fn take_probabilities(&mut self, text: &str) -> Option<Vec<Value>> {
+        if self.probabilities.is_empty() {
+            return None;
+        }
+        let mut source = String::new();
+        let mut offsets = Vec::new();
+        for (piece, _) in &self.probabilities {
+            offsets.push(source.len());
+            source.push_str(piece);
+        }
+        for (offset, _) in source.match_indices(text) {
+            if let Some(start) = offsets.iter().position(|&n| n == offset) {
+                let stop = offset + text.len();
+                let end = if stop == source.len() {
+                    Some(offsets.len())
+                } else {
+                    offsets.iter().position(|&n| n == stop)
+                };
+                if let Some(end) = end {
+                    return Some(
+                        self.probabilities
+                            .drain(..end)
+                            .skip(start)
+                            .map(|(_, value)| value)
+                            .collect(),
+                    );
+                }
+            }
+        }
+        self.probabilities.clear();
+        None
+    }
+}
+
+fn decode_prefix(bytes: &[u8]) -> (String, usize) {
+    let mut consumed = 0;
+    let mut text = String::new();
+    while consumed < bytes.len() {
+        match std::str::from_utf8(&bytes[consumed..]) {
+            Ok(valid) => {
+                text.push_str(valid);
+                consumed = bytes.len();
+            }
+            Err(error) => {
+                let end = consumed + error.valid_up_to();
+                text.push_str(std::str::from_utf8(&bytes[consumed..end]).unwrap());
+                consumed = end;
+                if let Some(length) = error.error_len() {
+                    text.push('\u{fffd}');
+                    consumed += length;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    (text, consumed)
+}
+
+#[derive(Clone, Copy)]
+enum Channel {
+    Reasoning,
+    Content,
+}
+
+impl Channel {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Reasoning => "reasoning_content",
+            Self::Content => "content",
+        }
+    }
+}
+
+enum Delta {
+    Text(Channel, String),
+    /// stream_tools: the model has started writing a call
+    ToolStart(String, String),
+    /// stream_tools: a piece of that call's JSON arguments
+    ToolArgs(String, String),
+    Tool(Call),
+    /// llama.cpp's `prompt_progress` (only when the client asked with `return_progress`): the prompt is being read
+    Progress(Value),
+}
+
+/// The Python server's `StopMatcher`: the answer's text cut at the first stop string; what could still be the start of one is held back.
+struct StopMatcher {
+    stops: Vec<String>,
+    held: String,
+    hit: bool,
+}
+
+impl StopMatcher {
+    fn push(&mut self, text: &str) -> String {
+        if self.hit {
+            return String::new();
+        }
+        let buf = format!("{}{}", self.held, text);
+        let first = self.stops.iter().filter_map(|s| buf.find(s.as_str()).map(|i| (i, s))).min_by_key(|(i, _)| *i);
+        if let Some((i, _)) = first {
+            self.held.clear();
+            self.hit = true;
+            return buf[..i].to_string();
+        }
+        let mut keep = 0;
+        for s in &self.stops {
+            let max = s.len().saturating_sub(1).min(buf.len());
+            for k in (keep + 1..=max).rev() {
+                if s.is_char_boundary(k) && buf.is_char_boundary(buf.len() - k) && buf.ends_with(&s[..k]) {
+                    keep = k;
+                    break;
+                }
+            }
+        }
+        self.held = buf[buf.len() - keep..].to_string();
+        buf[..buf.len() - keep].to_string()
+    }
+
+    fn flush(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+}
+
+/// The reply as the client sees it: the parser's events (reasoning, answer, tool calls), the answer cut at a stop string.
+struct Output {
+    parser: Parser,
+    matcher: Option<StopMatcher>,
+    stopped: bool,
+    /// calls announced (`ToolStart`) and calls finished (`Call`), by id: a turn is `tool_calls` only when every announced call finished
+    started: Vec<String>,
+    finished: HashSet<String>,
+    calls: usize,
+}
+
+impl Output {
+    fn new(thinking: bool, stops: Vec<String>, tools: Arc<Vec<Value>>, history: &[String]) -> Self {
+        // the parser takes flat tool dicts (name, parameters), as the Python server hands them over: the declared tools and
+        // the ones the conversation called before (a client's tool set changes between turns)
+        let flat: Vec<Value> = tools.iter().map(|t| tool_function(t).clone()).collect();
+        let flat = crate::normalize::with_history_tools(flat, history);
+        Self {
+            parser: Parser::new(thinking, &flat, true, true, false).streaming(),
+            matcher: (!stops.is_empty()).then(|| StopMatcher { stops, held: String::new(), hit: false }),
+            stopped: false,
+            started: Vec::new(),
+            finished: HashSet::new(),
+            calls: 0,
+        }
+    }
+
+    /// Reasoning is being written (counted when a token arrives, before it is fed: the `</think>` token counts).
+    fn reasoning_now(&self) -> bool {
+        self.parser.reasoning_now()
+    }
+
+    fn in_call(&self) -> bool {
+        self.parser.in_call()
+    }
+
+    fn cut(&mut self, events: Vec<Ev>) -> Vec<Delta> {
+        let mut deltas = Vec::new();
+        for event in events {
+            if self.stopped {
+                break;
+            }
+            match event {
+                Ev::Content(text) => {
+                    let text = match self.matcher.as_mut() {
+                        Some(m) => {
+                            let out = m.push(&text);
+                            self.stopped = m.hit;
+                            out
+                        }
+                        None => text,
+                    };
+                    if !text.is_empty() {
+                        deltas.push(Delta::Text(Channel::Content, text));
+                    }
+                }
+                other => {
+                    // a stop string does not run across a tool call or thinking
+                    if let Some(held) = self.matcher.as_mut().map(StopMatcher::flush).filter(|h| !h.is_empty()) {
+                        deltas.push(Delta::Text(Channel::Content, held));
+                    }
+                    match other {
+                        Ev::Reasoning(text) => {
+                            if !text.is_empty() {
+                                deltas.push(Delta::Text(Channel::Reasoning, text))
+                            }
+                        }
+                        Ev::ToolStart { id, name } => {
+                            self.started.push(id.clone());
+                            self.calls += 1;
+                            deltas.push(Delta::ToolStart(id, name));
+                        }
+                        Ev::ToolArgs { id, text } => deltas.push(Delta::ToolArgs(id, text)),
+                        Ev::Call(call) => {
+                            if !self.started.contains(&call.id) {
+                                self.calls += 1;
+                            }
+                            self.finished.insert(call.id.clone());
+                            deltas.push(Delta::Tool(call));
+                        }
+                        Ev::Content(_) => unreachable!(),
+                    }
+                }
+            }
+        }
+        deltas
+    }
+
+    fn push(&mut self, text: &str) -> Vec<Delta> {
+        if self.stopped {
+            return Vec::new();
+        }
+        let events = self.parser.feed(text);
+        self.cut(events)
+    }
+
+    /// The end of the turn: what the parser and the stop matcher still hold.
+    fn finish(&mut self, reason: &str) -> Vec<Delta> {
+        let mut deltas = Vec::new();
+        if !self.stopped {
+            let events = self.parser.finish(Some(reason));
+            deltas.extend(self.cut(events));
+        }
+        if !self.stopped {
+            if let Some(held) = self.matcher.as_mut().map(StopMatcher::flush).filter(|h| !h.is_empty()) {
+                deltas.push(Delta::Text(Channel::Content, held));
+            }
+        }
+        deltas
+    }
+
+    /// Python: `tool_calls` only when the turn ended on its own and every call that was announced was finished.
+    fn whole(&self) -> bool {
+        self.calls > 0 && self.started.iter().all(|id| self.finished.contains(id))
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the Q6 pack and the pinned Python oracle"]
+fn qwen4_prompt_oracle() {
+    #[derive(Deserialize)]
+    struct Fixture {
+        request: Request,
+        rendered: String,
+        ids: Vec<u32>,
+        decoded: Vec<u8>,
+    }
+
+    let pack = std::env::var_os("STRATA_API_TOKENIZER").unwrap();
+    let tokenizer = Tokenizer::load(std::path::Path::new(&pack)).unwrap();
+    let fixture = std::env::var_os("STRATA_API_PROMPT_ORACLE").unwrap();
+    let fixtures: Vec<Fixture> = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
+    for (index, fixture) in fixtures.into_iter().enumerate() {
+        let request = fixture.request;
+        let effort = prompt::template_effort(request.reasoning_effort.as_ref(), request.reasoning.as_ref(), request.chat_template_kwargs.as_ref(), &py_repr).unwrap();
+        let rendered = prompt::render(
+            &tokenizer,
+            &request.messages,
+            &request.tools,
+            effort,
+            true,
+        )
+        .unwrap();
+        assert_eq!(rendered.text, fixture.rendered, "prompt {index}");
+        let encoded = tokenizer.encode(&rendered.text, &rendered.plain);
+        assert_eq!(encoded, fixture.ids, "token IDs {index}");
+        let decoded: Vec<_> = encoded
+            .into_iter()
+            .flat_map(|id| tokenizer.bytes(id).unwrap().iter().copied())
+            .collect();
+        assert_eq!(decoded, fixture.decoded, "decoded bytes {index}");
+    }
+}
+
+/// `strata-api --parse`: the output parser alone, for the differential check against the Python server's OutputParser
+/// (bench/serve/parser_oracle.py). One JSON object per line in (`text`, `tools`, `thinking`, `finish`), one out (`got`).
+pub fn parse_lines(input: &str) -> String {
+    let mut out = String::new();
+    for line in input.lines().filter(|l| !l.trim().is_empty()) {
+        let row: Value = serde_json::from_str(line).expect("a JSON line");
+        let tools: Vec<Value> = row["tools"].as_array().cloned().unwrap_or_default();
+        let thinking = row["thinking"].as_bool().unwrap_or(false);
+        let text = row["text"].as_str().unwrap_or("");
+        let finish = row["finish"].as_str().unwrap_or("stop");
+        let w = crate::toolparse::parse_whole(text, &tools, thinking, finish);
+        let calls: Vec<Value> = w.calls.into_iter().map(|c| json!([c.name, Value::Object(c.arguments)])).collect();
+        let mut got = json!({"content": w.content, "reasoning": w.reasoning, "calls": calls, "unread": w.unread, "notes": w.notes});
+        if std::env::var("PARSE_STREAM").is_ok_and(|v| v == "1") {
+            got["announced"] = json!(w.announced.iter().map(|(n, a)| json!([n, a])).collect::<Vec<_>>());
+        }
+        out.push_str(&json!({"name": row["name"], "got": got}).to_string());
+        out.push('\n');
+    }
+    out
+}

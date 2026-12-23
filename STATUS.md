@@ -2,6 +2,9 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
+- **Merged into `seamless` (2026-12-23), not deployed on the P5000s:** the memory fix and the server's per-request cost (SC144-13 / SC144-14, was `seamless-mem-t052`; deploy with
+  `tools/seamless/deploy_sc144.sh install`), the embedding review fixes (was `embed-cpu-fixes`), and the Rust server `crates/strata-api` (`docs/RUST_SERVER.md`; not run on a P5000 yet, see the note at its top).
+
 - **Ready to deploy (branch `seamless-mem-t052`, 2026-12-22): SC144-14, the server's per-request cost.** A 75 MB / 28k-message request cost ~3 s before prefill (parse 0.6 s + two 1.3 s hash passes). `seamless.py` now takes the hash chain over from the last request (next request 0.11 s, no client change), and a `strata_base` protocol lets chatus send only the messages after the compacted part (`docs/SEAMLESS_BASE_PROTOCOL.md`; prompt for chatus in `docs/prompts/`). Deploy: `deploy_sc144.sh install` (installs `seamless.py` and `seamless_memory.md`), then `patch -p1 < tools/seamless/server/server-seamless-base.patch` in the install's `terminal/`.
 
 - **Ready to deploy (branch `seamless-mem-t052`, 2026-12-22): seamless memory fix SC144-13 / T052** — a rewritten memory could say "see previous memory" and lose every older fact (`docs/SEAMLESS_MEMORY_FIX.md`). Server-side only: `deploy_sc144.sh install` (now also installs `seamless_memory.md`), then `llama-ctl use rc2-144k`. Offline tests pass; replay + soak evidence from the RTX line.

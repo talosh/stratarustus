@@ -17,6 +17,7 @@ it can be compacted only in the middle of the task. After each compaction, in a 
 asked for a fact that is now only in the memory and for the output path from the user's message.
 """
 import argparse
+import base64
 import json
 import os
 import random
@@ -38,6 +39,8 @@ def now():
 def http(url, body=None, headers=None, timeout=900, stream=False, cancel_after=None):
     """-> (status, text, usage, ttft, wall, header) for a chat request; a JSON body otherwise."""
     h = {"Content-Type": "application/json", **(headers or {})}
+    if os.environ.get("SOAK_API_KEY"):                      # a server that wants a key (the Rust one always does)
+        h.setdefault("Authorization", "Bearer " + os.environ["SOAK_API_KEY"])
     req = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None, headers=h)
     t0 = time.monotonic()
     try:
@@ -84,7 +87,7 @@ class Log:
 
 
 def engine_pid():
-    for p in subprocess.run(["pgrep", "-f", "stratarustus-prod/bin/strata-wm"], capture_output=True, text=True).stdout.split():
+    for p in subprocess.run(["pgrep", "-f", "bin/strata-wm --serve"], capture_output=True, text=True).stdout.split():
         try:
             if os.readlink(f"/proc/{p}/exe").endswith("strata-wm"):
                 return int(p)
@@ -108,8 +111,9 @@ def sampler(a, log, stop):
                              capture_output=True, text=True).stdout.split()
         ep = engine_pid()
         sp = None
-        for p in subprocess.run(["pgrep", "-f", "serve/server.py --engine strata"], capture_output=True, text=True).stdout.split():
-            sp = int(p)
+        for pattern in ("serve/server.py --engine strata", "strata-api 127.0.0.1:"):        # the Python server, or the Rust one
+            for p in subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True).stdout.split():
+                sp = int(p)
         try:
             with urllib.request.urlopen(a.url + "/v1/seamless", timeout=10) as r:
                 st = json.loads(r.read())
@@ -170,14 +174,17 @@ def main():
     ap.add_argument("--task", action="store_true", help="one user message, then tool calls only")
     ap.add_argument("--think", action="store_true", help="with --task: thinking on, and every scripted reply carries a "
                     "thought that the client sends back (as chatus does; the server keeps the newest ones)")
+    ap.add_argument("--docs-only", action="store_true", help="filler from docs/**/*.md only: a fact spliced into the middle of source code reads "
+                    "as an injected instruction and the model refuses to confirm it (seen on the Rust-server soak of 2026-12-23)")
+    ap.add_argument("--picture", help="with --task: a picture file sent with the task message and in every 8th tool result")
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     rng = random.Random(a.seed)
     log = Log(out / "soak.jsonl")
     root = Path(__file__).resolve().parents[2]
-    corpus = "\n\n".join(p.read_text(encoding="utf-8", errors="replace") for p in
-                         sorted((root / "docs").rglob("*.md")) + sorted((root / "crates").rglob("*.rs")) if p.is_file())
+    files = sorted((root / "docs").rglob("*.md")) + ([] if a.docs_only else sorted((root / "crates").rglob("*.rs")))
+    corpus = "\n\n".join(p.read_text(encoding="utf-8", errors="replace") for p in files if p.is_file())
     corpus = re.sub(r"\n{3,}", "\n\n", corpus)
     stop = threading.Event()
     threading.Thread(target=sampler, args=(a, log, stop), daemon=True).start()
@@ -251,6 +258,9 @@ def main():
                         replaced=replaced, prompt_tokens=(u2 or {}).get("prompt_tokens"))
                 print(f"{now()} turn {turn}: compacted (replaced {replaced}), prompt {(usage or {}).get('prompt_tokens')}: "
                       f"recall locker {facts.index(f) + 1} {'OK' if ok else 'MISS ' + repr(str(t2)[:40])}", flush=True)
+                if not ok:   # the whole request, to replay against another build
+                    with open(os.path.join(a.out, f"miss-{turn}.json"), "w") as fh:
+                        json.dump({"status": st2, "answer": t2, "header": h2, "messages": msgs[:-1] if st2 == 200 else msgs}, fh)
         if time.monotonic() >= next_other:
             other(a, log, rng)
             next_other = time.monotonic() + a.other_every_s * rng.uniform(0.7, 1.3)
@@ -269,6 +279,11 @@ def task_main(a, log, rng, corpus):
             {"role": "user", "content": f"Read all the files under /srv/notes one by one and keep track of every locker code you see. "
                                         f"When everything is read, the report goes to {target}. Don't stop to ask me anything."}]
     url, hdrs = a.url + "/v1/chat/completions", {"X-Strata-Seamless": "1"}
+    pic = None
+    if a.picture:
+        data = base64.b64encode(Path(a.picture).read_bytes()).decode()
+        pic = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}}
+        msgs[1] = {"role": "user", "content": [{"type": "text", "text": msgs[1]["content"]}, pic]}
     base = {"tools": tools, "stream": True, "stream_options": {"include_usage": True},
             "chat_template_kwargs": {"enable_thinking": bool(getattr(a, "think", False))}}
     facts, asked, replaced_seen, turn = [], 0, 0, 0
@@ -295,7 +310,8 @@ def task_main(a, log, rng, corpus):
                                           + corpus[(pos * 7) % max(1, len(corpus) - 700):][:600]
                                           + f" Next I read {path} and keep going until every part is read.")
         msgs += [reply,
-                 {"role": "tool", "tool_call_id": cid, "content": body}]
+                 {"role": "tool", "tool_call_id": cid,
+                  "content": [{"type": "text", "text": body}, pic] if pic and turn % 8 == 4 else body}]
         st, text, usage, ttft, wall, hdr = http(url, {"messages": msgs, "max_tokens": 200 if getattr(a, "think", False) else 120,
                                                       "temperature": 0.7, **base},
                                                 headers=hdrs, stream=True)
