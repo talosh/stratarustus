@@ -25,6 +25,11 @@ Bitwise unless the row says otherwise: output ids do not depend on them. "Force"
 |---|---|---|---|
 | `WM_TC=0` | on, sm_75 | - | T006/T007: INT8 tensor-core GEMMs of the prompt (dense and experts) |
 | `WM_TC_WIDE=0` | on, sm_75 | - | T027: 32 weight rows per warp in the large dense GEMMs, above 128 tokens |
+| `WM_TC_LATE=0` | on, sm_75 | - | T092: the expert gate/up kernel asks for its next weight block late: no register spills |
+| `WM_TC_FINE=0` | on, sm_75 | - | T096: GatedResidual down in small tiles, up to 576 tokens |
+| `WM_GEMM_FILL=0` | on, sm_75 | `=1` | T095/T099: router (and other f32) GEMMs take the smallest tile that still runs as one wave of blocks |
+| `WM_QSA_FILL=0` | on, sm_75 | `=1` | T100: the same for the indexer projections, with the router's kernel design |
+| `WM_GDN_KEEP=0` | on, sm_75 | `=1` | T098: GDN recurrence with 2 warps per column set, k kept in registers |
 | `WM_Q8T_TU=0` | on, sm_70+ | - | T008: verify matvec grid and load-ahead |
 | `WM_MOE_CONC=0` | on, sm_70+ | `=1` | T009: shared expert as a parallel graph branch |
 | `WM_QFUSE=0` | on, sm_70+ | - | T012: activation quantise inside the matvec (`WM_QFUSE_W`: warps per CTA, 16) |
@@ -71,7 +76,7 @@ the side stream needs both slots.
 1. `WM_GPU_TESTS=1 cargo test --release -p wm-cuda`, `strata-wm window-test`, `tools/check_isa.sh <binary>`.
 2. Greedy ids == MTP ids at 8K and 32K, and == the previous commit.
 3. Determinism, for anything that touches streams, events or scratch: `bench/qual/determinism.sh <binary> <8K tokens> 20`.
-   All hashes must equal each other and RC2's (eb830047 on the 8K fixture). Equal ids are not enough (T022).
+   All hashes must equal each other and the production binary's (34ecde31 71352af9 on the 8K fixture, 2026-12-23; RC2's was eb830047). Equal ids are not enough (T022).
 4. `bench/qual/pascal_code.py` and `launch_compare.py` (T024).
 5. `bench/qual/serve_turns.py` when state that lives between requests changes.
 6. A change that is not bitwise: `bench/qual/kl_paired.py`, with the threshold written down first. `WM_ACT=f32` runs the

@@ -110,6 +110,11 @@ __global__ void __launch_bounds__(128) gdn_rule_io_k(const float* __restrict__ c
 // nk K heads, nv V heads (V head j uses K head j % nk); C = 128 (2 nk + nv) channels.
 // raw [C] = W_qkv x (q | k | v); conv_w [C][4]; conv_state [3][C] (updated); c [C] scratch; z [nv*128]; b, a [nv];
 // A = ssm_a (-exp(A_log)) [nv]; dt_bias [nv]; norm [128]; S [nv][128][128] (updated); o [nv*128].
+// T098: WM_GDN_KEEP forces gdn_rec_keep_k off (0) or on; unset: on from sm_75 (never measured on a P5000)
+static bool gdn_keep() {
+    static const bool on = [] { const char* e = getenv("WM_GDN_KEEP"); return e ? e[0] != '0' : wm_cc() >= 75; }();
+    return on;
+}
 extern "C" int wm_gdn_step(const float* raw, const float* conv_w, float* conv_state, float* c, const float* z, const float* b,
                            const float* a, const float* A, const float* dt_bias, const float* norm, float* S, float* o, float eps,
                            int nk, int nv, void* stream) {
@@ -339,6 +344,126 @@ __global__ void __launch_bounds__(128) gdn_rec_pipe_k(const float* __restrict__ 
 #pragma unroll
     for (int kk = 0; kk < KP; ++kk) Sj[kk * DV] = s[kk];
 }
+// T098: gdn_rec_pipe_k with 2 warps of 64 kk. Handing the running sums on costs the same whatever a warp's share, so two parts
+// beat four (and eight lose); the k values that extended s . k(i + 1) stay in registers for the next row's update, a third fewer
+// shared-memory reads. Every term in the same order: bitwise equal. x1.19 at 256-2048 rows on 72 SMs.
+__global__ void __launch_bounds__(64) gdn_rec_keep_k(const float* __restrict__ c, int C, const float* __restrict__ qk, const float* __restrict__ bv,
+                                                     const float* __restrict__ av, int ld, const float* __restrict__ A, const float* __restrict__ dt_bias,
+                                                     float* __restrict__ S, float* __restrict__ oraw, int NK, int NV, int t) {
+    constexpr int P = 2, KP = DK / P, TH = 32 * P, NF = DK / TH;
+    __shared__ __align__(16) float q[3][DK], k[3][DK];  // rows i, i + 1 in use, i + 2 arriving
+    __shared__ float dec[2][128], bet[2][128], cs[32], co[32];
+    const int j = blockIdx.x, kh = j % NK, tid = threadIdx.x, lane = tid & 31, w = tid >> 5, col = blockIdx.y * 32 + lane, k0 = w * KP;
+    float* Sj = S + (size_t) j * DK * DV + (size_t) k0 * DV + col;
+    float s[KP];
+#pragma unroll
+    for (int kk = 0; kk < KP; ++kk) s[kk] = Sj[kk * DV];
+    const float Aj = A[j], dtb = dt_bias[j];
+    const float* qkb = qk + (size_t) kh * 2 * DK;
+    const size_t qs = (size_t) NK * 2 * DK;
+    const float* cv = c + 2 * NK * DK + j * DV + col;
+    float qn[NF], kn[NF];
+    auto req = [&](int i) {
+        const float* p = qkb + (size_t) min(i, t - 1) * qs;
+#pragma unroll
+        for (int u = 0; u < NF; ++u) {
+            const int d = tid + TH * u;
+            qn[u] = __ldg(p + d), kn[u] = __ldg(p + DK + d);
+        }
+    };
+    auto put = [&](int slot, const float* a, const float* b) {
+#pragma unroll
+        for (int u = 0; u < NF; ++u) {
+            const int d = tid + TH * u;
+            q[slot][d] = a[u], k[slot][d] = b[u];
+        }
+    };
+    auto scal = [&](int i) {
+#pragma unroll
+        for (int u = 0; u < NF; ++u) {
+            const int d = tid + TH * u, r = i + d;
+            if (r < t) {
+                const float a = av[(size_t) r * ld + j] + dtb;
+                const float g = Aj * (a > 20.f ? a : log1pf(__expf(a)));
+                dec[(i >> 7) & 1][d] = __expf(g);
+                bet[(i >> 7) & 1][d] = sigm(bv[(size_t) r * ld + j]);
+            }
+        }
+    };
+    req(0);
+    put(0, qn, kn);
+    req(1);
+    put(1, qn, kn);
+    req(2);
+    scal(0);
+    float vn = __ldg(cv);
+    __syncthreads();
+    float4 q4[KP / 4], n4[KP / 4];
+#pragma unroll
+    for (int u = 0; u < KP / 4; ++u) n4[u] = *(const float4*) &k[0][k0 + 4 * u];
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        if (w == p) {
+            float a = p ? cs[lane] : 0.f;
+#pragma unroll
+            for (int kk = 0; kk < KP; kk += 4) {
+                a = fmaf(s[kk], n4[kk / 4].x, a);
+                a = fmaf(s[kk + 1], n4[kk / 4].y, a);
+                a = fmaf(s[kk + 2], n4[kk / 4].z, a);
+                a = fmaf(s[kk + 3], n4[kk / 4].w, a);
+            }
+            cs[lane] = a;
+        }
+        __syncthreads();
+    }
+    int cur = 0, nxt = 1, arr = 2;
+    for (int i = 0; i < t; ++i) {
+        const float vv = vn, beta = bet[(i >> 7) & 1][i & 127], decay = dec[(i >> 7) & 1][i & 127];
+        vn = __ldg(cv + (size_t) min(i + 1, t - 1) * C);
+        float qa[NF], ka[NF];
+#pragma unroll
+        for (int u = 0; u < NF; ++u) qa[u] = qn[u], ka[u] = kn[u];
+        req(i + 3);
+        const float delta = (vv - decay * cs[lane]) * beta;
+#pragma unroll
+        for (int kk = 0; kk < KP; kk += 4) {
+            const float4 k4 = n4[kk / 4];
+            s[kk] = fmaf(s[kk], decay, k4.x * delta);
+            s[kk + 1] = fmaf(s[kk + 1], decay, k4.y * delta);
+            s[kk + 2] = fmaf(s[kk + 2], decay, k4.z * delta);
+            s[kk + 3] = fmaf(s[kk + 3], decay, k4.w * delta);
+        }
+#pragma unroll
+        for (int u = 0; u < KP / 4; ++u) q4[u] = *(const float4*) &q[cur][k0 + 4 * u], n4[u] = *(const float4*) &k[nxt][k0 + 4 * u];
+        __syncthreads();  // both warps have read cs of the last row
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+            if (w == p) {
+                float out = p ? co[lane] : 0.f, skv = p ? cs[lane] : 0.f;
+#pragma unroll
+                for (int u = 0; u < KP / 4; ++u) {
+                    const float qv[4] = {q4[u].x, q4[u].y, q4[u].z, q4[u].w}, nv[4] = {n4[u].x, n4[u].y, n4[u].z, n4[u].w};
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) {
+                        out = fmaf(s[4 * u + v], qv[v], out);
+                        skv = fmaf(s[4 * u + v], nv[v], skv);
+                    }
+                }
+                cs[lane] = skv;
+                if (p == P - 1) oraw[(size_t) i * NV * DV + j * DV + col] = out;
+                else co[lane] = out;
+            }
+            if (p + 1 < P) __syncthreads();
+        }
+        put(arr, qa, ka);
+        if (((i + 1) & 127) == 0) scal(i + 1);
+        __syncthreads();
+        const int x = cur;
+        cur = nxt, nxt = arr, arr = x;
+    }
+#pragma unroll
+    for (int kk = 0; kk < KP; ++kk) Sj[kk * DV] = s[kk];
+}
 __global__ void __launch_bounds__(128) gdn_out_seq_k(const float* __restrict__ oraw, const float* __restrict__ z, int ld, const float* __restrict__ norm,
                                                      float* __restrict__ o, int ldo, float eps, int NV) {
     __shared__ float sh[4];
@@ -382,7 +507,8 @@ extern "C" int wm_gdn_seq(const float* raw, const float* z, const float* b, cons
     static const int rec = [] { const char* e = getenv("WM_GDN_REC"); return e ? atoi(e) : 1; }();
     const int mode = t < 16 ? 0 : rec;
     const dim3 g(nv, DV / 32);
-    if (mode == 1) gdn_rec_pipe_k<<<g, 128, 0, s>>>(sc.c, C, sc.qk, b, a, ld, A, dt_bias, S, sc.oraw, nk, nv, t);
+    if (mode == 1 && gdn_keep()) gdn_rec_keep_k<<<g, 64, 0, s>>>(sc.c, C, sc.qk, b, a, ld, A, dt_bias, S, sc.oraw, nk, nv, t);
+    else if (mode == 1) gdn_rec_pipe_k<<<g, 128, 0, s>>>(sc.c, C, sc.qk, b, a, ld, A, dt_bias, S, sc.oraw, nk, nv, t);
     else gdn_rec_seq_k<<<g, 32, 0, s>>>(sc.c, C, sc.qk, b, a, ld, A, dt_bias, S, sc.oraw, nk, nv, t);
     gdn_out_seq_k<<<dim3(t, nv), 128, 0, s>>>(sc.oraw, z, ld, norm, o, ldo, eps, nv);
     return (int) cudaGetLastError();

@@ -364,3 +364,15 @@ Q6, `WM_Q8_PLANES=1 WM_GRAPH=1`, 400 new tokens, source-code fixtures; run `t6k-
 | 32K | 2285 → **3722** (+62.9%) | 124.8 → **134.3** (+7.7%) | 161.7 → **172.5** (+6.7%) | 15.1 → 15.1 GiB |
 | 96K | 2023 → **3593** (+77.6%) | 119.8 → **129.8** (+8.3%) | 166.6 → **176.6** (+6.0%) | 15.5 → 15.8 GiB |
 | 128K | 1939 → **3500** (+80.5%) | 118.5 → **127.5** (+7.6%) | 143.9 → **152.1** (+5.7%) | 15.8 → 16.1 GiB |
+
+## 2x Quadro RTX 6000, branch `rtx-t030-reads`: prompt launches that fill the card (T092, T095–T100), 2026-12-23
+
+Q6, H2 split, context 147456; run `t6k-fill`. Output identical in every run. Not measured on P5000.
+
+| Prompt | Production (f83a3dd) → this branch, t/s | Prompt | Switches off → on, t/s |
+|---|---|---|---|
+| 8K | 3544 → **3704** (+4.5%) | 256 | 1570 → **1901** (+23%) |
+| 32K | 4050 → **4184** (+3.3%) | 512 | 2346 → **2709** (+16%) |
+| 64K | 3948 → **4081** (+3.4%) | 1024 | 3168 → **3430** (+9%) |
+
+Decode within 1% (it does not use these kernels).

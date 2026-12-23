@@ -1,6 +1,30 @@
 # STATUS — branch `seamless-rtx` (2x Quadro RTX 6000) — 2026-12-23
 
-Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T090). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T100). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+
+## 2026-12-23 evening: launches that leave the card idle (T030, T091–T100), branch `rtx-t030-reads`
+
+**Not deployed, not pushed.** Prompted by VectorWare's "Beating optimized CUDA with ordinary Rust". Its compiler fits neither of our cards; two
+of its principles applied to our CUDA kernels: every lane busy, and more work per read. `bench/m5/nsys_fill.py` lists the launches with too few
+blocks: 22% of the kernel time of a 32K prompt, far more of a short one (a 256-token prompt ran the router on 5 of 72 SMs).
+
+| Prompt tokens | 256 | 512 | 1024 | 1536 | 2048 | 4096 | 8192 |
+|---|---|---|---|---|---|---|---|
+| Prompt t/s, switches off → on (one process, interleaved) | 1570 → 1901 | 2346 → 2709 | 3168 → 3430 | 3235 → 3599 | 3408 → 3457 | 3736 → 3877 | 3843 → 3998 |
+| Gain ± standard error | 22.7 ± 1.2% | 16.2 ± 0.7% | 8.6 ± 0.5% | 11.4 ± 2.2% | 2.6 ± 0.9% | 3.6 ± 1.6% | 4.0 ± 0.8% |
+
+Against the production binary (`engine_ab.py`, p n n p, identical output): 8K 3544 → 3704 (+4.5%), 32K 4050 → 4184 (+3.3%), 64K 3948 → 4081 (+3.4%) t/s;
+decode within 1%. Run package: `bench/runs/t6k-fill/`.
+
+Five switches, all bitwise, on from sm_75 (`HANDOVER.md`): `WM_GEMM_FILL`, `WM_QSA_FILL`, `WM_GDN_KEEP`, `WM_TC_LATE`, `WM_TC_FINE`. Pascal machine code
+unchanged (`pascal_code.py`: 789 kernels identical, 0 changed). Decode does not use these kernels.
+
+- **The cards run at their 260 W limit during prompts** (`clocks_throttle_reasons` 0x4, 1860 → 1620 MHz over a minute), so a kernel's gain only partly
+  reaches the prompt. Next gains must save energy (reads, conversions), not only time.
+- **Next, by size (a guess from the profile, nothing measured):** the GDN recurrence is still 9.9% of a 2048-token prompt, on 64 blocks of 2 warps. Two prompt
+  chunks in flight, one layer apart, would run other kernels beside it; needs a second set of prompt buffers.
+- For the P5000: PS-10 to PS-12 in `docs/SPEED_BACKLOG.md`.
+- Before deploying: a picture and the live feed (not run here), then `engine_ab.py` again on the merged build.
 
 ## 2026-12-22 overnight (T056–T067)
 
