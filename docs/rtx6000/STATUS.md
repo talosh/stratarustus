@@ -1,6 +1,33 @@
 # STATUS — branch `seamless-rtx` (2x Quadro RTX 6000) — 2026-12-23
 
-Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T090). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T100). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+
+## 2026-12-23 evening: launches that leave the card idle (T030, T091–T100)
+
+**Installed in production 2026-12-23 23:33 UTC** (398c176, strata-wm dc76b1a9; with it the merged engine of T090). Rollback: copy `bin/strata-wm.seamless-rtx-em7-f83a3dd`
+over `bin/strata-wm` and `VERSION.seamless-rtx-em7-f83a3dd` over `VERSION`, then `sudo llama-ctl restart`. Prompted by VectorWare's "Beating optimized CUDA with ordinary Rust". Its compiler fits neither of our cards; two
+of its principles applied to our CUDA kernels: every lane busy, and more work per read. `bench/m5/nsys_fill.py` lists the launches with too few
+blocks: 22% of the kernel time of a 32K prompt, far more of a short one (a 256-token prompt ran the router on 5 of 72 SMs).
+
+| Prompt tokens | 256 | 512 | 1024 | 1536 | 2048 | 4096 | 8192 |
+|---|---|---|---|---|---|---|---|
+| Prompt t/s, switches off → on (one process, interleaved) | 1570 → 1901 | 2346 → 2709 | 3168 → 3430 | 3235 → 3599 | 3408 → 3457 | 3736 → 3877 | 3843 → 3998 |
+| Gain ± standard error | 22.7 ± 1.2% | 16.2 ± 0.7% | 8.6 ± 0.5% | 11.4 ± 2.2% | 2.6 ± 0.9% | 3.6 ± 1.6% | 4.0 ± 0.8% |
+
+Against the production binary (`engine_ab.py`, p n n p, identical output): 8K 3544 → 3704 (+4.5%), 32K 4050 → 4184 (+3.3%), 64K 3948 → 4081 (+3.4%) t/s;
+decode within 1%. Run package: `bench/runs/t6k-fill/`.
+
+Five switches, all bitwise, on from sm_75 (`HANDOVER.md`): `WM_GEMM_FILL`, `WM_QSA_FILL`, `WM_GDN_KEEP`, `WM_TC_LATE`, `WM_TC_FINE`. Pascal machine code
+unchanged (`pascal_code.py`: 789 kernels identical, 0 changed). Decode does not use these kernels.
+
+- **The cards run at their 260 W limit during prompts** (`clocks_throttle_reasons` 0x4, 1860 → 1620 MHz over a minute), so a kernel's gain only partly
+  reaches the prompt. Next gains must save energy (reads, conversions), not only time.
+- **Next, by size (a guess from the profile, nothing measured):** the GDN recurrence is still 9.9% of a 2048-token prompt, on 64 blocks of 2 warps. Two prompt
+  chunks in flight, one layer apart, would run other kernels beside it; needs a second set of prompt buffers.
+- For the P5000: PS-10 to PS-12 in `docs/SPEED_BACKLOG.md`.
+- **Gate before installing** (old engine f83a3dd against this binary): `vision_text_ab.py --vision` 475 / 475 lines, `feed_ab.py` 235 / 235 lines, `rust_real_gate.py --pictures`
+  39 / 40 cases equal; the 40th (`picture-tool-result-broken`) has a Python object address in its prompt and differs between two calls on the same engine too. **After installing**, on :8080:
+  `vision_test.py` 10 / 10, `rust_routes_live.py` (live text, unload, load), embeddings, NVLink line. Then `llama-ctl use off`, as it was found.
 
 ## 2026-12-22 overnight (T056–T067)
 
@@ -48,7 +75,7 @@ production** (the owner asked for the branches): `tools/seamless/server/seamless
 **Rust server (`docs/RUST_SERVER.md`; T071-T089): every route and setting the Python server has for this engine**, refused at the start where it is another engine's. On the final
 binary with the real engine (T089): 38 / 39 gate cases equal (the 39th holds a Python object address), chatus's `bench_context` passes, live routes equal in kind, 20 min agent soak
 199 / 199 turns, recall 32 / 32, 15 compactions, none failed. First token of a warm follow-up 69-85 ms against 79-141 ms (32K-100K), decode equal. 66 MB chat: 0.23 s a turn (Python 2.62 s).
-**In production here since 2026-12-23 12:53 UTC** (strata-api c51152bd, engine unchanged: seamless-rtx-em7 f83a3dd). Back to Python: `tools/serve/cutover.sh disable; llama-ctl use 144k q6`.
+**In production here since 2026-12-23 12:53 UTC** (strata-api c51152bd; engine: first section). Back to Python: `tools/serve/cutover.sh disable; llama-ctl use 144k q6`.
 The merged engine is not installed here: same output and speed, so nothing to gain yet but the embedding review fixes.
 Switch: `tools/serve/cutover.sh install | enable | disable | uninstall | status`, then `llama-ctl use 144k q6`.
 

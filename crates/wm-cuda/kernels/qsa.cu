@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 #include <cstdlib>
 #include <cmath>
+#include "cc.cuh"
 
 namespace {
 constexpr int IHD = 128, IH = 4, GRP = 4, BUDGET = 2048, KGR = BUDGET / GRP, NSEL = BUDGET + GRP - 1, RING = 1024;
@@ -579,6 +580,7 @@ __global__ void __launch_bounds__(256) bf16_gemm_k(const void* __restrict__ W, i
         }
     }
 }
+#include "fgemm.cuh"
 static bool gemm_on(int t) {
     static int on = -1;
     if (on < 0) {
@@ -601,6 +603,16 @@ __global__ void qsa_ring_put_k(const float* __restrict__ src, float* __restrict_
 extern "C" int wm_qsa_proj(const void* wk, const void* wq, int wf32, const float* x, int x_stride, float* raw_all, float* q_all, int t, void* stream) {
     if (t < 1 || x_stride % 4) return 1;
     cudaStream_t s = (cudaStream_t) stream;
+    if (t >= 64 && qsa_fill()) {  // T100: bitwise bf16_gemm_k
+        if (wf32) {
+            fgemm<float, true, false>((const float*) wk, x, x_stride, raw_all, IHD, IHD, 2048, t, s);
+            fgemm<float, true, false>((const float*) wq, x, x_stride, q_all, IH * IHD, IH * IHD, 2048, t, s);
+        } else {
+            fgemm<uint16_t, true, false>((const uint16_t*) wk, x, x_stride, raw_all, IHD, IHD, 2048, t, s);
+            fgemm<uint16_t, true, false>((const uint16_t*) wq, x, x_stride, q_all, IH * IHD, IH * IHD, 2048, t, s);
+        }
+        return (int) cudaGetLastError();
+    }
     bf16_gemm_k<<<dim3(IHD / 64, (t + 63) / 64), 256, 0, s>>>(wk, wf32, x, x_stride, raw_all, IHD, IHD, 2048, nullptr, t, 0, 0);
     bf16_gemm_k<<<dim3(IH * IHD / 64, (t + 63) / 64), 256, 0, s>>>(wq, wf32, x, x_stride, q_all, IH * IHD, IH * IHD, 2048, nullptr, t, 0, 0);
     return (int) cudaGetLastError();

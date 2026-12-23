@@ -658,14 +658,7 @@ __global__ void moe_combine_k(const float* __restrict__ yp, const float* __restr
     y[i] = s;
 }
 
-// V11: weights as f32 or BF16 (widened exactly: bits << 16), so a BF16 copy gives the f32 copy's products
-__device__ __forceinline__ float ldw(const float* p) { return __ldg(p); }
-__device__ __forceinline__ float ldw(const uint16_t* p) { return __uint_as_float((uint32_t) __ldg(p) << 16); }
-__device__ __forceinline__ float4 ldw4(const float* p) { return __ldg((const float4*) p); }
-__device__ __forceinline__ float4 ldw4(const uint16_t* p) {
-    const uint2 u = __ldg((const uint2*) p);
-    return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16), __uint_as_float(u.y & 0xffff0000u));
-}
+#include "fgemm.cuh"
 // ---- f32 GEMM (PLE projections): tile 64 rows x 32 tokens, K step 32
 template <int BM, int BN, typename W = float>
 __global__ void __launch_bounds__(256) sgemm_k(const W* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int k, int t) {
@@ -1698,6 +1691,9 @@ static int sgemm_any(const W* w, const float* x, float* y, int rows, int k, int 
         const char* e = getenv("WM_SGEMM2");
         v2 = !(e && e[0] == '0');
     }
+    if (v2 && k % 32 == 0 && t >= 64 && gemm_fill() &&
+        (rows > 64 && rows % 64 == 1 ? fgemm<W, false, true>(w, x, k, y, rows, rows, k, t, (cudaStream_t) s) : fgemm<W, false, false>(w, x, k, y, rows, rows, k, t, (cudaStream_t) s)))
+        return (int) cudaGetLastError();
     if (v2 && k % 32 == 0 && t >= 64)
         sgemm2_k<W><<<dim3((rows + 63) / 64, (t + 127) / 128), 256, 0, (cudaStream_t) s>>>(w, x, y, rows, k, t);
     else
@@ -1755,7 +1751,9 @@ int wm_gr_chunk_inj(float* h, const float* o, const float* nw, const uint8_t* wd
     }
     gr_norm_rows_k<<<dim3(HC, t), 256, 0, st>>>(h, nw, rstd, eps, xq, xd, o, inj);
     const bool tc = tc_on();
-    if (tc) mmq_tc_k<false><<<dim3((t + 63) / 64, (R + 127) / 128), 256, 0, st>>>(wd, nullptr, xq, xd, pre, R, H, t);
+    if (tc && tc_fine(R, t) && t <= 128) mmq_wr_k<1, 4, 16, 2><<<dim3((t + 63) / 64, (R + 15) / 16), wr_th<1, 4, 16>, 0, st>>>(wd, xq, xd, pre, R, H, t);
+    else if (tc && tc_fine(R, t)) mmq_wr_k<2, 4, 32, 2><<<dim3((t + 63) / 64, (R + 31) / 32), wr_th<2, 4, 32>, 0, st>>>(wd, xq, xd, pre, R, H, t);
+    else if (tc) mmq_tc_k<false><<<dim3((t + 63) / 64, (R + 127) / 128), 256, 0, st>>>(wd, nullptr, xq, xd, pre, R, H, t);
     else if (du) mmq_dual<DM_I8>(du, wd, nullptr, xq, nullptr, xd, nullptr, pre, R, H, t, st);
     else mmq_q8p_k<false><<<dim3(R / MB, (t + NBT - 1) / NBT), 256, 0, st>>>(wd, nullptr, xq, xd, pre, R, H, t);
     if (wi != nullptr) gr_inj_rows_k<<<t, 128, 0, st>>>(wi, xq, xd, inj);
@@ -1789,7 +1787,9 @@ int wm_moe_gate_up_dp(const void* gate, const void* up, const int* offs, const i
     const int fu = moe_fused2();
     quant2_k<<<(n32 + 7) / 8, 256, 0, st>>>(x, n32, d.q1, d.q2, d.d1, d.d2, fu);
     const uint8_t *g8 = (const uint8_t*) gate, *u8 = (const uint8_t*) up;
-    if (tc)
+    if (tc && tc_late())
+        moe_tc_k<true, 6><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim);
+    else if (tc)
         moe_tc_k<true><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim);
     else if (fr && moe_dp2_on())  // PS-5
         ++g_ps_n[3], moe_q6pf2_k<8><<<dim3(ff / 64, mt), 256, 0, st>>>(g8, u8, offs, perm, d.tiles, d.nt, d.q1, d.q2, d.d2, a, ff, dim);

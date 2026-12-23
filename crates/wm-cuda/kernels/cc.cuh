@@ -18,6 +18,15 @@ static inline int wm_cc() {
     }
     return cc[d];
 }
+// SMs of the current device: a launch with fewer blocks than this leaves some idle, one with a few more needs a second wave
+static inline int wm_sms() {
+    static int n[64] = {};
+    int d = 0;
+    cudaGetDevice(&d);
+    d &= 63;
+    if (!n[d]) cudaDeviceGetAttribute(&n[d], cudaDevAttrMultiProcessorCount, d);
+    return n[d];
+}
 // a Turing change with a switch: the variable forces it on (not 0) or off (0); unset: on from 7.0
 static inline bool wm_turing(const char* var) {
     const char* e = getenv(var);

@@ -208,6 +208,17 @@ static bool tc_wide(int rows, int k, int t) {
     static const bool on = [] { const char* e = getenv("WM_TC_WIDE"); return !(e && e[0] == '0'); }();
     return on && rows >= 2048 && k >= 2048 && t > 128;
 }
+// T096: GatedResidual down (256 rows) in tiles of 32 rows while they all run at once (up to 576 tokens on 72 SMs), of 16 rows up to
+// 128 tokens: x1.4-3.0; more tokens gain nothing. WM_TC_FINE=0 reverts
+static bool tc_fine(int rows, int t) {
+    static const bool on = [] { const char* e = getenv("WM_TC_FINE"); return !(e && e[0] == '0'); }();
+    return on && t >= 64 && (rows + 31) / 32 * ((t + 63) / 64) <= wm_sms();
+}
+// T092: WM_TC_LATE=0 reverts
+static bool tc_late() {
+    static const bool on = [] { const char* e = getenv("WM_TC_LATE"); return !(e && e[0] == '0'); }();
+    return on;
+}
 
 // ---- routed experts (split padded Q6_K, two-plane int8 activations): one Q6_K sub-block (16 weights of one scale) is
 // exactly the K extent of one m8n8k16. The DP4A kernels (moe_q6pf_k / moe_q6em_k) spread an output over 4 lanes, lane
@@ -251,7 +262,9 @@ __device__ __forceinline__ float tc_q6_s(const TcQ6& R, float d, int c, int r) {
 constexpr int TCP = 16;  // pairs per tile
 
 // gate_up (a = silu(gate . x) * (up . x)) and down with more than one block per row: the grid of moe_q6pf_k
-template <bool GATE>
+// FS (T092): the next Q6_K block is requested before the barrier (-1), or at step FS of the current block's 8. Two whole blocks
+// in registers spill under the 128-register cap; by step 6 most of the current one is used up: x1.07-1.17, bitwise.
+template <bool GATE, int FS = -1>
 __global__ void __launch_bounds__(256, 2) moe_tc_k(const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2, const int* __restrict__ offs,
                                                   const int* __restrict__ perm, const int2* __restrict__ tiles, const int* __restrict__ ntiles,
                                                   const int8_t* __restrict__ xq1, const int8_t* __restrict__ xq2, const float* __restrict__ xd2,
@@ -307,35 +320,41 @@ __global__ void __launch_bounds__(256, 2) moe_tc_k(const uint8_t* __restrict__ w
         }
         if (tid < TCP * 8) ds[tid & 7][tid >> 3] = dv;
         const TcQ6 C0 = R[0], C1 = R[1];
-        if (kb + 1 < nb) {
+        auto next = [&] {
+            if (kb + 1 >= nb) return;
 #pragma unroll
             for (int a = 0; a < 2; ++a) tc_q6_fetch(R[a], wb[a], gw[a] + kb + 1, q, ok[a]);
             xfetch(kb + 1);
-        }
+        };
+        if (FS < 0) next();
         __syncthreads();
         const float d0 = __half2float(__ushort_as_half(C0.D)), d1 = __half2float(__ushort_as_half(C1.D));
 #pragma unroll
-        for (int c = 0; c < 4; ++c)
+        for (int h = 0; h < 2; ++h)
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                const uint32_t W0 = tc_q6_w(C0, c, r), W1 = tc_q6_w(C1, c, r);
-                const float s0 = tc_q6_s(C0, d0, c, r), s1 = tc_q6_s(C1, d1, c, r);
-                const int sb = 8 * (c >> 1) + 2 * r + (c & 1);
+                if (FS == 4 * h + r) next();
 #pragma unroll
-                for (int j = 0; j < TCP / 8; ++j) {
-                    if (j >= nj) break;
-                    const int2 x = xs[sb][8 * j + g][q];
-                    const float2 s2 = *(const float2*) &ds[4 * (c >> 1) + r][8 * j + 2 * q];
-                    int i0[2] = {0, 0}, i1[2] = {0, 0};
-                    mma8(i0, W0, (uint32_t) x.x);
-                    mma8(i1, W1, (uint32_t) x.x);
-                    i0[0] <<= 8, i0[1] <<= 8, i1[0] <<= 8, i1[1] <<= 8;
-                    mma8(i0, W0, (uint32_t) x.y);
-                    mma8(i1, W1, (uint32_t) x.y);
-                    acc[0][j][0][c] = fmaf(s0 * s2.x, (float) i0[0], acc[0][j][0][c]);
-                    acc[0][j][1][c] = fmaf(s0 * s2.y, (float) i0[1], acc[0][j][1][c]);
-                    acc[1][j][0][c] = fmaf(s1 * s2.x, (float) i1[0], acc[1][j][0][c]);
-                    acc[1][j][1][c] = fmaf(s1 * s2.y, (float) i1[1], acc[1][j][1][c]);
+                for (int lq = 0; lq < 2; ++lq) {
+                    const int c = 2 * h + lq;
+                    const int sb = 8 * h + 2 * r + lq;
+                    const uint32_t W[2] = {tc_q6_w(C0, c, r), tc_q6_w(C1, c, r)};
+                    const float sc[2] = {tc_q6_s(C0, d0, c, r), tc_q6_s(C1, d1, c, r)};
+#pragma unroll
+                    for (int j = 0; j < TCP / 8; ++j) {
+                        if (j >= nj) break;
+                        const int2 x = xs[sb][8 * j + g][q];
+                        const float2 s2 = *(const float2*) &ds[4 * h + r][8 * j + 2 * q];
+#pragma unroll
+                        for (int a = 0; a < 2; ++a) {
+                            int i[2] = {0, 0};
+                            mma8(i, W[a], (uint32_t) x.x);
+                            i[0] <<= 8, i[1] <<= 8;
+                            mma8(i, W[a], (uint32_t) x.y);
+                            acc[a][j][0][c] = fmaf(sc[a] * s2.x, (float) i[0], acc[a][j][0][c]);
+                            acc[a][j][1][c] = fmaf(sc[a] * s2.y, (float) i[1], acc[a][j][1][c]);
+                        }
+                    }
                 }
             }
     }
