@@ -344,6 +344,9 @@ impl Gpu {
 
     #[allow(clippy::too_many_arguments)]
     fn new_inner(m: &Model, device: i32, act: Act, wf: Weights, max_tokens: usize, max_seqs: usize, min_free: usize, shared: bool) -> Result<Gpu, String> {
+        if !matches!(m.hp.hidden, 384 | 512 | 768 | 1024) {
+            return Err(format!("hidden size {} is not supported by the GPU kernels (384, 512, 768, 1024)", m.hp.hidden));
+        }
         if wf == Weights::Q4 && act == Act::F32 {
             return Err("4-bit weights need x2 or int8 activations".into());
         }

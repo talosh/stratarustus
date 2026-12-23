@@ -199,6 +199,10 @@ impl Config {
             },
             cpu_nice: d.cpu_nice,
         };
+        // the combination the device rejects on every load: refuse it at start, not as a silent CPU fallback
+        if o.backend == Backend::Cuda && o.weights == Weights::Q4 && o.act == Act::F32 {
+            return Err("device: weights = \"q4\" needs act = \"x2\" or \"int8\" (4-bit weights are not available with f32 activations)".into());
+        }
         Ok(o)
     }
 }
