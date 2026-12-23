@@ -75,10 +75,22 @@ def open_stream(base, text, max_tokens=1500):
     return g.OPENER.open(request, timeout=120)
 
 
+def fresh_picture(text):
+    import base64
+    import io
+    from PIL import Image, ImageDraw, ImageFont
+    image = Image.new("RGB", (640, 240), "white")
+    ImageDraw.Draw(image).text((30, 70), text, fill="black", font=ImageFont.load_default(size=88))
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--work", required=True)
+    ap.add_argument("--arm", default="rust", choices=("rust", "python"), help="python: the same checks on the Python server, for what the Rust one should do")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -92,13 +104,13 @@ def main():
             g.sh(["sudo", "-n", "llama-ctl", "use", "off"])
         if not g.wait_gpus_free(180):
             raise SystemExit("GPUs not free")
-        arm = g.Arm("rust", Path(args.work) / "rust")
+        arm = g.Arm(args.arm, Path(args.work) / args.arm)
         g.log(f"started in {arm.start()} s")
         base, server = arm.base, arm.proc.pid
         pic = g.pictures_for_cases()["png"]
-        picture_body = lambda: g.chat([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": pic}}, {"type": "text", "text": "What is written in the image? Answer with the text only."}]}], max_tokens=16, **g.NO_THINK)  # noqa: E731
-        def picture():
-            status, _, raw = g.http("POST", base + "/v1/chat/completions", picture_body(), timeout=300)
+        picture_body = lambda url=None: g.chat([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url or pic}}, {"type": "text", "text": "What is written in the image? Answer with the text only."}]}], max_tokens=16, **g.NO_THINK)  # noqa: E731
+        def picture(url=None):
+            status, _, raw = g.http("POST", base + "/v1/chat/completions", picture_body(url), timeout=300)
             try:
                 return status, json.loads(raw)["choices"][0]["message"]["content"] if status == 200 else json.loads(raw)["error"]["message"]
             except Exception:
@@ -119,19 +131,29 @@ def main():
                 seen += 1
         os.kill(victim, signal.SIGKILL)
         killed = time.time()
-        ended, tail = None, b""
+        events, error_text, done, closed = 0, None, False, False
         try:
             while True:
                 line = stream.readline()
                 if not line:
-                    ended = "closed"
+                    closed = True
                     break
-                tail = line
-                if b'"error"' in line:
-                    ended = "error event"
+                if line.startswith(b"data:"):
+                    payload = line[5:].strip()
+                    if payload == b"[DONE]":
+                        done = True
+                    else:
+                        events += 1
+                        try:
+                            body = json.loads(payload)
+                            if isinstance(body, dict) and body.get("error"):
+                                error_text = body["error"].get("message") if isinstance(body["error"], dict) else str(body["error"])
+                        except ValueError:
+                            pass
         except Exception as error:
-            ended = f"exception {error!r}"
-        results["kill_mid_stream"] = {"client_saw": ended, "seconds_to_end": round(time.time() - killed, 2), "last_line": tail[:160].decode("utf-8", "replace")}
+            error_text = f"client exception {error!r}"
+        results["kill_mid_stream"] = {"events_after_kill": events, "error_event": error_text, "done_marker": done, "stream_closed": closed,
+                                      "seconds_to_end": round(time.time() - killed, 2)}
         down = wait_status(base, 503, 10)
         up = wait_status(base, 200, 180)
         results["kill_mid_stream"].update({"health_503_after_s": down, "health_200_again_after_s": up, "new_engine": engine() not in (None, victim)})
@@ -156,9 +178,10 @@ def main():
             os.kill(p, signal.SIGKILL)
         time.sleep(1)
         began = time.time()
-        again = picture()
-        results["kill_reader"] = {"killed": readers, "picture_after": again, "same_as_before": again == ref_picture, "seconds": round(time.time() - began, 1),
+        again = picture(fresh_picture("QUARTZ 5208"))        # not in the reader's cache: it has to be encoded, so the reader has to be started again
+        results["kill_reader"] = {"killed": readers, "fresh_picture_after": again, "answered": again[0] == 200 and bool(str(again[1]).strip()), "seconds": round(time.time() - began, 1),
                                   "reader_running_again": bool(pids("^/nvme/strata-vision/build/bin/strata-vision --mmproj"))}
+        results["kill_reader"]["cached_picture_still_answers"] = picture() == ref_picture
         g.log(f"3. {results['kill_reader']}")
 
         # 4. a client leaves a stream
@@ -178,14 +201,19 @@ def main():
         before_pids = {"server": server, "engine": engine(), "readers": pids("^/nvme/strata-vision/build/bin/strata-vision --mmproj")}
         os.kill(server, signal.SIGTERM)          # the server only: it has to take its children down itself
         began = time.time()
-        gone = None
-        while time.time() - began < 90:
-            if not (Path(f"/proc/{server}").exists() or engine() or pids("^/nvme/strata-vision/build/bin/strata-vision --mmproj")):
-                gone = round(time.time() - began, 1)
-                break
-            time.sleep(0.5)
+        server_gone = engine_gone = readers_gone = None
+        while time.time() - began < 90 and None in (server_gone, engine_gone, readers_gone):
+            now = round(time.time() - began, 1)
+            if server_gone is None and arm.proc.poll() is not None:
+                server_gone = now
+            if engine_gone is None and not engine():
+                engine_gone = now
+            if readers_gone is None and not pids("^/nvme/strata-vision/build/bin/strata-vision --mmproj"):
+                readers_gone = now
+            time.sleep(0.25)
         freed = g.wait_gpus_free(60)
-        results["sigterm"] = {"before": before_pids, "all_gone_after_s": gone, "gpus_free": freed}
+        results["sigterm"] = {"before": before_pids, "server_exit_s": server_gone, "engine_gone_s": engine_gone, "reader_gone_s": readers_gone,
+                              "exit_code": arm.proc.returncode, "gpus_free": freed}
         g.log(f"5. {results['sigterm']}")
         arm.proc = None
     finally:

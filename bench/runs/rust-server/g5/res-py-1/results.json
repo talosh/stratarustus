@@ -1,0 +1,61 @@
+{
+ "reference": {
+  "text": [
+   200,
+   "Paris"
+  ],
+  "picture": [
+   200,
+   " STRATAITA 743"
+  ]
+ },
+ "kill_mid_stream": {
+  "events_after_kill": 2,
+  "error_event": "the engine stopped unexpectedly (killed by signal 9 (SIGKILL, Killed)): [serve] checkpoint at 194 in 6.8 ms | [serve] GEN prompt 33 max_new 1500 greedy resident 205 common 16 -> fresh | [serve] checkpoint at 29 in 22.8 ms; the next request restarts it",
+  "done_marker": true,
+  "stream_closed": true,
+  "seconds_to_end": 1.04,
+  "health_503_after_s": null,
+  "health_200_again_after_s": 0.0,
+  "new_engine": false,
+  "same_answer_after": true
+ },
+ "kill_idle": {
+  "health_503_after_s": null,
+  "health_200_again_after_s": 0.0,
+  "request_status": 200,
+  "same_answer_after": true,
+  "seconds_to_answer": 40.1
+ },
+ "kill_reader": {
+  "killed": [
+   827656
+  ],
+  "fresh_picture_after": [
+   200,
+   " Schwartz"
+  ],
+  "answered": true,
+  "seconds": 1.9,
+  "reader_running_again": true,
+  "cached_picture_still_answers": true
+ },
+ "client_leaves": {
+  "seconds_to_next_answer": 0.08,
+  "same_answer_after": true
+ },
+ "sigterm": {
+  "before": {
+   "server": 827627,
+   "engine": 841491,
+   "readers": [
+    848041
+   ]
+  },
+  "server_exit_s": 1.8,
+  "engine_gone_s": 1.5,
+  "reader_gone_s": 1.5,
+  "exit_code": 0,
+  "gpus_free": true
+ }
+}

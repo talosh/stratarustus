@@ -1,0 +1,61 @@
+{
+ "reference": {
+  "text": [
+   200,
+   "Paris"
+  ],
+  "picture": [
+   200,
+   " STRATAITA 743"
+  ]
+ },
+ "kill_mid_stream": {
+  "events_after_kill": 2,
+  "error_event": "engine unavailable",
+  "done_marker": true,
+  "stream_closed": true,
+  "seconds_to_end": 0.87,
+  "health_503_after_s": 0.0,
+  "health_200_again_after_s": 30.4,
+  "new_engine": true,
+  "same_answer_after": true
+ },
+ "kill_idle": {
+  "health_503_after_s": 1.0,
+  "health_200_again_after_s": 31.7,
+  "request_status": 200,
+  "same_answer_after": true,
+  "seconds_to_answer": 33.0
+ },
+ "kill_reader": {
+  "killed": [
+   800060
+  ],
+  "fresh_picture_after": [
+   200,
+   " Schwartz"
+  ],
+  "answered": true,
+  "seconds": 1.9,
+  "reader_running_again": true,
+  "cached_picture_still_answers": true
+ },
+ "client_leaves": {
+  "seconds_to_next_answer": 0.08,
+  "same_answer_after": true
+ },
+ "sigterm": {
+  "before": {
+   "server": 800035,
+   "engine": 813370,
+   "readers": [
+    819946
+   ]
+  },
+  "server_exit_s": 1.4,
+  "engine_gone_s": 0.0,
+  "reader_gone_s": 1.1,
+  "exit_code": 0,
+  "gpus_free": true
+ }
+}
