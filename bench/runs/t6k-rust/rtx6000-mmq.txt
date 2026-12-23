@@ -1,0 +1,19 @@
+Quadro RTX 6000, mmq
+rows 256 x k 2048, 256 tokens: C++ 34.0 us
+   C++ again                    x1.000 +- 0.000   bitwise equal
+   rustc nightly                x0.952 +- 0.000   bitwise equal
+   rustc, reordered             x0.975 +- 0.004   bitwise equal
+   cuda-oxide                   x0.937 +- 0.006   bitwise equal
+   Rust-CUDA                    x0.838 +- 0.000   bitwise equal
+rows 256 x k 2048, 2048 tokens: C++ 53.9 us
+   C++ again                    x1.004 +- 0.001   bitwise equal
+   rustc nightly                x0.978 +- 0.001   bitwise equal
+   rustc, reordered             x0.994 +- 0.000   bitwise equal
+   cuda-oxide                   x0.951 +- 0.001   bitwise equal
+   Rust-CUDA                    x0.895 +- 0.001   bitwise equal
+rows 2048 x k 2048, 2048 tokens: C++ 394.2 us
+   C++ again                    x0.997 +- 0.003   bitwise equal
+   rustc nightly                x0.997 +- 0.001   bitwise equal
+   rustc, reordered             x1.004 +- 0.002   bitwise equal
+   cuda-oxide                   x1.004 +- 0.002   bitwise equal
+   Rust-CUDA                    x0.984 +- 0.001   bitwise equal

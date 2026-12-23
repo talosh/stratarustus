@@ -1,0 +1,19 @@
+Quadro RTX 4000, mmq
+rows 256 x k 2048, 256 tokens: C++ 34.7 us
+   C++ again                    x1.000 +- 0.000   bitwise equal
+   rustc nightly                x0.952 +- 0.000   bitwise equal
+   rustc, reordered             x0.978 +- 0.000   bitwise equal
+   cuda-oxide                   x0.927 +- 0.000   bitwise equal
+   Rust-CUDA                    x0.838 +- 0.000   bitwise equal
+rows 256 x k 2048, 2048 tokens: C++ 105.2 us
+   C++ again                    x0.999 +- 0.003   bitwise equal
+   rustc nightly                x1.000 +- 0.001   bitwise equal
+   rustc, reordered             x1.008 +- 0.001   bitwise equal
+   cuda-oxide                   x1.003 +- 0.001   bitwise equal
+   Rust-CUDA                    x0.989 +- 0.001   bitwise equal
+rows 2048 x k 2048, 2048 tokens: C++ 791.8 us
+   C++ again                    x1.002 +- 0.002   bitwise equal
+   rustc nightly                x0.999 +- 0.002   bitwise equal
+   rustc, reordered             x1.004 +- 0.002   bitwise equal
+   cuda-oxide                   x0.991 +- 0.002   bitwise equal
+   Rust-CUDA                    x0.984 +- 0.002   bitwise equal

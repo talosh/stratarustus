@@ -1,0 +1,22 @@
+# instructions between dependent tensor-core steps in the main loop (order: 1 = first of a pair, 2 = second)
+C++      loop  420 instr, 64 MMA, first at 73, last at 395; dependent distance min 4 mean 9.1; order 1112221121221121212211221122121211221122112211221122112211221212
+rustc    loop  395 instr, 64 MMA, first at 45, last at 370; dependent distance min 1 mean 4.1; order 1122112212121212121212121122112212121122112211221212112212112122
+oxide    loop  396 instr, 64 MMA, first at 47, last at 381; dependent distance min 1 mean 6.0; order 1121212121212112212212121212112212121212121212121122112212112212
+rcuda    loop  405 instr, 64 MMA, first at 58, last at 387; dependent distance min 1 mean 2.7; order 1212121212121212121211221212112212121212121212121212121212121122
+C++g4    loop  420 instr, 64 MMA, first at 73, last at 392; dependent distance min 4 mean 10.2; order 1112212211122212112122121122112211221122121211221122121112221122
+rustc_g4 loop  395 instr, 64 MMA, first at 44, last at 376; dependent distance min 1 mean 4.0; order 1122112212111222121212121122112212121212112212121212121212112212
+
+# the same change of source order in C++ (scratch variant of mmq_tc_k, T021a's idea) and in Rust
+Quadro RTX 4000, mmq
+rows 256 x k 2048, 256 tokens: C++ 34.9 us
+   C++, reordered               x0.999 +- 0.000   bitwise equal
+   rustc nightly                x0.963 +- 0.010   bitwise equal
+   rustc, reordered             x0.977 +- 0.000   bitwise equal
+rows 256 x k 2048, 2048 tokens: C++ 105.2 us
+   C++, reordered               x0.996 +- 0.003   bitwise equal
+   rustc nightly                x1.002 +- 0.001   bitwise equal
+   rustc, reordered             x1.008 +- 0.001   bitwise equal
+rows 2048 x k 2048, 2048 tokens: C++ 792.0 us
+   C++, reordered               x0.999 +- 0.002   bitwise equal
+   rustc nightly                x1.002 +- 0.002   bitwise equal
+   rustc, reordered             x1.002 +- 0.002   bitwise equal

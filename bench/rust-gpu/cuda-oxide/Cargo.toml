@@ -1,0 +1,12 @@
+[package]
+name = "oxk"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+cuda-core = { git = "https://github.com/NVIDIA/cuda-rust", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }
+cuda-host = { git = "https://github.com/NVIDIA/cuda-rust", rev = "42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e" }

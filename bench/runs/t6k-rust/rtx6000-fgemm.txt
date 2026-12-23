@@ -1,0 +1,16 @@
+Quadro RTX 6000, fgemm
+rows 128 x k 2048, 256 tokens: C++ 55.7 us
+   C++ again                    x1.000 +- 0.000   bitwise equal
+   rustc nightly                x1.001 +- 0.001   bitwise equal
+   cuda-oxide                   x1.009 +- 0.004   bitwise equal
+   Rust-CUDA                    x0.884 +- 0.004   bitwise equal
+rows 256 x k 2048, 512 tokens: C++ 140.0 us
+   C++ again                    x0.998 +- 0.001   bitwise equal
+   rustc nightly                x1.016 +- 0.000   bitwise equal
+   cuda-oxide                   x1.003 +- 0.001   bitwise equal
+   Rust-CUDA                    x0.976 +- 0.001   bitwise equal
+rows 256 x k 2048, 2048 tokens: C++ 532.7 us
+   C++ again                    x0.996 +- 0.001   bitwise equal
+   rustc nightly                x1.024 +- 0.001   bitwise equal
+   cuda-oxide                   x1.006 +- 0.001   bitwise equal
+   Rust-CUDA                    x0.999 +- 0.001   bitwise equal

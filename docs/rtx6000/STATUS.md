@@ -1,6 +1,6 @@
 # STATUS — branch `seamless-rtx` (2x Quadro RTX 6000) — 2026-12-23
 
-Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T100). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T101). Switches and gates: `docs/rtx6000/HANDOVER.md`.
 
 ## 2026-12-23 evening: launches that leave the card idle (T030, T091–T100)
 
@@ -25,6 +25,8 @@ unchanged (`pascal_code.py`: 789 kernels identical, 0 changed). Decode does not 
 - **Next, by size (a guess from the profile, nothing measured):** the GDN recurrence is still 9.9% of a 2048-token prompt, on 64 blocks of 2 warps. Two prompt
   chunks in flight, one layer apart, would run other kernels beside it; needs a second set of prompt buffers.
 - For the P5000: PS-10 to PS-12 in `docs/SPEED_BACKLOG.md`.
+- **Rust for GPU kernels (T101, `docs/RUST_GPU.md`):** rustc nightly, cuda-oxide and Rust-CUDA all build our kernels for `sm_75`, bitwise and as fast as nvcc on full
+  launches. No speed to win, so the kernels stay CUDA C++.
 - **Gate before installing** (old engine f83a3dd against this binary): `vision_text_ab.py --vision` 475 / 475 lines, `feed_ab.py` 235 / 235 lines, `rust_real_gate.py --pictures`
   39 / 40 cases equal; the 40th (`picture-tool-result-broken`) has a Python object address in its prompt and differs between two calls on the same engine too. **After installing**, on :8080:
   `vision_test.py` 10 / 10, `rust_routes_live.py` (live text, unload, load), embeddings, NVLink line. Then `llama-ctl use off`, as it was found.
