@@ -1,7 +1,7 @@
 # Task: put the unified engine and the Rust server into production on the two P5000 cards
 
 You are on the machine with two Quadro P5000 cards. Both machines now run the same code: one engine that picks the kernels for the card it finds, and a server written
-in Rust instead of `serve/server.py`. It runs in production on the RTX 6000 machine. Your job: build it here, check that the engine gives the same tokens as the one in
+in Rust instead of `serve/server.py`. Your job: build it here, check that the engine gives the same tokens as the one in
 production, install it, check it, and report. A script does the work. You run its commands in order.
 
 ## Where the code is

@@ -30,10 +30,12 @@ engine)
     used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
     [ "$used" -lt 500 ] || stop "a card is in use ($used MiB)"
     # the production engine and its own settings (config "env") against the new engine, same requests, same settings
+    # WM_SHORT_ROWS / WM_TAIL_WIN 0: the new engine feeds up to 40 new tokens through decode's windows (T028: first token of a short turn 210 -> 53-81 ms, as
+    # accurate against the reference, other rounding); off here, so that every token must be equal. The old engine does not know the two names.
     python3 - "$CFG" "$P/bin/strata-wm" "$ENG" "$OUT/raw/ids" <<'PY' 2>&1 | tee "$OUT/raw/ids.txt"
 import json, os, subprocess, sys
 cfg, old, new, out = sys.argv[1:]
-c = json.load(open(cfg)); env = {**os.environ, **{k: str(v) for k, v in c.get("env", {}).items()}}
+c = json.load(open(cfg)); env = {**os.environ, **{k: str(v) for k, v in c.get("env", {}).items()}, "WM_SHORT_ROWS": "0", "WM_TAIL_WIN": "0"}
 ggufs = [a if os.path.isabs(a) else os.path.join(c.get("cwd", "."), a) for a in c["args"] if a.endswith(".gguf")][-2:]
 sys.exit(subprocess.call([sys.executable, "bench/serve/ids_ab.py", old, new, *ggufs, out], env=env))
 PY

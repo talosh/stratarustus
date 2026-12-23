@@ -1,6 +1,6 @@
-# STATUS — branch `seamless-rtx-em7` (from `seamless-rtx-nvlink`; 2x Quadro RTX 6000) — 2026-12-22
+# STATUS — branch `seamless-rtx` (2x Quadro RTX 6000) — 2026-12-23
 
-Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T067). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T090). Switches and gates: `docs/rtx6000/HANDOVER.md`.
 
 ## 2026-12-22 overnight (T056–T067)
 
@@ -44,21 +44,17 @@ in `serve/server.py` an automatic budget of about half of `max_tokens` when the 
 request 0.11 s, was 2.7 s+), and the `strata_base` protocol lets the client send only what follows the compacted part
 (`docs/SEAMLESS_BASE_PROTOCOL.md`, prompt for chatus `docs/prompts/chatus-seamless-base.md`). Offline 71 tests; staging end to end under the stub. **Not deployed to
 production** (the owner asked for the branches): `tools/seamless/server/seamless.py`, `seamless_memory.md`, and `patch -p1 < server-seamless-base.patch` in `terminal/`.
-**Rust server (branch `rust-server`, `docs/RUST_SERVER.md`; ledger T071-T085): ready for an owner decision, not installed.** Against the Python server production runs it matches on
-119 / 119 request shapes, **5,500 / 5,500 random requests over HTTP (status, 400 text and engine line; T083)**, 50 / 50 chatus-visible checks, 66 / 66 seamless job-machine comparisons, several clients
-at once (identical), engine / reader / client failures (G5), and chatus's own live tests on the production launch script (ABBA, facts 10 / 10). Final binary on the real engine (T084): 38 / 39 gate cases
-equal (the 39th is a Python object address in a note), a 20 min agent soak 201 / 201 turns with recall 15 / 15 and no failed compaction, warm first token 74-86 ms against 84-141 ms (server share
-2.7-13.6 ms against 5.7-69.9 ms), decode equal; server RSS 68-81 MB (Python 214-220 MB). On the 66 MB chat a turn costs 0.32 s (Python 2.62 s; T085 reads big bodies on several threads), 0.04 s with
-`strata_base`. The two compactions that fail ("the memory lacks its sections") fail the same way on Python. Not in Rust (nothing here calls them): `/v1/messages`, `/v1/responses`,
-`/completion`, `/slots`, `/v1/status|feed|vram|telemetry`, `response_format`, MCP, hardware telemetry in `/metrics`. Not tried on the P5000 line (same engine protocol lines by a source check).
-**Cutover = owner decision** (it changes the unit's start-up): `tools/serve/cutover.sh install|enable|disable|uninstall|status` (flag file `use-rust`, `run.sh` keeps a `.python` copy;
-tested on a copy only); back = `cutover.sh disable; llama-ctl use 144k q6`.
+**One tree for both machines (2026-12-23, T090):** `seamless` and `seamless-rtx` hold the same commit; the card decides the path at start (`HANDOVER.md`, first section). Results: T090.
+**Rust server (`docs/RUST_SERVER.md`; T071-T089): every route and setting the Python server has for this engine**, refused at the start where it is another engine's. On the final
+binary with the real engine (T089): 38 / 39 gate cases equal (the 39th holds a Python object address), chatus's `bench_context` passes, live routes equal in kind, 20 min agent soak
+199 / 199 turns, recall 32 / 32, 15 compactions, none failed. First token of a warm follow-up 69-85 ms against 79-141 ms (32K-100K), decode equal. 66 MB chat: 0.23 s a turn (Python 2.62 s).
+Switch: `tools/serve/cutover.sh install | enable | disable | uninstall | status`, then `llama-ctl use 144k q6`.
 
 **Open:** (1) governor `performance` should survive a reboot (a service or boot setting: ask the owner); (2) HTTP-level response time under both governors;
-(3) the new background slices have not seen real traffic; (4) `seamless-mem` (P5000) still has the T052 memory-loss bug; (5) the 2nd governor round (T057), one unexplained 4.5 min process.
+(3) the new background slices have not seen real traffic; (5) the 2nd governor round (T057), one unexplained 4.5 min process.
 
-**BUILD NOTE:** always `export WM_CUDA_ARCH=sm_61,sm_75` before `cargo build --release -p strata-wm` (default is sm_61 only, which runs Pascal kernels on RTX:
-outputs differ, pictures fail). Check any new binary with `engine_ab.py` (must say IDENTICAL).
+**BUILD NOTE:** the default build covers both cards since 2026-12-23. Never set `WM_CUDA_ARCH=sm_61` here (such a build computes
+garbage on Turing cards). Check any new binary with `engine_ab.py` (must say IDENTICAL).
 
 ## 2026-12-21 (production before the overnight work)
 

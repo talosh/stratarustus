@@ -17,6 +17,8 @@ How to pick up this work cold. Read `AGENTS.md` first.
 | draft acceptance of sampled replies | exact | engine default 0.3, which is lossy (owner's decision for this line); production's config sets 0 = exact | `WM_SPEC_LENIENT` |
 
 - `WM_CC=61` runs the Pascal path on an RTX card (needs a build with both architectures, the default). It checks tokens, not speed or 16 GB memory.
+- On both cards since the merge, new on the P5000: T028, up to 40 new tokens of a resumed prompt go through decode's windows (faster first token, not bitwise with the
+  prompt pass; accuracy checked against the reference). `WM_SHORT_ROWS=0 WM_TAIL_WIN=0` gives the old P5000 engine's tokens.
 - After an engine change: `bench/serve/engine_ab.py` against the last production binary, once plain and once with `WM_CC=61`; both must say IDENTICAL.
 - Server: `crates/strata-api` on both (`docs/RUST_SERVER.md`), switched on by `tools/serve/cutover.sh`. P5000 deployment: `docs/prompts/p5000-unified.md`.
 - Not merged, on purpose: `p40*` (one-card Tesla P40 work), `rtx6000-t1` (unvalidated Q8 at file precision), and starting points replaced since
