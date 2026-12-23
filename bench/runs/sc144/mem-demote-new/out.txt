@@ -1,0 +1,1 @@
+{"job_ran": true, "adopted_same_ids": false, "resume": 3999, "expect_resume": 3999, "fg_ids_same_after": true, "fg_tps": 66.70201431921781, "again_tps": 66.09179274419715} demoted: 2 oom: False

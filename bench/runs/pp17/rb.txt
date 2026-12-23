@@ -1,0 +1,22 @@
+## KL vs RB (BF16 CPU reference), src-2k teacher-forced, 257 rows
+RW        n=257 KL mean 1.505e-02 p50 6.289e-03 max 2.724e-01; top-1 94.94%  top-5 overlap 93.07%
+none      n=257 KL mean 2.368e-02 p50 1.140e-02 max 2.967e-01; top-1 93.39%  top-5 overlap 90.27%
+gpu-x2f   n=257 KL mean 2.157e-02 p50 1.280e-02 max 3.386e-01; top-1 93.77%  top-5 overlap 90.74%
+gpu-x2    n=257 KL mean 2.444e-02 p50 1.315e-02 max 2.770e-01; top-1 93.39%  top-5 overlap 91.13%
+gpu-int8  n=257 KL mean 2.889e-02 p50 1.278e-02 max 7.711e-01; top-1 92.61%  top-5 overlap 90.27%
+## NLL
+src-2k: 256 positions; RB 1.8844  RW 1.8881  none 1.8810  gpu-x2f 1.8826  gpu-int8 1.8834
+pooled NLL RW - RB: +0.00372 nats/token (95% CI -0.01015 .. +0.01615); RW 1.88809 vs 1.88437
+pooled NLL none - RB: -0.00339 nats/token (95% CI -0.04515 .. +0.03609); none 1.88099 vs 1.88437
+pooled NLL gpu-x2f - RB: -0.00176 nats/token (95% CI -0.02382 .. +0.01860); gpu-x2f 1.88262 vs 1.88437
+pooled NLL gpu-int8 - RB: -0.00095 nats/token (95% CI -0.02600 .. +0.02245); gpu-int8 1.88342 vs 1.88437
+## tap curve RW vs RB (both CPU, own routes)
+layer     median        p90       pos0  x prev
+    0  2.534e-03  3.387e-03  3.011e-03     nan
+    5  4.125e-03  1.980e-02  1.477e-03    1.21
+   10  8.750e-03  4.651e-02  2.374e-03    1.19
+   15  2.631e-02  7.657e-02  2.723e-03    1.25
+   20  6.077e-02  1.281e-01  2.840e-03    1.14
+   25  8.891e-02  1.572e-01  6.197e-03    0.91
+   30  7.894e-02  1.388e-01  6.156e-03    1.00
+   35  7.487e-02  1.270e-01  6.131e-03    1.01

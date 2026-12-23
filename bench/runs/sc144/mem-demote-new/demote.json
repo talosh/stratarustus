@@ -1,0 +1,22 @@
+{
+ "ctx": 147456,
+ "measure_js": "JS mode=FULL_SPEED fg=30007 pool=- jobs=0 share=0.25 chunk=128 free=1025,1019 slices=0 adopted=0 failed=0",
+ "min_free_mb": 1169,
+ "js_before_job": "JS mode=FULL_SPEED fg=30007 pool=- jobs=0 share=0.25 chunk=128 free=1015,1009 slices=0 adopted=0 failed=0",
+ "job": "JDONE d1 0 3999 4194 length",
+ "js_after_job": "JS mode=FULL_SPEED fg=30007 pool=1:3999 jobs=0 share=0.25 chunk=128 free=1221,1231 slices=8 adopted=0 failed=0",
+ "result": {
+  "job_ran": true,
+  "adopted_same_ids": false,
+  "resume": 3999,
+  "expect_resume": 3999,
+  "fg_ids_same_after": true,
+  "fg_tps": 66.70201431921781,
+  "again_tps": 66.09179274419715
+ },
+ "demoted_lines": [
+  "[mem] C10: resident KV demoted to paged at 30007 positions (promoted at 29999)",
+  "[bg] foreground KV demoted to paged for a background session (1015 MiB free on a card before)"
+ ],
+ "oom": false
+}

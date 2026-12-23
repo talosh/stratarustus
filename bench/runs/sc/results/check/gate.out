@@ -1,0 +1,11 @@
+greedy/short96           same (48 tokens)
+greedy/mix1500           same (64 tokens)
+greedy/mix4200           same (64 tokens)
+greedy/resume            same (64 tokens)
+greedy/short96_again     same (48 tokens)
+sampled/short96          same (48 tokens)
+sampled/mix1500          same (64 tokens)
+sampled/mix4200          same (64 tokens)
+sampled/resume           same (64 tokens)
+sampled/short96_again    same (48 tokens)
+PASS: identical

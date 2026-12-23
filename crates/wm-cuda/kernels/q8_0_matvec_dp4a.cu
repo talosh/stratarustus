@@ -10,6 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include "cc.cuh"
+#include <mutex>
+#include <cstdio>
+#include <cstdlib>
 
 namespace {
 constexpr int QK = 32, BB = 34, WARPS = 4;
@@ -36,19 +39,29 @@ __global__ void quantize_x_k(const float* __restrict__ x, int8_t* __restrict__ x
 }
 
 // E091: pass 1 exactly as quantize_x_k, then NP - 1 residual passes, each with its own scale
-template <int NP>
+// PP-3 (FIX, `WM_ACT=x2f`): pass 2's scale is exactly d1 / 256 (no second max reduction; |r| <= d1 / 2 gives levels in
+// [-128, 128], clamped to [-128, 127]), so x = d1 / 256 (256 q1 + q2) and the two planes combine in integers. d2 is still
+// written, so every two-plane kernel (adaptive formula d1 q1 + d2 q2) reads the same numbers.
+template <int NP, bool FIX = false>
 __global__ void quantize_x_mp_k(const float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xd, int n_blocks, MP mp) {
     const int b = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (b >= n_blocks) return;
     const float v = x[(size_t) b * QK + lane];
-    float r = v;
+    float r = v, dprev = 0.f, iprev = 0.f;
 #pragma unroll
     for (int p = 0; p < NP; ++p) {
-        float a = fabsf(r);
+        float d, id;
+        if (FIX && p == 1) {
+            d = dprev * (1.f / 256.f);
+            id = iprev * 256.f;
+        } else {
+            float a = fabsf(r);
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-        const float d = a / 127.f, id = d != 0.f ? 1.f / d : 0.f;
-        const int q = __float2int_rn(r * id);
+            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            d = a / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+        }
+        dprev = d, iprev = id;
+        const int q = FIX && p == 1 ? max(-128, min(127, __float2int_rn(r * id))) : __float2int_rn(r * id);
         int8_t* qo = p == 0 ? xq : (int8_t*) mp.q[p - 1];
         float* dout = p == 0 ? xd : (float*) mp.d[p - 1];
         qo[(size_t) b * QK + lane] = (int8_t) q;
@@ -73,7 +86,7 @@ __device__ __forceinline__ float dot8_f32(int2 wv, const float* __restrict__ xp)
     return fmaf((float) (int8_t) (wv.y >> 24), c.w, p);
 }
 
-template <int T, bool Planes = false, int RowsPerCTA = WARPS, bool SwiGLU = false, bool F = false, int NP = 1>
+template <int T, bool Planes = false, int RowsPerCTA = WARPS, bool SwiGLU = false, bool F = false, int NP = 1, bool FIX = false>
 __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
                                    float* __restrict__ y, int rows, int k, const uint8_t* __restrict__ gate = nullptr,
                                    float* __restrict__ y2 = nullptr, const float* __restrict__ xf = nullptr, MP mp = MP{}) {
@@ -116,7 +129,10 @@ __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* 
             int s = __dp4a(weights.x, xv.x, 0);
             s = __dp4a(weights.y, xv.y, s);
             const float dx = __ldg(xd + (size_t) t * nb + b);
-            if constexpr (NP == 1) {
+            if constexpr (FIX) {   // PP-3: I = 256 dot(w, q1) + dot(w, q2) at scale d1 / 256 (exact power-of-two scaling)
+                const int2 xp = __ldg((const int2*) (mp.q[0] + (size_t) t * k + (size_t) b * QK + 8 * sub));
+                acc[t] += dw * (dx * (1.f / 256.f)) * (float) __dp4a(weights.y, xp.y, __dp4a(weights.x, xp.x, s << 8));
+            } else if constexpr (NP == 1) {
                 acc[t] += dw * dx * (float) s;
             } else {
                 float part = dx * (float) s;
@@ -131,7 +147,11 @@ __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* 
                 const int2 g = __ldg((const int2*) (gate + block * QK) + sub);
                 const unsigned short scale_g = __ldg((const unsigned short*) (gate + (size_t) rows * k) + block);
                 const float dg = __half2float(__ushort_as_half(scale_g));
-                if constexpr (NP == 1) {
+                if constexpr (FIX) {
+                    const int2 xp = __ldg((const int2*) (mp.q[0] + (size_t) t * k + (size_t) b * QK + 8 * sub));
+                    const int sg = __dp4a(g.y, xv.y, __dp4a(g.x, xv.x, 0));
+                    gate_acc += dg * (dx * (1.f / 256.f)) * (float) __dp4a(g.y, xp.y, __dp4a(g.x, xp.x, sg << 8));
+                } else if constexpr (NP == 1) {
                     gate_acc += dg * dx * (float) __dp4a(g.y, xv.y, __dp4a(g.x, xv.x, 0));
                 } else {
                     float part = dx * (float) __dp4a(g.y, xv.y, __dp4a(g.x, xv.x, 0));
@@ -164,20 +184,21 @@ __global__ void q8_0_matvec_dp4a_k(const uint8_t* __restrict__ w, const int8_t* 
 // E085: planar T-row matvec with the activations staged in shared memory once per persistent CTA (T >= 2). The
 // T-row kernel above issues T x-loads + T scale loads per 8 weight bytes (load-instruction bound at T = 4: the
 // head takes 1.57 ms at T = 4 vs 1.02 ms at T = 1). Same per-row arithmetic and reduction order: bit-identical.
-template <int T, int NP = 1>
+template <int T, int NP = 1, bool FIX = false>
 __global__ void __launch_bounds__(256) q8p_t_smem_k(const uint8_t* __restrict__ w, const int8_t* __restrict__ xq, const float* __restrict__ xd,
                                                    float* __restrict__ y, int rows, int k, MP mp = MP{}) {
     extern __shared__ int4 smem4[];
     int8_t* xs = (int8_t*) smem4;
     const int nb = k / QK;
-    float* ds = (float*) (xs + (size_t) NP * T * k);   // E091: NP quant planes, then NP scale planes
+    float* ds = (float*) (xs + (size_t) NP * T * k);   // E091: NP quant planes, then NP scale planes (FIX: plane 1's only)
     const int tid = threadIdx.y * 32 + threadIdx.x, nth = blockDim.x * blockDim.y;
     for (int i = tid; i < T * k / 16; i += nth) smem4[i] = __ldg((const int4*) xq + i);
-    for (int i = tid; i < T * nb; i += nth) ds[i] = __ldg(xd + i);
+    for (int i = tid; i < T * nb; i += nth) ds[i] = FIX ? __ldg(xd + i) * (1.f / 256.f) : __ldg(xd + i);
 #pragma unroll
     for (int p = 0; p < NP - 1; ++p) {
         for (int i = tid; i < T * k / 16; i += nth) smem4[(size_t) (p + 1) * T * k / 16 + i] = __ldg((const int4*) mp.q[p] + i);
-        for (int i = tid; i < T * nb; i += nth) ds[(size_t) (p + 1) * T * nb + i] = __ldg(mp.d[p] + i);
+        if (!FIX)
+            for (int i = tid; i < T * nb; i += nth) ds[(size_t) (p + 1) * T * nb + i] = __ldg(mp.d[p] + i);
     }
     __syncthreads();
     const int lane = threadIdx.x, sub = lane & 3;
@@ -185,7 +206,7 @@ __global__ void __launch_bounds__(256) q8p_t_smem_k(const uint8_t* __restrict__ 
         float acc[T];
 #pragma unroll
         for (int t = 0; t < T; ++t) acc[t] = 0.f;
-        for (int b = lane >> 2; b < nb; b += 8) {
+        auto step = [&](int b) {
             const size_t block = (size_t) row * nb + b;
             const unsigned short scale = __ldg((const unsigned short*) (w + (size_t) rows * k) + block);
             const int2 weights = __ldg((const int2*) (w + block * QK) + sub);
@@ -196,7 +217,10 @@ __global__ void __launch_bounds__(256) q8p_t_smem_k(const uint8_t* __restrict__ 
                 int s = __dp4a(weights.x, xv.x, 0);
                 s = __dp4a(weights.y, xv.y, s);
                 const float dx = ds[t * nb + b];
-                if constexpr (NP == 1) {
+                if constexpr (FIX) {   // PP-3: ds holds d1 / 256
+                    const int2 xp = *(const int2*) (xs + (size_t) T * k + (size_t) t * k + (size_t) b * QK + 8 * sub);
+                    acc[t] += dw * dx * (float) __dp4a(weights.y, xp.y, __dp4a(weights.x, xp.x, s << 8));
+                } else if constexpr (NP == 1) {
                     acc[t] += dw * dx * (float) s;
                 } else {
                     float part = dx * (float) s;
@@ -208,6 +232,12 @@ __global__ void __launch_bounds__(256) q8p_t_smem_k(const uint8_t* __restrict__ 
                     acc[t] += dw * part;
                 }
             }
+        };
+        if constexpr (FIX) {   // PP-1: two block groups per iteration (the compiler's default unroll ran T = 2 at 1.35x)
+#pragma unroll 2
+            for (int b = lane >> 2; b < nb; b += 8) step(b);
+        } else {
+            for (int b = lane >> 2; b < nb; b += 8) step(b);
         }
 #pragma unroll
         for (int t = 0; t < T; ++t) {
@@ -393,9 +423,13 @@ struct QxF {
     int8_t* qp[2];   // E091 residual planes
     float* dp[2];
     const float* d0;   // the pass-1 scale buffer (registered with it)
+    int adaptive;      // PP-15: plane 2 of the last quantisation was adaptive (1), fixed d1 / 256 (0) or not written (2)
 };
+// PP-4: the extra buffers are owned by the caller (Rust `QxReg`), which unregisters them before freeing them; the
+// registry only maps an int8 buffer to them. Guarded by a mutex (prefill scratch and drafter buffers come and go).
 QxF g_qxf[512];
 int g_nqxf = 0;
+std::mutex g_qxm;
 bool act_f32() {
     static int on = -1;
     if (on < 0) {
@@ -404,19 +438,147 @@ bool act_f32() {
     }
     return on;
 }
-int act_passes() {
+int g_prefill_phase = 0, g_act_mismatch = 0;   // 0 decode, 1 split's adaptive prompt chunks (PP-15), 2 one-plane chunks (PS-7)
+int act_planes() {   // of the process; act_passes: of the current phase
     static int n = -1;
     if (n < 0) {
         const char* v = getenv("WM_ACT");
-        n = v && strcmp(v, "x2") == 0 ? 2 : v && strcmp(v, "x3") == 0 ? 3 : 1;
+        n = v && (strcmp(v, "x2") == 0 || strcmp(v, "x2f") == 0) ? 2 : v && strcmp(v, "x3") == 0 ? 3 : 1;
     }
     return n;
 }
+int act_passes() { return g_prefill_phase == 2 ? 1 : act_planes(); }
+// PS-7 (`WM_ACT_PREFILL_TAIL=N`, x2 / x2f / split; opt-in, changes the output): prompt chunks that end N or more rows before
+// the prompt's end run one int8 plane (the default mode's kernels), the rest of the prompt the mode's planes. -1 = off.
+int act_tail() {
+    static int n = -2;
+    if (n == -2) {
+        const char* v = getenv("WM_ACT_PREFILL_TAIL");
+        n = v && v[0] >= '0' && v[0] <= '9' && act_planes() == 2 ? atoi(v) : -1;
+    }
+    return n;
+}
+// PP-15 phase split (`WM_ACT=x2f WM_ACT_PREFILL=x2`): the chunked prompt runs adaptive x2 (its GEMMs and GatedResidual),
+// decode, verify windows and the decoded prompt tail run x2f. The engine sets the phase explicitly around the trunk
+// chunk layers (wm_act_set_prefill_phase); every quantisation stamps its buffer with the mode, every consumer lookup
+// checks the stamp (a fixed-scale read of adaptive planes, or the reverse, is counted and fails the run).
+bool act_split() {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("WM_ACT"), *p = getenv("WM_ACT_PREFILL");
+        on = v && strcmp(v, "x2f") == 0 && p && strcmp(p, "x2") == 0;
+    }
+    return on;
+}
+// PP-3: `WM_ACT=x2f`, two planes with the fixed residual scale d1 / 256 (fused integer kernels)
+bool act_fixed() {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("WM_ACT");
+        on = v && strcmp(v, "x2f") == 0;
+    }
+    return on && g_prefill_phase != 2 && !(g_prefill_phase && act_split());
+}
+// X2P-4 (`WM_X2_ONLY=<families>`, WM_ACT=x2 only): x2 for the registered weight ranges, one plane elsewhere. Activation
+// buffers still get both planes (quantize_x_q8); a one-plane consumer reads pass 1, bit-identical to the int8 default.
+struct WRange {
+    const char* p;
+    size_t n;
+};
+WRange g_x2w[8192];
+int g_nx2w = 0, g_x2filter = 0;
+int act_np(const void* w) {
+    const int np = act_passes();
+    if (np == 1 || !g_x2filter) return np;
+    const char* c = (const char*) w;
+    for (int i = 0; i < g_nx2w; ++i)
+        if (c >= g_x2w[i].p && c < g_x2w[i].p + g_x2w[i].n) return np;
+    return 1;
+}
+// PP-3d: precision tracing. `WM_PREC_TRACE=1`: one stderr line per distinct (dispatch function, weight, device, planes,
+// scale mode) the decision point `ACT_NP` sees, and at exit the tagged weights it never saw (paths that do not consult
+// the activation mode: candidates for silent one-plane execution). `WM_PREC_STRICT=1`: abort when a tagged trunk
+// weight (tag not starting with "head" / "mtp") runs with one plane while the mode has more. Tags come from the engine
+// (`wm_prec_tag`, every trunk weight with family / layer / device).
+struct PTag {
+    const char* p;
+    size_t n;
+    char tag[56];
+    int seen;
+};
+PTag g_pt[16384];
+int g_npt = 0;
+std::mutex g_ptm;
+struct PSeen {
+    const char* fn;
+    int tag, np, dev;
+};
+PSeen g_ps[65536];
+int g_nps = 0;
+int prec_trace() {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("WM_PREC_TRACE");
+        on = v && v[0] == '1';
+    }
+    return on;
+}
+int prec_strict() {
+    static int on = -1;
+    if (on < 0) {
+        const char* v = getenv("WM_PREC_STRICT");
+        on = v && v[0] == '1';
+    }
+    return on;
+}
+void prec_summary() {
+    std::lock_guard<std::mutex> lk(g_ptm);
+    int unseen = 0;
+    for (int i = 0; i < g_npt; ++i)
+        if (!g_pt[i].seen) {
+            if (unseen < 64) fprintf(stderr, "[prec] never through ACT_NP: %s\n", g_pt[i].tag);
+            ++unseen;
+        }
+    fprintf(stderr, "[prec] summary: %d tagged weights, %d never through ACT_NP, %d distinct dispatches\n", g_npt, unseen, g_nps);
+}
+int act_np_at(const void* w, const char* fn) {
+    const int np = act_np(w);
+    if (!prec_trace() && !prec_strict()) return np;
+    std::lock_guard<std::mutex> lk(g_ptm);
+    const char* c = (const char*) w;
+    int tag = -1;
+    for (int i = 0; i < g_npt; ++i)
+        if (c >= g_pt[i].p && c < g_pt[i].p + g_pt[i].n) {
+            tag = i;
+            break;
+        }
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (tag >= 0) g_pt[tag].seen = 1;
+    for (int i = 0; i < g_nps; ++i)
+        if (g_ps[i].fn == fn && g_ps[i].tag == tag && g_ps[i].np == np && g_ps[i].dev == dev) return np;
+    if (g_nps < 65536) g_ps[g_nps++] = PSeen{fn, tag, np, dev};
+    const char* tn = tag >= 0 ? g_pt[tag].tag : "untagged";
+    if (prec_trace())
+        fprintf(stderr, "[prec] dev=%d fn=%s w=%s planes=%d scale=%s\n", dev, fn, tn, np, np == 1 ? "-" : act_fixed() ? "fixed" : "adaptive");
+    if (prec_strict() && tag >= 0 && np == 1 && act_passes() > 1 && strncmp(tn, "head", 4) && strncmp(tn, "mtp", 3)) {
+        fprintf(stderr, "[prec] STRICT: one-plane trunk projection %s in %s (dev %d)\n", tn, fn, dev);
+        abort();
+    }
+    return np;
+}
+#define ACT_NP(w) act_np_at((w), __func__)
 // the residual planes for the pass-1 pointers q (int8) at any offset into a registered buffer
-MP qx_mp(const int8_t* q) {
+// stamp >= 0 (quantiser): record the mode; stamp < 0 (consumer): check it against the current mode (PP-15)
+MP qx_mp(const int8_t* q, int stamp = -1) {
+    std::lock_guard<std::mutex> lk(g_qxm);
     MP m{};
     for (int i = 0; i < g_nqxf; ++i)
         if (q >= g_qxf[i].q && q < g_qxf[i].q + g_qxf[i].cap) {
+            if (stamp >= 0) g_qxf[i].adaptive = stamp;
+            else if ((act_split() || act_tail() >= 0) && g_qxf[i].adaptive != (int) !act_fixed() && g_act_mismatch++ == 0)
+                fprintf(stderr, "[prec] PP-15: planes quantised %s read as %s\n", g_qxf[i].adaptive == 2 ? "int8" : g_qxf[i].adaptive ? "adaptive" : "fixed",
+                        act_fixed() ? "fixed" : "adaptive");
             const size_t off = q - g_qxf[i].q;
             for (int p = 0; p < 2; ++p) {
                 m.q[p] = g_qxf[i].qp[p] ? g_qxf[i].qp[p] + off : nullptr;
@@ -426,6 +588,7 @@ MP qx_mp(const int8_t* q) {
     return m;
 }
 const float* qx_f32(const int8_t* q) {
+    std::lock_guard<std::mutex> lk(g_qxm);
     for (int i = 0; i < g_nqxf; ++i)
         if (q >= g_qxf[i].q && q < g_qxf[i].q + g_qxf[i].cap) return g_qxf[i].f + (q - g_qxf[i].q);
     return nullptr;
@@ -451,20 +614,78 @@ int sm_count() {
 }
 }  // namespace
 
-extern "C" int wm_qx_register(const int8_t* q, size_t cap) {
-    const int np = act_passes();
-    if (!act_f32() && np == 1) return 0;
-    for (int i = 0; i < g_nqxf; ++i)
-        if (g_qxf[i].q == q) return 0;
-    if (g_nqxf >= 512) return 1;
-    QxF e{q, cap, nullptr, {nullptr, nullptr}, {nullptr, nullptr}, nullptr};
-    if (act_f32() && cudaMalloc(&e.f, cap * sizeof(float))) return 2;
-    for (int p = 0; p < np - 1; ++p)
-        if (cudaMalloc(&e.qp[p], cap) || cudaMalloc(&e.dp[p], (cap / QK + 1) * sizeof(float))) return 2;
-    g_qxf[g_nqxf++] = e;
+// how many extra planes / whether an f32 copy a Qx buffer needs in the current mode (the caller allocates them)
+extern "C" int wm_qx_needs(int* planes, int* f32) {
+    *planes = act_f32() ? 0 : act_planes() - 1;
+    *f32 = act_f32();
     return 0;
 }
+extern "C" int wm_qx_register(const int8_t* q, size_t cap, float* f, int8_t* q2, float* d2, int8_t* q3, float* d3) {
+    std::lock_guard<std::mutex> lk(g_qxm);
+    for (int i = 0; i < g_nqxf; ++i)
+        if (g_qxf[i].q == q) return 3;   // registered twice: the owner must unregister first
+    if (g_nqxf >= 512) return 1;
+    g_qxf[g_nqxf++] = QxF{q, cap, f, {q2, q3}, {d2, d3}, nullptr};
+    return 0;
+}
+extern "C" int wm_qx_unregister(const int8_t* q) {
+    std::lock_guard<std::mutex> lk(g_qxm);
+    for (int i = 0; i < g_nqxf; ++i)
+        if (g_qxf[i].q == q) {
+            g_qxf[i] = g_qxf[--g_nqxf];
+            return 0;
+        }
+    return 1;
+}
+extern "C" int wm_qx_count() {
+    std::lock_guard<std::mutex> lk(g_qxm);
+    return g_nqxf;
+}
 extern "C" int wm_act_f32() { return act_f32(); }
+// X2P-3: the activation passes and the residual plane of a registered pass-1 buffer (for the chunk kernels)
+extern "C" int wm_act_passes() { return act_passes(); }
+extern "C" int wm_act_planes() { return act_planes(); }
+extern "C" int wm_act_tail() { return act_tail(); }
+extern "C" int wm_act_fixed() { return act_fixed(); }
+extern "C" int wm_act_split() { return act_split(); }
+// PP-15 / PS-7: enter (1 split, 2 one plane) / leave (0) the prompt-chunk phase. Returns the mismatch count so far.
+extern "C" int wm_act_set_prefill_phase(int on) {
+    g_prefill_phase = on;
+    return g_act_mismatch;
+}
+extern "C" int wm_act_np(const void* w) { return act_np(w); }
+extern "C" int wm_act_np_at(const void* w, const char* fn) { return act_np_at(w, fn); }
+extern "C" int wm_prec_tag(const void* p, size_t n, const char* tag) {
+    std::lock_guard<std::mutex> lk(g_ptm);
+    if (g_npt == 0) atexit(prec_summary);
+    if (g_npt >= 16384) return 1;
+    PTag& t = g_pt[g_npt++];
+    t.p = (const char*) p;
+    t.n = n;
+    t.seen = 0;
+    snprintf(t.tag, sizeof t.tag, "%s", tag);
+    return 0;
+}
+// PP-Next 1: forget every range and turn the filter off (each engine load starts from here: ranges are device
+// addresses, so a range left from a freed engine could match a later allocation at the same address)
+extern "C" void wm_x2_reset() {
+    g_nx2w = 0;
+    g_x2filter = 0;
+}
+// X2P-4: turn the weight filter on (p = null) or add a range
+extern "C" int wm_x2_weights(const void* p, size_t n) {
+    g_x2filter = 1;
+    if (p == nullptr) return 0;
+    if (g_nx2w >= 8192) return 1;
+    g_x2w[g_nx2w++] = WRange{(const char*) p, n};
+    return 0;
+}
+extern "C" int wm_qx_plane2(const int8_t* q, const int8_t** q2, const float** d2) {
+    const MP m = qx_mp(q);
+    *q2 = m.q[0];
+    *d2 = m.d[0];
+    return m.q[0] == nullptr;
+}
 
 extern "C" int wm_quantize_x_q8(const float* x, int8_t* xq, float* xd, int n, void* stream) {
     if (n % QK != 0) return 1;
@@ -474,13 +695,15 @@ extern "C" int wm_quantize_x_q8(const float* x, int8_t* xq, float* xd, int n, vo
         cudaMemcpyAsync(f, x, (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
     }
     if (act_passes() > 1) {
-        const MP m = qx_mp(xq);
+        const MP m = qx_mp(xq, act_fixed() ? 0 : 1);
         if (m.q[0] == nullptr) return 2;
         const int nb = n / QK, per = 8;
-        if (act_passes() == 2) quantize_x_mp_k<2><<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb, m);
+        if (act_passes() == 2 && act_fixed()) quantize_x_mp_k<2, true><<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb, m);
+        else if (act_passes() == 2) quantize_x_mp_k<2><<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb, m);
         else quantize_x_mp_k<3><<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb, m);
         return (int) cudaGetLastError();
     }
+    if (g_prefill_phase == 2) qx_mp(xq, 2);   // PS-7: a later two-plane read of this buffer is an error
     const int nb = n / QK, per = 8;   // 8 warps per CTA
     quantize_x_k<<<(nb + per - 1) / per, 32 * per, 0, (cudaStream_t) stream>>>(x, xq, xd, nb);
     return (int) cudaGetLastError();
@@ -491,8 +714,9 @@ extern "C" int wm_q8_planes_matvec(const uint8_t* w, const int8_t* xq, const flo
         q8_0_matvec_dp4a_k<1, true, WARPS, false, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, qx_f32(xq));
         return (int) cudaGetLastError();
     }
-    if (act_passes() == 2) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, qx_mp(xq));
-    else if (act_passes() == 3) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, qx_mp(xq));
+    if (ACT_NP(w) == 2 && act_fixed()) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, qx_mp(xq));
+    else if (ACT_NP(w) == 2) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, qx_mp(xq));
+    else if (ACT_NP(w) == 3) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, qx_mp(xq));
     else q8_0_matvec_dp4a_k<1, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k);
     return (int) cudaGetLastError();
 }
@@ -502,8 +726,9 @@ extern "C" int wm_q8_planes_swiglu(const uint8_t* gate, const uint8_t* up, const
         q8_0_matvec_dp4a_k<1, true, WARPS, true, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, qx_f32(xq));
         return (int) cudaGetLastError();
     }
-    if (act_passes() == 2) q8_0_matvec_dp4a_k<1, true, WARPS, true, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, nullptr, qx_mp(xq));
-    else if (act_passes() == 3) q8_0_matvec_dp4a_k<1, true, WARPS, true, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, nullptr, qx_mp(xq));
+    if (ACT_NP(gate) == 2 && act_fixed()) q8_0_matvec_dp4a_k<1, true, WARPS, true, false, 2, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, nullptr, qx_mp(xq));
+    else if (ACT_NP(gate) == 2) q8_0_matvec_dp4a_k<1, true, WARPS, true, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, nullptr, qx_mp(xq));
+    else if (ACT_NP(gate) == 3) q8_0_matvec_dp4a_k<1, true, WARPS, true, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate, nullptr, nullptr, qx_mp(xq));
     else q8_0_matvec_dp4a_k<1, true, WARPS, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(up, xq, xd, a, rows, k, gate);
     return (int) cudaGetLastError();
 }
@@ -511,9 +736,10 @@ extern "C" int wm_q8_planes_swiglu(const uint8_t* gate, const uint8_t* up, const
 // RC2-G3: the shared expert's fused gate/up + SwiGLU over T rows (planes, one int8 plane): each weight block (gate and
 // up) is loaded once for all rows; row t's accumulators take the same products in the same order as the T = 1 kernel
 // (q8_0_matvec_dp4a_k<1, true, WARPS, true>), so every row is bit-identical to it. a [t][rows].
-template <int T>
+// PP-3 (FIX): the x2f planes (plane 2 at mp.q[0], scale d1 / 256): one integer chain per row and weight set.
+template <int T, bool FIX = false>
 __global__ void q8p_swiglu_t_k(const uint8_t* __restrict__ up, const uint8_t* __restrict__ gate, const int8_t* __restrict__ xq, const float* __restrict__ xd,
-                               float* __restrict__ y, int rows, int k) {
+                               float* __restrict__ y, int rows, int k, MP mp = MP{}) {
     const int row = blockIdx.x * WARPS + threadIdx.y;
     if (row >= rows) return;
     const int lane = threadIdx.x, nb = k / QK, sub = lane & 3;
@@ -532,6 +758,14 @@ __global__ void q8p_swiglu_t_k(const uint8_t* __restrict__ up, const uint8_t* __
             int s = __dp4a(weights.x, xv.x, 0);
             s = __dp4a(weights.y, xv.y, s);
             const float dx = __ldg(xd + (size_t) t * nb + b);
+            if constexpr (FIX) {
+                const int2 xp = __ldg((const int2*) (mp.q[0] + (size_t) t * k + (size_t) b * QK + 8 * sub));
+                const float df = dx * (1.f / 256.f);
+                acc[t] += dw * df * (float) __dp4a(weights.y, xp.y, __dp4a(weights.x, xp.x, s << 8));
+                const int sg = __dp4a(g.y, xv.y, __dp4a(g.x, xv.x, 0));
+                gacc[t] += dg * df * (float) __dp4a(g.y, xp.y, __dp4a(g.x, xp.x, sg << 8));
+                continue;
+            }
             acc[t] += dw * dx * (float) s;
             gacc[t] += dg * dx * (float) __dp4a(g.y, xv.y, __dp4a(g.x, xv.x, 0));
         }
@@ -549,7 +783,17 @@ __global__ void q8p_swiglu_t_k(const uint8_t* __restrict__ up, const uint8_t* __
 
 extern "C" int wm_q8_planes_swiglu_t(const uint8_t* gate, const uint8_t* up, const int8_t* xq, const float* xd, float* a, int rows, int k, int t, void* stream) {
     if (t < 1 || t > 8) return 1;
-    if (act_f32() || act_passes() != 1) {   // other activation modes: the per-row kernel
+    if (!act_f32() && ACT_NP(gate) == 2 && act_fixed()) {   // PP-3: x2f T-row SwiGLU (RC2-G3 weight reuse kept)
+        const MP m = qx_mp(xq);
+        if (m.q[0] == nullptr) return 2;
+        const dim3 g((rows + WARPS - 1) / WARPS), b(32, WARPS);
+        cudaStream_t s = (cudaStream_t) stream;
+#define SF(TT) case TT: q8p_swiglu_t_k<TT, true><<<g, b, 0, s>>>(up, gate, xq, xd, a, rows, k, m); break;
+        switch (t) { SF(1) SF(2) SF(3) SF(4) SF(5) SF(6) SF(7) SF(8) default: return 1; }
+#undef SF
+        return (int) cudaGetLastError();
+    }
+    if (act_f32() || ACT_NP(gate) != 1) {   // other activation modes: the per-row kernel
         for (int j = 0; j < t; ++j) {
             const int r = wm_q8_planes_swiglu(gate, up, xq + (size_t) j * k, xd + (size_t) j * (k / QK), a + (size_t) j * rows, rows, k, stream);
             if (r) return r;
@@ -616,12 +860,17 @@ extern "C" int wm_q8_0_matvec_dp4a(const void* w, const int8_t* xq, const float*
         }
         return (int) cudaGetLastError();
     }
-    if (act_passes() > 1) {
+    if (ACT_NP(w) > 1) {
         const MP m = qx_mp(xq);
-#define QN(TT, NP) q8_0_matvec_dp4a_k<TT, false, WARPS, false, false, NP><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k, nullptr, nullptr, nullptr, m)
-        if (act_passes() == 2) {
+#define QN(TT, NP) q8_0_matvec_dp4a_k<TT, false, WARPS, false, false, NP, NP == 2 && FX><<<grid, blk, 0, s>>>(wb, xq, xd, y, rows, k, nullptr, nullptr, nullptr, m)
+        if (ACT_NP(w) == 2 && act_fixed()) {
+            constexpr bool FX = true;
+            switch (t) { case 1: QN(1, 2); break; case 2: QN(2, 2); break; case 3: QN(3, 2); break; case 4: QN(4, 2); break; }
+        } else if (ACT_NP(w) == 2) {
+            constexpr bool FX = false;
             switch (t) { case 1: QN(1, 2); break; case 2: QN(2, 2); break; case 3: QN(3, 2); break; case 4: QN(4, 2); break; }
         } else {
+            constexpr bool FX = false;
             switch (t) { case 1: QN(1, 3); break; case 2: QN(2, 3); break; case 3: QN(3, 3); break; case 4: QN(4, 3); break; }
         }
 #undef QN
@@ -642,8 +891,9 @@ extern "C" int wm_q8_planes_matvec2(const uint8_t* w, const int8_t* xq, const fl
         q8_0_matvec_dp4a_k<1, true, WARPS, false, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, qx_f32(xq));
         return (int) cudaGetLastError();
     }
-    if (act_passes() == 2) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, nullptr, qx_mp(xq));
-    else if (act_passes() == 3) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, nullptr, qx_mp(xq));
+    if (ACT_NP(w) == 2 && act_fixed()) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, nullptr, qx_mp(xq));
+    else if (ACT_NP(w) == 2) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, nullptr, qx_mp(xq));
+    else if (ACT_NP(w) == 3) q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 3><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2, nullptr, qx_mp(xq));
     else q8_0_matvec_dp4a_k<1, true><<<(rows + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, xq, xd, y, rows, k, nullptr, y2);
     return (int) cudaGetLastError();
 }
@@ -670,10 +920,26 @@ extern "C" int wm_q8_planes_matvec_t(const uint8_t* w, const int8_t* xq, const f
 #undef QF
         return (int) cudaGetLastError();
     }
-    if (act_passes() > 1) {
-        const int np = act_passes();
+    if (ACT_NP(w) > 1) {
+        const int np = ACT_NP(w);
         const MP m = qx_mp(xq);
         const size_t sm = (size_t) np * ((size_t) t * k + (size_t) t * (k / QK) * 4);
+        if (np == 2 && act_fixed()) {   // PP-3: fused x2f kernels (smem staging for T >= 2 when it fits)
+            // PP-5: two quant planes, one scale plane (d1 / 256): 2 T K + T (K / 32) 4 bytes
+            const size_t sm = 2 * (size_t) t * k + (size_t) t * (k / QK) * 4;
+            if (t >= 2 && q8t_smem_on() && sm <= 48 * 1024 && k % 16 == 0) {
+                const dim3 b2(32, 8);
+                const int g2 = min((rows + 7) / 8, sm_count() * 8);
+#define QS(TT) case TT: q8p_t_smem_k<TT, 2, true><<<g2, b2, sm, s>>>(w, xq, xd, y, rows, k, m); break;
+                switch (t) { QS(2) QS(3) QS(4) QS(5) QS(6) QS(7) QS(8) default: return 1; }
+#undef QS
+                return (int) cudaGetLastError();
+            }
+#define QG(TT) case TT: q8_0_matvec_dp4a_k<TT, true, WARPS, false, false, 2, true><<<grid, blk, 0, s>>>(w, xq, xd, y, rows, k, nullptr, nullptr, nullptr, m); break;
+            switch (t) { QG(1) QG(2) QG(3) QG(4) QG(5) QG(6) QG(7) QG(8) default: return 1; }
+#undef QG
+            return (int) cudaGetLastError();
+        }
         if (t >= 2 && q8t_smem_on() && sm <= 48 * 1024 && k % 16 == 0) {
             const dim3 b2(32, 8);
             const int g2 = min((rows + 7) / 8, sm_count() * 8);
@@ -736,8 +1002,10 @@ extern "C" int wm_q8_planes_matvec_t(const uint8_t* w, const int8_t* xq, const f
 // The same lanes, block order and reduction as q8_0_matvec_dp4a_k<1, true> (int8 activations, one pass), so each
 // output is bit-identical to the native Q8_0 kernel on a copy of that row.
 namespace {
+// X2P-2: NP = 2 (WM_ACT=x2) adds the residual plane exactly as q8_0_matvec_dp4a_k<1, true, WARPS, false, false, 2>.
+template <int NP = 1, bool FIX = false>
 __global__ void q8_planes_gather_k(const uint8_t* __restrict__ w, const int* __restrict__ idx, const int8_t* __restrict__ xq,
-                                   const float* __restrict__ xd, float* __restrict__ y, int n, int wrows, int k) {
+                                   const float* __restrict__ xd, float* __restrict__ y, int n, int wrows, int k, MP mp = MP{}) {
     const int i = blockIdx.x * WARPS + threadIdx.y;
     if (i >= n) return;
     const int row = __ldg(idx + i);
@@ -752,7 +1020,20 @@ __global__ void q8_planes_gather_k(const uint8_t* __restrict__ w, const int* __r
         int s = __dp4a(weights.x, xv.x, 0);
         s = __dp4a(weights.y, xv.y, s);
         const float dx = __ldg(xd + b);
-        acc += dw * dx * (float) s;
+        if constexpr (FIX) {
+            const int2 xp = __ldg((const int2*) (mp.q[0] + (size_t) b * QK + 8 * sub));
+            acc += dw * (dx * (1.f / 256.f)) * (float) __dp4a(weights.y, xp.y, __dp4a(weights.x, xp.x, s << 8));
+        } else if constexpr (NP == 1) {
+            acc += dw * dx * (float) s;
+        } else {
+            float part = dx * (float) s;
+#pragma unroll
+            for (int p = 0; p < NP - 1; ++p) {
+                const int2 xp = __ldg((const int2*) (mp.q[p] + (size_t) b * QK + 8 * sub));
+                part += __ldg(mp.d[p] + b) * (float) __dp4a(weights.y, xp.y, __dp4a(weights.x, xp.x, 0));
+            }
+            acc += dw * part;
+        }
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
@@ -760,7 +1041,21 @@ __global__ void q8_planes_gather_k(const uint8_t* __restrict__ w, const int* __r
 }
 }  // namespace
 extern "C" int wm_q8_planes_gather(const uint8_t* w, const int* idx, const int8_t* xq, const float* xd, float* y, int n, int wrows, int k, void* stream) {
-    if (act_f32() || act_passes() != 1) return 2;  // the subset path is for the default int8 activations only
+    if (act_f32() || ACT_NP(w) > 2) return 2;  // int8 (default) and x2 (X2P-2) only
+    // PP-3: under x2f the drafter keeps its int8 arithmetic (pass 1 of the x2f planes is the int8 quantisation)
+    // unless `WM_MTP_X2=1`
+    static int mx2 = -1;
+    if (mx2 < 0) {
+        const char* v = getenv("WM_MTP_X2");
+        mx2 = v && v[0] == '1';
+    }
+    if (ACT_NP(w) == 2 && (!act_fixed() || mx2)) {
+        const MP m = qx_mp(xq);
+        if (m.q[0] == nullptr) return 2;
+        if (act_fixed()) q8_planes_gather_k<2, true><<<(n + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, idx, xq, xd, y, n, wrows, k, m);
+        else q8_planes_gather_k<2><<<(n + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, idx, xq, xd, y, n, wrows, k, m);
+        return (int) cudaGetLastError();
+    }
     q8_planes_gather_k<<<(n + WARPS - 1) / WARPS, dim3(32, WARPS), 0, (cudaStream_t) stream>>>(w, idx, xq, xd, y, n, wrows, k);
     return (int) cudaGetLastError();
 }

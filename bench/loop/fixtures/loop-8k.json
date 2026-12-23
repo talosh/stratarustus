@@ -1,0 +1,539 @@
+{
+ "name": "loop-8k",
+ "n": 8177,
+ "think_start": 7757,
+ "score_tail": 421,
+ "decisions": [
+  {
+   "label": "plan",
+   "row_a": 7858,
+   "row_b": 7859
+  },
+  {
+   "label": "onset",
+   "row_a": 7865,
+   "row_b": 7866
+  },
+  {
+   "label": "loop 0",
+   "row_a": 7870,
+   "row_b": 7871
+  },
+  {
+   "label": "loop 1",
+   "row_a": 7873,
+   "row_b": 7874
+  },
+  {
+   "label": "loop 2",
+   "row_a": 7880,
+   "row_b": 7881
+  },
+  {
+   "label": "loop 3",
+   "row_a": 7883,
+   "row_b": 7884
+  },
+  {
+   "label": "loop 4",
+   "row_a": 7887,
+   "row_b": 7888
+  },
+  {
+   "label": "loop 5",
+   "row_a": 7892,
+   "row_b": 7893
+  },
+  {
+   "label": "loop 6",
+   "row_a": 7895,
+   "row_b": 7896
+  },
+  {
+   "label": "loop 7",
+   "row_a": 7898,
+   "row_b": 7899
+  },
+  {
+   "label": "loop 8",
+   "row_a": 7903,
+   "row_b": 7904
+  },
+  {
+   "label": "loop 9",
+   "row_a": 7906,
+   "row_b": 7907
+  },
+  {
+   "label": "loop 10",
+   "row_a": 7909,
+   "row_b": 7910
+  },
+  {
+   "label": "loop 11",
+   "row_a": 7914,
+   "row_b": 7915
+  },
+  {
+   "label": "loop 12",
+   "row_a": 7918,
+   "row_b": 7919
+  },
+  {
+   "label": "loop 13",
+   "row_a": 7923,
+   "row_b": 7924
+  },
+  {
+   "label": "loop 14",
+   "row_a": 7928,
+   "row_b": 7929
+  },
+  {
+   "label": "loop 15",
+   "row_a": 7931,
+   "row_b": 7932
+  },
+  {
+   "label": "loop 16",
+   "row_a": 7936,
+   "row_b": 7937
+  },
+  {
+   "label": "loop 17",
+   "row_a": 7939,
+   "row_b": 7940
+  },
+  {
+   "label": "loop 18",
+   "row_a": 7945,
+   "row_b": 7946
+  },
+  {
+   "label": "loop 19",
+   "row_a": 7948,
+   "row_b": 7949
+  },
+  {
+   "label": "loop 20",
+   "row_a": 7953,
+   "row_b": 7954
+  },
+  {
+   "label": "loop 21",
+   "row_a": 7956,
+   "row_b": 7957
+  },
+  {
+   "label": "loop 22",
+   "row_a": 7961,
+   "row_b": 7962
+  },
+  {
+   "label": "loop 23",
+   "row_a": 7964,
+   "row_b": 7965
+  },
+  {
+   "label": "loop 24",
+   "row_a": 7967,
+   "row_b": 7968
+  },
+  {
+   "label": "loop 25",
+   "row_a": 7970,
+   "row_b": 7971
+  },
+  {
+   "label": "loop 26",
+   "row_a": 7975,
+   "row_b": 7976
+  },
+  {
+   "label": "loop 27",
+   "row_a": 7978,
+   "row_b": 7979
+  },
+  {
+   "label": "loop 28",
+   "row_a": 7985,
+   "row_b": 7986
+  },
+  {
+   "label": "loop 29",
+   "row_a": 7988,
+   "row_b": 7989
+  },
+  {
+   "label": "loop 30",
+   "row_a": 7992,
+   "row_b": 7993
+  },
+  {
+   "label": "loop 31",
+   "row_a": 7997,
+   "row_b": 7998
+  },
+  {
+   "label": "loop 32",
+   "row_a": 8000,
+   "row_b": 8001
+  },
+  {
+   "label": "loop 33",
+   "row_a": 8005,
+   "row_b": 8006
+  },
+  {
+   "label": "loop 34",
+   "row_a": 8008,
+   "row_b": 8009
+  },
+  {
+   "label": "loop 35",
+   "row_a": 8014,
+   "row_b": 8015
+  },
+  {
+   "label": "loop 36",
+   "row_a": 8019,
+   "row_b": 8020
+  },
+  {
+   "label": "loop 37",
+   "row_a": 8022,
+   "row_b": 8023
+  },
+  {
+   "label": "loop 38",
+   "row_a": 8025,
+   "row_b": 8026
+  },
+  {
+   "label": "loop 39",
+   "row_a": 8030,
+   "row_b": 8031
+  },
+  {
+   "label": "loop 40",
+   "row_a": 8035,
+   "row_b": 8036
+  },
+  {
+   "label": "loop 41",
+   "row_a": 8038,
+   "row_b": 8039
+  },
+  {
+   "label": "loop 42",
+   "row_a": 8043,
+   "row_b": 8044
+  },
+  {
+   "label": "loop 43",
+   "row_a": 8046,
+   "row_b": 8047
+  },
+  {
+   "label": "loop 44",
+   "row_a": 8050,
+   "row_b": 8051
+  },
+  {
+   "label": "loop 45",
+   "row_a": 8055,
+   "row_b": 8056
+  },
+  {
+   "label": "loop 46",
+   "row_a": 8058,
+   "row_b": 8059
+  },
+  {
+   "label": "loop 47",
+   "row_a": 8061,
+   "row_b": 8062
+  },
+  {
+   "label": "loop 48",
+   "row_a": 8066,
+   "row_b": 8067
+  },
+  {
+   "label": "loop 49",
+   "row_a": 8069,
+   "row_b": 8070
+  },
+  {
+   "label": "loop 50",
+   "row_a": 8072,
+   "row_b": 8073
+  },
+  {
+   "label": "loop 51",
+   "row_a": 8079,
+   "row_b": 8080
+  },
+  {
+   "label": "loop 52",
+   "row_a": 8083,
+   "row_b": 8084
+  },
+  {
+   "label": "loop 53",
+   "row_a": 8086,
+   "row_b": 8087
+  },
+  {
+   "label": "loop 54",
+   "row_a": 8091,
+   "row_b": 8092
+  },
+  {
+   "label": "loop 55",
+   "row_a": 8094,
+   "row_b": 8095
+  },
+  {
+   "label": "loop 56",
+   "row_a": 8099,
+   "row_b": 8100
+  },
+  {
+   "label": "loop 57",
+   "row_a": 8102,
+   "row_b": 8103
+  },
+  {
+   "label": "loop 58",
+   "row_a": 8108,
+   "row_b": 8109
+  },
+  {
+   "label": "loop 59",
+   "row_a": 8113,
+   "row_b": 8114
+  },
+  {
+   "label": "loop 60",
+   "row_a": 8116,
+   "row_b": 8117
+  },
+  {
+   "label": "loop 61",
+   "row_a": 8119,
+   "row_b": 8120
+  },
+  {
+   "label": "loop 62",
+   "row_a": 8124,
+   "row_b": 8125
+  },
+  {
+   "label": "loop 63",
+   "row_a": 8127,
+   "row_b": 8128
+  },
+  {
+   "label": "loop 64",
+   "row_a": 8130,
+   "row_b": 8131
+  },
+  {
+   "label": "loop 65",
+   "row_a": 8135,
+   "row_b": 8136
+  },
+  {
+   "label": "loop 66",
+   "row_a": 8138,
+   "row_b": 8139
+  },
+  {
+   "label": "loop 67",
+   "row_a": 8142,
+   "row_b": 8143
+  },
+  {
+   "label": "loop 68",
+   "row_a": 8147,
+   "row_b": 8148
+  },
+  {
+   "label": "loop 69",
+   "row_a": 8152,
+   "row_b": 8153
+  },
+  {
+   "label": "loop 70",
+   "row_a": 8159,
+   "row_b": 8160
+  },
+  {
+   "label": "loop 71",
+   "row_a": 8174,
+   "row_b": 8175
+  }
+ ],
+ "exits": [],
+ "exit_ids": [
+  248069
+ ],
+ "newline_ids": [
+  198,
+  695,
+  1031,
+  1517,
+  1726,
+  2228,
+  2317,
+  3265,
+  4408,
+  5690,
+  6159,
+  6710,
+  7388,
+  10367,
+  10628,
+  11953,
+  12213,
+  15216,
+  15398,
+  15684,
+  16957,
+  17694,
+  18438,
+  24630,
+  25445,
+  25698,
+  26771,
+  27330,
+  29644,
+  32527,
+  33339,
+  35369,
+  35973,
+  36444,
+  37050,
+  37528,
+  39000,
+  40260,
+  44281,
+  49404,
+  49746,
+  50946,
+  53585,
+  54701,
+  64576,
+  65382,
+  67511,
+  69229,
+  69340,
+  70707,
+  72666,
+  75321,
+  76294,
+  82471,
+  83774,
+  85809,
+  85844,
+  87199,
+  87251,
+  91668,
+  92699,
+  94820,
+  94861
+ ],
+ "sampling": {
+  "temperature": 1.0,
+  "top_k": 20,
+  "top_p": 0.95,
+  "min_p": 0.0
+ },
+ "loop_sentences": [
+  "Let me produce.",
+  "Done.",
+  "Let me write the file.",
+  "Now.",
+  "Producing.",
+  "Let me write.",
+  "OK.",
+  "Writing.",
+  "Let me produce.",
+  "Final.",
+  "Now.",
+  "Let me write.",
+  "Producing.",
+  "Writing the file.",
+  "Let me go.",
+  "OK.",
+  "Let me write.",
+  "Now.",
+  "Producing the call.",
+  "Writing.",
+  "Let me produce.",
+  "Done.",
+  "Let me write.",
+  "Final.",
+  "Now.",
+  "Writing.",
+  "Let me produce.",
+  "OK.",
+  "Let me write the file.",
+  "Now.",
+  "Producing.",
+  "Let me write.",
+  "Writing.",
+  "Let me go.",
+  "Final.",
+  "Producing the call.",
+  "Let me write.",
+  "OK.",
+  "Now.",
+  "Writing the file.",
+  "Let me produce.",
+  "Done.",
+  "Let me write.",
+  "Now.",
+  "Producing.",
+  "Let me write.",
+  "OK.",
+  "Writing.",
+  "Let me produce.",
+  "Final.",
+  "Now.",
+  "Let me write the file.",
+  "Producing.",
+  "Writing.",
+  "Let me go.",
+  "OK.",
+  "Let me write.",
+  "Now.",
+  "Producing the call.",
+  "Let me write.",
+  "Done.",
+  "Writing.",
+  "Let me produce.",
+  "Final.",
+  "Now.",
+  "Let me write.",
+  "OK.",
+  "Producing.",
+  "Writing the file.",
+  "Let me go.",
+  "Let me just write it.",
+  "I'm clearly stuck in a loop. Let me produce the output."
+ ],
+ "reads": [
+  "crates/wm-cuda/kernels/q8_0_matvec_dp4a.cu"
+ ],
+ "files_commit": "ce5248f",
+ "tokens_sha256": "71a0ab24009c77bdb111f9131cf4591a15977542f4c2b88a36a5eac6b0e2827a",
+ "pack_sha256": {
+  "chat_template.jinja": "fa5c7fb06ab489f8",
+  "vocab.json": "b90cc35ccd13a6a7",
+  "merges.txt": "4ba698529766c7a2",
+  "tokenizer.json": "3c3ebf368e23d6a6",
+  "token_type.json": "24739ef50021e09d"
+ }
+}

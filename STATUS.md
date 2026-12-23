@@ -1,4 +1,74 @@
-# STATUS — 2026-12-13 (q6-rc2 in production, with embeddings)
+# STATUS — 2026-12-21 (rc2-144k: seamless at 147,456 with the SC144-5..8 memory changes, exact MTP depth 3, thinking T 0.98)
+
+## In production (since 2026-12-20 06:00, owner-directed)
+
+- **Merged into `seamless` (2026-12-23), not deployed on the P5000s:** the memory fix and the server's per-request cost (SC144-13 / SC144-14, was `seamless-mem-t052`; deploy with
+  `tools/seamless/deploy_sc144.sh install`), the embedding review fixes (was `embed-cpu-fixes`), and the Rust server `crates/strata-api` (`docs/RUST_SERVER.md`; not run on a P5000 yet, see the note at its top).
+
+- **Ready to deploy (branch `seamless-mem-t052`, 2026-12-22): SC144-14, the server's per-request cost.** A 75 MB / 28k-message request cost ~3 s before prefill (parse 0.6 s + two 1.3 s hash passes). `seamless.py` now takes the hash chain over from the last request (next request 0.11 s, no client change), and a `strata_base` protocol lets chatus send only the messages after the compacted part (`docs/SEAMLESS_BASE_PROTOCOL.md`; prompt for chatus in `docs/prompts/`). Deploy: `deploy_sc144.sh install` (installs `seamless.py` and `seamless_memory.md`), then `patch -p1 < tools/seamless/server/server-seamless-base.patch` in the install's `terminal/`.
+
+- **Ready to deploy (branch `seamless-mem-t052`, 2026-12-22): seamless memory fix SC144-13 / T052** — a rewritten memory could say "see previous memory" and lose every older fact (`docs/SEAMLESS_MEMORY_FIX.md`). Server-side only: `deploy_sc144.sh install` (now also installs `seamless_memory.md`), then `llama-ctl use rc2-144k`. Offline tests pass; replay + soak evidence from the RTX line.
+
+- **2026-12-21 late: engine b5dd04ee (EM7, branch `embed-cpu` = `seamless-mem` + EM7)**: embeddings on the CPU through the new
+  SSE serving path (6 threads, nice 10): query ~15 ms, 8 x 430 tokens ~2.1 s (reference path 56 ms / 19 s), 1 - cos vs
+  reference 3.8e-13, LLM decode unaffected (-0.6%, noise). GPU embedding path kept, opt-in. docs/EMBED.md.
+- **2026-12-21 evening: engine 5d513ba8 (SC144-11)**: background jobs can demote the foreground KV mid-reply, reserve 556 MiB
+  held 120 s after a summary job, two parking slots (side conversation kept); **embeddings on CPU** (SC144-12,
+  `serve/embed-cpu.toml`). Staging short checks PASS; production smoke PASS. Next: production log review (refusals,
+  waits, anchor re-reads, `the conversation left for a parked one`, paged decode t/s after mid-reply demotion).
+- **2026-12-21: engine 725f326f (`65d175d`) adds SC144-9 parking** (the conversation an unrelated request leaves is parked as a pool
+  session and adopted when it returns; `WM_PARK=0` off) **and SC144-10** (`run-rc2.sh`, 144k only: compaction START 65536, RETAIN 12288).
+  Both tested in production (owner); look for `foreground conversation parked`, `adopted parked session`, compactions per hour.
+- **2026-12-21 23:43: engine `seamless-mem` 302df9b1 (`d91e210`)** in the q6-rc2 install (backup `bin/strata-wm.bak-before-sc144mem`,
+  `VERSION.bak-before-sc144mem`; config unchanged). SC144-5 shared drafter card-1 scratch, SC144-6 background page pool
+  only before generating (sessions 72 / 56 MiB per card, were 276 / 300), SC144-7 background reserve (= `WM_BG_MIN_FREE_MB`
+  492) while jobs run + foreground demotion when a session is short, SC144-8 checkpoints kept across an adoption. Short
+  staging checks only (owner: the long check runs in production); production smoke PASS. **Next: review the production log**
+  (refused compactions, `foreground KV demoted`, crashes, `adoption keeps`, restores after switches, decode t/s while paged)
+  against the 2026-12-20 day (83 refused compactions, 2 crashes, 23 large re-reads in 12.7 h).
+
+- **Profile `rc2-144k`** (new in `llama-ctl`, `trainctl`, `llama-guard.sh`; backups `*.bak-20261220`): context 147,456, KV auto,
+  engine `seamless-144k` 5b2668d0 (`beaada0`), `seamless.py` 21c2c2ab (`db9ba25`), upstream patch 0003, config
+  `serve/strata-rc2-144k.json`: exact MTP acceptance at depth 3 (`WM_SPEC_LENIENT` unset; 06:00-today ran l03d5, switched back by
+  the owner because replies repeated themselves a lot; config `6f484a84`, backup `*.bak-20261220-before-exact`) and
+  `sampling_thinking: {temperature: 0.98}` (non-thinking keeps the card's 0.7 / 0.8 / 20 / presence 1.5);
+  `STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.25` in run-rc2.sh. Install / rollback: `tools/seamless/deploy_sc144.sh`
+  (files `*.bak-before-sc144`), then `llama-ctl use rc2-96k`. The other rc2 profiles share the new engine and seamless.py
+  with their old configs. Smoke: staging `bench/runs/sc144/final-smoke` PASS; production after the exact switch: smoke PASS (thinking T=0.98, non-thinking T=0.7, no lenient line).
+- **Ledger SC144-1..4** (EXPERIMENTS.md, runs `bench/runs/sc144/`):
+  - SC144-1: 144K with background compaction runs on the P5000s (118/118, 0 failed compactions, 15.7 GB per card, sessions 254-300 MiB).
+  - SC144-3: the background view stops before the oldest thought still held: switches adopted 0/7 -> 7/7 (production log
+    2026-12-16..20: ~150-180 full re-reads were this).
+  - SC144-4: anchor checkpoint after the system block: conversation switches 11 s -> 0.4-0.9 s first token; restore = cold read;
+    not byte-identical to the previous build (chunk alignment, as Q6F-I1).
+  - SC144-2: paced share works mechanically; speed under production pressure UNVERIFIED (trial).
+- Production log baseline for the trial (96K, 2026-12-16..20): replies ~105 t/s without a job, ~77 at share 0.25, ~52 after the
+  step to 0.5; 244 of 519 compactions reached the urgent mark; 815 prompts >8K re-read from scratch (40M tokens).
+
+## Next
+
+1. Review the trial after a day: re-reads (`-> fresh` with common >4K), adopt rate, urgent switches, reply speed by phase
+   (`bench/serve/sc144_analyse.py` on the journal and engine.log).
+2. Remaining re-reads: park the previous conversation instead of dropping it (another conversation or a tiny request evicts
+   the whole state; needs a demote-to-paged path for a promoted foreground) and checkpoints inside background sessions.
+3. Pace A/B under production pressure (interleaved), if the trial looks good.
+
+## Previous state (2026-12-16)
+
+
+## In production
+
+- **2026-12-16 (owner-directed):** fetched `stratarustus` `origin/seamless` at `7a913778eb39`; backed up and updated production `terminal/serve/server.py` (SHA-256 `5d9d9e4e4b861403012a1ad76225bb736f43a2fa4aee865cddea669f11758c38`), `seamless.py` (SHA-256 `9a27e8b44300c8684903c6cec3f3752f675cb725bf6023989a4d02ca3fb8aebf`) and `seamless_memory.md` (SHA-256 `791dcd36fc8632edec3f36abb7ff90e300c4a74646e4b103086bd093677ec59f`). The `/v1/feed` hunk was skipped because the installed server has no such route; all other patch hunks applied. Backups: `serve/{server.py,seamless.py,seamless_memory.md}.bak-before-7a91377`. After confirming GPUs idle and no seamless job, restarted `rc2-96k` (healthy in ~38 s); `/health` reports `seamless_wait: true` and `seamless_oversize: true`.
+- ChatUS `main` at `5a992c908851` (0.5.62) built with `cargo build --release --locked` and installed at `/usr/local/bin/chatus`; SHA-256 `36b8ad5b8cb8df96a593df12be864de10550eb5b934afbeda1abef7005dfcf63`; previous binary backup `/usr/local/bin/chatus.bak-before-5a992c9`. `defer_mcp = false` was absent from `~/.config/chatus/config.toml`; config TOML remains valid.
+- SCM-1 task soak (prior deployment): 64/64 main requests; task recall 2/2; fact recall 2/2; other requests 8/8; 0 embedding failures; 2 seamless compactions, 0 failed. Details: `bench/runs/seamless-midtask-20261216/summary.json`.
+- Rollback: restore the three `serve/*.bak-before-7a91377` files and restart `rc2-96k`; restore ChatUS from `/usr/local/bin/chatus.bak-before-5a992c9` if needed.
+
+
+## ChatUS tool calls
+
+- ChatUS 0.5.62 (`5a992c9`) can leave bare MCP tool names as text when the server has `alwaysLoadTools = true` in its MCP entry. The fully loaded tools are declared as `mcp_<server>_<tool>`, and ChatUS's bare-call recovery searches only deferred tools (`src/tools/bare_call.rs`). The production Strata journal reported undeclared names. Offline replay through the installed parser with mock schemas returned content for three bare names and three structured calls for their qualified names. The exact change that made the model start using shorter names is unconfirmed.
+
+## Previous state (historical)
 
 ## In production
 
@@ -48,6 +118,34 @@
 - **Vision (V1, branch `vision`, [docs/VISION.md](docs/VISION.md)).** Pictures through upstream's own path: the frontend and `strata-vision` (CUDA, mmproj-BF16) unchanged, `GENI` + M-RoPE + picture rows in the engine.
   - Text bitwise unchanged (475 protocol lines vs 0da87d9); acceptance 10/10; MTP on = off; 7/10 token-identical to upstream's engine on the same GENI lines, the rest same content.
   - ikuri's MCP `vision_frame` returns the webcam frame as a picture and chatus forwards tool pictures, so the model looks when it wants.
+
+## x2 activations for production (2026-12-13, branch `x2-prod`; EXPERIMENTS X2P-1..4)
+
+- **Production runs int8** (`WM_ACT` unset); x2 is an opt-in, not deployed.
+- **RC2 as built:** x2 prompts take 6.2x as long as int8 (window path), decode -5.8% (8K) / -8.2% (32K). 78% of the prompt gap is the window path, 22% the x2 arithmetic (X2P-1).
+- **Built on `x2-prod` (default int8 byte-identical to RC2 at 8K):** chunked prefill under x2 (X2P-3) and the shared / split draft head under x2 (X2P-2). x2 prompts 2.34x int8 at 8K and 32K; decode -2.6% (8K), +2.0% (32K, outputs differ). KL vs exact 4.3e-3 (8K) / 8.7e-3 (32K) vs int8 1.31e-2 / 2.22e-2.
+- **Remaining prompt cost:** the GatedResidual in 8-row window batches is 58% of it (X2P-3d). Next: two-plane GatedResidual chunk kernels (est. ~1.5x int8), then a fused two-plane dense GEMM (Q6F-B3).
+- **x2 on one weight family only does not help** (X2P-4, `WM_X2_ONLY`): the gain needs every family. Leave-one-out untested.
+
+## P5000 activation precision (2026-12-14, branch `p5k-prec`; EXPERIMENTS PP-0..PP-17; docs/P5000_ACTIVATION_PRECISION.md, docs/ERROR_LOCALISATION.md)
+
+- **Production runs the split-mode trial since 2026-12-14 22:48** (owner-directed, overnight): engine 7e7cbdc with `WM_ACT=x2f WM_ACT_PREFILL=x2` in all three rc2 profiles, profile rc2-96k. Installed without the deployment qualification; rollback and smoke results in docs/Q6_DEPLOYMENT.md.
+- **To do (in order)**: (1) review the trial: `serve/logs/engine.log` errors, VRAM, owner feedback; (2) with production off, `bench/prec/ppdeploy.sh` (int8 bytes vs production, x2f / split bytes vs prec11, window-test) for the installed binary; (3) PP-18 rerun `bench/prec/pp18.sh` + `pp18sum.py` (split vs x2f MTP acceptance, 20 prompts; interrupted after 15 int8 runs); (4) a 10-20K-token held-out NLL set; (5) Q4 weights with docs/ERROR_LOCALISATION.md; (6) rc2-112k / rc2-128k with split not yet started in production.
+- **Recommendations**: Fast int8 (default); Balanced `WM_ACT=x2f` (90% prefill, 98% greedy, 95-102% MTP, now with PP-11's bitwise DP2A prompt GEMM); Quality `WM_ACT=x2f WM_ACT_PREFILL=x2` (PP-15: KL -24% vs x2f, CI -34..-13%; 88% prefill; greedy = x2f; MTP parity unresolved: acceptance differs at 8K / 96K on 2-4 runs). Same switches at 128K (112K prompt resident with MTP, 16.1 GB peak per card).
+- **Where the error lives** (PP-12..17): free-running KL is ~94% route-flip cascade; with the reference's routes forced Q6 is 1.34e-3 from Q8, int8 activations add +92%, x2f +0.0%. The Q6 weight error is spread over depth and tensors (routed downs: 5% of it at 5x the budget; layer-22 sink fix: no effect). No mode differs measurably on NLL (+-0.01 nats/token) or tasks. Method for Q4: docs/ERROR_LOCALISATION.md.
+- **Rejected**: KV / QSA f32 (PP-13), routed-down donors within budget (PP-14), layer-22 refit (PP-16). Tools stay opt-in.
+- **Next**: a 10-20K-token held-out NLL set; per-family weight attribution under replay if a higher-precision weight variant is wanted; MTP acceptance under split on more prompts.
+
+## Prompt-speed switches (2026-12-15, branch `p5k-speed`; EXPERIMENTS PS-1 / 2 / 4 / 5 / 7)
+
+- **Next on the P5000: [docs/prompts/p5000-speed.md](docs/prompts/p5000-speed.md)**, step by step for any agent; one driver, `bench/prec/ps.sh build | kernels | engine | report`. Needs both cards for about 45 minutes (owner's OK).
+- New prompt kernels, all off by default and bitwise equal to today's in int8, x2f, x2 and split (L0 on an RTX 6000, sm_61 build): `WM_GR_UPC=8`, `WM_MMQ_DUAL=8`, `WM_MOE_DP2=1`; `WM_PS=1` = all three. Estimate for split: about +10% prompt speed, **unverified**: no speed was measured on a P5000, and the whole engine has not run with the switches yet (`ps.sh engine` does both).
+- Everything else, Pascal and RTX apart: [docs/SPEED_BACKLOG.md](docs/SPEED_BACKLOG.md).
+- **Loop check (PP-19 / PP-20):** the owner's thinking loop replayed after a coding-agent prompt. With exact arithmetic (CPU reference,
+  stock Q6) the model leaves it in the first sentences, but from about the tenth sentence on `</think>` falls below top-p 0.95's cut and
+  the loop cannot end (`bench/runs/pp19-loop-20261215`). Whether int8 or split tilts those first sentences is PP-20: step 5 of the
+  P5000 prompt (`ps.sh loops`); on the RTX box it needs an owner window. One-card control, int8: UNCLEAR (exit log-odds -0.135,
+  CI -0.217..-0.055; never leaving by sentence 10: 0.24% -> 0.35%), not production's path.
 
 ## Open owner items
 

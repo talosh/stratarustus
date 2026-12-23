@@ -8,8 +8,21 @@ The saved continuation through `0b3a2a4` is integrated into `main` in the worksp
 `continuation.bundle` and temporary checkpoint clone preserve that older tip. Use `git log --oneline`
 for current checkpoints and see [STATUS.md](STATUS.md) for their validation.
 
+## 144K staging and the SC144 runs (2026-12-20)
+
+- Staging copy of the production install, outside Git: `/mnt/StorageMedia/agent/stg144/` (production's server and a copied
+  binary, 147,456 on :8097, embeddings :8098, no API key, its own HOME and seamless records). `stgrun2.sh NAME HOURS <soak args>`
+  or `stgrun2.sh NAME 0 --cmd <command>` does a whole run under the GPU lock (start, run, stop, logs into
+  `bench/runs/sc144/NAME/raw/`, `bench/serve/sc144_analyse.py`). It needs production off (`sudo llama-ctl use off`).
+  Never edit a run script while it runs (bash reads it as it goes): copy it.
+- Soak like the owner's agent: `seamless_soak.py --task --think --chunk-chars 2500 --pause 8` (~60 tokens/s growth, thoughts sent
+  back). The default task soak grows ~300 tokens/s, faster than a background read at share 0.25 can follow.
+- Production re-reads: `grep -o -- '-> [a-z]*' serve/logs/engine.log | sort | uniq -c`; `-> fresh` with a large `common` is a re-read
+  a checkpoint or adoption should have saved.
+
 ## Production (q6-rc2 with embeddings, since 2026-12-13)
 
+- Latest update (2026-12-16): production `terminal/serve/` has seamless oversize-history support from `stratarustus` `7a91377`; `/health` reports both `seamless_wait: true` and `seamless_oversize: true`. ChatUS `main` is `5a992c9` / 0.5.62 at `/usr/local/bin/chatus`. Backups: `serve/{server.py,seamless.py,seamless_memory.md}.bak-before-7a91377` and `/usr/local/bin/chatus.bak-before-5a992c9`. `defer_mcp = false` was absent from ChatUS config.
 - Release `q6-rc2` (tag; `main` = rc2-gen) serves :8080, and its embedding service serves :8095 for llama-chat. Everything about it is in docs/Q6_DEPLOYMENT.md.
 - `sudo llama-ctl use rc2-96k | rc2-112k | rc2-128k` (default `rc2-96k`; aliases `rc2`, `96k`, `112k`, `128k`). Units `strata-rc2@<ctx>.service`; install `$PROD_RC2` (bin, terminal, `run-rc2.sh`, `serve/strata-rc2-<ctx>.json`, `serve/embed-models/`, `serve/logs/engine.log`).
 - Change a profile's settings in its `serve/strata-rc2-<ctx>.json` (`args`, `env`), then `sudo llama-ctl restart`. Restarts take about 40–50 s and interrupt production: only with the owner's OK.
@@ -143,6 +156,56 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 - `--gpus 0,1 --tp` (generate / ref-forward): H2, every layer over both cards (E039). Without `--tp`: layer split at `--split 21`.
 - `WM_Q8_PLANES=1`: E035 / E038. `WM_PROMPT_SKIP_HEAD=0`, `WM_GR_PLANES=0`, `WM_GDN_PACK=0`, `WM_ATTN_PACK=0`, `WM_GPU_ARGMAX=0`: revert E047 / E048 / E049 / E052 / E050 (default on since E053; packing needs `WM_Q8_PLANES=1`). `WM_AR_DIRECT=1`: E051 direct slot writes (rejected, slower). `WM_Q6_PAD=0`: disable E041 padded experts (H2; default on since E044). `WM_ROUTE_BLOCK=1` / `WM_MERGE_ROUTER=0`: pre-E044 routing kernel / separate shared-expert gate. `WM_AR_MAPPED=0`: copy-based exchange instead of the default mapped one (E040). `WM_GRAPH=1`: replay each H2 token as one two-card CUDA graph (E043; taps off). `WM_LEGACY_STREAM=1`: wrappers on the legacy default stream (pre-E043).
 - Current best decode: `WM_Q8_PLANES=1 WM_GRAPH=1 strata-wm generate --gpus 0,1 --tp ...` ≈ 76.0 emitted t/s (13.16 ms/token, E053). Paired A/B harness: `bench/m5/ab.py`.
+
+## P5000 activation precision (PP campaign, branch `p5k-prec`; docs/P5000_ACTIVATION_PRECISION.md)
+
+- Modes: `WM_ACT=x2f` (fixed plane-2 scale), `WM_ACT=x2` (adaptive). Reverts: `WM_X2_GEMM=two` (x2: X2P-3 two GEMMs
+  + window GR), `WM_X2F_SW=0` (x2f SwiGLU on one chain). `WM_X2_ONLY=<families>` restricts the two-plane set.
+- Diagnostics: `WM_PREC_TRACE=1` (every activation-mode decision: function, weight tag, card, planes, scale mode;
+  untouched tagged weights at exit), `WM_PREC_STRICT=1` (abort on a one-plane trunk weight),
+  `WM_ROUTE_REPLAY=<routing.txt>` (force a reference run's experts; eager decode only, e.g. `ref-forward` with taps;
+  reports overridden choices), CPU emulation `WM_REF_QACT` + `WM_REF_QMODE=x2a|x2f|x2s`, `WM_REF_QSTAT=1`.
+- Drivers in `bench/prec/`: `ppreplay.sh` (flips + replay KL), `pp7.sh` (gates), `ppspeed3.sh` / `ppspeed6.sh` (int8 / x2f / x2 or
+  split speed rotations), `ppprof.sh` (nsys decode kernel profile). KL tables: `upstream/.venv/bin/python
+  bench/qual/kl_table.py <dir> exact <configs> <fixtures...> --per-fixture`. Task quality: `bench/qual/tasks.py`
+  (items outside Git in /mnt/StorageMedia/agent/pp-tasks).
+- L0: `WM_GPU_TESTS=1 cargo test --release -p wm-cuda --test x2f --test x2a` (one binary per mode: the mode is read
+  once per process; without `WM_GPU_TESTS=1` they pass as skipped in 0 s).
+- Phase split: `WM_ACT=x2f WM_ACT_PREFILL=x2` (PP-15; a plane read in the wrong mode aborts the run). `WM_X2F_DP2=0`
+  reverts PP-11's DP2A prompt GEMM.
+- Route and weight tools (PP-12..17, docs/ERROR_LOCALISATION.md): `WM_ROUTE_DUMP=<file>` (binary route records),
+  `WM_ROUTE_REPLAY` now needs the routing v2 header written by `ref-forward` (fixture hash, full coverage);
+  `WM_DOWN_DONOR=<gguf>` + `WM_DOWN_DONOR_SET=<file>` (lines `L E`, `L *`, `*`: routed down rows from a Q8_0 / BF16
+  donor, decode path only); `WM_Q6_PATCH=<file>` (Q6_K block overrides from `strata-wm q6-refit`, applied at load);
+  `WM_CALIB_MOE=<file>` (per-expert-channel activation statistics), `WM_CALIB_TRACE=L:E:C`;
+  `strata-wm expert-delta <base> <donor> <out>`. Replay, dump, donor and calibration force eager decode.
+- References outside Git: `/mnt/StorageMedia/agent/pp-weights/{rw-q8-cpu,rb-bf16-cpu}/src-2k` (CPU Q8 / BF16,
+  logits + routing + taps); BF16 GGUF `/mnt/StorageMedia/agent/models/Qwen4-35B-A3B-bf16-gguf/trunk40-BF16.gguf`.
+- Analysis: `bench/prec/nll.py` (NLL, paired bootstrap), `tapcurve.py` (per-layer error), `speedsum.py`
+  (rotation table), `bench/qual/kl_paired.py`.
+- Chain GPU jobs on a `GPU_DONE` marker written right after the last GPU run, not on the driver's CPU analysis.
+- Single-fixture KL of two-plane modes is dominated by router near-tie flips: compare flip counts and pooled KL.
+- Build experiments into a fresh `--target-dir`: never rebuild a binary a queued run is using.
+
+## Prompt-speed switches (PS campaign, branch `p5k-speed`)
+
+- To do on the P5000: docs/prompts/p5000-speed.md. Other ideas (Pascal, RTX): docs/SPEED_BACKLOG.md.
+- Switches (opt-in, read once): `WM_GR_UPC=8`, `WM_MMQ_DUAL=8` (at most 8 tokens per thread, chosen per launch; 104 / 106 / 108 force a
+  width), `WM_MOE_DP2=1`, `WM_ROLL=1`; `WM_PS=1` = the first three, a switch set by name wins over it.
+  `WM_ACT_PREFILL_TAIL=N` (PS-7) **changes the output**. With `WM_PF_TIME=1` the engine logs how often the new kernels ran.
+- Code: `kernels/dual.cuh` (which shapes take the dual tile: `mmq_dual_for`, `DUAL_COST`), `kernels/expert2.cuh`.
+- Benches: `bench/kern/ps_bench.cu` (verdict per mode), `bench/kern/icache.cu`, `bench/kern/sass_loops.py`.
+
+## Loop check (PP-19 / PP-20)
+
+- `bench/loop/make_fixtures.py` builds the fixtures with production's pack template and tokenizer (`upstream/.venv`, run with `python -I`):
+  `loop-s` / `loop-8k` / `loop-32k` (the loop at three context lengths), `exit-s` and `loopexit-s` (the model ends its thinking: before
+  the loop, and after 36 of its sentences). The `.json` sidecar lists the decision rows and the sampler; tokens are in Git, dumps are not.
+- `bench/loop/run.sh <dumps> <results>`: both cards, `ref-forward --tp --score-tail` per fixture and setting, then `loop_odds.py
+  --ref exact`. On the P5000 `bench/prec/ps.sh loops` (step 5 of docs/prompts/p5000-speed.md). One card, any engine:
+  `ref-forward <out> --gpu 0 --no-taps --logits-from <think_start - 1>`; CPU reference: `wm-ref` with the same `--logits-from`.
+- `loop_odds.py --per-sentence` prints the chance per loop sentence. `bench/loop/test_loop_odds.py` checks the sampler, the copy
+  target and the verdicts on synthetic dumps (prints `ok`).
 
 ## Embeddings (strata-embed; served by the production engine on :8095)
 

@@ -1,0 +1,19 @@
+{
+ "ctx": 147456,
+ "measure_js": "JS mode=FULL_SPEED fg=30007 pool=- jobs=0 share=0.25 chunk=128 free=1025,1019 slices=0 adopted=0 failed=0",
+ "min_free_mb": 1169,
+ "js_before_job": "JS mode=FULL_SPEED fg=30007 pool=- jobs=0 share=0.25 chunk=128 free=1015,1009 slices=0 adopted=0 failed=0",
+ "job": "JERR d1 memory: 1015 MiB free on a card, a background session needs 1169 MiB (WM_BG_MIN_FREE_MB)",
+ "js_after_job": "JS mode=RECOVERY fg=30007 pool=- jobs=0 share=0.25 chunk=128 free=1015,1009 slices=0 adopted=0 failed=1",
+ "result": {
+  "job_ran": false,
+  "adopted_same_ids": true,
+  "resume": 0,
+  "expect_resume": 3999,
+  "fg_ids_same_after": true,
+  "fg_tps": 65.85942269392001,
+  "again_tps": 67.25184021136364
+ },
+ "demoted_lines": [],
+ "oom": false
+}

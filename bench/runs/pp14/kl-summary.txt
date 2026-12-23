@@ -1,0 +1,44 @@
+## KL vs none (src-2k, teacher-forced tail 257)
+gpu-int8       n=257 KL mean 2.131e-02 p50 1.035e-02 max 3.061e-01; top-1 92.61%  top-5 overlap 90.74%
+gpu-x2         n=257 KL mean 5.800e-03 p50 1.863e-03 max 8.502e-02; top-1 96.11%  top-5 overlap 94.94%
+gpu-x2f        n=257 KL mean 9.714e-03 p50 4.062e-03 max 1.208e-01; top-1 96.11%  top-5 overlap 93.93%
+q8-layer22     n=257 KL mean 9.327e-04 p50 8.292e-05 max 4.162e-02; top-1 98.83%  top-5 overlap 98.52%
+q8-rand1280    n=257 KL mean 1.536e-02 p50 5.580e-03 max 2.950e-01; top-1 92.61%  top-5 overlap 92.14%
+q8-rand160     n=257 KL mean 1.239e-02 p50 4.960e-03 max 2.938e-01; top-1 95.33%  top-5 overlap 92.06%
+q8-rand256     n=257 KL mean 1.294e-02 p50 4.425e-03 max 3.243e-01; top-1 93.77%  top-5 overlap 93.70%
+q8-rand320     n=257 KL mean 1.252e-02 p50 4.112e-03 max 3.546e-01; top-1 93.77%  top-5 overlap 92.53%
+q8-rand80      n=257 KL mean 1.060e-02 p50 4.432e-03 max 1.730e-01; top-1 94.94%  top-5 overlap 93.70%
+q8-top1280     n=257 KL mean 1.086e-02 p50 3.462e-03 max 3.805e-01; top-1 95.33%  top-5 overlap 93.70%
+q8-top160      n=257 KL mean 2.198e-04 p50 2.295e-05 max 6.451e-03; top-1 99.22%  top-5 overlap 98.91%
+q8-top256      n=257 KL mean 5.966e-03 p50 2.121e-03 max 7.023e-02; top-1 96.50%  top-5 overlap 94.79%
+q8-top320      n=257 KL mean 5.969e-03 p50 2.171e-03 max 6.885e-02; top-1 96.50%  top-5 overlap 95.10%
+q8-top80       n=257 KL mean 1.597e-05 p50 9.561e-07 max 1.018e-03; top-1 99.61%  top-5 overlap 99.84%
+RW             n=257 KL mean 2.341e-02 p50 1.128e-02 max 3.774e-01; top-1 93.00%  top-5 overlap 90.74%
+## KL vs RW (src-2k, teacher-forced tail 257)
+gpu-int8       n=257 KL mean 2.581e-02 p50 1.466e-02 max 3.911e-01; top-1 92.61%  top-5 overlap 90.58%
+gpu-x2         n=257 KL mean 2.442e-02 p50 1.144e-02 max 4.516e-01; top-1 92.61%  top-5 overlap 90.43%
+gpu-x2f        n=257 KL mean 2.191e-02 p50 1.051e-02 max 3.877e-01; top-1 94.55%  top-5 overlap 90.89%
+none           n=257 KL mean 2.299e-02 p50 1.124e-02 max 3.823e-01; top-1 93.00%  top-5 overlap 90.74%
+q8-layer22     n=257 KL mean 2.267e-02 p50 1.042e-02 max 4.401e-01; top-1 94.16%  top-5 overlap 90.43%
+q8-rand1280    n=257 KL mean 2.659e-02 p50 1.118e-02 max 4.344e-01; top-1 90.66%  top-5 overlap 90.89%
+q8-rand160     n=257 KL mean 2.357e-02 p50 1.133e-02 max 3.124e-01; top-1 93.77%  top-5 overlap 90.35%
+q8-rand256     n=257 KL mean 2.644e-02 p50 1.092e-02 max 4.856e-01; top-1 93.39%  top-5 overlap 90.35%
+q8-rand320     n=257 KL mean 2.530e-02 p50 1.020e-02 max 5.062e-01; top-1 93.00%  top-5 overlap 90.27%
+q8-rand80      n=257 KL mean 2.300e-02 p50 1.113e-02 max 4.324e-01; top-1 92.22%  top-5 overlap 90.97%
+q8-top1280     n=257 KL mean 2.799e-02 p50 1.044e-02 max 5.505e-01; top-1 93.39%  top-5 overlap 89.65%
+q8-top160      n=257 KL mean 2.304e-02 p50 1.029e-02 max 3.812e-01; top-1 93.00%  top-5 overlap 90.35%
+q8-top256      n=257 KL mean 2.343e-02 p50 1.049e-02 max 4.124e-01; top-1 93.77%  top-5 overlap 89.57%
+q8-top320      n=257 KL mean 2.345e-02 p50 1.061e-02 max 4.079e-01; top-1 93.00%  top-5 overlap 89.73%
+q8-top80       n=257 KL mean 2.297e-02 p50 1.117e-02 max 3.793e-01; top-1 93.39%  top-5 overlap 90.66%
+## paired vs none, reference RW (block bootstrap, 95% interval of the relative change of mean KL)
+q8-layer22     pooled n=257: 2.299e-02 -> 2.267e-02 (-1.4%), 95% interval -6.5% .. +1.9%
+q8-rand1280    pooled n=257: 2.299e-02 -> 2.659e-02 (+15.7%), 95% interval -11.6% .. +44.0%
+q8-rand160     pooled n=257: 2.299e-02 -> 2.357e-02 (+2.5%), 95% interval -12.3% .. +14.5%
+q8-rand256     pooled n=257: 2.299e-02 -> 2.644e-02 (+15.0%), 95% interval -4.5% .. +44.0%
+q8-rand320     pooled n=257: 2.299e-02 -> 2.530e-02 (+10.0%), 95% interval -11.5% .. +39.1%
+q8-rand80      pooled n=257: 2.299e-02 -> 2.300e-02 (+0.1%), 95% interval -15.2% .. +14.3%
+q8-top1280     pooled n=257: 2.299e-02 -> 2.799e-02 (+21.7%), 95% interval +0.7% .. +49.1%
+q8-top160      pooled n=257: 2.299e-02 -> 2.304e-02 (+0.2%), 95% interval -1.0% .. +1.6%
+q8-top256      pooled n=257: 2.299e-02 -> 2.343e-02 (+1.9%), 95% interval -4.7% .. +7.0%
+q8-top320      pooled n=257: 2.299e-02 -> 2.345e-02 (+2.0%), 95% interval -4.2% .. +6.8%
+q8-top80       pooled n=257: 2.299e-02 -> 2.297e-02 (-0.1%), 95% interval -0.4% .. +0.1%

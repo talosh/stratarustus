@@ -1,0 +1,9 @@
+exact: WM_ACT=f32 WM_KV=f32 WM_QSA_COMP=f32 WM_ROUTE_DUMP=/mnt/StorageMedia/agent/pp-route/tf/exact.routes | 
+exact-self: WM_ACT=f32 WM_KV=f32 WM_QSA_COMP=f32 WM_ROUTE_REPLAY=/mnt/StorageMedia/agent/pp-route/tf/exact/routing.txt | route replay: 81920 logical decisions (cards agreed on every native choice), coverage 81920/81920: identical 81920, order-only 0, set changed 0 (0 experts replaced, native weight dropped 0.0000)
+exact-alt: WM_ACT=f32 WM_KV=f32 WM_QSA_COMP=f32 WM_ROUTE_REPLAY=/mnt/StorageMedia/agent/pp-route/tf/alt-routing.txt | route replay: 81920 logical decisions (cards agreed on every native choice), coverage 81920/81920: identical 81843, order-only 57, set changed 20 (20 experts replaced, native weight dropped 1.8339)
+int8: WM_ROUTE_DUMP=/mnt/StorageMedia/agent/pp-route/tf/int8.routes | 
+int8-rp: WM_ROUTE_REPLAY=/mnt/StorageMedia/agent/pp-route/tf/exact/routing.txt | route replay: 81920 logical decisions (cards agreed on every native choice), coverage 81920/81920: identical 51052, order-only 21580, set changed 9288 (9421 experts replaced, native weight dropped 842.5329)
+x2f: WM_ACT=x2f WM_ROUTE_DUMP=/mnt/StorageMedia/agent/pp-route/tf/x2f.routes | 
+x2f-rp: WM_ACT=x2f WM_ROUTE_REPLAY=/mnt/StorageMedia/agent/pp-route/tf/exact/routing.txt | route replay: 81920 logical decisions (cards agreed on every native choice), coverage 81920/81920: identical 81701, order-only 174, set changed 45 (45 experts replaced, native weight dropped 3.8576)
+x2: WM_ACT=x2 WM_ROUTE_DUMP=/mnt/StorageMedia/agent/pp-route/tf/x2.routes | 
+x2-rp: WM_ACT=x2 WM_ROUTE_REPLAY=/mnt/StorageMedia/agent/pp-route/tf/exact/routing.txt | route replay: 81920 logical decisions (cards agreed on every native choice), coverage 81920/81920: identical 81669, order-only 197, set changed 54 (54 experts replaced, native weight dropped 4.7762)

@@ -1,0 +1,357 @@
+{
+ "name": "loopexit-s",
+ "n": 898,
+ "think_start": 612,
+ "score_tail": 287,
+ "decisions": [
+  {
+   "label": "plan",
+   "row_a": 713,
+   "row_b": 714
+  },
+  {
+   "label": "onset",
+   "row_a": 720,
+   "row_b": 721
+  },
+  {
+   "label": "loop 0",
+   "row_a": 725,
+   "row_b": 726
+  },
+  {
+   "label": "loop 1",
+   "row_a": 728,
+   "row_b": 729
+  },
+  {
+   "label": "loop 2",
+   "row_a": 735,
+   "row_b": 736
+  },
+  {
+   "label": "loop 3",
+   "row_a": 738,
+   "row_b": 739
+  },
+  {
+   "label": "loop 4",
+   "row_a": 742,
+   "row_b": 743
+  },
+  {
+   "label": "loop 5",
+   "row_a": 747,
+   "row_b": 748
+  },
+  {
+   "label": "loop 6",
+   "row_a": 750,
+   "row_b": 751
+  },
+  {
+   "label": "loop 7",
+   "row_a": 753,
+   "row_b": 754
+  },
+  {
+   "label": "loop 8",
+   "row_a": 758,
+   "row_b": 759
+  },
+  {
+   "label": "loop 9",
+   "row_a": 761,
+   "row_b": 762
+  },
+  {
+   "label": "loop 10",
+   "row_a": 764,
+   "row_b": 765
+  },
+  {
+   "label": "loop 11",
+   "row_a": 769,
+   "row_b": 770
+  },
+  {
+   "label": "loop 12",
+   "row_a": 773,
+   "row_b": 774
+  },
+  {
+   "label": "loop 13",
+   "row_a": 778,
+   "row_b": 779
+  },
+  {
+   "label": "loop 14",
+   "row_a": 783,
+   "row_b": 784
+  },
+  {
+   "label": "loop 15",
+   "row_a": 786,
+   "row_b": 787
+  },
+  {
+   "label": "loop 16",
+   "row_a": 791,
+   "row_b": 792
+  },
+  {
+   "label": "loop 17",
+   "row_a": 794,
+   "row_b": 795
+  },
+  {
+   "label": "loop 18",
+   "row_a": 800,
+   "row_b": 801
+  },
+  {
+   "label": "loop 19",
+   "row_a": 803,
+   "row_b": 804
+  },
+  {
+   "label": "loop 20",
+   "row_a": 808,
+   "row_b": 809
+  },
+  {
+   "label": "loop 21",
+   "row_a": 811,
+   "row_b": 812
+  },
+  {
+   "label": "loop 22",
+   "row_a": 816,
+   "row_b": 817
+  },
+  {
+   "label": "loop 23",
+   "row_a": 819,
+   "row_b": 820
+  },
+  {
+   "label": "loop 24",
+   "row_a": 822,
+   "row_b": 823
+  },
+  {
+   "label": "loop 25",
+   "row_a": 825,
+   "row_b": 826
+  },
+  {
+   "label": "loop 26",
+   "row_a": 830,
+   "row_b": 831
+  },
+  {
+   "label": "loop 27",
+   "row_a": 833,
+   "row_b": 834
+  },
+  {
+   "label": "loop 28",
+   "row_a": 840,
+   "row_b": 841
+  },
+  {
+   "label": "loop 29",
+   "row_a": 843,
+   "row_b": 844
+  },
+  {
+   "label": "loop 30",
+   "row_a": 847,
+   "row_b": 848
+  },
+  {
+   "label": "loop 31",
+   "row_a": 852,
+   "row_b": 853
+  },
+  {
+   "label": "loop 32",
+   "row_a": 855,
+   "row_b": 856
+  },
+  {
+   "label": "loop 33",
+   "row_a": 860,
+   "row_b": 861
+  },
+  {
+   "label": "loop 34",
+   "row_a": 863,
+   "row_b": 864
+  }
+ ],
+ "exits": [
+  {
+   "label": "leave",
+   "row_a": 869
+  }
+ ],
+ "exit_ids": [
+  248069
+ ],
+ "newline_ids": [
+  198,
+  695,
+  1031,
+  1517,
+  1726,
+  2228,
+  2317,
+  3265,
+  4408,
+  5690,
+  6159,
+  6710,
+  7388,
+  10367,
+  10628,
+  11953,
+  12213,
+  15216,
+  15398,
+  15684,
+  16957,
+  17694,
+  18438,
+  24630,
+  25445,
+  25698,
+  26771,
+  27330,
+  29644,
+  32527,
+  33339,
+  35369,
+  35973,
+  36444,
+  37050,
+  37528,
+  39000,
+  40260,
+  44281,
+  49404,
+  49746,
+  50946,
+  53585,
+  54701,
+  64576,
+  65382,
+  67511,
+  69229,
+  69340,
+  70707,
+  72666,
+  75321,
+  76294,
+  82471,
+  83774,
+  85809,
+  85844,
+  87199,
+  87251,
+  91668,
+  92699,
+  94820,
+  94861
+ ],
+ "sampling": {
+  "temperature": 1.0,
+  "top_k": 20,
+  "top_p": 0.95,
+  "min_p": 0.0
+ },
+ "loop_sentences": [
+  "Let me produce.",
+  "Done.",
+  "Let me write the file.",
+  "Now.",
+  "Producing.",
+  "Let me write.",
+  "OK.",
+  "Writing.",
+  "Let me produce.",
+  "Final.",
+  "Now.",
+  "Let me write.",
+  "Producing.",
+  "Writing the file.",
+  "Let me go.",
+  "OK.",
+  "Let me write.",
+  "Now.",
+  "Producing the call.",
+  "Writing.",
+  "Let me produce.",
+  "Done.",
+  "Let me write.",
+  "Final.",
+  "Now.",
+  "Writing.",
+  "Let me produce.",
+  "OK.",
+  "Let me write the file.",
+  "Now.",
+  "Producing.",
+  "Let me write.",
+  "Writing.",
+  "Let me go.",
+  "Final.",
+  "Producing the call.",
+  "Let me write.",
+  "OK.",
+  "Now.",
+  "Writing the file.",
+  "Let me produce.",
+  "Done.",
+  "Let me write.",
+  "Now.",
+  "Producing.",
+  "Let me write.",
+  "OK.",
+  "Writing.",
+  "Let me produce.",
+  "Final.",
+  "Now.",
+  "Let me write the file.",
+  "Producing.",
+  "Writing.",
+  "Let me go.",
+  "OK.",
+  "Let me write.",
+  "Now.",
+  "Producing the call.",
+  "Let me write.",
+  "Done.",
+  "Writing.",
+  "Let me produce.",
+  "Final.",
+  "Now.",
+  "Let me write.",
+  "OK.",
+  "Producing.",
+  "Writing the file.",
+  "Let me go.",
+  "Let me just write it.",
+  "I'm clearly stuck in a loop. Let me produce the output."
+ ],
+ "reads": [],
+ "files_commit": null,
+ "tokens_sha256": "a479b4d2e55e5d5965aa7a90823fda59df261246460abab7d475e0bb22ff95c9",
+ "pack_sha256": {
+  "chat_template.jinja": "fa5c7fb06ab489f8",
+  "vocab.json": "b90cc35ccd13a6a7",
+  "merges.txt": "4ba698529766c7a2",
+  "tokenizer.json": "3c3ebf368e23d6a6",
+  "token_type.json": "24739ef50021e09d"
+ }
+}

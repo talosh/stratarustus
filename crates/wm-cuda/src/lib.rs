@@ -56,8 +56,19 @@ mod sys {
             in_stride: c_int, o_stride: c_int, prep: c_int, dense_skip: c_int, s: *mut c_void, pt: *const i32, hk: *const *mut c_void, hv: *const *mut c_void, ring: c_int,
         ) -> c_int;
         pub fn wm_ring_sel(pos: *const i32, t: c_int, ring: c_int, sel: *mut i32, s: *mut c_void) -> c_int;
-        pub fn wm_qx_register(q: *const i8, cap: usize) -> c_int;
+        pub fn wm_qx_needs(planes: *mut c_int, f32: *mut c_int) -> c_int;
+        pub fn wm_qx_register(q: *const i8, cap: usize, f: *mut f32, q2: *mut i8, d2: *mut f32, q3: *mut i8, d3: *mut f32) -> c_int;
+        pub fn wm_qx_unregister(q: *const i8) -> c_int;
+        pub fn wm_prec_tag(p: *const c_void, n: usize, tag: *const std::os::raw::c_char) -> c_int;
+        pub fn wm_qx_count() -> c_int;
         pub fn wm_act_f32() -> c_int;
+        pub fn wm_act_fixed() -> c_int;
+        pub fn wm_act_split() -> c_int;
+        pub fn wm_act_set_prefill_phase(on: c_int) -> c_int;
+        pub fn wm_act_planes() -> c_int;
+        pub fn wm_act_tail() -> c_int;
+        pub fn wm_x2_weights(p: *const c_void, n: usize) -> c_int;
+        pub fn wm_x2_reset();
         pub fn wm_gr_scratch_slot(slot: c_int);
         pub fn wm_mtp_rms_norm(x: *const f32, w: *const f32, y: *mut f32, n: c_int, rows: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn wm_mtp_bcast_add(r: *mut f32, h2: *const f32, e: *const f32, rows: c_int, s: *mut c_void) -> c_int;
@@ -132,6 +143,8 @@ mod sys {
             s: *mut c_void,
         ) -> c_int;
         pub fn wm_moe_route(logits: *const f32, n_exp: c_int, k: c_int, ids: *mut i32, w: *mut f32, s: *mut c_void) -> c_int;
+        pub fn wm_moe_down_mix_p(down: *const c_void, bank: *const c_void, map: *const i32, dt: c_int, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, dim: c_int, k: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_route_forced(logits: *const f32, n_exp: c_int, k: c_int, forced: *const i32, ids: *mut i32, w: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_moe_gate_up_q6k(
             gate: *const c_void,
             up: *const c_void,
@@ -2112,8 +2125,109 @@ pub fn q6_k_matvec_f32(
 
 /// Quantize f32 activations (len multiple of 32) to int8 per 32-block + f32 scales, for the DP4A kernels.
 /// E089 (`WM_ACT=f32`): give an int8 activation buffer its f32 copy (the DP4A matvecs then read unrounded x).
-pub fn qx_register(q: &DeviceBuffer<i8>) -> Result<()> {
-    ck(unsafe { sys::wm_qx_register(q.as_ptr(), q.len()) })
+/// PP-4: the buffers the current activation mode adds to an int8 activation buffer (E089 f32 copy, E091 / PP-3
+/// residual planes), owned here and unregistered on drop (before they are freed). Hold it as long as the buffer is used;
+/// declare it before the buffer so it drops first. Allocated on the current device. `None` in the int8 mode.
+pub struct QxReg {
+    q: *const i8,
+    _f: Option<DeviceBuffer<f32>>,
+    _planes: Vec<(DeviceBuffer<i8>, DeviceBuffer<f32>)>,
+}
+// the pointer is only a registry key (the buffers are owned here)
+unsafe impl Send for QxReg {}
+unsafe impl Sync for QxReg {}
+impl Drop for QxReg {
+    fn drop(&mut self) {
+        unsafe { sys::wm_qx_unregister(self.q) };
+    }
+}
+impl QxReg {
+    /// The registered buffer's plane 2 (residual) quants, when the mode has one (tests and diagnostics).
+    pub fn plane2(&self) -> Option<&DeviceBuffer<i8>> {
+        self._planes.first().map(|(q, _)| q)
+    }
+}
+pub fn qx_register(q: &DeviceBuffer<i8>) -> Result<Option<QxReg>> {
+    let (mut np, mut f32) = (0, 0);
+    unsafe { sys::wm_qx_needs(&mut np, &mut f32) };
+    if np == 0 && f32 == 0 {
+        return Ok(None);
+    }
+    let cap = q.len();
+    let f = if f32 != 0 { Some(DeviceBuffer::<f32>::new(cap)?) } else { None };
+    let mut planes = vec![];
+    for _ in 0..np {
+        planes.push((DeviceBuffer::<i8>::new(cap)?, DeviceBuffer::<f32>::new(cap / 32 + 1)?));
+    }
+    let pp = |i: usize| planes.get(i).map_or((std::ptr::null_mut(), std::ptr::null_mut()), |(a, b): &(DeviceBuffer<i8>, DeviceBuffer<f32>)| (a.ptr as *mut i8, b.ptr as *mut f32));
+    let ((q2, d2), (q3, d3)) = (pp(0), pp(1));
+    ck(unsafe { sys::wm_qx_register(q.as_ptr(), cap, f.as_ref().map_or(std::ptr::null_mut(), |b| b.ptr as *mut f32), q2, d2, q3, d3) })?;
+    Ok(Some(QxReg { q: q.as_ptr(), _f: f, _planes: planes }))
+}
+/// PP-3d: name a weight buffer for `WM_PREC_TRACE` / `WM_PREC_STRICT` (family, layer, device).
+pub fn prec_tag<T: Copy>(b: &DeviceBuffer<T>, tag: &str) -> Result<()> {
+    let c = std::ffi::CString::new(tag).unwrap();
+    ck(unsafe { sys::wm_prec_tag(b.ptr as *const c_void, b.len * std::mem::size_of::<T>(), c.as_ptr()) })
+}
+/// PP-4: registered activation buffers (leak check).
+pub fn qx_count() -> usize {
+    unsafe { sys::wm_qx_count() as usize }
+}
+/// PP-Next 1: clear the x2 weight filter (ranges and on / off).
+pub fn x2_reset() {
+    unsafe { sys::wm_x2_reset() }
+}
+/// X2P-4 (`WM_X2_ONLY`): turn the per-weight x2 filter on (`None`) or add a weight buffer to the x2 set.
+pub fn x2_weights<T: Copy>(b: Option<&DeviceBuffer<T>>) -> Result<()> {
+    let (p, n) = b.map_or((std::ptr::null(), 0), |b| (b.ptr as *const c_void, b.len * std::mem::size_of::<T>()));
+    ck(unsafe { sys::wm_x2_weights(p, n) })
+}
+/// PP-3: `WM_ACT=x2f` (two activation planes at the fixed residual scale d1 / 256).
+pub fn act_fixed() -> bool {
+    unsafe { sys::wm_act_fixed() != 0 }
+}
+/// PP-15: `WM_ACT=x2f WM_ACT_PREFILL=x2` (adaptive x2 in the prompt chunks, x2f elsewhere).
+pub fn act_split() -> bool {
+    unsafe { sys::wm_act_split() != 0 }
+}
+/// PS-7 (`WM_ACT_PREFILL_TAIL=N`, two-plane modes only, opt-in, changes the output): prompt chunks that end at least N
+/// rows before the prompt's end run one int8 plane. None = off.
+pub fn act_prefill_tail() -> Option<usize> {
+    usize::try_from(unsafe { sys::wm_act_tail() }).ok()
+}
+/// PP-15: the prompt-chunk phase for as long as the guard lives (a no-op without the split or an early chunk).
+/// `PrefillPhase::leave` ends it and returns an error if any consumer read planes quantised in the other mode.
+pub struct PrefillPhase(bool);
+impl PrefillPhase {
+    /// `early`: PS-7, this chunk runs one int8 plane whatever the mode.
+    pub fn enter(early: bool) -> Self {
+        let ph = if early { 2 } else { act_split() as i32 };
+        if ph != 0 {
+            unsafe { sys::wm_act_set_prefill_phase(ph) };
+        }
+        PrefillPhase(ph != 0)
+    }
+    pub fn leave(mut self) -> std::result::Result<(), String> {
+        if !self.0 {
+            return Ok(());
+        }
+        self.0 = false;
+        match unsafe { sys::wm_act_set_prefill_phase(0) } {
+            0 => Ok(()),
+            n => Err(format!("PP-15: {n} activation-plane reads in the wrong scale mode")),
+        }
+    }
+}
+impl Drop for PrefillPhase {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { sys::wm_act_set_prefill_phase(0) };
+        }
+    }
+}
+/// Activation planes of the process's mode (1 int8, 2 x2 / x2f, 3 x3): what buffers must hold, in every prompt phase.
+pub fn act_passes() -> usize {
+    unsafe { sys::wm_act_planes() as usize }
 }
 pub fn act_f32() -> bool {
     unsafe { sys::wm_act_f32() != 0 }
@@ -2171,6 +2285,10 @@ pub fn q8_0_matvec_dp4a(
 pub struct Q8Planes(DeviceBuffer<u8>);
 
 impl Q8Planes {
+    /// The packed planes (X2P-4: weight-range registration).
+    pub fn buf(&self) -> &DeviceBuffer<u8> {
+        &self.0
+    }
     pub fn from_gguf(blocks: &[u8]) -> Result<Self> {
         Ok(Self(DeviceBuffer::from_slice(&q8_planes_pack(blocks))?))
     }
@@ -2348,6 +2466,19 @@ pub fn hc_gated_residual_p(
 pub fn moe_route(logits: &DeviceBuffer<f32>, n_exp: usize, k: usize, ids: &mut DeviceBuffer<i32>, w: &mut DeviceBuffer<f32>) -> Result<()> {
     assert!(logits.len() >= n_exp && ids.len() >= k && w.len() >= k);
     ck(unsafe { sys::wm_moe_route(logits.as_ptr(), n_exp as c_int, k as c_int, ids.as_mut_ptr(), w.as_mut_ptr(), cur_stream()) })
+}
+/// PP-14: `moe_down_q6k_p` with a donor bank: experts with map[e] >= 0 read their down rows from `bank` slot map[e]
+/// ([slot][dim][ff], ggml type `dt`: 8 = Q8_0, 30 = BF16). ff = 256 (this card's half), k = 8.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_mix_p(down: &DeviceBuffer<u8>, bank: &DeviceBuffer<u8>, map: &DeviceBuffer<i32>, dt: u32, ids: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize) -> Result<()> {
+    assert!(map.len() >= 256 && ids.len() >= k && w.len() >= k && a.len() >= k * ff && y.len() >= dim);
+    ck(unsafe { sys::wm_moe_down_mix_p(down.ptr, bank.ptr, map.as_ptr(), dt as c_int, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, cur_stream()) })
+}
+/// PP-12 (route replay): ids = `forced` (device, k entries, in order), weights by the native routing arithmetic
+/// (bit-identical to `moe_route` when `forced` equals its ordered ids). 256 experts only.
+pub fn moe_route_forced(logits: &DeviceBuffer<f32>, n_exp: usize, k: usize, forced: &DeviceBuffer<i32>, ids: &mut DeviceBuffer<i32>, w: &mut DeviceBuffer<f32>) -> Result<()> {
+    assert!(logits.len() >= n_exp && forced.len() >= k && ids.len() >= k && w.len() >= k);
+    ck(unsafe { sys::wm_moe_route_forced(logits.as_ptr(), n_exp as c_int, k as c_int, forced.as_ptr(), ids.as_mut_ptr(), w.as_mut_ptr(), cur_stream()) })
 }
 /// a [k][ff] = silu(gate_e x) * (up_e x) for e = ids[j]; gate/up: resident Q6_K [n_exp][ff][dim].
 #[allow(clippy::too_many_arguments)]
@@ -2752,7 +2883,11 @@ pub fn expand_streams(h: &mut DeviceBuffer<f32>, e: &DeviceBuffer<f32>, rows: us
 mod sys_pf {
     use std::os::raw::{c_int, c_void};
     extern "C" {
+        pub fn wm_ps_set(dual: c_int, upc: c_int, roll: c_int, dp2: c_int);
+        pub fn wm_ps_count(i: c_int) -> std::os::raw::c_ulonglong;
+        pub fn wm_gr_gl_needed() -> c_int;
         pub fn wm_mmq_q8p(w: *const u8, xq: *const i8, xd: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_test_mmq_x2f(mode: c_int, w: *const u8, u: *const u8, q1: *const i8, q2: *const i8, xd: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_mmq_q8p_swiglu(g: *const u8, u: *const u8, xq: *const i8, xd: *const f32, a: *mut f32, rows: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_moe_route_rows(logits: *const f32, rr: c_int, n_exp: c_int, k: c_int, ids: *mut i32, w: *mut f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_moe_sort3(ids: *const i32, t: c_int, offs: *mut i32, perm: *mut i32, scratch: *mut i32, s: *mut c_void) -> c_int;
@@ -2764,6 +2899,31 @@ mod sys_pf {
         pub fn wm_hc_inject_rows(h: *mut f32, o: *const f32, inj: *const f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_gated_add_rows(y: *mut f32, x: *const f32, lg: *const f32, rr: c_int, ne: c_int, t: c_int, put: *mut f32, s: *mut c_void) -> c_int;
     }
+}
+
+/// PS-1..5 switches in-process, for tests and benches: `WM_MMQ_DUAL`, `WM_GR_UPC` (0 off, at most 4 / 6 / 8 tokens per thread,
+/// 104 / 106 / 108 exactly so many), `WM_ROLL`, `WM_MOE_DP2` (0 / 1); -1 = from the environment.
+pub fn ps_set(dual: i32, upc: i32, roll: i32, dp2: i32) {
+    unsafe { sys_pf::wm_ps_set(dual, upc, roll, dp2) }
+}
+/// Launches so far of the PS kernels: dual GEMM / SwiGLU, fused GatedResidual up, rolled loops, DP2A experts.
+pub fn ps_count() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| unsafe { sys_pf::wm_ps_count(i) } as u64)
+}
+/// PS-1: whether `gr_chunk` uses `GrChunk::gl` (not when the up projection writes x itself).
+pub fn gr_gl_needed() -> bool {
+    unsafe { sys_pf::wm_gr_gl_needed() != 0 }
+}
+
+/// PP-11 test hook: the fixed-scale two-plane GEMM in an explicit mode (0 one DP4A chain, 1 two chains, 3 DP2A on
+/// q16 packed at staging) on raw planes `q1` / `q2` [t][k] with `xd` = d1 [t][k / 32]; SwiGLU when `u` is given.
+/// `w` / `u` in the planes layout. For kernel tests only (bypasses WM_ACT and the dispatch switches).
+#[allow(clippy::too_many_arguments)]
+pub fn test_mmq_x2f(mode: i32, w: &DeviceBuffer<u8>, u: Option<&DeviceBuffer<u8>>, q1: &DeviceBuffer<i8>, q2: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize) -> Result<()> {
+    assert!(w.len() >= rows * k / 32 * 34 && q1.len() >= t * k && q2.len() >= t * k && xd.len() >= t * k / 32 && y.len() >= t * rows);
+    ck(unsafe {
+        sys_pf::wm_test_mmq_x2f(mode as c_int, w.as_ptr(), u.map_or(std::ptr::null(), |u| u.as_ptr()), q1.as_ptr(), q2.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, cur_stream())
+    })
 }
 
 impl Q8Planes {
@@ -2889,14 +3049,18 @@ pub struct GrChunk {
 }
 impl GrChunk {
     pub fn new(t: usize) -> Result<Self> {
+        // PP-3 (`WM_ACT=x2f`): xq and tq hold plane 2 after plane 1's rows (Rust-owned, freed with the scratch);
+        // PP-7 (`WM_ACT=x2`): the adaptive plane-2 scales likewise after plane 1's in xd and td
+        let np = if act_passes() == 2 { 2 } else { 1 };
+        let nd = if np == 2 && (!act_fixed() || act_split()) { 2 } else { 1 };
         Ok(GrChunk {
-            xq: DeviceBuffer::new(t * 8192)?,
-            xd: DeviceBuffer::new(t * 256)?,
+            xq: DeviceBuffer::new(np * t * 8192)?,
+            xd: DeviceBuffer::new(nd * t * 256)?,
             rstd: DeviceBuffer::new(t * 4)?,
             pre: DeviceBuffer::new(t * 256)?,
-            tq: DeviceBuffer::new(t * 256)?,
-            td: DeviceBuffer::new(t * 8)?,
-            gl: DeviceBuffer::new(t * 8192)?,
+            tq: DeviceBuffer::new(np * t * 256)?,
+            td: DeviceBuffer::new(nd * t * 8)?,
+            gl: DeviceBuffer::new(if gr_gl_needed() { t * 8192 } else { 1 })?,
         })
     }
 }
@@ -2904,6 +3068,7 @@ impl GrChunk {
 #[allow(clippy::too_many_arguments)]
 pub fn gr_chunk(h: &DeviceBuffer<f32>, norm_w: &DeviceBuffer<f32>, w_down: &DeviceBuffer<u8>, w_up: &DeviceBuffer<u8>, w_inj: Option<&DeviceBuffer<u8>>, s: &mut GrChunk, x: &mut DeviceBuffer<f32>, inj: &mut DeviceBuffer<f32>, t: usize, eps: f32) -> Result<()> {
     assert!(t >= 1 && s.xq.len() >= t * 8192 && h.len() >= t * 8192 && x.len() >= t * 2048 && inj.len() >= t * 4);
+    assert!(s.gl.len() >= t * 8192 || !gr_gl_needed());
     assert!(w_down.len() == 256 * 8192 / 32 * 34 && w_up.len() == 8192 * 256 / 32 * 34);
     ck(unsafe {
         sys_gr::wm_gr_chunk(
@@ -2918,6 +3083,7 @@ pub fn gr_chunk(h: &DeviceBuffer<f32>, norm_w: &DeviceBuffer<f32>, w_down: &Devi
 #[allow(clippy::too_many_arguments)]
 pub fn gr_chunk_inj(h: &mut DeviceBuffer<f32>, o: &DeviceBuffer<f32>, norm_w: &DeviceBuffer<f32>, w_down: &DeviceBuffer<u8>, w_up: &DeviceBuffer<u8>, w_inj: Option<&DeviceBuffer<u8>>, s: &mut GrChunk, x: &mut DeviceBuffer<f32>, inj: &mut DeviceBuffer<f32>, t: usize, eps: f32) -> Result<()> {
     assert!(t >= 1 && s.xq.len() >= t * 8192 && h.len() >= t * 8192 && o.len() >= t * 2048 && x.len() >= t * 2048 && inj.len() >= t * 4);
+    assert!(s.gl.len() >= t * 8192 || !gr_gl_needed());
     assert!(w_down.len() == 256 * 8192 / 32 * 34 && w_up.len() == 8192 * 256 / 32 * 34);
     ck(unsafe {
         sys_gr::wm_gr_chunk_inj(
@@ -3042,6 +3208,12 @@ pub fn prefill_scratch_release_dev() {
         sys_rel::wm_dp_release();
         sys_rel::wm_gdn_seq_release();
     }
+}
+/// Visible CUDA devices.
+pub fn device_count() -> Result<i32> {
+    let mut n = 0;
+    ck(unsafe { sys_dev::cudaGetDeviceCount(&mut n) })?;
+    Ok(n)
 }
 /// E097: on every device that holds prefill scratch (0..8).
 pub fn prefill_scratch_release() {

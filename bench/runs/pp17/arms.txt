@@ -1,0 +1,6 @@
+int8-rw-taps:  | route replay: 81920 entries (2048 positions x 40 layers), fixture hash bd8f2dd771b0be78, from /mnt/StorageMedia/agent/pp-weights/rw-q8-cpu/src-2k/routing.txt
+route replay: 81920 logical decisions (cards agreed on every native choice), coverage 81920/81920: identical 41294, order-only 26829, set changed 13797 (14253 experts replaced, native weight dropped 1282.3341)
+x2f-rw-taps: WM_ACT=x2f | route replay: 81920 entries (2048 positions x 40 layers), fixture hash bd8f2dd771b0be78, from /mnt/StorageMedia/agent/pp-weights/rw-q8-cpu/src-2k/routing.txt
+route replay: 81920 logical decisions (cards agreed on every native choice), coverage 81920/81920: identical 49512, order-only 22302, set changed 10106 (10466 experts replaced, native weight dropped 946.7353)
+none-rb-taps: exact | route replay: 81920 entries (2048 positions x 40 layers), fixture hash bd8f2dd771b0be78, from /mnt/StorageMedia/agent/pp-weights/rb-bf16-cpu/src-2k/routing.txt
+route replay: 81920 logical decisions (cards agreed on every native choice), coverage 81920/81920: identical 49770, order-only 22271, set changed 9879 (10044 experts replaced, native weight dropped 901.2994)

@@ -1,0 +1,32 @@
+int8 GPU kernel total ms 6779.6 (both cards, 64 prompt + 256 decode tokens)
+x2f GPU kernel total ms 7022.3 (both cards, 64 prompt + 256 decode tokens)
+x2 GPU kernel total ms 7688.0 (both cards, 64 prompt + 256 decode tokens)
+kernel                                                                          int8      x2f       x2
+q8_0_matvec_dp4a_k<                                                           2366.6   2488.8   2814.2
+moe_gate_up_p_k<                                                               926.2    926.8    921.4
+gr_a<                                                                          621.6    541.5    807.0
+gr_b<                                                                          567.2    508.1    515.3
+moe_down_p_k<                                                                  471.7    472.3    473.9
+gdn_rule_k                                                                     235.7    234.6    236.0
+f32_matvec_k<float>                                                            227.4    227.5    227.8
+quantize_x_mp_k<                                                                 0.0    147.7    183.2
+add_inject_k                                                                   169.1    169.2    168.7
+mmq_x2f_k<                                                                       0.0    156.6    162.6
+quantize_x_k                                                                   155.8      0.0      0.0
+copy_k                                                                         153.7    153.5    154.2
+gr_norm_k<                                                                       0.0    136.8    148.8
+f32_matvec_k<unsigned short>                                                   137.9    137.9    137.9
+moe_route_warp_k                                                               136.9    136.5    135.2
+gr_mid_k<                                                                        0.0     96.1    115.1
+attn_dec_k<__half, __half>                                                      91.1     91.0     90.8
+attn_score8_k<__half>                                                           86.9     86.7     86.8
+mmq_q8p_k<(bool)0,                                                              63.1      0.0      0.0
+moe_q6pf_k<(bool)1,                                                             55.8     55.9     55.8
+sgemm_k<                                                                        51.4     51.6     50.6
+mmq_r8_k<(bool)0>                                                               46.8      0.0      0.0
+gated_add_k                                                                     44.9     44.5     44.5
+attn_prep_k<__half, __half>                                                     40.0     40.3     40.9
+gdn_conv_k                                                                      36.1     36.2     36.2
+moe_q6em_k<                                                                     35.2     35.4     34.9
+mmq_q8p_k<(bool)1,                                                              13.9      0.0      0.0
+gdn_rec_pipe_k                                                                   8.1      8.2      8.0

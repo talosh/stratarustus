@@ -1,0 +1,7 @@
+2026-12-16 04:56:12 UTC
+SC_ENV: WM_BG_MIN_FREE_MB=492 WM_BG_MTP=1
+commit: 177cf01d16ebcd20656c43c3cd57be04e7f9c122
+engine: 783550cd708bbca3  reference: 0b8ceba
+index, name, clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], temperature.gpu, memory.free [MiB], pcie.link.gen.current, pcie.link.width.current
+0, Quadro P5000, 696 MHz, 810 MHz, 180.00 W, 47, 16264 MiB, 2, 16
+1, Quadro P5000, 708 MHz, 810 MHz, 180.00 W, 55, 16264 MiB, 2, 16

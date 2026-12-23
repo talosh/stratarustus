@@ -1,0 +1,7 @@
+2026-12-15 00:04:14 UTC
+commit: ce5248fbb8bb6305e808f70e14272dcd46d629a2 + uncommitted changes
+engine: efba96a3a843fae1752aedbad7aed6aa5e6d600a52e857b75749fe6bd0b5aa1b  target/release/strata-wm
+index, name, clocks.current.sm [MHz], clocks.current.memory [MHz], power.limit [W], temperature.gpu, memory.free [MiB]
+0, Quadro RTX 6000, 300 MHz, 405 MHz, 260.00 W, 32, 7714 MiB
+1, Quadro RTX 6000, 300 MHz, 405 MHz, 260.00 W, 33, 6488 MiB
+after the bench: 1875 MHz, 6500 MHz, 74, 0x0000000000000004

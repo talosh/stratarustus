@@ -1,0 +1,8 @@
+run run2b-stable1 2026-12-20T05:14:15Z
+engine 5b2668d0a9ccfd97 seamless.py 21c2c2aba9d0b905
+STRATA_SEAMLESS_MEMORY=1024
+STRATA_SEAMLESS_MIN_GAP_S=30
+STRATA_SEAMLESS_RETAIN=6144
+STRATA_SEAMLESS_STABLE=1
+STRATA_SEAMLESS_START=20480
+soak: --hours 0.4 --task --think --chunk-chars 2500 --pause 8 --other-every-s 900

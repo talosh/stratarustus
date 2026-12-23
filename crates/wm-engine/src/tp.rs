@@ -6,8 +6,11 @@ use super::*;
 use std::ops::Range;
 
 mod mtp;
+mod donor;
 mod prefill;
+mod route;
 mod topk;
+pub use route::{calib_flush, replay_header, replay_stats, token_hash, ReplayStats};
 mod window;
 pub use mtp::Pick;
 pub use topk::{TopRow, TOPK_MAX};
@@ -25,6 +28,8 @@ struct TpLayer {
     gate_exps: DeviceBuffer<u8>,
     up_exps: DeviceBuffer<u8>,
     down_exps: DeviceBuffer<u8>,
+    /// PP-14: donor down rows for listed experts (WM_DOWN_DONOR)
+    down_donor: Option<donor::DonorDown>,
     ff: usize,    // this card's ff per expert
     padded: bool, // experts in 212-byte blocks (E041, `WM_Q6_PAD=1`)
     /// A3: the QSA indexer of an attention layer (replicated on both cards; BF16 as in the GGUF)
@@ -144,12 +149,14 @@ impl StateOpts {
     /// `WM_BG_MTP=0`: without it (such a session can be adopted only when the foreground runs without drafts).
     pub fn background() -> Self {
         StateOpts {
-            // RTX (24 GB cards): resident where it fits, so that slices between foreground tokens can use decode's
-            // windows (a paged state needs the chunked prompt pass, ~80 ms per call before its rows)
+            // sm_70+ (24 GB cards): resident where it fits, so that slices between foreground tokens can use decode's
+            // windows (a paged state needs the chunked prompt pass, ~80 ms per call before its rows); Pascal: paged
             kv: match std::env::var("WM_BG_KV").as_deref() {
                 Ok("paged") => KvStorage::Paged,
                 Ok("resident") => KvStorage::Resident,
-                _ => KvStorage::Auto,
+                Ok("auto") => KvStorage::Auto,
+                _ if crate::after_pascal() => KvStorage::Auto,
+                _ => KvStorage::Paged,
             },
             promote: false,
             mtp: std::env::var("WM_BG_MTP").as_deref() != Ok("0") }
@@ -431,6 +438,9 @@ impl<'a> TpEngine<'a> {
                 let erows: Vec<Range<usize>> = (0..n_exp).map(|ex| r(ex * ff_all + ff * c, ff)).collect();
                 let q6 = |name: &str, rs: Option<&[Range<usize>]>, cs: Option<&[Range<usize>]>| -> R<DeviceBuffer<u8>> {
                     let (bb, ty, k, rows) = tensor(files, &b(name))?;
+                    // PP-16: zero-byte refit blocks (WM_Q6_PATCH), routed down projections only
+                    let patched = if name == "ffn_down_exps.weight" { donor::q6_patched(l, bb) } else { None };
+                    let bb: &[u8] = patched.as_deref().unwrap_or(bb);
                     if ty != dequant::Q6_K {
                         return Err(format!("{name}: H2 expects Q6_K experts"));
                     }
@@ -450,6 +460,7 @@ impl<'a> TpEngine<'a> {
                 let gate_exps = q6("ffn_gate_exps.weight", Some(&erows), None)?;
                 let up_exps = q6("ffn_up_exps.weight", Some(&erows), None)?;
                 let down_exps = q6("ffn_down_exps.weight", None, Some(&[r(ff * c, ff)]))?;
+                let down_donor = donor::load(l, c, ff, D)?;
                 lt[3] += t_l.elapsed().as_secs_f64();
                 let t_l = std::time::Instant::now();
                 let sff = tensor(files, &b("ffn_gate_shexp.weight"))?.3 / 2;
@@ -478,11 +489,12 @@ impl<'a> TpEngine<'a> {
                     gate_exps,
                     up_exps,
                     down_exps,
+                    down_donor,
                     ff,
                     padded: pad_q6,
                     qsa: if has("indexer.q_proj.weight") { let _m = cu::mem::scope(cu::mem::Tag::WQsa); Some(qsa_weights(files, l)?) } else { None },
                 };
-                let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len();
+                let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len() + layer.down_donor.as_ref().map_or(0, |d| d.bank.len());
                 bytes += match &layer.mixer {
                     Mixer::Gdn { qkv, z, beta, alpha, out, .. } => mat_bytes(qkv) + mat_bytes(z) + mat_bytes(beta) + mat_bytes(alpha) + mat_bytes(out),
                     Mixer::GdnPacked { proj, out, .. } | Mixer::AttnPacked { proj, out, .. } => mat_bytes(proj) + mat_bytes(out),
@@ -537,6 +549,8 @@ impl<'a> TpEngine<'a> {
             cu::attn_set_score8(score8).map_err(e)?;
             cu::qsa_comp_init().map_err(e)?;
         }
+        x2_filter(&layers, &[&o0, &o1], &[&h0, &h1], devs)?;
+        prec_tags(&layers, &[&o0, &o1], &[&h0, &h1])?;
         Ok(TpEngine {
             reserve: std::sync::atomic::AtomicUsize::new(0),
             devs,
@@ -678,12 +692,12 @@ impl<'a> TpEngine<'a> {
         st.ple.pos = 0;
         Ok(true)
     }
-    /// T028: rows per decode window for feeding a short piece of prompt (None: the state needs the prompt pass: paged KV
-    /// rebuilds its pool there). 8-row windows need 7 GDN banks (about 30 MiB each per card): only where memory is plenty.
     /// SC: free memory and the inventory per category on both cards (stderr; only with `WM_MEM_LOG=1` or `2`).
     pub fn mem_log(&self, label: &str) {
         cu::mem_log(label, &self.devs);
     }
+    /// T028: rows per decode window for feeding a short piece of prompt (None: the state needs the prompt pass: paged KV
+    /// rebuilds its pool there). 8-row windows need 7 GDN banks (about 30 MiB each per card): only where memory is plenty.
     pub fn short_window(&self, st: &TpState) -> Option<usize> {
         if Self::kv_paged(st) || !self.chunked_prefill_on() {
             return None;
@@ -906,7 +920,7 @@ impl<'a> TpEngine<'a> {
             }
             _ => None,
         };
-        Ok(TpState { layers, img: None, mrope: vec![], ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, pool_deferred: lazy, mtp, topk: vec![], tok: None, promote: opts.promote, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps })
+        Ok(TpState { layers, img: None, mrope: vec![], ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, pool_deferred: lazy, mtp, topk: vec![], tok: None, promote: opts.promote, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps && !route::dump_on() && route::replay().is_none() && !route::calib_on() })
     }
 
     /// V1: the rotary positions of cells 0 .. tab.len() / 3 (t, h, w), or None for the identity (text). The table is
@@ -1309,7 +1323,8 @@ impl<'a> TpEngine<'a> {
     }
 
     /// This card's half of the MoE output (routed ff half + shared ff half) into sc.y.
-    fn moe(&self, l: &TpLayer, sc: &mut Scratch) -> R<()> {
+    /// `li` / `card` / `pos`: the decision's identity for the PP-12 route dump and replay (diagnostics only).
+    fn moe(&self, l: &TpLayer, sc: &mut Scratch, li: usize, card: usize, pos: usize) -> R<()> {
         let k = self.reference.n_used();
         // the shared expert (T009: a parallel branch of the captured graph; it shares only x with the routed experts)
         let br = sc.moe_branch(|sc| {
@@ -1334,9 +1349,35 @@ impl<'a> TpEngine<'a> {
         l.router.mv(&sc.x, &mut sc.logits_r)?; // rows: experts (+ the shared-expert gate when merged)
         let merged = l.router.rows() == self.reference.n_expert() + 1;
         cu::moe_route(&sc.logits_r, self.reference.n_expert(), k, &mut sc.ids, &mut sc.wts).map_err(e)?;
+        let ne = self.reference.n_expert();
+        if route::dump_on() {
+            route::observe(li, card, pos, 1, &sc.logits_r, l.router.rows(), ne, &sc.ids, &sc.wts)?;
+        }
+        if let Some(f) = route::forced(pos, li, k)? {
+            // PP-12 replay (eager only): the reference run's ordered experts, weights by the native GPU arithmetic
+            cu::synchronize().map_err(e)?;
+            let (own, ow) = (sc.ids.to_vec().map_err(e)?, sc.wts.to_vec().map_err(e)?);
+            route::account(pos, li, card, &own[..k], &ow[..k], f)?;
+            let fd = DeviceBuffer::from_slice(f).map_err(e)?;
+            cu::moe_route_forced(&sc.logits_r, ne, k, &fd, &mut sc.ids, &mut sc.wts).map_err(e)?;
+            cu::synchronize().map_err(e)?;
+            if sc.ids.to_vec().map_err(e)?[..k] != *f {
+                return Err(format!("route replay: forced ids not in place at position {pos} layer {li}"));
+            }
+        }
+        if l.down_donor.is_some() && !l.padded {
+            return Err("WM_DOWN_DONOR needs padded experts (WM_Q6_PAD default)".into());
+        }
         if l.padded {
             cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
-            cu::moe_down_q6k_p(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+            if let Some(dd) = &l.down_donor {
+                cu::moe_down_mix_p(&l.down_exps, &dd.bank, &dd.map, dd.ty, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+            } else {
+                cu::moe_down_q6k_p(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
+            }
+            if route::calib_on() {
+                route::calib_add(self.layers.len(), ne, li, card, pos, k, l.ff, &sc.act, &sc.ids, &sc.wts)?;
+            }
         } else {
             cu::moe_gate_up_q6k(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
             cu::moe_down_q6k(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;
@@ -1653,7 +1694,7 @@ impl<'a> TpEngine<'a> {
                     cu::hc_inject(&mut sc.h, &sc.o, &sc.hc.inj).map_err(e)?;
                 }
                 TpEngine::gr(&l.ffn_hc, sc)?;
-                self.moe(l, sc)?;
+                self.moe(l, sc, li, c, st.pos)?;
             }
             {
                 let (a, b) = st.sc.split_at_mut(1);
@@ -1700,4 +1741,168 @@ impl<'a> TpEngine<'a> {
     fn gr(g: &Gr, sc: &mut Scratch) -> R<()> {
         Engine::gr(g, sc)
     }
+}
+
+/// X2P-4 (`WM_ACT=x2 WM_X2_ONLY=<families>`): x2 only for the listed weight families, one plane (the int8 path)
+/// elsewhere. Families: attn (attention projections in + out), gdn (GDN projections in + out), shexp (shared expert:
+/// gate, up, down, gate logit), gr (GatedResidual down / up / inject, incl. the output one), head, ple (key / value).
+/// The drafter's own weights are never listed (drafts only steer verify windows).
+/// PP-3d: tag every trunk weight for the precision trace (`WM_PREC_TRACE=1` / `WM_PREC_STRICT=1`).
+fn prec_tags(layers: &[[TpLayer; 2]], out_hc: &[&Gr; 2], head: &[&DevMat; 2]) -> R<()> {
+    if std::env::var("WM_PREC_TRACE").as_deref() != Ok("1") && std::env::var("WM_PREC_STRICT").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let tag = |m: &DevMat, t: String| -> R<()> {
+        match m {
+            DevMat::Q8Planes(w, ..) => cu::prec_tag(w.buf(), &t),
+            DevMat::Q8(w, ..) | DevMat::Q6K(w, ..) => cu::prec_tag(w, &t),
+            DevMat::F32(w, ..) => cu::prec_tag(w, &t),
+            DevMat::Bf16(w, ..) => cu::prec_tag(w, &t),
+        }
+        .map_err(e)
+    };
+    let gr = |g: &Gr, t: &str| -> R<()> {
+        cu::prec_tag(&g.down, &format!("{t}.down")).map_err(e)?;
+        cu::prec_tag(&g.up, &format!("{t}.up")).map_err(e)?;
+        if let Some(i) = &g.inject {
+            cu::prec_tag(i, &format!("{t}.inj")).map_err(e)?;
+        }
+        Ok(())
+    };
+    for (li, pair) in layers.iter().enumerate() {
+        for (c, l) in pair.iter().enumerate() {
+            let p = |f: &str| format!("L{li}.{f} c{c}");
+            match &l.mixer {
+                Mixer::Gdn { qkv, z, beta, alpha, out, .. } => {
+                    for (m, n) in [(qkv, "qkv"), (z, "z"), (beta, "beta"), (alpha, "alpha"), (out, "out")] {
+                        tag(m, p(&format!("gdn.{n}")))?;
+                    }
+                }
+                Mixer::GdnPacked { proj, out, .. } => {
+                    tag(proj, p("gdn.proj"))?;
+                    tag(out, p("gdn.out"))?;
+                }
+                Mixer::AttnPacked { proj, out, .. } => {
+                    tag(proj, p("attn.proj"))?;
+                    tag(out, p("attn.out"))?;
+                }
+                Mixer::Attn { q, k, v, out, .. } => {
+                    for (m, n) in [(q, "q"), (k, "k"), (v, "v"), (out, "out")] {
+                        tag(m, p(&format!("attn.{n}")))?;
+                    }
+                }
+            }
+            tag(&l.router, p("router"))?;
+            for (m, n) in [(&l.sh_inp, "inp"), (&l.sh_gate, "gate"), (&l.sh_up, "up"), (&l.sh_down, "down")] {
+                tag(m, p(&format!("shexp.{n}")))?;
+            }
+            if let Some(b) = &l.ple {
+                tag(&b.key, p("ple.key"))?;
+                tag(&b.value, p("ple.value"))?;
+            }
+            gr(&l.attn_hc, &p("gr.attn"))?;
+            gr(&l.ffn_hc, &p("gr.ffn"))?;
+        }
+    }
+    for (c, g) in out_hc.iter().enumerate() {
+        gr(g, &format!("out.gr c{c}"))?;
+    }
+    for (c, h) in head.iter().enumerate() {
+        tag(h, format!("head c{c}"))?;
+    }
+    Ok(())
+}
+
+fn x2_filter(layers: &[[TpLayer; 2]], out_hc: &[&Gr; 2], head: &[&DevMat; 2], devs: [i32; 2]) -> R<()> {
+    // PP-3: under `WM_ACT=x2f` the filter is always on: the trunk families in two planes (default all of them), the
+    // MTP drafter's own weights (never registered) in int8, its validated arithmetic
+    cu::x2_reset(); // a filter or ranges left by an earlier engine in this process
+    let x2f = std::env::var("WM_ACT").as_deref() == Ok("x2f");
+    if std::env::var("WM_ACT").as_deref() != Ok("x2") && !x2f {
+        return Ok(());
+    }
+    let list = match std::env::var("WM_X2_ONLY") {
+        Ok(l) => l,
+        Err(_) if x2f => "attn,gdn,shexp,gr,ple,head".to_string(),
+        Err(_) => return Ok(()),
+    };
+    let fam: Vec<&str> = list.split(',').map(|f| f.trim()).filter(|f| !f.is_empty()).collect();
+    for f in &fam {
+        if !["attn", "gdn", "shexp", "gr", "head", "ple", "none"].contains(f) {
+            return Err(format!("WM_X2_ONLY: unknown family {f} (attn gdn shexp gr head ple none)"));
+        }
+    }
+    let on = |f: &str| fam.contains(&f);
+    let mut n = 0usize;
+    let mut reg = |m: &DevMat| -> R<()> {
+        match m {
+            DevMat::Q8Planes(w, ..) => cu::x2_weights(Some(w.buf())).map_err(e)?,
+            DevMat::Q8(w, ..) => cu::x2_weights(Some(w)).map_err(e)?,
+            _ => return Ok(()),
+        }
+        n += 1;
+        Ok(())
+    };
+    let gr = |g: &Gr| -> R<usize> {
+        cu::x2_weights(Some(&g.down)).map_err(e)?;
+        cu::x2_weights(Some(&g.up)).map_err(e)?;
+        if let Some(i) = &g.inject {
+            cu::x2_weights(Some(i)).map_err(e)?;
+        }
+        Ok(3)
+    };
+    cu::x2_weights::<u8>(None).map_err(e)?;
+    let mut ng = 0;
+    for pair in layers {
+        for l in pair {
+            match &l.mixer {
+                Mixer::Gdn { qkv, z, beta, alpha, out, .. } if on("gdn") => {
+                    for m in [qkv, z, beta, alpha, out] {
+                        reg(m)?;
+                    }
+                }
+                Mixer::GdnPacked { proj, out, .. } if on("gdn") => {
+                    reg(proj)?;
+                    reg(out)?;
+                }
+                Mixer::AttnPacked { proj, out, .. } if on("attn") => {
+                    reg(proj)?;
+                    reg(out)?;
+                }
+                Mixer::Attn { q, k, v, out, .. } if on("attn") => {
+                    for m in [q, k, v, out] {
+                        reg(m)?;
+                    }
+                }
+                _ => {}
+            }
+            if on("shexp") {
+                for m in [&l.sh_inp, &l.sh_gate, &l.sh_up, &l.sh_down] {
+                    reg(m)?;
+                }
+            }
+            if on("ple") {
+                if let Some(p) = &l.ple {
+                    reg(&p.key)?;
+                    reg(&p.value)?;
+                }
+            }
+            if on("gr") {
+                ng += gr(&l.attn_hc)? + gr(&l.ffn_hc)?;
+            }
+        }
+    }
+    if on("gr") {
+        for g in out_hc {
+            ng += gr(g)?;
+        }
+    }
+    if on("head") {
+        for h in head {
+            reg(h)?;
+        }
+    }
+    let _ = devs;
+    eprintln!("x2 filter (WM_X2_ONLY={list}): {n} projection buffers, {ng} GatedResidual buffers in x2");
+    Ok(())
 }

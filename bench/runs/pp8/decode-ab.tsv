@@ -1,0 +1,15 @@
+int8	1	median 12.96 ms/token
+x2f	1	median 13.27 ms/token
+x2ft0	1	median 13.41 ms/token
+x2	1	median 14.54 ms/token
+x2t0	1	median 14.56 ms/token
+int8	2	median 12.97 ms/token
+x2f	2	median 13.27 ms/token
+x2ft0	2	median 13.42 ms/token
+x2	2	median 14.57 ms/token
+x2t0	2	median 14.62 ms/token
+int8	3	median 13.00 ms/token
+x2f	3	median 13.29 ms/token
+x2ft0	3	median 13.40 ms/token
+x2	3	median 14.55 ms/token
+x2t0	3	median 14.57 ms/token

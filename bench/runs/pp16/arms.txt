@@ -1,0 +1,4 @@
+none12:  | 
+refit-hot: WM_Q6_PATCH=/mnt/StorageMedia/agent/pp-weights/refit-l22e140-hot.patch | Q6 patch: 1956 blocks over 1 layers from /mnt/StorageMedia/agent/pp-weights/refit-l22e140-hot.patch
+refit-hot2x: WM_Q6_PATCH=/mnt/StorageMedia/agent/pp-weights/refit-l22e140-hot2x.patch | Q6 patch: 1834 blocks over 1 layers from /mnt/StorageMedia/agent/pp-weights/refit-l22e140-hot2x.patch
+refit-all: WM_Q6_PATCH=/mnt/StorageMedia/agent/pp-weights/refit-l22e140-all.patch | Q6 patch: 4096 blocks over 1 layers from /mnt/StorageMedia/agent/pp-weights/refit-l22e140-all.patch

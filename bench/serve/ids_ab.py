@@ -27,8 +27,11 @@ def run(exe, trunk, ple, ctx, keys, log):
     src, mix = toks(f"{FX}/src/src-8k.tokens"), toks(f"{FX}/mix-8k.tokens")
     reqs = [("short96", src[:96], 48), ("mix1500", mix[:1500], 64), ("mix4200", mix[2000:6200], 64),
             ("resume", mix[2000:6200] + src[:300], 64), ("short96_again", src[:96], 48)]
+    env = dict(os.environ)
+    env.setdefault("WM_Q8_PLANES", "1")  # as production: verify windows need the planar weights
+    env.setdefault("WM_GRAPH", "1")
     p = subprocess.Popen([exe, "--serve", "--max-context", str(ctx), trunk, ple], stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, stderr=open(log, "w"), text=True, bufsize=1)
+                         stdout=subprocess.PIPE, stderr=open(log, "w"), text=True, bufsize=1, env=env)
 
     def gen(ids, n, k):
         p.stdin.write(f"GEN {n} {k} {keys} " + ",".join(map(str, ids)) + "\n")

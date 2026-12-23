@@ -1,0 +1,36 @@
+{
+  "exe": "/mnt/StorageMedia/agent/stg144/bin/strata-wm",
+  "args": [
+    "--max-context",
+    "147456",
+    "--embed-port",
+    "8098",
+    "/home/agent/Strata-data-qwen4/models/qwen4-35b-a3b/trunk40-UD-Q6_K_XL.gguf",
+    "/home/agent/Strata-data-qwen4/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+  ],
+  "cwd": "/mnt/StorageMedia/agent/stg144/serve",
+  "tokenizer": "/home/agent/Strata-data-qwen4/packs/qwen4-35b-a3b-ud-q6_k_xl/tokenizer",
+  "model_name": "qwen4-35b-a3b-ud-q6_k_xl",
+  "arch": "qwen4exp_q4_lite",
+  "log": "/mnt/StorageMedia/agent/stg144/serve/logs/engine.log",
+  "port": 8097,
+  "drafting": "off",
+  "effort": "high",
+  "thinking": "on",
+  "gpu": [
+    0,
+    1
+  ],
+  "open_browser": false,
+  "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "WM_Q8_PLANES": "1",
+    "WM_GRAPH": "1",
+    "WM_KV_STORAGE": "auto",
+    "WM_MTP_DEPTH": "3",
+    "WM_BG_MIN_FREE_MB": "492",
+    "WM_BG_MTP": "1",
+    "STRATA_SEAMLESS": "opt-in"
+  },
+  "_note": "STAGING copy of production rc2-96k at 147456 (SC144-1); not production"
+}

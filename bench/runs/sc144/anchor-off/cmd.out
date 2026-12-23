@@ -1,0 +1,8 @@
+{"req": "A1", "ttft_s": 10.804780308855698, "wall_s": 11.243271074956283, "engine": "fresh", "gen": "[serve] GEN prompt 12831 max_new 48 greedy resident 0 common 0 -> fresh"}
+{"req": "B1", "ttft_s": 10.690083005931228, "wall_s": 11.164476620964706, "engine": "fresh", "gen": "[serve] GEN prompt 12828 max_new 48 greedy resident 12863 common 12814 -> fresh"}
+{"req": "A2", "ttft_s": 10.917577523970976, "wall_s": 11.373214301886037, "engine": "fresh", "gen": "[serve] GEN prompt 12881 max_new 48 greedy resident 12875 common 12814 -> fresh"}
+{"req": "B2", "ttft_s": 10.888949930900708, "wall_s": 11.4238429418765, "engine": "fresh", "gen": "[serve] GEN prompt 12895 max_new 48 greedy resident 12928 common 12814 -> fresh"}
+{"req": "A3", "ttft_s": 11.166273964103311, "wall_s": 11.665013827150688, "engine": "fresh", "gen": "[serve] GEN prompt 12945 max_new 48 greedy resident 12942 common 12814 -> fresh"}
+{"req": "B3", "ttft_s": 11.151660405099392, "wall_s": 11.626536288997158, "engine": "fresh", "gen": "[serve] GEN prompt 12959 max_new 48 greedy resident 12990 common 12814 -> fresh"}
+{"req": "B3-cold", "ttft_s": 11.176156148780137, "wall_s": 11.656802784884349, "engine": "fresh", "gen": "[serve] GEN prompt 12959 max_new 48 greedy resident 35 common 16 -> fresh"}
+B3 after the anchor restore equals B3 cold: True

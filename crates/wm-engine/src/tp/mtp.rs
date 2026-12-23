@@ -301,7 +301,7 @@ impl Mtp {
         // draft head: the trunk head's rows of the draft vocabulary (all rows if the subset is absent)
         let dvocab: Vec<u32> = if w.dvocab.is_empty() { (0..reference.n_vocab as u32).collect() } else { w.dvocab.clone() };
         let share = share.filter(|_| {
-            std::env::var("WM_MTP_HEAD_SHARE").as_deref() != Ok("0") && std::env::var("WM_ACT").map_or(true, |v| v.is_empty())
+            std::env::var("WM_MTP_HEAD_SHARE").as_deref() != Ok("0") && std::env::var("WM_ACT").map_or(true, |v| v.is_empty() || v == "x2" || v == "x2f")
         });
         let n_a = match share {
             Some(split) if dvocab.windows(2).all(|w| w[0] < w[1]) => dvocab.partition_point(|&t| (t as usize) < split).min(dvocab.len() - 1),
@@ -715,7 +715,7 @@ impl<'a> TpEngine<'a> {
             match (&m.head_share, &self.head[0], &m.head_b, ms.hs.as_mut()) {
                 (Some((ix, na)), DevMat::Q8Planes(w, wr, k), Some((_, hb, n_b)), Some(hs)) => {
                     // RC2-G13: card 1 takes shared rows n_b..na; card 0 keeps 0..n_b and the rows past its vocab share
-                    hs.start(hb, &s.qx)?;
+                    hs.start(hb, &s.qx, &s.x)?;
                     w.gather(ix, &s.qx.q, &s.qx.d, &mut lg.slice_mut(0, *n_b), *n_b, *wr, *k).map_err(e)?;
                     m.head.mvq(&s.x, &s.qx, &mut lg.slice_mut(*n_b, n - *na))?;
                     let n0 = *n_b + n - *na;
@@ -884,6 +884,8 @@ pub(super) struct HeadSplit1 {
     am: DeviceBuffer<f32>,
     hq: cu::PinnedHost<i8>,
     hd: cu::PinnedHost<f32>,
+    /// X2P-2 (`WM_ACT=x2`): card 0's unquantised x; card 1 quantises it with the same kernel (both planes)
+    hx: Option<(cu::PinnedHost<f32>, DeviceBuffer<f32>)>,
     ham: cu::PinnedHost<f32>,
     ev0: cu::Event,
     ev1: cu::Event,
@@ -906,6 +908,7 @@ impl HeadSplit1 {
                 am: DeviceBuffer::new(4).map_err(e)?,
                 hq: cu::PinnedHost::new(D).map_err(e)?,
                 hd: cu::PinnedHost::new(D / 32).map_err(e)?,
+                hx: if act_x2() { Some((cu::PinnedHost::new(D).map_err(e)?, DeviceBuffer::new(D).map_err(e)?)) } else { None },
                 ham: cu::PinnedHost::new(4).map_err(e)?,
                 ev0,
                 ev1: cu::Event::new().map_err(e)?,
@@ -918,19 +921,28 @@ impl HeadSplit1 {
         r
     }
     /// Card 0 (current; its current stream holds the quantised `x`): launch card 1's part on its side stream.
-    fn start(&mut self, hb: &DevMat, x: &Qx) -> R<()> {
+    fn start(&mut self, hb: &DevMat, x: &Qx, xf: &DeviceBuffer<f32>) -> R<()> {
         let d0 = cu::cur_device();
-        cu::copy_d2h_async(&self.hq, 0, &x.q, D).map_err(e)?;
-        cu::copy_d2h_async(&self.hd, 0, &x.d, D / 32).map_err(e)?;
+        if let Some((hx, _)) = &self.hx {
+            cu::copy_d2h_async(hx, 0, xf, D).map_err(e)?;
+        } else {
+            cu::copy_d2h_async(&self.hq, 0, &x.q, D).map_err(e)?;
+            cu::copy_d2h_async(&self.hd, 0, &x.d, D / 32).map_err(e)?;
+        }
         self.ev0.record_on(cu::cur_stream()).map_err(e)?;
         let side = cu::side();
         cu::set_device(self.dev).map_err(e)?;
         cu::set_side(true);
         let r = (|| -> R<()> {
             self.ev0.wait_on(cu::cur_stream()).map_err(e)?;
-            cu::copy_h2d_async(&mut self.qx.q, &self.hq, 0, D).map_err(e)?;
-            cu::copy_h2d_async(&mut self.qx.d, &self.hd, 0, D / 32).map_err(e)?;
-            self.qx.n = D;
+            if let Some((hx, x1)) = self.hx.as_mut() {
+                cu::copy_h2d_async(x1, hx, 0, D).map_err(e)?;
+                self.qx.set(x1, D)?;
+            } else {
+                cu::copy_h2d_async(&mut self.qx.q, &self.hq, 0, D).map_err(e)?;
+                cu::copy_h2d_async(&mut self.qx.d, &self.hd, 0, D / 32).map_err(e)?;
+                self.qx.n = D;
+            }
             match hb {
                 DevMat::Q8(w, r, k) => cu::q8_0_matvec_dp4a(w, &self.qx.q, &self.qx.d, &mut self.lg, *r, *k, 1).map_err(e)?,
                 DevMat::Q8Planes(w, r, k) => w.matvec(&self.qx.q, &self.qx.d, &mut self.lg, *r, *k).map_err(e)?,
@@ -1059,4 +1071,9 @@ impl Split1 {
 pub(super) fn split1_shared() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("WM_MTP_SPLIT1_SHARED").as_deref() != Ok("0"))
+}
+
+/// X2P-2: `WM_ACT=x2` (two activation planes, E091) is on.
+fn act_x2() -> bool {
+    std::env::var("WM_ACT").as_deref() == Ok("x2")
 }

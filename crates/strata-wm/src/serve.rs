@@ -686,7 +686,8 @@ fn spec_sample(temperature: f32) -> bool {
 /// T043: the lossy acceptance threshold of requests that name none (`WM_SPEC_LENIENT`, 0: exact).
 fn lenient_default() -> f32 {
     static LN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    envf_once(&LN, "WM_SPEC_LENIENT", 0.3)
+    // 0.3 is the owner's decision for the RTX line; the P5000 line samples exactly unless asked
+    envf_once(&LN, "WM_SPEC_LENIENT", if wm_engine::after_pascal() { 0.3 } else { 0.0 })
 }
 fn envf_once(v: &'static std::sync::OnceLock<f32>, name: &str, d: f32) -> f32 {
     *v.get_or_init(|| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d))
