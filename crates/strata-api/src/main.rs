@@ -341,6 +341,16 @@ fn unavailable() -> ApiError {
     api_error(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable")
 }
 
+/// Where a pass gets the engine's turn.
+pub enum Turn {
+    /// wait for it and release it when the job ends (a request of one pass)
+    Own,
+    /// wait for it, and hand it to the caller too (through the channel) so that later passes of the reply keep it
+    Share(tokio::sync::oneshot::Sender<Arc<tokio::sync::OwnedSemaphorePermit>>),
+    /// a later pass of a reply that holds the turn already
+    Held(Arc<tokio::sync::OwnedSemaphorePermit>),
+}
+
 /// Queue a generation for the engine: like the Python server's single request turn, a request waits for the one before
 /// it (a stream sends keep-alive comments meanwhile) and a client that goes away while queued never takes the turn.
 fn submit(
@@ -348,13 +358,23 @@ fn submit(
     request: &Generate,
     queue: bool,
 ) -> Result<(mpsc::Receiver<Event>, tokio::sync::oneshot::Sender<()>), ApiError> {
+    submit_pass(api, request, queue, Turn::Own)
+}
+
+/// One pass of a reply (see `Turn`).
+fn submit_pass(
+    api: &Api,
+    request: &Generate,
+    queue: bool,
+    turn: Turn,
+) -> Result<(mpsc::Receiver<Event>, tokio::sync::oneshot::Sender<()>), ApiError> {
     let context = api.context();
     if context == 0 {
         return Err(unavailable());
     }
     let command = request.command(context)?;
     // the internal route does not queue: a busy engine is a 429 at once
-    let early = if queue {
+    let early = if queue || matches!(turn, Turn::Held(_)) {
         None
     } else {
         Some(api.slot.clone().try_acquire_owned().map_err(|_| api_error(StatusCode::TOO_MANY_REQUESTS, "engine busy"))?)
@@ -367,19 +387,29 @@ fn submit(
         let wait = Duration::from_secs(
             env::var("STRATA_API_QUEUE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(3600),
         );
-        let slot = match early {
-            Some(slot) => slot,
-            None => tokio::select! {
-                slot = api.slot.clone().acquire_owned() => match slot {
-                    Ok(slot) => slot,
-                    Err(_) => return,
-                },
-                _ = events.closed() => return,
-                _ = tokio::time::sleep(wait) => {
-                    let _ = events.send(Event::Error { message: "engine busy" }).await;
-                    return;
+        let slot = match turn {
+            Turn::Held(slot) => slot,
+            turn => {
+                let slot = match early {
+                    Some(slot) => slot,
+                    None => tokio::select! {
+                        slot = api.slot.clone().acquire_owned() => match slot {
+                            Ok(slot) => slot,
+                            Err(_) => return,
+                        },
+                        _ = events.closed() => return,
+                        _ = tokio::time::sleep(wait) => {
+                            let _ = events.send(Event::Error { message: "engine busy" }).await;
+                            return;
+                        }
+                    },
+                };
+                let slot = Arc::new(slot);
+                if let Turn::Share(to) = turn {
+                    let _ = to.send(slot.clone());
                 }
-            },
+                slot
+            }
         };
         let job = Job { command, logprobs, events: events.clone(), slot, stop_request };
         tokio::select! {

@@ -2,7 +2,7 @@ use crate::prompt::{self, Message, TemplateOptions};
 use crate::seamless::{History, Seamless};
 use crate::tokenizer::Tokenizer;
 use crate::{
-    api_error,     json_response, sse_response, submit, unavailable, Api, ApiError, Event, Generate, HttpResponse,
+    api_error,     json_response, sse_response, submit_pass, unavailable, Api, ApiError, Event, Generate, HttpResponse, Turn,
 };
 use hyper::StatusCode;
 use serde::Deserialize;
@@ -16,6 +16,13 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
 const THINK_END: &str = "</think>";
+/// What the model is made to write when its thinking reaches the budget (serve/server_parts/base.py `REASONING_WRAP_UP`).
+const REASONING_WRAP_UP: &str = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n";
+/// A run of one token this long is a degenerate output, not an answer (`repeat_stop_tokens`, #606).
+const REPEAT_STOP_TOKENS: usize = 256;
+/// The smallest max_tokens that gets the answer-room budget, and the answer's least reserve (ANSWER_ROOM_MIN_CAP, ANSWER_RESERVE_MIN).
+const ANSWER_ROOM_MIN_CAP: usize = 1024;
+const ANSWER_RESERVE_MIN: usize = 512;
 const CALL: &str = "<tool_call>";
 const CALL_END: &str = "</tool_call>";
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -123,6 +130,72 @@ fn choose_tool(choice: Option<&Value>, tools: &[Value]) -> Option<String> {
     }
 }
 
+/// Python `repr` of a JSON value, for the error text of a bad budget.
+fn py_repr(value: &Value) -> String {
+    match value {
+        Value::Null => "None".into(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.into(),
+        Value::Number(n) => n.to_string(),
+        Value::String(text) => {
+            let quote = if text.contains('\'') && !text.contains('"') { '"' } else { '\'' };
+            let mut out = String::from(quote);
+            for c in text.chars() {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if c == quote => {
+                        out.push('\\');
+                        out.push(c)
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push(quote);
+            out
+        }
+        Value::Array(items) => format!("[{}]", items.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
+        Value::Object(map) => format!("{{{}}}", map.iter().map(|(k, v)| format!("{}: {}", py_repr(&Value::String(k.clone())), py_repr(v))).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// The request's own thinking budget (Python `reasoning_budget`): `reasoning_budget_tokens`, else the first of the other names that is set;
+/// a whole number, 0 or less meaning none. A 400 for anything else.
+fn explicit_budget(extra: &Map<String, Value>) -> Result<Option<usize>, ApiError> {
+    let mut value = extra.get("reasoning_budget_tokens").filter(|v| !v.is_null());
+    for alias in ["thinking_token_budget", "thinking_budget", "thinking_budget_tokens"] {
+        if value.is_none() {
+            value = extra.get(alias).filter(|v| !v.is_null());
+        }
+    }
+    let Some(value) = value else { return Ok(None) };
+    let whole = match value {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 9e18).map(|f| f as i64)),
+        _ => None,
+    };
+    let Some(whole) = whole else {
+        return Err(bad(format!("reasoning_budget_tokens={}: expected a whole number of tokens (0: no budget)", py_repr(value))));
+    };
+    Ok((whole > 0).then_some(whole as usize))
+}
+
+/// `answer_room` (the run config's switch, default on): STRATA_API_ANSWER_ROOM=0 turns the answer-room budget off.
+fn answer_room() -> bool {
+    !matches!(std::env::var("STRATA_API_ANSWER_ROOM").as_deref(), Ok("0" | "off" | "false"))
+}
+
+/// The most thinking tokens a reply may write before it is closed (Python `_run`): the request's budget, or, when it has none and max_tokens is
+/// large enough, whatever leaves the answer a quarter of max_tokens; never so large that the answer has no room (#984).
+fn thinking_budget(explicit: Option<usize>, max_new: usize, answer_room: bool) -> Option<usize> {
+    let reserve = |m: usize| (ANSWER_RESERVE_MIN.max(m / 4)).min(m / 2);
+    let mut budget = explicit;
+    if budget.is_none() && answer_room && max_new >= ANSWER_ROOM_MIN_CAP {
+        budget = Some(max_new - reserve(max_new));
+    }
+    budget.map(|b| if max_new > 0 && b > max_new - reserve(max_new) { (max_new - reserve(max_new)).max(1) } else { b })
+}
+
 /// What a request becomes before the engine is touched: the prompt token ids and the settings that shaped them.
 /// `complete` and the `--prepare` oracle mode both call this, so the oracle checks the code that serves.
 pub struct Prepared {
@@ -192,8 +265,8 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
 }
 
 /// Fields the Python server acts on that this one does not do yet: refused, so that nothing is silently ignored.
-const UNSUPPORTED: [&str; 26] = [
-    "response_format", "reasoning_budget_tokens", "thinking_budget", "thinking_budget_tokens", "thinking_token_budget", "strata_default_thinking_budget",
+const UNSUPPORTED: [&str; 21] = [
+    "response_format",
     "strata_effort", "stop_sequences", "allowed_token_ids", "loop_passes", "ignore_eos", "n_predict", "strata_mcp", "strata_prefix",
     "strata_min_completion_tokens", "return_progress", "reserve_mib", "max_output_tokens", "functions", "function_call", "thinking", "output_config",
     "loop_cd_omega", "loop_cd_thinking", "parallel_tool_calls_required", "image_generation",
@@ -468,12 +541,14 @@ async fn finish(
 ) -> Result<Option<HttpResponse>, ApiError> {
     let Prepared { ids: prompt_ids, effort, forced, tools } = prep;
     let thinking = effort != "off";
-    if thinking && forced.is_some() {
-        return Err(bad("forced tool_choice currently requires thinking off")); // TODO(G2): the Python server opens the call after the thinking
-    }
     let seam_header = seam.as_ref().map(|(replaced, base, s)| s.header_for(*replaced, base, prompt_ids.len()));
     let generation = generate_for(&mut request, prompt_ids, thinking, api.context())?;
-    let (events, stop) = submit(api, &generation, true)?;
+    // the thinking budget (a 400 for a bad one, before the request is queued), and the forced call's opening: with thinking on it is written
+    // after the thinking, a pass later (without thinking the prompt ends with it)
+    let max_new = generation.max_tokens;
+    let budget = if thinking { thinking_budget(explicit_budget(&request.extra)?, max_new, answer_room()) } else { None };
+    let (turn_tx, turn_rx) = oneshot::channel();
+    let (events, stop) = submit_pass(api, &generation, true, Turn::Share(turn_tx))?;
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -497,8 +572,25 @@ async fn finish(
         thinking: 0,
         carry: Vec::new(),
         ended: false,
+        passes: Passes {
+            api: api.clone(),
+            generation,
+            max_new,
+            count: 0,
+            seg: Vec::new(),
+            budget,
+            thought: 0,
+            force: forced.clone().filter(|_| thinking),
+            tail: String::new(),
+            run: None,
+            end: None,
+            turn: Some(turn_rx),
+            slot: None,
+            first: None,
+            done: 0,
+        },
     };
-    if let Some(opening) = forced {
+    if let Some(opening) = forced.filter(|_| !thinking) {
         // without thinking the prompt ends where the forced call opens: the parser reads it as if the model had written it
         let deltas = reader.output.push(&opening);
         reader.carry = deltas.into_iter().map(|d| (d, None)).collect();
@@ -726,6 +818,46 @@ struct Reader {
     carry: Vec<AnnotatedDelta>,
     /// a stop token (`<|im_end|>`, `<|endoftext|>`) was read: the Python server's finish is "stop" only then, "length" otherwise
     ended: bool,
+    /// a reply can take several engine passes (Python `_run`'s loop): the thinking closed at its budget, a forced call opened after the thinking
+    passes: Passes,
+}
+
+/// Why the current pass is being ended by the reader (the engine is told to stop, and its remaining tokens are read and dropped).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum End {
+    /// the thinking budget is reached at a clean point: write the wrap-up (and the forced call's opening), then go on
+    Wrap,
+    /// the thinking is over and a forced call is due: write its opening, then go on
+    Opens,
+    /// one token repeated `REPEAT_STOP_TOKENS` times: the reply ends here as "length"
+    Repeated,
+}
+
+/// The state `Reader` keeps to run a reply over several passes, and to count it as one (Python's `n`, `thought`, `seg`, `force`, `tail`).
+struct Passes {
+    api: Api,
+    /// the pass being read: its prompt (grown by each pass's tokens and the extra ones written between passes) and its limit
+    generation: Generate,
+    max_new: usize,
+    /// tokens of the whole reply (Python `n`): read from the engine, and written by the server between passes
+    count: usize,
+    /// this pass's tokens that the reply keeps (the stop token and what the engine made after a STOP are not in it)
+    seg: Vec<u32>,
+    budget: Option<usize>,
+    /// thinking tokens counted against the budget
+    thought: usize,
+    /// the opening of a forced call, still to write once the thinking is over
+    force: Option<String>,
+    /// the last two characters written (the newlines before a forced call's opening)
+    tail: String,
+    run: Option<(u32, usize)>,
+    end: Option<End>,
+    /// the engine's turn, handed over by the first pass's submit and then held until the reply ends
+    turn: Option<oneshot::Receiver<Arc<tokio::sync::OwnedSemaphorePermit>>>,
+    slot: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    /// the first pass's prompt and reused tokens: what the usage reports (a later pass reads the earlier ones' output as prompt)
+    first: Option<(usize, usize)>,
+    done: usize,
 }
 
 type Terminal = (&'static str, Value);
@@ -737,19 +869,44 @@ impl Reader {
             return Ok((std::mem::take(&mut self.carry), None));
         }
         match self.events.recv().await.ok_or_else(unavailable)? {
+            Event::Token { id, .. } if self.passes.end.is_some() => {
+                // after the reader's own decision to end the pass: what the engine made before it read the STOP is dropped
+                let _ = id;
+                Ok((Vec::new(), None))
+            }
             Event::Token {
-                id: 248044 | 248046,
+                id: id @ (248044 | 248046),
                 ..
             } => {
-                self.ended = true;
+                self.passes.count += 1;
+                if self.passes.force.is_some() && self.output.parser.holds_think_end() {
+                    // #537: the held `</think>` was the end of the thinking: the call opens there
+                    self.passes.end = Some(End::Opens);
+                } else {
+                    self.ended = true;
+                }
+                let _ = id;
                 Ok((Vec::new(), None))
             }
             Event::Token { id, probabilities } => {
+                self.passes.count += 1;
                 if !self.output.stopped {
                     self.seen += 1;
                     if self.output.reasoning_now() {
                         self.thinking += 1;
                     }
+                }
+                self.passes.seg.push(id);
+                // #606: a run of one token
+                let run = match self.passes.run {
+                    Some((token, n)) if token == id => n + 1,
+                    _ => 1,
+                };
+                self.passes.run = Some((id, run));
+                if run >= REPEAT_STOP_TOKENS {
+                    self.passes.end = Some(End::Repeated);
+                    self.send_stop();
+                    return Ok((Vec::new(), None));
                 }
                 let bytes = self.tokenizer.bytes(id).ok_or(api_error(
                     StatusCode::BAD_GATEWAY,
@@ -758,6 +915,7 @@ impl Reader {
                 self.utf8.extend_from_slice(bytes);
                 let (text, consumed) = decode_prefix(&self.utf8);
                 self.utf8.drain(..consumed);
+                self.passes.tail = format!("{}{}", self.passes.tail, text).chars().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect();
                 if let Some(probabilities) =
                     probabilities.filter(|_| !self.output.in_call() && !self.output.stopped)
                 {
@@ -772,8 +930,25 @@ impl Reader {
                 }
                 let deltas = self.output.push(&text);
                 if self.output.stopped {
-                    if let Some(stop) = self.stop.take() {
-                        let _ = stop.send(());
+                    self.send_stop();
+                } else {
+                    let clean = self.output.parser.clean() && self.utf8.is_empty();
+                    // the thinking budget: counted after the token is read, closed at a clean point
+                    if self.passes.budget.is_some() && self.output.parser.is_reasoning() {
+                        self.passes.thought += 1;
+                        if self.passes.thought >= self.passes.budget.unwrap_or(usize::MAX) && clean {
+                            self.passes.end = Some(End::Wrap);
+                        }
+                    }
+                    if self.passes.end.is_none() && self.passes.force.is_some() {
+                        if deltas.iter().any(|d| matches!(d, Delta::ToolStart(..) | Delta::Tool(_))) {
+                            self.passes.force = None; // the model is writing a call of its own
+                        } else if self.output.parser.is_content() && clean {
+                            self.passes.end = Some(End::Opens);
+                        }
+                    }
+                    if self.passes.end.is_some() {
+                        self.send_stop();
                     }
                 }
                 let deltas = self.annotate(deltas);
@@ -788,22 +963,43 @@ impl Reader {
                 reused_tokens,
                 finish_reason,
             } => {
-                if finish_reason == "cancel" && !self.output.stopped {
+                self.passes.done += 1;
+                if self.passes.first.is_none() {
+                    self.passes.first = Some((prompt_tokens, reused_tokens));
+                }
+                if finish_reason == "cancel" && !self.output.stopped && self.passes.end.is_none() {
                     return Err(api_error(
                         StatusCode::BAD_GATEWAY,
                         "engine cancelled generation",
                     ));
                 }
+                let mut deltas = Vec::new();
+                // the pass was ended by the reader to write something into the reply: do that and read the next pass
+                if matches!(self.passes.end, Some(End::Wrap | End::Opens)) && !self.output.stopped {
+                    if self.continue_reply(&mut deltas)? {
+                        return Ok((self.annotate(deltas), None));
+                    }
+                }
                 // the engine's reason, or "stop" when a stop string ended the reply
                 let reason = if self.output.stopped || self.ended { "stop" } else { "length" };
-                let mut deltas = Vec::new();
                 if !self.utf8.is_empty() {
                     let rest = String::from_utf8_lossy(&self.utf8).into_owned();
                     deltas.extend(self.output.push(&rest));
                 }
                 deltas.extend(self.output.finish(reason));
-                // a stop string ends the reply where it was found: the tokens read so far are the reply's (the engine may have made more before the STOP arrived)
-                let completion_tokens = if self.output.stopped { self.seen } else { completion_tokens };
+                // a stop string ends the reply where it was found: the tokens read so far are the reply's (the engine may have made more before the STOP arrived).
+                // A reply of several passes, or one the reader ended itself, counts the tokens it read and wrote (Python `n`).
+                let completion_tokens = if self.passes.done > 1 || self.passes.end.is_some() {
+                    self.passes.count
+                } else if self.output.stopped {
+                    self.seen
+                } else {
+                    completion_tokens
+                };
+                // later passes read the earlier ones' output as prompt: the usage keeps the first pass's figures
+                let (prompt_tokens, reused_tokens) = self.passes.first.unwrap_or((prompt_tokens, reused_tokens));
+                // the turn is given up here, not when the client has read the last chunk
+                self.passes.slot = None;
                 // Python: "tool_calls" only for a turn that ended on its own with every announced call finished; a call cut off keeps the engine's reason
                 let finish = if self.output.whole() && reason == "stop" { "tool_calls" } else if reason == "cancel" { "stop" } else { reason };
                 let finish: &'static str = match finish {
@@ -827,6 +1023,59 @@ impl Reader {
             Event::Error { message } => Err(api_error(StatusCode::BAD_GATEWAY, message)),
         }
     }
+    fn send_stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+
+    /// Write what the reader ended the pass for (the wrap-up that closes the thinking, or a forced call's opening) as if the model had written it,
+    /// and send the next pass: the same prompt, the tokens of this pass, and the extra ones. Returns false when the reply ends instead: no room
+    /// left to answer (it ends as "length", as without a budget), or a stop string was met in the extra text. Nothing here awaits, so a read that
+    /// is dropped (the stream's heartbeat) cannot leave it half done.
+    fn continue_reply(&mut self, deltas: &mut Vec<Delta>) -> Result<bool, ApiError> {
+        let wrap = self.passes.end == Some(End::Wrap);
+        let text = if wrap {
+            self.passes.budget = None;
+            format!("{REASONING_WRAP_UP}{}", self.passes.force.take().unwrap_or_default())
+        } else {
+            let newlines = self.passes.tail.chars().rev().take_while(|c| *c == '\n').count();
+            format!("{}{}", "\n".repeat(2usize.saturating_sub(newlines)), self.passes.force.take().unwrap_or_default())
+        };
+        self.passes.force = None;
+        let extra = self.tokenizer.encode(&text, &[]);
+        if (self.passes.max_new as i64) - (self.passes.count as i64) - (extra.len() as i64) < 1 {
+            return Ok(false); // no room left to answer
+        }
+        for &token in &extra {
+            self.passes.count += 1;
+            if self.output.reasoning_now() {
+                self.thinking += 1;
+            }
+            let bytes = self.tokenizer.bytes(token).ok_or(api_error(StatusCode::BAD_GATEWAY, "engine returned an invalid token"))?;
+            deltas.extend(self.output.push(&String::from_utf8_lossy(bytes)));
+        }
+        if self.output.stopped {
+            return Ok(false);
+        }
+        // the next pass reads everything so far as its prompt; the engine's own cache has most of it
+        let passes = &mut self.passes;
+        passes.generation.prompt_ids.append(&mut passes.seg);
+        passes.generation.prompt_ids.extend_from_slice(&extra);
+        passes.generation.max_tokens = passes.max_new - passes.count;
+        passes.end = None;
+        passes.run = None;
+        if passes.slot.is_none() {
+            passes.slot = passes.turn.take().and_then(|mut turn| turn.try_recv().ok());
+        }
+        let slot = passes.slot.clone().ok_or_else(unavailable)?;
+        let (events, stop) = submit_pass(&passes.api, &passes.generation, true, Turn::Held(slot))?;
+        self.events = events;
+        self.stop = Some(stop);
+        self.ended = false;
+        Ok(true)
+    }
+
     fn annotate(&mut self, deltas: Vec<Delta>) -> Vec<AnnotatedDelta> {
         deltas
             .into_iter()

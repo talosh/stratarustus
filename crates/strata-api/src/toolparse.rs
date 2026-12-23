@@ -1164,6 +1164,27 @@ impl Parser {
         matches!(self.state, State::Call | State::Json | State::Invoke)
     }
 
+    /// Python `parser.state == "reasoning"` (not the reasoning inside a call): what the thinking budget counts.
+    pub fn is_reasoning(&self) -> bool {
+        self.state == State::Reasoning
+    }
+
+    /// Python `parser.state == "content"`.
+    pub fn is_content(&self) -> bool {
+        self.state == State::Content
+    }
+
+    /// Python `parser.state == "reasoning" and parser.buf == THINK_END`: the output stopped on a held `</think>`, which is the end of the thinking.
+    pub fn holds_think_end(&self) -> bool {
+        self.state == State::Reasoning && self.buf == THINK_END
+    }
+
+    /// Nothing is held back: a clean point to close the thinking at (Python `parser.clean`: no buffer, nothing held; the call body that Python
+    /// compacts into chunks exists only inside a call, where this is not asked).
+    pub fn clean(&self) -> bool {
+        self.buf.is_empty() && self.held.is_empty()
+    }
+
     fn alias<'a>(&'a self, name: &'a str) -> &'a str {
         self.aliases.get(name).map_or(name, String::as_str)
     }

@@ -31,7 +31,8 @@ pub struct Job {
     pub command: String,
     pub logprobs: bool,
     pub events: mpsc::Sender<Event>,
-    pub slot: OwnedSemaphorePermit,
+    /// shared: a reply of several passes (a wrap-up, a forced call) holds it from the first pass to the last, so no other request takes the turn between them
+    pub slot: Arc<OwnedSemaphorePermit>,
     pub stop_request: oneshot::Receiver<()>,
 }
 

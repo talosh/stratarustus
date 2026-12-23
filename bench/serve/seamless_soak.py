@@ -173,6 +173,8 @@ def main():
     ap.add_argument("--task", action="store_true", help="one user message, then tool calls only")
     ap.add_argument("--think", action="store_true", help="with --task: thinking on, and every scripted reply carries a "
                     "thought that the client sends back (as chatus does; the server keeps the newest ones)")
+    ap.add_argument("--docs-only", action="store_true", help="filler from docs/**/*.md only: a fact spliced into the middle of source code reads "
+                    "as an injected instruction and the model refuses to confirm it (seen on the Rust-server soak of 2026-12-23)")
     ap.add_argument("--picture", help="with --task: a picture file sent with the task message and in every 8th tool result")
     a = ap.parse_args()
     out = Path(a.out)
@@ -180,8 +182,8 @@ def main():
     rng = random.Random(a.seed)
     log = Log(out / "soak.jsonl")
     root = Path(__file__).resolve().parents[2]
-    corpus = "\n\n".join(p.read_text(encoding="utf-8", errors="replace") for p in
-                         sorted((root / "docs").rglob("*.md")) + sorted((root / "crates").rglob("*.rs")) if p.is_file())
+    files = sorted((root / "docs").rglob("*.md")) + ([] if a.docs_only else sorted((root / "crates").rglob("*.rs")))
+    corpus = "\n\n".join(p.read_text(encoding="utf-8", errors="replace") for p in files if p.is_file())
     corpus = re.sub(r"\n{3,}", "\n\n", corpus)
     stop = threading.Event()
     threading.Thread(target=sampler, args=(a, log, stop), daemon=True).start()
