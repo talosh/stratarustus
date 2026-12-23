@@ -4,9 +4,11 @@ mod prompt;
 mod runconfig;
 mod mini_re;
 mod normalize;
+mod markup;
 mod jobs;
 mod jsonsplit;
 mod seamless;
+mod structured;
 mod tokenizer;
 mod toolparse;
 mod metrics;
@@ -73,7 +75,8 @@ impl Api {
         let bearer = headers
             .get("authorization")
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "));
+            .filter(|value| value.get(..7).is_some_and(|b| b.eq_ignore_ascii_case("bearer ")))
+            .map(|value| value[7..].trim());
         let key = headers
             .get("x-api-key")
             .and_then(|value| value.to_str().ok());
@@ -84,7 +87,7 @@ impl Api {
         {
             Ok(())
         } else {
-            Err(api_error(StatusCode::UNAUTHORIZED, "invalid API key"))
+            Err(api_error(StatusCode::UNAUTHORIZED, "missing or wrong API key"))
         }
     }
 
@@ -154,7 +157,9 @@ fn json_response(status: StatusCode, body: Value) -> HttpResponse {
 
 impl ApiError {
     fn response(self) -> HttpResponse {
-        let kind = if self.0.is_server_error() {
+        let kind = if self.0 == StatusCode::UNAUTHORIZED {
+            "authentication_error"
+        } else if self.0.is_server_error() {
             "server_error"
         } else {
             "invalid_request_error"
@@ -256,6 +261,15 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
         (&Method::POST, "/v1/chat/completions" | "/chat/completions") => {
             let (headers, body) = read_body(&api, request).await?;
             chat::handle(api.clone(), headers, body).await
+        }
+        // an Anthropic client given ".../v1" as its base posts /v1/v1/messages
+        (&Method::POST, "/v1/messages" | "/v1/v1/messages") => {
+            let reply = async { chat::messages_api::handle(api.clone(), read_body(&api, request).await?.1).await };
+            Ok(reply.await.unwrap_or_else(chat::messages_api::error_response))
+        }
+        (&Method::POST, "/v1/messages/count_tokens" | "/v1/v1/messages/count_tokens") => {
+            let reply = async { chat::messages_api::count_tokens(api.clone(), read_body(&api, request).await?.1).await };
+            Ok(reply.await.unwrap_or_else(chat::messages_api::error_response))
         }
         _ => Err(api_error(StatusCode::NOT_FOUND, "not found")),
     }
@@ -540,7 +554,8 @@ fn sse_response(
 ) -> HttpResponse {
     let stream = stream.map(|data| {
         let bytes = match data {
-            Some(comment) if comment.starts_with(": ") => Bytes::from(format!("{comment}\n\n")),
+            // a comment, or a named event with its own data line (no JSON text starts with either)
+            Some(whole) if whole.starts_with(": ") || whole.starts_with("event: ") => Bytes::from(format!("{whole}\n\n")),
             Some(data) => Bytes::from(format!("data: {data}\n\n")),
             None => Bytes::from_static(b": keep-alive\n\n"),
         };

@@ -1037,6 +1037,8 @@ pub struct Parser {
     declared_only: bool,
     recover: bool,
     pub unread: usize,
+    /// the names (first few) of those that named a tool the request did not declare
+    pub unread_names: Vec<String>,
     pub notes: Vec<String>,
     pending: Vec<(String, Option<Call>)>,
     after_think: bool,
@@ -1127,6 +1129,7 @@ impl Parser {
             declared_only,
             recover,
             unread: 0,
+            unread_names: Vec::new(),
             notes: Vec::new(),
             pending: Vec::new(),
             after_think: false,
@@ -2327,6 +2330,9 @@ impl Parser {
             if let Some(g) = gt {
                 if nl.map_or(true, |n| g < n) && !self.callable(strip(&after[FUNC_START.len()..g])) {
                     self.unread += 1;
+                    if self.unread_names.len() < 5 {
+                        self.unread_names.push(strip(&after[FUNC_START.len()..g]).chars().take(80).collect());
+                    }
                     let raw = self.buf[..i + CALL_START.len()].to_string();
                     out.push(self.emit_content(&raw));
                     self.buf = self.buf[i + CALL_START.len()..].to_string();

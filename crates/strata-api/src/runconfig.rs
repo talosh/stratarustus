@@ -121,6 +121,28 @@ pub struct Start {
 /// Settings of the Python server that would change what this one does and that it does not have: refused, not ignored.
 const REFUSED: [&str; 9] = ["replicas", "split_serve", "user_args", "api_keys", "lazy_load", "idle_unload_s", "reasoning_budget_tokens", "max_tokens", "min_tokens"];
 
+/// The thinking level of a request that names none (`qwen4_kind.effort_default`): `reasoning_effort`, else `effort`, else `thinking` (on = high). A `thinking`
+/// that a person switched off wins over a left-over `effort`.
+fn level(cfg: &Map<String, Value>) -> Option<String> {
+    let word = |key: &str| match cfg.get(key) {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_lowercase()),
+        Some(Value::Bool(b)) => Some(if *b { "on" } else { "off" }.into()),
+        _ => None,
+    };
+    if let Some(own) = word("reasoning_effort") {
+        return Some(own);
+    }
+    let off = |w: &Option<String>| w.as_deref().is_some_and(|w| matches!(w, "off" | "none" | "false"));
+    let (effort, switch) = (word("effort"), word("thinking"));
+    let written_on = cfg.get("ui_thinking_written").is_some_and(|w| w != "off" && *w != Value::Bool(false));
+    let level = if off(&switch) && !off(&effort) && written_on { switch } else { effort.or(switch) };
+    level.map(|l| match l.as_str() {
+        "on" | "true" => "high".into(),
+        "off" | "false" => "none".into(),
+        _ => l,
+    })
+}
+
 /// `text`: the config; `path`: its file (the picture reader's section is read from it again); `launch_dir`: where the launcher started us.
 pub fn start(text: &str, path: &Path, launch_dir: &Path, host: Option<&str>, port: Option<&str>) -> Result<Start, String> {
     let cfg: Map<String, Value> = serde_json::from_str(text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -183,6 +205,9 @@ pub fn start(text: &str, path: &Path, launch_dir: &Path, host: Option<&str>, por
             Sampling::parse(block)?;
             env.push((name.into(), block.to_string().into()));
         }
+    }
+    if let Some(level) = level(&cfg) {
+        env.push(("STRATA_API_EFFORT".into(), level.into()));
     }
     if cfg.get("answer_room") == Some(&Value::Bool(false)) {
         env.push(("STRATA_API_ANSWER_ROOM".into(), "0".into()));

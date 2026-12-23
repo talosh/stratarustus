@@ -1,3 +1,4 @@
+use crate::{markup, structured};
 use crate::prompt::{self, Message};
 use crate::seamless::{History, Seamless};
 use crate::tokenizer::Tokenizer;
@@ -14,6 +15,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
+
+#[path = "messages_api.rs"]
+pub mod messages_api;
 
 const THINK_END: &str = "</think>";
 /// What the model is made to write when its thinking reaches the budget (serve/server_parts/base.py `REASONING_WRAP_UP`).
@@ -66,6 +70,15 @@ pub struct Request {
     /// until `generate_for` has checked the limits, so that a request with two faults gets the message Python gives
     #[serde(skip)]
     late: Option<String>,
+    /// `response_format`: the answer is checked before it is delivered
+    #[serde(skip)]
+    check: Option<structured::Check>,
+    /// the tools the conversation called and the request does not list: a call of one is a call (`with_history_tools`)
+    #[serde(skip)]
+    history: Vec<String>,
+    /// tools that can be called without being in the prompt's list (Anthropic: deferred ones, and those added in the conversation)
+    #[serde(skip)]
+    callable: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -92,7 +105,7 @@ fn tool_function(tool: &Value) -> &Value {
 /// `tool_choice` -> the text that opens the call the reply must make, or None (the model decides). The same rules as the Python server's
 /// `frontend.forced_call` (qwen4 pack), which never refuses a request for its choice: a shape it does not know, a name that is not one
 /// of the tools, or "required" with no tools act as "auto". `none` is handled by the caller (no tools offered).
-fn choose_tool(choice: Option<&Value>, tools: &[Value]) -> Option<String> {
+fn choose_tool(choice: Option<&Value>, tools: &[Value], callable: &[String]) -> Option<String> {
     // a set, as in Python: two tools of one name are one name
     let names: Vec<&str> = tools.iter().filter_map(|tool| tool_function(tool)["name"].as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     let (kind, name): (&str, Option<&str>) = match choice {
@@ -123,9 +136,14 @@ fn choose_tool(choice: Option<&Value>, tools: &[Value]) -> Option<String> {
     let (kind, name) = if kind == "required" && names.len() == 1 { ("named", Some(names[0])) } else { (kind, name) };
     match kind {
         "required" if !names.is_empty() => Some(format!("{CALL}\n")),
-        "named" if name.is_some_and(|name| names.contains(&name)) => Some(format!("{CALL}\n<function={}>\n", name.unwrap())),
+        "named" if name.is_some_and(|name| names.contains(&name) || callable.iter().any(|c| c == name)) => Some(format!("{CALL}\n<function={}>\n", name.unwrap())),
         _ => None,
     }
+}
+
+/// `tool_choice` "none" (a word, or an object of that type): no tools are offered.
+fn no_tools(choice: Option<&Value>) -> bool {
+    choice.is_some_and(|c| *c == "none" || c.get("type").is_some_and(|t| t == "none"))
 }
 
 /// Python `repr` of a JSON value, for the error text of a bad budget.
@@ -300,11 +318,7 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
     }
     request.messages = serde_json::from_value(Value::Array(view)).map_err(|_| bad("unsupported message (role, content or tool call)"))?;
     lap("  prepare: typed messages", &mut clock);
-    if request
-        .tool_choice
-        .as_ref()
-        .is_some_and(|choice| *choice == "none")
-    {
+    if no_tools(request.tool_choice.as_ref()) {
         request.tools.clear();
     }
     for tool in &request.tools {
@@ -312,7 +326,7 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
             return Err(bad("expected a named function tool"));
         }
     }
-    let forced = choose_tool(request.tool_choice.as_ref(), &request.tools);
+    let forced = choose_tool(request.tool_choice.as_ref(), &request.tools, &request.callable);
     let effort = prompt::template_effort(request.reasoning_effort.as_ref(), request.reasoning.as_ref(), request.chat_template_kwargs.as_ref(), &py_repr).map_err(bad)?;
     let thinking = effort != "off";
     let encode_with = tokenizer.clone();
@@ -358,13 +372,8 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
     })
 }
 
-/// Fields the Python server acts on that this one does not do yet: refused, so that nothing is silently ignored.
-const UNSUPPORTED: [&str; 19] = [
-    "response_format",
-    "strata_effort", "allowed_token_ids", "loop_passes", "ignore_eos", "n_predict", "strata_mcp", "strata_prefix",
-    "strata_min_completion_tokens", "reserve_mib", "max_output_tokens", "functions", "function_call", "thinking", "output_config",
-    "loop_cd_omega", "loop_cd_thinking", "parallel_tool_calls_required", "image_generation",
-];
+/// Fields the Python server acts on (in a chat request to this engine) that this one does not do yet: refused, so that nothing is silently ignored.
+const UNSUPPORTED: [&str; 2] = ["allowed_token_ids", "strata_min_completion_tokens"];
 
 /// The Python server's `check_request_sampling` and the rules its `sampling_keys` applies after it: a sampling field is a number (an int or a float, never
 /// a bool) or, for top_k, penalty_last_n and seed, an integer (never a bool or a float); some clients send numbers as strings, which are read; anything else
@@ -593,6 +602,60 @@ pub fn lap(label: &str, since: &mut std::time::Instant) {
     }
 }
 
+/// The thinking level of a request that names none: the run config's (`runconfig`), as a `reasoning_effort` word.
+fn default_effort() -> Option<&'static str> {
+    static LEVEL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LEVEL.get_or_init(|| std::env::var("STRATA_API_EFFORT").ok().filter(|v| !v.is_empty())).as_deref()
+}
+
+/// The settings of a request whose messages are taken out, its tools in the template's flat form.
+fn typed(mut object: Map<String, Value>) -> Result<Request, ApiError> {
+    let bias = match object.remove("logit_bias").filter(|v| !v.is_null()) {
+        Some(value) => normalize_logit_bias(&value, VOCAB_FOR_BIAS.load(std::sync::atomic::Ordering::Relaxed)).map_err(bad)?,
+        None => Default::default(),
+    };
+    typed_with(object, bias)
+}
+
+fn typed_with(mut object: Map<String, Value>, bias: std::collections::BTreeMap<u32, f64>) -> Result<Request, ApiError> {
+    let mut late = check_request_shapes(&mut object, bias);
+    if let Err(message) = check_request_sampling(&mut object) {
+        // the request is refused (when its turn comes), so the sampling fields are not read; what is left must still read for the typed request
+        for key in ["temperature", "top_p", "top_k", "min_p", "seed", "presence_penalty", "frequency_penalty", "repetition_penalty", "penalty_last_n"] {
+            object.remove(key);
+        }
+        late = late.or(Some(message));
+    }
+    // an engine without the Loop runs one pass: any other number is a 400 (`validate_loop_request`)
+    if let Some(passes) = object.get("loop_passes").filter(|p| !p.is_null() && p.as_f64() != Some(1.0) && **p != true) {
+        late = late.or(Some(format!("loop_passes: engine was started without --loop-adapter (only 1 is valid, got {})", py_repr(passes))));
+    }
+    let mut request: Request = serde_json::from_value(Value::Object(object)).map_err(|_| bad("invalid request body"))?;
+    request.late = late;
+    if let Some(field) = UNSUPPORTED.iter().find(|f| request.extra.contains_key(**f)) {
+        return Err(bad(format!("the field \"{field}\" is not supported by this server yet")));
+    }
+    Ok(request)
+}
+
+/// The request's stop strings, taken out of it.
+fn stops_of(request: &mut Request) -> Vec<String> {
+    let mut stops = match request.stop.take() {
+        Some(Stops::One(stop)) => vec![stop],
+        Some(Stops::Many(stops)) => stops,
+        None => Vec::new(),
+    };
+    stops.retain(|stop| !stop.is_empty());
+    stops
+}
+
+/// `n` random hexadecimal digits (up to 32), for an id.
+fn hex_id(n: usize) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let half = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+    format!("{:016x}{:016x}", half(), half() ^ NEXT_ID.fetch_add(1, Ordering::Relaxed) as u64)[..n].into()
+}
+
 pub fn parse(body: &[u8]) -> Result<Parsed, ApiError> {
     let mut clock = std::time::Instant::now();
     let mut raw: Value = crate::jsonsplit::parse(body).map_err(|_| bad("invalid request body"))?;
@@ -608,28 +671,33 @@ pub fn parse(body: &[u8]) -> Result<Parsed, ApiError> {
     let Some(object) = raw.as_object_mut() else { return Err(bad("invalid request body")) };
     // the parsed messages are used up: their strings move into the normalised ones (66 MB at the scale of a long chat)
     let given = object.remove("messages");
-    let messages = crate::normalize::normalize_owned(given, object.get("tools")).map_err(bad)?;
+    let history = match crate::normalize::tools_of(&json!({"tools": object.get("tools")})) {
+        Ok(tools) if !tools.is_empty() => {
+            let names = tools.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
+            crate::normalize::undeclared_calls(given.iter().filter_map(Value::as_array).flatten().filter_map(Value::as_object), &[], &names)
+        }
+        _ => Vec::new(),
+    };
+    let mut messages = crate::normalize::normalize_owned(given, object.get("tools")).map_err(bad)?;
     lap("normalise", &mut clock);
     if messages.is_empty() {
         return Err(bad("messages must be a non-empty list: send at least one message"));
     }
     let tools = crate::normalize::tools_of(&Value::Object(object.clone())).map_err(bad)?;
+    let format = object.remove("response_format");
+    let check = structured::prepare(format.as_ref(), &mut messages, !tools.is_empty() && !no_tools(object.get("tool_choice"))).map_err(bad)?;
     object.insert("tools".into(), Value::Array(tools));
     let base = object.remove("strata_base").filter(|b| !b.is_null());
     let opted_in = object.remove("strata_seamless").is_some_and(|v| v == true);
-    let mut late = check_request_shapes(object, bias);
-    if let Err(message) = check_request_sampling(object) {
-        // the request is refused (when its turn comes), so the sampling fields are not read; what is left must still read for the typed request
-        for key in ["temperature", "top_p", "top_k", "min_p", "seed", "presence_penalty", "frequency_penalty", "repetition_penalty", "penalty_last_n"] {
-            object.remove(key);
+    if !["reasoning_effort", "reasoning"].iter().any(|k| truthy(object.get(*k))) && !object.get("chat_template_kwargs").and_then(Value::as_object).is_some_and(|k| k.contains_key("enable_thinking") || k.contains_key("reasoning_effort")) {
+        if let Some(level) = default_effort() {
+            object.insert("reasoning_effort".into(), level.into());
         }
-        late = late.or(Some(message));
     }
-    let mut request: Request = serde_json::from_value(raw).map_err(|_| bad("invalid request body"))?;
-    request.late = late;
-    if let Some(field) = UNSUPPORTED.iter().find(|f| request.extra.contains_key(**f)) {
-        return Err(bad(format!("the field \"{field}\" is not supported by this server yet")));
-    }
+    let Value::Object(object) = raw else { unreachable!("checked above") };
+    let mut request = typed_with(object, bias)?;
+    request.check = check;
+    request.history = history;
     lap("tools and request fields", &mut clock);
     Ok(Parsed { request, messages: Arc::new(messages), base, opted_in })
 }
@@ -778,17 +846,12 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         "Qwen4 tokenizer is not loaded",
     ))?;
     // The model name in the request is not checked: the Python server serves whatever name a client sends.
-    let mut stops = match request.stop.take() {
-        Some(Stops::One(stop)) => vec![stop],
-        Some(Stops::Many(stops)) => stops,
-        None => Vec::new(),
-    };
-    stops.retain(|stop| !stop.is_empty());
+    let stops = stops_of(&mut request);
     let mut clock = std::time::Instant::now();
     let prep = prepare(&tokenizer, &mut request, &view, Some(&api)).await?;
     lap("prepare (render, encode, pictures)", &mut clock);
     let Some(sc) = seam else {
-        return Ok(finish(&api, request, tokenizer, stops, prep, &view, None, None, None).await?.expect("a response"));
+        return Ok(finish(&api, request, tokenizer, stops, prep, None, None, None).await?.expect("a response"));
     };
     // `Seamless.prepared`: plan a compaction from this prompt; a prompt that is nearly or entirely too long waits for the compaction of
     // its conversation and is prepared again from the result
@@ -800,7 +863,7 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
     lap("seamless observe", &mut clock);
     if n < sc.seam.hold() && n < api.context() {
         let header = Some((sc.replaced, sc.base_key.clone(), sc.seam.clone()));
-        return Ok(finish(&api, request, tokenizer, stops, prep, &view, header, follow(&sc), None).await?.expect("a response"));
+        return Ok(finish(&api, request, tokenizer, stops, prep, header, follow(&sc), None).await?.expect("a response"));
     }
     if request.stream && sc.seam.wait_begin(&sc.history).is_some() {
         // the stream is opened now, so that the client sees the wait; what comes after is written into it (errors as SSE error events)
@@ -809,8 +872,8 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         tokio::spawn(async move {
             let tail = async {
                 // the headers are out already ("on; job=waiting"), so the compaction's own header cannot be sent
-                let (view, prep, _) = settle(&api, &mut request, &tokenizer, &sc, view, prep, Some(&out)).await?;
-                finish(&api, request, tokenizer, stops, prep, &view, None, follow(&sc), Some(out.clone())).await
+                let (_, prep, _) = settle(&api, &mut request, &tokenizer, &sc, view, prep, Some(&out)).await?;
+                finish(&api, request, tokenizer, stops, prep, None, follow(&sc), Some(out.clone())).await
             };
             if let Err(error) = tail.await {
                 let _ = out.send(Some(json!({"error": {"type": "server_error", "message": error.1}}).to_string())).await;
@@ -819,8 +882,8 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         });
         return Ok(with_header(sse_response(ReceiverStream::new(rx)), &Some("on; job=waiting".to_string())));
     }
-    let (view, prep, header) = settle(&api, &mut request, &tokenizer, &sc, view, prep, None).await?;
-    Ok(finish(&api, request, tokenizer, stops, prep, &view, header.map(|(r, b)| (r, b, sc.seam.clone())), follow(&sc), None).await?.expect("a response"))
+    let (_, prep, header) = settle(&api, &mut request, &tokenizer, &sc, view, prep, None).await?;
+    Ok(finish(&api, request, tokenizer, stops, prep, header.map(|(r, b)| (r, b, sc.seam.clone())), follow(&sc), None).await?.expect("a response"))
 }
 
 /// The wait for the conversation's job and the newer view and prompt it gives (`Seamless.prepared`'s second half). Returns the view and
@@ -909,25 +972,12 @@ async fn finish(
     tokenizer: Arc<Tokenizer>,
     stops: Vec<String>,
     prep: Prepared,
-    view: &[Value],
     seam: Option<(usize, String, Arc<Seamless>)>,
     follow: Option<Follow>,
     out: Option<mpsc::Sender<Option<String>>>,
 ) -> Result<Option<HttpResponse>, ApiError> {
-    let Prepared { ids: prompt_ids, effort, forced, tools, pictures } = prep;
-    let thinking = effort != "off";
-    let seam_header = seam.as_ref().map(|(replaced, base, s)| s.header_for(*replaced, base, prompt_ids.len()));
-    let mut generation = generate_for(&mut request, prompt_ids, thinking, api.context())?;
-    generation.embeddings = pictures;
-    // the thinking budget (a 400 for a bad one, before the request is queued), and the forced call's opening: with thinking on it is written
-    // after the thinking, a pass later (without thinking the prompt ends with it)
-    let max_new = generation.max_tokens;
-    let budget = if thinking { thinking_budget(explicit_budget(&request.extra)?, max_new, answer_room()) } else { None };
-    let (turn_tx, turn_rx) = oneshot::channel();
-    // `/metrics`: this request is the running one from the moment it has the engine's turn (see `submit_pass`)
-    let live = api.metrics.prepare();
-    generation.metrics_id = Some(live.id());
-    let (events, stop) = submit_pass(api, &generation, true, Turn::Share(turn_tx))?;
+    let seam_header = seam.as_ref().map(|(replaced, base, s)| s.header_for(*replaced, base, prep.ids.len()));
+    let mut reader = begin(api, &mut request, tokenizer, stops, prep, follow, false)?;
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -940,54 +990,15 @@ async fn finish(
         created: created.as_secs(),
         model: api.model.clone(),
     };
-    let ahead = follow.map(|f| Ahead { api: api.clone(), tokenizer: tokenizer.clone(), follow: f, tools: tools.clone(), effort, reply: Reply::default() });
-    let mut reader = Reader {
-        ahead,
-        tokenizer,
-        events,
-        stop: Some(stop),
-        output: Output::new(thinking, stops, tools, &crate::normalize::history_call_names(view)),
-        utf8: Vec::new(),
-        probabilities: VecDeque::new(),
-        seen: 0,
-        thinking: 0,
-        carry: Vec::new(),
-        ended: false,
-        passes: Passes {
-            api: api.clone(),
-            live,
-            generation,
-            max_new,
-            count: 0,
-            seg: Vec::new(),
-            budget,
-            thought: 0,
-            force: forced.clone().filter(|_| thinking),
-            tail: String::new(),
-            run: None,
-            end: None,
-            turn: Some(turn_rx),
-            slot: None,
-            first: None,
-            done: 0,
-            progress: request.stream && truthy(request.extra.get("return_progress")),
-            spent: Spent::default(),
-        },
-    };
-    if let Some(opening) = forced.filter(|_| !thinking) {
-        // without thinking the prompt ends where the forced call opens: the parser reads it as if the model had written it
-        let deltas = reader.output.push(&opening);
-        reader.carry = deltas.into_iter().map(|d| (d, None)).collect();
-    }
     if request.stream {
         let include_usage = request.stream_options.is_some_and(|s| s.include_usage);
         if let Some(out) = out {
             // the stream is open already (the wait): this is its body
-            stream(reader, response, include_usage, out).await;
+            stream_reply(reader, response, include_usage, request.check, out).await;
             return Ok(None);
         }
         let (out, rx) = mpsc::channel(8);
-        tokio::spawn(stream(reader, response, include_usage, out));
+        tokio::spawn(stream_reply(reader, response, include_usage, request.check, out));
         Ok(Some(with_header(sse_response(ReceiverStream::new(rx)), &seam_header)))
     } else {
         // The Python server builds this reply from the same chunks the stream sends (`openai_collect`): the calls are merged by index, a
@@ -1021,12 +1032,24 @@ async fn finish(
                     Delta::Progress(_) => {}
                 }
             }
-            if let Some((finish, usage, timed)) = done {
+            if let Some((finish, usage, timed, extras)) = done {
+                let called = !calls.is_empty();
                 if finish != "tool_calls" {
                     calls.retain(|c| serde_json::from_str::<Value>(&c.2).is_ok());
                 }
                 if !reasoning.trim().is_empty() && reasoning.trim() == answer.trim() {
                     reasoning.clear();
+                }
+                let mut logprobs = Some(Value::Object(logprobs)).filter(|_| request.logprobs);
+                if let Some(check) = request.check.filter(|_| !called) {
+                    let entries = logprobs.take().and_then(|l| l.as_object().cloned()).unwrap_or_default();
+                    match checked_answer(&answer, entries, check, finish) {
+                        Ok((content, kept)) => (answer, logprobs) = (content, kept),
+                        Err(why) => {
+                            let error = json!({"error": {"type": "structured_output_failed", "code": "structured_output_failed", "message": why}});
+                            return Ok(Some(with_header(json_response(StatusCode::BAD_GATEWAY, error), &seam_header)));
+                        }
+                    }
                 }
                 let mut message = json!({"role": "assistant", "content": if answer.is_empty() && !calls.is_empty() { Value::Null } else { json!(answer) }});
                 if !reasoning.is_empty() {
@@ -1040,8 +1063,8 @@ async fn finish(
                     message["tool_calls"] = json!(tool_calls);
                 }
                 let mut choice = json!({"index": 0, "message": message, "finish_reason": finish});
-                if request.logprobs {
-                    choice["logprobs"] = Value::Object(logprobs);
+                if let Some(logprobs) = logprobs {
+                    choice["logprobs"] = logprobs;
                 }
                 let mut body = json!({
                     "id": response.id, "created": response.created, "model": response.model.as_ref(),
@@ -1050,10 +1073,78 @@ async fn finish(
                 if let Some(timed) = timed {
                     body["timings"] = timed;
                 }
+                body.as_object_mut().expect("a reply").extend(extras);
                 return Ok(Some(with_header(json_response(StatusCode::OK, body), &seam_header)));
             }
         }
     }
+}
+
+/// The request goes to the engine: the reader of its reply. `deferred`: a call for a name the request does not declare is a call too.
+#[allow(clippy::too_many_arguments)]
+fn begin(
+    api: &Api,
+    request: &mut Request,
+    tokenizer: Arc<Tokenizer>,
+    stops: Vec<String>,
+    prep: Prepared,
+    follow: Option<Follow>,
+    deferred: bool,
+) -> Result<Reader, ApiError> {
+    let Prepared { ids: prompt_ids, effort, forced, tools, pictures } = prep;
+    let thinking = effort != "off";
+    let mut generation = generate_for(request, prompt_ids, thinking, api.context())?;
+    generation.embeddings = pictures;
+    // the thinking budget (a 400 for a bad one, before the request is queued), and the forced call's opening: with thinking on it is written
+    // after the thinking, a pass later (without thinking the prompt ends with it)
+    let max_new = generation.max_tokens;
+    let budget = if thinking { thinking_budget(explicit_budget(&request.extra)?, max_new, answer_room()) } else { None };
+    let (turn_tx, turn_rx) = oneshot::channel();
+    // `/metrics`: this request is the running one from the moment it has the engine's turn (see `submit_pass`)
+    let live = api.metrics.prepare();
+    generation.metrics_id = Some(live.id());
+    let (events, stop) = submit_pass(api, &generation, true, Turn::Share(turn_tx))?;
+    let ahead = follow.map(|f| Ahead { api: api.clone(), tokenizer: tokenizer.clone(), follow: f, tools: tools.clone(), effort, reply: Reply::default() });
+    let mut reader = Reader {
+        ahead,
+        tokenizer,
+        events,
+        stop: Some(stop),
+        output: Output::new(thinking, stops, tools, &request.history, deferred),
+        utf8: Vec::new(),
+        probabilities: VecDeque::new(),
+        seen: 0,
+        thinking: 0,
+        carry: Vec::new(),
+        ended: false,
+        passes: Passes {
+            api: api.clone(),
+            live,
+            generation,
+            max_new,
+            count: 0,
+            seg: Vec::new(),
+            budget,
+            thought: 0,
+            force: forced.clone().filter(|_| thinking),
+            tail: String::new(),
+            run: None,
+            end: None,
+            turn: Some(turn_rx),
+            slot: None,
+            first: None,
+            done: 0,
+            progress: request.stream && truthy(request.extra.get("return_progress")),
+            spent: Spent::default(),
+        },
+    };
+    if let Some(opening) = forced.filter(|_| !thinking) {
+        // without thinking the prompt ends where the forced call opens: the parser reads it as if the model had written it
+        let deltas = reader.output.push(&opening);
+        reader.output.opened = reader.output.started.len();
+        reader.carry = deltas.into_iter().map(|d| (d, None)).collect();
+    }
+    Ok(reader)
 }
 
 struct Completion {
@@ -1084,6 +1175,120 @@ impl Completion {
     fn delta(&self, delta: Value, finish: Option<&str>) -> String {
         self.chunk(json!([{"index": 0, "delta": delta, "finish_reason": finish}]), None)
     }
+}
+
+/// The stream of a reply: as it is written or, with a JSON format, once it is checked (`structured_chunks`). A turn that calls a tool is not the final
+/// answer: from its first call on, what was held goes out as it is and the rest is not checked.
+async fn stream_reply(reader: Reader, response: Completion, include_usage: bool, check: Option<structured::Check>, out: mpsc::Sender<Option<String>>) {
+    let Some(check) = check else { return stream(reader, response, include_usage, out).await };
+    let (inner, mut chunks) = mpsc::channel(8);
+    let writer = tokio::spawn(stream(reader, response, false, inner));
+    let mut held: Option<Vec<Value>> = Some(Vec::new());
+    let mut last = std::time::Instant::now();
+    // the usage rides in its own last chunk when the client asked for that
+    let spell = |mut chunk: Value| -> Vec<Option<String>> {
+        match chunk.get("usage").filter(|_| include_usage).cloned() {
+            Some(usage) => {
+                chunk.as_object_mut().expect("a chunk").remove("usage");
+                let tail = json!({"id": chunk["id"], "object": chunk["object"], "created": chunk["created"], "model": chunk["model"], "choices": [], "usage": usage});
+                vec![Some(chunk.to_string()), Some(tail.to_string())]
+            }
+            None => vec![Some(chunk.to_string())],
+        }
+    };
+    while let Some(item) = chunks.recv().await {
+        let mut now: Vec<Option<String>> = Vec::new();
+        match item {
+            None => now.push(None),
+            Some(done) if done == "[DONE]" => {
+                if let Some(chunks) = held.take() {
+                    match checked_chunks(chunks, check) {
+                        Ok(chunks) => now.extend(chunks.into_iter().flat_map(spell)),
+                        Err(why) => now.push(Some(json!({"error": {"type": "structured_output_failed", "code": "structured_output_failed", "message": why}}).to_string())),
+                    }
+                }
+                now.push(Some(done));
+            }
+            Some(text) => {
+                let chunk: Value = serde_json::from_str(&text).expect("our own chunk");
+                let failed = chunk.get("error").is_some();
+                if failed || chunk.pointer("/choices/0/delta/tool_calls").is_some() {
+                    let before = held.take().unwrap_or_default();
+                    now.extend(before.into_iter().filter(|_| !failed).flat_map(spell));
+                }
+                match held.as_mut().filter(|_| chunk.get("prompt_progress").is_none()) {
+                    Some(held) => held.push(chunk),
+                    None => now.extend(spell(chunk)),
+                }
+            }
+        }
+        if now.is_empty() && last.elapsed().as_secs() >= 1 {
+            now.push(None); // the answer is being written and held: the client hears that the server is alive
+        }
+        for piece in now {
+            last = std::time::Instant::now();
+            if out.send(piece).await.is_err() {
+                writer.abort();
+                return;
+            }
+        }
+    }
+}
+
+/// The chunks of a whole answer in a JSON format: the role, the checked answer in one piece, the end.
+fn checked_chunks(chunks: Vec<Value>, check: structured::Check) -> Result<Vec<Value>, String> {
+    let (mut answer, mut reasoning, mut logprobs) = (String::new(), String::new(), Map::new());
+    for chunk in &chunks {
+        let choice = &chunk["choices"][0];
+        answer.push_str(choice["delta"]["content"].as_str().unwrap_or(""));
+        reasoning.push_str(choice["delta"]["reasoning_content"].as_str().unwrap_or(""));
+        for (key, entries) in choice["logprobs"].as_object().into_iter().flatten() {
+            logprobs.entry(key.clone()).or_insert_with(|| json!([])).as_array_mut().expect("a list").extend(entries.as_array().into_iter().flatten().cloned());
+        }
+    }
+    let (Some(first), Some(end)) = (chunks.first().cloned(), chunks.last().cloned()) else { return Err("the reply is empty".into()) };
+    let (content, logprobs) = checked_answer(&answer, logprobs, check, end["choices"][0]["finish_reason"].as_str().unwrap_or(""))?;
+    let mut delta = json!({"content": content});
+    if !reasoning.is_empty() && reasoning.trim() != answer.trim() {
+        delta["reasoning_content"] = json!(reasoning);
+    }
+    let mut piece = first.clone();
+    piece["choices"] = json!([{"index": 0, "delta": delta, "finish_reason": null}]);
+    if let Some(logprobs) = logprobs {
+        piece["choices"][0]["logprobs"] = logprobs;
+    }
+    Ok(vec![first, piece, end])
+}
+
+/// The checked answer, with the logprobs of the tokens that spell it (`_structured_logprobs`): the canonical form when a run of tokens spells that, else
+/// the model's own form of the same JSON, else none.
+fn checked_answer(raw: &str, mut logprobs: Map<String, Value>, check: structured::Check, finish: &str) -> Result<(String, Option<Value>), String> {
+    let content = structured::validated(raw, check, finish)?;
+    let Some(Value::Array(entries)) = logprobs.remove("content") else { return Ok((content, None)) };
+    let span = |text: &str| {
+        let (mut spelled, mut starts) = (String::new(), Vec::new());
+        for entry in &entries {
+            starts.push(spelled.len());
+            spelled.push_str(entry["token"].as_str().unwrap_or(""));
+        }
+        starts.push(spelled.len());
+        spelled.match_indices(text).find_map(|(i, _)| Some(entries[starts.binary_search(&i).ok()?..starts.binary_search(&(i + text.len())).ok()?].to_vec()))
+    };
+    let own = structured::extract(raw);
+    let found = span(&content).map(|e| (content.clone(), e)).or_else(|| {
+        let same = serde_json::from_str::<Value>(own).ok()? == serde_json::from_str::<Value>(&content).ok()?;
+        span(own).filter(|_| same).map(|e| (own.to_string(), e))
+    });
+    Ok(match found {
+        Some((text, entries)) => {
+            let mut kept = json!({"content": entries});
+            if let Some(thought) = logprobs.remove("reasoning_content") {
+                kept["reasoning_content"] = thought;
+            }
+            (text, Some(kept))
+        }
+        None => (content, None),
+    })
 }
 
 async fn stream(
@@ -1175,7 +1380,7 @@ async fn stream(
                 return;
             }
         }
-        if let Some((finish, usage, timed)) = done {
+        if let Some((finish, usage, timed, extras)) = done {
             // the finish chunk carries llama.cpp's `timings`; the usage rides on it too unless the client asked for its own chunk (stream_options)
             let mut last = response.chunk_value(json!([{"index": 0, "delta": {}, "finish_reason": finish}]), None);
             if !include_usage {
@@ -1184,6 +1389,7 @@ async fn stream(
             if let Some(timed) = timed {
                 last["timings"] = timed;
             }
+            last.as_object_mut().expect("a chunk").extend(extras);
             if out.send(Some(last.to_string())).await.is_ok() {
                 if include_usage
                     && out
@@ -1418,7 +1624,8 @@ fn timings(prompt_tokens: usize, cache_n: usize, predicted_n: usize, spent: &Spe
     })
 }
 
-type Terminal = (&'static str, Value, Option<Value>);
+/// The end of a reply: its finish reason, usage, llama.cpp's timings, and what the server says about tool calls that were none.
+type Terminal = (&'static str, Value, Option<Value>, Map<String, Value>);
 type AnnotatedDelta = (Delta, Option<Vec<Value>>);
 
 impl Reader {
@@ -1584,6 +1791,7 @@ impl Reader {
                     deltas.extend(self.output.push(&rest));
                 }
                 deltas.extend(self.output.finish(reason));
+                let extras = self.output.extras();
                 // a stop string ends the reply where it was found: the tokens read so far are the reply's (the engine may have made more before the STOP arrived).
                 // A reply of several passes, or one the reader ended itself, counts the tokens it read and wrote (Python `n`).
                 let completion_tokens = if self.passes.done > 1 || self.passes.end.is_some() {
@@ -1629,6 +1837,7 @@ impl Reader {
                             "completion_tokens_details": {"reasoning_tokens": self.thinking}
                         }),
                         Some(timed),
+                        extras,
                     )),
                 ))
             }
@@ -1636,6 +1845,11 @@ impl Reader {
             Event::Refused { message } => Err(api_error(StatusCode::BAD_REQUEST, message)),
         }
     }
+    /// The stop string that ended the reply.
+    fn stop_string(&self) -> Option<String> {
+        self.output.matcher.as_ref().and_then(|m| m.hit.clone())
+    }
+
     fn send_stop(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
@@ -1671,10 +1885,15 @@ impl Reader {
         if self.output.stopped {
             return Ok(false);
         }
-        // the next pass reads everything so far as its prompt; the engine's own cache has most of it
+        self.next_pass(&extra)?;
+        Ok(true)
+    }
+
+    /// The next pass reads everything so far, and `extra`, as its prompt; the engine's own cache has most of it.
+    fn next_pass(&mut self, extra: &[u32]) -> Result<(), ApiError> {
         let passes = &mut self.passes;
         passes.generation.prompt_ids.append(&mut passes.seg);
-        passes.generation.prompt_ids.extend_from_slice(&extra);
+        passes.generation.prompt_ids.extend_from_slice(extra);
         passes.generation.max_tokens = passes.max_new - passes.count;
         passes.end = None;
         passes.run = None;
@@ -1686,7 +1905,7 @@ impl Reader {
         self.events = events;
         self.stop = Some(stop);
         self.ended = false;
-        Ok(true)
+        Ok(())
     }
 
     fn annotate(&mut self, deltas: Vec<Delta>) -> Vec<AnnotatedDelta> {
@@ -1793,19 +2012,20 @@ enum Delta {
 struct StopMatcher {
     stops: Vec<String>,
     held: String,
-    hit: bool,
+    /// the stop string that ended the answer
+    hit: Option<String>,
 }
 
 impl StopMatcher {
     fn push(&mut self, text: &str) -> String {
-        if self.hit {
+        if self.hit.is_some() {
             return String::new();
         }
         let buf = format!("{}{}", self.held, text);
         let first = self.stops.iter().filter_map(|s| buf.find(s.as_str()).map(|i| (i, s))).min_by_key(|(i, _)| *i);
-        if let Some((i, _)) = first {
+        if let Some((i, stop)) = first {
             self.held.clear();
-            self.hit = true;
+            self.hit = Some(stop.clone());
             return buf[..i].to_string();
         }
         let mut keep = 0;
@@ -1836,17 +2056,27 @@ struct Output {
     started: Vec<String>,
     finished: HashSet<String>,
     calls: usize,
+    /// the names a call can have: the request's tools, and those its history called
+    declared: Vec<String>,
+    /// how many of `started` this server announced itself (a forced call's opening)
+    opened: usize,
+    /// the answer's text as it was sent (`strata_unread_tool_markup` is about its end)
+    sent: String,
 }
 
 impl Output {
-    fn new(thinking: bool, stops: Vec<String>, tools: Arc<Vec<Value>>, history: &[String]) -> Self {
+    fn new(thinking: bool, stops: Vec<String>, tools: Arc<Vec<Value>>, history: &[String], deferred: bool) -> Self {
         // the parser takes flat tool dicts (name, parameters), as the Python server hands them over: the declared tools and
         // the ones the conversation called before (a client's tool set changes between turns)
         let flat: Vec<Value> = tools.iter().map(|t| tool_function(t).clone()).collect();
         let flat = crate::normalize::with_history_tools(flat, history);
+        let declared: Vec<String> = flat.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         Self {
-            parser: Parser::new(thinking, &flat, true, true, false).streaming(),
-            matcher: (!stops.is_empty()).then(|| StopMatcher { stops, held: String::new(), hit: false }),
+            parser: Parser::new(thinking, &flat, true, true, deferred).streaming(),
+            declared,
+            opened: 0,
+            sent: String::new(),
+            matcher: (!stops.is_empty()).then(|| StopMatcher { stops, held: String::new(), hit: None }),
             stopped: false,
             started: Vec::new(),
             finished: HashSet::new(),
@@ -1874,18 +2104,20 @@ impl Output {
                     let text = match self.matcher.as_mut() {
                         Some(m) => {
                             let out = m.push(&text);
-                            self.stopped = m.hit;
+                            self.stopped = m.hit.is_some();
                             out
                         }
                         None => text,
                     };
                     if !text.is_empty() {
+                        self.sent.push_str(&text);
                         deltas.push(Delta::Text(Channel::Content, text));
                     }
                 }
                 other => {
                     // a stop string does not run across a tool call or thinking
                     if let Some(held) = self.matcher.as_mut().map(StopMatcher::flush).filter(|h| !h.is_empty()) {
+                        self.sent.push_str(&held);
                         deltas.push(Delta::Text(Channel::Content, held));
                     }
                     match other {
@@ -1932,10 +2164,28 @@ impl Output {
         }
         if !self.stopped {
             if let Some(held) = self.matcher.as_mut().map(StopMatcher::flush).filter(|h| !h.is_empty()) {
+                self.sent.push_str(&held);
                 deltas.push(Delta::Text(Channel::Content, held));
             }
         }
         deltas
+    }
+
+    /// What the reply says about tool calls that were none (`strata_rejected_tool_calls`, `strata_unread_tool_markup`).
+    fn extras(&self) -> Map<String, Value> {
+        let mut out = Map::new();
+        let rejected = markup::rejected(&self.parser.unread_names, &self.declared);
+        if !self.declared.is_empty() {
+            // a call that was announced and cut off is in no text: the client still hears of it
+            let cut = || self.started.iter().skip(self.opened).any(|id| !self.finished.contains(id)).then(|| json!({"reason": "cut_off", "chars": 0}));
+            if let Some(unread) = markup::unread_tail(&self.sent, &rejected).or_else(cut) {
+                out.insert("strata_unread_tool_markup".into(), unread);
+            }
+        }
+        if !rejected.is_empty() {
+            out.insert("strata_rejected_tool_calls".into(), Value::Array(rejected));
+        }
+        out
     }
 
     /// Python: `tool_calls` only when the turn ended on its own and every call that was announced was finished.
