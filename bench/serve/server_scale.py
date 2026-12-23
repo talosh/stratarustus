@@ -21,6 +21,7 @@ ap.add_argument("--msg-bytes", type=int, default=2700)
 ap.add_argument("--tail", type=int, default=40, help="messages after the record's cut (the view is the memory plus these)")
 ap.add_argument("--reps", type=int, default=3)
 ap.add_argument("--base", action="store_true")
+ap.add_argument("--records-only", action="store_true", help="write the record and stop (a server that reads its records at start-up is started after this)")
 ap.add_argument("--out", required=True)
 a = ap.parse_args()
 sys.path.insert(0, a.module)
@@ -55,6 +56,8 @@ rec = {"key": key, "k": k, "strip_to": 0, "replacement": [{"role": "system", "co
        "created": time.time(), "n": 1, "memory_tokens": 3000, "shadow_tokens": 20000}
 json.dump([rec], open(f"{a.seamless_dir}/records.json", "w"))
 getattr(sc, "_CHAINS", []).clear()
+if a.records_only:
+    sys.exit(0)
 
 
 def post(ms, base=None):
