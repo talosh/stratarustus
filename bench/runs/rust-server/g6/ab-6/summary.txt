@@ -1,0 +1,51 @@
+ size turn  metric                    python      rust
+   8k    0  first token (s)           1.9108    1.9037
+   8k    0  server share of it (s)    0.0251    0.0117
+   8k    0  decode t/s (client)       152.73   153.265
+   8k    0  decode t/s (engine)        198.8     199.5
+   8k    1  first token (s)           0.0905    0.0878
+   8k    1  server share of it (s)    0.0058    0.0026
+   8k    1  decode t/s (client)      266.665    270.21
+   8k    1  decode t/s (engine)        210.4    210.25
+   8k    2  first token (s)            0.091    0.0877
+   8k    2  server share of it (s)    0.0058    0.0026
+   8k    2  decode t/s (client)         97.4     96.99
+   8k    2  decode t/s (engine)       126.55     126.1
+  32k    0  first token (s)           9.2465    9.2205
+  32k    0  server share of it (s)    0.0624    0.0453
+  32k    0  decode t/s (client)        172.5    172.59
+  32k    0  decode t/s (engine)        183.4     183.5
+  32k    1  first token (s)           0.0844    0.0741
+  32k    1  server share of it (s)    0.0159    0.0057
+  32k    1  decode t/s (client)       169.73   169.795
+  32k    1  decode t/s (engine)        149.9    150.05
+  32k    2  first token (s)           0.0791    0.0689
+  32k    2  server share of it (s)    0.0157    0.0054
+  32k    2  decode t/s (client)       112.19   112.115
+  32k    2  decode t/s (engine)       180.85     181.2
+  64k    0  first token (s)          20.9753   20.9242
+  64k    0  server share of it (s)    0.1064    0.0921
+  64k    0  decode t/s (client)       199.82    200.61
+  64k    0  decode t/s (engine)        208.9     209.7
+  64k    1  first token (s)           0.1012    0.0801
+  64k    1  server share of it (s)    0.0307    0.0095
+  64k    1  decode t/s (client)       164.53    164.23
+  64k    1  decode t/s (engine)       211.95     211.5
+  64k    2  first token (s)            0.095    0.0736
+  64k    2  server share of it (s)     0.031    0.0091
+  64k    2  decode t/s (client)      153.835   153.825
+  64k    2  decode t/s (engine)       180.45     180.1
+ 100k    0  first token (s)            34.59   34.5049
+ 100k    0  server share of it (s)    0.1882    0.1458
+ 100k    0  decode t/s (client)      119.855   118.835
+ 100k    0  decode t/s (engine)       136.95    135.65
+ 100k    1  first token (s)           0.1411    0.0851
+ 100k    1  server share of it (s)    0.0696    0.0137
+ 100k    1  decode t/s (client)       172.27   171.325
+ 100k    1  decode t/s (engine)       228.45    227.55
+ 100k    2  first token (s)           0.1374    0.0794
+ 100k    2  server share of it (s)    0.0718    0.0136
+ 100k    2  decode t/s (client)      184.385   184.515
+ 100k    2  decode t/s (engine)        155.6    155.95
+
+first-turn answers identical between the arms: True
