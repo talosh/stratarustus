@@ -7,7 +7,7 @@ R=$(cd "$(dirname "$0")/../.." && pwd); cd "$R"
 P=${STRATA_PROD:-/home/agent/stratarustus-q6-rc2}; CFG=${CONFIG:-$P/serve/strata-rc2-144k.json}; URL=${URL:-http://127.0.0.1:8080}
 OUT=$R/bench/runs/unified-p5k; mkdir -p "$OUT/raw"
 API=$R/crates/strata-api/target/release/strata-api; ENG=$R/target/release/strata-wm
-export RUSTFLAGS="-C target-cpu=westmere" WM_CUDA_ARCH=${WM_CUDA_ARCH:-sm_61}
+export RUSTFLAGS="-C target-cpu=westmere" WM_CUDA_ARCH=${WM_CUDA_ARCH:-sm_61,sm_75}
 say() { echo "$*" | tee -a "$OUT/results.txt"; }
 stop() { say "FAILED: $*"; echo "NEXT: STOP"; exit 1; }
 avx() { objdump -d "$1" | grep -cE '\sv[a-z0-9]+\s+.*%[xyz]mm'; }

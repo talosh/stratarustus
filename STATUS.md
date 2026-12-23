@@ -2,6 +2,9 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
+- **Production is OFF since 2026-12-23 14:02 (owner), service disabled: the two P5000s are to be replaced by two Quadro RTX 5000 (Turing, 16 GB).** Next:
+  `docs/prompts/rtx5000-swap.md` once the cards are in. The installed engine is sm_61 only and computes garbage on them: `bench/p5k/rtx5000.sh install` first.
+
 - **2026-12-23 13:50 (owner-directed): the unified engine and the Rust server run here** (`5d8d15f`, engine 2452f93d, server c3e5ed52), after 1.5 h off for the checks
   (ledger UP5K-1..6, `bench/runs/unified-p5k`). Same tokens as b5dd04ee on 10 / 10 requests, no slower, at most 15.8 GB per card in the full-card test (16.2 GB once in a staging
   session). New: three compaction fixes from the production log (UP5K-3 parked state preferred, UP5K-4 no job from an overtaken view, UP5K-5 a memory at its limit goes on);
