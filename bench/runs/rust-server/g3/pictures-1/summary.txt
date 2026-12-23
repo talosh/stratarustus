@@ -1,0 +1,73 @@
+EQUAL  plain
+EQUAL  tool-call
+EQUAL  picture-png
+EQUAL  picture-png-stream
+EQUAL  picture-png-again
+EQUAL  picture-jpeg
+EQUAL  picture-webp
+EQUAL  picture-exif-turned
+EQUAL  picture-two
+EQUAL  picture-thinking
+EQUAL  picture-followup
+EQUAL  picture-second-then-first
+EQUAL  picture-tool-result
+DIFF   picture-tool-result-broken
+    python: {"content": "I can't read the contents of the file `chart.png` because it appears to be corrupted or not a valid image file. The system is unable to identify or process it as an image.\n\n", "reasoning": "", "calls": [], "finish": "length", "usage": {"prompt_tokens": 327, "completion_tokens": 40, "total_tokens": 367, "prompt_tokens_details": {"cached_tokens": 247}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.283}
+    rust:   {"content": "I can see that you've uploaded a file named `chart.png`, but I'm unable to read or interpret its contents. The system indicates that the image could not be processed.\n\nThis could be", "reasoning": "", "calls": [], "finish": "length", "usage": {"prompt_tokens": 329, "completion_tokens": 40, "total_tokens": 369, "prompt_tokens_details": {"cached_tokens": 247}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.398}
+DIFF   picture-broken-user
+    python: {"status": 400, "error": ["invalid_request_error", null, "the image could not be read (cannot identify image file <_io.BytesIO object at 0x79e9bfd23650>)"], "seconds": 0.002}
+    rust:   {"status": 400, "error": ["invalid_request_error", null, "the image could not be read (cannot identify image file <_io.BytesIO object at 0x7aa2a9ee9fd0>)"], "seconds": 0.097}
+EQUAL  picture-bad-base64
+DIFF   picture-not-an-image
+    python: {"status": 400, "error": ["invalid_request_error", null, "the image could not be read (cannot identify image file <_io.BytesIO object at 0x79e9bfd234c0>)"], "seconds": 0.002}
+    rust:   {"status": 400, "error": ["invalid_request_error", null, "the image could not be read (cannot identify image file <_io.BytesIO object at 0x72ec312e9fd0>)"], "seconds": 0.097}
+EQUAL  picture-no-source
+EQUAL  picture-literal-pad
+EQUAL  cancel
+EQUAL  concurrent
+{'/health': True, '/v1/models': True, '/v1/models/qwen4-35b-a3b-ud-q6_k_xl': True, 'bad-json': True, 'no-messages': True, 'unknown-route': True} routes
+    python: {"/health": {"status": 200, "keys": ["api_key", "family", "image_generation", "images", "loaded", "max_context", "model", "seamless", "seamless_base", "seamless_oversize", "seamless_wait", "service", "status"], "model_ids": null}, "/v1/models": {"status": 200, "keys": ["data", "object"], "model_ids": ["qwen4-35b-a3b-ud-q6_k_xl"]}, "/v1/models/qwen4-35b-a3b-ud-q6_k_xl": {"status": 200, "keys": ["architecture", "context_length", "created", "id", "limit", "max_context_length", "max_model_len", "meta", "object", "owned_by", "status"], "model_ids": null}, "bad-json": {"status": 400}, "no-messages": {"status": 400}, "unknown-route": {"status": 404}}
+    rust:   {"/health": {"status": 200, "keys": ["api_key", "family", "image_generation", "images", "loaded", "max_context", "model", "seamless", "seamless_base", "seamless_oversize", "seamless_wait", "service", "status"], "model_ids": null}, "/v1/models": {"status": 200, "keys": ["data", "object"], "model_ids": ["qwen4-35b-a3b-ud-q6_k_xl"]}, "/v1/models/qwen4-35b-a3b-ud-q6_k_xl": {"status": 200, "keys": ["architecture", "context_length", "created", "id", "limit", "max_context_length", "max_model_len", "meta", "object", "owned_by", "status"], "model_ids": null}, "bad-json": {"status": 400}, "no-messages": {"status": 400}, "unknown-route": {"status": 404}}
+
+python: start 34.0 s
+   plain                    0.35 s  ttft -  usage 33/48
+   tool-call                0.31 s  ttft -  usage 253/50
+   picture-png              0.24 s  ttft -  usage 198/8
+   picture-png-stream       0.06 s  ttft 0.024  usage 198/8
+   picture-png-again        0.06 s  ttft -  usage 198/8
+   picture-jpeg             0.24 s  ttft -  usage 198/8
+   picture-webp             0.25 s  ttft -  usage 198/8
+   picture-exif-turned      0.25 s  ttft -  usage 198/8
+   picture-two              0.21 s  ttft -  usage 168/4
+   picture-thinking         0.40 s  ttft -  usage 197/60
+   picture-followup         0.28 s  ttft -  usage 224/2
+   picture-second-then-first     0.38 s  ttft -  usage 384/8
+   picture-tool-result      0.40 s  ttft -  usage 454/16
+   picture-tool-result-broken     0.28 s  ttft -  usage 327/40
+   picture-broken-user      0.00 s  ttft -  usage None/None
+   picture-bad-base64       0.00 s  ttft -  usage None/None
+   picture-not-an-image     0.00 s  ttft -  usage None/None
+   picture-no-source        0.00 s  ttft -  usage None/None
+   picture-literal-pad      0.22 s  ttft -  usage 43/30
+   concurrent               0.15 s  ttft -  usage None/None
+rust: start 31.7 s
+   plain                    0.35 s  ttft -  usage 33/48
+   tool-call                0.31 s  ttft -  usage 253/50
+   picture-png              0.24 s  ttft -  usage 198/8
+   picture-png-stream       0.06 s  ttft 0.024  usage 198/8
+   picture-png-again        0.06 s  ttft -  usage 198/8
+   picture-jpeg             0.22 s  ttft -  usage 198/8
+   picture-webp             0.31 s  ttft -  usage 198/8
+   picture-exif-turned      0.31 s  ttft -  usage 198/8
+   picture-two              0.21 s  ttft -  usage 168/4
+   picture-thinking         0.40 s  ttft -  usage 197/60
+   picture-followup         0.29 s  ttft -  usage 224/2
+   picture-second-then-first     0.38 s  ttft -  usage 384/8
+   picture-tool-result      0.40 s  ttft -  usage 454/16
+   picture-tool-result-broken     0.40 s  ttft -  usage 329/40
+   picture-broken-user      0.10 s  ttft -  usage None/None
+   picture-bad-base64       0.00 s  ttft -  usage None/None
+   picture-not-an-image     0.10 s  ttft -  usage None/None
+   picture-no-source        0.00 s  ttft -  usage None/None
+   picture-literal-pad      0.22 s  ttft -  usage 43/30
+   concurrent               0.15 s  ttft -  usage None/None

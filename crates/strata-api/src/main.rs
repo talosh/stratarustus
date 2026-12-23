@@ -7,6 +7,7 @@ mod jobs;
 mod seamless;
 mod tokenizer;
 mod toolparse;
+mod vision;
 
 use engine::{Engine, Event, Job};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited, StreamBody};
@@ -44,6 +45,8 @@ struct Api {
     context: Arc<AtomicUsize>,
     tokenizer: Option<Arc<tokenizer::Tokenizer>>,
     seamless: Option<Arc<seamless::Seamless>>,
+    /// the picture reader (`STRATA_API_VISION`: a run config's vision section); None = text only, pictures are refused
+    vision: Option<Arc<vision::Vision>>,
     started: u64,
     jobs: mpsc::Sender<Job>,
     shutdown: watch::Sender<bool>,
@@ -92,7 +95,7 @@ impl Api {
             "chat_template": include_str!("../qwen4_chat_template.jinja").replace("\r\n", "\n"), // Python reads the file in text mode: LF
             "chat_template_caps": {"supports_tools": true, "supports_tool_calls": true, "supports_system_role": true,
                                    "supports_parallel_tool_calls": true, "supports_preserve_reasoning": true},
-            "modalities": {"vision": false},
+            "modalities": {"vision": self.vision.is_some()},
             "models_autoload": true,
             "is_sleeping": false,
         });
@@ -110,7 +113,7 @@ impl Api {
             "max_model_len": context, "context_length": context, "max_context_length": context,
             "limit": {"context": context, "output": context.saturating_sub(8)},
             "meta": {"n_ctx": context, "llamaswap": {"max_output_tokens": context.saturating_sub(8)}},
-            "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}
+            "architecture": {"input_modalities": if self.vision.is_some() { json!(["text", "image"]) } else { json!(["text"]) }, "output_modalities": ["text"]}
         })
     }
 }
@@ -161,7 +164,7 @@ fn health(api: &Api) -> HttpResponse {
             "status": label, "model": api.model.as_ref(), "max_context": context,
             "loaded": loaded, "family": "qwen4", "api_key": true, "service": "strata",
             // what this server does (the Python server's fields): no pictures yet, the seamless view and `strata_base` yes
-            "images": false, "image_generation": false,
+            "images": api.vision.is_some(), "image_generation": false,
             "seamless": if api.seamless.is_some() { "opt-in" } else { "off" },
             "seamless_base": api.seamless.is_some(),
             // the compaction jobs (an oversize request admitted while one runs, a request waiting for one) are not in the Rust server yet
@@ -289,6 +292,9 @@ struct Generate {
     /// `strata_checkpoint: false`: a one-shot call whose turn no later request extends, so the engine keeps no conversation checkpoint for it
     #[serde(skip)]
     no_checkpoint: bool,
+    /// the request's pictures (`GENI`): the embeddings file and the key of each; the file is removed with the last holder of this
+    #[serde(skip)]
+    embeddings: Option<Arc<vision::Embeddings>>,
 }
 
 impl Generate {
@@ -364,6 +370,12 @@ impl Generate {
                 }
                 write!(line, "{id}:{value}").unwrap();
             }
+        }
+        if let Some(pictures) = &self.embeddings {
+            // #2228: the pictures' keys (hex, in prompt order): the engine matches a picture by them, not by its embeddings
+            write!(line, " img_keys={}", pictures.keys.join(",")).unwrap();
+            write!(line, " {}", pictures.path.display()).unwrap();
+            line.replace_range(0..3, "GENI");
         }
         line.push(' ');
         for (index, id) in self.prompt_ids.iter().enumerate() {
@@ -581,13 +593,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?;
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let args = args.collect::<Vec<_>>();
+    let mut args = args.collect::<Vec<_>>();
+    // Pictures: the reader starts first (as in the Python server), and a reader that does not start leaves the server text only
+    let vision = match env::var_os("STRATA_API_VISION") {
+        Some(path) => match vision::VisionConfig::load(std::path::Path::new(&path)).and_then(|c| vision::Vision::new(c).map_err(|e| e.to_string())) {
+            Ok(v) => match v.warm().await {
+                Ok(()) => {
+                    if !args.iter().any(|a| a == "--vision") {
+                        args.push("--vision".into()); // the engine takes GENI embeddings
+                    }
+                    eprintln!("[strata] pictures: the reader is running");
+                    Some(Arc::new(v))
+                }
+                Err(why) => {
+                    eprintln!("[strata] the picture reader did not start ({why}); text only");
+                    v.shutdown().await;
+                    None
+                }
+            },
+            Err(why) => return Err(io::Error::other(format!("STRATA_API_VISION: {why}")).into()),
+        },
+        None => None,
+    };
     let (mut api, worker) = tokio::select! {
         result = start_api(model, key, &program, &args, Some(Duration::from_secs(1))) => result?,
         _ = term.recv() => return Ok(()),
         _ = interrupt.recv() => return Ok(()),
     };
     api.tokenizer = tokenizer;
+    api.vision = vision;
     api.seamless = match env::var_os("STRATA_SEAMLESS_DIR") {
         Some(dir) if env::var("STRATA_SEAMLESS").map_or(true, |m| m.trim().to_ascii_lowercase() != "off") => {
             let hash_keep = env::var("STRATA_SEAMLESS_HASH_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
@@ -620,6 +654,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(listener);
     api.shutdown.send_replace(true);
     worker.await?;
+    if let Some(v) = &api.vision {
+        v.shutdown().await;
+    }
     result?;
     Ok(())
 }
@@ -654,6 +691,7 @@ async fn start_api(
         context,
         tokenizer: None,
         seamless: None,
+        vision: None,
         started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         jobs,
         shutdown,
@@ -688,7 +726,7 @@ async fn prepare_mode() -> Result<(), Box<dyn std::error::Error>> {
             Ok(parsed) => {
                 let mut request = parsed.request;
                 let t = std::time::Instant::now();
-                let r = chat::prepare(&tokenizer, &mut request, &parsed.messages).await;
+                let r = chat::prepare(&tokenizer, &mut request, &parsed.messages, None).await;
                 let took = t.elapsed();
                 match r {
                     Ok(p) => {

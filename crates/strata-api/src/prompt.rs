@@ -94,7 +94,12 @@ struct Function {
 pub struct Prompt {
     pub text: String,
     pub plain: Vec<Range<usize>>,
+    /// the sources of the pictures, in prompt order (one `IMAGE_MARKER` each in `text`)
+    pub images: Vec<String>,
 }
+
+/// What the Qwen4 template writes for a picture; the server later makes the one `<|image_pad|>` as many as the picture has tokens.
+pub const IMAGE_MARKER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 impl Prompt {
     fn literal(
@@ -208,6 +213,32 @@ fn order_messages(messages: &[Message]) -> Vec<&Message> {
     ordered
 }
 
+/// A message's content as text, with a picture (`{"type":"image","source":S}`) as the template's marker: the text, where the markers are in it,
+/// and the pictures' sources.
+fn content_text(value: &Value) -> Result<(String, Vec<Range<usize>>, Vec<String>), &'static str> {
+    if let Value::Array(parts) = value {
+        if parts.iter().any(|p| p["type"] == "image") {
+            let (mut out, mut spans, mut sources) = (String::new(), Vec::new(), Vec::new());
+            for part in parts {
+                if let Some(string) = part.as_str() {
+                    out.push_str(string);
+                } else if part["type"] == "text" {
+                    out.push_str(part["text"].as_str().unwrap_or_default());
+                } else if part["type"] == "image" {
+                    let start = out.len();
+                    out.push_str(IMAGE_MARKER);
+                    spans.push(start..out.len());
+                    sources.push(part["source"].as_str().unwrap_or_default().to_string());
+                } else {
+                    return Err("only text message parts are supported");
+                }
+            }
+            return Ok((out, spans, sources));
+        }
+    }
+    Ok((text(value, false)?, Vec::new(), Vec::new()))
+}
+
 pub fn render(
     tokenizer: &Tokenizer,
     messages: &[Message],
@@ -221,6 +252,7 @@ pub fn render(
     let mut prompt = Prompt {
         text: format!("<|im_start|>system\nReasoning effort is set to {effort}."),
         plain: Vec::new(),
+        images: Vec::new(),
     };
     if !tools.is_empty() {
         prompt.text.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
@@ -250,10 +282,10 @@ pub fn render(
         .rfind(|(index, message)| role(*index, message) == Role::User)
         .map(|(index, _)| index);
     for (index, message) in messages.iter().enumerate() {
-        let content = text(&message.content, false)?;
+        let (raw, markers, sources) = content_text(&message.content)?;
         let assistant = message.role == Role::Assistant;
         if assistant
-            && content.trim().is_empty()
+            && raw.trim().is_empty()
             && message.tool_calls.is_empty()
             && index + 1 < messages.len()
         {
@@ -275,14 +307,19 @@ pub fn render(
             }
             prompt.text.push_str("</think>");
         }
-        let content = if assistant { content.trim() } else { &content };
+        prompt.images.extend(sources);
+        let content = if assistant { raw.trim() } else { &raw };
+        // where the picture markers are in `content` (an assistant's text is trimmed): they stay the template's special tokens
+        let shift = if assistant { raw.len() - raw.trim_start().len() } else { 0 };
+        let markers: Vec<Range<usize>> = markers.into_iter().filter(|m| m.start >= shift).map(|m| m.start - shift..m.end - shift).collect();
         let inline_reasoning =
             assistant && content.starts_with("<think>") && content.contains("</think>");
         let wrapped_result = message.role == Role::User
             && content.trim().starts_with("<tool_response>")
             && content.trim().ends_with("</tool_response>");
         prompt.literal(tokenizer, content, |tag, span| {
-            (assistant && TOOL_TAGS.contains(&tag))
+            markers.iter().any(|m| m.start <= span.start && span.end <= m.end)
+                || (assistant && TOOL_TAGS.contains(&tag))
                 || (inline_reasoning
                     && ((tag == "<think>" && span.start == 0)
                         || (tag == "</think>" && content.find(tag) == Some(span.start))))

@@ -217,10 +217,65 @@ pub struct Prepared {
     pub effort: &'static str,
     pub forced: Option<String>,
     pub tools: Arc<Vec<Value>>,
+    /// the request's pictures: their combined embeddings file and keys (the `GENI` line); the file goes when the reply ends
+    pub pictures: Option<Arc<crate::vision::Embeddings>>,
 }
 
-pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[Value]) -> Result<Prepared, ApiError> {
-    request.messages = serde_json::from_value(Value::Array(view.to_vec())).map_err(|_| bad("unsupported message (role, content or tool call)"))?;
+/// The engine's turn, for the picture reader: the reader and the engine must not run on the GPU at the same time (a picture encoded during a running
+/// request left that request stuck reading its prompt), so a picture takes its turn in the same queue as the requests. Python `_turn`.
+async fn take_turn(api: &Api) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    let wait = std::time::Duration::from_secs(std::env::var("STRATA_API_QUEUE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(3600));
+    match tokio::time::timeout(wait, api.slot.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(api_error(StatusCode::SERVICE_UNAVAILABLE, "the inference queue wait deadline expired; retry later")),
+    }
+}
+
+/// The pictures of `sources` read by the reader (downloads first, outside the turn: a slow server held every other request for as long as it took).
+async fn read_pictures(api: &Api, sources: &[String]) -> Result<Vec<crate::vision::Encoded>, ApiError> {
+    let Some(vision) = api.vision.clone() else {
+        return Err(bad("this server was started without the vision encoder (run setup again and choose 'vision'), so it cannot read images"));
+    };
+    let mut datas = Vec::with_capacity(sources.len());
+    for source in sources {
+        datas.push(crate::vision::load(source).await.map_err(bad)?);
+    }
+    let _turn = take_turn(api).await?;
+    vision.encode_all(datas).await.map_err(bad)
+}
+
+/// A picture a tool returned (Claude Code's Read of an image file) that this server cannot read - it has no image encoder, or the reader refuses
+/// that picture - becomes a short note in its place instead of a 400: clients resend the whole history every turn, so one unreadable tool picture
+/// would fail every later request of the conversation. A picture the user sends keeps the 400. (Python `_unreadable_tool_pictures`.)
+async fn leave_out_unreadable_tool_pictures(api: Option<&Api>, messages: &mut [Value]) {
+    for message in messages.iter_mut() {
+        if message["role"] != "tool" {
+            continue;
+        }
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else { continue };
+        for part in parts.iter_mut() {
+            if part["type"] != "image" {
+                continue;
+            }
+            let source = part["source"].as_str().unwrap_or_default().to_string();
+            let why = match api {
+                Some(api) if api.vision.is_some() => read_pictures(api, std::slice::from_ref(&source)).await.err().map(|e| e.1.to_string()),
+                _ => Some("this server has no image encoder".to_string()),
+            };
+            if let Some(why) = why {
+                eprintln!("[strata] a picture a tool returned was left out of the prompt: {why}");
+                *part = json!({"type": "text", "text": format!("[image omitted: {why}]")});
+            }
+        }
+    }
+}
+
+pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[Value], api: Option<&Api>) -> Result<Prepared, ApiError> {
+    let mut view = view.to_vec();
+    if view.iter().any(|m| m["role"] == "tool" && m["content"].as_array().is_some_and(|p| p.iter().any(|x| x["type"] == "image"))) {
+        leave_out_unreadable_tool_pictures(api, &mut view).await;
+    }
+    request.messages = serde_json::from_value(Value::Array(view)).map_err(|_| bad("unsupported message (role, content or tool call)"))?;
     if request
         .tool_choice
         .as_ref()
@@ -254,7 +309,7 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
     // enable_thinking and the effort words), so the reasoning of earlier turns is always kept. Same here, until the owner says otherwise.
     let preserve = true;
     let messages = std::mem::take(&mut request.messages);
-    let ids = tokio::task::spawn_blocking(move || {
+    let (mut ids, images) = tokio::task::spawn_blocking(move || {
         let mut prompt = prompt::render(
             &encode_with,
             &messages,
@@ -265,16 +320,40 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
         if let Some(opening) = opening {
             prompt.text.push_str(&opening);
         }
-        Ok::<Vec<u32>, &'static str>(encode_with.encode(&prompt.text, &prompt.plain))
+        Ok::<(Vec<u32>, Vec<String>), &'static str>((encode_with.encode(&prompt.text, &prompt.plain), prompt.images))
     })
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "prompt encoding failed"))?
     .map_err(bad)?;
+    let mut pictures = None;
+    if !images.is_empty() {
+        let Some(api) = api else { return Err(bad("pictures need the running server")) };
+        let encoded = read_pictures(api, &images).await?;
+        // one <|image_pad|> per picture -> one per image token
+        let pad = tokenizer.token_id("<|image_pad|>").ok_or_else(|| bad("the tokenizer has no <|image_pad|>"))?;
+        let mut out = Vec::with_capacity(ids.len() + encoded.iter().map(|e| e.tokens).sum::<usize>());
+        let mut k = 0;
+        for id in ids.drain(..) {
+            if id == pad {
+                let Some(e) = encoded.get(k) else { return Err(bad("the prompt and its images do not match")) };
+                out.extend(std::iter::repeat_n(pad, e.tokens));
+                k += 1;
+            } else {
+                out.push(id);
+            }
+        }
+        if k != encoded.len() {
+            return Err(bad("the prompt and its images do not match"));
+        }
+        ids = out;
+        pictures = Some(Arc::new(api.vision.as_ref().expect("vision").combine(&encoded).map_err(bad)?));
+    }
     Ok(Prepared {
         ids,
         effort,
         forced,
         tools,
+        pictures,
     })
 }
 
@@ -459,7 +538,7 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         ));
     }
     stops.retain(|stop| !stop.is_empty());
-    let prep = prepare(&tokenizer, &mut request, &view).await?;
+    let prep = prepare(&tokenizer, &mut request, &view, Some(&api)).await?;
     let Some(sc) = seam else {
         return Ok(finish(&api, request, tokenizer, stops, prep, &view, None, None).await?.expect("a response"));
     };
@@ -481,7 +560,7 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         tokio::spawn(async move {
             let tail = async {
                 // the headers are out already ("on; job=waiting"), so the compaction's own header cannot be sent
-                let (view, prep, _) = settle(&mut request, &tokenizer, &sc, view, prep, Some(&out)).await?;
+                let (view, prep, _) = settle(&api, &mut request, &tokenizer, &sc, view, prep, Some(&out)).await?;
                 finish(&api, request, tokenizer, stops, prep, &view, None, Some(out.clone())).await
             };
             if let Err(error) = tail.await {
@@ -491,13 +570,14 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         });
         return Ok(with_header(sse_response(ReceiverStream::new(rx)), &Some("on; job=waiting".to_string())));
     }
-    let (view, prep, header) = settle(&mut request, &tokenizer, &sc, view, prep, None).await?;
+    let (view, prep, header) = settle(&api, &mut request, &tokenizer, &sc, view, prep, None).await?;
     Ok(finish(&api, request, tokenizer, stops, prep, &view, header.map(|(r, b)| (r, b, sc.seam.clone())), None).await?.expect("a response"))
 }
 
 /// The wait for the conversation's job and the newer view and prompt it gives (`Seamless.prepared`'s second half). Returns the view and
 /// prompt to answer, and the (replaced, base key) of the compaction they come from. `beat` is where the wait is shown (SSE comments).
 async fn settle(
+    api: &Api,
     request: &mut Request,
     tokenizer: &Arc<Tokenizer>,
     sc: &SeamCtx,
@@ -534,7 +614,7 @@ async fn settle(
             // the compaction landed: the prompt is made again from it
             let mut prep = prep;
             request.tools = (*prep.tools).clone();
-            let again = prepare(tokenizer, request, &v.messages).await?;
+            let again = prepare(tokenizer, request, &v.messages, Some(api)).await?;
             let n = again.ids.len();
             let (s, h, vm, t, e, keep) = (sc.seam.clone(), sc.history.clone(), v.messages.clone(), again.tools.clone(), again.effort, sc.keep);
             let _ = tokio::task::spawn_blocking(move || s.observe(&h, &vm, &t, e, n, keep)).await;
@@ -556,10 +636,11 @@ async fn finish(
     seam: Option<(usize, String, Arc<Seamless>)>,
     out: Option<mpsc::Sender<Option<String>>>,
 ) -> Result<Option<HttpResponse>, ApiError> {
-    let Prepared { ids: prompt_ids, effort, forced, tools } = prep;
+    let Prepared { ids: prompt_ids, effort, forced, tools, pictures } = prep;
     let thinking = effort != "off";
     let seam_header = seam.as_ref().map(|(replaced, base, s)| s.header_for(*replaced, base, prompt_ids.len()));
-    let generation = generate_for(&mut request, prompt_ids, thinking, api.context())?;
+    let mut generation = generate_for(&mut request, prompt_ids, thinking, api.context())?;
+    generation.embeddings = pictures;
     // the thinking budget (a 400 for a bad one, before the request is queued), and the forced call's opening: with thinking on it is written
     // after the thinking, a pass later (without thinking the prompt ends with it)
     let max_new = generation.max_tokens;

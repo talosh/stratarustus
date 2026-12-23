@@ -172,6 +172,11 @@ impl Tokenizer {
         })
     }
 
+    /// The id of a token by its text (the template's own special tokens, e.g. `<|image_pad|>`).
+    pub fn token_id(&self, token: &str) -> Option<u32> {
+        self.vocab.get(token).copied()
+    }
+
     pub fn protected<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
         self.protect.find_iter(text).map(|m| m.range())
     }

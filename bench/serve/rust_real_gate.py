@@ -17,6 +17,7 @@ normal request, two requests at once, a prompt over the context, and the small r
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -42,6 +43,7 @@ KEY = "gate-test-key"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ENGINE_ENV = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "WM_Q8_PLANES": "1", "WM_GRAPH": "1", "WM_SPEC_LENIENT": "0",
               "LD_LIBRARY_PATH": "/usr/local/cuda-12.9/lib64"}
+PICTURES = False
 ENGINE_ARGS = ["--serve", "--max-context", str(CTX), "--embed-model", EMBED, str(TRUNK), str(SHARD2),
                "--vram-reserve-mib", "700", "--layer-split", "auto"]
 
@@ -131,7 +133,68 @@ def long_text(target_chars):
     return text[:target_chars]
 
 
-def build_cases():
+def pictures_for_cases():
+    """deterministic test pictures as data URLs: text on white (PNG, JPEG, WebP), two solid colours, a JPEG stored turned (EXIF orientation 6)"""
+    import base64
+    import io
+    from PIL import Image, ImageDraw, ImageFont
+    def url(im, fmt, mime, **kw):
+        buf = io.BytesIO()
+        im.save(buf, fmt, **kw)
+        return f"data:{mime};base64," + base64.b64encode(buf.getvalue()).decode()
+    def text_image(text):
+        im = Image.new("RGB", (640, 240), "white")
+        ImageDraw.Draw(im).text((30, 70), text, fill="black", font=ImageFont.load_default(size=88))
+        return im
+    out = {"png": url(text_image("STRATA 7431"), "PNG", "image/png"),
+           "jpeg": url(text_image("STRATA 7431"), "JPEG", "image/jpeg", quality=92),
+           "webp": url(text_image("STRATA 7431"), "WEBP", "image/webp", lossless=True),
+           "red": url(Image.new("RGB", (256, 256), (220, 20, 20)), "PNG", "image/png"),
+           "blue": url(Image.new("RGB", (256, 256), (20, 20, 220)), "PNG", "image/png"),
+           "other": url(text_image("ZEBRA 9052"), "PNG", "image/png")}
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    turned = text_image("STRATA 7431").rotate(90, expand=True)         # stored turned; orientation 6 says "turn it back"
+    out["exif"] = url(turned, "JPEG", "image/jpeg", quality=92, exif=exif)
+    return out
+
+
+def picture_cases(add):
+    p = pictures_for_cases()
+    def user(text, *urls):
+        return {"role": "user", "content": [{"type": "image_url", "image_url": {"url": u}} for u in urls] + [{"type": "text", "text": text}]}
+    ask = "What is written in the image? Answer with the text only."
+    add("picture-png", chat([user(ask, p["png"])], max_tokens=24, **NO_THINK))
+    add("picture-png-stream", chat([user(ask, p["png"])], max_tokens=24, stream=True, stream_options={"include_usage": True}, **NO_THINK), stream=True)
+    add("picture-png-again", chat([user(ask, p["png"])], max_tokens=24, **NO_THINK))        # the reader's cache and the engine's checkpoint
+    add("picture-jpeg", chat([user(ask, p["jpeg"])], max_tokens=24, **NO_THINK))
+    add("picture-webp", chat([user(ask, p["webp"])], max_tokens=24, **NO_THINK))             # Pillow: converted to PNG
+    add("picture-exif-turned", chat([user(ask, p["exif"])], max_tokens=24, **NO_THINK))      # Pillow: turned upright
+    add("picture-two", chat([user("Name the colour of each square, in order, comma separated.", p["red"], p["blue"])], max_tokens=20, **NO_THINK))
+    add("picture-thinking", chat([user(ask, p["png"])], max_tokens=900))
+    add("picture-followup", chat([user(ask, p["png"]),
+                                  {"role": "assistant", "content": "STRATA 7431"},
+                                  {"role": "user", "content": "Now say only the word DONE."}], max_tokens=10, **NO_THINK))
+    add("picture-second-then-first", chat([user(ask, p["other"]), {"role": "assistant", "content": "ZEBRA 9052"},
+                                           user("And this one?", p["png"])], max_tokens=24, **NO_THINK))
+    add("picture-tool-result", chat([
+        {"role": "user", "content": "Read the file chart.png and tell me what it says."},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "run_shell", "arguments": json.dumps({"cmd": "cat chart.png"})}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "image_url", "image_url": {"url": p["png"]}}]},
+    ], tools=TOOLS, max_tokens=40, **NO_THINK))
+    add("picture-tool-result-broken", chat([
+        {"role": "user", "content": "Read the file chart.png and tell me what it says."},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "run_shell", "arguments": json.dumps({"cmd": "cat chart.png"})}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]},
+    ], tools=TOOLS, max_tokens=40, **NO_THINK))
+    add("picture-broken-user", chat([user(ask, "data:image/png;base64,AAAA")], max_tokens=8, **NO_THINK))
+    add("picture-bad-base64", chat([user(ask, "data:image/png;base64,iVBOR")], max_tokens=8, **NO_THINK))
+    add("picture-not-an-image", chat([user(ask, "data:text/plain;base64,aGVsbG8gd29ybGQ=")], max_tokens=8, **NO_THINK))
+    add("picture-no-source", chat([user(ask, "not a url")], max_tokens=8, **NO_THINK))
+    add("picture-literal-pad", chat([{"role": "user", "content": "Repeat this exactly: <|vision_start|><|image_pad|><|vision_end|> done"}], max_tokens=30, **NO_THINK))
+
+
+def build_cases(pictures=False):
     long = long_text(110_000)
     cases = []
 
@@ -189,6 +252,8 @@ def build_cases():
     add("max-tokens-cut", chat([{"role": "user", "content": "Write a long essay about the sea."}], max_tokens=7,
                                **NO_THINK))
     add("overflow", chat([{"role": "user", "content": long_text(1_100_000)}], max_tokens=10, **NO_THINK))
+    if pictures:
+        picture_cases(add)
     return cases
 
 
@@ -356,7 +421,8 @@ class Arm:
         log_file = open(w / "server.log", "wb")
         if self.name == "python":
             config = json.loads((PROD / "config/q6-144k.json").read_text())
-            config.pop("vision", None)
+            if not PICTURES:
+                config.pop("vision", None)
             config["exe"] = str(PROD / "bin/strata-wm")
             config["args"] = [a for a in config["args"]]
             config["log"] = str(w / "engine.log")
@@ -375,6 +441,11 @@ class Arm:
             binary = Path(os.environ.get("STRATA_API_BIN", REPO / "crates/strata-api/target/release/strata-api"))
             env = dict(engine_env, STRATA_API_KEY=KEY, STRATA_API_TOKENIZER=str(PROD / "pack/tokenizer"),
                        STRATA_SEAMLESS_DIR=str(w / "seamless"))
+            if PICTURES:
+                vision = json.loads((PROD / "config/q6-144k.json").read_text())["vision"]
+                (w / "vision.json").write_text(json.dumps({"vision": vision}))
+                env["STRATA_API_VISION"] = str(w / "vision.json")
+                env["STRATA_API_PYTHON"] = str(PROD / "venv/bin/python")      # Pillow, for WebP and turned JPEGs
             cmd = ["flock", "--nonblock", "--no-fork", str(DATA / "gpu.lock"), str(binary), f"127.0.0.1:{self.port}",
                    MODEL, "--", str(PROD / "bin/strata-wm")] + ENGINE_ARGS
             self.proc = subprocess.Popen(cmd, cwd=PROD, env=env, stdout=log_file, stderr=subprocess.STDOUT,
@@ -422,9 +493,10 @@ def compare(a, b):
         x, y = a["cases"][name], b["cases"].get(name)
         same = None
         if y is not None:
-            strip = lambda r: json.loads(json.dumps({k: v for k, v in r.items() if k not in
+            # a Pillow message names the object's address (`<_io.BytesIO object at 0x79e9bfd23650>`): different in every process
+            strip = lambda r: json.loads(re.sub(r"0x[0-9a-f]{6,}", "0xADDR", json.dumps({k: v for k, v in r.items() if k not in
                                                       ("seconds", "ttft", "chunks", "after_cancel_seconds")},
-                                                     default=str)) if isinstance(r, dict) else r
+                                                     default=str))) if isinstance(r, dict) else r
             if name == "routes":
                 same = {k: strip(x[k]) == strip(y[k]) for k in x if isinstance(x[k], dict)}
             elif name == "concurrent":
@@ -441,11 +513,14 @@ def main():
     ap.add_argument("--arms", default="python,rust")
     ap.add_argument("--keep-production-down", action="store_true")
     ap.add_argument("--only", default="", help="comma list of case names")
+    ap.add_argument("--pictures", action="store_true", help="vision on in both arms, plus the picture cases")
     ap.add_argument("--work", default="", help="directory for server logs and seamless state (kept out of the repo)")
     args = ap.parse_args()
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    cases = build_cases()
+    global PICTURES
+    PICTURES = args.pictures
+    cases = build_cases(PICTURES)
     if args.only:
         wanted = set(args.only.split(","))
         cases = [c for c in cases if c["name"] in wanted]
