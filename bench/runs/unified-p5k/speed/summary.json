@@ -1,0 +1,213 @@
+{
+ "arms": {
+  "a": {
+   "exe": "/home/agent/stratarustus-q6-rc2/bin/strata-wm",
+   "env": {}
+  },
+  "b": {
+   "exe": "/mnt/StorageMedia/dev/stratarustus-seamless/target/release/strata-wm",
+   "env": {}
+  }
+ },
+ "order": "abba",
+ "reps": 1,
+ "extra_args": [],
+ "long": false,
+ "differ": [
+  "b:greedy:at-32k:rep0"
+ ],
+ "rates": {
+  "prefill/mix-8k": {
+   "a": {
+    "median": 1159.4,
+    "all": [
+     1153.3,
+     1165.4
+    ]
+   },
+   "b": {
+    "median": 1158.3,
+    "all": [
+     1160.8,
+     1155.8
+    ]
+   }
+  },
+  "prefill/mix-32k": {
+   "a": {
+    "median": 1242.7,
+    "all": [
+     1242.6,
+     1242.8
+    ]
+   },
+   "b": {
+    "median": 1245.1,
+    "all": [
+     1242.8,
+     1247.4
+    ]
+   }
+  },
+  "prefill/mix-64k": {
+   "a": {
+    "median": 1220.2,
+    "all": [
+     1219.4,
+     1221.1
+    ]
+   },
+   "b": {
+    "median": 1223.6,
+    "all": [
+     1224.0,
+     1223.2
+    ]
+   }
+  },
+  "greedy/l4-prose": {
+   "a": {
+    "median": 104.3,
+    "all": [
+     103.7,
+     104.9
+    ]
+   },
+   "b": {
+    "median": 104.5,
+    "all": [
+     104.6,
+     104.3
+    ]
+   }
+  },
+  "sampled/l4-prose": {
+   "a": {
+    "median": 102.6,
+    "all": [
+     102.6,
+     102.6
+    ]
+   },
+   "b": {
+    "median": 102.5,
+    "all": [
+     102.8,
+     102.3
+    ]
+   }
+  },
+  "greedy/l4-code1": {
+   "a": {
+    "median": 124.6,
+    "all": [
+     124.9,
+     124.3
+    ]
+   },
+   "b": {
+    "median": 124.6,
+    "all": [
+     124.2,
+     125.1
+    ]
+   }
+  },
+  "sampled/l4-code1": {
+   "a": {
+    "median": 115.7,
+    "all": [
+     114.0,
+     117.3
+    ]
+   },
+   "b": {
+    "median": 118.0,
+    "all": [
+     118.0,
+     118.1
+    ]
+   }
+  },
+  "greedy/l4-json": {
+   "a": {
+    "median": 103.1,
+    "all": [
+     102.0,
+     104.3
+    ]
+   },
+   "b": {
+    "median": 104.0,
+    "all": [
+     104.2,
+     103.8
+    ]
+   }
+  },
+  "sampled/l4-json": {
+   "a": {
+    "median": 117.3,
+    "all": [
+     116.8,
+     117.7
+    ]
+   },
+   "b": {
+    "median": 116.2,
+    "all": [
+     116.7,
+     115.7
+    ]
+   }
+  },
+  "prefill/mix-32k-again": {
+   "a": {
+    "median": 1240.0,
+    "all": [
+     1239.5,
+     1240.5
+    ]
+   },
+   "b": {
+    "median": 1244.9,
+    "all": [
+     1244.6,
+     1245.3
+    ]
+   }
+  },
+  "greedy/at-32k": {
+   "a": {
+    "median": 57.6,
+    "all": [
+     55.1,
+     60.1
+    ]
+   },
+   "b": {
+    "median": 61.4,
+    "all": [
+     61.3,
+     61.5
+    ]
+   }
+  },
+  "sampled/at-32k": {
+   "a": {
+    "median": 100.0,
+    "all": [
+     97.7,
+     102.2
+    ]
+   },
+   "b": {
+    "median": 102.3,
+    "all": [
+     102.2,
+     102.3
+    ]
+   }
+  }
+ }
+}

@@ -9,7 +9,7 @@ P=${STRATA_PROD:-/home/agent/stratarustus-q6-rc2}
 R=$(cd "$(dirname "$0")/../.." && pwd)
 BAK=${BAK:-bak-before-unified}
 ENGINE=${ENGINE:-$R/target/release/strata-wm}
-files=(bin/strata-wm terminal/serve/seamless.py terminal/serve/seamless_memory.md terminal/serve/server.py run-rc2.sh VERSION)
+files=(bin/strata-wm terminal/serve/seamless.py terminal/serve/seamless_memory.md terminal/serve/server.py run-rc2.sh VERSION serve/strata-rc2-144k.json)
 
 case "${1:-}" in
 install)
@@ -19,7 +19,15 @@ install)
         api=${STRATA_API_BUILD:-$R/crates/strata-api/target/release/strata-api}
         (cd "$P/terminal" && "$api" --check-config "$(readlink -f "$CONFIG")" > /dev/null) || { echo "the Rust server refuses $CONFIG: nothing installed (RUST=0 installs without it)" >&2; exit 2; }
     fi
-    for f in "${files[@]}"; do [ -e "$P/$f.$BAK" ] || cp -p "$P/$f" "$P/$f.$BAK"; done
+    # SC144-14: the strata_base protocol for the Python server. Its last hunk is for /v1/feed: left out where the server has no such route
+    # (this install). Tried before any file changes: a patch that does not apply would leave the install half done.
+    base=$(mktemp); trap 'rm -f "$base"' EXIT
+    cp "$R/tools/seamless/server/server-seamless-base.patch" "$base"
+    grep -q 'feed: text only' "$P/terminal/serve/server.py" || awk '/^@@/{h++} {l[NR]=$0; n[NR]=h} END{for(i=1;i<=NR;i++) if(n[i]<h) print l[i]}' "$R/tools/seamless/server/server-seamless-base.patch" > "$base"
+    if ! grep -q "strata_base_lost" "$P/terminal/serve/server.py"; then
+        (cd "$P/terminal" && patch -p1 --dry-run < "$base" > /dev/null) || { echo "server-seamless-base.patch does not apply to $P/terminal/serve/server.py: nothing installed" >&2; exit 2; }
+    fi
+    for f in "${files[@]}"; do [ -e "$P/$f.$BAK" ] || [ ! -e "$P/$f" ] || cp -p "$P/$f" "$P/$f.$BAK"; done
     install -m 755 "$ENGINE" "$P/bin/strata-wm"
     install -m 644 "$R/tools/seamless/server/seamless.py" "$P/terminal/serve/seamless.py"
     # the memory prompt is read from beside seamless.py (T052: it must be installed with it)
@@ -27,9 +35,9 @@ install)
     if ! grep -q "sampling_thinking" "$P/terminal/serve/server.py"; then
         (cd "$P/terminal" && patch -p2 --no-backup-if-mismatch < "$R/patches/upstream/0003-serve-sampling-thinking.patch")
     fi
-    # SC144-14: the strata_base protocol (409 for an unknown base, the hook in the chat handler, /health seamless_base)
+    # SC144-14: 409 for an unknown base, the hook in the chat handler, /health seamless_base
     if ! grep -q "strata_base_lost" "$P/terminal/serve/server.py"; then
-        (cd "$P/terminal" && patch -p1 --no-backup-if-mismatch < "$R/tools/seamless/server/server-seamless-base.patch")
+        (cd "$P/terminal" && patch -p1 --no-backup-if-mismatch < "$base")
     fi
     [ "$(readlink -f "$CONFIG")" = "$(readlink -f "$P/serve/strata-rc2-144k.json")" ] || install -m 644 "$CONFIG" "$P/serve/strata-rc2-144k.json"
     sed -i 's/(96k | 112k | 128k; default 96k)/(96k | 112k | 128k | 144k; default 96k)/; s/(choices: 96k 112k 128k)/(choices: 96k 112k 128k 144k)/' "$P/run-rc2.sh"

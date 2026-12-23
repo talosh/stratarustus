@@ -1,11 +1,15 @@
-# STATUS — 2026-12-23 (rc2-144k: seamless at 147,456 with the SC144-5..8 memory changes, exact MTP depth 3, thinking T 0.98)
+# STATUS — 2026-12-23 (rc2-144k: unified engine + Rust server, seamless at 147,456, exact MTP depth 3, thinking T 1.0)
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
-- **Next here: deploy the unified engine and the Rust server, `docs/prompts/p5000-unified.md`** (driver `bench/p5k/unified.sh`: build, compare tokens with the engine in production,
-  install, check, roll back). `seamless` = `seamless-rtx` since 2026-12-23: one commit, the card decides the path (`HANDOVER.md`). New here against production: the Rust server with every
-  route of the Python one (`docs/RUST_SERVER.md`), `strata_base` (SC144-14), the memory fix (SC144-13), the embedding review fixes, pictures and live text in the engine.
-  Checked on the RTX machine with `WM_CC=61`, also with the cards held to 16 GB (T090: same tokens as the old engine up to 112K, no OOM); **not yet run on a real P5000**.
+- **2026-12-23 13:50 (owner-directed): the unified engine and the Rust server run here** (`5d8d15f`, engine 2452f93d, server c3e5ed52), after 1.5 h off for the checks
+  (ledger UP5K-1..6, `bench/runs/unified-p5k`). Same tokens as b5dd04ee on 10 / 10 requests, no slower, at most 15.8 GB per card in the full-card test (16.2 GB once in a staging
+  session). New: three compaction fixes from the production log (UP5K-3 parked state preferred, UP5K-4 no job from an overtaken view, UP5K-5 a memory at its limit goes on);
+  `WM_BG_SPEC=1` (memories written 39-95% faster); thinking temperature back to 1.0 (owner). `WM_SHORT_ROWS=0 WM_TAIL_WIN=0`: T028 stays off here (UP5K-6, fewer top-1 matches).
+  Checked on the RTX machine as well, with the cards held to 16 GB (T090: same tokens as the old engine up to 112K, no OOM), but before UP5K-3..5.
+  **Next: review the production log** against 2026-12-21..23 (160 compactions: median 328 s, 31 memories cut at the limit, 15 anchor re-reads, ~504K tokens): look for
+  `the memory met its limit`, `no new job: a compaction landed`, `restore`/`fresh` with a large `common`, time per compaction, gaps between replies, free memory.
+  Optional: chatus sending `strata_base` (`docs/prompts/chatus-seamless-base.md`): the server's part of a turn 0.4 -> 0.05 s at 32,000 messages.
 
 - **2026-12-21 late: engine b5dd04ee (EM7, branch `embed-cpu` = `seamless-mem` + EM7)**: embeddings on the CPU through the new
   SSE serving path (6 threads, nice 10): query ~15 ms, 8 x 430 tokens ~2.1 s (reference path 56 ms / 19 s), 1 - cos vs

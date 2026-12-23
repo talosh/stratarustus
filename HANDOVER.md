@@ -14,12 +14,13 @@ How to pick up this work cold. Read `AGENTS.md` first.
 | background jobs | 8-row windows, chunk 128 | 512-row slices with carry and ramp | `WM_BG_WIN_ROWS`, `WM_BG_CHUNK`, `WM_BG_CARRY`, `WM_BG_RAMP` |
 | memory behaviour | tight | roomy; tight on cards up to 20 GiB | `WM_TIGHT` |
 | background KV | paged | auto | `WM_BG_KV` |
+| background generation with drafts | off; production here sets 1 (UP5K-2) | on | `WM_BG_SPEC` |
 | draft acceptance of sampled replies | exact | engine default 0.3, which is lossy (owner's decision for this line); production's config sets 0 = exact | `WM_SPEC_LENIENT` |
 
 - `WM_CC=61` runs the Pascal path on an RTX card (needs a build with both architectures, the default). It checks tokens, not speed or 16 GB memory.
 - On both cards since the merge, new on the P5000: T028, up to 40 new tokens of a resumed prompt go through decode's windows (faster first token, not bitwise with the
   prompt pass; accuracy checked against the reference). Also T036, drafts drawn from the drafter's
-  distribution from temperature 0.95 on (same distribution, other text per seed). `WM_SHORT_ROWS=0 WM_TAIL_WIN=0 WM_SPEC_SAMPLE=0` gives the old P5000 engine's tokens.
+  distribution from temperature 0.95 on (same distribution, other text per seed). `WM_SHORT_ROWS=0 WM_TAIL_WIN=0 WM_SPEC_SAMPLE=0` gives the old P5000 engine's tokens. Production here sets the first two (UP5K-6).
 - After an engine change: `bench/serve/engine_ab.py` against the last production binary, once plain and once with `WM_CC=61`; both must say IDENTICAL.
 - Server: `crates/strata-api` on both (`docs/RUST_SERVER.md`), switched on by `tools/serve/cutover.sh`. P5000 deployment: `docs/prompts/p5000-unified.md`.
 - Not merged, on purpose: `p40*` (one-card Tesla P40 work), `rtx6000-t1` (unvalidated Q8 at file precision), and starting points replaced since

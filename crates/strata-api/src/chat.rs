@@ -978,8 +978,8 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
     // its conversation and is prepared again from the result
     let n = prep.ids.len();
     {
-        let (s, h, v, t, e, keep) = (sc.seam.clone(), sc.history.clone(), view.clone(), prep.tools.clone(), prep.effort, sc.keep);
-        let _ = tokio::task::spawn_blocking(move || s.observe(&h, &v, &t, e, n, keep)).await;
+        let (s, h, v, had, t, e, keep) = (sc.seam.clone(), sc.history.clone(), view.clone(), sc.replaced, prep.tools.clone(), prep.effort, sc.keep);
+        let _ = tokio::task::spawn_blocking(move || s.observe(&h, &v, had, &t, e, n, keep)).await;
     }
     lap("seamless observe", &mut clock);
     if n < sc.seam.hold() && n < api.context() {
@@ -1050,8 +1050,8 @@ async fn settle(
             request.tools = (*prep.tools).clone();
             let again = prepare(tokenizer, request, &v.messages, Some(api)).await?;
             let n = again.ids.len();
-            let (s, h, vm, t, e, keep) = (sc.seam.clone(), sc.history.clone(), v.messages.clone(), again.tools.clone(), again.effort, sc.keep);
-            let _ = tokio::task::spawn_blocking(move || s.observe(&h, &vm, &t, e, n, keep)).await;
+            let (s, h, vm, now, t, e, keep) = (sc.seam.clone(), sc.history.clone(), v.messages.clone(), v.replaced, again.tools.clone(), again.effort, sc.keep);
+            let _ = tokio::task::spawn_blocking(move || s.observe(&h, &vm, now, &t, e, n, keep)).await;
             prep = again;
             Ok((v.messages, prep, Some((v.replaced, v.base_key))))
         }

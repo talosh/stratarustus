@@ -1,0 +1,9 @@
+UP5K-6, 2026-12-23, engine 56b6e05286fc3ca2, mix-8k in turns (WM_FEED_STEP), Q6, both P5000s. exact = WM_ACT=f32 WM_KV=f32 WM_QSA_COMP=f32.
+prompt = the int8 prompt pass (production until now), win = decode's windows (T028).
+12 new tokens: n=630  prompt KL 2.104e-02 top-1 94.92%   win KL 1.915e-02 top-1 92.70%   -9.0% (95% -20.0 .. +0.3%)
+               right only with prompt 24, only with win 10, sign test p=0.02 (median top-2 gap there 0.15 logits, overall 1.58)
+               NLL win - prompt +0.00411 nats/token (95% -0.01772 .. +0.02121)
+38 new tokens: n=210  prompt KL 1.950e-02 top-1 92.86%   win KL 1.950e-02 top-1 90.95%   +0.0% (95% -10.7 .. +3.6%)
+               right only with prompt 8, only with win 4, sign test p=0.39
+               NLL win - prompt -0.00445 nats/token (95% -0.02593 .. +0.00973)
+Cause: greedy at 32K + 2 new tokens with WM_SHORT_ROWS=0 WM_TAIL_WIN=0 = the old engine's reply, ids and log-probabilities (320 lines).

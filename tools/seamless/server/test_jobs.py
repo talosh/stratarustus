@@ -147,6 +147,56 @@ class MidTask(Base):
         self.assertEqual(self.s.header(other, self.s.view(other), 1), "on")
 
 
+class Limits(Base):
+    """UP5K-4 and UP5K-5 (production log 2026-12-21..23)"""
+
+    def test_a_memory_that_meets_its_limit_goes_on(self):
+        self.request(task(500))
+        s = self.s
+        s._step()
+        j = s.job
+        prompt = self.sent[-1].split()[-1]
+        for c in "## Objectives\n- port\n## Facts\n- none\n## Identifiers\n- none\n## Decisions\n- no":
+            s.on_line(f"JT {j.jid} {ord(c)}")
+        s.on_line(f"JDONE {j.jid} 1 1 1 length")
+        s._step()
+        self.assertEqual((j.state, j.extends, j.jid), ("COMPACTING", 1, "sc1sc1"))
+        line = self.sent[-1].split()
+        self.assertEqual(line[:4], ["JOB", "sc1sc1", "gen", str(s.mem_tokens // 2)])
+        self.assertTrue(line[-1].startswith(prompt + ",") and len(line[-1]) > len(prompt))
+        for c in "ne\n## Pending\n- go on":
+            s.on_line(f"JT {j.jid} {ord(c)}")
+        s.on_line(f"JDONE {j.jid} 1 1 1 stop")
+        s._step()
+        self.assertEqual(j.state, "REBUILDING")
+        self.assertTrue(j.memory.endswith("## Decisions\n- none\n## Pending\n- go on"))
+
+    def test_it_is_continued_twice_at_most(self):
+        self.request(task(500))
+        s = self.s
+        s._step()
+        j = s.job
+        for _ in range(3):
+            for c in "## Objectives\n## Facts\n## Decisions\n":
+                s.on_line(f"JT {j.jid} {ord(c)}")
+            s.on_line(f"JDONE {j.jid} 1 1 1 length")
+            s._step()
+        self.assertEqual((j.extends, j.state), (2, "REBUILDING"))
+
+    def test_no_job_from_a_view_that_a_compaction_has_overtaken(self):
+        orig = task(500)
+        self.request(orig)
+        old = self.s.view(orig)                               # a request arrives; its prompt takes seconds to make
+        self.finish()                                         # meanwhile the compaction lands
+        self.s.min_gap = 0
+        self.s.observe(orig, old, None, {}, len(encode(old, None, {})))
+        self.assertIsNone(self.s.job)
+        for n in range(500, 900):                             # a later request has the new view: planned as before
+            orig = orig + step(n)
+        self.request(orig)
+        self.assertIsNotNone(self.s.job)
+
+
 class Unusable(Base):
     def running(self):
         orig = task(500)

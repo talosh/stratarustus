@@ -253,6 +253,21 @@ pub(super) fn pick_adopt(prompt: &[u32], pool: &[(u64, &[u32])], fg: usize, min:
         .filter(|x| x.1 >= fg + min)
 }
 
+/// UP5K-5: whether a generation job that ended with `fin` leaves its session for a continuation.
+fn keeps_session(fin: &str) -> bool {
+    fin == "length"
+}
+
+/// UP5K-3: of an exact prefix (`exact`) and a parked conversation's checkpoint (`parked`), the one that leaves less to read.
+/// The exact prefix used to win always: a compaction job that had read 13K tokens of the returning conversation was adopted
+/// (and so cancelled) although the parked conversation held a checkpoint near the end of its 76K.
+pub(super) fn better(exact: Option<(u64, usize)>, parked: Option<(u64, usize)>) -> Option<(u64, usize)> {
+    match (exact, parked) {
+        (Some(e), Some(p)) if p.1 > e.1 => Some(p),
+        (e, p) => e.or(p),
+    }
+}
+
 /// `JOB <id> prefill ids` / `JOB <id> gen <max_new> [keys] ids` -> (id, work, ids)
 pub(super) fn parse_job(line: &str) -> Result<(String, Work, Vec<u32>), (String, String)> {
     let mut f = line.split_whitespace();
@@ -545,9 +560,17 @@ impl Server<'_> {
             (Work::Prefill { .. }, s) => (0, s.map_or(0, |s| s.held.len())),
         };
         let ms = j.t0.elapsed().as_secs_f64() * 1e3;
-        // a generation's session holds a conversation nobody continues: give it back
+        // a generation's session holds a conversation nobody continues: give it back. Not when it met its limit: the server may go on
+        // where it stopped (UP5K-5, a job whose prompt is this one's and what it wrote), without reading the prompt again. Idle, it is
+        // the first to go when another session needs the place or the memory.
         if matches!(j.work, Work::Gen { .. }) {
-            self.bg.pool.retain(|s| s.id != j.sess);
+            if keeps_session(fin) {
+                if let Some(s) = self.bg.sess_mut(j.sess) {
+                    s.used = Instant::now();
+                }
+            } else {
+                self.bg.pool.retain(|s| s.id != j.sess);
+            }
             if fin != "cancel" && self.bg.cfg.reserve_hold_s > 0.0 {
                 self.bg.reserve_until = Some(Instant::now() + std::time::Duration::from_secs_f64(self.bg.cfg.reserve_hold_s));
             }
@@ -784,7 +807,7 @@ impl Server<'_> {
             .filter(|s| crate::vision::common_cells(s.held.len(), &s.spans, req_spans) == s.held.len())
             .map(|s| (s.id, s.held.as_slice()))
             .collect();
-        let (sid, held) = pick_adopt(prompt, &cand, fg, self.bg.cfg.adopt_min).or(parked)?;
+        let (sid, held) = better(pick_adopt(prompt, &cand, fg, self.bg.cfg.adopt_min), parked)?;
         if self.bg.cfg.fault == "adopt" {
             eprintln!("[bg] fault injection: adopt refused; the foreground goes on as before");
             return None;
@@ -892,6 +915,11 @@ mod tests {
         let pool = [(1, a.as_slice()), (2, b.as_slice()), (3, c.as_slice())];
         assert_eq!(pick_adopt(&prompt, &pool, 0, 10), Some((1, 80)));
         assert_eq!(pick_adopt(&prompt, &pool, 75, 10), None); // the foreground is nearly as good
+        // production 2026-12-23: a job's 13,312 tokens against the parked conversation's checkpoint at 73,264
+        assert_eq!(better(Some((138, 13312)), Some((137, 73264))), Some((137, 73264)));
+        assert_eq!(better(Some((1, 80)), Some((2, 40))), Some((1, 80)));
+        assert_eq!(better(Some((1, 80)), Some((2, 80))), Some((1, 80))); // equal: the exact prefix needs no restore
+        assert_eq!((better(None, Some((2, 40))), better(Some((1, 80)), None), better(None, None)), (Some((2, 40)), Some((1, 80)), None));
         assert_eq!(pick_adopt(&prompt[..80], &pool, 0, 10), Some((3, 40))); // a session must leave a prompt token to feed: not `a`
     }
 

@@ -344,8 +344,9 @@ async fn chat_with_seamless_whole_and_tail_give_the_same_prompt() {
     assert!(lost.starts_with("HTTP/1.1 409") && lost.contains("strata_base_unknown"), "{lost}");
     let off = chat(&api, "", serde_json::json!({"model": "smoke", "messages": history[20..], "strata_base": {"key": key, "k": 20}})).await;
     assert!(off.starts_with("HTTP/1.1 409"), "{off}");
-    let unsupported = chat(&api, "", serde_json::json!({"model": "smoke", "messages": history, "response_format": {"type": "json_object"}})).await;
-    assert!(unsupported.starts_with("HTTP/1.1 400") && unsupported.contains("response_format"), "{unsupported}");
+    // response_format is served since T089: this mock's reply is not JSON, and the client is told so
+    let format = chat(&api, "", serde_json::json!({"model": "smoke", "messages": history, "response_format": {"type": "json_object"}})).await;
+    assert!(format.starts_with("HTTP/1.1 502") && format.contains("structured_output_failed"), "{format}");
     let _ = std::fs::remove_file(&gens);
 }
 
@@ -367,7 +368,7 @@ async fn job_lines_pass_through_while_idle_and_while_generating() {
     assert_eq!(got.first().map(String::as_str), Some("JACK t1"));
     assert!(got.iter().any(|l| l.starts_with("JP t1 4 4")), "{got:?}");
     // a generation job's tokens, then the same during a foreground reply: the reply is not disturbed and no job line is lost
-    api.bg.send("JOB t2 gen 8 temperature=0.6 5,6,7".into()).unwrap();
+    api.bg.send("JOB t2 gen 200 temperature=0.6 5,6,7".into()).unwrap();
     let reply = generate_request(&api, r#"{"prompt_ids":[1,2,3],"max_tokens":4}"#).await;
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     let mut tokens = 0;

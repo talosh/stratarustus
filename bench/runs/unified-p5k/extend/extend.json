@@ -1,0 +1,37 @@
+{
+ "first_diff": null,
+ "whole": {
+  "reused": 0,
+  "total": 6000,
+  "end": "length",
+  "first_s": 6.527,
+  "tps": 108.3
+ },
+ "a": {
+  "reused": 0,
+  "total": 6000,
+  "end": "length",
+  "first_s": 6.472,
+  "tps": 97.0
+ },
+ "bc1": {
+  "reused": 6119,
+  "total": 6120,
+  "end": "length",
+  "first_s": 0.018,
+  "tps": 118.8
+ },
+ "bc2": {
+  "reused": 6239,
+  "total": 6240,
+  "end": "length",
+  "first_s": 0.018,
+  "tps": 114.2
+ },
+ "same_text": true,
+ "nothing_read_again": true,
+ "pool_after": "pool=3:6359",
+ "pool_next": "pool=4:1999",
+ "one_session": true,
+ "rc": 0
+}
