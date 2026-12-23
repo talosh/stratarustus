@@ -321,7 +321,7 @@ pub fn lenient_json(text: &str) -> Option<Value> {
 }
 
 /// `cut_arguments`: the members a call's arguments got before the text ended inside them.
-fn cut_arguments(text: &str) -> Option<Map<String, Value>> {
+pub(crate) fn cut_arguments(text: &str) -> Option<Map<String, Value>> {
     let t = text.trim_matches(|c: char| c.is_whitespace());
     if !t.starts_with('{') || t.len() > LENIENT_MAX {
         return None;

@@ -485,7 +485,7 @@ async fn download(url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Python's `base64.b64decode` (not strict): characters outside the alphabet are skipped, and the padding must be right.
-fn b64decode(text: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn b64decode(text: &str) -> Result<Vec<u8>, String> {
     let mut bits = 0u32;
     let mut n = 0;
     let mut out = Vec::with_capacity(text.len() / 4 * 3);

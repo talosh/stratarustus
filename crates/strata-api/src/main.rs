@@ -5,6 +5,7 @@ mod runconfig;
 mod mini_re;
 mod normalize;
 mod markup;
+mod models;
 mod jobs;
 mod jsonsplit;
 mod seamless;
@@ -166,8 +167,22 @@ impl ApiError {
         };
         json_response(
             self.0,
-            json!({ "error": { "type": kind, "message": self.1 } }),
+            json!({ "error": self.detail(kind) }),
         )
+    }
+
+    /// The `error` object, with the field and code a client can act on where there are any.
+    fn detail(self, kind: &str) -> Value {
+        let mut error = json!({"type": kind, "message": self.1});
+        if self.is_other_model() {
+            error["param"] = "model".into();
+            error["code"] = "model_not_found".into();
+        }
+        error
+    }
+
+    fn is_other_model(&self) -> bool {
+        self.0 == StatusCode::NOT_FOUND && self.1.starts_with("The model '")
     }
 }
 
@@ -210,7 +225,7 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
             api.authorize(request.headers())?;
             // `?model=NAME`: only the served model (Python: svc.model_names())
             let asked = request.uri().query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("model="))).map(str::to_owned);
-            if asked.as_deref().is_some_and(|m| m != api.model.as_ref()) {
+            if asked.as_deref().is_some_and(|m| !models::known(&api.model, m)) {
                 return Err(api_error(StatusCode::NOT_FOUND, "model not found"));
             }
             if !api.loaded() {
@@ -249,7 +264,7 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
         (&Method::GET, path) if path.starts_with("/v1/models/") || path.starts_with("/models/") => {
             api.authorize(request.headers())?;
             let id = path.split_once("/models/").unwrap().1;
-            if api.loaded() && id == api.model.as_ref() {
+            if api.loaded() && models::known(&api.model, id) {
                 Ok(json_response(StatusCode::OK, api.model()))
             } else {
                 Err(api_error(StatusCode::NOT_FOUND, "model not found"))
@@ -270,6 +285,15 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
         (&Method::POST, "/v1/messages/count_tokens" | "/v1/v1/messages/count_tokens") => {
             let reply = async { chat::messages_api::count_tokens(api.clone(), read_body(&api, request).await?.1).await };
             Ok(reply.await.unwrap_or_else(chat::messages_api::error_response))
+        }
+        (&Method::POST, "/v1/responses") => {
+            let reply = async { chat::responses_api::handle(api.clone(), read_body(&api, request).await?.1).await };
+            Ok(reply.await.unwrap_or_else(|e| e.response()))
+        }
+        // retrieve, delete, cancel, compact: nothing is stored
+        (&Method::POST, path) if path.starts_with("/v1/responses/") => {
+            read_body(&api, request).await?;
+            Ok(chat::responses_api::plain(StatusCode::NOT_FOUND, "this server keeps no responses (stateless); send the whole conversation to POST /v1/responses", Some("not_found")))
         }
         _ => Err(api_error(StatusCode::NOT_FOUND, "not found")),
     }

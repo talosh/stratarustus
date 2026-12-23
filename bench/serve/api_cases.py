@@ -123,3 +123,83 @@ SETS["messages"] = [
 ]
 # the count has no stream
 SETS["messages"] = [(n, p, {**b, "stream": False} if p == COUNT else b, w) for n, p, b, w in SETS["messages"]]
+
+# ---------------------------------------------------------------------------------------------------- OpenAI's Responses API
+RESP = "/v1/responses"
+LOW = {"reasoning": {"effort": "none"}}
+RTOOLS = [{"type": "function", "name": "read_file", "description": "Read.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "lines": {"type": "integer"}}}},
+          {"type": "namespace", "name": "docs", "description": "The docs.", "tools": [{"name": "find", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}, {"type": "custom", "name": "run", "description": "Runs."}]},
+          {"type": "custom", "name": "patch", "description": "Apply.", "format": {"type": "grammar", "syntax": "lark", "definition": "start: x"}},
+          {"type": "web_search"}, {"type": "tool_search", "execution": "client", "description": "Find tools."}, {"type": "tool_search"}]
+
+
+def resp(name, passes, **extra):
+    return (name, RESP, {"model": "x", "input": "go", "max_output_tokens": 4000, **extra}, passes)
+
+
+I = lambda role, content: {"type": "message", "role": role, "content": content}
+fcall = lambda i, name, args, **kw: {"type": "function_call", "call_id": i, "name": name, "arguments": args, **kw}
+fout = lambda i, out: {"type": "function_call_output", "call_id": i, "output": out}
+think = lambda t: {"type": "reasoning", "id": "rs_1", "summary": [], "content": [{"type": "reasoning_text", "text": t}]}
+RT = {"tools": RTOOLS, **LOW}
+FOUND = {"type": "tool_search_output", "call_id": "s1", "tools": [{"type": "namespace", "name": "mail", "description": "Mail.", "tools": [{"type": "function", "name": "send", "parameters": {"type": "object", "properties": {"to": {"type": "string"}}}}]}, {"type": "function", "name": "later"}]}
+SEARCH = {"type": "tool_search_call", "call_id": "s1", "execution": "client", "arguments": {"query": "mail"}}
+import base64 as _b, json as _j
+SEALED = "strata.r1:" + _b.b64encode(_j.dumps({"text": "sealed thought é"}, ensure_ascii=False).encode()).decode()
+RSCHEMA = {"text": {"format": {"type": "json_schema", "name": "answer", "strict": True, "schema": SCHEMA["json_schema"]["schema"]}}}
+SETS["responses"] = [
+    resp("plain", ["Hello there." + END], **LOW),
+    resp("thinking by default", ["Easy.\n</think>\n\nHello." + END]),
+    resp("thinking, encrypted wanted", ["Easy \u00e9.\n</think>\n\nHello." + END], include=["reasoning.encrypted_content"], reasoning={"effort": "low", "summary": "auto"}),
+    resp("cut by the limit", ["Hello there"], **LOW),
+    resp("cut in the thinking", ["Hmm, let"]),
+    resp("no cap", ["Ok." + END], **{**LOW, "max_output_tokens": -1}),
+    resp("a whole float cap", ["Ok." + END], **{**LOW, "max_output_tokens": 4096.0}),
+    resp("one call", ["Let me look.\n" + GOOD + END], **RT),
+    resp("two calls after thinking", ["Look.\n</think>\n\n" + GOOD + "\n" + call("docs.find", param("q", "\u00e9\"")) + END], tools=RTOOLS),
+    resp("a custom call", [call("patch", param("input", "line 1\nline 2")) + END], **RT),
+    resp("a custom call in a namespace", [call("docs.run", param("input", "ls")) + END], **RT),
+    resp("a custom call without input", [call("patch", param("other", "x")) + END], **RT),
+    resp("a client tool search", [call("tool_search", param("query", "mail")) + END], **RT),
+    resp("an undeclared call", [call("nope", param("q", "a")) + END], **RT),
+    resp("a call cut by the limit", ["<tool_call>\n<function=read_file>\n<parameter=path>\nlong/pa"], **RT),
+    resp("a custom call cut by the limit", ["<tool_call>\n<function=patch>\n<parameter=input>\nlong/pa"], **RT),
+    resp("tool_choice required", [call("read_file", param("path", "a"))[len("<tool_call>\n"):] + END], tool_choice="required", **RT),
+    resp("tool_choice by name", [param("path", "a") + "</function>\n</tool_call>" + END], tool_choice={"type": "function", "name": "read_file"}, **RT),
+    resp("tool_choice none", ["No." + END], tool_choice="none", **RT),
+    resp("tool_choice none as an object", ["No." + END], tool_choice={"type": "none"}, **RT),
+    resp("the echoed settings", ["Ok." + END], instructions="Be brief.", metadata={"a": "b"}, temperature=0.5, top_p=0.9, parallel_tool_calls=False, user="me", store=True, **LOW),
+    resp("a conversation", ["Done." + END], instructions="Be brief.", input=[I("developer", "Rules."), I("user", [{"type": "input_text", "text": "go"}, {"type": "input_text", "text": " on"}]), think("Look."), I("assistant", [{"type": "output_text", "text": "Reading."}]),
+         fcall("c1", "read_file", '{"path": "a"}'), fcall("c2", "find", '{"q": "b"}', namespace="docs"), fout("c2", "two"), fout("c1", [{"type": "input_text", "text": "one"}]), I("system", "late note"), I("user", "next")], **RT),
+    resp("reasoning sealed by this server", ["Ok." + END], input=[I("user", "a"), {"type": "reasoning", "summary": [], "encrypted_content": SEALED}, I("assistant", "b"), {"type": "reasoning", "summary": [], "encrypted_content": "gAAAAAother"}, I("assistant", "c"), I("user", "d")], **LOW),
+    resp("odd arguments", ["Ok." + END], input=[I("user", "a"), fcall("1", "read_file", "[1, 2]"), fcall("2", "read_file", '{"path": "a", "li'), fcall("3", "read_file", "plain"), fcall("4", "read_file", {"path": "o"}), fcall("5", "read_file", ""),
+         fout("5", {"a": 1.0, "b": "\u00e9"}), fout("1", "x"), fout("9", "?"), fout("2", None)], **RT),
+    resp("custom calls in the history", ["Ok." + END], input=[I("user", "a"), {"type": "custom_tool_call", "call_id": "1", "name": "patch", "input": "x"}, {"type": "custom_tool_call_output", "call_id": "1", "output": "ok"}], **RT),
+    resp("agents", ["Ok." + END], input=[I("user", "a"), {"type": "multi_agent_call", "call_id": "1", "action": "spawn", "arguments": "{}"}, {"type": "agent_message", "author": "w1", "content": [{"type": "input_text", "text": "half"}]},
+         {"type": "multi_agent_call_output", "call_id": "1", "output": "started"}, {"type": "agent_message", "content": [{"type": "input_text", "text": "Message Type: x\n"}, {"type": "encrypted_content", "encrypted_content": "gAAAAA" + "a" * 80}, {"type": "encrypted_content", "encrypted_content": "plain task"}]},
+         {"type": "agent_message", "content": "to me"}], **LOW),
+    resp("a search and a found tool", [call("mail.send", param("to", "me")) + END], input=[I("user", "a"), SEARCH, FOUND], **RT),
+    resp("a tool found twice", ["Ok." + END], input=[I("user", "a"), SEARCH, FOUND, {**SEARCH, "call_id": "s2"}, {**FOUND, "call_id": "s2"}, {**SEARCH, "call_id": "s3"}, {"type": "tool_search_output", "call_id": "s3", "tools": []}], **RT),
+    resp("additional tools", [call("extra", param("a", "b")) + END], input=[I("user", "a"), {"type": "additional_tools", "tools": [{"type": "function", "name": "extra", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}]}], **LOW),
+    resp("a call of a tool no longer listed", [call("old.one", param("a", "1")) + END], input=[I("user", "go"), fcall("t1", "one", '{"a": "1"}', namespace="old"), fout("t1", "ok")], **RT),
+    resp("a compaction trigger", ["Ok." + END], input=[I("user", "a"), {"type": "compaction_trigger"}, {"type": "compaction_trigger", "prompt": "Sum up."}, {"type": "compaction_trigger", "content": "Now."}], **LOW),
+    resp("a stop string", ["one STOP two" + END], stop=["STOP"], **LOW),
+    resp("a schema", ['{"n": 3}' + END], **RSCHEMA, **LOW),
+    resp("a schema, thinking", ['Easy.\n</think>\n\n```json\n{"n": 3}\n```' + END], **RSCHEMA),
+    resp("a schema, not JSON", ["No." + END], **RSCHEMA, **LOW),
+    resp("a schema, cut", ['{"n": 3'], **RSCHEMA, **LOW),
+    resp("a schema, a call first", ["Looking.\n" + GOOD + END], **RSCHEMA, **RT),
+    resp("text format text", ["Ok." + END], text={"format": {"type": "text"}, "verbosity": "low"}, **LOW),
+    resp("another family's model", [], **{**LOW, "model": "hy4-flash-sq-64"}),
+    ("a stored response", RESP + "/resp_1/cancel", {"stream": False}, []),
+    *[resp("refused: " + n, [], **{**LOW, **e}) for n, e in {
+        "no input": {"input": None}, "input is a number": {"input": 3}, "an item is a word": {"input": ["x"]}, "an unknown item": {"input": [{"type": "xyz"}]}, "an item without a type": {"input": [{"a": 1}]},
+        "an unknown role": {"input": [I("robot", "x")]}, "an item reference": {"input": [{"type": "item_reference", "id": "x"}]}, "a file part": {"input": [I("user", [{"type": "input_file", "file_id": "x"}])]},
+        "a picture by id": {"input": [I("user", [{"type": "input_image", "file_id": "x"}])]}, "damaged sealed thinking": {"input": [{"type": "reasoning", "encrypted_content": "strata.r1:!!!!"}]}, "a call without a name": {"input": [{"type": "function_call", "call_id": "1"}]},
+        "previous_response_id": {"previous_response_id": "x"}, "conversation": {"conversation": "x"}, "background": {"background": True}, "prompt": {"prompt": {"id": "x"}}, "a fraction of a token": {"max_output_tokens": 2.5},
+        "reasoning is a word": {"reasoning": "high"}, "an unknown effort": {"reasoning": {"effort": "huge"}}, "tools is a word": {"tools": "x"}, "a tool without a type": {"tools": [{"name": "x"}]}, "a tool without a name": {"tools": [{"type": "function"}]},
+        "text is a word": {"text": "x"}, "an unknown format": {"text": {"format": {"type": "xml"}}}, "a schema without a name": {"text": {"format": {"type": "json_schema", "schema": {}}}}, "temperature is a word": {"temperature": "hot"},
+        "a bad budget": {"reasoning_budget_tokens": 2.5}, "loop passes": {"loop_passes": 2}}.items()],
+]
+SETS["markup"] += [chat("another family's model", [], model="inkling-2-mini-sq-10"), chat("a size name", [], model="iq3_s"), chat("this family's size", ["Ok." + END], model="gpt-4", **OFF), chat("loop passes 2", [], loop_passes=2), chat("a bad budget, no thinking", [], reasoning_budget_tokens=2.5, **OFF), chat("ignored fields", ["Ok." + END], n_predict=3, ignore_eos=True, functions=[], thinking={"type": "x"}, output_config={}, strata_effort="x", **OFF)]
+SETS["messages"] += [msg("another family's model", [], model="qwen3.6-35b-a3b-q4", **NOTHINK)]

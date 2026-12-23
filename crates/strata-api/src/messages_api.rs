@@ -243,7 +243,7 @@ pub fn error_response(error: ApiError) -> HttpResponse {
         _ => "server_error",
     };
     let id = format!("req_{}", hex_id(12));
-    let mut response = json_response(status, json!({"type": "error", "error": {"type": kind, "message": error.1}, "request_id": id}));
+    let mut response = json_response(status, json!({"type": "error", "error": error.detail(kind), "request_id": id}));
     response.headers_mut().insert("request-id", id.parse().expect("ASCII"));
     response
 }
@@ -278,6 +278,7 @@ pub async fn count_tokens(api: Api, body: hyper::body::Bytes) -> Result<HttpResp
 pub async fn handle(api: Api, body: hyper::body::Bytes) -> Result<HttpResponse, ApiError> {
     let Converted { mut request, messages, callable, deferred, asked } =
         tokio::task::spawn_blocking(move || convert(&body)).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "request parsing failed"))??;
+    let model = model_name(&api, &request)?;
     if !api.loaded() {
         return Err(unavailable());
     }
@@ -293,7 +294,7 @@ pub async fn handle(api: Api, body: hyper::body::Bytes) -> Result<HttpResponse, 
     let n = prep.ids.len();
     let stops = stops_of(&mut request);
     let reader = begin(&api, &mut request, tokenizer, stops, prep, None, deferred).map_err(|e| overflow(e, n, api.context()))?;
-    let events = Events { model: api.model.to_string(), prompt: n, index: -1, open: None, streamed: HashSet::new() };
+    let events = Events { model, prompt: n, index: -1, open: None, streamed: HashSet::new() };
     if request.stream {
         let (out, rx) = mpsc::channel(8);
         tokio::spawn(stream(reader, events, out));

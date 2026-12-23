@@ -16,6 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
+#[path = "responses_api.rs"]
+pub mod responses_api;
 #[path = "messages_api.rs"]
 pub mod messages_api;
 
@@ -638,6 +640,14 @@ fn typed_with(mut object: Map<String, Value>, bias: std::collections::BTreeMap<u
     Ok(request)
 }
 
+/// The name the reply carries; a 404 when the request names another Strata model.
+fn model_name(api: &Api, request: &Request) -> Result<String, ApiError> {
+    match crate::models::mismatch(&api.model, request.model.as_deref()) {
+        Some(message) => Err(api_error(StatusCode::NOT_FOUND, message)),
+        None => Ok(crate::models::answer_name(&api.model, request.model.as_deref())),
+    }
+}
+
 /// The request's stop strings, taken out of it.
 fn stops_of(request: &mut Request) -> Vec<String> {
     let mut stops = match request.stop.take() {
@@ -723,6 +733,7 @@ pub async fn handle(api: Api, headers: hyper::HeaderMap, body: hyper::body::Byte
         .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "request parsing failed"))??;
     lap("parse (whole, with the hand-over to the pool)", &mut clock);
+    model_name(&api, &request)?;
     let header_on = headers
         .get("x-strata-seamless")
         .and_then(|v| v.to_str().ok())
@@ -988,7 +999,7 @@ async fn finish(
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ),
         created: created.as_secs(),
-        model: api.model.clone(),
+        model: crate::models::answer_name(&api.model, request.model.as_deref()).into(),
     };
     if request.stream {
         let include_usage = request.stream_options.is_some_and(|s| s.include_usage);
@@ -1098,7 +1109,8 @@ fn begin(
     // the thinking budget (a 400 for a bad one, before the request is queued), and the forced call's opening: with thinking on it is written
     // after the thinking, a pass later (without thinking the prompt ends with it)
     let max_new = generation.max_tokens;
-    let budget = if thinking { thinking_budget(explicit_budget(&request.extra)?, max_new, answer_room()) } else { None };
+    let asked = explicit_budget(&request.extra)?;
+    let budget = if thinking { thinking_budget(asked, max_new, answer_room()) } else { None };
     let (turn_tx, turn_rx) = oneshot::channel();
     // `/metrics`: this request is the running one from the moment it has the engine's turn (see `submit_pass`)
     let live = api.metrics.prepare();

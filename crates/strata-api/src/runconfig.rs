@@ -119,7 +119,7 @@ pub struct Start {
 }
 
 /// Settings of the Python server that would change what this one does and that it does not have: refused, not ignored.
-const REFUSED: [&str; 9] = ["replicas", "split_serve", "user_args", "api_keys", "lazy_load", "idle_unload_s", "reasoning_budget_tokens", "max_tokens", "min_tokens"];
+const REFUSED: [&str; 14] = ["codex_thread_titles", "codex_compaction_cache", "reasoning_close_retry", "reasoning_loop_recovery", "slot_save_path", "replicas", "split_serve", "user_args", "api_keys", "lazy_load", "idle_unload_s", "reasoning_budget_tokens", "max_tokens", "min_tokens"];
 
 /// The thinking level of a request that names none (`qwen4_kind.effort_default`): `reasoning_effort`, else `effort`, else `thinking` (on = high). A `thinking`
 /// that a person switched off wins over a left-over `effort`.
@@ -205,6 +205,18 @@ pub fn start(text: &str, path: &Path, launch_dir: &Path, host: Option<&str>, por
             Sampling::parse(block)?;
             env.push((name.into(), block.to_string().into()));
         }
+    }
+    let names: Vec<&str> = match cfg.get("aliases") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => s.split(',').collect(),
+        Some(Value::Array(a)) if a.iter().all(Value::is_string) => a.iter().filter_map(Value::as_str).collect(),
+        Some(_) => return Err("config \"aliases\": expected a list of model names".into()),
+    };
+    if !names.is_empty() {
+        env.push(("STRATA_API_ALIASES".into(), names.join(",").into()));
+    }
+    if cfg.get("strict_model") == Some(&Value::Bool(true)) {
+        env.push(("STRATA_STRICT_MODEL".into(), "1".into()));
     }
     if let Some(level) = level(&cfg) {
         env.push(("STRATA_API_EFFORT".into(), level.into()));
