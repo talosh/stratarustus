@@ -1,0 +1,120 @@
+{
+ "compared": 19,
+ "different": 0,
+ "results": [
+  {
+   "phase": "wait",
+   "step": "waiting request (JSON)",
+   "what": "status and header",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (JSON)",
+   "what": "both waited for the job",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (JSON)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (JSON)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (JSON)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "stream (wait comments, text, finish)",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "the first wait comment (Python)",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "the early header (Python)",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "request after the wait (stream)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "request after the wait (stream)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "request after the wait (stream)",
+   "what": "stream (wait comments, text, finish)",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "request after the wait (stream)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "request after the wait (stream)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "request after the wait (stream)",
+   "what": "journal",
+   "equal": true
+  }
+ ]
+}

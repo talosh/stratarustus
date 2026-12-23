@@ -1,0 +1,4280 @@
+{
+ "cases": 50,
+ "different": 0,
+ "results": [
+  {
+   "case": "stream-usage-progress",
+   "same": true,
+   "python": [
+    200,
+    {
+     "chunks": [
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content",
+          "role"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": "stop"
+        }
+       ],
+       "timings": {
+        "cache_n": 0,
+        "prompt_n": 24,
+        "prompt_ms": null,
+        "prompt_per_token_ms": null,
+        "prompt_per_second": null,
+        "predicted_n": 6,
+        "predicted_ms": null,
+        "predicted_per_token_ms": null,
+        "predicted_per_second": null,
+        "draft_n": 0,
+        "draft_n_accepted": 0
+       }
+      },
+      {
+       "object": "<str>",
+       "choices": [],
+       "usage": {
+        "prompt_tokens": 24,
+        "completion_tokens": 6,
+        "total_tokens": 30,
+        "completion_tokens_details": {
+         "reasoning_tokens": 0
+        }
+       },
+       "usage_cached": true
+      }
+     ],
+     "done": true,
+     "ctype": "text/event-stream"
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "chunks": [
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content",
+          "role"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": "stop"
+        }
+       ],
+       "timings": {
+        "cache_n": 0,
+        "prompt_n": 24,
+        "prompt_ms": null,
+        "prompt_per_token_ms": null,
+        "prompt_per_second": null,
+        "predicted_n": 6,
+        "predicted_ms": null,
+        "predicted_per_token_ms": null,
+        "predicted_per_second": null,
+        "draft_n": 0,
+        "draft_n_accepted": 0
+       }
+      },
+      {
+       "object": "<str>",
+       "choices": [],
+       "usage": {
+        "prompt_tokens": 24,
+        "completion_tokens": 6,
+        "total_tokens": 30,
+        "completion_tokens_details": {
+         "reasoning_tokens": 0
+        }
+       },
+       "usage_cached": true
+      }
+     ],
+     "done": true,
+     "ctype": "text/event-stream"
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "stream-usage-progress-big",
+   "same": true,
+   "python": [
+    200,
+    {
+     "chunks": [
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content",
+          "role"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": null
+        }
+       ],
+       "prompt_progress": {
+        "total": 6954,
+        "cache": 16,
+        "processed": 272,
+        "time_ms": null
+       }
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": "stop"
+        }
+       ],
+       "timings": {
+        "cache_n": 16,
+        "prompt_n": 6938,
+        "prompt_ms": null,
+        "prompt_per_token_ms": null,
+        "prompt_per_second": null,
+        "predicted_n": 6,
+        "predicted_ms": null,
+        "predicted_per_token_ms": null,
+        "predicted_per_second": null,
+        "draft_n": 0,
+        "draft_n_accepted": 0
+       }
+      },
+      {
+       "object": "<str>",
+       "choices": [],
+       "usage": {
+        "prompt_tokens": 6954,
+        "completion_tokens": 6,
+        "total_tokens": 6960,
+        "completion_tokens_details": {
+         "reasoning_tokens": 0
+        }
+       },
+       "usage_cached": true
+      }
+     ],
+     "done": true,
+     "ctype": "text/event-stream"
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "chunks": [
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content",
+          "role"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": null
+        }
+       ],
+       "prompt_progress": {
+        "total": 6954,
+        "cache": 16,
+        "processed": 272,
+        "time_ms": null
+       }
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": "stop"
+        }
+       ],
+       "timings": {
+        "cache_n": 16,
+        "prompt_n": 6938,
+        "prompt_ms": null,
+        "prompt_per_token_ms": null,
+        "prompt_per_second": null,
+        "predicted_n": 6,
+        "predicted_ms": null,
+        "predicted_per_token_ms": null,
+        "predicted_per_second": null,
+        "draft_n": 0,
+        "draft_n_accepted": 0
+       }
+      },
+      {
+       "object": "<str>",
+       "choices": [],
+       "usage": {
+        "prompt_tokens": 6954,
+        "completion_tokens": 6,
+        "total_tokens": 6960,
+        "completion_tokens_details": {
+         "reasoning_tokens": 0
+        }
+       },
+       "usage_cached": true
+      }
+     ],
+     "done": true,
+     "ctype": "text/event-stream"
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     [],
+     6954
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     [],
+     6954
+    ]
+   ]
+  },
+  {
+   "case": "stream-no-usage-option",
+   "same": true,
+   "python": [
+    200,
+    {
+     "chunks": [
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content",
+          "role"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": "stop"
+        }
+       ],
+       "usage": {
+        "prompt_tokens": 24,
+        "completion_tokens": 6,
+        "total_tokens": 30,
+        "completion_tokens_details": {
+         "reasoning_tokens": 0
+        }
+       },
+       "usage_cached": true,
+       "timings": {
+        "cache_n": 16,
+        "prompt_n": 8,
+        "prompt_ms": null,
+        "prompt_per_token_ms": null,
+        "prompt_per_second": null,
+        "predicted_n": 6,
+        "predicted_ms": null,
+        "predicted_per_token_ms": null,
+        "predicted_per_second": null,
+        "draft_n": 0,
+        "draft_n_accepted": 0
+       }
+      }
+     ],
+     "done": true,
+     "ctype": "text/event-stream"
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "chunks": [
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content",
+          "role"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": "stop"
+        }
+       ],
+       "usage": {
+        "prompt_tokens": 24,
+        "completion_tokens": 6,
+        "total_tokens": 30,
+        "completion_tokens_details": {
+         "reasoning_tokens": 0
+        }
+       },
+       "usage_cached": true,
+       "timings": {
+        "cache_n": 16,
+        "prompt_n": 8,
+        "prompt_ms": null,
+        "prompt_per_token_ms": null,
+        "prompt_per_second": null,
+        "predicted_n": 6,
+        "predicted_ms": null,
+        "predicted_per_token_ms": null,
+        "predicted_per_second": null,
+        "draft_n": 0,
+        "draft_n_accepted": 0
+       }
+      }
+     ],
+     "done": true,
+     "ctype": "text/event-stream"
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "stream-progress-without-stream-flag-json",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 6,
+       "total_tokens": 30,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 6,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 6,
+       "total_tokens": 30,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 6,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "stream-think-answer",
+   "same": true,
+   "python": [
+    200,
+    {
+     "chunks": [
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content",
+          "role"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "reasoning_content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "reasoning_content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "reasoning_content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "reasoning_content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": "stop"
+        }
+       ],
+       "timings": {
+        "cache_n": 0,
+        "prompt_n": 23,
+        "prompt_ms": null,
+        "prompt_per_token_ms": null,
+        "prompt_per_second": null,
+        "predicted_n": 14,
+        "predicted_ms": null,
+        "predicted_per_token_ms": null,
+        "predicted_per_second": null,
+        "draft_n": 0,
+        "draft_n_accepted": 0
+       }
+      },
+      {
+       "object": "<str>",
+       "choices": [],
+       "usage": {
+        "prompt_tokens": 23,
+        "completion_tokens": 14,
+        "total_tokens": 37,
+        "completion_tokens_details": {
+         "reasoning_tokens": 5
+        }
+       },
+       "usage_cached": true
+      }
+     ],
+     "done": true,
+     "ctype": "text/event-stream"
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "chunks": [
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content",
+          "role"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "reasoning_content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "reasoning_content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "reasoning_content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "reasoning_content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": "stop"
+        }
+       ],
+       "timings": {
+        "cache_n": 0,
+        "prompt_n": 23,
+        "prompt_ms": null,
+        "prompt_per_token_ms": null,
+        "prompt_per_second": null,
+        "predicted_n": 14,
+        "predicted_ms": null,
+        "predicted_per_token_ms": null,
+        "predicted_per_second": null,
+        "draft_n": 0,
+        "draft_n_accepted": 0
+       }
+      },
+      {
+       "object": "<str>",
+       "choices": [],
+       "usage": {
+        "prompt_tokens": 23,
+        "completion_tokens": 14,
+        "total_tokens": 37,
+        "completion_tokens_details": {
+         "reasoning_tokens": 5
+        }
+       },
+       "usage_cached": true
+      }
+     ],
+     "done": true,
+     "ctype": "text/event-stream"
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     [],
+     23
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     [],
+     23
+    ]
+   ]
+  },
+  {
+   "case": "stream-tool",
+   "same": true,
+   "python": [
+    200,
+    {
+     "chunks": [
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content",
+          "role"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "tool_calls"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "tool_calls"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "tool_calls"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "tool_calls"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "tool_calls"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "tool_calls"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": "tool_calls"
+        }
+       ],
+       "timings": {
+        "cache_n": 0,
+        "prompt_n": 262,
+        "prompt_ms": null,
+        "prompt_per_token_ms": null,
+        "prompt_per_second": null,
+        "predicted_n": 28,
+        "predicted_ms": null,
+        "predicted_per_token_ms": null,
+        "predicted_per_second": null,
+        "draft_n": 0,
+        "draft_n_accepted": 0
+       }
+      },
+      {
+       "object": "<str>",
+       "choices": [],
+       "usage": {
+        "prompt_tokens": 262,
+        "completion_tokens": 28,
+        "total_tokens": 290,
+        "completion_tokens_details": {
+         "reasoning_tokens": 1
+        }
+       },
+       "usage_cached": true
+      }
+     ],
+     "done": true,
+     "ctype": "text/event-stream"
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "chunks": [
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content",
+          "role"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "tool_calls"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "tool_calls"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "tool_calls"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "tool_calls"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "tool_calls"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "tool_calls"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": "tool_calls"
+        }
+       ],
+       "timings": {
+        "cache_n": 0,
+        "prompt_n": 262,
+        "prompt_ms": null,
+        "prompt_per_token_ms": null,
+        "prompt_per_second": null,
+        "predicted_n": 28,
+        "predicted_ms": null,
+        "predicted_per_token_ms": null,
+        "predicted_per_second": null,
+        "draft_n": 0,
+        "draft_n_accepted": 0
+       }
+      },
+      {
+       "object": "<str>",
+       "choices": [],
+       "usage": {
+        "prompt_tokens": 262,
+        "completion_tokens": 28,
+        "total_tokens": 290,
+        "completion_tokens_details": {
+         "reasoning_tokens": 1
+        }
+       },
+       "usage_cached": true
+      }
+     ],
+     "done": true,
+     "ctype": "text/event-stream"
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     [],
+     262
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     [],
+     262
+    ]
+   ]
+  },
+  {
+   "case": "json-plain",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 6,
+       "total_tokens": 30,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 0,
+       "prompt_n": 24,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 6,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 6,
+       "total_tokens": 30,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 0,
+       "prompt_n": 24,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 6,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "json-think",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 23,
+       "completion_tokens": 14,
+       "total_tokens": 37,
+       "completion_tokens_details": {
+        "reasoning_tokens": 5
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 0,
+       "prompt_n": 23,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 14,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "reasoning_content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 23,
+       "completion_tokens": 14,
+       "total_tokens": 37,
+       "completion_tokens_details": {
+        "reasoning_tokens": 5
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 0,
+       "prompt_n": 23,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 14,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "reasoning_content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     [],
+     23
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     [],
+     23
+    ]
+   ]
+  },
+  {
+   "case": "checkpoint-false-stream",
+   "same": true,
+   "python": "engine line only",
+   "rust": "engine line only",
+   "gens_python": [
+    [
+     4000,
+     [
+      "ckpt=0"
+     ],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     [
+      "ckpt=0"
+     ],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "checkpoint-false-json",
+   "same": true,
+   "python": "engine line only",
+   "rust": "engine line only",
+   "gens_python": [
+    [
+     4000,
+     [
+      "ckpt=0"
+     ],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     [
+      "ckpt=0"
+     ],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "checkpoint-true",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 0,
+       "prompt_n": 24,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 0,
+       "prompt_n": 24,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "progress-false",
+   "same": true,
+   "python": [
+    200,
+    {
+     "chunks": [
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content",
+          "role"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": "stop"
+        }
+       ],
+       "usage": {
+        "prompt_tokens": 24,
+        "completion_tokens": 2,
+        "total_tokens": 26,
+        "completion_tokens_details": {
+         "reasoning_tokens": 0
+        }
+       },
+       "usage_cached": true,
+       "timings": {
+        "cache_n": 24,
+        "prompt_n": 0,
+        "prompt_ms": null,
+        "prompt_per_token_ms": null,
+        "prompt_per_second": null,
+        "predicted_n": 2,
+        "predicted_ms": null,
+        "predicted_per_token_ms": null,
+        "predicted_per_second": null,
+        "draft_n": 0,
+        "draft_n_accepted": 0
+       }
+      }
+     ],
+     "done": true,
+     "ctype": "text/event-stream"
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "chunks": [
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content",
+          "role"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [
+          "content"
+         ],
+         "finish": null
+        }
+       ]
+      },
+      {
+       "object": "<str>",
+       "choices": [
+        {
+         "delta": [],
+         "finish": "stop"
+        }
+       ],
+       "usage": {
+        "prompt_tokens": 24,
+        "completion_tokens": 2,
+        "total_tokens": 26,
+        "completion_tokens_details": {
+         "reasoning_tokens": 0
+        }
+       },
+       "usage_cached": true,
+       "timings": {
+        "cache_n": 24,
+        "prompt_n": 0,
+        "prompt_ms": null,
+        "prompt_per_token_ms": null,
+        "prompt_per_second": null,
+        "predicted_n": 2,
+        "predicted_ms": null,
+        "predicted_per_token_ms": null,
+        "predicted_per_second": null,
+        "draft_n": 0,
+        "draft_n_accepted": 0
+       }
+      }
+     ],
+     "done": true,
+     "ctype": "text/event-stream"
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "fit-room-5000-max-20000",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 142448,
+       "completion_tokens": 2,
+       "total_tokens": 142450,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 5016,
+       "prompt_n": 137432,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 142448,
+       "completion_tokens": 2,
+       "total_tokens": 142450,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 5016,
+       "prompt_n": 137432,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     5000,
+     [],
+     142448
+    ]
+   ],
+   "gens_rust": [
+    [
+     5000,
+     [],
+     142448
+    ]
+   ]
+  },
+  {
+   "case": "fit-room-5000-no-max",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 142448,
+       "completion_tokens": 2,
+       "total_tokens": 142450,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 142448,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 142448,
+       "completion_tokens": 2,
+       "total_tokens": 142450,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 142448,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     5000,
+     [],
+     142448
+    ]
+   ],
+   "gens_rust": [
+    [
+     5000,
+     [],
+     142448
+    ]
+   ]
+  },
+  {
+   "case": "fit-room-1500-max-20000",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 145948,
+       "completion_tokens": 2,
+       "total_tokens": 145950,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 142440,
+       "prompt_n": 3508,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 145948,
+       "completion_tokens": 2,
+       "total_tokens": 145950,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 142440,
+       "prompt_n": 3508,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     1500,
+     [],
+     145948
+    ]
+   ],
+   "gens_rust": [
+    [
+     1500,
+     [],
+     145948
+    ]
+   ]
+  },
+  {
+   "case": "fit-room-1500-no-max",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 145948,
+       "completion_tokens": 2,
+       "total_tokens": 145950,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 145948,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 145948,
+       "completion_tokens": 2,
+       "total_tokens": 145950,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 145948,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     1500,
+     [],
+     145948
+    ]
+   ],
+   "gens_rust": [
+    [
+     1500,
+     [],
+     145948
+    ]
+   ]
+  },
+  {
+   "case": "fit-room-900-max-20000",
+   "same": true,
+   "python": [
+    400,
+    "request exceeds the context window: the prompt (146548 tokens) leaves 900 of the 147456-token context, fewer than the 1024 an answer needs; Strata never truncates requests. Shorten the conversation, or send max_tokens 900 or less"
+   ],
+   "rust": [
+    400,
+    "request exceeds the context window: the prompt (146548 tokens) leaves 900 of the 147456-token context, fewer than the 1024 an answer needs; Strata never truncates requests. Shorten the conversation, or send max_tokens 900 or less"
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "fit-room-900-no-max",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 146548,
+       "completion_tokens": 2,
+       "total_tokens": 146550,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 145940,
+       "prompt_n": 608,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 146548,
+       "completion_tokens": 2,
+       "total_tokens": 146550,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 145940,
+       "prompt_n": 608,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     900,
+     [],
+     146548
+    ]
+   ],
+   "gens_rust": [
+    [
+     900,
+     [],
+     146548
+    ]
+   ]
+  },
+  {
+   "case": "fit-room-3-max-20000",
+   "same": true,
+   "python": [
+    400,
+    "request exceeds the context window: the prompt (147445 tokens) leaves 3 of the 147456-token context, fewer than the 1024 an answer needs; Strata never truncates requests. Shorten the conversation, or send max_tokens 3 or less"
+   ],
+   "rust": [
+    400,
+    "request exceeds the context window: the prompt (147445 tokens) leaves 3 of the 147456-token context, fewer than the 1024 an answer needs; Strata never truncates requests. Shorten the conversation, or send max_tokens 3 or less"
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "fit-room-3-no-max",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 147445,
+       "completion_tokens": 2,
+       "total_tokens": 147447,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 146540,
+       "prompt_n": 905,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 147445,
+       "completion_tokens": 2,
+       "total_tokens": 147447,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 146540,
+       "prompt_n": 905,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     3,
+     [],
+     147445
+    ]
+   ],
+   "gens_rust": [
+    [
+     3,
+     [],
+     147445
+    ]
+   ]
+  },
+  {
+   "case": "fit-room--50-max-20000",
+   "same": true,
+   "python": [
+    400,
+    "request exceeds the context window: prompt (147498 tokens) leaves no room to answer in the context (147456); requests are never truncated"
+   ],
+   "rust": [
+    400,
+    "request exceeds the context window: prompt (147498 tokens) leaves no room to answer in the context (147456); requests are never truncated"
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "fit-room--50-no-max",
+   "same": true,
+   "python": [
+    400,
+    "request exceeds the context window: prompt (147498 tokens) leaves no room to answer in the context (147456); requests are never truncated"
+   ],
+   "rust": [
+    400,
+    "request exceeds the context window: prompt (147498 tokens) leaves no room to answer in the context (147456); requests are never truncated"
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "fit-short-no-max",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 16,
+       "prompt_n": 8,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 16,
+       "prompt_n": 8,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     147424,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     147424,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "fit-short-huge-max",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     147424,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     147424,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "fit-max-completion-tokens",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     33,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     33,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "fit-max-tokens-zero",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     147424,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     147424,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "fit-max-tokens-minus-one",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     147424,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     147424,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "fit-max-tokens-minus-two",
+   "same": true,
+   "python": [
+    400,
+    "max_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "rust": [
+    400,
+    "max_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "limit-string",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     17,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     17,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "limit-signed-string",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     5,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     5,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "limit-whole-float",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     6,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     6,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "limit-fraction",
+   "same": true,
+   "python": [
+    400,
+    "max_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "rust": [
+    400,
+    "max_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "limit-bool",
+   "same": true,
+   "python": [
+    400,
+    "max_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "rust": [
+    400,
+    "max_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "limit-words",
+   "same": true,
+   "python": [
+    400,
+    "max_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "rust": [
+    400,
+    "max_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "limit-null",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     147424,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     147424,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "limit-list",
+   "same": true,
+   "python": [
+    400,
+    "max_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "rust": [
+    400,
+    "max_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "limit-completion-wins",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     7,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     7,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "limit-completion-zero-falls-back",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     9,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     9,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "limit-completion-minus-one-wins",
+   "same": true,
+   "python": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "shape": {
+      "object": "<str>",
+      "choices": [
+       {
+        "delta": [],
+        "finish": "stop"
+       }
+      ],
+      "usage": {
+       "prompt_tokens": 24,
+       "completion_tokens": 2,
+       "total_tokens": 26,
+       "completion_tokens_details": {
+        "reasoning_tokens": 0
+       }
+      },
+      "usage_cached": true,
+      "timings": {
+       "cache_n": 24,
+       "prompt_n": 0,
+       "prompt_ms": null,
+       "prompt_per_token_ms": null,
+       "prompt_per_second": null,
+       "predicted_n": 2,
+       "predicted_ms": null,
+       "predicted_per_token_ms": null,
+       "predicted_per_second": null,
+       "draft_n": 0,
+       "draft_n_accepted": 0
+      }
+     },
+     "message_keys": [
+      "content",
+      "role"
+     ]
+    }
+   ],
+   "gens_python": [
+    [
+     147424,
+     [],
+     24
+    ]
+   ],
+   "gens_rust": [
+    [
+     147424,
+     [],
+     24
+    ]
+   ]
+  },
+  {
+   "case": "limit-completion-bad",
+   "same": true,
+   "python": [
+    400,
+    "max_completion_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "rust": [
+    400,
+    "max_completion_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "limit-old-bad-new-fine",
+   "same": true,
+   "python": [
+    400,
+    "max_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "rust": [
+    400,
+    "max_tokens must be a whole number, 1 or more, or -1 or 0 for no cap"
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "GET /props",
+   "same": true,
+   "python": [
+    200,
+    {
+     "default_generation_settings": {
+      "n_ctx": 147456,
+      "params": {
+       "temperature": 1.0,
+       "top_p": 0.95,
+       "top_k": 20,
+       "n_predict": -1
+      }
+     },
+     "total_slots": 1,
+     "model_alias": "qwen4-35b-a3b-mock",
+     "chat_template_caps": {
+      "supports_tools": true,
+      "supports_tool_calls": true,
+      "supports_system_role": true,
+      "supports_parallel_tool_calls": true,
+      "supports_preserve_reasoning": true
+     },
+     "modalities": {
+      "vision": false
+     },
+     "models_autoload": true,
+     "is_sleeping": false
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "default_generation_settings": {
+      "n_ctx": 147456,
+      "params": {
+       "temperature": 1.0,
+       "top_p": 0.95,
+       "top_k": 20,
+       "n_predict": -1
+      }
+     },
+     "total_slots": 1,
+     "model_alias": "qwen4-35b-a3b-mock",
+     "chat_template_caps": {
+      "supports_tools": true,
+      "supports_tool_calls": true,
+      "supports_system_role": true,
+      "supports_parallel_tool_calls": true,
+      "supports_preserve_reasoning": true
+     },
+     "modalities": {
+      "vision": false
+     },
+     "models_autoload": true,
+     "is_sleeping": false
+    }
+   ]
+  },
+  {
+   "case": "GET /props?model=nope",
+   "same": true,
+   "python": [
+    404,
+    "model not found"
+   ],
+   "rust": [
+    404,
+    "model not found"
+   ]
+  },
+  {
+   "case": "GET /v1/models",
+   "same": true,
+   "python": [
+    200,
+    {
+     "object": "list",
+     "data": [
+      {
+       "object": "model",
+       "created": "<t>",
+       "owned_by": "strata",
+       "status": {
+        "value": "loaded"
+       },
+       "max_model_len": 147456,
+       "context_length": 147456,
+       "max_context_length": 147456,
+       "limit": {
+        "context": 147456,
+        "output": 147448
+       },
+       "meta": {
+        "n_ctx": 147456,
+        "llamaswap": {
+         "max_output_tokens": 147448
+        }
+       },
+       "architecture": {
+        "input_modalities": [
+         "text"
+        ],
+        "output_modalities": [
+         "text"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "object": "list",
+     "data": [
+      {
+       "object": "model",
+       "created": "<t>",
+       "owned_by": "strata",
+       "status": {
+        "value": "loaded"
+       },
+       "max_model_len": 147456,
+       "context_length": 147456,
+       "max_context_length": 147456,
+       "limit": {
+        "context": 147456,
+        "output": 147448
+       },
+       "meta": {
+        "n_ctx": 147456,
+        "llamaswap": {
+         "max_output_tokens": 147448
+        }
+       },
+       "architecture": {
+        "input_modalities": [
+         "text"
+        ],
+        "output_modalities": [
+         "text"
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "case": "GET /health",
+   "same": true,
+   "python": [
+    200,
+    {
+     "status": "ok",
+     "max_context": 147456,
+     "family": "qwen4",
+     "images": false,
+     "image_generation": false,
+     "loaded": true,
+     "service": "strata"
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "status": "ok",
+     "max_context": 147456,
+     "loaded": true,
+     "family": "qwen4",
+     "service": "strata",
+     "images": false,
+     "image_generation": false
+    }
+   ]
+  },
+  {
+   "case": "GET /no/such/route",
+   "same": true,
+   "python": [
+    404,
+    "not found"
+   ],
+   "rust": [
+    404,
+    "not found"
+   ]
+  },
+  {
+   "case": "GET /metrics",
+   "same": true,
+   "python": {
+    "top": [
+     "conversation_cache",
+     "engine",
+     "hardware",
+     "hardware_static",
+     "history",
+     "live",
+     "requests",
+     "requests_kept",
+     "time",
+     "totals"
+    ],
+    "live": [
+     "elapsed_s",
+     "generated",
+     "max_tokens",
+     "phase",
+     "prefill_tok_s_mean",
+     "prompt_read",
+     "prompt_tokens",
+     "prompt_total",
+     "queued",
+     "reused",
+     "state",
+     "tok_s",
+     "tok_s_mean",
+     "tok_s_window_s"
+    ],
+    "totals": [
+     "decode_ms",
+     "drafts_accepted",
+     "drafts_offered",
+     "output_tokens",
+     "prompt_ms",
+     "prompt_tokens",
+     "requests",
+     "reused",
+     "since"
+    ],
+    "request": [
+     "decode_ms",
+     "decode_tok_s",
+     "drafts_accepted",
+     "drafts_offered",
+     "duration_s",
+     "engine_generated",
+     "file_blobs",
+     "file_mb",
+     "finish",
+     "first_engine_token_s",
+     "gen",
+     "hit_rate",
+     "id",
+     "output_tokens",
+     "pcie_share",
+     "projection",
+     "prompt_ms",
+     "prompt_read",
+     "prompt_tokens",
+     "prompt_total",
+     "ram_blobs",
+     "reasoning_recoveries",
+     "reasoning_repeat_coverage",
+     "reused",
+     "time"
+    ],
+    "counts": {
+     "requests": 32,
+     "prompt_tokens": 884575,
+     "reused": 729724,
+     "output_tokens": 130,
+     "drafts_offered": 0,
+     "drafts_accepted": 0
+    },
+    "last": {
+     "prompt_tokens": 24,
+     "reused": 24,
+     "output_tokens": 2,
+     "finish": "stop",
+     "prompt_total": 24
+    },
+    "state": "idle",
+    "queued": 0,
+    "kept": 32,
+    "engine": {
+     "max_context": 147456,
+     "images": 0
+    }
+   },
+   "rust": {
+    "top": [
+     "conversation_cache",
+     "engine",
+     "hardware",
+     "hardware_static",
+     "history",
+     "live",
+     "requests",
+     "requests_kept",
+     "time",
+     "totals"
+    ],
+    "live": [
+     "elapsed_s",
+     "generated",
+     "max_tokens",
+     "phase",
+     "prefill_tok_s_mean",
+     "prompt_read",
+     "prompt_tokens",
+     "prompt_total",
+     "queued",
+     "reused",
+     "state",
+     "tok_s",
+     "tok_s_mean",
+     "tok_s_window_s"
+    ],
+    "totals": [
+     "decode_ms",
+     "drafts_accepted",
+     "drafts_offered",
+     "output_tokens",
+     "prompt_ms",
+     "prompt_tokens",
+     "requests",
+     "reused",
+     "since"
+    ],
+    "request": [
+     "decode_ms",
+     "decode_tok_s",
+     "drafts_accepted",
+     "drafts_offered",
+     "duration_s",
+     "engine_generated",
+     "file_blobs",
+     "file_mb",
+     "finish",
+     "first_engine_token_s",
+     "gen",
+     "hit_rate",
+     "id",
+     "output_tokens",
+     "pcie_share",
+     "projection",
+     "prompt_ms",
+     "prompt_read",
+     "prompt_tokens",
+     "prompt_total",
+     "ram_blobs",
+     "reasoning_recoveries",
+     "reasoning_repeat_coverage",
+     "reused",
+     "time"
+    ],
+    "counts": {
+     "requests": 32,
+     "prompt_tokens": 884575,
+     "reused": 729724,
+     "output_tokens": 130,
+     "drafts_offered": 0,
+     "drafts_accepted": 0
+    },
+    "last": {
+     "prompt_tokens": 24,
+     "reused": 24,
+     "output_tokens": 2,
+     "finish": "stop",
+     "prompt_total": 24
+    },
+    "state": "idle",
+    "queued": 0,
+    "kept": 32,
+    "engine": {
+     "max_context": 147456,
+     "images": 0
+    }
+   }
+  },
+  {
+   "case": "GET /metrics/prometheus (Prometheus names)",
+   "same": true,
+   "missing_in_rust": [],
+   "extra_in_rust": []
+  },
+  {
+   "case": "GET /metrics (Prometheus names)",
+   "same": true,
+   "missing_in_rust": [],
+   "extra_in_rust": []
+  },
+  {
+   "case": "GET /props chat_template",
+   "same": true,
+   "lengths": {
+    "python": 11670,
+    "rust": 11670
+   }
+  }
+ ]
+}
