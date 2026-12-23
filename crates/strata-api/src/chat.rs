@@ -41,8 +41,8 @@ pub struct Request {
     reasoning: Option<Reasoning>,
     #[serde(default)]
     chat_template_kwargs: TemplateOptions,
-    max_tokens: Option<i64>,
-    max_completion_tokens: Option<i64>,
+    max_tokens: Option<Value>,
+    max_completion_tokens: Option<Value>,
     #[serde(default)]
     stream: bool,
     stream_options: Option<StreamOptions>,
@@ -451,23 +451,33 @@ pub async fn handle(api: Api, headers: hyper::HeaderMap, body: hyper::body::Byte
 
 /// The engine request for a prepared prompt: the output limit and the sampling settings (the Python server's defaults by thinking mode).
 pub fn generate_for(request: &mut Request, prompt_ids: Vec<u32>, thinking: bool, context: usize) -> Result<Generate, ApiError> {
-    let available = context.saturating_sub(prompt_ids.len());
-    if available == 0 {
-        return Err(bad(format!("request exceeds the context window: prompt ({} tokens) leaves no room to answer in the context ({context}); requests are never truncated", prompt_ids.len())));
-    }
-    if [request.max_completion_tokens, request.max_tokens]
-        .into_iter()
-        .flatten()
-        .any(|n| n < -1)
-    {
-        return Err(bad("invalid output token limit"));
-    }
-    let max_tokens = request
-        .max_completion_tokens
-        .filter(|n| *n != 0)
-        .or(request.max_tokens)
-        .filter(|n| *n > 0)
-        .map_or(available, |n| available.min(n as usize));
+    // both are checked, whichever is used (Python: max_completion_tokens first, and it wins when it is not 0 or -1)
+    let limit_new = token_limit(request.max_completion_tokens.as_ref(), "max_completion_tokens")?;
+    let limit_old = token_limit(request.max_tokens.as_ref(), "max_tokens")?;
+    // What fits (Python `Service.prepare`, "fit_max_tokens"): the room is the context less the engine's margin and the prompt; no limit asked for is the
+    // whole room; a limit over the room is shortened to it, unless the room is less than an answer needs (thinking plus an answer or a call: 1,024
+    // tokens, at most a quarter of a small context): then it is a 400 that says so, which is what makes a client compact its conversation (#5924).
+    let n = prompt_ids.len();
+    let room = context as i64 - CTX_SLACK as i64 - n as i64;
+    let no_room = || bad(format!("request exceeds the context window: prompt ({n} tokens) leaves no room to answer in the context ({context}); requests are never truncated"));
+    // Python: `limit_new or limit_old or 0`: -1 is a limit that means the rest, and it wins over a later one
+    let asked = [limit_new, limit_old].into_iter().flatten().find(|n| *n != 0).filter(|n| *n > 0).map(|n| n as usize);
+    let max_tokens = match asked {
+        _ if room < 1 => return Err(no_room()),
+        None => room as usize,
+        Some(m) if m as i64 > room => {
+            let floor = FIT_MIN_ROOM.min(context.saturating_sub(CTX_SLACK) / 4).max(1);
+            if (room as usize) < floor {
+                return Err(bad(format!(
+                    "request exceeds the context window: the prompt ({n} tokens) leaves {room} of the {context}-token context, fewer than the {floor} an answer needs; \
+                     Strata never truncates requests. Shorten the conversation, or send max_tokens {room} or less"
+                )));
+            }
+            eprintln!("[strata] max_tokens {m} shortened to {room}: the prompt ({n} tokens) leaves that much of the context ({context}); \"fit_max_tokens\": false answers 400 instead");
+            room as usize
+        }
+        Some(m) => m,
+    };
     if request.top_logprobs.is_some() && !request.logprobs {
         return Err(bad("top_logprobs requires logprobs"));
     }
@@ -624,6 +634,33 @@ async fn settle(
         _ => Ok((view, prep, Some((sc.replaced, sc.base_key.clone())))),
     }
 }
+
+/// A reply's token limit (Python `token_limit`, #4037): a whole number, 1 or more, or -1 / 0 for no cap. A whole number written as a float (4096.0) or as
+/// a string of digits with an optional sign ("1024") is converted; a boolean, a fraction, any other string or type is refused. None (absent or null) stays None.
+fn token_limit(value: Option<&Value>, name: &str) -> Result<Option<i64>, ApiError> {
+    let refuse = || bad(format!("{name} must be a whole number, 1 or more, or -1 or 0 for no cap"));
+    let number = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 9.0e18).map(|f| f as i64)),
+        Some(Value::String(text)) => {
+            let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                None
+            } else {
+                text.parse::<i64>().ok()
+            }
+        }
+        Some(_) => None,
+    };
+    match number {
+        Some(n) if n >= -1 => Ok(Some(n)),
+        _ => Err(refuse()),
+    }
+}
+
+/// `CTX_SLACK` and `FIT_MIN_ROOM` of the Python server (server_parts/base.py)
+const CTX_SLACK: usize = 8;
+const FIT_MIN_ROOM: usize = 1024;
 
 /// The engine request for a prepared prompt and its answer: a JSON body, or (`out` given) the stream written into `out`.
 async fn finish(

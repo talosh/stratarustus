@@ -1,0 +1,63 @@
+{
+ "main_turns": 142,
+ "main_ok": 142,
+ "main_failed": [],
+ "empty_replies": 0,
+ "ttft_p50_s": 0.75,
+ "ttft_p95_s": 24.45,
+ "ttft_p99_s": 31.51,
+ "ttft_max_s": 31.92,
+ "max_prompt_tokens": 115621,
+ "task_recall": "0/0",
+ "recall": "6/6",
+ "recall_by_age": {
+  "1-2": [
+   1,
+   1
+  ],
+  "3-5": [
+   2,
+   2
+  ],
+  "6+": [
+   3,
+   3
+  ]
+ },
+ "other": "12/12",
+ "other_failed": [],
+ "embed_failures": 0,
+ "engine_pids": [
+  634800
+ ],
+ "seamless_end": {
+  "records": 6,
+  "compactions": 6,
+  "failed": 3,
+  "rewritten": 126,
+  "job": {
+   "n": 10,
+   "state": "COMPACTING",
+   "s": 117.3,
+   "view_tokens": 110463,
+   "memory_tokens_so_far": 0
+  },
+  "error": null
+ },
+ "gpu_mib_first10min": [
+  17730,
+  17726
+ ],
+ "gpu_mib_last10min": [
+  18460,
+  18453
+ ],
+ "engine_rss_mb_first_last": [
+  44414,
+  49239
+ ],
+ "server_rss_mb_first_last": [
+  214,
+  220
+ ]
+}

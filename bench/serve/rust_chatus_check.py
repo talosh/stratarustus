@@ -84,8 +84,26 @@ cases = [
     ("checkpoint-true", {"strata_checkpoint": True}, "ok" + END, False),
     ("progress-false", {"stream": True, "return_progress": False}, "ok" + END, False),
 ]
+# the context-fit rules (Python `Service.prepare`): no limit asked for, a limit over the room, a room under what an answer needs, no room.
+# `_room` = the room the prompt leaves, in tokens (the prompt is `x x x ...`, sized from two probes of the Python server)
+for room in (5000, 1500, 900, 3, -50):
+    cases.append((f"fit-room-{room}-max-20000", {"_room": room, "max_tokens": 20000}, "ok" + END, False))
+    cases.append((f"fit-room-{room}-no-max", {"_room": room, "_nomax": True}, "ok" + END, False))
+cases.append(("fit-short-no-max", {"_nomax": True}, "ok" + END, False))
+cases.append(("fit-short-huge-max", {"max_tokens": 10_000_000}, "ok" + END, False))
+cases.append(("fit-max-completion-tokens", {"max_completion_tokens": 33, "_nomax": True}, "ok" + END, False))
+cases.append(("fit-max-tokens-zero", {"max_tokens": 0}, "ok" + END, False))
+cases.append(("fit-max-tokens-minus-one", {"max_tokens": -1}, "ok" + END, False))
+cases.append(("fit-max-tokens-minus-two", {"max_tokens": -2}, "ok" + END, False))
+for label, extra in (("string", {"max_tokens": "17"}), ("signed-string", {"max_tokens": "+5"}), ("whole-float", {"max_tokens": 6.0}), ("fraction", {"max_tokens": 2.5}),
+                     ("bool", {"max_tokens": True}), ("words", {"max_tokens": "many"}), ("null", {"max_tokens": None}), ("list", {"max_tokens": [3]}),
+                     ("completion-wins", {"max_tokens": 50, "max_completion_tokens": 7}), ("completion-zero-falls-back", {"max_tokens": 9, "max_completion_tokens": 0}),
+                     ("completion-minus-one-wins", {"max_tokens": 9, "max_completion_tokens": -1}), ("completion-bad", {"max_tokens": 9, "max_completion_tokens": "x"}),
+                     ("old-bad-new-fine", {"max_tokens": -9, "max_completion_tokens": 4})):
+    cases.append((f"limit-{label}", extra, "ok" + END, False))
 script_path = os.path.join(a.work, "script.json")
 json.dump([enc(t) for _, _, t, _ in cases for _ in (0,)], open(script_path, "w"))
+CTX = 147456
 env = {**os.environ, "MOCK_SCRIPT": script_path}
 subprocess.run([HERE + "/mock_server.sh", "start", a.work + "/py", str(a.py_port)], env=env, check=True, capture_output=True)
 os.makedirs(a.work + "/rs", exist_ok=True)
@@ -149,8 +167,23 @@ try:
         return (code, {"chunks": dedup, "done": "data: [DONE]" in text, "ctype": ctype.split(";")[0]})
 
     rows, bad = [], 0
+    calibrated = None
     for (name, extra, text, think), want in zip(cases, [None] * len(cases)):
-        body = {"model": "x", "messages": [U("go" if not extra.get("_big") else big)], "max_tokens": 4000, **{k: v for k, v in extra.items() if k != "_big"}}
+        if "_room" in extra and not calibrated:
+            probes = {}
+            for words in (1000, 5000):
+                for port in (a.py_port, a.rs_port):          # both engines see the same history, so their prefix caches agree
+                    code, out, _ = call_http(port, "POST", "/v1/chat/completions", {"model": "x", "messages": [U("x " * words)], "max_tokens": 4, "reasoning_effort": "off"}, port == a.rs_port)
+                    if port == a.py_port:
+                        probes[words] = json.loads(out)["usage"]["prompt_tokens"]
+                    else:
+                        print(f"probe {words} words: python {probes[words]} tokens; rust status {code}: {out[:200]}")
+            per_word = (probes[5000] - probes[1000]) / 4000
+            offset = probes[1000] - per_word * 1000
+            calibrated = (per_word, offset)
+        text_for = lambda room: "x " * max(1, round((CTX - 8 - room - calibrated[1]) / calibrated[0]))  # noqa: E731
+        body = {"model": "x", "messages": [U(text_for(extra["_room"]) if "_room" in extra else ("go" if not extra.get("_big") else big))],
+                **({} if extra.get("_nomax") else {"max_tokens": 4000}), **{k: v for k, v in extra.items() if k not in ("_big", "_room", "_nomax")}}
         if not think: body["reasoning_effort"] = "off"
         res, sent = {}, {}
         for who, port, key in (("python", a.py_port, False), ("rust", a.rs_port, True)):

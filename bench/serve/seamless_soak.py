@@ -111,8 +111,9 @@ def sampler(a, log, stop):
                              capture_output=True, text=True).stdout.split()
         ep = engine_pid()
         sp = None
-        for p in subprocess.run(["pgrep", "-f", "serve/server.py --engine strata"], capture_output=True, text=True).stdout.split():
-            sp = int(p)
+        for pattern in ("serve/server.py --engine strata", "strata-api 127.0.0.1:"):        # the Python server, or the Rust one
+            for p in subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True).stdout.split():
+                sp = int(p)
         try:
             with urllib.request.urlopen(a.url + "/v1/seamless", timeout=10) as r:
                 st = json.loads(r.read())

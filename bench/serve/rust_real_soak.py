@@ -24,6 +24,8 @@ ap.add_argument("--min-gap", default="45")
 ap.add_argument("--task", action="store_true", help="the soak's agent mode (one user message, then tool calls)")
 ap.add_argument("--think", action="store_true")
 ap.add_argument("--docs-only", action="store_true", help="filler from the docs only (see seamless_soak.py)")
+ap.add_argument("--arm", default="rust", choices=("rust", "python"), help="which server to soak (python: the staging install of the same server code, for the baseline)")
+ap.add_argument("--pictures", action="store_true", help="vision on in the arm (as production runs)")
 ap.add_argument("--keep-production-down", action="store_true")
 a = ap.parse_args()
 out, work = Path(a.out), Path(a.work)
@@ -41,8 +43,9 @@ try:
         g.sh(["sudo", "-n", "llama-ctl", "use", "off"])
     if not g.wait_gpus_free(180):
         raise SystemExit("GPUs not free after stopping production")
-    arm = g.Arm("rust", work / "rust")
-    g.log(f"rust arm healthy after {arm.start()} s")
+    g.PICTURES = a.pictures
+    arm = g.Arm(a.arm, work / a.arm)
+    g.log(f"{a.arm} arm healthy after {arm.start()} s")
     soak = [sys.executable, str(HERE / "seamless_soak.py"), "--url", arm.base, "--hours", str(a.minutes / 60), "--out", str(out / "soak"),
             "--other-every-s", "120"] + (["--task"] if a.task else []) + (["--think"] if a.think else []) + (["--docs-only"] if a.docs_only else [])
     g.log("soak: " + " ".join(soak[2:]))
@@ -54,12 +57,12 @@ try:
 finally:
     if arm is not None:
         arm.stop()
-        log = work / "rust" / "server.log"
+        log = work / a.arm / "server.log"
         if log.exists():
             (out / "seamless.log").write_text("".join(l for l in open(log, errors="replace") if "[seamless]" in l or "panick" in l))
         for f in ("journal.jsonl", "records.json"):
-            if (work / "rust" / "seamless" / f).exists():
-                shutil.copy(work / "rust" / "seamless" / f, out / f)
+            if (work / a.arm / "seamless" / f).exists():
+                shutil.copy(work / a.arm / "seamless" / f, out / f)
     if was_up and not a.keep_production_down:
         g.log("restoring production")
         g.log(g.sh(["sudo", "-n", "llama-ctl", "use", "144k", "q6"]).stdout[-300:])
