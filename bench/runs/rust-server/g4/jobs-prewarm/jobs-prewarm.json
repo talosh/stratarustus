@@ -1,0 +1,168 @@
+{
+ "compared": 27,
+ "different": 0,
+ "results": [
+  {
+   "phase": "prewarm",
+   "step": "request 1 (a short chat: read ahead after the reply)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 1 (a short chat: read ahead after the reply)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 1 (a short chat: read ahead after the reply)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 1 (a short chat: read ahead after the reply)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 1 (a short chat: read ahead after the reply)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 1",
+   "what": "one read-ahead was sent",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 2 (follows it, stream)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 2 (follows it, stream)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 2 (follows it, stream)",
+   "what": "stream (wait comments, text, finish)",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 2 (follows it, stream)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 2 (follows it, stream)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 2 (follows it, stream)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 3 (a tool loop)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 3 (a tool loop)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 3 (a tool loop)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 3 (a tool loop)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 3 (a tool loop)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 4 (long: a job is planned)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 4 (long: a job is planned)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 4 (long: a job is planned)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 4 (long: a job is planned)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 4 (long: a job is planned)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 5 (the compaction applies)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 5 (the compaction applies)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 5 (the compaction applies)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 5 (the compaction applies)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "prewarm",
+   "step": "request 5 (the compaction applies)",
+   "what": "journal",
+   "equal": true
+  }
+ ]
+}

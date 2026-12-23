@@ -1,6 +1,7 @@
 mod chat;
 mod engine;
 mod prompt;
+mod runconfig;
 mod mini_re;
 mod normalize;
 mod jobs;
@@ -335,6 +336,9 @@ struct Generate {
     /// `strata_checkpoint: false`: a one-shot call whose turn no later request extends, so the engine keeps no conversation checkpoint for it
     #[serde(skip)]
     no_checkpoint: bool,
+    /// read the prompt and make no token (the read-ahead after a reply)
+    #[serde(skip)]
+    prefill_only: bool,
     /// the request's pictures (`GENI`): the embeddings file and the key of each; the file is removed with the last holder of this
     #[serde(skip)]
     embeddings: Option<Arc<vision::Embeddings>>,
@@ -346,13 +350,16 @@ impl Generate {
         if self.prompt_ids.is_empty() || self.prompt_ids.iter().any(|id| *id >= VOCAB_SIZE) {
             return Err(bad("expected nonempty Qwen4 prompt token IDs"));
         }
-        if self.max_tokens == 0 || self.max_tokens > context.saturating_sub(self.prompt_ids.len()) {
+        if (self.max_tokens == 0) != self.prefill_only || self.max_tokens > context.saturating_sub(self.prompt_ids.len()) {
             return Err(bad("prompt and output must fit in the engine context"));
         }
         // What the Python server's `sampling_keys` writes, under the same conditions, so that a value it would leave out (a temperature of 0 or less,
         // a top_p of 1 or more, a min_p outside (0, 1], a seed of 0) is left out here too and the engine uses its own default; the rest reaches the
         // engine as it is, and the engine's `ERR` for a value it refuses is a 400 (`Reader`), as with the Python server.
         let mut line = format!("GEN {}", self.max_tokens);
+        if self.prefill_only {
+            line.push_str(" prefill=1");
+        }
         if let Some(t) = self.temperature.filter(|t| *t > 0.0) {
             write!(line, " temperature={t}").unwrap();
         }
@@ -609,9 +616,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--bench-chain")) {
         return bench_chain(env::args_os().nth(2).ok_or_else(|| io::Error::other("--bench-chain FILE"))?);
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--config")) {
+        return Err(runconfig::run(env::args_os().skip(2)).into());
+    }
+    runconfig::sampling().map_err(io::Error::other)?;
     let usage = || {
         io::Error::other(
-        "usage: strata-api <loopback-address:port> <model-id> -- <engine> [args...] (STRATA_API_KEY required, STRATA_API_TOKENIZER points to the pack tokenizer directory for chat)"
+        "usage: strata-api --config FILE [--host H] [--port N] | strata-api <loopback-address:port> <model-id> -- <engine> [args...] (STRATA_API_KEY required, STRATA_API_TOKENIZER points to the pack tokenizer directory for chat)"
     )
     };
     let bind: SocketAddr = args

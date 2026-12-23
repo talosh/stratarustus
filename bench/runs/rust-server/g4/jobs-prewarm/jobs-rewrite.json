@@ -1,0 +1,240 @@
+{
+ "compared": 39,
+ "different": 0,
+ "results": [
+  {
+   "phase": "rewrite",
+   "step": "request 1 (memory without its sections: the job fails)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 1 (memory without its sections: the job fails)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 1 (memory without its sections: the job fails)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 1 (memory without its sections: the job fails)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 1 (memory without its sections: the job fails)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 2 (planned again, a good memory)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 2 (planned again, a good memory)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 2 (planned again, a good memory)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 2 (planned again, a good memory)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 2 (planned again, a good memory)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 3 (second memory points back: written again)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 3 (second memory points back: written again)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 3 (second memory points back: written again)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 3 (second memory points back: written again)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 3 (second memory points back: written again)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 4 (applies)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 4 (applies)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 4 (applies)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 4 (applies)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "rewrite",
+   "step": "request 4 (applies)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (JSON)",
+   "what": "status and header",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (JSON)",
+   "what": "both waited for the job",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (JSON)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (JSON)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (JSON)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "stream (wait comments, text, finish)",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "the first wait comment (Python)",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "waiting request (stream)",
+   "what": "the early header (Python)",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "request after the wait (stream)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "request after the wait (stream)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "request after the wait (stream)",
+   "what": "stream (wait comments, text, finish)",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "request after the wait (stream)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "request after the wait (stream)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "wait",
+   "step": "request after the wait (stream)",
+   "what": "journal",
+   "equal": true
+  }
+ ]
+}

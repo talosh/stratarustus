@@ -266,6 +266,31 @@ async fn leave_out_unreadable_tool_pictures(api: Option<&Api>, messages: &mut [V
     }
 }
 
+/// One `<|image_pad|>` per picture becomes one per image token, and the pictures' embeddings go into one file.
+async fn expand_pictures(api: &Api, tokenizer: &Tokenizer, ids: Vec<u32>, images: &[String]) -> Result<(Vec<u32>, Option<Arc<crate::vision::Embeddings>>), ApiError> {
+    if images.is_empty() {
+        return Ok((ids, None));
+    }
+    let encoded = read_pictures(api, images).await?;
+    let pad = tokenizer.token_id("<|image_pad|>").ok_or_else(|| bad("the tokenizer has no <|image_pad|>"))?;
+    let mut out = Vec::with_capacity(ids.len() + encoded.iter().map(|e| e.tokens).sum::<usize>());
+    let mut k = 0;
+    for id in ids {
+        if id == pad {
+            let Some(e) = encoded.get(k) else { return Err(bad("the prompt and its images do not match")) };
+            out.extend(std::iter::repeat_n(pad, e.tokens));
+            k += 1;
+        } else {
+            out.push(id);
+        }
+    }
+    if k != encoded.len() {
+        return Err(bad("the prompt and its images do not match"));
+    }
+    let pictures = api.vision.as_ref().expect("vision").combine(&encoded).map_err(bad)?;
+    Ok((out, Some(Arc::new(pictures))))
+}
+
 pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[Value], api: Option<&Api>) -> Result<Prepared, ApiError> {
     let mut clock = std::time::Instant::now();
     let mut view = view.to_vec();
@@ -322,25 +347,7 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
     let mut pictures = None;
     if !images.is_empty() {
         let Some(api) = api else { return Err(bad("pictures need the running server")) };
-        let encoded = read_pictures(api, &images).await?;
-        // one <|image_pad|> per picture -> one per image token
-        let pad = tokenizer.token_id("<|image_pad|>").ok_or_else(|| bad("the tokenizer has no <|image_pad|>"))?;
-        let mut out = Vec::with_capacity(ids.len() + encoded.iter().map(|e| e.tokens).sum::<usize>());
-        let mut k = 0;
-        for id in ids.drain(..) {
-            if id == pad {
-                let Some(e) = encoded.get(k) else { return Err(bad("the prompt and its images do not match")) };
-                out.extend(std::iter::repeat_n(pad, e.tokens));
-                k += 1;
-            } else {
-                out.push(id);
-            }
-        }
-        if k != encoded.len() {
-            return Err(bad("the prompt and its images do not match"));
-        }
-        ids = out;
-        pictures = Some(Arc::new(api.vision.as_ref().expect("vision").combine(&encoded).map_err(bad)?));
+        (ids, pictures) = expand_pictures(api, tokenizer, ids, &images).await?;
     }
     Ok(Prepared {
         ids,
@@ -668,11 +675,12 @@ pub async fn handle(api: Api, headers: hyper::HeaderMap, body: hyper::body::Byte
         return complete(api, request, messages.to_vec(), None).await;
     };
     let keep = keep_header.unwrap_or_else(|| seam.keep_default());
+    let seq = seam.arrived();
     let wrapper = json!({ "strata_base": base });
     let seam2 = seam.clone();
     let viewed = tokio::task::spawn_blocking(move || {
         let history = Arc::new(seam2.expand(&wrapper, messages)?);
-        let view = seam2.view(&history)?;
+        let view = seam2.view_kept(&history, keep)?;
         Ok::<_, crate::seamless::BaseLost>((history, view))
     })
     .await
@@ -681,7 +689,7 @@ pub async fn handle(api: Api, headers: hyper::HeaderMap, body: hyper::body::Byte
     match viewed {
         Err(lost) => Ok(base_lost(lost.0)),
         Ok((history, view)) => {
-            let sc = SeamCtx { seam: seam.clone(), history, replaced: view.replaced, base_key: view.base_key, keep };
+            let sc = SeamCtx { seam: seam.clone(), history, replaced: view.replaced, base_key: view.base_key, keep, seq };
             complete(api, request, view.messages, Some(sc)).await
         }
     }
@@ -719,6 +727,9 @@ pub fn generate_for(request: &mut Request, prompt_ids: Vec<u32>, thinking: bool,
         }
         Some(m) => m,
     };
+    // the model card's sampling, then the config's (`sampling`, `sampling_thinking`); the request's own fields win
+    let (all, think) = crate::runconfig::sampling().map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let defaults = crate::runconfig::Sampling::defaults(all, think, thinking, request.temperature);
     Ok(Generate {
         // the engine's PP lines are always read (`/metrics` shows the prompt's progress); only a stream that asked sends them on (`Passes::progress`)
         progress: true,
@@ -726,25 +737,19 @@ pub fn generate_for(request: &mut Request, prompt_ids: Vec<u32>, thinking: bool,
         no_checkpoint: request.extra.get("strata_checkpoint") == Some(&Value::Bool(false)),
         prompt_ids,
         max_tokens,
-        temperature: request
-            .temperature
-            .or(Some(if thinking { 1.0 } else { 0.7 })),
-        top_p: request.top_p.or(Some(if thinking { 0.95 } else { 0.8 })),
-        top_k: Some(match request.top_k {
-            Some(1..=64) => request.top_k.unwrap() as u8,
-            Some(_) => 64,
-            None => 20,
-        }),
-        min_p: request.min_p,
-        seed: request.seed,
-        // the model card's presence penalty is not applied to a request that asks for temperature 0: a penalty makes the
-        // engine sample from its logits, so the answer would no longer be the greedy one (Python: `model_card_sampling(.., greedy)`)
-        presence_penalty: request
-            .presence_penalty
-            .or(Some(if thinking || request.temperature.is_some_and(|t| t <= 0.0) { 0.0 } else { 1.5 })),
-        frequency_penalty: request.frequency_penalty,
-        repetition_penalty: request.repetition_penalty,
-        penalty_last_n: request.penalty_last_n,
+        temperature: request.temperature.or(defaults.temperature),
+        top_p: request.top_p.or(defaults.top_p),
+        top_k: match request.top_k {
+            Some(k @ 1..=64) => Some(k as u8),
+            Some(_) => Some(64),
+            None => defaults.top_k.map(|k| k as u8),
+        },
+        min_p: request.min_p.or(defaults.min_p),
+        seed: request.seed.or(defaults.seed),
+        presence_penalty: request.presence_penalty.or(defaults.presence_penalty),
+        frequency_penalty: request.frequency_penalty.or(defaults.frequency_penalty),
+        repetition_penalty: request.repetition_penalty.or(defaults.repetition_penalty),
+        penalty_last_n: request.penalty_last_n.or(defaults.penalty_last_n),
         logit_bias: request.logit_bias.take(),
         logprobs: request
             .logprobs
@@ -760,6 +765,8 @@ pub struct SeamCtx {
     pub replaced: usize,
     pub base_key: String,
     pub keep: usize,
+    /// this request's number: a read-ahead is for the gap after it, so it is dropped when the next one has come
+    pub seq: u64,
 }
 
 pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Option<SeamCtx>) -> Result<HttpResponse, ApiError> {
@@ -781,7 +788,7 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
     let prep = prepare(&tokenizer, &mut request, &view, Some(&api)).await?;
     lap("prepare (render, encode, pictures)", &mut clock);
     let Some(sc) = seam else {
-        return Ok(finish(&api, request, tokenizer, stops, prep, &view, None, None).await?.expect("a response"));
+        return Ok(finish(&api, request, tokenizer, stops, prep, &view, None, None, None).await?.expect("a response"));
     };
     // `Seamless.prepared`: plan a compaction from this prompt; a prompt that is nearly or entirely too long waits for the compaction of
     // its conversation and is prepared again from the result
@@ -793,7 +800,7 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
     lap("seamless observe", &mut clock);
     if n < sc.seam.hold() && n < api.context() {
         let header = Some((sc.replaced, sc.base_key.clone(), sc.seam.clone()));
-        return Ok(finish(&api, request, tokenizer, stops, prep, &view, header, None).await?.expect("a response"));
+        return Ok(finish(&api, request, tokenizer, stops, prep, &view, header, follow(&sc), None).await?.expect("a response"));
     }
     if request.stream && sc.seam.wait_begin(&sc.history).is_some() {
         // the stream is opened now, so that the client sees the wait; what comes after is written into it (errors as SSE error events)
@@ -803,7 +810,7 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
             let tail = async {
                 // the headers are out already ("on; job=waiting"), so the compaction's own header cannot be sent
                 let (view, prep, _) = settle(&api, &mut request, &tokenizer, &sc, view, prep, Some(&out)).await?;
-                finish(&api, request, tokenizer, stops, prep, &view, None, Some(out.clone())).await
+                finish(&api, request, tokenizer, stops, prep, &view, None, follow(&sc), Some(out.clone())).await
             };
             if let Err(error) = tail.await {
                 let _ = out.send(Some(json!({"error": {"type": "server_error", "message": error.1}}).to_string())).await;
@@ -813,7 +820,7 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         return Ok(with_header(sse_response(ReceiverStream::new(rx)), &Some("on; job=waiting".to_string())));
     }
     let (view, prep, header) = settle(&api, &mut request, &tokenizer, &sc, view, prep, None).await?;
-    Ok(finish(&api, request, tokenizer, stops, prep, &view, header.map(|(r, b)| (r, b, sc.seam.clone())), None).await?.expect("a response"))
+    Ok(finish(&api, request, tokenizer, stops, prep, &view, header.map(|(r, b)| (r, b, sc.seam.clone())), follow(&sc), None).await?.expect("a response"))
 }
 
 /// The wait for the conversation's job and the newer view and prompt it gives (`Seamless.prepared`'s second half). Returns the view and
@@ -828,7 +835,8 @@ async fn settle(
     beat: Option<&mpsc::Sender<Option<String>>>,
 ) -> Result<(Vec<Value>, Prepared, Option<(usize, String)>), ApiError> {
     let had = sc.replaced;
-    let viewed = |s: Arc<Seamless>, h: Arc<History>| async move { tokio::task::spawn_blocking(move || s.view(&h)).await.ok().and_then(Result::ok) };
+    let keep = sc.keep;
+    let viewed = |s: Arc<Seamless>, h: Arc<History>| async move { tokio::task::spawn_blocking(move || s.view_kept(&h, keep)).await.ok().and_then(Result::ok) };
     let mut newer = viewed(sc.seam.clone(), sc.history.clone()).await; // a job may have finished while this prompt was rendered
     if newer.as_ref().is_none_or(|v| v.replaced == had) {
         if let Some(mut wait) = sc.seam.wait_begin(&sc.history) {
@@ -903,6 +911,7 @@ async fn finish(
     prep: Prepared,
     view: &[Value],
     seam: Option<(usize, String, Arc<Seamless>)>,
+    follow: Option<Follow>,
     out: Option<mpsc::Sender<Option<String>>>,
 ) -> Result<Option<HttpResponse>, ApiError> {
     let Prepared { ids: prompt_ids, effort, forced, tools, pictures } = prep;
@@ -931,7 +940,9 @@ async fn finish(
         created: created.as_secs(),
         model: api.model.clone(),
     };
+    let ahead = follow.map(|f| Ahead { api: api.clone(), tokenizer: tokenizer.clone(), follow: f, tools: tools.clone(), effort, reply: Reply::default() });
     let mut reader = Reader {
+        ahead,
         tokenizer,
         events,
         stop: Some(stop),
@@ -1189,7 +1200,130 @@ async fn stream(
     }
 }
 
+/// What a reply followed by a read-ahead needs of its request.
+struct Follow {
+    seam: Arc<Seamless>,
+    history: Arc<History>,
+    keep: usize,
+    seq: u64,
+}
+
+fn follow(sc: &SeamCtx) -> Option<Follow> {
+    sc.seam.prewarm().then(|| Follow { seam: sc.seam.clone(), history: sc.history.clone(), keep: sc.keep, seq: sc.seq })
+}
+
+/// The reply as the client will send it back (Python `reply_message`).
+#[derive(Default)]
+struct Reply {
+    content: String,
+    reasoning: String,
+    calls: Vec<(String, String, String)>,
+}
+
+impl Reply {
+    fn add(&mut self, delta: &Delta) {
+        match delta {
+            Delta::Text(Channel::Content, text) => self.content.push_str(text),
+            Delta::Text(Channel::Reasoning, text) => self.reasoning.push_str(text),
+            Delta::ToolStart(..) | Delta::ToolArgs(..) | Delta::Progress(_) => {}
+            // the finished call, also of one that was streamed in pieces
+            Delta::Tool(call) => self.calls.push((call.id.clone(), call.name.clone(), py_dumps(&Value::Object(call.arguments.clone())))),
+        }
+    }
+
+    fn message(self) -> Value {
+        let mut m = json!({"role": "assistant", "content": self.content});
+        if !self.reasoning.is_empty() {
+            m["reasoning_content"] = json!(self.reasoning);
+        }
+        if !self.calls.is_empty() {
+            m["tool_calls"] = self.calls.into_iter().map(|(id, name, args)| json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}})).collect();
+        }
+        m
+    }
+}
+
+/// The read-ahead after a reply (`STRATA_SEAMLESS_PREWARM`, Python `_followed` and `_read_ahead`): once a reply is complete the engine reads what the
+/// next request's prompt will start with, so that its first token does not wait for the thoughts that request leaves out.
+struct Ahead {
+    api: Api,
+    tokenizer: Arc<Tokenizer>,
+    follow: Follow,
+    tools: Arc<Vec<Value>>,
+    effort: &'static str,
+    reply: Reply,
+}
+
+impl Ahead {
+    async fn run(self) {
+        if let Err(why) = self.read().await {
+            crate::jobs::log(&format!("read ahead failed: {why}")); // only a head start is lost
+        }
+    }
+
+    async fn read(self) -> Result<(), String> {
+        let Ahead { api, tokenizer, follow: f, tools, effort, reply } = self;
+        let (seam, seq) = (f.seam.clone(), f.seq);
+        let encode_with = tokenizer.clone();
+        let (ids, cut, images) = tokio::task::spawn_blocking(move || {
+            let reply = reply.message();
+            let call = reply["tool_calls"][0]["id"].clone();
+            // two probe messages after the reply: the prompts are the same up to where the next message's own text begins
+            let mut view = f.seam.view(&f.history).map_err(|e| e.0)?.messages;
+            view.extend(crate::normalize::normalize_owned(Some(json!([{"role": "user", "content": "-"}, reply])), None)?.pop());
+            let probe = |text: &str| {
+                let mut messages = view.clone();
+                messages.push(match call.as_str() {
+                    Some(id) => json!({"role": "tool", "tool_call_id": id, "content": text}),
+                    None => json!({"role": "user", "content": text}),
+                });
+                let messages = crate::jobs::trim_thoughts(&messages, f.keep);
+                let typed: Vec<Message> = serde_json::from_value(Value::Array(messages)).map_err(|e| format!("unsupported message: {e}"))?;
+                let prompt = prompt::render(&encode_with, &typed, &tools, effort, true).map_err(|e| e.to_string())?;
+                Ok::<_, String>((encode_with.encode(&prompt.text, &prompt.plain), prompt.images))
+            };
+            let ((a, images), (b, _)) = (probe("a")?, probe("b")?);
+            let same = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+            Ok::<_, String>((a, same.saturating_sub(2), images))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if cut < 2 || seam.arrivals() != seq {
+            return Ok(());
+        }
+        // the probe's tail after the cut holds no picture, so with pictures the cut is the same count from the end
+        let tail = ids.len() - cut;
+        let (mut ids, pictures) = expand_pictures(&api, &tokenizer, ids, &images).await.map_err(|e| e.1.to_string())?;
+        ids.truncate(ids.len() - tail);
+        if ids.len() >= api.context() {
+            return Ok(());
+        }
+        let slot = Arc::new(api.slot.clone().acquire_owned().await.map_err(|e| e.to_string())?);
+        if seam.arrivals() != seq {
+            return Ok(()); // the next request is here already: it reads for itself
+        }
+        let began = std::time::Instant::now();
+        let (n, with) = (ids.len(), if pictures.is_some() { " (with pictures)" } else { "" });
+        let generation = Generate { prompt_ids: ids, prefill_only: true, embeddings: pictures, ..Generate::default() };
+        let (mut events, _stop) = submit_pass(&api, &generation, true, Turn::Held(slot)).map_err(|e| e.1.to_string())?;
+        while let Some(event) = events.recv().await {
+            match event {
+                Event::Done { reused_tokens, .. } => {
+                    let read = n.saturating_sub(1 + reused_tokens);
+                    crate::jobs::log(&format!("read ahead: {n} tokens, {read} read, {:.2} s{with}", began.elapsed().as_secs_f64()));
+                    return Ok(());
+                }
+                Event::Error { message } => return Err(message.into()),
+                Event::Refused { message } => return Err(message),
+                _ => {}
+            }
+        }
+        Err("the engine went away".into())
+    }
+}
+
 struct Reader {
+    ahead: Option<Ahead>,
     tokenizer: Arc<Tokenizer>,
     events: mpsc::Receiver<Event>,
     stop: Option<oneshot::Sender<()>>,
@@ -1291,8 +1425,19 @@ impl Reader {
     /// The next deltas and, when the reply is over, its end. A reply that fails (the engine died or refused) is recorded as an error for `/metrics`.
     async fn next(&mut self) -> Result<(Vec<AnnotatedDelta>, Option<Terminal>), ApiError> {
         let result = self.next_inner().await;
-        if result.is_err() {
-            self.passes.live.finish(crate::metrics::Ended { finish: "error", ..Default::default() });
+        match &result {
+            Err(_) => self.passes.live.finish(crate::metrics::Ended { finish: "error", ..Default::default() }),
+            Ok((deltas, done)) => {
+                if let Some(ahead) = &mut self.ahead {
+                    deltas.iter().for_each(|(delta, _)| ahead.reply.add(delta));
+                }
+                if let Some((finish, ..)) = done {
+                    let ahead = self.ahead.take();
+                    if matches!(*finish, "stop" | "tool_calls") {
+                        ahead.map(|a| tokio::spawn(a.run()));
+                    }
+                }
+            }
         }
         result
     }
