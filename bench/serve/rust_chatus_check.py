@@ -272,6 +272,8 @@ try:
             prom[(who, path)] = {l.split("{")[0].split(" ")[0] for l in body.splitlines() if l and not l.startswith("#")}
     for path in ("/metrics/prometheus", "/metrics"):
         py, rset = prom[("python", path)], prom[("rust", path)]
+        # the mock engine's own decode clock reads 0 or 0.1 ms by the load on the host: the gauge exists only when it is non-zero
+        py, rset = py - {"strata:last_decode_tok_s"}, rset - {"strata:last_decode_tok_s"}
         # the names vLLM / llama.cpp dashboards use must all be there; what Python adds from its hardware telemetry is not expected here
         missing = sorted(n for n in py - rset if not n.startswith("strata:gpu") and not n.startswith("strata:cpu") and not n.startswith("strata:ram") and not n.startswith("strata:conversation") and not n.startswith("strata:tool_") and not n.startswith("strata:last_hit"))
         extra = sorted(rset - py)
