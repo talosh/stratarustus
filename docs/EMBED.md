@@ -78,13 +78,17 @@ tokens 52 ms (66k tok/s); process 98 MiB (context ~68 MiB + arena 30 MiB). In-en
 | Attention | bidirectional, one thread per query row, online softmax over 64-key shared-memory tiles; variable-length sequences packed with no padding | no T×T buffer |
 | Memory | one device arena (weights + scratch for `max_batch_tokens` rows); stack, printf and heap limits 0 (every kernel has a 0-byte stack frame) | stack 1 KiB cost 72 MiB on a 72-SM card |
 | Residency | on demand: the context is created on the first request and destroyed after `idle_release_secs` → 0 MiB while idle (3 MiB driver bookkeeping) | called occasionally |
-| Device | `gpu = 1`; the process narrows `CUDA_VISIBLE_DEVICES` to that card so GPU 0 is never touched | card 0 is the tight one at long context (C8b) |
-| Engine interplay | loads only if `min_free_mib` (384) stays free; otherwise CPU fallback (30 s before retrying the GPU) | the engine plans prefill chunks and KV promotion from free VRAM (E104, C8) |
+| Device | `gpu = 1`; the process narrows `CUDA_VISIBLE_DEVICES` to that card so GPU 0 is never touched. An explicit `CUDA_VISIBLE_DEVICES` is respected: `gpu` is looked up in its list, a list of one card is the card pinned, anything else fails at start | card 0 is the tight one at long context (C8b) |
+| Engine interplay | loads only if `min_free_mib` (384) stays free; otherwise CPU fallback (30 s before retrying the GPU). A device error at run time takes the same path: the context is dropped, the request is answered on the CPU, the card is not tried again for 30 s | the engine plans prefill chunks and KV promotion from free VRAM (E104, C8) |
 | HTTP | hyper + tokio, alloc-only `serde_json` (the engine workspace too: its std feature pulls memchr's AVX2 code); Westmere-only, 0 VEX instructions | AGENTS.md rule 9 |
 
 API: `POST /v1/embeddings` (also `/embeddings`, `/embedding`) with `input` as a string, strings, token ids or lists of
-ids; `encoding_format` float or base64; `dimensions` must equal 384. `GET /health` (state, device, arena MiB, loads,
-releases, last error), `GET /v1/models`. Optional key (`api_key_env`), Bearer or `x-api-key`. Response header
+ids (ids that already start with [CLS] and end with [SEP] are used as sent, others get them; a cut keeps the [SEP]);
+`encoding_format` float or base64; `dimensions` must equal 384. `GET /health` (state, `worker`, `queued`, device, arena MiB,
+loads, releases, last error; 503 and `"status": "error"` if the worker thread is gone), `GET /v1/models`. The queue holds
+32 requests (`STRATA_EMBED_MAX_QUEUE`): the next one gets 503 at once. A request whose client has gone is skipped, or stopped
+between chunks of 32 sequences. A panic in a job answers that job with an error and drops the device context; one outside a job
+ends the process (the unit restarts it). Optional key (`api_key_env`), Bearer or `x-api-key`. Response header
 `x-embed-backend` says where a request ran (`cuda:1` or `cpu`).
 
 ## Measurements (RTX 6000 host, GPU 1, 2026-12-11)

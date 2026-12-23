@@ -215,6 +215,17 @@ mod tests {
         assert!(t.basic(" \u{200B} ").iter().all(|w| !w.is_empty()));
     }
 
+    /// HF's `_is_control` is `cat.startswith("C")`: private-use (Co) and unassigned (Cn) characters are dropped, not sent to WordPiece as [UNK]
+    #[test]
+    fn private_use_and_unassigned_are_dropped() {
+        let t = tk();
+        assert_eq!(t.basic("hel\u{E000}lo"), ["hello"]);
+        assert_eq!(t.basic("hello\u{F0001}world"), ["helloworld"]);
+        assert_eq!(t.basic("a\u{0378}b"), ["ab"]); // unassigned in Unicode 15
+        assert_eq!(t.encode("\u{E000}", 512).0, [2, 3]); // nothing left but the specials
+        assert_eq!(t.encode("hello \u{E000} world", 512).0, [2, 4, 5, 3]);
+    }
+
     #[test]
     fn wordpiece_greedy() {
         let t = tk();
