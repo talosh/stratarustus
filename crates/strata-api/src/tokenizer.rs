@@ -2,6 +2,7 @@
 // at Strata commit 3f72fa282604d2405e00a73c928c5076bc0c0df0 (MIT).
 use regex::Regex;
 use serde::Deserialize;
+use std::sync::Arc;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs;
@@ -22,6 +23,10 @@ struct Metadata {
 }
 
 pub struct Tokenizer {
+    /// the longest special token's text: the margin of the incremental encoder
+    max_special_len: usize,
+    /// kept prompts of recent conversations (`encode_prompt`)
+    prompts: std::sync::Mutex<Vec<std::sync::Arc<Kept>>>,
     vocab: HashMap<String, u32>,
     decoded: Vec<Option<Vec<u8>>>,
     byte_chars: [char; 256],
@@ -30,6 +35,33 @@ pub struct Tokenizer {
     special: Regex,
     protect: Regex,
     split: Regex,
+}
+
+/// one kept prompt: its text, plain spans, ids, and the special-match ends with the id counts there
+pub struct Kept {
+    text: String,
+    plain: Vec<Range<usize>>,
+    ids: Vec<u32>,
+    ends: Vec<usize>,
+    counts: Vec<usize>,
+}
+
+const PROMPTS_KEPT: usize = 4;
+
+/// The first position below `limit` where the `plain` spans of two texts differ (a position inside a span in one and not in the other), or `limit`.
+fn plain_agree_until(a: &[Range<usize>], b: &[Range<usize>], limit: usize) -> usize {
+    let clip = |s: &[Range<usize>]| -> Vec<Range<usize>> { s.iter().filter(|r| r.start < limit && r.end > r.start).map(|r| r.start..r.end.min(limit)).collect() };
+    let (ca, cb) = (clip(a), clip(b));
+    for (x, y) in ca.iter().zip(&cb) {
+        if x != y {
+            return if x.start != y.start { x.start.min(y.start) } else { x.end.min(y.end) };
+        }
+    }
+    if ca.len() != cb.len() {
+        let longer = if ca.len() > cb.len() { &ca } else { &cb };
+        return longer[ca.len().min(cb.len())].start;
+    }
+    limit
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -131,6 +163,7 @@ impl Tokenizer {
                     .collect()
             };
         }
+        let max_special_len = special.iter().map(|t| t.len()).max().unwrap_or(1);
         let special = literals(special);
         let protect = literals(protect);
         let mut merges = HashMap::with_capacity(metadata.n_merges);
@@ -161,6 +194,8 @@ impl Tokenizer {
             return Err(invalid("unexpected merge count"));
         }
         Ok(Self {
+            max_special_len,
+            prompts: std::sync::Mutex::new(Vec::new()),
             vocab,
             decoded,
             byte_chars,
@@ -182,7 +217,13 @@ impl Tokenizer {
     }
 
     pub fn encode(&self, text: &str, plain: &[Range<usize>]) -> Vec<u32> {
+        self.encode_marked(text, plain).0
+    }
+
+    /// `encode`, and where the scan can start afresh: for each special token taken, (the end of its match in `text`, the ids so far).
+    pub fn encode_marked(&self, text: &str, plain: &[Range<usize>]) -> (Vec<u32>, Vec<(usize, usize)>) {
         let mut ids = Vec::new();
+        let mut marks = Vec::new();
         let mut position = 0;
         let mut spans = plain.iter().peekable();
         for special in self.special.find_iter(text) {
@@ -198,9 +239,70 @@ impl Tokenizer {
             self.encode_plain(&text[position..special.start()], &mut ids);
             ids.push(self.vocab[special.as_str()]);
             position = special.end();
+            marks.push((position, ids.len()));
         }
         self.encode_plain(&text[position..], &mut ids);
+        (ids, marks)
+    }
+
+    /// `encode` for chat prompts, reusing the ids of an earlier prompt (Python `strata_tokenizer.PromptEncoder`, #567).
+    ///
+    /// A chat client sends the whole conversation every turn, and turn n+1's rendered prompt starts with most of turn n's. Encoding splits the text at
+    /// special-token matches and BPE-encodes each stretch between two matches on its own: nothing crosses a match. Whether a match is taken at q depends
+    /// only on text[q .. q + max_special_len] and on whether q is inside a `plain` span. So when two texts agree up to L and their plain spans agree
+    /// below L, every decision before a match end c with c + max_special_len - 1 <= L is the same, and encode(new) == ids_old[..ids at c] + encode(new[c..])
+    /// (the spans shifted by c). A few recent prompts are kept, one per conversation (a prompt replaces the one it reuses for more than half), so a
+    /// second client does not evict the first. `store = false` reads the kept prompts without writing one.
+    pub fn encode_prompt(&self, text: &str, plain: &[Range<usize>], store: bool) -> Vec<u32> {
+        let entries: Vec<Arc<Kept>> = self.prompts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let margin = self.max_special_len.saturating_sub(1);
+        let mut best: Option<(Arc<Kept>, usize)> = None;
+        for e in &entries {
+            let lcp = e.text.as_bytes().iter().zip(text.as_bytes()).take_while(|(a, b)| a == b).count();
+            let same = plain_agree_until(&e.plain, plain, lcp);
+            let Some(limit) = same.checked_sub(margin) else { continue };
+            let k = e.ends.partition_point(|&c| c <= limit);
+            if k > 0 && best.as_ref().is_none_or(|(b, bk)| e.ends[k - 1] > b.ends[*bk]) {
+                best = Some((e.clone(), k - 1));
+            }
+        }
+        let (ids, ends, counts) = match &best {
+            None => {
+                let (ids, marks) = self.encode_marked(text, plain);
+                let (ends, counts) = marks.into_iter().unzip();
+                (ids, ends, counts)
+            }
+            Some((src, k)) => {
+                let (c, n) = (src.ends[*k], src.counts[*k]);
+                let rest: Vec<Range<usize>> = plain.iter().filter(|r| r.end > c).map(|r| r.start.saturating_sub(c)..r.end - c).collect();
+                let (tail, marks) = self.encode_marked(&text[c..], &rest);
+                let mut ids = Vec::with_capacity(n + tail.len());
+                ids.extend_from_slice(&src.ids[..n]);
+                ids.extend_from_slice(&tail);
+                let mut ends: Vec<usize> = src.ends[..=*k].to_vec();
+                let mut counts: Vec<usize> = src.counts[..=*k].to_vec();
+                ends.extend(marks.iter().map(|m| c + m.0));
+                counts.extend(marks.iter().map(|m| n + m.1));
+                (ids, ends, counts)
+            }
+        };
+        if !store {
+            return ids;
+        }
+        // every rendered prompt starts with the template's header, so sharing a special boundary does not make two prompts one conversation:
+        // only the entry whose text is mostly reused is replaced
+        let old = best.as_ref().filter(|(src, k)| 2 * src.ends[*k] > src.text.len()).map(|(src, _)| src.clone());
+        let kept = Arc::new(Kept { text: text.to_string(), plain: plain.to_vec(), ids: ids.clone(), ends, counts });
+        let mut guard = self.prompts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = vec![kept];
+        next.extend(guard.iter().filter(|e| old.as_ref().is_none_or(|o| !Arc::ptr_eq(e, o))).take(PROMPTS_KEPT - 1).cloned());
+        *guard = next;
         ids
+    }
+
+    /// A prompt the server refused (over the context) is not kept: the client cannot resend it unchanged.
+    pub fn forget_prompt(&self, ids: &[u32]) {
+        self.prompts.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.ids != ids);
     }
 
     fn encode_plain(&self, mut text: &str, ids: &mut Vec<u32>) {
@@ -276,5 +378,64 @@ impl Tokenizer {
 
     pub fn bytes(&self, id: u32) -> Option<&[u8]> {
         self.decoded.get(id as usize)?.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The incremental encoder gives exactly the ids of a full encode, over growing, edited and unrelated prompts with plain spans
+    /// (needs the pack's tokenizer; skipped when STRATA_API_TOKENIZER or the production pack is not there).
+    #[test]
+    fn prompt_encoder_equals_full_encode() {
+        let dir = std::env::var("STRATA_API_TOKENIZER").unwrap_or_else(|_| "/nvme/stratarustus-prod/pack/tokenizer".into());
+        let Ok(tok) = Tokenizer::load(Path::new(&dir)) else { return };
+        let mut seed = 12345u64;
+        let mut next = move |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as usize) % n.max(1)
+        };
+        let words = ["alpha", "Beta", "gamma_delta", "42", " 7.5", "naïve", "你好", "🧪", "x=1;", "\n\n", "    ", "</think>", "<think>", "<|im_end|>", "<|im_start|>", "<tool_call>", "é", "\t"];
+        let make = |next: &mut dyn FnMut(usize) -> usize, parts: usize| -> (String, Vec<Range<usize>>) {
+            let mut text = String::from("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n");
+            let mut plain = Vec::new();
+            for _ in 0..parts {
+                text.push_str(["<|im_start|>user\n", "<|im_start|>assistant\n<think>", "<|im_start|>tool\n"][next(3)]);
+                for _ in 0..next(12) + 1 {
+                    let w = words[next(words.len())];
+                    if w.starts_with('<') && next(2) == 0 {
+                        // a quoted special token: plain text
+                        plain.push(text.len()..text.len() + w.len());
+                    }
+                    text.push_str(w);
+                    text.push(' ');
+                }
+                text.push_str("<|im_end|>\n");
+            }
+            (text, plain)
+        };
+        let mut conversation = make(&mut next, 3);
+        for round in 0..60 {
+            let (more_text, more_plain) = make(&mut next, 2);
+            let base = conversation.0.len();
+            // a follow-up turn: the old text plus new parts; every 7th round an edit inside the old text; every 11th an unrelated prompt
+            let (text, plain) = if round % 11 == 10 {
+                make(&mut next, 4)
+            } else if round % 7 == 6 {
+                let cut = conversation.0.char_indices().map(|c| c.0).nth(next(conversation.0.chars().count())).unwrap_or(0);
+                let mut t = conversation.0[..cut].to_string();
+                t.push_str(&more_text);
+                let p: Vec<_> = conversation.1.iter().filter(|r| r.end <= cut).cloned().chain(more_plain.iter().map(|r| r.start + cut..r.end + cut)).collect();
+                (t, p)
+            } else {
+                let mut t = conversation.0.clone();
+                t.push_str(&more_text);
+                let p: Vec<_> = conversation.1.iter().cloned().chain(more_plain.iter().map(|r| r.start + base..r.end + base)).collect();
+                (t, p)
+            };
+            assert_eq!(tok.encode_prompt(&text, &plain, true), tok.encode(&text, &plain), "round {round}");
+            conversation = (text, plain);
+        }
     }
 }

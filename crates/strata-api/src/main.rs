@@ -42,6 +42,8 @@ const BODY_LIMIT: usize = 1024 * 1024 * 1024;
 struct Api {
     model: Arc<str>,
     key: Arc<str>,
+    /// no API key configured (`STRATA_API_KEY` unset, as the Python server: loopback only): every request is let in
+    keyless: bool,
     context: Arc<AtomicUsize>,
     tokenizer: Option<Arc<tokenizer::Tokenizer>>,
     seamless: Option<Arc<seamless::Seamless>>,
@@ -60,6 +62,9 @@ struct Api {
 
 impl Api {
     fn authorize(&self, headers: &HeaderMap) -> Result<(), ApiError> {
+        if self.keyless {
+            return Ok(());
+        }
         let bearer = headers
             .get("authorization")
             .and_then(|value| value.to_str().ok())
@@ -162,7 +167,7 @@ fn health(api: &Api) -> HttpResponse {
         status,
         json!({
             "status": label, "model": api.model.as_ref(), "max_context": context,
-            "loaded": loaded, "family": "qwen4", "api_key": true, "service": "strata",
+            "loaded": loaded, "family": "qwen4", "api_key": !api.keyless, "service": "strata",
             // what this server does (the Python server's fields): no pictures yet, the seamless view and `strata_base` yes
             "images": api.vision.is_some(), "image_generation": false,
             "seamless": if api.seamless.is_some() { "opt-in" } else { "off" },
@@ -583,10 +588,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(usage().into());
     }
     let program = args.next().ok_or_else(usage)?;
-    let key = env::var("STRATA_API_KEY")
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(usage)?;
+    // unset: keyless (the address is loopback, checked above); set but empty: a mistake, as in the Python server
+    let key = match env::var("STRATA_API_KEY") {
+        Ok(value) if value.trim().is_empty() => return Err(usage().into()),
+        Ok(value) => value,
+        Err(_) => String::new(),
+    };
     let listener = TcpListener::bind(bind).await?;
     let tokenizer = env::var_os("STRATA_API_TOKENIZER")
         .map(|dir| tokenizer::Tokenizer::load(std::path::Path::new(&dir)).map(Arc::new))
@@ -687,6 +694,7 @@ async fn start_api(
     ));
     let api = Api {
         model: model.into(),
+        keyless: key.is_empty(),
         key: key.into(),
         context,
         tokenizer: None,

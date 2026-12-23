@@ -149,20 +149,21 @@ port. Nobody here calls `/v1/messages` or `/v1/responses`. The web UI and MCP ar
 | Area | State |
 |---|---|
 | `/v1/chat/completions`, text, thinking, stop strings, `stream_options`, usage, logprobs | done, equal on the corpus |
+| what chatus reads: `return_progress` (`prompt_progress` chunks), `timings`, usage placement, `strata_checkpoint:false`, `/props`, `/v1/models`, `/health` | done, **18 / 18 equal** (`rust_chatus_check.py`, G2c) |
 | tools: typed parameters, recovery forms, aliases, calls in the reasoning, streamed arguments, history tools | done, equal on the corpus |
+| reasoning budget (+ aliases), answer room, wrap-up, forced `tool_choice` after the thinking, repeated-token stop | done, **48 / 48 equal** (`rust_passes_check.py`, G2b) |
 | request queue (one turn at a time, keep-alive comments, a gone client never takes the turn) | done |
 | prompt, sampling and the GEN line | done, equal on 119 request shapes |
 | seamless: request side (`strata_base`, view, header, hash chain with cache) | done |
-| seamless: the compaction jobs (`JOB` lines, summary, rebuild, journal, pacing, wait, `/v1/seamless`) | done, equal to Python on the job mock (66 / 66); real-engine soak pending |
-| pictures (`GENI`, picture keys, the elastic reader) | not done |
-| forced `tool_choice` with thinking on | not done (a 400 names it) |
-| reasoning budget (`reasoning_budget_tokens`), loop recovery, the reasoning-close retry, the tool-markup retry | not done |
+| seamless: the compaction jobs (`JOB` lines, summary, rebuild, journal, pacing, wait, `/v1/seamless`) | done, equal to Python on the job mock (66 / 66); two real-engine soaks of 25 min (below) |
+| pictures (`image_url` data / file / http(s), `GENI`, picture keys, the resident reader, tool pictures left out when unreadable) | done, **17 / 18 equal** on the real engine (`rust_real_gate.py --pictures`; the 18th differs only by a Python object address in a note) |
+| keyless start (`STRATA_API_KEY` unset), as the Python server | done |
+| the tool-markup retry (`ToolMarkupHold`: the reply's end written again once when it ends in markup that is no call) | **not done**; it did not fire once in the production log of Dec 15-23 |
+| loop recovery, the reasoning-close retry, non-finite-logits retry | not done (off in production / never seen in the log) |
 | `/v1/responses`, `/v1/messages` (+ `count_tokens`), `/completion` | not done |
-| `/props`, `/metrics`, `/metrics/prometheus`, `/slots`, `/v1/status`, `/v1/feed`, `/v1/vram`, `/v1/telemetry` | not done (`/health`, `/v1/models` done) |
-| embeddings proxy, MCP, structured output (`response_format`), `logit_bias` validation, `/v1/images/generations`, the web UI routes | not done |
-| the engine protocol's newer lines (`JOB` etc. done; `RESUME`, `PP` accounting not) | partly |
-
-Fields the Rust server does not act on are refused with a 400 that names them, never ignored.
+| `/metrics`, `/metrics/prometheus`, `/slots`, `/v1/status`, `/v1/feed`, `/v1/vram`, `/v1/telemetry` | not done (`/health`, `/props`, `/v1/models` done) |
+| embeddings proxy (the engine serves its own listener), MCP, structured output (`response_format`), `logit_bias` validation, `/v1/images/generations`, the web UI routes | not done |
+| the engine protocol's newer lines (`JOB` etc. and `RESUME` / `PP` / `DONE` timing done) | done |
 
 ## First steps (this branch, `rust-server`)
 

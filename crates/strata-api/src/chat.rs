@@ -320,7 +320,7 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
         if let Some(opening) = opening {
             prompt.text.push_str(&opening);
         }
-        Ok::<(Vec<u32>, Vec<String>), &'static str>((encode_with.encode(&prompt.text, &prompt.plain), prompt.images))
+        Ok::<(Vec<u32>, Vec<String>), &'static str>((encode_with.encode_prompt(&prompt.text, &prompt.plain, true), prompt.images))
     })
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "prompt encoding failed"))?
