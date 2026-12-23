@@ -410,6 +410,19 @@ pub fn start(text: &str, path: &Path, launch_dir: &Path, host: Option<&str>, por
     Ok(Start { args, env, cwd })
 }
 
+/// `--check-config FILE`: whether `--config FILE` would start, without starting anything (run in the installation's terminal/ directory).
+/// -> the engine's command line
+pub fn check(file: &Path) -> Result<String, String> {
+    let path = std::path::absolute(file).map_err(|e| e.to_string())?;
+    let body = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let got = start(&body, &path, &std::env::current_dir().map_err(|e| e.to_string())?, None, None)?;
+    let words: Vec<_> = got.args.iter().skip_while(|a| *a != "--").skip(1).map(|a| a.to_string_lossy()).collect();
+    if !Path::new(&*words[0]).is_file() {
+        return Err(format!("no engine at {}", words[0]));
+    }
+    Ok(words.join(" "))
+}
+
 /// `--config` on the command line: start again in the plain form. Returns only on an error.
 pub fn run(mut args: impl Iterator<Item = OsString>) -> std::io::Error {
     let prepared = (|| -> Result<Start, String> {

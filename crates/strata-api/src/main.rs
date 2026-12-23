@@ -940,6 +940,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--bench-chain")) {
         return bench_chain(env::args_os().nth(2).ok_or_else(|| io::Error::other("--bench-chain FILE"))?);
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-config")) {
+        let file = env::args_os().nth(2).ok_or_else(|| io::Error::other("--check-config FILE"))?;
+        println!("ok: {}", runconfig::check(file.as_ref()).map_err(io::Error::other)?);
+        return Ok(());
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--config")) {
         return Err(runconfig::run(env::args_os().skip(2)).into());
     }

@@ -15,6 +15,10 @@ case "${1:-}" in
 install)
     CONFIG=${CONFIG:?CONFIG: the rc2-144k run config to install}
     [ "$(objdump -d "$ENGINE" | grep -cE '\sv[a-z0-9]+\s+.*%[xyz]mm')" = 0 ] || { echo "$ENGINE has AVX instructions: refused" >&2; exit 2; }
+    if [ "${RUST:-1}" = 1 ]; then       # the Rust server must take this config: known before any file changes
+        api=${STRATA_API_BUILD:-$R/crates/strata-api/target/release/strata-api}
+        (cd "$P/terminal" && "$api" --check-config "$(readlink -f "$CONFIG")" > /dev/null) || { echo "the Rust server refuses $CONFIG: nothing installed (RUST=0 installs without it)" >&2; exit 2; }
+    fi
     for f in "${files[@]}"; do [ -e "$P/$f.$BAK" ] || cp -p "$P/$f" "$P/$f.$BAK"; done
     install -m 755 "$ENGINE" "$P/bin/strata-wm"
     install -m 644 "$R/tools/seamless/server/seamless.py" "$P/terminal/serve/seamless.py"
