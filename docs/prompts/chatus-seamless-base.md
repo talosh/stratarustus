@@ -1,7 +1,14 @@
 # Prompt for the chatus session: stop sending the compacted part of the chat (`strata_base`)
 
-You work in the chatus repository: `git@github.com:talosh/stratachatus.git`, checkout `/nvme/stratachatus`, start from `main` at
-`9c13ca7` (0.5.68) or later. The work is already written and tested as a patch; you review it, land it, and run one live test.
+The work is already written and tested as a patch; you review it, land it on a branch, and run one live test. You can be on any machine: everything
+you need is in two public repositories.
+
+| | Repository | Branch | What |
+|---|---|---|---|
+| the code you change | https://github.com/talosh/stratachatus | `main`, at `9c13ca7` (0.5.68) or later | your checkout of chatus |
+| this page and the patch | https://github.com/talosh/stratarustus | `rust-server` | `docs/prompts/chatus-seamless-base.md`, `docs/prompts/chatus-strata-base.patch` |
+
+In the commands below `CHATUS` is the folder of your chatus checkout and `HANDOFF` the folder you make in step 1. Replace both, copy the rest exactly.
 
 ## Why
 
@@ -35,28 +42,35 @@ from 0.23 s (Rust server) or 0.85 s (Python server) to 0.04-0.08 s, and nothing 
 
 ## Steps
 
-1. `cd /nvme/stratachatus && git status --short` must print nothing. If it prints something, stop and ask the owner.
-2. `git switch main && git pull --ff-only && git switch -c feat/strata-base`
-3. `git apply --3way /nvme/stratarustus-data/handoff/chatus-strata-base.patch`
-   (on another machine, ask the owner for this file). If it conflicts, resolve it so that every rule above and every new test still holds.
-4. Read the whole diff. Look for: a path that sends a tail without `strata_base`, or a base used by anything but the main chat.
-5. `cargo fmt --check && cargo clippy --tests && cargo test`: no warnings, no failures (683 passed on 0.5.68; the new ones are
+1. Get this page and the patch. `HANDOFF` is a new folder outside the chatus checkout, for example `../stratarustus-handoff`:
+   `git clone --depth 1 --single-branch --branch rust-server https://github.com/talosh/stratarustus HANDOFF && sha256sum HANDOFF/docs/prompts/chatus-strata-base.patch`
+   The checksum must be `d1050b607fb8077b972bd3bef5ed9cad75e259bef0517d3dd0c34dd1760fe5e4`. If not, stop and tell the owner.
+2. `cd CHATUS && git status --short` must print nothing. If it prints something, stop and ask the owner.
+3. `git switch main && git pull --ff-only && git switch -c feat/strata-base`
+4. `git apply --3way HANDOFF/docs/prompts/chatus-strata-base.patch` (give the full path of `HANDOFF`).
+   If it conflicts, resolve it so that every rule above and every new test still holds.
+5. Read the whole diff. Look for: a path that sends a tail without `strata_base`, or a base used by anything but the main chat.
+6. `cargo fmt --check && cargo clippy --tests && cargo test`: no warnings, no failures (683 passed on 0.5.68; the new ones are
    `api::client::base_tests` and three in `api::wire::tests`).
-6. Set the version in `Cargo.toml` to the next patch version, run `cargo build` (updates `Cargo.lock`), add a CHANGELOG entry and one README
+7. Set the version in `Cargo.toml` to the next patch version, run `cargo build` (updates `Cargo.lock`), add a CHANGELOG entry and one README
    sentence next to the seamless section, with the `CHATUS_SEAMLESS_BASE=0` switch.
-7. Commit (`perf(api): leave out what the server holds compacted`), with the AI attribution CONTRIBUTING.md asks for. Push the branch. Do not merge.
-8. Ask the owner: "May I run the live test on the strata server on :8080 now? It keeps the server busy for a few minutes." After a yes:
-   - `curl -s http://127.0.0.1:8080/health | grep -o '"seamless_base": *true'` must print a match. If not, the server is not updated yet: stop
-     and say so. Do not update or restart servers yourself.
-   - `cargo test --bin chatus live_strata_base -- --ignored --nocapture` (run it in the background; up to 15 minutes, it waits for a compaction).
-     It sends one long chat until the server has compacted it, then the same request whole and cut, and checks that the cut one is less than half
-     the size with the same prompt token count and the same reply at temperature 0.
-9. Report: the two lines `whole:` and `tail:` of the live test, the commit, and anything you changed in the patch.
+8. Commit (`perf(api): leave out what the server holds compacted`), with the AI attribution CONTRIBUTING.md asks for. Push the branch. Do not merge.
+9. The live test needs a strata server that knows the field. It uses the server in chatus's own config (`~/.config/chatus/config.toml`) whose `url` contains
+   `:8080`. Call that address without its `/v1` ending `SERVER` and run
+   `curl -s SERVER/health | grep -o '"seamless_base": *true'`.
+   - It prints a match: go to step 10.
+   - It prints nothing, or there is no such server: the server is not updated yet. Skip step 10 and say so in the report. The branch is still good: against
+     an older server chatus behaves as before. Do not update or restart servers yourself.
+10. Ask the owner: "May I run the live test on the strata server now? It keeps the server busy for a few minutes." After a yes:
+    `cargo test --bin chatus live_strata_base -- --ignored --nocapture` (run it in the background; up to 15 minutes, it waits for a compaction).
+    It sends one long chat until the server has compacted it, then the same request whole and cut, and checks that the cut one is less than half
+    the size with the same prompt token count and the same reply at temperature 0.
+11. Report: the commit, the test counts, the two lines `whole:` and `tail:` of the live test (or that it was skipped and why), and anything you changed in the patch.
 
 ## Both machines
 
 The client is the same for the RTX 6000 and the P5000 host, and client and server may be updated in any order: without `seamless_base` in
-`/health` chatus behaves as today. Run step 8 once on each host after its server is updated.
+`/health` chatus behaves as today. Run steps 9 and 10 once against each host after its server is updated.
 
 ## If something goes wrong
 

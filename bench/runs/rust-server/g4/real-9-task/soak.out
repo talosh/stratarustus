@@ -1,0 +1,96 @@
+11:20:47 one task, tool calls only, for 0.3333333333333333 h -> bench/runs/rust-server/g4/real-9-task/soak
+11:22:22 turn 18: compacted (replaced 16), prompt 17443: the task OK
+11:22:22 turn 18: compacted (replaced 16), prompt 17443: locker 1 OK
+11:23:44 turn 30: compacted (replaced 38), prompt 20633: the task OK
+11:23:44 turn 30: compacted (replaced 38), prompt 20633: locker 2 OK
+11:24:59 turn 45: compacted (replaced 66), prompt 25064: the task OK
+11:24:59 turn 45: compacted (replaced 66), prompt 25064: locker 3 OK
+11:26:03 turn 57: compacted (replaced 90), prompt 27892: the task OK
+11:26:03 turn 57: compacted (replaced 90), prompt 27892: locker 4 OK
+11:26:57 turn 66: compacted (replaced 112), prompt 19790: the task OK
+11:26:57 turn 66: compacted (replaced 112), prompt 19790: locker 5 OK
+11:28:12 turn 79: compacted (replaced 136), prompt 21353: the task OK
+11:28:12 turn 79: compacted (replaced 136), prompt 21353: locker 6 OK
+11:29:25 turn 91: compacted (replaced 162), prompt 22731: the task OK
+11:29:25 turn 91: compacted (replaced 162), prompt 22731: locker 7 OK
+11:30:37 turn 103: compacted (replaced 184), prompt 24661: the task OK
+11:30:37 turn 103: compacted (replaced 184), prompt 24661: locker 8 OK
+11:31:52 turn 114: compacted (replaced 206), prompt 20194: the task OK
+11:31:52 turn 114: compacted (replaced 206), prompt 20194: locker 9 OK
+11:33:07 turn 128: compacted (replaced 234), prompt 21246: the task OK
+11:33:07 turn 128: compacted (replaced 234), prompt 21246: locker 10 OK
+11:34:17 turn 139: compacted (replaced 260), prompt 19686: the task OK
+11:34:17 turn 139: compacted (replaced 260), prompt 19686: locker 11 OK
+11:35:48 turn 153: compacted (replaced 284), prompt 25100: the task OK
+11:35:48 turn 153: compacted (replaced 284), prompt 25100: locker 12 OK
+11:37:23 turn 169: compacted (replaced 306), prompt 30259: the task OK
+11:37:23 turn 169: compacted (replaced 306), prompt 30259: locker 13 OK
+11:38:21 turn 177: compacted (replaced 332), prompt 21616: the task OK
+11:38:21 turn 177: compacted (replaced 332), prompt 21616: locker 14 OK
+11:39:34 turn 189: compacted (replaced 358), prompt 22865: the task OK
+11:39:34 turn 189: compacted (replaced 358), prompt 22865: locker 15 OK
+11:40:44 turn 199: compacted (replaced 380), prompt 20543: the task OK
+11:40:44 turn 199: compacted (replaced 380), prompt 20543: locker 16 OK
+{
+ "main_turns": 199,
+ "main_ok": 199,
+ "main_failed": [],
+ "empty_replies": 0,
+ "ttft_p50_s": 2.23,
+ "ttft_p95_s": 2.23,
+ "ttft_p99_s": 2.23,
+ "ttft_max_s": 2.23,
+ "max_prompt_tokens": 52037,
+ "task_recall": "16/16",
+ "recall": "16/16",
+ "recall_by_age": {
+  "1-2": [
+   2,
+   2
+  ],
+  "3-5": [
+   2,
+   2
+  ],
+  "6+": [
+   12,
+   12
+  ]
+ },
+ "other": "9/9",
+ "other_failed": [],
+ "embed_failures": 0,
+ "engine_pids": [
+  3064126
+ ],
+ "seamless_end": {
+  "records": 15,
+  "compactions": 15,
+  "failed": 0,
+  "rewritten": 209,
+  "job": {
+   "n": 16,
+   "state": "COMPACTING",
+   "s": 24.0,
+   "view_tokens": 32964,
+   "memory_tokens_so_far": 0
+  },
+  "error": null
+ },
+ "gpu_mib_first10min": [
+  17018,
+  18232
+ ],
+ "gpu_mib_last10min": [
+  17133,
+  18348
+ ],
+ "engine_rss_mb_first_last": [
+  45331,
+  49383
+ ],
+ "server_rss_mb_first_last": [
+  null,
+  null
+ ]
+}
