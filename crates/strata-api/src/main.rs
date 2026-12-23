@@ -7,6 +7,7 @@ mod jobs;
 mod seamless;
 mod tokenizer;
 mod toolparse;
+mod metrics;
 mod vision;
 
 use engine::{Engine, Event, Job};
@@ -58,6 +59,8 @@ struct Api {
     job_lines: Arc<std::sync::Mutex<Option<mpsc::UnboundedReceiver<String>>>>,
     /// counts the engine processes started: a job belongs to one of them
     engine_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// what `/metrics` shows: the running request, the last ones, the totals
+    metrics: Arc<metrics::Metrics>,
 }
 
 impl Api {
@@ -132,6 +135,12 @@ pub(crate) fn api_error(status: StatusCode, message: impl Into<std::borrow::Cow<
 
 type HttpResponse = Response<UnsyncBoxBody<Bytes, Infallible>>;
 
+fn text_response(body: String) -> HttpResponse {
+    let mut response = Response::new(Full::new(Bytes::from(body)).boxed_unsync());
+    response.headers_mut().insert(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8".parse().unwrap());
+    response
+}
+
 fn json_response(status: StatusCode, body: Value) -> HttpResponse {
     let mut response = Response::new(Full::new(Bytes::from(body.to_string())).boxed_unsync());
     *response.status_mut() = status;
@@ -201,6 +210,22 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
                 return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, "the engine is not running"));
             }
             Ok(json_response(StatusCode::OK, api.props()))
+        }
+        (&Method::GET, "/metrics") => {
+            api.authorize(request.headers())?;
+            let query = request.uri().query().unwrap_or("");
+            let accept = request.headers().get("accept").and_then(|v| v.to_str().ok()).unwrap_or("");
+            api.metrics.set_info(&engine::info_lines());
+            let (context, generation) = (api.context(), api.engine_gen.load(std::sync::atomic::Ordering::Acquire));
+            // a scraper (Accept: text/plain or openmetrics, or ?format=prometheus) gets the text with vLLM's names; anything else the JSON
+            if query.contains("format=prometheus") || accept.contains("openmetrics") || accept.contains("text/plain") {
+                return Ok(text_response(api.metrics.prometheus_vllm(&api.model, context, api.vision.is_some(), generation)));
+            }
+            Ok(json_response(StatusCode::OK, api.metrics.json(&api.model, context, api.vision.is_some(), generation, query.contains("requests=all"))))
+        }
+        (&Method::GET, "/metrics/prometheus") => {
+            api.authorize(request.headers())?;
+            Ok(text_response(api.metrics.prometheus_llamacpp(api.loaded())))
         }
         (&Method::GET, "/v1/models" | "/models") => {
             api.authorize(request.headers())?;
@@ -291,6 +316,9 @@ struct Generate {
     penalty_last_n: Option<i64>,
     logit_bias: Option<std::collections::BTreeMap<u32, f32>>,
     logprobs: Option<u8>,
+    /// the `/metrics` guard of this request, started when it has the engine's turn (the first pass of a reply only)
+    #[serde(skip)]
+    metrics_id: Option<String>,
     /// ask the engine for the prompt's progress (`return_progress` on a stream)
     #[serde(skip)]
     progress: bool,
@@ -440,6 +468,7 @@ fn submit_pass(
     let (stop, stop_request) = tokio::sync::oneshot::channel();
     let logprobs = request.logprobs.is_some();
     let progress = request.progress;
+    let (metrics_id, prompt_len, max_tokens) = (request.metrics_id.clone(), request.prompt_ids.len(), request.max_tokens);
     let api = api.clone();
     tokio::spawn(async move {
         let wait = Duration::from_secs(
@@ -450,7 +479,9 @@ fn submit_pass(
             turn => {
                 let slot = match early {
                     Some(slot) => slot,
-                    None => tokio::select! {
+                    None => {
+                        let _waiting = metrics::Waiting::new(&api.metrics);
+                        tokio::select! {
                         slot = api.slot.clone().acquire_owned() => match slot {
                             Ok(slot) => slot,
                             Err(_) => return,
@@ -460,9 +491,13 @@ fn submit_pass(
                             let _ = events.send(Event::Error { message: "engine busy" }).await;
                             return;
                         }
-                    },
+                        }
+                    }
                 };
                 let slot = Arc::new(slot);
+                if let Some(id) = &metrics_id {
+                    api.metrics.start(id, prompt_len, max_tokens);
+                }
                 if let Turn::Share(to) = turn {
                     let _ = to.send(slot.clone());
                 }
@@ -707,6 +742,7 @@ async fn start_api(
         bg,
         job_lines: Arc::new(std::sync::Mutex::new(Some(job_lines))),
         engine_gen,
+        metrics: metrics::Metrics::new(),
     };
     Ok((api, worker))
 }

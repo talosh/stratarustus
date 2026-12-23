@@ -94,6 +94,13 @@ pub struct Engine {
     output: Lines<BufReader<ChildStdout>>,
 }
 
+/// The `INFO key=value ...` lines the engine wrote at its last start (`/metrics` shows them under `engine`).
+static INFO: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn info_lines() -> Vec<String> {
+    INFO.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 impl Engine {
     pub async fn start(program: &OsString, args: &[OsString]) -> io::Result<(Self, usize)> {
         let mut child = Command::new(program)
@@ -114,6 +121,7 @@ impl Engine {
     }
 
     async fn read_ready(&mut self) -> io::Result<usize> {
+        INFO.lock().unwrap_or_else(|p| p.into_inner()).clear();
         loop {
             let line = self.read_line().await?;
             if let Some(ready) = line.strip_prefix("READY ") {
@@ -129,6 +137,7 @@ impl Engine {
             if !line.starts_with("INFO ") {
                 return Err(io::Error::other("unexpected engine startup output"));
             }
+            INFO.lock().unwrap_or_else(|p| p.into_inner()).push(line);
         }
     }
 

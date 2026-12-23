@@ -235,6 +235,49 @@ try:
     route("GET", "/v1/models", norm=lambda j: {**j, "data": [{k: ("<t>" if k == "created" else v) for k, v in m.items() if k != "id"} for m in j.get("data", [])]})
     route("GET", "/health", norm=lambda j: {k: v for k, v in j.items() if k not in ("model", "api_key") and not k.startswith("seamless")})
     route("GET", "/no/such/route")
+    # /metrics: the same keys, and the same counts after the same requests (times and rates differ)
+    def metrics_shape(j):
+        r0 = (j.get("requests") or [{}])[0]
+        return {"top": sorted(j), "live": sorted(j.get("live", {})), "totals": sorted(j.get("totals", {})), "request": sorted(r0),
+                "counts": {k: j["totals"].get(k) for k in ("requests", "prompt_tokens", "reused", "output_tokens", "drafts_offered", "drafts_accepted")},
+                "last": {k: r0.get(k) for k in ("prompt_tokens", "reused", "output_tokens", "finish", "prompt_total")},
+                "state": j["live"].get("state"), "queued": j["live"].get("queued"), "kept": j.get("requests_kept"),
+                "engine": {k: j["engine"].get(k) for k in ("max_context", "images")}}
+    mj, hist = {}, {}
+    for who, port, key in (("python", a.py_port, False), ("rust", a.rs_port, True)):
+        full = json.loads(call_http(port, "GET", "/metrics?requests=all", None, key)[1])
+        hist[who] = [(r.get("finish"), r.get("prompt_tokens"), r.get("output_tokens")) for r in reversed(full["requests"])]
+        mj[who] = metrics_shape(json.loads(call_http(port, "GET", "/metrics", None, key)[1]))
+    if mj["python"]["counts"] != mj["rust"]["counts"]:
+        import difflib
+        print("   requests kept (oldest first), python vs rust:")
+        for l in difflib.unified_diff([str(x) for x in hist["python"]], [str(x) for x in hist["rust"]], "python", "rust", lineterm="", n=1):
+            print("     " + l)
+    # the Python server's /metrics has hardware telemetry and a few facts of its own that this server has no source for
+    only_python = {"top": ["conversation_cache"] if False else [], }
+    shape_same = {k: (mj["python"][k] == mj["rust"][k]) for k in mj["python"]}
+    for k in ("top", "live", "request", "totals", "engine"):
+        pass
+    for k, same in shape_same.items():
+        if not same:
+            print(f"   /metrics {k}: python {json.dumps(mj['python'][k])[:300]}\n                  rust   {json.dumps(mj['rust'][k])[:300]}")
+    same = all(shape_same.values()); bad += not same
+    rows.append({"case": "GET /metrics", "same": same, "python": mj["python"], "rust": mj["rust"]})
+    print(("ok   " if same else "DIFF ") + "GET /metrics (keys, counts, last request)")
+    prom = {}
+    for who, port, key in (("python", a.py_port, False), ("rust", a.rs_port, True)):
+        for path, hdr in (("/metrics/prometheus", None), ("/metrics", "text/plain")):
+            r = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={**({"Authorization": "Bearer test-only-key"} if key else {}), **({"Accept": hdr} if hdr else {})})
+            body = urllib.request.urlopen(r, timeout=30).read().decode()
+            prom[(who, path)] = {l.split("{")[0].split(" ")[0] for l in body.splitlines() if l and not l.startswith("#")}
+    for path in ("/metrics/prometheus", "/metrics"):
+        py, rset = prom[("python", path)], prom[("rust", path)]
+        # the names vLLM / llama.cpp dashboards use must all be there; what Python adds from its hardware telemetry is not expected here
+        missing = sorted(n for n in py - rset if not n.startswith("strata:gpu") and not n.startswith("strata:cpu") and not n.startswith("strata:ram") and not n.startswith("strata:conversation") and not n.startswith("strata:tool_") and not n.startswith("strata:last_hit"))
+        extra = sorted(rset - py)
+        same = not missing and not extra; bad += not same
+        rows.append({"case": f"GET {path} (Prometheus names)", "same": same, "missing_in_rust": missing, "extra_in_rust": extra})
+        print(("ok   " if same else "DIFF ") + f"GET {path} (Prometheus names)" + ("" if same else f" missing {missing} extra {extra}"))
     # the template itself, byte for byte
     tpl = {}
     for who, port, key in (("python", a.py_port, False), ("rust", a.rs_port, True)):

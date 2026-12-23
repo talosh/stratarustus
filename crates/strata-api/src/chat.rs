@@ -373,14 +373,37 @@ pub struct Parsed {
 }
 
 /// The body of a chat request -> typed settings, the normalised whole history, and the seamless fields. Runs off the async threads.
+/// `STRATA_API_TIMING=1`: one stderr line per stage of the request path (parse, normalise, seamless view, prepare), for finding where a long history spends its time.
+pub fn timing_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("STRATA_API_TIMING").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Print the time since `*since` under `label` and restart the clock.
+pub fn lap(label: &str, since: &mut std::time::Instant) {
+    if timing_on() {
+        eprintln!("[timing] {label}: {:.1} ms", since.elapsed().as_secs_f64() * 1e3);
+        *since = std::time::Instant::now();
+    }
+}
+
 pub fn parse(body: &[u8]) -> Result<Parsed, ApiError> {
+    let mut clock = std::time::Instant::now();
     let mut raw: Value = serde_json::from_slice(body).map_err(|_| bad("invalid request body"))?;
+    lap("json parse", &mut clock);
+    if !raw.is_object() {
+        return Err(bad("invalid request body"));
+    }
+    let messages = crate::normalize::normalize(&raw).map_err(bad)?;
+    lap("normalise", &mut clock);
     let Some(object) = raw.as_object_mut() else { return Err(bad("invalid request body")) };
-    let messages = crate::normalize::normalize(&Value::Object(object.clone())).map_err(bad)?;
     if messages.is_empty() {
         return Err(bad("messages must be a non-empty list: send at least one message"));
     }
-    object.remove("messages");
+    // the parsed messages are 66 MB at the scale of a long chat: freeing them takes tens of milliseconds, which the request need not wait for
+    if let Some(parsed) = object.remove("messages") {
+        std::thread::spawn(move || drop(parsed));
+    }
     let tools = crate::normalize::tools_of(&Value::Object(object.clone())).map_err(bad)?;
     object.insert("tools".into(), Value::Array(tools));
     let base = object.remove("strata_base").filter(|b| !b.is_null());
@@ -389,6 +412,7 @@ pub fn parse(body: &[u8]) -> Result<Parsed, ApiError> {
     if let Some(field) = UNSUPPORTED.iter().find(|f| request.extra.contains_key(**f)) {
         return Err(bad(format!("the field \"{field}\" is not supported by this server yet")));
     }
+    lap("tools and request fields", &mut clock);
     Ok(Parsed { request, messages: Arc::new(messages), base, opted_in })
 }
 
@@ -408,9 +432,11 @@ fn with_header(mut response: HttpResponse, header: &Option<String>) -> HttpRespo
 
 /// A chat request from the wire: parse, seamless (view of the history), then `complete`.
 pub async fn handle(api: Api, headers: hyper::HeaderMap, body: hyper::body::Bytes) -> Result<HttpResponse, ApiError> {
+    let mut clock = std::time::Instant::now();
     let Parsed { request, messages, base, opted_in } = tokio::task::spawn_blocking(move || parse(&body))
         .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "request parsing failed"))??;
+    lap("parse (whole, with the hand-over to the pool)", &mut clock);
     let header_on = headers
         .get("x-strata-seamless")
         .and_then(|v| v.to_str().ok())
@@ -440,6 +466,7 @@ pub async fn handle(api: Api, headers: hyper::HeaderMap, body: hyper::body::Byte
     })
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "seamless view failed"))?;
+    lap("seamless expand + view", &mut clock);
     match viewed {
         Err(lost) => Ok(base_lost(lost.0)),
         Ok((history, view)) => {
@@ -482,7 +509,8 @@ pub fn generate_for(request: &mut Request, prompt_ids: Vec<u32>, thinking: bool,
         return Err(bad("top_logprobs requires logprobs"));
     }
     Ok(Generate {
-        progress: request.stream && truthy(request.extra.get("return_progress")),
+        // the engine's PP lines are always read (`/metrics` shows the prompt's progress); only a stream that asked sends them on (`Passes::progress`)
+        progress: true,
         // "strata_checkpoint": false - a one-shot call whose turn no later request extends: no conversation checkpoint for it (#830)
         no_checkpoint: request.extra.get("strata_checkpoint") == Some(&Value::Bool(false)),
         prompt_ids,
@@ -548,7 +576,9 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         ));
     }
     stops.retain(|stop| !stop.is_empty());
+    let mut clock = std::time::Instant::now();
     let prep = prepare(&tokenizer, &mut request, &view, Some(&api)).await?;
+    lap("prepare (render, encode, pictures)", &mut clock);
     let Some(sc) = seam else {
         return Ok(finish(&api, request, tokenizer, stops, prep, &view, None, None).await?.expect("a response"));
     };
@@ -559,6 +589,7 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         let (s, h, v, t, e, keep) = (sc.seam.clone(), sc.history.clone(), view.clone(), prep.tools.clone(), prep.effort, sc.keep);
         let _ = tokio::task::spawn_blocking(move || s.observe(&h, &v, &t, e, n, keep)).await;
     }
+    lap("seamless observe", &mut clock);
     if n < sc.seam.hold() && n < api.context() {
         let header = Some((sc.replaced, sc.base_key.clone(), sc.seam.clone()));
         return Ok(finish(&api, request, tokenizer, stops, prep, &view, header, None).await?.expect("a response"));
@@ -683,6 +714,9 @@ async fn finish(
     let max_new = generation.max_tokens;
     let budget = if thinking { thinking_budget(explicit_budget(&request.extra)?, max_new, answer_room()) } else { None };
     let (turn_tx, turn_rx) = oneshot::channel();
+    // `/metrics`: this request is the running one from the moment it has the engine's turn (see `submit_pass`)
+    let live = api.metrics.prepare();
+    generation.metrics_id = Some(live.id());
     let (events, stop) = submit_pass(api, &generation, true, Turn::Share(turn_tx))?;
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -709,6 +743,7 @@ async fn finish(
         ended: false,
         passes: Passes {
             api: api.clone(),
+            live,
             generation,
             max_new,
             count: 0,
@@ -986,6 +1021,8 @@ enum End {
 /// The state `Reader` keeps to run a reply over several passes, and to count it as one (Python's `n`, `thought`, `seg`, `force`, `tail`).
 struct Passes {
     api: Api,
+    /// this request as `/metrics` shows it while it runs, and its record when it ends
+    live: crate::metrics::Running,
     /// the pass being read: its prompt (grown by each pass's tokens and the extra ones written between passes) and its limit
     generation: Generate,
     max_new: usize,
@@ -1065,6 +1102,7 @@ impl Reader {
                 ..
             } => {
                 self.passes.count += 1;
+                self.passes.live.token(self.passes.count);
                 if self.passes.force.is_some() && self.output.parser.holds_think_end() {
                     // #537: the held `</think>` was the end of the thinking: the call opens there
                     self.passes.end = Some(End::Opens);
@@ -1076,6 +1114,7 @@ impl Reader {
             }
             Event::Token { id, probabilities } => {
                 self.passes.count += 1;
+                self.passes.live.token(self.passes.count);
                 if !self.output.stopped {
                     self.seen += 1;
                     if self.output.reasoning_now() {
@@ -1144,6 +1183,7 @@ impl Reader {
                 Ok((deltas, None))
             }
             Event::Progress { read, total, cache, ms } => {
+                self.passes.live.progress(read, total);
                 // Python `prompt_progress`: nothing to say before the first line or for the last 64 tokens of the read
                 if !self.passes.progress || total == 0 || total - read.min(total) <= PP_DONE_TAIL {
                     return Ok((Vec::new(), None));
@@ -1210,6 +1250,18 @@ impl Reader {
                     "length" => "length",
                     _ => "stop",
                 };
+                self.passes.live.finish(crate::metrics::Ended {
+                    finish,
+                    prompt_tokens: Some(prompt_tokens),
+                    reused: Some(reused_tokens),
+                    completion_tokens: Some(completion_tokens),
+                    prompt_ms: self.passes.spent.prompt_ms,
+                    decode_ms: self.passes.spent.decode_ms,
+                    generated: self.passes.spent.generated,
+                    drafted: self.passes.spent.drafted,
+                    accepted: self.passes.spent.accepted,
+                    cancelled: false,
+                });
                 Ok((
                     self.annotate(deltas),
                     Some((

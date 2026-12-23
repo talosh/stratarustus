@@ -419,46 +419,109 @@ fn tool_arguments(raw: Option<&Value>, declared: Option<&HashSet<String>>) -> Va
 // ----------------------------------------------------------------------------------------------- the normalised list
 
 /// `openai_to_messages` for the Qwen4 family: the messages as the template and the seamless module see them.
+/// What one message becomes, and its call ids (the message's own, and its tool calls').
+type PerMessage = (Value, (Value, Vec<Value>));
+
+/// One message of the request (`openai_to_messages`' loop body). Reads the message where it is (no copy of it); a string content is copied once.
+fn normalize_one(req: &Value, i: usize, m: &Map<String, Value>) -> R<PerMessage> {
+    let mut role = m.get("role").cloned().unwrap_or(Value::Null);
+    if role.as_str() == Some("developer") {
+        role = Value::String("system".into());
+    }
+    let images = matches!(role.as_str(), Some("user" | "tool" | "assistant"));
+    let content = match m.get("content") {
+        // the usual case: a string is text for every role (no image to find), so it is copied once, as it is
+        Some(Value::String(s)) => Value::String(s.clone()),
+        other => {
+            let content = check_parts(other, &format!("messages[{i}].content"))?;
+            if images { parts_of(&content) } else { Value::String(text_of(&content)) }
+        }
+    };
+    let mut out = Map::new();
+    out.insert("role".into(), role.clone());
+    out.insert("content".into(), content);
+    let call_id = if role.as_str() == Some("tool") { m.get("tool_call_id").cloned().unwrap_or(Value::Null) } else { Value::Null };
+    if truthy(m.get("reasoning_content")) {
+        out.insert("reasoning_content".into(), m["reasoning_content"].clone());
+    }
+    let mut call_ids = Vec::new();
+    if truthy(m.get("tool_calls")) {
+        let mut calls = Vec::new();
+        for c in object_list(m.get("tool_calls"), "tool_calls")? {
+            let fun = match c.get("function") {
+                None => &c,
+                Some(Value::Object(f)) => f,
+                Some(_) => return Err("tool_calls must be a list of objects (each with a \"function\" object)".into()),
+            };
+            let name = fun.get("name");
+            let declared = declared_parameters(req.get("tools"), name.and_then(Value::as_str));
+            let mut f = Map::new();
+            f.insert("name".into(), name.cloned().unwrap_or(Value::Null));
+            f.insert("arguments".into(), tool_arguments(fun.get("arguments"), declared.as_ref()));
+            let mut call = Map::new();
+            call.insert("function".into(), Value::Object(f));
+            calls.push(Value::Object(call));
+            call_ids.push(c.get("id").cloned().unwrap_or(Value::Null));
+        }
+        out.insert("tool_calls".into(), Value::Array(calls));
+    }
+    Ok((Value::Object(out), (call_id, call_ids)))
+}
+
+/// Messages this many or more are normalised on several threads (each message is independent; the order of the result and of the first error stay).
+const PARALLEL_FROM: usize = 256;
+
 pub fn normalize(req: &Value) -> R<Vec<Value>> {
-    let mut messages: Vec<Value> = Vec::new();
-    let mut ids: Vec<(Value, Vec<Value>)> = Vec::new(); // (message _call_id, its tool calls' _call_ids)
-    for (i, m) in object_list(req.get("messages"), "messages")?.into_iter().enumerate() {
-        let mut role = m.get("role").cloned().unwrap_or(Value::Null);
-        if role.as_str() == Some("developer") {
-            role = Value::String("system".into());
-        }
-        let images = matches!(role.as_str(), Some("user" | "tool" | "assistant"));
-        let content = check_parts(m.get("content"), &format!("messages[{i}].content"))?;
-        let mut out = Map::new();
-        out.insert("role".into(), role.clone());
-        out.insert("content".into(), if images { parts_of(&content) } else { Value::String(text_of(&content)) });
-        let call_id = if role.as_str() == Some("tool") { m.get("tool_call_id").cloned().unwrap_or(Value::Null) } else { Value::Null };
-        if truthy(m.get("reasoning_content")) {
-            out.insert("reasoning_content".into(), m["reasoning_content"].clone());
-        }
-        let mut call_ids = Vec::new();
-        if truthy(m.get("tool_calls")) {
-            let mut calls = Vec::new();
-            for c in object_list(m.get("tool_calls"), "tool_calls")? {
-                let fun = match c.get("function") {
-                    None => &c,
-                    Some(Value::Object(f)) => f,
-                    Some(_) => return Err("tool_calls must be a list of objects (each with a \"function\" object)".into()),
-                };
-                let name = fun.get("name");
-                let declared = declared_parameters(req.get("tools"), name.and_then(Value::as_str));
-                let mut f = Map::new();
-                f.insert("name".into(), name.cloned().unwrap_or(Value::Null));
-                f.insert("arguments".into(), tool_arguments(fun.get("arguments"), declared.as_ref()));
-                let mut call = Map::new();
-                call.insert("function".into(), Value::Object(f));
-                calls.push(Value::Object(call));
-                call_ids.push(c.get("id").cloned().unwrap_or(Value::Null));
+    normalize_on(req, None)
+}
+
+/// `normalize`, on `workers` threads (None: as many as the history is worth).
+fn normalize_on(req: &Value, workers: Option<usize>) -> R<Vec<Value>> {
+    let decoded;
+    let list: &[Value] = match req.get("messages") {
+        None | Some(Value::Null) => &[],
+        Some(value) => {
+            let value = match value {
+                Value::String(text) => {
+                    decoded = serde_json::from_str::<Value>(text)
+                        .map_err(|_| "messages must be a list of objects (a string was sent that is not JSON)".to_string())?;
+                    &decoded
+                }
+                other => other,
+            };
+            match value {
+                Value::Array(items) if items.iter().all(Value::is_object) => items.as_slice(),
+                _ => return Err("messages must be a list of objects".into()),
             }
-            out.insert("tool_calls".into(), Value::Array(calls));
         }
-        messages.push(Value::Object(out));
-        ids.push((call_id, call_ids));
+    };
+    let n = list.len();
+    let workers = workers.unwrap_or(if n >= PARALLEL_FROM { std::thread::available_parallelism().map_or(1, |p| p.get()).min(8) } else { 1 });
+    let mut done: Vec<R<PerMessage>> = Vec::with_capacity(n);
+    if workers <= 1 {
+        done.extend(list.iter().enumerate().map(|(i, m)| normalize_one(req, i, m.as_object().expect("checked above"))));
+    } else {
+        let chunk = n.div_ceil(workers);
+        let parts: Vec<Vec<R<PerMessage>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = list
+                .chunks(chunk)
+                .enumerate()
+                .map(|(c, items)| {
+                    scope.spawn(move || {
+                        items.iter().enumerate().map(|(j, m)| normalize_one(req, c * chunk + j, m.as_object().expect("checked above"))).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("a normalise worker panicked")).collect()
+        });
+        done.extend(parts.into_iter().flatten());
+    }
+    let mut messages: Vec<Value> = Vec::with_capacity(n);
+    let mut ids: Vec<(Value, Vec<Value>)> = Vec::with_capacity(n);
+    for result in done {
+        let (message, call) = result?;
+        messages.push(message);
+        ids.push(call);
     }
     order_tool_results(&mut messages, &mut ids);
     // _late_system_to_user: a system message after the first becomes a user message, in place
@@ -980,6 +1043,37 @@ pub fn with_history_tools(mut tools: Vec<Value>, names: &[String]) -> Vec<Value>
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// the threaded normalisation gives the same messages, in the same order, and the same first error, as the plain loop
+    #[test]
+    fn threaded_normalise_equals_the_loop() {
+        let mut messages = vec![json!({"role": "system", "content": "be brief"})];
+        for i in 0..900 {
+            messages.push(match i % 6 {
+                0 => json!({"role": "user", "content": format!("question {i} \u{e9}\u{4f60}")}),
+                1 => json!({"role": "assistant", "content": null, "tool_calls": [{"id": format!("c{i}"), "type": "function", "function": {"name": "sh", "arguments": "{\"cmd\": \"ls\"}"}}]}),
+                2 => json!({"role": "tool", "tool_call_id": format!("c{}", i - 1), "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}),
+                3 => json!({"role": "developer", "content": "late rule"}),
+                4 => json!({"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}),
+                _ => json!({"role": "assistant", "content": [{"type": "refusal", "refusal": "no"}], "reasoning_content": "thought"}),
+            });
+        }
+        let request = json!({"model": "x", "messages": messages, "tools": [{"type": "function", "function": {"name": "sh", "parameters": {"properties": {"cmd": {"type": "string"}}}}}]});
+        let plain = normalize_on(&request, Some(1)).unwrap();
+        assert_eq!(plain.len(), 901);
+        for workers in [2, 3, 8, 64] {
+            assert_eq!(normalize_on(&request, Some(workers)).unwrap(), plain, "{workers} workers");
+        }
+        // errors: the first message in order that is refused, whichever thread meets it first
+        let mut bad = request.clone();
+        bad["messages"][700]["content"] = json!({"not": "parts"});
+        bad["messages"][100]["content"] = json!(5);
+        let one = normalize_on(&bad, Some(1)).unwrap_err();
+        assert!(one.contains("messages[100]"), "{one}");
+        for workers in [2, 8] {
+            assert_eq!(normalize_on(&bad, Some(workers)).unwrap_err(), one);
+        }
+    }
 
     #[test]
     fn sha256_known_answers() {
