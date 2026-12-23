@@ -2,10 +2,12 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
-- **Production is OFF since 2026-12-23 14:02 (owner), service disabled: the two P5000s are to be replaced by two Quadro RTX 5000 (Turing, 16 GB).** Next:
-  `docs/prompts/rtx5000-swap.md` once the cards are in. The installed engine is sm_61 only and computes garbage on them: `bench/p5k/rtx5000.sh install` first.
+- **2026-12-23 15:04 (owner-directed): production runs on two Quadro RTX 5000** (Turing, 16 GB, no NVLink bridge yet) in place of the P5000s. Engine 99f83a98 (sm_61 + sm_75, same
+  source as 2452f93d), `WM_SPEC_LENIENT=0` added (these cards default to lossy 0.3), depth 3 (5 is not faster, UR5K-2). Prompts x2.1-2.2, replies x1.2-1.7 (UR5K-1).
+  **Watch:** free card memory (173 MiB before a demotion in the full-card test) and power (the 230 W limit is reached). With the bridge: `bench/p5k/rtx5000.sh same` again.
+  Build for these cards only with sm_75 in `WM_CUDA_ARCH`. Back to the P5000s: `docs/prompts/rtx5000-swap.md`.
 
-- **2026-12-23 13:50 (owner-directed): the unified engine and the Rust server run here** (`5d8d15f`, engine 2452f93d, server c3e5ed52), after 1.5 h off for the checks
+- **2026-12-23 13:50 (owner-directed): the unified engine and the Rust server run here** (on the P5000s until 14:02) (`5d8d15f`, engine 2452f93d, server c3e5ed52), after 1.5 h off for the checks
   (ledger UP5K-1..6, `bench/runs/unified-p5k`). Same tokens as b5dd04ee on 10 / 10 requests, no slower, at most 15.8 GB per card in the full-card test (16.2 GB once in a staging
   session). New: three compaction fixes from the production log (UP5K-3 parked state preferred, UP5K-4 no job from an overtaken view, UP5K-5 a memory at its limit goes on);
   `WM_BG_SPEC=1` (memories written 39-95% faster); thinking temperature back to 1.0 (owner). `WM_SHORT_ROWS=0 WM_TAIL_WIN=0`: T028 stays off here (UP5K-6, fewer top-1 matches).
