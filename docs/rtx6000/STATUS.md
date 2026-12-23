@@ -44,7 +44,14 @@ in `serve/server.py` an automatic budget of about half of `max_tokens` when the 
 request 0.11 s, was 2.7 s+), and the `strata_base` protocol lets the client send only what follows the compacted part
 (`docs/SEAMLESS_BASE_PROTOCOL.md`, prompt for chatus `docs/prompts/chatus-seamless-base.md`). Offline 71 tests; staging end to end under the stub. **Not deployed to
 production** (the owner asked for the branches): `tools/seamless/server/seamless.py`, `seamless_memory.md`, and `patch -p1 < server-seamless-base.patch` in `terminal/`.
-Rust server: `docs/RUST_SERVER.md`, branch `rust-server`.
+**Rust server (branch `rust-server`, `docs/RUST_SERVER.md`; ledger T071-T078): ready for an owner decision, not installed.** Against the Python server production runs it matches on
+119 / 119 request shapes, 50 / 50 chatus-visible checks, 66 / 66 seamless job-machine comparisons, several clients at once (identical), engine / reader / client failures (G5),
+and chatus's own live tests on the production launch script (ABBA, facts 10 / 10, warm first token 1.03-1.07 s vs 1.11-1.14 s). Real-engine soaks: 25 min docs-only with pictures
+(143 / 143 turns, recall 7 / 7), 15 min agent mode with thinking (151 / 151, task recall 11 / 11, no failed compaction); server RSS 68-83 MB (Python 214-220 MB). On the 66 MB chat a turn
+costs 0.46 s (Python 2.62 s), 0.04 s with `strata_base`. The two compactions that fail ("the memory lacks its sections") fail the same way on Python. Not in Rust (nothing here calls them):
+`/v1/messages`, `/v1/responses`, `/completion`, `/slots`, `/v1/status|feed|vram|telemetry`, `response_format`, MCP, hardware telemetry in `/metrics`.
+**Cutover = owner decision** (it changes the unit's start-up): `tools/serve/cutover.sh install|enable|disable|uninstall|status` (flag file `use-rust`, `run.sh` keeps a `.python` copy;
+tested on a copy only); back = `cutover.sh disable; llama-ctl use 144k q6`.
 
 **Open:** (1) governor `performance` should survive a reboot (a service or boot setting: ask the owner); (2) HTTP-level response time under both governors;
 (3) the new background slices have not seen real traffic; (4) `seamless-mem` (P5000) still has the T052 memory-loss bug; (5) the 2nd governor round (T057), one unexplained 4.5 min process.
