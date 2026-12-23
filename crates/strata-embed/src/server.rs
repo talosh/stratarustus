@@ -59,6 +59,30 @@ fn base64(b: &[u8]) -> String {
     s
 }
 
+/// Token ids as the model reads them: [CLS] .. [SEP]. Ids that already carry the specials (HF BertTokenizer's output) are used as they are, ids
+/// without them get them, a cut keeps the closing [SEP]. (llama.cpp used token ids exactly as sent, so a client that sends [CLS] .. [SEP] got
+/// the right vectors from it.) Returns the ids and whether they were cut to `max_tokens`.
+fn with_specials(ids: &[u32], cls: u32, sep: u32, max_tokens: usize) -> (Vec<u32>, bool) {
+    let lead = ids.first() == Some(&cls);
+    let trail = ids.len() > usize::from(lead) && ids.last() == Some(&sep);
+    let body = &ids[usize::from(lead)..ids.len() - usize::from(trail)];
+    let room = max_tokens.saturating_sub(2);
+    let mut v = Vec::with_capacity(body.len().min(room) + 2);
+    v.push(cls);
+    v.extend_from_slice(&body[..body.len().min(room)]);
+    v.push(sep);
+    (v, body.len() > room)
+}
+
+/// Sets the flag when dropped: hyper drops a handler whose client has gone, and the blocking task it started cannot be aborted.
+struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl App {
     fn authorized(&self, h: &HeaderMap) -> bool {
         let Some(key) = &self.key else { return true };
@@ -68,11 +92,14 @@ impl App {
     }
 
     fn health(&self) -> Resp {
-        let s = self.svc.status.lock().unwrap().clone();
+        let s = self.svc.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let alive = self.svc.worker_alive();
         reply(
-            StatusCode::OK,
+            if alive { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE },
             json!({
-                "status": "ok",
+                "status": if alive { "ok" } else { "error" },
+                "worker": alive,
+                "queued": self.svc.queued(),
                 "model": self.alias,
                 "loaded": s.loaded,
                 "device": s.device,
@@ -143,6 +170,9 @@ impl App {
             }
         }
         let app = self.clone();
+        // set when this handler is dropped (the client went away): the worker skips the job, or stops between chunks of it
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _gone = CancelOnDrop(cancel.clone());
         let res = tokio::task::spawn_blocking(move || {
             let tok = &app.svc.model.tok;
             let vocab = app.svc.model.tok_embd.rows as u32;
@@ -150,16 +180,11 @@ impl App {
             for (i, inp) in inputs.into_iter().enumerate() {
                 let (ids, cut) = match inp {
                     In::Text(s) => tok.encode(&s, app.max_tokens),
-                    In::Ids(mut ids) => {
+                    In::Ids(ids) => {
                         if ids.iter().any(|&t| t >= vocab) {
                             return Err((StatusCode::BAD_REQUEST, format!("input {i}: token id out of range")));
                         }
-                        let cut = ids.len() + 2 > app.max_tokens;
-                        ids.truncate(app.max_tokens - 2);
-                        let mut v = vec![tok.cls];
-                        v.extend(ids);
-                        v.push(tok.sep);
-                        (v, cut)
+                        with_specials(&ids, tok.cls, tok.sep, app.max_tokens)
                     }
                 };
                 if cut && !app.truncate {
@@ -172,7 +197,7 @@ impl App {
                 return Ok((Vec::new(), 0, String::new()));
             }
             app.svc
-                .embed(seqs, app.normalize)
+                .embed(seqs, app.normalize, cancel)
                 .map(|o| (o.vectors, n_tok, o.backend))
                 .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))
         })
@@ -294,6 +319,20 @@ pub fn run(cfg: Config, svc: Service, signals: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn token_ids_get_the_specials_only_when_missing() {
+        let (cls, sep) = (101, 102);
+        assert_eq!(with_specials(&[5, 6], cls, sep, 512), (vec![101, 5, 6, 102], false)); // none: added
+        assert_eq!(with_specials(&[101, 5, 6, 102], cls, sep, 512), (vec![101, 5, 6, 102], false)); // both: as sent
+        assert_eq!(with_specials(&[101, 5, 6], cls, sep, 512), (vec![101, 5, 6, 102], false)); // [SEP] missing
+        assert_eq!(with_specials(&[5, 6, 102], cls, sep, 512), (vec![101, 5, 6, 102], false)); // [CLS] missing
+        assert_eq!(with_specials(&[101], cls, sep, 512), (vec![101, 102], false)); // a lone [CLS]
+        assert_eq!(with_specials(&[], cls, sep, 512), (vec![101, 102], false));
+        assert_eq!(with_specials(&[101, 1, 2, 3, 4, 102], cls, sep, 5), (vec![101, 1, 2, 3, 102], true)); // a cut keeps the [SEP]
+    }
+
     #[test]
     fn b64() {
         assert_eq!(super::base64(b"foobar"), "Zm9vYmFy");

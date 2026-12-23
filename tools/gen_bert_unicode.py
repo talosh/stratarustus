@@ -40,10 +40,10 @@ def is_ws(cp):  # _is_whitespace
     return chr(cp) in " \t\n\r" or cat(cp) == "Zs"
 
 
-def is_ctrl(cp):  # _is_control
+def is_ctrl(cp):  # _is_control: HF's `cat.startswith("C")`, so Cc, Cf, Cs, Co (private use) and Cn (unassigned) as well
     if chr(cp) in "\t\n\r":
         return False
-    return cat(cp) in ("Cc", "Cf")
+    return cat(cp).startswith("C")
 
 
 def strip(cp):  # _run_strip_accents on one char
