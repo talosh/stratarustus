@@ -2,7 +2,7 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
-- **2026-12-23 13:50 (owner-directed): the unified engine and the Rust server run here** (`5d8d15f`, engine 2452f93d, server c3e5ed52), after 1.7 h off for the checks
+- **2026-12-23 13:50 (owner-directed): the unified engine and the Rust server run here** (`5d8d15f`, engine 2452f93d, server c3e5ed52), after 1.5 h off for the checks
   (ledger UP5K-1..6, `bench/runs/unified-p5k`). Same tokens as b5dd04ee on 10 / 10 requests, no slower, at most 15.8 GB per card in the full-card test (16.2 GB once in a staging
   session). New: three compaction fixes from the production log (UP5K-3 parked state preferred, UP5K-4 no job from an overtaken view, UP5K-5 a memory at its limit goes on);
   `WM_BG_SPEC=1` (memories written 39-95% faster); thinking temperature back to 1.0 (owner). `WM_SHORT_ROWS=0 WM_TAIL_WIN=0`: T028 stays off here (UP5K-6, fewer top-1 matches).
