@@ -90,6 +90,10 @@ pub enum Event {
     Error {
         message: &'static str,
     },
+    /// The engine's own `ERR <text>` for this request (a value it does not take, a prompt it refuses): the Python server answers it with a 400 that carries the text.
+    Refused {
+        message: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -326,7 +330,7 @@ impl Engine {
             if line.starts_with("LP ") {
                 continue;
             }
-            if let Some(event @ (Event::Done { .. } | Event::Error { .. })) = parse_event(&line)? {
+            if let Some(event @ (Event::Done { .. } | Event::Error { .. } | Event::Refused { .. })) = parse_event(&line)? {
                 return Ok(event);
             }
         }
@@ -414,9 +418,14 @@ fn parse_event(line: &str) -> io::Result<Option<Event>> {
                 accepted: accepted.parse().unwrap_or(0),
             }))
         }
-        ["ERR", ..] => Ok(Some(Event::Error {
-            message: "engine rejected generation",
-        })),
+        ["ERR", ..] => {
+            let text = line.trim_end().strip_prefix("ERR").unwrap_or("").trim();
+            if text.starts_with("fatal GPU error") {
+                // the engine is ending: a failure of the engine, not a bad request (Python: EngineDied)
+                return Ok(Some(Event::Error { message: "the GPU reported a fatal error and the engine ended" }));
+            }
+            Ok(Some(Event::Refused { message: text.chars().take(300).collect() }))
+        }
         ["INFO" | "PP" | "STAT" | "RESUME", ..] => Ok(None),
         _ => Err(invalid()),
     }

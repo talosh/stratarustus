@@ -35,7 +35,7 @@ def gens_count():
     return sum(1 for _ in open(a.gens))
 
 results, py, py_ms, gen_words = [], [], [], {}
-ENGINE_DEFAULTS = {"min_p": 0.0, "seed": 0.0, "penalty_last_n": 64.0, "penalty_present": 0.0, "penalty_freq": 0.0, "penalty_repeat": 1.0, "pen_from": -1.0}
+ENGINE_DEFAULTS = {"temperature": 0.0, "top_p": 1.0, "top_k": 64.0, "min_p": 0.0, "seed": 0.0, "penalty_last_n": 64.0, "penalty_present": 0.0, "penalty_freq": 0.0, "penalty_repeat": 1.0, "pen_from": -1.0}
 
 
 def gen_keys(words):

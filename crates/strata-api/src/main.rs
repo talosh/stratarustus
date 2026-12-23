@@ -339,34 +339,28 @@ impl Generate {
         if self.max_tokens == 0 || self.max_tokens > context.saturating_sub(self.prompt_ids.len()) {
             return Err(bad("prompt and output must fit in the engine context"));
         }
-        let temperature = self.temperature.unwrap_or(0.0);
-        let top_p = self.top_p.unwrap_or(1.0);
-        let top_k = self.top_k.unwrap_or(64);
-        let min_p = self.min_p.unwrap_or(0.0);
-        if !(0.0..=2.0).contains(&temperature)
-            || !(0.0 < top_p && top_p <= 1.0)
-            || !(1..=64).contains(&top_k)
-            || !(0.0..=1.0).contains(&min_p)
-        {
-            return Err(bad("sampling parameter out of range"));
+        // What the Python server's `sampling_keys` writes, under the same conditions, so that a value it would leave out (a temperature of 0 or less,
+        // a top_p of 1 or more, a min_p outside (0, 1], a seed of 0) is left out here too and the engine uses its own default; the rest reaches the
+        // engine as it is, and the engine's `ERR` for a value it refuses is a 400 (`Reader`), as with the Python server.
+        let mut line = format!("GEN {}", self.max_tokens);
+        if let Some(t) = self.temperature.filter(|t| *t > 0.0) {
+            write!(line, " temperature={t}").unwrap();
+        }
+        if let Some(p) = self.top_p.filter(|p| *p < 1.0) {
+            write!(line, " top_p={p}").unwrap();
+        }
+        if let Some(k) = self.top_k {
+            write!(line, " top_k={k}").unwrap();
+        }
+        if let Some(m) = self.min_p.filter(|m| *m > 0.0 && *m <= 1.0) {
+            write!(line, " min_p={m}").unwrap();
+        }
+        if let Some(seed) = self.seed.filter(|s| *s > 0) {
+            write!(line, " seed={seed}").unwrap();
         }
         let presence = self.presence_penalty.unwrap_or(0.0);
         let frequency = self.frequency_penalty.unwrap_or(0.0);
         let repetition = self.repetition_penalty.unwrap_or(1.0);
-        let last_n = self.penalty_last_n.unwrap_or(64);
-        if !(-2.0..=2.0).contains(&presence)
-            || !(-2.0..=2.0).contains(&frequency)
-            || !repetition.is_finite()
-            || repetition <= 0.0
-            || last_n < -1
-        {
-            return Err(bad("penalty out of range"));
-        }
-        let mut line = format!(
-            "GEN {} temperature={temperature} top_p={top_p} top_k={top_k} min_p={min_p} seed={}",
-            self.max_tokens,
-            self.seed.unwrap_or(0)
-        );
         for (key, value) in [("penalty_present", presence), ("penalty_freq", frequency)] {
             if value != 0.0 {
                 write!(line, " {key}={value}").unwrap();
@@ -375,6 +369,7 @@ impl Generate {
         if repetition != 1.0 {
             write!(line, " penalty_repeat={repetition}").unwrap();
         }
+        let last_n = self.penalty_last_n.filter(|n| *n > 0).unwrap_or(64);
         if last_n != 64 {
             write!(line, " penalty_last_n={last_n}").unwrap();
         }
@@ -572,6 +567,7 @@ async fn generate(api: Api, request: Generate) -> Result<HttpResponse, ApiError>
                 return Ok(json_response(StatusCode::OK, body));
             }
             Event::Error { message } => return Err(api_error(StatusCode::BAD_GATEWAY, message)),
+            Event::Refused { message } => return Err(api_error(StatusCode::BAD_REQUEST, message)),
             Event::Progress { .. } => {} // only a job that asked gets them; this route does not
         }
     }
@@ -637,6 +633,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tokenizer = env::var_os("STRATA_API_TOKENIZER")
         .map(|dir| tokenizer::Tokenizer::load(std::path::Path::new(&dir)).map(Arc::new))
         .transpose()?;
+    if let Some(tokenizer) = &tokenizer {
+        chat::VOCAB_FOR_BIAS.store(tokenizer.len(), std::sync::atomic::Ordering::Relaxed);
+    }
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut args = args.collect::<Vec<_>>();

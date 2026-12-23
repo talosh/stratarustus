@@ -7,8 +7,9 @@ const MOCK: &str = r#"
 set -eu
 printf 'INFO engine=mock\nREADY 16 stop\n'
 stopped=0
-while read -r cmd max temperature top_p top_k min_p seed ids; do
+while read -r cmd max rest; do
     test "$cmd" = GEN
+    ids=${rest##* }
     case "$ids" in
         1) printf 'T 11\nT 12\nDONE 2 1 1 1 length 0 0 %s 0 0\n' "$stopped" ;;
         2) printf 'T 13\n'

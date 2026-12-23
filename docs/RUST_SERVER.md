@@ -193,7 +193,7 @@ Requests that use a field Rust does not act on are refused with a 400 that names
 | tools: typed parameters, recovery forms, aliases, calls in the reasoning, streamed arguments, history tools | done, equal on the corpus |
 | reasoning budget (+ aliases), answer room, wrap-up, forced `tool_choice` after the thinking, repeated-token stop | done, **48 / 48 equal** (`rust_passes_check.py`, G2b) |
 | request queue (one turn at a time, keep-alive comments, a gone client never takes the turn) | done |
-| prompt, sampling and the GEN line | done, equal on 119 request shapes |
+| prompt, sampling and the GEN line | done, equal on 119 request shapes, and on 5,500 random requests over HTTP (status, 400 message, engine line: `rust_fuzz_http.py`, T083) |
 | seamless: request side (`strata_base`, view, header, hash chain with cache) | done |
 | seamless: the compaction jobs (`JOB` lines, summary, rebuild, journal, pacing, wait, `/v1/seamless`) | done, equal to Python on the job mock (66 / 66); two real-engine soaks of 25 min (below) |
 | pictures (`image_url` data / file / http(s), `GENI`, picture keys, the resident reader, tool pictures left out when unreadable) | done, **17 / 18 equal** on the real engine (`rust_real_gate.py --pictures`; the 18th differs only by a Python object address in a note) |
@@ -205,7 +205,7 @@ Requests that use a field Rust does not act on are refused with a 400 that names
 | `/slots`, `/v1/status`, `/v1/feed`, `/v1/vram`, `/v1/telemetry` | not done (`/health`, `/props`, `/v1/models`, `/metrics` done) |
 | context fit (`fit_max_tokens`: 8-token slack, 1,024-token answer floor, the 400 text) and `token_limit` validation | done, equal on 13 `max_tokens` shapes and 5 context rooms |
 | resilience: engine killed (stream and idle), reader killed, client leaves, SIGTERM | done, G5 |
-| embeddings proxy (the engine serves its own listener), MCP, structured output (`response_format`), `logit_bias` validation, `/v1/images/generations`, the web UI routes | not done |
+| embeddings proxy (the engine serves its own listener), MCP, structured output (`response_format`), `/v1/images/generations`, the web UI routes | not done |
 | the engine protocol's newer lines (`JOB` etc. and `RESUME` / `PP` / `DONE` timing done) | done |
 
 ## First steps (this branch, `rust-server`)

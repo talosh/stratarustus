@@ -12,48 +12,77 @@ const TOOL_TAGS: &[&str] = &[
     "</tool_response>",
 ];
 
-#[derive(Default, Deserialize)]
-pub struct TemplateOptions {
-    pub enable_thinking: Option<bool>,
-    pub reasoning_effort: Option<String>,
-    #[allow(dead_code)] // accepted and ignored, as the Python server does (see chat::prepare)
-    pub preserve_thinking: Option<bool>,
+/// What `effort_kwargs` of the Python server's frontend gives for one value: nothing, thinking off, or a level.
+#[derive(Clone, Copy, PartialEq)]
+enum Kwarg {
+    Off,
+    Level(&'static str),
 }
 
-impl TemplateOptions {
-    pub fn effort(&self, request: Option<&Value>) -> Result<&'static str, &'static str> {
-        let from_request = match request {
-            Some(Value::Bool(false)) => Some("off"),
-            Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
-            None | Some(Value::Null | Value::String(_)) => None,
-            _ => return Err("invalid reasoning effort"),
-        };
-        let top_level_off = from_request.is_some_and(|word| {
-            matches!(
-                word.trim().to_ascii_lowercase().as_str(),
-                "none" | "off" | "minimal" | "disabled" | "false"
-            )
-        });
-        let word = if top_level_off {
-            from_request
-        } else {
-            self.reasoning_effort.as_deref().or(from_request)
+/// `qwen4_dialect.effort_kwargs`: a client's word -> the template's kwargs (`None` = `{}`). A word it does not know is a 400.
+fn effort_kwargs(value: Option<&Value>, repr: &dyn Fn(&Value) -> String) -> Result<Option<Kwarg>, String> {
+    let value = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) if s.is_empty() => return Ok(None),
+        Some(Value::Bool(false)) => return Ok(Some(Kwarg::Off)),
+        Some(value) => value,
+    };
+    let key = match value {
+        Value::String(s) => s.trim().to_lowercase(),
+        _ => String::new(),
+    };
+    Ok(Some(match key.as_str() {
+        "none" | "off" | "minimal" | "disabled" | "false" => Kwarg::Off,
+        "low" => Kwarg::Level("low"),
+        "medium" | "high" => Kwarg::Level("high"),
+        "xhigh" | "max" | "maximum" => Kwarg::Level("xhigh"),
+        _ => return Err(format!("unknown reasoning effort {}: use off, low, high or xhigh", repr(value))),
+    }))
+}
+
+/// The effort word the template renders ("off", "low", "high", "xhigh"): the Python server's `frontend.openai_to_messages` kwargs rules.
+/// The top-level `reasoning_effort` (or `reasoning.effort`) first; then `chat_template_kwargs` key by key, in the order the client wrote
+/// them: a falsy `enable_thinking` (false, null, 0, "") turns thinking off, a truthy one changes nothing, and `reasoning_effort` /
+/// `thinking_mode` are read while thinking is not off yet (an unknown word there is a 400 only if it is read).
+pub fn template_effort(
+    reasoning_effort: Option<&Value>,
+    reasoning: Option<&Value>,
+    template_kwargs: Option<&Value>,
+    repr: &dyn Fn(&Value) -> String,
+) -> Result<&'static str, String> {
+    let given = reasoning_effort.filter(|v| !v.is_null() && **v != "");
+    let from_reasoning = reasoning.and_then(Value::as_object).and_then(|o| o.get("effort"));
+    let (mut off, mut level) = (false, None);
+    let apply = |kw: Option<Kwarg>, off: &mut bool, level: &mut Option<&'static str>| match kw {
+        Some(Kwarg::Off) => *off = true,
+        Some(Kwarg::Level(l)) => *level = Some(l),
+        None => {}
+    };
+    apply(effort_kwargs(given.or(from_reasoning), repr)?, &mut off, &mut level);
+    let empty = serde_json::Map::new();
+    let truthy = |v: &Value| match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    };
+    let ctk = match template_kwargs {
+        None => &empty,
+        Some(v) if !truthy(v) => &empty,
+        Some(Value::Object(o)) => o,
+        Some(_) => return Err("chat_template_kwargs must be an object".into()),
+    };
+    for (key, value) in ctk {
+        if key == "enable_thinking" && !truthy(value) {
+            off = true;
+            level = None;
+        } else if (key == "reasoning_effort" || key == "thinking_mode") && !off {
+            apply(effort_kwargs(Some(value), repr)?, &mut off, &mut level);
         }
-        .unwrap_or("high");
-        let effort = match word.trim().to_ascii_lowercase().as_str() {
-            "none" | "off" | "minimal" | "disabled" | "false" => "off",
-            "low" => "low",
-            "medium" | "high" => "high",
-            "xhigh" | "max" | "maximum" => "xhigh",
-            _ if from_request.is_none() && self.reasoning_effort.is_none() => "high",
-            _ => return Err("invalid reasoning effort"),
-        };
-        Ok(if self.enable_thinking == Some(false) {
-            "off"
-        } else {
-            effort
-        })
     }
+    Ok(if off { "off" } else { level.unwrap_or("high") })
 }
 
 #[derive(Deserialize)]

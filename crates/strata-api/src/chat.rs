@@ -1,4 +1,4 @@
-use crate::prompt::{self, Message, TemplateOptions};
+use crate::prompt::{self, Message};
 use crate::seamless::{History, Seamless};
 use crate::tokenizer::Tokenizer;
 use crate::{
@@ -38,16 +38,14 @@ pub struct Request {
     tools: Vec<Value>,
     tool_choice: Option<Value>,
     reasoning_effort: Option<Value>,
-    reasoning: Option<Reasoning>,
-    #[serde(default)]
-    chat_template_kwargs: TemplateOptions,
+    reasoning: Option<Value>,
+    chat_template_kwargs: Option<Value>,
     max_tokens: Option<Value>,
     max_completion_tokens: Option<Value>,
     #[serde(default)]
     stream: bool,
     stream_options: Option<StreamOptions>,
     stop: Option<Stops>,
-    n: Option<u32>,
     temperature: Option<f32>,
     top_p: Option<f32>,
     top_k: Option<u32>,
@@ -61,16 +59,13 @@ pub struct Request {
     #[serde(default)]
     logprobs: bool,
     top_logprobs: Option<u8>,
-    #[serde(rename = "user")]
-    _user: Option<String>,
     /// every other field: ignored, as the Python server does, except the ones in `UNSUPPORTED`
     #[serde(flatten)]
     extra: Map<String, Value>,
-}
-
-#[derive(Deserialize)]
-struct Reasoning {
-    effort: Option<Value>,
+    /// a 400 the Python server raises after the token limits (a logit_bias this engine cannot do, a bad stop, a sampling field of the wrong type): kept
+    /// until `generate_for` has checked the limits, so that a request with two faults gets the message Python gives
+    #[serde(skip)]
+    late: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -98,7 +93,8 @@ fn tool_function(tool: &Value) -> &Value {
 /// `frontend.forced_call` (qwen4 pack), which never refuses a request for its choice: a shape it does not know, a name that is not one
 /// of the tools, or "required" with no tools act as "auto". `none` is handled by the caller (no tools offered).
 fn choose_tool(choice: Option<&Value>, tools: &[Value]) -> Option<String> {
-    let names: Vec<&str> = tools.iter().filter_map(|tool| tool_function(tool)["name"].as_str()).collect();
+    // a set, as in Python: two tools of one name are one name
+    let names: Vec<&str> = tools.iter().filter_map(|tool| tool_function(tool)["name"].as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     let (kind, name): (&str, Option<&str>) = match choice {
         None => ("auto", None),
         Some(Value::String(word)) => match word.as_str() {
@@ -292,16 +288,7 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
         }
     }
     let forced = choose_tool(request.tool_choice.as_ref(), &request.tools);
-    let effort = request
-        .chat_template_kwargs
-        .effort(
-            request
-                .reasoning_effort
-                .as_ref()
-                .filter(|v| !v.is_null() && **v != "")
-                .or_else(|| request.reasoning.as_ref()?.effort.as_ref()),
-        )
-        .map_err(bad)?;
+    let effort = prompt::template_effort(request.reasoning_effort.as_ref(), request.reasoning.as_ref(), request.chat_template_kwargs.as_ref(), &py_repr).map_err(bad)?;
     let thinking = effort != "off";
     let encode_with = tokenizer.clone();
     let tools = Arc::new(std::mem::take(&mut request.tools));
@@ -365,12 +352,217 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
 }
 
 /// Fields the Python server acts on that this one does not do yet: refused, so that nothing is silently ignored.
-const UNSUPPORTED: [&str; 20] = [
+const UNSUPPORTED: [&str; 19] = [
     "response_format",
-    "strata_effort", "stop_sequences", "allowed_token_ids", "loop_passes", "ignore_eos", "n_predict", "strata_mcp", "strata_prefix",
+    "strata_effort", "allowed_token_ids", "loop_passes", "ignore_eos", "n_predict", "strata_mcp", "strata_prefix",
     "strata_min_completion_tokens", "reserve_mib", "max_output_tokens", "functions", "function_call", "thinking", "output_config",
     "loop_cd_omega", "loop_cd_thinking", "parallel_tool_calls_required", "image_generation",
 ];
+
+/// The Python server's `check_request_sampling` and the rules its `sampling_keys` applies after it: a sampling field is a number (an int or a float, never
+/// a bool) or, for top_k, penalty_last_n and seed, an integer (never a bool or a float); some clients send numbers as strings, which are read; anything else
+/// is a 400 that names the field. Ranges are not checked here: a seed or window of 0 or less is unset, a negative top_k is the engine's own 64, and the rest
+/// reach the engine as they are (`Generate::command` leaves out what the engine's defaults already say).
+fn check_request_sampling(object: &mut Map<String, Value>) -> Result<(), String> {
+    if object.get("repeat_penalty").is_some_and(|v| !v.is_null()) && object.get("repetition_penalty").is_none_or(Value::is_null) {
+        object.insert("repetition_penalty".into(), object["repeat_penalty"].clone());
+    }
+    if let Some(window) = object.get("repeat_last_n").and_then(Value::as_i64).filter(|n| *n > 0 && !object["repeat_last_n"].is_boolean()) {
+        if object.get("penalty_last_n").is_none_or(Value::is_null) {
+            object.insert("penalty_last_n".into(), window.into());
+        }
+    }
+    for (key, integer) in [
+        ("temperature", false), ("top_p", false), ("min_p", false), ("presence_penalty", false), ("frequency_penalty", false), ("repetition_penalty", false),
+        ("top_k", true), ("penalty_last_n", true), ("seed", true),
+    ] {
+        let Some(value) = object.get(key).filter(|v| !v.is_null()).cloned() else { continue };
+        let what = if integer { "an integer" } else { "a number" };
+        let mut value = value;
+        if let Value::String(text) = &value {
+            if !text.trim().is_empty() {
+                let text = text.trim();
+                let number: f64 = text.parse().map_err(|_| format!("{key}: {what}"))?;
+                if !number.is_finite() {
+                    return Err(format!("{key}: {what}"));
+                }
+                let whole = text.strip_prefix(['+', '-']).unwrap_or(text).bytes().all(|b| b.is_ascii_digit());
+                value = if whole {
+                    text.parse::<i64>().map(Value::from).or_else(|_| text.parse::<u64>().map(Value::from)).map_err(|_| format!("{key}: {what}"))?
+                } else if integer {
+                    if number != number.trunc() {
+                        return Err(format!("{key}: {what}"));
+                    }
+                    Value::from(number as i64)
+                } else {
+                    Value::from(number)
+                };
+            }
+        }
+        let ok = match &value {
+            Value::Number(n) if integer => n.is_i64() || n.is_u64(),
+            Value::Number(_) => true,
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("{key}: {what}"));
+        }
+        if integer {
+            let n = value.as_i64().unwrap_or(i64::MAX);
+            match key {
+                "top_k" => value = Value::from(n.clamp(0, 1000)),
+                _ if n <= 0 => {
+                    object.remove(key);
+                    continue;
+                }
+                _ => {}
+            }
+        } else if value.as_f64().is_some_and(|f| !f.is_finite()) {
+            return Err(format!("{key}: a finite number"));
+        }
+        object.insert(key.into(), value);
+    }
+    Ok(())
+}
+
+/// The rest of the Python server's request reading that is lenient or has its own message: `stream` is whatever is truthy; `stream_options` counts only as an
+/// object with a truthy `include_usage`; `n` and `user` are ignored; `stop` (or Anthropic's `stop_sequences`) is a string or up to four strings (a list of any
+/// length for `stop_sequences`), the empty ones dropped; `logprobs` is `true` (with `top_logprobs` 0..20, anything else 0) or a whole number from 0 (the
+/// legacy form), and nothing else asks for them; `logit_bias` is `logit_bias.normalize`.
+fn check_request_shapes(object: &mut Map<String, Value>, bias: std::collections::BTreeMap<u32, f64>) -> Option<String> {
+    let mut late: Option<String> = None;
+    fn truthy(v: &Value) -> bool {
+        match v {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+        }
+    }
+    let stream = object.get("stream").is_some_and(truthy);
+    object.insert("stream".into(), stream.into());
+    let usage = object.get("stream_options").and_then(Value::as_object).is_some_and(|o| o.get("include_usage").is_some_and(truthy));
+    match object.get("stream_options").map(Value::is_object) {
+        Some(true) => {
+            object.insert("stream_options".into(), json!({ "include_usage": usage }));
+        }
+        _ => {
+            object.remove("stream_options");
+        }
+    }
+    object.remove("n");
+    object.remove("user");
+
+    // stop_strings (server_parts/core.py)
+    let stop = match (object.remove("stop").filter(|v| !v.is_null()), object.remove("stop_sequences").filter(|v| !v.is_null())) {
+        (Some(stop), _) => {
+            let list = match stop {
+                Value::String(one) => vec![Value::String(one)],
+                Value::Array(list) => list,
+                _ => Vec::from([Value::Null]),
+            };
+            if !list.iter().all(Value::is_string) {
+                late = Some("stop must be a string or a list of strings".into());
+                Vec::new()
+            } else if list.len() > 4 {
+                late = Some("stop takes at most 4 strings".into());
+                Vec::new()
+            } else {
+                list
+            }
+        }
+        (None, Some(Value::Array(list))) if list.iter().all(Value::is_string) => list,
+        (None, Some(_)) => {
+            late = Some("stop_sequences must be a list of strings".into());
+            Vec::new()
+        }
+        (None, None) => Vec::new(),
+    };
+    let stop_error = late.take();
+    object.insert("stop".into(), Value::Array(stop.into_iter().filter(|s| s.as_str() != Some("")).collect()));
+
+    // core.top_logprobs
+    let k = match object.remove("logprobs") {
+        Some(Value::Bool(true)) => Some(match object.get("top_logprobs") {
+            Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.as_i64().unwrap_or(i64::MAX).clamp(0, 20),
+            _ => 0,
+        }),
+        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.as_i64().filter(|n| *n >= 0).map(|n| n.min(20)),
+        _ => None,
+    };
+    object.insert("logprobs".into(), k.is_some().into());
+    object.insert("top_logprobs".into(), k.map_or(Value::Null, Value::from));
+
+    // logit_bias: Python checks the shape at the start (`normalize_logit_bias`, called by `parse`) and that the engine can do it after the token limits
+    object.remove("logit_bias");
+    if !bias.is_empty() {
+        if !crate::engine::info_lines().iter().any(|line| line.split_whitespace().any(|w| w == "logit_bias=1")) {
+            // (Python raises this before the stop check)
+            late = Some("logit_bias: this engine does not support token biases; use a supporting CUDA/HIP build".into());
+        } else {
+            object.insert("logit_bias".into(), Value::Object(bias.into_iter().map(|(id, b)| (id.to_string(), json!(b))).collect()));
+        }
+    }
+    late.or(stop_error)
+}
+
+/// the model's vocabulary size for `logit_bias` (the tokenizer's token count, set when it is loaded)
+pub static VOCAB_FOR_BIAS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `logit_bias._normalize`: an object of token id -> bias, or a list of [token id, bias] pairs (where `false` bans); token ids are digits (a string or an
+/// integer), unique and inside the vocabulary; biases are finite numbers from -100 to 100.
+fn normalize_logit_bias(value: &Value, vocab: usize) -> Result<std::collections::BTreeMap<u32, f64>, String> {
+    let entries: Vec<(Value, Value)> = match value {
+        Value::Object(o) => o.iter().map(|(k, v)| (Value::String(k.clone()), v.clone())).collect(),
+        Value::Array(list) => {
+            let mut out = Vec::with_capacity(list.len());
+            for entry in list {
+                match entry.as_array().map(Vec::as_slice) {
+                    Some([token, bias]) => out.push((token.clone(), bias.clone())),
+                    _ => return Err("logit_bias: each entry must be [token_id, bias]".into()),
+                }
+            }
+            out
+        }
+        _ => return Err("logit_bias: expected an object or a list of [token_id, bias] pairs".into()),
+    };
+    let pairs = value.is_array();
+    let mut out = std::collections::BTreeMap::new();
+    for (token, bias) in entries {
+        let digits = match &token {
+            Value::String(text) => text.clone(),
+            Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
+            _ => return Err("logit_bias: token IDs must be non-negative integers".into()),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("logit_bias: token IDs must be non-negative integers".into());
+        }
+        let trimmed = digits.trim_start_matches('0');
+        let id = if trimmed.len() > 10 { u64::MAX } else { trimmed.parse::<u64>().unwrap_or(0) };
+        if id > 2147483647 || (vocab > 0 && id >= vocab as u64) {
+            return Err("logit_bias: token ID outside the model vocabulary".into());
+        }
+        let id = id as u32;
+        if out.contains_key(&id) {
+            return Err("logit_bias: duplicate token ID".into());
+        }
+        let bias = if pairs && bias == Value::Bool(false) { json!(-100.0) } else { bias };
+        let ok = match &bias {
+            Value::Number(n) => n.as_f64().filter(|b| b.is_finite() && (-100.0..=100.0).contains(b)),
+            _ => None,
+        };
+        let Some(b) = ok else {
+            return Err("logit_bias: biases must be finite numbers between -100 and 100; false is a pair-list ban".into());
+        };
+        out.insert(id, b);
+    }
+    if vocab > 0 && out.values().filter(|b| **b == -100.0).count() == vocab {
+        return Err("logit_bias: cannot ban the entire vocabulary".into());
+    }
+    Ok(out)
+}
 
 pub struct Parsed {
     pub request: Request,
@@ -401,6 +593,11 @@ pub fn parse(body: &[u8]) -> Result<Parsed, ApiError> {
     if !raw.is_object() {
         return Err(bad("invalid request body"));
     }
+    // Python reads the logit_bias first of all (its shape; whether the engine can do it comes after the token limits)
+    let bias = match raw.get("logit_bias").filter(|v| !v.is_null()) {
+        Some(value) => normalize_logit_bias(value, VOCAB_FOR_BIAS.load(std::sync::atomic::Ordering::Relaxed)).map_err(bad)?,
+        None => Default::default(),
+    };
     let messages = crate::normalize::normalize(&raw).map_err(bad)?;
     lap("normalise", &mut clock);
     let Some(object) = raw.as_object_mut() else { return Err(bad("invalid request body")) };
@@ -415,7 +612,16 @@ pub fn parse(body: &[u8]) -> Result<Parsed, ApiError> {
     object.insert("tools".into(), Value::Array(tools));
     let base = object.remove("strata_base").filter(|b| !b.is_null());
     let opted_in = object.remove("strata_seamless").is_some_and(|v| v == true);
-    let request: Request = serde_json::from_value(raw).map_err(|_| bad("invalid request body"))?;
+    let mut late = check_request_shapes(object, bias);
+    if let Err(message) = check_request_sampling(object) {
+        // the request is refused (when its turn comes), so the sampling fields are not read; what is left must still read for the typed request
+        for key in ["temperature", "top_p", "top_k", "min_p", "seed", "presence_penalty", "frequency_penalty", "repetition_penalty", "penalty_last_n"] {
+            object.remove(key);
+        }
+        late = late.or(Some(message));
+    }
+    let mut request: Request = serde_json::from_value(raw).map_err(|_| bad("invalid request body"))?;
+    request.late = late;
     if let Some(field) = UNSUPPORTED.iter().find(|f| request.extra.contains_key(**f)) {
         return Err(bad(format!("the field \"{field}\" is not supported by this server yet")));
     }
@@ -488,6 +694,9 @@ pub fn generate_for(request: &mut Request, prompt_ids: Vec<u32>, thinking: bool,
     // both are checked, whichever is used (Python: max_completion_tokens first, and it wins when it is not 0 or -1)
     let limit_new = token_limit(request.max_completion_tokens.as_ref(), "max_completion_tokens")?;
     let limit_old = token_limit(request.max_tokens.as_ref(), "max_tokens")?;
+    if let Some(message) = request.late.take() {
+        return Err(bad(message));
+    }
     // What fits (Python `Service.prepare`, "fit_max_tokens"): the room is the context less the engine's margin and the prompt; no limit asked for is the
     // whole room; a limit over the room is shortened to it, unless the room is less than an answer needs (thinking plus an answer or a call: 1,024
     // tokens, at most a quarter of a small context): then it is a 400 that says so, which is what makes a client compact its conversation (#5924).
@@ -512,9 +721,6 @@ pub fn generate_for(request: &mut Request, prompt_ids: Vec<u32>, thinking: bool,
         }
         Some(m) => m,
     };
-    if request.top_logprobs.is_some() && !request.logprobs {
-        return Err(bad("top_logprobs requires logprobs"));
-    }
     Ok(Generate {
         // the engine's PP lines are always read (`/metrics` shows the prompt's progress); only a stream that asked sends them on (`Passes::progress`)
         progress: true,
@@ -567,21 +773,11 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
         "Qwen4 tokenizer is not loaded",
     ))?;
     // The model name in the request is not checked: the Python server serves whatever name a client sends.
-    if request.n.is_some_and(|n| n != 1) || (!request.stream && request.stream_options.is_some()) {
-        return Err(bad(
-            "expected one choice and stream_options only when streaming",
-        ));
-    }
     let mut stops = match request.stop.take() {
         Some(Stops::One(stop)) => vec![stop],
         Some(Stops::Many(stops)) => stops,
         None => Vec::new(),
     };
-    if stops.len() > 4 || stops.iter().any(|stop| stop.len() > 4096) {
-        return Err(bad(
-            "stop must contain up to four strings of at most 4096 bytes",
-        ));
-    }
     stops.retain(|stop| !stop.is_empty());
     let mut clock = std::time::Instant::now();
     let prep = prepare(&tokenizer, &mut request, &view, Some(&api)).await?;
@@ -1294,6 +1490,7 @@ impl Reader {
                 ))
             }
             Event::Error { message } => Err(api_error(StatusCode::BAD_GATEWAY, message)),
+            Event::Refused { message } => Err(api_error(StatusCode::BAD_REQUEST, message)),
         }
     }
     fn send_stop(&mut self) {
@@ -1622,14 +1819,13 @@ fn qwen4_prompt_oracle() {
     let fixtures: Vec<Fixture> = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
     for (index, fixture) in fixtures.into_iter().enumerate() {
         let request = fixture.request;
-        let opts = request.chat_template_kwargs;
-        let effort = opts.effort(request.reasoning_effort.as_ref()).unwrap();
+        let effort = prompt::template_effort(request.reasoning_effort.as_ref(), request.reasoning.as_ref(), request.chat_template_kwargs.as_ref(), &py_repr).unwrap();
         let rendered = prompt::render(
             &tokenizer,
             &request.messages,
             &request.tools,
             effort,
-            opts.preserve_thinking.unwrap_or(true),
+            true,
         )
         .unwrap();
         assert_eq!(rendered.text, fixture.rendered, "prompt {index}");

@@ -420,6 +420,11 @@ impl Tokenizer {
     pub fn bytes(&self, id: u32) -> Option<&[u8]> {
         self.decoded.get(id as usize)?.as_deref()
     }
+
+    /// How many tokens the model's vocabulary has (the Python server's `len(tok.tokens)`)
+    pub fn len(&self) -> usize {
+        self.decoded.len()
+    }
 }
 
 #[cfg(test)]
