@@ -73,6 +73,10 @@ the field is malformed, or when seamless is not on for the request. Nothing else
   system messages): if the client edits, drops, reorders anything in the first K messages, changes the system prompt, or compacts on its own,
   it must send the whole history without `strata_base`. (Without a base the server notices by itself: the chain no longer matches the record.)
 - On 409 `strata_base_unknown`: forget the base, resend the same request whole, once.
+- Check that the server took the base: a server without the protocol ignores the field and answers from the tail alone, without an error (a
+  roll-back while the client runs). A 2xx reply to a request with a base must have `base=` in `X-Strata-Seamless`, or `job=waiting` (a held request sends its
+  headers before the compaction is done); otherwise discard the reply and send the whole history.
+- The hash leaves `reasoning_content` out: dropping old thoughts does not change the first K messages.
 - Tools, sampling and `chat_template_kwargs` are sent with every request as before.
 
 ## Deploying
