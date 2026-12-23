@@ -1,0 +1,35 @@
+== cards 2026-12-23T14:30:38Z
+0, Quadro RTX 5000, 16384 MiB, Disabled, 2, 16, 230.00 W, 580.178.04
+1, Quadro RTX 5000, 16384 MiB, Disabled, 2, 16, 230.00 W, 580.178.04
+cards: two RTX 5000; engine 99f83a98492d6d3e for sm_61 sm_75 
+== same 2026-12-23T14:30:54Z
+kind     label                  p         t   change (t/s, median)
+prefill  mix-8k             265.8    2412.3   +807.5%
+prefill  mix-32k           1158.4    2742.4   +136.7%
+prefill  mix-64k           1756.6    2598.2   +47.9%
+greedy   l4-prose           147.1     166.5   +13.2%
+sampled  l4-prose           145.4     152.9   +5.1%
+greedy   l4-code1           175.2     208.3   +18.9%
+sampled  l4-code1           171.4     193.6   +12.9%
+greedy   l4-json            147.8     170.6   +15.4%
+sampled  l4-json            170.3     177.2   +4.0%
+prefill  mix-32k-again     2003.1    2729.6   +36.3%
+greedy   at-32k              72.5      76.2   +5.0%
+sampled  at-32k             148.0     159.7   +8.0%
+P5000 path = the P5000s' replies: 12 of 12
+Turing path = the RTX 6000s' replies: 3 of 3
+peak: card 0 15524 MiB  card 1 15546 MiB  
+== full 2026-12-23T14:37:59Z
+a memory written beside 84K tokens: foreground ids equal in every run: True | PASS
+a memory continued at its limit: PASS
+== full 2026-12-23T14:41:25Z
+a memory written beside 84K tokens: foreground ids equal in every run: True | PASS
+a memory continued at its limit: PASS
+{"reply_tokens": 300, "job": "JDONE d1 0 3999 4092 length", "job_ran": true, "adopt_resume": 3999, "expect_resume": 3999, "first_diff_vs_resident_ref": null, "ref_tps": 169.1520973518496} demoted: 1 oom: False
+peak: card 0 15698 MiB  card 1 15690 MiB  
+(the full run above: 5 drafts per step; the next one: 3)
+== full 2026-12-23T14:57:59Z
+a memory written beside 84K tokens: foreground ids equal in every run: True | PASS
+a memory continued at its limit: PASS
+{"reply_tokens": 300, "job": "JDONE d1 0 3999 4173 length", "job_ran": true, "adopt_resume": 3999, "expect_resume": 3999, "first_diff_vs_resident_ref": null, "ref_tps": 175.4084600559661} demoted: 1 oom: False
+peak: card 0 15690 MiB  card 1 15696 MiB  

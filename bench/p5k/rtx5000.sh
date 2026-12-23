@@ -41,7 +41,7 @@ same)
     echo "NEXT: $0 full" ;;
 full)
     say "== full $(date -u +%FT%TZ)"; turing; engine_ok; free_cards; watch_mem full
-    export WM_Q8_PLANES=1 WM_GRAPH=1 WM_KV_STORAGE=auto WM_MTP_DEPTH=3 WM_BG_MTP=1 WM_BG_MIN_FREE_MB=492 WM_BG_SPEC=1 WM_SHORT_ROWS=0 WM_TAIL_WIN=0 WM_SPEC_LENIENT=0
+    export WM_Q8_PLANES=1 WM_GRAPH=1 WM_KV_STORAGE=auto WM_MTP_DEPTH=${DEPTH:-3} WM_BG_MTP=1 WM_BG_MIN_FREE_MB=492 WM_BG_SPEC=1 WM_SHORT_ROWS=0 WM_TAIL_WIN=0 WM_SPEC_LENIENT=0
     T=$MD/trunk40-UD-Q6_K_XL.gguf; L=$MD/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf
     python3 bench/p5k/bgspec_mem_p5k.py "$ENG" "$RAW/mem.json" 1 > "$RAW/mem.txt" 2>&1; a=$?; tail -1 "$RAW/mem.txt" | sed 's/^/a memory written beside 84K tokens: /' | tee -a "$OUT/results.txt"
     python3 bench/p5k/extend_p5k.py "$ENG" "$RAW/extend.json" > "$RAW/extend.txt" 2>&1; b=$?; tail -1 "$RAW/extend.txt" | sed 's/^/a memory continued at its limit: /' | tee -a "$OUT/results.txt"
@@ -58,14 +58,15 @@ t = open(sys.argv[1]).read()
 if "WM_SPEC_LENIENT" not in json.loads(t)["env"]:                     # newer cards default to 0.3, which is lossy; 0 = exact, as here today
     t, n = re.subn(r'("WM_MTP_DEPTH":\s*"\d+")', r'\1, "WM_SPEC_LENIENT": "0"', t)
     assert n == 1
-assert json.loads(t)["env"]["WM_SPEC_LENIENT"] == "0"
+t, n = re.subn(r'"WM_MTP_DEPTH":\s*"\d+"', '"WM_MTP_DEPTH": "3"', t)              # owner, 2026-12-23: 5 is not faster on these cards (UR5K-2)
+assert n == 1 and json.loads(t)["env"]["WM_SPEC_LENIENT"] == "0" and json.loads(t)["env"]["WM_MTP_DEPTH"] == "3"
 open(sys.argv[2], "w").write(t)
 PY
     (cd "$P/terminal" && "$API" --check-config "$RAW/config.json" > /dev/null 2>&1) || stop "the server refuses the config"
     for f in bin/strata-wm serve/strata-rc2-144k.json VERSION; do [ -e "$P/$f.p5000" ] || cp -p "$P/$f" "$P/$f.p5000"; done
     install -m 755 "$ENG" "$P/bin/strata-wm.new" && mv "$P/bin/strata-wm.new" "$P/bin/strata-wm" && install -m 644 "$RAW/config.json" "$CFG" || stop "copy"
     echo "q6-rc2 + seamless-144k for two RTX 5000 (also runs on the P5000s): $(git rev-parse --short HEAD); engine sha256 $(sha256sum "$ENG" | cut -d' ' -f1), $(archs "$ENG"). The P5000 version: *.p5000 (bench/p5k/rtx5000.sh rollback)." > "$P/VERSION"
-    say "installed: engine $(sha256sum "$P/bin/strata-wm" | cut -c1-16) for $(archs "$P/bin/strata-wm"), WM_SPEC_LENIENT=0"
+    say "installed: engine $(sha256sum "$P/bin/strata-wm" | cut -c1-16) for $(archs "$P/bin/strata-wm"), WM_SPEC_LENIENT=0 WM_MTP_DEPTH=3"
     echo "NEXT: sudo llama-ctl use rc2-144k   and then: bench/p5k/unified.sh verify" ;;
 rollback)
     say "== rollback $(date -u +%FT%TZ)"

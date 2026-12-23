@@ -38,7 +38,7 @@ environment of step `full`.
 
 ## Later, each measured on its own
 
-`WM_MTP_DEPTH` 5 (the default on Turing), `WM_SHORT_ROWS` / `WM_TAIL_WIN` (T028: more accurate on the RTX 6000 machine, off here since UP5K-6), the NVLink bridge.
+`WM_SHORT_ROWS` / `WM_TAIL_WIN` (T028: more accurate on the RTX 6000 machine, off here since UP5K-6), the NVLink bridge.
 
 ## Back to the P5000s
 
