@@ -4,8 +4,8 @@
 //
 // Differences that are on purpose:
 //   - the worker is a thread that ticks every 200 ms like the Python one; the engine's job lines reach it through a channel and are
-//     handled at the tick (Python handles them in the engine reader thread, at once);
-//   - the read-ahead after a reply (STRATA_SEAMLESS_PREWARM) is not ported: with it set, the thoughts are trimmed in the view only.
+//     handled at the tick (Python handles them in the engine reader thread, at once).
+// The read-ahead after a reply (STRATA_SEAMLESS_PREWARM) is in chat.rs (`Ahead`), where the reply is read.
 //
 // `bench/serve/rust_seam_jobs_check.py` runs both servers on a mock engine that speaks the job lines and compares every line they send
 // to it (token ids included), the records, the journal and the headers.
@@ -297,6 +297,8 @@ pub struct Config {
     pub orphan_s: f64,
     pub keep_thoughts: usize,
     pub idle_wait: f64,
+    /// `STRATA_SEAMLESS_PREWARM`: older thoughts are left out of every request, and the next prompt is read ahead after each reply
+    pub prewarm: bool,
     pub prompt: String,
 }
 
@@ -327,6 +329,7 @@ impl Config {
             orphan_s: env_usize("STRATA_SEAMLESS_ORPHAN_S", 300) as f64,
             keep_thoughts: env_usize("STRATA_SEAMLESS_KEEP_THOUGHTS", 2),
             idle_wait: env_usize("STRATA_SEAMLESS_IDLE_WAIT_S", 20) as f64,
+            prewarm: env_flag("STRATA_SEAMLESS_PREWARM"),
             prompt,
         }
     }
@@ -429,6 +432,8 @@ pub struct Machine {
     env: OnceLock<Env>,
     /// requests whose view used a record (an atomic of its own: `Seamless::view` holds the records lock, the worker holds `inner`)
     rewritten: AtomicU64,
+    /// opted-in requests seen (Python `seq`)
+    arrivals: AtomicU64,
 }
 
 impl Machine {
@@ -455,6 +460,7 @@ impl Machine {
             }),
             env: OnceLock::new(),
             rewritten: AtomicU64::new(0),
+            arrivals: AtomicU64::new(0),
         }
     }
 
@@ -747,6 +753,28 @@ impl Seamless {
         self.machine.cfg.hold
     }
 
+    pub fn prewarm(&self) -> bool {
+        self.machine.cfg.prewarm && self.machine.cfg.mode != "off"
+    }
+
+    /// An opted-in request has come: its number.
+    pub fn arrived(&self) -> u64 {
+        self.machine.arrivals.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn arrivals(&self) -> u64 {
+        self.machine.arrivals.load(Ordering::SeqCst)
+    }
+
+    /// `_view`: the view, with the thinking of its newest `keep` replies only when prewarm is on.
+    pub fn view_kept(&self, h: &History, keep: usize) -> Result<crate::seamless::View, crate::seamless::BaseLost> {
+        let mut view = self.view(h)?;
+        if self.prewarm() {
+            view.messages = trim_thoughts(&view.messages, keep);
+        }
+        Ok(view)
+    }
+
     pub fn keep_default(&self) -> usize {
         self.machine.cfg.keep_thoughts
     }
@@ -879,6 +907,9 @@ impl Seamless {
         let tail = strip_thoughts(&orig_from(latest, 0), j.b_orig, j.strip_to);
         let mut out = j.repl.clone().unwrap_or_default();
         out.extend(tail[j.b_orig.min(tail.len())..].iter().cloned());
+        if self.prewarm() {
+            out = trim_thoughts(&out, j.keep);
+        }
         out
     }
 

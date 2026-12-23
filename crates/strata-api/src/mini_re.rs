@@ -350,7 +350,7 @@ impl Re {
         &self, inner: &Node, min: usize, max: usize, greedy: bool, count: usize, s: &str, i: usize, caps: &mut Caps,
         k: &mut dyn FnMut(usize, &mut Caps) -> bool,
     ) -> bool {
-        let mut more = |caps: &mut Caps, k: &mut dyn FnMut(usize, &mut Caps) -> bool| -> bool {
+        let more = |caps: &mut Caps, k: &mut dyn FnMut(usize, &mut Caps) -> bool| -> bool {
             count < max
                 && self.m(inner, s, i, caps, &mut |j, caps: &mut Caps| {
                     if j == i && count >= min {

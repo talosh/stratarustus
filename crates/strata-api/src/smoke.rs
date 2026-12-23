@@ -66,7 +66,7 @@ async fn exercise() {
         "test-only-key".into(),
         &"sh".into(),
         &["-c".into(), MOCK.into()],
-        None,
+        None, false,
     )
     .await
     .unwrap();
@@ -132,7 +132,7 @@ async fn child_is_restarted_after_failure() {
         "test-only-key".into(),
         &"sh".into(),
         &["-c".into(), MOCK.into()],
-        Some(Duration::from_millis(100)),
+        Some(Duration::from_millis(100)), false,
     )
     .await
     .unwrap();
@@ -196,7 +196,7 @@ done
         "test-only-key".into(),
         &"sh".into(),
         &["-c".into(), CHAT_MOCK.into()],
-        None,
+        None, false,
     )
     .await
     .unwrap();
@@ -245,7 +245,7 @@ async fn shutdown_reaps_an_active_engine() {
         "test-only-key".into(),
         &"sh".into(),
         &["-c".into(), MOCK.into()],
-        Some(Duration::from_millis(100)),
+        Some(Duration::from_millis(100)), false,
     )
     .await
     .unwrap();
@@ -314,7 +314,7 @@ async fn chat_with_seamless_whole_and_tail_give_the_same_prompt() {
     std::env::set_var("MOCK_GENS", &gens);
     let _ = std::fs::remove_file(&gens);
     let (mut api, _worker) =
-        start_api("smoke".into(), "test-only-key".into(), &"sh".into(), &["-c".into(), MOCK_CHAT.into()], None).await.unwrap();
+        start_api("smoke".into(), "test-only-key".into(), &"sh".into(), &["-c".into(), MOCK_CHAT.into()], None, false).await.unwrap();
     api.tokenizer = Some(Arc::new(tokenizer::Tokenizer::load(std::path::Path::new(&tokenizer)).unwrap()));
     let history: Vec<serde_json::Value> = (0..30).map(chat_message).collect();
     // a record that replaces the first 20 messages by a memory
@@ -354,7 +354,7 @@ async fn chat_with_seamless_whole_and_tail_give_the_same_prompt() {
 #[tokio::test]
 async fn job_lines_pass_through_while_idle_and_while_generating() {
     let mock = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bench/serve/mock_jobs_engine.py");
-    let (api, _worker) = start_api("smoke".into(), "test-only-key".into(), &"python3".into(), &[mock.into(), "--serve".into()], None)
+    let (api, _worker) = start_api("smoke".into(), "test-only-key".into(), &"python3".into(), &[mock.into(), "--serve".into()], None, false)
         .await
         .unwrap();
     let mut lines = api.job_lines.lock().unwrap().take().unwrap();

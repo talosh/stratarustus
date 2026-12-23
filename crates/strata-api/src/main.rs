@@ -1,11 +1,20 @@
 mod chat;
 mod engine;
+mod hardware;
+mod monitor;
+mod service;
+mod settings;
+mod web;
 mod prompt;
+mod runconfig;
 mod mini_re;
 mod normalize;
+mod markup;
+mod models;
 mod jobs;
 mod jsonsplit;
 mod seamless;
+mod structured;
 mod tokenizer;
 mod toolparse;
 mod metrics;
@@ -26,7 +35,7 @@ use std::env;
 use std::fmt::Write;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -43,7 +52,11 @@ const BODY_LIMIT: usize = 1024 * 1024 * 1024;
 #[derive(Clone)]
 struct Api {
     model: Arc<str>,
-    key: Arc<str>,
+    keys: Arc<[Box<str>]>,
+    /// good for `/v1/telemetry` only (config "telemetry_read_key")
+    telemetry_keys: Arc<[Box<str>]>,
+    /// at most this many requests run or wait, when the config sets "max_queue"
+    admission: Option<Arc<Semaphore>>,
     /// no API key configured (`STRATA_API_KEY` unset, as the Python server: loopback only): every request is let in
     keyless: bool,
     context: Arc<AtomicUsize>,
@@ -62,43 +75,85 @@ struct Api {
     engine_gen: Arc<std::sync::atomic::AtomicU64>,
     /// what `/metrics` shows: the running request, the last ones, the totals
     metrics: Arc<metrics::Metrics>,
+    /// who may use the server from a browser
+    rules: Arc<web::Rules>,
+    /// starts and stops the engine (see `service`)
+    control: mpsc::Sender<engine::Control>,
+    /// the engine is not running on purpose (unloaded, or lazy loading): the next request starts it
+    unloaded: Arc<AtomicBool>,
+    /// the context of the last engine that ran, which the endpoints report while none does
+    known_context: Arc<AtomicUsize>,
+    /// the model's cards, as nvidia-smi numbers them, and its configured split
+    gpus: Arc<[u32]>,
+    layer_split: Option<Arc<str>>,
+    /// the last requests with their text, when the config's "api_monitor" is on
+    monitor: Option<Arc<monitor::Monitor>>,
+    /// this request comes from a web page of another origin: it may not have a file of this computer read as a picture
+    foreign: bool,
 }
 
 impl Api {
     fn authorize(&self, headers: &HeaderMap) -> Result<(), ApiError> {
-        if self.keyless {
+        if self.keyless || self.has_key(headers, &self.keys) {
             return Ok(());
         }
+        Err(api_error(StatusCode::UNAUTHORIZED, "missing or wrong API key"))
+    }
+
+    fn has_key(&self, headers: &HeaderMap, keys: &[Box<str>]) -> bool {
         let bearer = headers
             .get("authorization")
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "));
+            .filter(|value| value.get(..7).is_some_and(|b| b.eq_ignore_ascii_case("bearer ")))
+            .map(|value| value[7..].trim());
         let key = headers
             .get("x-api-key")
             .and_then(|value| value.to_str().ok());
-        if [bearer, key]
-            .into_iter()
-            .flatten()
-            .any(|value| bool::from(value.as_bytes().ct_eq(self.key.as_bytes())))
-        {
-            Ok(())
-        } else {
-            Err(api_error(StatusCode::UNAUTHORIZED, "invalid API key"))
-        }
+        [bearer, key].into_iter().flatten().any(|value| keys.iter().fold(false, |hit, k| hit | bool::from(value.as_bytes().ct_eq(k.as_bytes()))))
     }
 
     fn loaded(&self) -> bool {
         self.context() > 0
     }
 
+    /// The monitor's view of a request (nothing when it is off): what its response is passed through.
+    fn watch(&self, path: &str, body: &[u8]) -> Box<dyn FnOnce(HttpResponse) -> HttpResponse + Send> {
+        match &self.monitor {
+            Some(monitor) => Box::new(monitor.begin(path, &self.model, body)),
+            None => Box::new(|response| response),
+        }
+    }
+
+    /// The running engine's context; 0 while there is none.
     fn context(&self) -> usize {
-        self.context.load(Ordering::Acquire)
+        let now = self.context.load(Ordering::Acquire);
+        if now > 0 {
+            self.known_context.store(now, Ordering::Relaxed);
+        }
+        now
+    }
+
+    /// The context to report to a client that sizes its prompts by it: the last known one while the engine is not running.
+    fn reported_context(&self) -> usize {
+        match self.context() {
+            0 => self.known_context.load(Ordering::Relaxed),
+            n => n,
+        }
+    }
+
+    /// The most tokens one answer may run to: the context's room, or the shared Chat setting when that is less.
+    fn output_cap(&self) -> usize {
+        let room = self.reported_context().saturating_sub(8);
+        settings::shared_get("max_tokens").and_then(|m| m.as_u64()).map_or(room, |m| room.min(m as usize))
     }
 
     /// llama.cpp's `/props` (Python `_props`): the context, the model card's sampling for a thinking request, one slot, the chat template
     fn props(&self) -> Value {
+        self.metrics.set_info(&engine::info_lines());
+        let mut params = runconfig::card_and_config();
+        params.insert("n_predict".into(), settings::shared_get("max_tokens").unwrap_or(json!(-1)));
         let mut props = json!({
-            "default_generation_settings": {"n_ctx": self.context(), "params": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "n_predict": -1}},
+            "default_generation_settings": {"n_ctx": self.reported_context(), "params": params},
             "total_slots": 1,
             "model_alias": self.model.as_ref(),
             "chat_template": include_str!("../qwen4_chat_template.jinja").replace("\r\n", "\n"), // Python reads the file in text mode: LF
@@ -106,25 +161,64 @@ impl Api {
                                    "supports_parallel_tool_calls": true, "supports_preserve_reasoning": true},
             "modalities": {"vision": self.vision.is_some()},
             "models_autoload": true,
-            "is_sleeping": false,
+            "is_sleeping": !self.loaded(),
         });
+        if let Some(version) = self.metrics.version() {
+            props["build_info"] = json!(format!("Strata {version}"));
+        }
         if let Ok(path) = env::var("STRATA_API_MODEL_PATH") {
             props["model_path"] = json!(path);
         }
         props
     }
 
+    /// The entries of `/v1/models`: the model, and each alias under its own id. None while the engine is down for no reason of ours.
+    fn models(&self) -> Vec<Value> {
+        let away = self.unloaded.load(Ordering::Acquire);
+        if !self.loaded() && !away {
+            return Vec::new();
+        }
+        let mut model = self.model();
+        if away {
+            model["status"] = json!({"value": "unloaded"}); // it loads on use
+        }
+        let aliases = models::aliases();
+        if !aliases.is_empty() {
+            model["aliases"] = json!(aliases);
+        }
+        let others = aliases.iter().map(|name| {
+            let mut other = model.clone();
+            other["id"] = json!(name);
+            other["alias_of"] = json!(self.model.as_ref());
+            other
+        });
+        std::iter::once(model.clone()).chain(others).collect()
+    }
+
     fn model(&self) -> Value {
-        let context = self.context();
+        let (context, cap) = (self.reported_context(), self.output_cap());
         json!({
             "id": self.model.as_ref(), "object": "model", "created": self.started, "owned_by": "strata",
             "status": { "value": "loaded" },
             "max_model_len": context, "context_length": context, "max_context_length": context,
-            "limit": {"context": context, "output": context.saturating_sub(8)},
-            "meta": {"n_ctx": context, "llamaswap": {"max_output_tokens": context.saturating_sub(8)}},
+            "limit": {"context": context, "output": cap},
+            "meta": {"n_ctx": context, "llamaswap": {"max_output_tokens": cap}},
             "architecture": {"input_modalities": if self.vision.is_some() { json!(["text", "image"]) } else { json!(["text"]) }, "output_modalities": ["text"]}
         })
     }
+}
+
+const QUEUE_LATE: &str = "the inference queue wait deadline expired; retry later";
+const QUEUE_FULL: &str = "the inference admission limit is full; retry later";
+
+/// How long a request waits for its turn (config "queue_timeout").
+fn queue_wait() -> Duration {
+    Duration::from_secs_f64(env::var("STRATA_API_QUEUE_S").ok().and_then(|v| v.parse().ok()).filter(|s: &f64| *s >= 0.0 && *s < 1e9).unwrap_or(3600.0))
+}
+
+/// The status of an engine event that ends a request.
+fn event_error(message: &'static str) -> ApiError {
+    api_error(if message == QUEUE_LATE { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_GATEWAY }, message)
 }
 
 pub(crate) struct ApiError(StatusCode, std::borrow::Cow<'static, str>);
@@ -153,22 +247,59 @@ fn json_response(status: StatusCode, body: Value) -> HttpResponse {
 
 impl ApiError {
     fn response(self) -> HttpResponse {
-        let kind = if self.0.is_server_error() {
+        let kind = if self.0 == StatusCode::UNAUTHORIZED {
+            "authentication_error"
+        } else if self.queue_code().is_some() {
+            "rate_limit_error"
+        } else if self.0.is_server_error() {
             "server_error"
         } else {
             "invalid_request_error"
         };
         json_response(
             self.0,
-            json!({ "error": { "type": kind, "message": self.1 } }),
+            json!({ "error": self.detail(kind) }),
         )
+    }
+
+    /// The `error` object, with the field and code a client can act on where there are any.
+    fn detail(self, kind: &str) -> Value {
+        let code = self.queue_code();
+        let mut error = json!({"type": kind, "message": self.1});
+        if self.is_other_model() {
+            error["param"] = "model".into();
+            error["code"] = "model_not_found".into();
+        } else if let Some(code) = code {
+            error["code"] = code.into();
+        }
+        error
+    }
+
+    /// The `error` object of an event, after the stream has begun.
+    fn in_stream(self, kind: &str) -> Value {
+        let kind = if self.queue_code().is_some() { "rate_limit_error" } else { kind };
+        self.detail(kind)
+    }
+
+    /// The request waited too long for its turn, or was one too many.
+    fn queue_code(&self) -> Option<&'static str> {
+        match self.1.as_ref() {
+            QUEUE_LATE => Some("queue_wait_timeout"),
+            QUEUE_FULL => Some("admission_full"),
+            _ => None,
+        }
+    }
+
+    fn is_other_model(&self) -> bool {
+        self.0 == StatusCode::NOT_FOUND && self.1.starts_with("The model '")
     }
 }
 
 fn health(api: &Api) -> HttpResponse {
-    let context = api.context();
-    let loaded = context > 0;
-    let (status, label) = if loaded {
+    let context = api.reported_context();
+    let loaded = api.loaded();
+    // an engine that died is not well; one that was unloaded starts with the next request
+    let (status, label) = if loaded || api.unloaded.load(Ordering::Acquire) {
         (StatusCode::OK, "ok")
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
@@ -190,8 +321,125 @@ fn health(api: &Api) -> HttpResponse {
 }
 
 async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, ApiError> {
-    let path = request.uri().path();
-    match (request.method(), path) {
+    let path = match request.uri().path().trim_end_matches('/') {
+        "/v1/v1/messages" => "/v1/messages".to_string(), // an Anthropic client given ".../v1" as its base
+        "/v1/v1/messages/count_tokens" => "/v1/messages/count_tokens".to_string(),
+        path => path.to_string(),
+    };
+    let query = request.uri().query().unwrap_or("").to_string();
+    let get = matches!(*request.method(), Method::GET);
+    if request.method() == Method::POST {
+        api.authorize(request.headers())?;
+    }
+    // a page of another site must not spend this machine's time, nor read what it knows
+    if api.keyless && path.starts_with("/v1/") {
+        if let Some((status, message)) = api.rules.foreign_page(request.headers(), !get) {
+            if is_messages(&path) {
+                return Err(api_error(StatusCode::from_u16(status).unwrap(), message));
+            }
+            let error = if status == 403 { json!({"type": "forbidden", "message": message}) } else { json!({"message": message}) };
+            return Ok(json_response(StatusCode::from_u16(status).unwrap(), json!({"error": error})));
+        }
+    }
+    if get && (path.is_empty() || ["/web/", "/fonts/"].iter().any(|p| path.starts_with(p)) || path == "/api-monitor" && api.monitor.is_some()) {
+        if let Some(page) = service::page(&path) {
+            return Ok(page);
+        }
+    }
+    let method = request.method().clone();
+    // "max_queue": one request too many is refused before its body is read
+    let admitted = match &api.admission {
+        Some(limit) if method == Method::POST && ["/completion", "/v1/chat/completions", "/v1/messages", "/v1/responses"].contains(&path.as_str()) => {
+            match limit.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    let full = api_error(StatusCode::TOO_MANY_REQUESTS, QUEUE_FULL);
+                    if is_messages(&path) {
+                        return Err(full);
+                    }
+                    return Ok(if path == "/v1/responses" { chat::responses_api::Fail::from(full).response() } else { full.response() });
+                }
+            }
+        }
+        _ => None,
+    };
+    let reply = match_route(api, request, method, path, query).await?;
+    Ok(match admitted {
+        // the place is free again when the answer has gone out
+        Some(permit) => reply.map(|body| {
+            body.map_frame(move |frame| {
+                let _held = &permit;
+                frame
+            })
+            .boxed_unsync()
+        }),
+        None => reply,
+    })
+}
+
+async fn match_route(api: Api, request: Request<Incoming>, method: Method, path: String, query: String) -> Result<HttpResponse, ApiError> {
+    match (&method, path.as_str()) {
+        (&Method::GET, "/v1/telemetry") => {
+            let open = api.keyless && api.telemetry_keys.is_empty();
+            if !open && !api.has_key(request.headers(), &api.keys) && !api.has_key(request.headers(), &api.telemetry_keys) {
+                return Err(api_error(StatusCode::UNAUTHORIZED, "missing or wrong telemetry key"));
+            }
+            api.metrics.set_info(&engine::info_lines());
+            Ok(json_response(StatusCode::OK, api.metrics.telemetry(&api.facts())))
+        }
+        (&Method::GET, "/status" | "/slots" | "/settings" | "/config" | "/mcp" | "/api/expert-heat" | "/v1/status" | "/api/requests") => {
+            api.authorize(request.headers())?;
+            api.metrics.set_info(&engine::info_lines());
+            let ok = |v: Value| Ok(json_response(StatusCode::OK, v));
+            match path.as_str() {
+                "/status" => ok(api.metrics.status()),
+                "/slots" => ok(api.metrics.slots(&api.facts())),
+                "/settings" => ok(settings::shared_view()),
+                "/config" => Ok(service::config()),
+                "/mcp" => ok(json!({"servers": [], "tools": 0})),
+                "/v1/status" => ok(api.metrics.v1_status(&api.facts())),
+                "/api/requests" => match &api.monitor {
+                    Some(monitor) => Ok(monitor.view(&query, api.loaded())),
+                    None => Ok(service::plain(404, "not found")),
+                },
+                _ => Ok(service::plain(404, "this model does not save its expert profile (expert_profile_save in its config)")),
+            }
+        }
+        (&Method::GET, path) if path.starts_with("/tool-media/") => {
+            api.authorize(request.headers())?;
+            Ok(service::plain(404, "not found"))
+        }
+        (&Method::GET, path) if path.starts_with("/v1/images/files/") => Ok(service::plain(404, "not found (the server keeps the newest images only)")),
+        (&Method::POST, "/load" | "/unload" | "/v1/load" | "/v1/unload") => {
+            let (headers, body) = read_body(&api, request).await?;
+            service::load_or_unload(api, &path, &query, &headers, &body).await
+        }
+        (&Method::POST, "/settings" | "/config") => {
+            let (headers, body) = read_body(&api, request).await?;
+            Ok(service::change(&api, &path, &headers, &body))
+        }
+        (&Method::POST, "/v1/vram") => {
+            let (headers, body) = read_body(&api, request).await?;
+            service::vram(&api, &headers, &body)
+        }
+        (&Method::POST, "/v1/feed") => {
+            let (headers, body) = read_body(&api, request).await?;
+            service::feed(api, headers, body).await
+        }
+        (&Method::POST, "/v1/images/generations") => {
+            service::object(&read_body(&api, request).await?.1)?;
+            let why = "image generation is not set up on this server (run setup with --images qwen-image)";
+            Ok(json_response(StatusCode::NOT_FOUND, json!({"error": {"type": "invalid_request_error", "code": "images_not_set_up", "message": why}})))
+        }
+        (&Method::POST, path) if path.starts_with("/slots/") => {
+            let (headers, body) = read_body(&api, request).await?;
+            if let Some((status, why)) = api.rules.own_page(&headers, "conversations can be saved or restored") {
+                return Ok(service::plain(status, why));
+            }
+            service::object(&body)?;
+            let why = "slot save/restore is disabled (start the server with --slot-save-path DIR)";
+            Ok(json_response(StatusCode::NOT_IMPLEMENTED, json!({"error": {"code": 501, "message": why, "type": "server_error"}})))
+        }
         (&Method::GET, "/health" | "/api/health") => Ok(health(&api)),
         (&Method::GET, "/v1/seamless") => Ok(json_response(
             StatusCode::OK,
@@ -204,25 +452,24 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
             api.authorize(request.headers())?;
             // `?model=NAME`: only the served model (Python: svc.model_names())
             let asked = request.uri().query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("model="))).map(str::to_owned);
-            if asked.as_deref().is_some_and(|m| m != api.model.as_ref()) {
-                return Err(api_error(StatusCode::NOT_FOUND, "model not found"));
+            if asked.as_deref().is_some_and(|m| !models::known(&api.model, m)) {
+                return Ok(service::plain(404, "model not found"));
             }
-            if !api.loaded() {
-                return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, "the engine is not running"));
+            if !api.loaded() && !api.unloaded.load(Ordering::Acquire) {
+                return Ok(service::plain(503, "the engine is not running"));
             }
             Ok(json_response(StatusCode::OK, api.props()))
         }
         (&Method::GET, "/metrics") => {
             api.authorize(request.headers())?;
-            let query = request.uri().query().unwrap_or("");
             let accept = request.headers().get("accept").and_then(|v| v.to_str().ok()).unwrap_or("");
             api.metrics.set_info(&engine::info_lines());
-            let (context, generation) = (api.context(), api.engine_gen.load(std::sync::atomic::Ordering::Acquire));
+            let facts = api.facts();
             // a scraper (Accept: text/plain or openmetrics, or ?format=prometheus) gets the text with vLLM's names; anything else the JSON
             if query.contains("format=prometheus") || accept.contains("openmetrics") || accept.contains("text/plain") {
-                return Ok(text_response(api.metrics.prometheus_vllm(&api.model, context, api.vision.is_some(), generation)));
+                return Ok(text_response(api.metrics.prometheus_vllm(&facts)));
             }
-            Ok(json_response(StatusCode::OK, api.metrics.json(&api.model, context, api.vision.is_some(), generation, query.contains("requests=all"))))
+            Ok(json_response(StatusCode::OK, api.metrics.json(&facts, query.contains("requests=all"))))
         }
         (&Method::GET, "/metrics/prometheus") => {
             api.authorize(request.headers())?;
@@ -230,11 +477,7 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
         }
         (&Method::GET, "/v1/models" | "/models") => {
             api.authorize(request.headers())?;
-            let data = if api.loaded() {
-                vec![api.model()]
-            } else {
-                vec![]
-            };
+            let data = api.models();
             Ok(json_response(
                 StatusCode::OK,
                 json!({ "object": "list", "data": data }),
@@ -242,11 +485,10 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
         }
         (&Method::GET, path) if path.starts_with("/v1/models/") || path.starts_with("/models/") => {
             api.authorize(request.headers())?;
-            let id = path.split_once("/models/").unwrap().1;
-            if api.loaded() && id == api.model.as_ref() {
-                Ok(json_response(StatusCode::OK, api.model()))
-            } else {
-                Err(api_error(StatusCode::NOT_FOUND, "model not found"))
+            let id = web::unquote(path.split_once("/models/").unwrap().1);
+            match api.models().into_iter().find(|m| m["id"] == *id) {
+                Some(model) => Ok(json_response(StatusCode::OK, model)),
+                None => Err(api_error(StatusCode::NOT_FOUND, format!("The model '{id}' does not exist"))),
             }
         }
         (&Method::POST, "/internal/generate") => {
@@ -254,10 +496,67 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
         }
         (&Method::POST, "/v1/chat/completions" | "/chat/completions") => {
             let (headers, body) = read_body(&api, request).await?;
-            chat::handle(api.clone(), headers, body).await
+            let watched = api.watch(&path, &body);
+            Ok(watched(chat::handle(api.clone(), headers, body).await.unwrap_or_else(ApiError::response)))
         }
-        _ => Err(api_error(StatusCode::NOT_FOUND, "not found")),
+        (&Method::POST, "/v1/messages") => {
+            let (_, body) = read_body(&api, request).await?;
+            let watched = api.watch(&path, &body);
+            Ok(watched(chat::messages_api::handle(api.clone(), body).await.unwrap_or_else(chat::messages_api::error_response)))
+        }
+        (&Method::POST, "/v1/messages/count_tokens") => {
+            let reply = async { chat::messages_api::count_tokens(api.clone(), read_body(&api, request).await?.1).await };
+            Ok(reply.await.unwrap_or_else(chat::messages_api::error_response))
+        }
+        (&Method::POST, "/v1/responses") => {
+            let (_, body) = read_body(&api, request).await?;
+            let watched = api.watch(&path, &body);
+            Ok(watched(chat::responses_api::handle(api.clone(), body).await.unwrap_or_else(|e| e.response())))
+        }
+        // retrieve, delete, cancel, compact: nothing is stored
+        (&Method::POST, path) if path.starts_with("/v1/responses/") => {
+            read_body(&api, request).await?;
+            Ok(chat::responses_api::plain(StatusCode::NOT_FOUND, "this server keeps no responses (stateless); send the whole conversation to POST /v1/responses", Some("not_found")))
+        }
+        (&Method::POST, path) => {
+            service::object(&read_body(&api, request).await?.1)?;
+            Ok(service::plain(404, if path == "/completion" { "raw completion requires hy4-flash" } else { "not found" }))
+        }
+        _ => Ok(service::plain(404, "not found")),
     }
+}
+
+/// The routes that answer an error in Anthropic's shape.
+fn is_messages(path: &str) -> bool {
+    path.starts_with("/v1/") && path.trim_start_matches("/v1").trim_end_matches("/count_tokens") == "/messages"
+}
+
+/// One request: the checks of its Host and the answer to a CORS preflight, the route, and the headers every answer carries.
+async fn answer(mut api: Api, request: Request<Incoming>) -> HttpResponse {
+    api.foreign = api.rules.foreign_origin(request.headers());
+    if api.keyless {
+        if let Some(why) = api.rules.refused_host(request.headers()) {
+            if is_messages(request.uri().path().trim_end_matches('/')) {
+                return chat::messages_api::error_response(api_error(StatusCode::FORBIDDEN, why));
+            }
+            return json_response(StatusCode::FORBIDDEN, json!({"error": {"type": "forbidden", "message": why}}));
+        }
+    }
+    let (path, asked) = (request.uri().path().to_string(), request.headers().clone());
+    let rules = api.rules.clone();
+    let mut response = if request.method() == Method::OPTIONS {
+        let mut empty = Response::new(Full::new(Bytes::new()).boxed_unsync());
+        *empty.status_mut() = StatusCode::NO_CONTENT;
+        empty
+    } else {
+        let messages = is_messages(path.trim_end_matches('/'));
+        route(api, request).await.unwrap_or_else(|error| if messages { chat::messages_api::error_response(error) } else { error.response() })
+    };
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        response.headers_mut().entry("retry-after").or_insert(hyper::header::HeaderValue::from_static("1"));
+    }
+    rules.cors(&path, &asked, response.headers_mut());
+    response
 }
 
 async fn request_json<T: serde::de::DeserializeOwned>(
@@ -299,7 +598,7 @@ async fn read_body(api: &Api, request: Request<Incoming>) -> Result<(HeaderMap, 
 async fn serve_connection(api: Api, io: impl AsyncRead + AsyncWrite + Unpin) {
     let service = service_fn(|request| {
         let api = api.clone();
-        async move { Ok::<_, Infallible>(route(api, request).await.unwrap_or_else(ApiError::response)) }
+        async move { Ok::<_, Infallible>(answer(api, request).await) }
     });
     let _ = http1::Builder::new()
         .timer(TokioTimer::new())
@@ -335,6 +634,21 @@ struct Generate {
     /// `strata_checkpoint: false`: a one-shot call whose turn no later request extends, so the engine keeps no conversation checkpoint for it
     #[serde(skip)]
     no_checkpoint: bool,
+    /// read live text ahead of a question (`/v1/feed`), in small steps; `true`: it may replace the conversation in the context
+    #[serde(skip)]
+    feed: Option<bool>,
+    /// the first tokens of the prompt that other requests share (`strata_prefix`)
+    #[serde(skip)]
+    pin: Option<u64>,
+    /// the only tokens whose probabilities are wanted (`allowed_token_ids`)
+    #[serde(skip)]
+    allowed: Vec<u32>,
+    /// the thinking budget, as `/status` shows it
+    #[serde(skip)]
+    budget: Option<usize>,
+    /// read the prompt and make no token (the read-ahead after a reply)
+    #[serde(skip)]
+    prefill_only: bool,
     /// the request's pictures (`GENI`): the embeddings file and the key of each; the file is removed with the last holder of this
     #[serde(skip)]
     embeddings: Option<Arc<vision::Embeddings>>,
@@ -346,13 +660,18 @@ impl Generate {
         if self.prompt_ids.is_empty() || self.prompt_ids.iter().any(|id| *id >= VOCAB_SIZE) {
             return Err(bad("expected nonempty Qwen4 prompt token IDs"));
         }
-        if self.max_tokens == 0 || self.max_tokens > context.saturating_sub(self.prompt_ids.len()) {
+        if (self.max_tokens == 0) != self.prefill_only || self.max_tokens > context.saturating_sub(self.prompt_ids.len()) {
             return Err(bad("prompt and output must fit in the engine context"));
         }
         // What the Python server's `sampling_keys` writes, under the same conditions, so that a value it would leave out (a temperature of 0 or less,
         // a top_p of 1 or more, a min_p outside (0, 1], a seed of 0) is left out here too and the engine uses its own default; the rest reaches the
         // engine as it is, and the engine's `ERR` for a value it refuses is a 400 (`Reader`), as with the Python server.
         let mut line = format!("GEN {}", self.max_tokens);
+        match self.feed {
+            Some(start) => line.push_str(if start { " feed=24 start=1" } else { " feed=24" }),
+            None if self.prefill_only => line.push_str(" prefill=1"),
+            None => {}
+        }
         if let Some(t) = self.temperature.filter(|t| *t > 0.0) {
             write!(line, " temperature={t}").unwrap();
         }
@@ -386,11 +705,18 @@ impl Generate {
         if self.no_checkpoint {
             line.push_str(" ckpt=0");
         }
+        if let Some(n) = self.pin {
+            write!(line, " pin={n}").unwrap();
+        }
         if let Some(k) = self.logprobs {
             if k > 20 {
                 return Err(bad("top_logprobs must be between 0 and 20"));
             }
             write!(line, " logprobs={k}").unwrap();
+            if !self.allowed.is_empty() {
+                let ids: Vec<String> = self.allowed.iter().map(u32::to_string).collect();
+                write!(line, " allowed={}", ids.join(",")).unwrap();
+            }
         }
         if let Some(biases) = self.logit_bias.as_ref().filter(|values| !values.is_empty()) {
             if biases
@@ -473,12 +799,13 @@ fn submit_pass(
     let (stop, stop_request) = tokio::sync::oneshot::channel();
     let logprobs = request.logprobs.is_some();
     let progress = request.progress;
-    let (metrics_id, prompt_len, max_tokens) = (request.metrics_id.clone(), request.prompt_ids.len(), request.max_tokens);
+    let (metrics_id, prompt_len, max_tokens, budget) = (request.metrics_id.clone(), request.prompt_ids.len(), request.max_tokens, request.budget);
+    if let Some(id) = &metrics_id {
+        api.metrics.enter(id, prompt_len);
+    }
     let api = api.clone();
     tokio::spawn(async move {
-        let wait = Duration::from_secs(
-            env::var("STRATA_API_QUEUE_S").ok().and_then(|v| v.parse().ok()).unwrap_or(3600),
-        );
+        let wait = queue_wait();
         let slot = match turn {
             Turn::Held(slot) => slot,
             turn => {
@@ -493,7 +820,8 @@ fn submit_pass(
                         },
                         _ = events.closed() => return,
                         _ = tokio::time::sleep(wait) => {
-                            let _ = events.send(Event::Error { message: "engine busy" }).await;
+                            api.metrics.queue_timeout();
+                            let _ = events.send(Event::Error { message: QUEUE_LATE }).await;
                             return;
                         }
                         }
@@ -501,7 +829,7 @@ fn submit_pass(
                 };
                 let slot = Arc::new(slot);
                 if let Some(id) = &metrics_id {
-                    api.metrics.start(id, prompt_len, max_tokens);
+                    api.metrics.start(id, prompt_len, max_tokens, budget);
                 }
                 if let Turn::Share(to) = turn {
                     let _ = to.send(slot.clone());
@@ -533,7 +861,8 @@ fn sse_response(
 ) -> HttpResponse {
     let stream = stream.map(|data| {
         let bytes = match data {
-            Some(comment) if comment.starts_with(": ") => Bytes::from(format!("{comment}\n\n")),
+            // a comment, or a named event with its own data line (no JSON text starts with either)
+            Some(whole) if whole.starts_with(": ") || whole.starts_with("event: ") => Bytes::from(format!("{whole}\n\n")),
             Some(data) => Bytes::from(format!("data: {data}\n\n")),
             None => Bytes::from_static(b": keep-alive\n\n"),
         };
@@ -546,6 +875,8 @@ fn sse_response(
     response
         .headers_mut()
         .insert(CACHE_CONTROL, "no-cache".parse().unwrap());
+    // nginx and similar proxies pass each event on at once
+    response.headers_mut().insert("x-accel-buffering", "no".parse().unwrap());
     response
 }
 
@@ -576,7 +907,7 @@ async fn generate(api: Api, request: Generate) -> Result<HttpResponse, ApiError>
                 }
                 return Ok(json_response(StatusCode::OK, body));
             }
-            Event::Error { message } => return Err(api_error(StatusCode::BAD_GATEWAY, message)),
+            Event::Error { message } => return Err(event_error(message)),
             Event::Refused { message } => return Err(api_error(StatusCode::BAD_REQUEST, message)),
             Event::Progress { .. } => {} // only a job that asked gets them; this route does not
         }
@@ -609,9 +940,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--bench-chain")) {
         return bench_chain(env::args_os().nth(2).ok_or_else(|| io::Error::other("--bench-chain FILE"))?);
     }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--config")) {
+        return Err(runconfig::run(env::args_os().skip(2)).into());
+    }
+    runconfig::sampling().map_err(io::Error::other)?;
     let usage = || {
         io::Error::other(
-        "usage: strata-api <loopback-address:port> <model-id> -- <engine> [args...] (STRATA_API_KEY required, STRATA_API_TOKENIZER points to the pack tokenizer directory for chat)"
+        "usage: strata-api --config FILE [--host H] [--port N] | strata-api <loopback-address:port> <model-id> -- <engine> [args...] (STRATA_API_KEY required, STRATA_API_TOKENIZER points to the pack tokenizer directory for chat)"
     )
     };
     let bind: SocketAddr = args
@@ -629,16 +964,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
         })
         .ok_or_else(usage)?;
-    if !bind.ip().is_loopback() || args.next().as_deref() != Some(std::ffi::OsStr::new("--")) {
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--")) {
         return Err(usage().into());
     }
     let program = args.next().ok_or_else(usage)?;
-    // unset: keyless (the address is loopback, checked above); set but empty: a mistake, as in the Python server
+    // unset: keyless; set but empty: a mistake, as in the Python server
     let key = match env::var("STRATA_API_KEY") {
         Ok(value) if value.trim().is_empty() => return Err(usage().into()),
         Ok(value) => value,
         Err(_) => String::new(),
     };
+    if !bind.ip().is_loopback() && key.is_empty() {
+        // as the Python server: said, never forced (the Host and Origin checks stay on)
+        eprintln!("[strata] no API key: anyone who can reach port {} can use the model. Add an API key to keep others out.", bind.port());
+    }
+    let rules = web::Rules::from_env(&bind.ip().to_string()).map_err(io::Error::other)?;
+    settings::load_shared();
     let listener = TcpListener::bind(bind).await?;
     let tokenizer = env::var_os("STRATA_API_TOKENIZER")
         .map(|dir| tokenizer::Tokenizer::load(std::path::Path::new(&dir)).map(Arc::new))
@@ -670,13 +1011,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         None => None,
     };
+    let lazy = env::var("STRATA_API_LAZY").as_deref() == Ok("1");
     let (mut api, worker) = tokio::select! {
-        result = start_api(model, key, &program, &args, Some(Duration::from_secs(1))) => result?,
+        result = start_api(model, key, &program, &args, Some(Duration::from_secs(1)), lazy) => result?,
         _ = term.recv() => return Ok(()),
         _ = interrupt.recv() => return Ok(()),
     };
     api.tokenizer = tokenizer;
     api.vision = vision;
+    api.rules = Arc::new(rules);
+    api.monitor = (env::var("STRATA_API_MONITOR").as_deref() == Ok("1")).then(Arc::<monitor::Monitor>::default);
+    if lazy {
+        // what the endpoints report until the engine says it itself
+        let asked = args.iter().position(|a| ["--max-context", "--max-ctx", "--context"].iter().any(|n| a == n)).and_then(|i| args.get(i + 1)?.to_str()?.parse().ok());
+        api.known_context.store(asked.unwrap_or(0), Ordering::Release);
+        eprintln!("[strata] the model is not loaded yet: the first request loads it");
+    }
+    if api.gpus.is_empty() {
+        api.gpus = Arc::new([0]);
+    }
+    let series = Arc::downgrade(&api.metrics);
+    let _ = api.metrics.hardware.set(hardware::Hardware::start(&api.gpus, move || series.upgrade().map(|m| m.speeds()).unwrap_or_default()));
+    api.watch_idle();
     api.seamless = match env::var_os("STRATA_SEAMLESS_DIR") {
         Some(dir) if env::var("STRATA_SEAMLESS").map_or(true, |m| m.trim().to_ascii_lowercase() != "off") => {
             let hash_keep = env::var("STRATA_SEAMLESS_HASH_KEEP").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
@@ -716,34 +1072,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// `lazy`: the first request starts the engine.
 async fn start_api(
     model: String,
     key: String,
     program: &std::ffi::OsString,
     args: &[std::ffi::OsString],
     restart_delay: Option<Duration>,
+    lazy: bool,
 ) -> io::Result<(Api, tokio::task::JoinHandle<()>)> {
-    let (engine, context) = Engine::start(program, args).await?;
+    let (engine, context) = if lazy { (None, 0) } else { Engine::start(program, args).await.map(|(e, n)| (Some(e), n))? };
     let (jobs, rx) = mpsc::channel(1);
+    let (control, asked) = mpsc::channel(1);
     let (shutdown, stopping) = watch::channel(false);
     let context = Arc::new(AtomicUsize::new(context));
-    let restart = restart_delay.map(|delay| (program.clone(), args.to_vec(), delay));
+    let unloaded = Arc::new(AtomicBool::new(lazy));
     let (bg, commands) = mpsc::unbounded_channel();
     let (lines, job_lines) = mpsc::unbounded_channel();
-    let engine_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let engine_gen = Arc::new(std::sync::atomic::AtomicU64::new(u64::from(!lazy)));
     let worker = tokio::spawn(engine::supervise(
         engine,
+        (program.clone(), args.to_vec()),
         rx,
         engine::Side { commands, lines },
+        asked,
         engine_gen.clone(),
         context.clone(),
-        restart,
+        unloaded.clone(),
+        restart_delay,
         stopping,
     ));
     let api = Api {
         model: model.into(),
         keyless: key.is_empty(),
-        key: key.into(),
+        keys: key.split(',').map(str::trim).filter(|k| !k.is_empty()).map(Box::from).collect(),
+        telemetry_keys: env::var("STRATA_TELEMETRY_KEY").unwrap_or_default().split(',').map(str::trim).filter(|k| !k.is_empty()).map(Box::from).collect(),
+        admission: env::var("STRATA_API_MAX_QUEUE").ok().and_then(|n| n.parse::<usize>().ok()).map(|n| Arc::new(Semaphore::new(1 + n))),
         context,
         tokenizer: None,
         seamless: None,
@@ -756,6 +1120,14 @@ async fn start_api(
         job_lines: Arc::new(std::sync::Mutex::new(Some(job_lines))),
         engine_gen,
         metrics: metrics::Metrics::new(),
+        rules: Arc::default(),
+        control,
+        unloaded,
+        known_context: Arc::default(),
+        gpus: env::var("STRATA_API_GPUS").unwrap_or_default().split(',').filter_map(|g| g.trim().parse().ok()).collect(),
+        layer_split: args.iter().position(|a| a == "--layer-split").and_then(|i| args.get(i + 1)?.to_str().map(Arc::from)),
+        monitor: None,
+        foreign: false,
     };
     Ok((api, worker))
 }

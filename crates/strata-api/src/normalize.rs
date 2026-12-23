@@ -25,7 +25,7 @@ fn is_text_part(kind: Option<&Value>) -> bool {
 fn is_image_part(kind: Option<&Value>) -> bool {
     matches!(kind, Some(Value::String(s)) if IMAGE_PARTS.contains(&s.as_str()))
 }
-fn truthy(v: Option<&Value>) -> bool {
+pub(crate) fn truthy(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) | Some(Value::Bool(false)) => false,
         Some(Value::String(s)) => !s.is_empty(),
@@ -50,7 +50,7 @@ fn take_str(m: &mut Map<String, Value>, key: &str) -> String {
 }
 
 /// `_object_list`: a list of objects; a string is decoded as JSON first; null / missing is empty.
-fn object_list(value: Option<Value>, name: &str) -> R<Vec<Map<String, Value>>> {
+pub(crate) fn object_list(value: Option<Value>, name: &str) -> R<Vec<Map<String, Value>>> {
     let value = match value {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::String(s)) => serde_json::from_str::<Value>(&s)
@@ -63,7 +63,7 @@ fn object_list(value: Option<Value>, name: &str) -> R<Vec<Map<String, Value>>> {
 }
 
 /// `_check_parts`: content is null, a string or a list of parts; a refusal part is read as text.
-fn check_parts(content: Option<Value>, path: impl Fn() -> String) -> R<Value> {
+pub(crate) fn check_parts(content: Option<Value>, path: impl Fn() -> String) -> R<Value> {
     match content {
         None | Some(Value::Null) => Ok(Value::Null),
         Some(text @ Value::String(_)) => Ok(text),
@@ -92,7 +92,7 @@ fn check_parts(content: Option<Value>, path: impl Fn() -> String) -> R<Value> {
 }
 
 /// The text of a checked content: its text parts joined. The first one's string is moved (nearly always the only one), the rest are added to it.
-fn text_of(content: Value) -> String {
+pub(crate) fn text_of(content: Value) -> String {
     match content {
         Value::String(s) => s,
         Value::Array(mut parts) => {
@@ -111,7 +111,7 @@ fn text_of(content: Value) -> String {
     }
 }
 
-fn has_image(content: &Value) -> bool {
+pub(crate) fn has_image(content: &Value) -> bool {
     content.as_array().is_some_and(|a| a.iter().any(|p| p.as_object().is_some_and(|p| is_image_part(p.get("type")))))
 }
 
@@ -131,7 +131,7 @@ fn image_source(part: &mut Map<String, Value>) -> String {
     }
 }
 
-fn parts_of(content: Value) -> Value {
+pub(crate) fn parts_of(content: Value) -> Value {
     if !has_image(&content) {
         return Value::String(text_of(content));
     }
@@ -321,7 +321,7 @@ pub fn lenient_json(text: &str) -> Option<Value> {
 }
 
 /// `cut_arguments`: the members a call's arguments got before the text ended inside them.
-fn cut_arguments(text: &str) -> Option<Map<String, Value>> {
+pub(crate) fn cut_arguments(text: &str) -> Option<Map<String, Value>> {
     let t = text.trim_matches(|c: char| c.is_whitespace());
     if !t.starts_with('{') || t.len() > LENIENT_MAX {
         return None;
@@ -376,7 +376,7 @@ fn cut_arguments(text: &str) -> Option<Map<String, Value>> {
 
 // ---------------------------------------------------------------------------------------------------- tool arguments
 
-fn declared_parameters(tools: Option<&Value>, name: Option<&str>) -> Option<HashSet<String>> {
+pub(crate) fn declared_parameters(tools: Option<&Value>, name: Option<&str>) -> Option<HashSet<String>> {
     for t in tools.and_then(Value::as_array).into_iter().flatten() {
         let Some(t) = t.as_object() else { continue };
         let fun = t.get("function").and_then(Value::as_object).unwrap_or(t);
@@ -397,7 +397,7 @@ fn declared_parameters(tools: Option<&Value>, name: Option<&str>) -> Option<Hash
     None
 }
 
-fn tool_arguments(raw: Option<Value>, declared: Option<&HashSet<String>>) -> Value {
+pub(crate) fn tool_arguments(raw: Option<Value>, declared: Option<&HashSet<String>>) -> Value {
     let wrap = |text: String| {
         let mut o = Map::new();
         o.insert("arguments".into(), Value::String(text));
@@ -532,10 +532,42 @@ fn normalize_on(messages: Option<Value>, tools: Option<&Value>, workers: Option<
             m["role"] = Value::String("user".into());
         }
     }
+    environment_to_user(&mut messages);
     Ok(messages)
 }
 
-fn order_tool_results(messages: &mut Vec<Value>, ids: &mut Vec<(Value, Vec<Value>)>) {
+/// Config `env_to_user`: see `move_environment`.
+pub fn environment_to_user(messages: &mut [Value]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("STRATA_API_ENV_TO_USER").as_deref() == Ok("1")) {
+        move_environment(messages);
+    }
+}
+
+/// `_env_to_user`: the `<env>` block some clients write near the start of the system message (the folder, the date) goes to the front of the first user
+/// message, so that the long rest of the system turn is the same in every session and need not be read again.
+fn move_environment(messages: &mut [Value]) {
+    if messages.first().is_none_or(|m| m["role"] != "system") {
+        return;
+    }
+    let Some(text) = messages[0]["content"].as_str() else { return };
+    // `(?:[^\n]*environment you are running in:\n)?<env>\n.*?\n</env>\n?`
+    let Some((open, close)) = text.match_indices("<env>\n").find_map(|(i, _)| text[i + 6..].find("\n</env>").map(|j| (i, i + 6 + j + 7))) else { return };
+    let lead = "environment you are running in:\n";
+    let start = if text[..open].ends_with(lead) { text[..open - lead.len()].rfind('\n').map_or(0, |i| i + 1) } else { open };
+    let end = close + usize::from(text[close..].starts_with('\n'));
+    let block = text[start..end].trim_end_matches('\n').to_string() + "\n\n";
+    let rest = format!("{}{}", &text[..start], &text[end..]);
+    let Some(user) = messages.iter().skip(1).position(|m| m["role"] == "user").map(|i| i + 1) else { return };
+    match &mut messages[user]["content"] {
+        Value::String(s) => s.insert_str(0, &block),
+        Value::Array(parts) => parts.insert(0, serde_json::json!({"type": "text", "text": block})),
+        _ => return,
+    }
+    messages[0]["content"] = Value::String(rest);
+}
+
+pub(crate) fn order_tool_results(messages: &mut Vec<Value>, ids: &mut Vec<(Value, Vec<Value>)>) {
     let n = messages.len();
     let mut i = 0;
     while i < n {
@@ -582,7 +614,7 @@ static TOOL_ORDERS: std::sync::Mutex<Vec<(Vec<String>, Vec<String>)>> = std::syn
 
 /// `_stable_tool_order`: the same set of tools comes back in the order it was first seen (a client's MCP servers register in varying
 /// order; the template renders the tools before the system prompt, so a swap would move the shared prefix back and cost a full re-read).
-fn stable_tool_order(tools: Vec<Value>, name_of: impl Fn(&Value) -> String) -> Vec<Value> {
+pub(crate) fn stable_tool_order(tools: Vec<Value>, name_of: impl Fn(&Value) -> String) -> Vec<Value> {
     if tools.len() < 2 {
         return tools;
     }
@@ -628,7 +660,7 @@ pub fn tools_of(req: &Value) -> R<Vec<Value>> {
         };
         if let Some(schema) = f.get("parameters") {
             if !schema.is_null() && !schema.is_object() {
-                return Err(format!("tools[{i}] ({}): \"parameters\" must be an object (the JSON schema of its parameters)", f["name"].as_str().unwrap_or("")));
+                return Err(format!("tools[{i}] ({}): \"parameters\" must be an object (the JSON schema of its parameters), not {}", f["name"].as_str().unwrap_or(""), py_type(schema)));
             }
         }
         tools.push(function);
@@ -1029,45 +1061,76 @@ fn refusal(text: &str) -> bool {
     .is_some()
 }
 
-/// `_history_call_names` (Chat Completions part): the tool names the conversation's own assistant turns called, in order. A name every
-/// call of which the client refused (its result says the tool does not exist) is left out (#6120).
-pub fn history_call_names(messages: &[Value]) -> Vec<String> {
-    let mut calls: Vec<(Option<String>, Option<String>)> = Vec::new();
-    let mut results: HashMap<String, String> = HashMap::new();
-    for m in messages {
-        let Some(m) = m.as_object() else { continue };
-        let role = m.get("role").and_then(Value::as_str);
-        if role == Some("tool") {
-            if let Some(id) = m.get("tool_call_id").and_then(Value::as_str) {
-                results.insert(id.to_string(), result_text(m.get("content").unwrap_or(&Value::Null)));
-            }
+/// The type of a JSON value as Python names it in an error text.
+pub fn py_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if n.is_f64() => "float",
+        Value::Number(_) => "int",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+/// `_history_call_names`, less the names in `declared`: the tools the conversation's own assistant turns called and the request does not list, in order. A name
+/// every call of which the client refused (its result says the tool does not exist) is left out (#6120). It reads the request as the client sent it, on any
+/// of the three routes: `messages` (Chat Completions, Anthropic) and `input` (Responses). Nearly always every call is declared, and the results are not read.
+pub fn undeclared_calls<'a>(messages: impl Iterator<Item = &'a Map<String, Value>> + Clone, input: &'a [Value], declared: &HashSet<String>) -> Vec<String> {
+    let is = |v: &Value, kinds: &[&str]| v.get("type").and_then(Value::as_str).is_some_and(|k| kinds.contains(&k));
+    let blocks = |m: &'a Map<String, Value>| m.get("content").and_then(Value::as_array).into_iter().flatten();
+    let mut calls: Vec<(String, Option<&'a Value>)> = Vec::new();
+    let mut add = |name: Option<String>, id: Option<&'a Value>| {
+        if let Some(name) = name.filter(|n| !n.is_empty() && !declared.contains(n)) {
+            calls.push((name, id.filter(|i| !i.is_null())));
         }
-        if role != Some("assistant") {
-            continue;
-        }
+    };
+    let string = |v: Option<&Value>| v.and_then(Value::as_str).map(String::from);
+    for m in messages.clone().filter(|m| m.get("role").is_some_and(|r| r == "assistant")) {
         for call in m.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
-            calls.push((
-                call.pointer("/function/name").and_then(Value::as_str).map(String::from),
-                call.get("id").and_then(Value::as_str).map(String::from),
-            ));
+            add(string(call.pointer("/function/name")), call.get("id"));
+        }
+        for block in blocks(m).filter(|b| is(b, &["tool_use"])) {
+            add(string(block.get("name")), block.get("id"));
         }
     }
-    let mut kept: Vec<(Option<String>, bool)> = Vec::new();
-    for (name, id) in &calls {
-        let refused = id.as_ref().and_then(|i| results.get(i)).is_some_and(|t| refusal(t));
-        match kept.iter_mut().find(|(n, _)| n == name) {
-            Some(e) => e.1 = e.1 || !refused,
-            None => kept.push((name.clone(), !refused)),
+    for item in input.iter().filter(|i| is(i, &["function_call", "custom_tool_call"])) {
+        let space = item.get("namespace").and_then(Value::as_str).filter(|n| !n.is_empty());
+        add(string(item.get("name")).map(|n| space.map_or(n.clone(), |s| format!("{s}.{n}"))), item.get("call_id"));
+    }
+    if calls.is_empty() {
+        return Vec::new();
+    }
+    // the last result of each of these calls
+    let wanted: HashSet<&str> = calls.iter().filter_map(|c| c.1?.as_str()).collect();
+    let mut results: HashMap<&str, &Value> = HashMap::new();
+    let mut result = |id: Option<&'a Value>, content: Option<&'a Value>| {
+        if let Some(id) = id.and_then(Value::as_str).filter(|i| wanted.contains(i)) {
+            results.insert(id, content.unwrap_or(&Value::Null));
         }
+    };
+    for m in messages {
+        if m.get("role").is_some_and(|r| r == "tool") {
+            result(m.get("tool_call_id"), m.get("content"));
+        }
+        for block in blocks(m).filter(|b| is(b, &["tool_result"])) {
+            result(block.get("tool_use_id"), block.get("content"));
+        }
+    }
+    for item in input.iter().filter(|i| is(i, &["function_call_output", "custom_tool_call_output"])) {
+        result(item.get("call_id"), item.get("output"));
     }
     let mut names: Vec<String> = Vec::new();
-    for (name, _) in &calls {
-        if let Some(n) = name {
-            if kept.iter().any(|(k, ok)| k.as_ref() == Some(n) && *ok) && !names.contains(n) {
-                names.push(n.clone());
-            }
+    for (name, id) in &calls {
+        let refused = || id.and_then(Value::as_str).and_then(|i| results.get(i)).is_some_and(|c| refusal(&result_text(c)));
+        if !names.contains(name) && !refused() {
+            names.push(name.clone());
         }
     }
+    // the order is the first call's, also when that one was refused
+    let first = |n: &String| calls.iter().position(|c| c.0 == *n);
+    names.sort_by_key(first);
     names
 }
 
@@ -1142,12 +1205,28 @@ mod tests {
           {"role":"tool","tool_call_id":"a","content":"ok"},
           {"role":"tool","tool_call_id":"b","content":[{"type":"text","text":"fine"}]},
           {"role":"tool","tool_call_id":"c","content":"AI_NoSuchToolError: Model tried to call unavailable tool 'gone'"}]"#).unwrap();
-        assert_eq!(history_call_names(&m), vec!["edit".to_string(), "read".to_string()]);
+        let names = |declared: &[&str]| undeclared_calls(m.iter().filter_map(Value::as_object), &[], &declared.iter().map(|n| n.to_string()).collect());
+        assert_eq!(names(&[]), vec!["edit".to_string(), "read".to_string()]);
+        assert_eq!(names(&["read"]), vec!["edit".to_string()]);
         let tools = vec![serde_json::json!({"name":"read","parameters":{}})];
-        let out = with_history_tools(tools.clone(), &history_call_names(&m));
+        let out = with_history_tools(tools, &names(&["read"]));
         assert_eq!(out.len(), 2);
         assert_eq!(out[1]["name"], "edit");
         assert_eq!(with_history_tools(Vec::new(), &["x".to_string()]).len(), 0);
+    }
+
+    #[test]
+    fn the_environment_block_moves_to_the_first_user_message() {
+        let m = |system: &str, user: Value| vec![json!({"role": "system", "content": system}), json!({"role": "assistant", "content": "x"}), json!({"role": "user", "content": user})];
+        let moved = |system: &str, user: Value| {
+            let mut all = m(system, user);
+            move_environment(&mut all);
+            (all[0]["content"].clone(), all[2]["content"].clone())
+        };
+        let said = "Hi.\nHere is the environment you are running in:\n<env>\n  dir: /a\n</env>\nRest";
+        assert_eq!(moved(said, json!("go")), (json!("Hi.\nRest"), json!("Here is the environment you are running in:\n<env>\n  dir: /a\n</env>\n\ngo")));
+        assert_eq!(moved("<env>\na\n</env>", json!([])), (json!(""), json!([{"type": "text", "text": "<env>\na\n</env>\n\n"}])));
+        assert_eq!(moved("no block", json!("go")), (json!("no block"), json!("go")));
     }
 
     #[test]

@@ -10,6 +10,8 @@ the same order, one request at a time, waiting for the background job between st
 Phases (each on fresh servers):
   chain    two compactions in a row (the second one carries the first memory), then a `strata_base` request against the first
   rewrite  a memory that points back to the one it replaces is written again; a memory without its sections fails the job
+  prewarm  STRATA_SEAMLESS_PREWARM=1 (the P5000 line's setting): older thoughts are left out of every request, and after each complete reply the
+           engine reads the next prompt's beginning (a GEN with prefill=1: compared with its option and its ids)
   wait     a request that meets its conversation's running job waits for the memory (JSON and stream), jobs that take seconds
 Needs no GPU. `--prod` is a copy of production's terminal/ with seamless.py, seamless_memory.md and server-seamless-base.patch applied.
 """
@@ -20,7 +22,7 @@ ap.add_argument("--prod", required=True, help="the Python side: a directory with
 ap.add_argument("--rust", required=True)
 ap.add_argument("--work", required=True)
 ap.add_argument("--out", required=True)
-ap.add_argument("--phases", default="chain,rewrite,wait")
+ap.add_argument("--phases", default="chain,rewrite,prewarm,wait")
 ap.add_argument("--py-port", type=int, default=8099)
 ap.add_argument("--rs-port", type=int, default=8098)
 a = ap.parse_args()
@@ -87,7 +89,7 @@ class Arm:
         new, self.seen = all_[self.seen:], len(all_)
         # a GEN line's options are spelled by each server in its own way (the engine takes both; the real-engine gate compares the answers):
         # compare the output limit and the prompt ids
-        return [" ".join([l.split()[0], l.split()[1], l.split()[-1]]) if l.startswith("GEN ") else l for l in new]
+        return [" ".join([l.split()[0], l.split()[1], *(["prefill=1"] if " prefill=1 " in l else []), l.split()[-1]]) if l.startswith("GEN ") else l for l in new]
 
     def idle(self, timeout=60):
         """until the conversation's job is over"""
@@ -265,6 +267,21 @@ def rewrite(name, py, rs):
     step(name, "request 4 (applies)", py, rs, {"messages": c26 + [{"role": "assistant", "content": "k"}, {"role": "user", "content": para("beta-3", 1)}], "reasoning_effort": "off"})
 
 
+def prewarm(name, py, rs):
+    c4 = conversation("eta", 4)  # short: no job, the thoughts are trimmed and the next prompt is read
+    out = step(name, "request 1 (a short chat: read ahead after the reply)", py, rs, {"messages": c4})
+    ahead = [l for l in open(rs.dir + "/gens.log").read().splitlines() if " prefill=1 " in l]
+    compare(name, "request 1", len(ahead), 1, "one read-ahead was sent")
+    c5 = c4 + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": para("eta-next", 1)}]
+    step(name, "request 2 (follows it, stream)", py, rs, {"messages": c5}, stream=True)
+    tools = [{"type": "function", "function": {"name": "look", "description": "Look at a shelf.", "parameters": {"type": "object", "properties": {"shelf": {"type": "integer"}}}}}]
+    call = {"role": "assistant", "content": "", "reasoning_content": para("eta-t", 9, 30), "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "look", "arguments": "{\"shelf\": 3}"}}]}
+    step(name, "request 3 (a tool loop)", py, rs, {"messages": c5 + [call, {"role": "tool", "tool_call_id": "call_1", "content": para("eta-r", 3)}], "tools": tools})
+    c12 = conversation("theta", 12)
+    step(name, "request 4 (long: a job is planned)", py, rs, {"messages": c12, "reasoning_effort": "off"})
+    step(name, "request 5 (the compaction applies)", py, rs, {"messages": c12 + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": para("theta-next", 1)}], "reasoning_effort": "off"})
+
+
 def wait(name, py, rs):
     # HOLD is small here: a long prompt plans its job and then waits for it (the jobs take seconds in this mock), JSON and stream
     t = {}
@@ -297,6 +314,8 @@ def main():
         points = MEMORY.format(n="second") + "\nThe rest is as recorded previously."
         mems = [enc(MEMORY.format(n="first")), enc(points), enc(MEMORY.format(n="third"))]
         run_phase("rewrite", {**KNOBS, "MOCK_MEMORIES": json.dumps(mems), "MOCK_MEMORY_BAD": "1"}, rewrite)
+    if "prewarm" in phases:
+        run_phase("prewarm", {**KNOBS, "MOCK_MEMORIES": json.dumps(mem), "STRATA_SEAMLESS_PREWARM": "1"}, prewarm)
     if "wait" in phases:
         run_phase("wait", {**KNOBS, "MOCK_MEMORIES": json.dumps(mem), "MOCK_JOB_DELAY": "2", "STRATA_SEAMLESS_HOLD": "0.02"}, wait)
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)

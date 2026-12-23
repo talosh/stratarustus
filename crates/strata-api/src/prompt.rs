@@ -275,9 +275,6 @@ pub fn render(
     effort: &str,
     preserve: bool,
 ) -> Result<Prompt, &'static str> {
-    if messages.is_empty() {
-        return Err("messages must be nonempty");
-    }
     let mut prompt = Prompt {
         text: format!("<|im_start|>system\nReasoning effort is set to {effort}."),
         plain: Vec::new(),

@@ -1,6 +1,7 @@
 // What the Python server's `/metrics` shows (Service.metrics, serve/prometheus.py): the engine's facts, what it is doing now, the last requests,
 // the totals since start, and the same in Prometheus text (vLLM's metric names, plus llama.cpp's under `/metrics/prometheus`).
-// Not here: the hardware telemetry (GPU / CPU / RAM series), the conversation-cache view and the batch slots (nothing in this server).
+// Also `/status`, `/v1/status`, `/slots` and `/v1/telemetry`. The hardware readings come from `hardware`; there are no batch slots, replicas or parked
+// conversations in this engine, so those parts say what Python says without them.
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -12,6 +13,8 @@ const KEPT: usize = 500;
 const SHOWN: usize = 12;
 /// the window the live decode rate is read over (Python `RATE_WINDOW_S`)
 const RATE_WINDOW_S: f64 = 2.0;
+/// younger than this there is no rate yet: the mean so far, with the span floored here
+const RATE_MIN_SPAN_S: f64 = 0.25;
 /// vLLM's buckets for the request latencies (seconds)
 const BUCKETS: [f64; 22] = [
     0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0, 80.0, 160.0, 640.0, 2560.0,
@@ -73,13 +76,56 @@ struct Live {
     generated: usize,
     reused: usize,
     read: Option<(usize, usize)>,
+    /// the engine's mean prompt speed over the newly read tokens
+    read_rate: Option<f64>,
+    phase: String,
+    tool: Option<String>,
+    /// the end of the answer so far (`/status`), at most `TAIL` characters
+    tail: String,
+    budget: Option<usize>,
     /// (time, tokens generated) of the recent tokens, for the rate over `RATE_WINDOW_S`
     rate: VecDeque<(Instant, usize)>,
+}
+
+const TAIL: usize = 600;
+
+impl Live {
+    /// tok/s over the last `RATE_WINDOW_S`, and the mean since the first token; zeros while nothing is generating
+    fn rates(&self) -> (f64, f64) {
+        let Some(first) = self.first_token.filter(|_| self.busy) else { return (0.0, 0.0) };
+        let now = Instant::now();
+        let since = now.duration_since(first).as_secs_f64();
+        let mean = self.generated as f64 / since.max(1e-6);
+        let oldest = self.rate.iter().find(|(t, _)| now.duration_since(*t).as_secs_f64() <= RATE_WINDOW_S);
+        let rate = match (oldest, self.rate.back()) {
+            (Some((t0, n0)), Some((t1, n1))) if t1.duration_since(*t0).as_secs_f64() >= RATE_MIN_SPAN_S => n1.saturating_sub(*n0) as f64 / t1.duration_since(*t0).as_secs_f64(),
+            _ => self.generated as f64 / since.max(RATE_MIN_SPAN_S),
+        };
+        (rate, mean)
+    }
+}
+
+/// What `/v1/telemetry` shows of a request that has not ended (no text, no client).
+struct Active {
+    id: String,
+    state: &'static str,
+    queued_at: f64,
+    admitted_at: Option<f64>,
+    prompt_tokens: usize,
 }
 
 #[derive(Default)]
 struct Inner {
     live: Live,
+    active: Vec<Active>,
+    events: VecDeque<Value>,
+    event_seq: u64,
+    disconnects: u64,
+    queue_timeouts: u64,
+    last_timings: Option<Value>,
+    last_request_at: Option<f64>,
+    /// the last request as `/status` and `/slots` still show it
+    kept: Option<(usize, usize, usize, Option<usize>, String)>,
     history: VecDeque<Value>,
     totals: Totals,
     ttft: Histogram,
@@ -97,11 +143,26 @@ pub struct Metrics {
     pub queued: AtomicUsize,
     seq: AtomicU64,
     since: f64,
+    instance: String,
+    pub hardware: std::sync::OnceLock<Arc<crate::hardware::Hardware>>,
+}
+
+/// What the server knows about itself, for the views.
+pub struct Facts {
+    pub model: String,
+    /// the context the endpoints report: the last known one while the engine is not running
+    pub context: usize,
+    pub images: bool,
+    pub engine_gen: u64,
+    pub loaded: bool,
+    pub started: u64,
+    pub gpus: Vec<u32>,
+    pub layer_split: Option<String>,
 }
 
 impl Metrics {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { inner: Mutex::new(Inner::default()), queued: AtomicUsize::new(0), seq: AtomicU64::new(0), since: now() })
+        Arc::new(Self { inner: Mutex::new(Inner::default()), queued: AtomicUsize::new(0), seq: AtomicU64::new(0), since: now(), instance: crate::chat::hex_id(32), hardware: std::sync::OnceLock::new() })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -109,6 +170,11 @@ impl Metrics {
     }
 
     /// The engine's INFO facts, as `key=value` words (what the Monitor tab shows under `engine`).
+    /// What the engine calls itself.
+    pub fn version(&self) -> Option<String> {
+        self.lock().info.get("version").and_then(Value::as_str).map(String::from)
+    }
+
     pub fn set_info(&self, lines: &[String]) {
         let mut info = Map::new();
         for line in lines {
@@ -118,19 +184,66 @@ impl Metrics {
                 }
             }
         }
+        // an engine that says what it is is its own version; no `--mtp` option was given to it, so the server drafts nothing
+        if let Some(engine) = info.get("engine").map(|e| e.as_str().map_or_else(|| e.to_string(), String::from)) {
+            info.insert("version".into(), engine.into());
+        }
+        info.insert("drafting".into(), "off".into());
+        info.insert("drafting_note".into(), "".into());
         self.lock().info = info;
     }
 
     /// A request that will be run: its guard. It is not the running one until `start` (the engine's turn), so a request that waits changes nothing.
     pub fn prepare(self: &Arc<Self>) -> Running {
-        let id = format!("{:x}", self.seq.fetch_add(1, Ordering::Relaxed) + 1);
-        Running { metrics: self.clone(), id, done: false }
+        self.seq.fetch_add(1, Ordering::Relaxed);
+        Running { metrics: self.clone(), id: crate::chat::hex_id(12), done: false }
+    }
+
+    /// The request waits for the engine's turn from now on.
+    pub fn enter(&self, id: &str, prompt_tokens: usize) {
+        let mut inner = self.lock();
+        inner.active.push(Active { id: id.into(), state: "queued", queued_at: now(), admitted_at: None, prompt_tokens });
+        inner.event(id, "queued", None);
+    }
+
+    /// Seconds since the last request began or ended (or since the start): what idle unloading counts.
+    pub fn idle_s(&self) -> f64 {
+        now() - self.lock().last_request_at.unwrap_or(self.since)
+    }
+
+    pub fn touch(&self) {
+        self.lock().last_request_at = Some(now());
+    }
+
+    pub fn queue_timeout(&self) {
+        self.lock().queue_timeouts += 1;
+    }
+
+    /// The server's own series in the hardware history.
+    pub fn speeds(&self) -> Map<String, Value> {
+        let inner = self.lock();
+        let (rate, mean) = inner.live.rates();
+        let reading = inner.live.busy && inner.live.first_token.is_none();
+        let prefill = if reading { json!(inner.live.read_rate) } else { json!(0.0) };
+        [("tok_s", json!(rate)), ("tok_s_mean", json!(mean)), ("prefill_tok_s_mean", prefill)].into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+    }
+
+    fn hardware(&self) -> (Value, Value, Value) {
+        self.hardware.get().map_or_else(|| (json!({}), json!({}), json!({})), |h| h.snapshot())
     }
 
     /// The request got the engine's turn: it is the running one until its guard ends.
-    pub fn start(&self, id: &str, prompt_tokens: usize, max_tokens: usize) {
-        self.lock().live = Live {
+    pub fn start(&self, id: &str, prompt_tokens: usize, max_tokens: usize, budget: Option<usize>) {
+        let mut inner = self.lock();
+        inner.last_request_at = Some(now());
+        if let Some(a) = inner.active.iter_mut().find(|a| a.id == id) {
+            (a.state, a.admitted_at) = ("admitted", Some(now()));
+        }
+        inner.event(id, "admitted", None);
+        inner.live = Live {
             busy: true,
+            phase: "reading the prompt".into(),
+            budget,
             id: id.to_string(),
             started: Some(Instant::now()),
             started_unix: now(),
@@ -146,7 +259,10 @@ impl Metrics {
             return;
         }
         let at = Instant::now();
-        inner.live.first_token.get_or_insert(at);
+        if inner.live.first_token.is_none() {
+            inner.live.first_token = Some(at);
+            inner.event(id, "first_token", None);
+        }
         inner.live.generated = generated;
         inner.live.rate.push_back((at, generated));
         while inner.live.rate.front().is_some_and(|(t, _)| at.duration_since(*t).as_secs_f64() > RATE_WINDOW_S * 2.0) && inner.live.rate.len() > 2 {
@@ -154,19 +270,63 @@ impl Metrics {
         }
     }
 
-    fn progress(&self, id: &str, read: usize, total: usize) {
+    fn progress(&self, id: &str, read: usize, total: usize, reused: usize, rate: Option<f64>) {
         let mut inner = self.lock();
         if inner.live.id == id {
+            if inner.live.read.is_none() {
+                inner.event(id, "reading", None);
+            }
             inner.live.read = Some((read, total));
+            inner.live.reused = reused;
+            inner.live.read_rate = rate;
         }
     }
 
-    fn end(&self, id: &str, end: Ended) {
+    /// What the reply is doing (`/status`): its phase, the tool it is calling, and the end of its text.
+    fn doing(&self, id: &str, phase: &str, tool: Option<&str>, text: &str) {
         let mut inner = self.lock();
-        if inner.live.id != id {
+        let live = &mut inner.live;
+        if live.id != id {
             return;
         }
+        if live.phase != phase {
+            live.phase = phase.into();
+        }
+        if tool.is_some() {
+            live.tool = tool.map(str::to_string);
+        }
+        live.tail.push_str(text);
+        // cut now and then, not at every token
+        if live.tail.len() > 8 * TAIL {
+            live.tail = last_chars(&live.tail, TAIL).to_string();
+        }
+    }
+
+
+    fn end(&self, id: &str, end: Ended) {
+        let mut inner = self.lock();
+        inner.active.retain(|a| a.id != id);
+        let (event, outcome) = match end.finish {
+            "cancel" => ("cancelled", "cancel"),
+            "disconnect" => ("disconnected", "disconnect"),
+            "error" => ("error", "error"),
+            "length" => ("finished", "length"),
+            _ => ("finished", "stop"),
+        };
+        inner.event(id, event, Some(outcome));
+        inner.disconnects += u64::from(event == "disconnected");
+        if inner.live.id != id {
+            return; // it never had the engine's turn
+        }
         let live = std::mem::take(&mut inner.live);
+        inner.last_request_at = Some(now());
+        inner.kept = Some((live.prompt_tokens, end.completion_tokens.unwrap_or(live.generated), live.max_tokens, live.budget, live.phase.clone()));
+        if end.timings.is_some() {
+            inner.last_timings = end.timings.clone().map(|mut t| {
+                t["at"] = json!(now() as u64);
+                t
+            });
+        }
         let started = live.started_unix;
         let duration = live.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
         let ttft = live.first_token.zip(live.started).map(|(f, s)| f.duration_since(s).as_secs_f64());
@@ -176,9 +336,9 @@ impl Metrics {
         let decode_tok_s = (n > 0 && end.generated >= 2 && end.decode_ms > 0.0).then(|| round(end.generated as f64 / (end.decode_ms / 1000.0), 1));
         let record = json!({
             "id": live.id, "projection": Value::Null, "time": started, "duration_s": round(duration, 1), "finish": end.finish,
-            "gen": Value::Null, "prompt_tokens": seen, "reused": end.reused, "output_tokens": n,
+            "gen": end.engine_gen, "prompt_tokens": seen, "reused": end.reused, "output_tokens": n,
             "first_engine_token_s": ttft.map(|t| round(t, 3)),
-            "prompt_total": live.prompt_tokens, "prompt_read": (!end.cancelled).then(|| seen.saturating_sub(end.reused.unwrap_or(0))),
+            "prompt_total": live.prompt_tokens, "prompt_read": Value::Null,
             "reasoning_recoveries": 0, "reasoning_repeat_coverage": 0.0, "engine_generated": end.generated,
             "prompt_ms": end.prompt_ms, "decode_ms": end.decode_ms, "decode_tok_s": decode_tok_s,
             "hit_rate": Value::Null, "pcie_share": Value::Null, "ram_blobs": Value::Null, "file_blobs": Value::Null, "file_mb": Value::Null,
@@ -218,7 +378,6 @@ impl Metrics {
         record["prompt_tokens"] = json!(prompt_tokens);
         record["reused"] = json!(reused_tokens);
         record["output_tokens"] = json!(completion_tokens);
-        record["prompt_read"] = json!(prompt_tokens.saturating_sub(*reused_tokens));
         record["engine_generated"] = json!(completion_tokens);
         record["prompt_ms"] = json!(prompt_ms);
         record["decode_ms"] = json!(decode_ms);
@@ -236,69 +395,190 @@ impl Metrics {
     }
 
     /// `GET /metrics`: `all` = every request kept, not the last 12.
-    pub fn json(&self, model: &str, context: usize, images: bool, engine_gen: u64, all: bool) -> Value {
+    pub fn json(&self, facts: &Facts, all: bool) -> Value {
+        let (hardware, fixed, history) = self.hardware();
         let inner = self.lock();
         let live = &inner.live;
         let queued = self.queued.load(Ordering::Relaxed);
-        let (state, running) = if live.busy && live.first_token.is_none() {
-            ("reading", true)
-        } else if live.busy {
-            ("generating", true)
-        } else if context == 0 {
-            ("unloaded", false)
-        } else {
-            ("idle", false)
+        let running = live.busy;
+        let state = match running {
+            true if live.first_token.is_none() => "reading",
+            true => "generating",
+            false if !facts.loaded => "unloaded",
+            false => "idle",
         };
-        let now_i = Instant::now();
-        let elapsed = live.started.map(|s| now_i.duration_since(s).as_secs_f64());
-        // tok/s over the last RATE_WINDOW_S seconds, and the mean since the first token
-        let (rate, mean) = match (state, live.first_token) {
-            ("generating", Some(first)) => {
-                let since = now_i.duration_since(first).as_secs_f64();
-                let recent: Vec<_> = live.rate.iter().filter(|(t, _)| now_i.duration_since(*t).as_secs_f64() <= RATE_WINDOW_S).collect();
-                let rate = match (recent.first(), recent.last()) {
-                    (Some((t0, n0)), Some((t1, n1))) if t1 > t0 => (*n1 - *n0) as f64 / t1.duration_since(*t0).as_secs_f64(),
-                    _ => 0.0,
-                };
-                (Some(round(rate, 1)), Some(round(if since > 0.0 { live.generated as f64 / since } else { 0.0 }, 1)))
-            }
-            _ => (None, None),
-        };
+        let generating = state == "generating";
+        let (rate, mean) = live.rates();
         let mut live_json = json!({
-            "state": state, "queued": queued, "phase": running.then_some(state),
+            "state": state, "queued": queued, "phase": running.then_some(&live.phase),
             "prompt_tokens": running.then_some(live.prompt_tokens), "prompt_read": Value::Null, "prompt_total": Value::Null,
             "generated": running.then_some(live.generated), "max_tokens": running.then_some(live.max_tokens),
-            "elapsed_s": elapsed.filter(|_| running).map(|e| round(e, 1)),
-            "tok_s": rate, "tok_s_mean": mean, "prefill_tok_s_mean": Value::Null,
-            "reused": running.then_some(live.reused), "tok_s_window_s": rate.map(|_| RATE_WINDOW_S),
+            "elapsed_s": live.started.filter(|_| running).map(|s| round(s.elapsed().as_secs_f64(), 1)),
+            "tok_s": generating.then(|| round(rate, 1)), "tok_s_mean": generating.then(|| round(mean, 1)),
+            "prefill_tok_s_mean": live.read_rate.filter(|_| running),
+            "reused": running.then_some(live.reused), "tok_s_window_s": generating.then_some(RATE_WINDOW_S),
         });
-        if state == "reading" {
-            if let Some((read, total)) = live.read {
-                live_json["prompt_read"] = json!(read);
-                live_json["prompt_total"] = json!(total);
-            }
+        if let Some((read, total)) = live.read.filter(|_| state == "reading") {
+            live_json["prompt_read"] = json!(read);
+            live_json["prompt_total"] = json!(total);
         }
-        let mut engine = json!({"model": model, "max_context": context, "images": images, "gen": engine_gen});
+        let mut engine = json!({"model": facts.model, "max_context": facts.context, "images": facts.images, "gen": facts.engine_gen});
         for (k, v) in &inner.info {
             engine[k.as_str()] = v.clone();
         }
         let shown: Vec<&Value> = inner.history.iter().rev().take(if all { KEPT } else { SHOWN }).collect();
         let t = &inner.totals;
+        let last = inner.history.back();
+        let mut totals = json!({
+            "since": self.since, "requests": t.requests, "prompt_tokens": t.prompt_tokens, "reused": t.reused, "output_tokens": t.output_tokens,
+            "prompt_ms": t.prompt_ms, "decode_ms": t.decode_ms, "drafts_offered": t.drafts_offered, "drafts_accepted": t.drafts_accepted,
+        });
+        if t.tool_calls_unread > 0 {
+            totals["tool_calls_unread"] = json!(t.tool_calls_unread);
+        }
         json!({
             "engine": engine, "live": live_json, "requests": shown,
-            "conversation_cache": {"parked": 0, "parks": 0, "restores": 0, "evictions": 0, "refused": {}},
-            "requests_kept": inner.history.len(),
-            "totals": {
-                "since": self.since, "requests": t.requests, "prompt_tokens": t.prompt_tokens, "reused": t.reused, "output_tokens": t.output_tokens,
-                "prompt_ms": t.prompt_ms, "decode_ms": t.decode_ms, "drafts_offered": t.drafts_offered, "drafts_accepted": t.drafts_accepted,
+            "conversation_cache": {
+                "enabled": false, "budget_mib": null, "slots": null, "parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0,
+                "last_event": null, "last_tokens": null, "last_at": null, "refused": {}, "refused_total": 0, "last_refused": null, "disk_on": false,
+                "disk_files": 0, "disk_mib": 0.0, "disk_cap_mib": 0.0, "disk_writes": 0, "disk_reads": 0, "requests": inner.history.len(),
+                "requests_reused": inner.history.iter().filter(|r| r["reused"].as_u64().unwrap_or(0) > 0).count(),
+                "reused_tokens": t.reused, "prompt_tokens": t.prompt_tokens,
+                "last_reused": last.map(|r| &r["reused"]), "last_prompt": last.map(|r| &r["prompt_tokens"]),
             },
-            "hardware": {}, "hardware_static": {}, "history": {}, "time": now(),
+            "requests_kept": inner.history.len(), "totals": totals,
+            "hardware": hardware, "hardware_static": fixed, "history": history, "time": now(),
+        })
+    }
+
+    /// `GET /status`: what the model is doing right now.
+    pub fn status(&self) -> Value {
+        let inner = self.lock();
+        let (live, queued) = (&inner.live, self.queued.load(Ordering::Relaxed));
+        if !live.busy {
+            return match &inner.kept {
+                None => json!({"busy": false, "queued": queued}),
+                Some((prompt, made, limit, budget, phase)) => json!({
+                    "busy": false, "queued": queued, "phase": phase, "prompt_tokens": prompt, "generated": made, "max_tokens": limit,
+                    "reasoning_recoveries": 0, "thinking_budget": budget,
+                }),
+            };
+        }
+        let mut out = json!({
+            "busy": true, "queued": queued, "phase": live.phase, "prompt_tokens": live.prompt_tokens, "generated": live.generated, "tool": live.tool,
+            "tail": last_chars(&live.tail, TAIL), "max_tokens": live.max_tokens, "reasoning_recoveries": 0, "thinking_budget": live.budget,
+            "elapsed_s": live.started.map(|s| round(s.elapsed().as_secs_f64(), 1)),
+        });
+        if live.first_token.is_some() {
+            let (rate, mean) = live.rates();
+            out["tokens_per_s"] = json!(round(rate, 1));
+            out["tokens_per_s_mean"] = json!(round(mean, 1));
+        }
+        out
+    }
+
+    /// `GET /slots` (llama.cpp): the one slot. Its prompt's size stays after the request: the context still holds it.
+    pub fn slots(&self, facts: &Facts) -> Value {
+        if !facts.loaded {
+            return json!([]);
+        }
+        let inner = self.lock();
+        let held = if inner.live.busy { inner.live.prompt_tokens } else { inner.kept.as_ref().map_or(0, |k| k.0) };
+        json!([{"id": 0, "n_ctx": facts.context, "is_processing": inner.live.busy, "n_prompt_tokens": held}])
+    }
+
+    /// `GET /v1/status`: what this server is and does.
+    pub fn v1_status(&self, facts: &Facts) -> Value {
+        let (hw, fixed, _) = self.hardware();
+        let inner = self.lock();
+        let running = u64::from(inner.live.busy);
+        let mib = |v: &Value| v.as_f64().map(|b| round(b / 1048576.0, 0));
+        let gib = |v: &Value| v.as_f64().map(|b| round(b / 1073741824.0, 1));
+        let gpu = (!fixed["gpu_name"].is_null()).then(|| json!({
+            "name": fixed["gpu_name"], "used_mib": mib(&hw["gpu_mem_used"]), "total_mib": mib(&hw["gpu_mem_total"]),
+            "util_pct": hw["gpu_util"], "temp_c": hw["gpu_temp"], "power_w": hw["gpu_power"],
+        }));
+        let ram = hw["ram_total"].is_u64().then(|| json!({"used_gib": gib(&hw["ram_used"]), "total_gib": gib(&hw["ram_total"])}));
+        json!({
+            "service": "strata", "model": facts.model, "loaded": facts.loaded, "auto_load": true,
+            "structured_output": {"formats": ["json_object", "json_schema"], "method": "prompt_and_validate", "constrained_decoding": false, "stream_buffered": true},
+            "engine": inner.info.get("version"), "started": facts.started, "uptime_s": (now() - self.since) as u64,
+            "cache_max_tokens": facts.context, "context": {"native": facts.context, "max_positions": facts.context},
+            "concurrency": {"serving": 1, "requested": 1},
+            "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
+            "vision": {"enabled": facts.images, "available": facts.images, "error": null},
+            "image_generation": {"enabled": false},
+            "activity": {"requests": inner.totals.requests + running, "in_flight": running + self.queued.load(Ordering::Relaxed) as u64,
+                         "last_request_at": inner.last_request_at.map(|t| t as u64)},
+            "last_timings": inner.last_timings, "vram": {"elastic": false},
+            "machine": {"at": now() as u64, "gpu": gpu, "ram": ram},
+        })
+    }
+
+    /// `GET /v1/telemetry`: the terminal monitor's versioned snapshot (strata_cli/client.py `normalize_legacy` and what the server adds to it). No text of a
+    /// request or an answer is in it.
+    pub fn telemetry(&self, facts: &Facts) -> Value {
+        let all = self.json(facts, false);
+        let (live, hw, fixed) = (&all["live"], &all["hardware"], &all["hardware_static"]);
+        const CARD: [&str; 12] = ["index", "name", "mem_used", "mem_total", "util", "temp", "power", "power_limit", "pcie_gen", "pcie_gen_max", "pcie_width", "pcie_width_max"];
+        let pick = |row: &Value, keys: &[&str]| -> Value { keys.iter().map(|k| (k.to_string(), row[*k].clone())).collect::<Map<_, _>>().into() };
+        let mut devices: Vec<Value> = hw["gpus"].as_array().map(|g| g.iter().take(16).map(|c| pick(c, &CARD)).collect()).unwrap_or_default();
+        if devices.is_empty() && fixed["gpu_count"] == 1 && !fixed["gpu_name"].is_null() {
+            let mut one = Map::from_iter([("index".to_string(), json!(0)), ("name".to_string(), fixed["gpu_name"].clone())]);
+            one.extend(CARD[2..].iter().map(|k| (k.to_string(), hw[format!("gpu_{k}").as_str()].clone())));
+            devices.push(one.into());
+        }
+        let per_device = if devices.is_empty() { "unavailable" } else { "measured" };
+        for index in &facts.gpus {
+            if !devices.iter().any(|d| d["index"] == *index) {
+                devices.push(json!({"index": index, "name": null, "mem_used": null, "mem_total": null, "util": null, "temp": null, "power": null}));
+            }
+        }
+        const RECENT: [&str; 10] = ["id", "time", "duration_s", "finish", "prompt_tokens", "reused", "output_tokens", "prompt_ms", "decode_ms", "first_engine_token_s"];
+        let recent: Vec<Value> = all["requests"].as_array().unwrap().iter().map(|r| pick(r, &RECENT)).collect();
+        let inner = self.lock();
+        let waiting = |a: &&Active| a.state == "queued";
+        let requests: Vec<Value> = inner
+            .active
+            .iter()
+            .take(50)
+            .map(|a| {
+                json!({"id": a.id, "state": a.state, "queued_at": a.queued_at, "admitted_at": a.admitted_at, "prompt_tokens": a.prompt_tokens,
+                       "slot": null, "group": null, "replica": null, "generated": null, "prompt_read": null})
+            })
+            .collect();
+        let oldest = inner.active.iter().filter(waiting).map(|a| (now() - a.queued_at).max(0.0)).reduce(f64::max);
+        let generated = if inner.live.busy { inner.live.generated as u64 } else { 0 };
+        let mode = if facts.layer_split.is_some() { "layer split (configured)" } else { "single GPU or CPU" };
+        json!({
+            "schema_version": 1, "source": "server-v1", "sampled_at": all["time"],
+            "instance": {"boot_time": facts.started, "server": "strata", "id": self.instance, "state": "ready"},
+            "model": {"id": facts.model, "loaded": facts.loaded, "context": facts.context},
+            "work": {
+                "slots_requested": 1, "slots_effective": 1, "active": u64::from(inner.live.busy), "occupied_slots": null, "queued": live["queued"], "waiting": null,
+                "outside_slots": null, "slots": [], "groups": null, "effective_rows_window": null, "batch_active_rows_window": null, "batch_sample_windows": null,
+                "batch_sample_rows": null, "batch_sample_active_rows": null, "batch_sample_span_s": null, "batch_sample_age_s": null, "stage_in_flight": [],
+                "stage_sample_span_s": null, "stage_sample_age_s": null, "requests": requests, "requests_omitted": inner.active.len().saturating_sub(50),
+                "max_queue": null, "admission_limit": null, "admission_reserved": inner.active.len(), "admission_rejected": 0,
+                "oldest_queue_s": oldest.map_or(json!(0), |s| json!(s)), "queue_timeout_s": null, "queue_timeouts": inner.queue_timeouts,
+                "client_disconnect_cancels": inner.disconnects,
+            },
+            "rates": {"answer_tok_s": live["tok_s"], "answer_window_s": live["tok_s_window_s"], "prefill_tok_s": live["prefill_tok_s_mean"],
+                      "output_tokens_server_counter": inner.totals.output_tokens + generated},
+            "topology": {"mode": mode, "stages": [], "selected_devices": facts.gpus, "replica_devices": [], "replica_stages": [],
+                         "configured_split": facts.layer_split, "resolved": false, "source": null},
+            "devices": devices, "ram": {"used": hw["ram_used"], "total": hw["ram_total"]}, "recent": recent,
+            "totals": pick(&all["totals"], &["since", "requests", "prompt_tokens", "output_tokens"]),
+            "quality": {"request_correlation": "reported", "batch_window_rows": "unavailable", "batch_window_source": null, "stage_in_flight": "unavailable",
+                        "stage_in_flight_source": null, "per_device": per_device, "placement": "unavailable"},
+            "activity": {"last_seq": inner.event_seq, "events": inner.events},
         })
     }
 
     /// `GET /metrics` for a scraper (`Accept: text/plain`, `?format=prometheus`): vLLM's names (serve/prometheus.py `render`).
-    pub fn prometheus_vllm(&self, model: &str, context: usize, images: bool, engine_gen: u64) -> String {
-        let m = self.json(model, context, images, engine_gen, false);
+    pub fn prometheus_vllm(&self, facts: &Facts) -> String {
+        let (model, context) = (&facts.model, facts.context);
+        let m = self.json(facts, false);
         let inner = self.lock();
         let label = format!("model_name=\"{}\"", model.replace('\\', "\\\\").replace('"', "\\\""));
         let live = &m["live"];
@@ -390,6 +670,24 @@ impl Metrics {
     }
 }
 
+impl Inner {
+    fn event(&mut self, id: &str, event: &str, outcome: Option<&str>) {
+        self.event_seq += 1;
+        let mut row = json!({"seq": self.event_seq, "at": now(), "request_id": id, "event": event});
+        if let Some(outcome) = outcome {
+            row["outcome"] = outcome.into();
+        }
+        if self.events.len() >= 32 {
+            self.events.pop_front();
+        }
+        self.events.push_back(row);
+    }
+}
+
+fn last_chars(text: &str, n: usize) -> &str {
+    text.char_indices().rev().nth(n - 1).map_or(text, |(at, _)| &text[at..])
+}
+
 /// How a request ended, for its record and the totals.
 #[derive(Default)]
 pub struct Ended {
@@ -403,6 +701,9 @@ pub struct Ended {
     pub drafted: usize,
     pub accepted: usize,
     pub cancelled: bool,
+    pub engine_gen: Option<u64>,
+    /// the reply's `timings`, for `/v1/status`
+    pub timings: Option<Value>,
 }
 
 /// The running request. Dropped without `finish`, it is recorded as "disconnect": the client left (Python: `GeneratorExit`).
@@ -421,8 +722,12 @@ impl Running {
         self.metrics.token(&self.id, generated);
     }
 
-    pub fn progress(&self, read: usize, total: usize) {
-        self.metrics.progress(&self.id, read, total);
+    pub fn progress(&self, read: usize, total: usize, reused: usize, rate: Option<f64>) {
+        self.metrics.progress(&self.id, read, total, reused, rate);
+    }
+
+    pub fn doing(&self, phase: &str, tool: Option<&str>, text: &str) {
+        self.metrics.doing(&self.id, phase, tool, text);
     }
 
     pub fn finish(&mut self, end: Ended) {
