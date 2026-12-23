@@ -1,0 +1,194 @@
+{
+ "args": {
+  "out": "bench/runs/rust-server/g6/rss-1",
+  "work": "/tmp/claude-1001/s/592477851625/scratchpad/rss1",
+  "requests": 150,
+  "tokens": 100000,
+  "port": 8196,
+  "arena_max": 0,
+  "seamless": "opt-in",
+  "binary": "/nvme/stratarustus-rust-server/crates/strata-api/target/release/strata-api"
+ },
+ "samples": [
+  {
+   "request": 0,
+   "seconds": 0.0,
+   "rss_mb": 61.1,
+   "messages": 3
+  },
+  {
+   "request": 5,
+   "seconds": 0.0,
+   "rss_mb": 61.6,
+   "messages": 13
+  },
+  {
+   "request": 10,
+   "seconds": 0.1,
+   "rss_mb": 62.0,
+   "messages": 23
+  },
+  {
+   "request": 15,
+   "seconds": 0.2,
+   "rss_mb": 62.4,
+   "messages": 33
+  },
+  {
+   "request": 20,
+   "seconds": 0.2,
+   "rss_mb": 63.0,
+   "messages": 43
+  },
+  {
+   "request": 25,
+   "seconds": 0.4,
+   "rss_mb": 63.5,
+   "messages": 53
+  },
+  {
+   "request": 30,
+   "seconds": 0.5,
+   "rss_mb": 63.9,
+   "messages": 63
+  },
+  {
+   "request": 35,
+   "seconds": 0.6,
+   "rss_mb": 64.3,
+   "messages": 73
+  },
+  {
+   "request": 40,
+   "seconds": 0.8,
+   "rss_mb": 64.9,
+   "messages": 83
+  },
+  {
+   "request": 45,
+   "seconds": 1.0,
+   "rss_mb": 65.1,
+   "messages": 93
+  },
+  {
+   "request": 50,
+   "seconds": 1.2,
+   "rss_mb": 65.7,
+   "messages": 103
+  },
+  {
+   "request": 55,
+   "seconds": 1.4,
+   "rss_mb": 66.1,
+   "messages": 113
+  },
+  {
+   "request": 60,
+   "seconds": 1.6,
+   "rss_mb": 66.5,
+   "messages": 123
+  },
+  {
+   "request": 65,
+   "seconds": 1.9,
+   "rss_mb": 67.2,
+   "messages": 133
+  },
+  {
+   "request": 70,
+   "seconds": 2.2,
+   "rss_mb": 67.3,
+   "messages": 143
+  },
+  {
+   "request": 75,
+   "seconds": 2.6,
+   "rss_mb": 73.2,
+   "messages": 153
+  },
+  {
+   "request": 80,
+   "seconds": 2.9,
+   "rss_mb": 74.3,
+   "messages": 163
+  },
+  {
+   "request": 85,
+   "seconds": 3.2,
+   "rss_mb": 74.4,
+   "messages": 23
+  },
+  {
+   "request": 90,
+   "seconds": 3.2,
+   "rss_mb": 74.4,
+   "messages": 33
+  },
+  {
+   "request": 95,
+   "seconds": 3.3,
+   "rss_mb": 74.4,
+   "messages": 43
+  },
+  {
+   "request": 100,
+   "seconds": 3.4,
+   "rss_mb": 74.4,
+   "messages": 53
+  },
+  {
+   "request": 105,
+   "seconds": 3.6,
+   "rss_mb": 74.4,
+   "messages": 63
+  },
+  {
+   "request": 110,
+   "seconds": 3.7,
+   "rss_mb": 74.4,
+   "messages": 73
+  },
+  {
+   "request": 115,
+   "seconds": 3.9,
+   "rss_mb": 74.4,
+   "messages": 83
+  },
+  {
+   "request": 120,
+   "seconds": 4.1,
+   "rss_mb": 74.4,
+   "messages": 93
+  },
+  {
+   "request": 125,
+   "seconds": 4.3,
+   "rss_mb": 74.4,
+   "messages": 103
+  },
+  {
+   "request": 130,
+   "seconds": 4.5,
+   "rss_mb": 74.4,
+   "messages": 113
+  },
+  {
+   "request": 135,
+   "seconds": 4.7,
+   "rss_mb": 74.5,
+   "messages": 123
+  },
+  {
+   "request": 140,
+   "seconds": 5.0,
+   "rss_mb": 74.5,
+   "messages": 133
+  },
+  {
+   "request": 145,
+   "seconds": 5.3,
+   "rss_mb": 74.5,
+   "messages": 143
+  }
+ ]
+}

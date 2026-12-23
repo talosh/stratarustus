@@ -1,0 +1,81 @@
+03:53:30 soak for 1.5 h -> bench/runs/rust-server/g4/real-5-long/soak
+03:55:56 turn 23: compacted (replaced 19), prompt 25352: recall locker 1 OK
+03:58:27 turn 39: compacted (replaced 45), prompt 34945: recall locker 2 OK
+04:00:47 turn 54: compacted (replaced 71), prompt 40320: recall locker 3 OK
+04:03:12 turn 69: compacted (replaced 101), prompt 39509: recall locker 4 OK
+04:15:24 turn 118: compacted (replaced 233), prompt 16149: recall locker 5 OK
+04:18:12 turn 136: compacted (replaced 249), prompt 38551: recall locker 6 OK
+04:20:20 turn 149: compacted (replaced 273), prompt 36726: recall locker 7 OK
+04:31:40 turn 199: compacted (replaced 373), prompt 42330: recall locker 8 OK
+04:39:54 turn 235: compacted (replaced 445), prompt 46364: recall locker 9 OK
+04:45:05 turn 262: compacted (replaced 503), prompt 39708: recall locker 10 OK
+04:47:41 turn 276: compacted (replaced 533), prompt 41626: recall locker 11 OK
+04:53:08 turn 306: compacted (replaced 587), prompt 46883: recall locker 12 OK
+04:57:59 turn 328: compacted (replaced 623), prompt 57777: recall locker 13 OK
+05:13:01 turn 372: compacted (replaced 759), prompt 17855: recall locker 14 OK
+05:15:33 turn 390: compacted (replaced 775), prompt 35704: recall locker 15 OK
+05:20:54 turn 419: compacted (replaced 821), prompt 49902: recall locker 16 OK
+05:23:26 turn 433: compacted (replaced 859), prompt 38016: recall locker 17 OK
+{
+ "main_turns": 433,
+ "main_ok": 433,
+ "main_failed": [],
+ "empty_replies": 0,
+ "ttft_p50_s": 0.78,
+ "ttft_p95_s": 27.9,
+ "ttft_p99_s": 34.34,
+ "ttft_max_s": 108.74,
+ "max_prompt_tokens": 128848,
+ "task_recall": "0/0",
+ "recall": "17/17",
+ "recall_by_age": {
+  "1-2": [
+   1,
+   1
+  ],
+  "3-5": [
+   3,
+   3
+  ],
+  "6+": [
+   13,
+   13
+  ]
+ },
+ "other": "42/42",
+ "other_failed": [],
+ "embed_failures": 0,
+ "engine_pids": [
+  1221238
+ ],
+ "seamless_end": {
+  "records": 17,
+  "compactions": 17,
+  "failed": 15,
+  "rewritten": 434,
+  "job": {
+   "n": 33,
+   "state": "COMPACTING",
+   "s": 6.0,
+   "view_tokens": 38016,
+   "memory_tokens_so_far": 0
+  },
+  "error": null
+ },
+ "gpu_mib_first10min": [
+  17744,
+  18956
+ ],
+ "gpu_mib_last10min": [
+  18315,
+  19522
+ ],
+ "engine_rss_mb_first_last": [
+  44426,
+  49632
+ ],
+ "server_rss_mb_first_last": [
+  69,
+  106
+ ]
+}

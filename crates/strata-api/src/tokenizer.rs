@@ -32,8 +32,8 @@ pub struct Tokenizer {
     byte_chars: [char; 256],
     byte_ids: [u32; 256],
     merges: HashMap<(u32, u32), (usize, u32)>,
-    special: Regex,
-    protect: Regex,
+    special: Literals,
+    protect: Literals,
     split: Regex,
 }
 
@@ -68,6 +68,47 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+/// A set of literal strings, found in a text as the `regex` crate finds `a|b|c` with the longest first: the leftmost match, and at one start the
+/// longest literal; matches do not overlap. The regex crate here has no fast paths (they use AVX2, which a Westmere has not): it read the
+/// text at about 25 MB/s, so a 300 KB prompt cost 12 ms every turn. This one looks at each byte that can start a literal.
+pub struct Literals {
+    /// every literal, longest first
+    tokens: Vec<Vec<u8>>,
+    /// whether a byte starts a literal
+    starts: [bool; 256],
+}
+
+impl Literals {
+    pub fn new(mut tokens: Vec<&str>) -> Self {
+        tokens.sort_unstable_by_key(|text| Reverse(text.len()));
+        let mut starts = [false; 256];
+        for token in &tokens {
+            starts[token.as_bytes()[0] as usize] = true;
+        }
+        Literals { tokens: tokens.into_iter().map(|t| t.as_bytes().to_vec()).collect(), starts }
+    }
+
+    pub fn find_iter<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        std::iter::from_fn(move || {
+            while at < bytes.len() {
+                if self.starts[bytes[at] as usize] {
+                    let rest = &bytes[at..];
+                    if let Some(token) = self.tokens.iter().find(|t| rest.starts_with(t)) {
+                        let found = at..at + token.len();
+                        at = found.end;
+                        return Some(found);
+                    }
+                }
+                at += 1;
+            }
+            None
+        })
+    }
+}
+
+#[cfg(test)]
 fn literals(mut tokens: Vec<&str>) -> Regex {
     tokens.sort_unstable_by_key(|text| Reverse(text.len()));
     Regex::new(
@@ -164,8 +205,8 @@ impl Tokenizer {
             };
         }
         let max_special_len = special.iter().map(|t| t.len()).max().unwrap_or(1);
-        let special = literals(special);
-        let protect = literals(protect);
+        let special = Literals::new(special);
+        let protect = Literals::new(protect);
         let mut merges = HashMap::with_capacity(metadata.n_merges);
         for (rank, line) in fs::read_to_string(dir.join("merges.txt"))?
             .lines()
@@ -213,7 +254,7 @@ impl Tokenizer {
     }
 
     pub fn protected<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Range<usize>> + 'a {
-        self.protect.find_iter(text).map(|m| m.range())
+        self.protect.find_iter(text)
     }
 
     pub fn encode(&self, text: &str, plain: &[Range<usize>]) -> Vec<u32> {
@@ -227,18 +268,18 @@ impl Tokenizer {
         let mut position = 0;
         let mut spans = plain.iter().peekable();
         for special in self.special.find_iter(text) {
-            while spans.peek().is_some_and(|span| span.end <= special.start()) {
+            while spans.peek().is_some_and(|span| span.end <= special.start) {
                 spans.next();
             }
             if spans
                 .peek()
-                .is_some_and(|span| span.contains(&special.start()))
+                .is_some_and(|span| span.contains(&special.start))
             {
                 continue;
             }
-            self.encode_plain(&text[position..special.start()], &mut ids);
-            ids.push(self.vocab[special.as_str()]);
-            position = special.end();
+            self.encode_plain(&text[position..special.start], &mut ids);
+            ids.push(self.vocab[&text[special.clone()]]);
+            position = special.end;
             marks.push((position, ids.len()));
         }
         self.encode_plain(&text[position..], &mut ids);
@@ -384,6 +425,40 @@ impl Tokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hand-written literal scanner finds what the regex alternation finds, over texts full of special-token fragments and non-ASCII
+    /// (needs the pack's tokenizer; skipped when it is not there).
+    #[test]
+    fn literal_scanner_equals_the_regex() {
+        let dir = std::env::var("STRATA_API_TOKENIZER").unwrap_or_else(|_| "/nvme/stratarustus-prod/pack/tokenizer".into());
+        let Ok(tok) = Tokenizer::load(Path::new(&dir)) else { return };
+        let mut specials: Vec<&str> = tok.vocab.keys().filter(|t| t.starts_with('<') && t.ends_with('>')).map(|t| t.as_str()).collect();
+        specials.extend(["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"]);
+        specials.sort_unstable();
+        specials.dedup();
+        assert!(specials.len() > 10, "{}", specials.len());
+        let regex = literals(specials.clone());
+        let scanner = Literals::new(specials.clone());
+        let mut seed = 99u64;
+        let mut next = move |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as usize) % n.max(1)
+        };
+        let pieces = ["a", "bc", " ", "\n", "<", ">", "|", "/", "<|", "|>", "</", "<think", "think>", "é", "你", "🧪", "x<y", "<<think>>", "<|im_start|", "<|im_end|><|im_start|>"];
+        for round in 0..400 {
+            let mut text = String::new();
+            for _ in 0..next(60) + 1 {
+                if next(4) == 0 {
+                    text.push_str(specials[next(specials.len())]);
+                } else {
+                    text.push_str(pieces[next(pieces.len())]);
+                }
+            }
+            let want: Vec<_> = regex.find_iter(&text).map(|m| m.range()).collect();
+            let got: Vec<_> = scanner.find_iter(&text).collect();
+            assert_eq!(got, want, "round {round}: {text:?}");
+        }
+    }
 
     /// The incremental encoder gives exactly the ids of a full encode, over growing, edited and unrelated prompts with plain spans
     /// (needs the pack's tokenizer; skipped when STRATA_API_TOKENIZER or the production pack is not there).

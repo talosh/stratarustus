@@ -1,0 +1,2 @@
+28000 messages, body 66 MB, record cut at 27958: cold 3.81 s [200] 'compacted; replaced=27958; prompt=49255; job=planned' prompt_tokens=49255
+warm 2.65 s   next-turn 2.67 s

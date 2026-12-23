@@ -271,11 +271,14 @@ async fn leave_out_unreadable_tool_pictures(api: Option<&Api>, messages: &mut [V
 }
 
 pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[Value], api: Option<&Api>) -> Result<Prepared, ApiError> {
+    let mut clock = std::time::Instant::now();
     let mut view = view.to_vec();
+    lap("  prepare: copy of the view", &mut clock);
     if view.iter().any(|m| m["role"] == "tool" && m["content"].as_array().is_some_and(|p| p.iter().any(|x| x["type"] == "image"))) {
         leave_out_unreadable_tool_pictures(api, &mut view).await;
     }
     request.messages = serde_json::from_value(Value::Array(view)).map_err(|_| bad("unsupported message (role, content or tool call)"))?;
+    lap("  prepare: typed messages", &mut clock);
     if request
         .tool_choice
         .as_ref()
@@ -310,6 +313,7 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
     let preserve = true;
     let messages = std::mem::take(&mut request.messages);
     let (mut ids, images) = tokio::task::spawn_blocking(move || {
+        let mut clock = std::time::Instant::now();
         let mut prompt = prompt::render(
             &encode_with,
             &messages,
@@ -317,10 +321,13 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
             effort,
             preserve,
         )?;
+        lap("  prepare: render to text", &mut clock);
         if let Some(opening) = opening {
             prompt.text.push_str(&opening);
         }
-        Ok::<(Vec<u32>, Vec<String>), &'static str>((encode_with.encode_prompt(&prompt.text, &prompt.plain, true), prompt.images))
+        let ids = encode_with.encode_prompt(&prompt.text, &prompt.plain, true);
+        lap("  prepare: encode", &mut clock);
+        Ok::<(Vec<u32>, Vec<String>), &'static str>((ids, prompt.images))
     })
     .await
     .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "prompt encoding failed"))?
