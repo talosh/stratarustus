@@ -504,7 +504,11 @@ fn submit_pass(
                 slot
             }
         };
-        let job = Job { command, logprobs, events: events.clone(), progress, slot, stop_request };
+        let abandoned: Option<Arc<dyn Fn(&Event) + Send + Sync>> = metrics_id.clone().map(|id| {
+                    let metrics = api.metrics.clone();
+                    Arc::new(move |done: &Event| metrics.amend(&id, done)) as Arc<dyn Fn(&Event) + Send + Sync>
+                });
+                let job = Job { command, logprobs, events: events.clone(), progress, slot, stop_request, abandoned };
         tokio::select! {
             sent = api.jobs.send(job) => {
                 if sent.is_err() {

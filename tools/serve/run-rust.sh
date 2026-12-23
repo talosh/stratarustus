@@ -44,7 +44,7 @@ EMBED=${STRATA_EMBED_MODEL:-/home/agent/ext/embed-models/bge-small-en-v1.5-q8_0.
 VISION_EXE=${STRATA_VISION_EXE:-/nvme/strata-vision/build/bin/strata-vision}
 VISION_DEV=${STRATA_VISION_DEV:-1}
 # the vision section of a run config (strata-api reads only this section): the reader starts with the server and stays up
-VCFG=$P/config/rust-$MODEL-$1.json
+VCFG=${STRATA_VISION_CFG:-$P/config/rust-$MODEL-$1.json}
 cat > "$VCFG" <<J
 {"vision": {"exe": "$VISION_EXE", "mmproj": "$M/vision/mmproj-BF16.gguf", "model": "$TRUNK",
             "gpu": true, "cuda_device": $VISION_DEV, "max_tokens": 1024}}

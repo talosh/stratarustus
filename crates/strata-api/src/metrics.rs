@@ -206,6 +206,35 @@ impl Metrics {
         inner.e2e.observe(Some(duration), 1);
     }
 
+    /// The engine's DONE line of a request whose client had left (its record was written when the reader went away, without the engine's figures).
+    pub fn amend(&self, id: &str, done: &crate::engine::Event) {
+        let crate::engine::Event::Done { completion_tokens, prompt_tokens, reused_tokens, prompt_ms, decode_ms, drafted, accepted, .. } = done else { return };
+        let mut inner = self.lock();
+        let Some(record) = inner.history.iter_mut().rev().find(|r| r["id"] == id) else { return };
+        if !record["reused"].is_null() {
+            return;
+        }
+        let before = (record["prompt_tokens"].as_u64().unwrap_or(0), record["output_tokens"].as_u64().unwrap_or(0));
+        record["prompt_tokens"] = json!(prompt_tokens);
+        record["reused"] = json!(reused_tokens);
+        record["output_tokens"] = json!(completion_tokens);
+        record["prompt_read"] = json!(prompt_tokens.saturating_sub(*reused_tokens));
+        record["engine_generated"] = json!(completion_tokens);
+        record["prompt_ms"] = json!(prompt_ms);
+        record["decode_ms"] = json!(decode_ms);
+        record["drafts_offered"] = json!(drafted);
+        record["drafts_accepted"] = json!(accepted);
+        record["decode_tok_s"] = if *completion_tokens >= 2 && *decode_ms > 0.0 { json!(round(*completion_tokens as f64 / (*decode_ms / 1000.0), 1)) } else { Value::Null };
+        let t = &mut inner.totals;
+        t.prompt_tokens = t.prompt_tokens - before.0.min(t.prompt_tokens) + *prompt_tokens as u64;
+        t.output_tokens = t.output_tokens - before.1.min(t.output_tokens) + *completion_tokens as u64;
+        t.reused += *reused_tokens as u64;
+        t.prompt_ms += prompt_ms;
+        t.decode_ms += decode_ms;
+        t.drafts_offered += *drafted as u64;
+        t.drafts_accepted += *accepted as u64;
+    }
+
     /// `GET /metrics`: `all` = every request kept, not the last 12.
     pub fn json(&self, model: &str, context: usize, images: bool, engine_gen: u64, all: bool) -> Value {
         let inner = self.lock();
@@ -376,7 +405,7 @@ pub struct Ended {
     pub cancelled: bool,
 }
 
-/// The running request. Dropped without `finish`, it is recorded as cancelled (a client that left, an engine that died).
+/// The running request. Dropped without `finish`, it is recorded as "disconnect": the client left (Python: `GeneratorExit`).
 pub struct Running {
     metrics: Arc<Metrics>,
     id: String,
@@ -406,7 +435,7 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.finish(Ended { finish: "cancel", cancelled: true, ..Ended::default() });
+        self.finish(Ended { finish: "disconnect", cancelled: true, ..Ended::default() });
     }
 }
 

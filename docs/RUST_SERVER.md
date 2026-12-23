@@ -67,7 +67,47 @@ port. Nobody here calls `/v1/messages` or `/v1/responses`. The web UI and MCP ar
 | G6 A/B | interleaved Python / Rust runs of the chatus tool loop at 20K-140K context: time to first token, tokens per second, CPU use of the server; a month-end style soak of 2 h |
 | G7 engine in process (optional) | only if G6 shows the pipe and the formatting still cost measurable time |
 
-## Where it stands (2026-12-22)
+## Where it stands (2026-12-23)
+
+Every gate below was run on this host against the Python server production runs (`/nvme/stratarustus-prod`, the code as deployed), with the data under
+`bench/runs/rust-server/`. Order: the same requests to both, compared as a client sees them; then the real engine; then the real client.
+
+| Gate | What | Result | Data |
+|---|---|---|---|
+| G1 prompt and GEN line | 119 request shapes (tool loops to 91,827 tokens, Unicode, special tokens, bad fields), the Python server's GEN line against the Rust one | **119 / 119 equal**, including the sampling defaults and the fit-to-context rules | `g1/corpus-7.json` |
+| G2 answer side | scripted engine replies through both servers, JSON and stream: 44 cases, 3,644 parser-corpus replies, 48 multi-pass cases (thinking budget, forced calls, wrap-up) | **all equal** | `g2/`, `g2b/` |
+| G2c what chatus reads | `return_progress`, `timings`, usage placement, `strata_checkpoint:false`, `/props` (template byte for byte), `/v1/models`, `/health`, 404s, the `max_tokens` shapes (strings, floats, bools, both fields), context fit (room 5000 / 1500 / 900 / 3 / -50), `/metrics` (keys, counts, last request) and the Prometheus names | **50 / 50 equal** | `g2c/chatus-4.json` |
+| G3 pictures | png / jpeg / webp / EXIF-turned / two pictures / tool-result pictures / bad pictures, on the real engine | **17 / 18 equal**; the 18th differs by a Python object address in a note | `g3/pictures-1/` |
+| G4 seamless | the job machine against the T069 Python module on a job mock (66 / 66 equal); two 25-minute soaks on the real engine, and the same soak on the Python server | Rust 161 / 161 turns, recall 8 / 8, side conversation 11 / 11, 8 compactions; Python 142 / 142, 6 / 6, 12 / 12, 6 compactions. **Both servers fail the same compactions** ("the memory lacks its sections", 2 of 8 and 3 of 6: the model's memory is cut short at about 13-14K characters with this filler) | `g4/real-2`, `g4/real-py-1` |
+| G5 resilience | the engine killed mid-stream and idle, the picture reader killed, a client leaving a stream, SIGTERM; Rust and Python | both: the stream ends with an error event and `[DONE]` within 1 s, the next request is answered, a killed reader is started again, a client that leaves costs the next request 0.08 s. **Rust restarts the engine at once** (health is 503 for 30 s, then 200) where Python does it at the next request (40 s for that request). SIGTERM: exit 0 in 1.4 s, engine and reader gone, GPUs free | `g5/res-2`, `g5/res-py-1` |
+| G6 speed | (a) warm follow-up turns on the real engine, interleaved; (b) the 66 MB / 28,000-message chat on the mock engine, interleaved | (a) server share of the first-token wait: 8K 4.0 vs 5.8 ms, 32K 11.5 vs 15.9, 64K 21 vs 30, 100K 31.8 vs 69.8 ms (Rust vs Python); decode and cold turns equal. (b) next turn **0.46 s vs 2.62 s** whole history, **0.04 s** as a tail with `strata_base` (Python with the T069 fix: 0.08 s); first sight of the history 1.2 vs 3.8 s | `g6/ab-2`, `g6/scale-3` |
+| G7 the real client | chatus's own live tests on the production launch script (`run-rust.sh 144k`, :8080, vision, seamless, embeddings), ABBA with the Python server | `live_strata_stage_preempt_and_activate` passes on both with the same figures (first segment reused 14,629 of 16,085, disconnect to idle 29 ms, finish=disconnect); `bench_context` 10 / 10 facts, 70-80K-token conversation, identical prompt and reused counts; warm turns first token **1.03-1.07 s Rust vs 1.11-1.14 s Python**, final recall 0.27 vs 0.33-0.75 s, cold turn 18.6-18.8 vs 18.8-19.2 s | `g7/rehearsal-3` |
+
+What changed on 2026-12-23 in the code, found by those gates: the incremental prompt encoder (Python's `PromptEncoder`); Python's context-fit rules (8-token
+slack, the 1,024-token answer floor, the 400 text a client compacts on) and its `token_limit` validation; a normalisation that reads the request where it
+is (no copy of the 66 MB parsed body, one copy per string, several threads from 256 messages, the parsed body freed off the request path: 0.65 s to 0.46 s
+per turn); `/metrics` (JSON for the Monitor and chatus's live tests, Prometheus with vLLM's and llama.cpp's names); `STRATA_API_TIMING=1` (one stderr line
+per stage); `STRATA_API_ENGINE_LOG` (the engine's stderr to a file, as the Python server's `log`).
+
+### Cutover (an owner decision: it changes the service)
+
+Nothing is installed. To run the Rust server in production, and to go back:
+
+1. `cargo build --release` in `crates/strata-api` (`RUSTFLAGS="-C target-cpu=westmere"`); copy `target/release/strata-api` to `$P/bin/strata-api`
+   and `tools/serve/run-rust.sh` to `$P/bin/run-rust.sh` (`$P` = `/nvme/stratarustus-prod`).
+2. `tools/serve/cutover.sh install` adds one line to `$P/bin/run.sh` (a copy is kept as `run.sh.python`): when the file `$P/use-rust` exists, `run.sh`
+   executes `run-rust.sh` with the same argument, so the unit, `llama-ctl` and the profile names stay as they are.
+3. `touch $P/use-rust; llama-ctl use 144k q6` starts the Rust server. Check `llama-ctl status` (it reads `"api_key":false` from `/health`, which the
+   Rust server writes), `curl :8080/props`, one chat turn and one picture.
+4. Back: `rm $P/use-rust; llama-ctl use 144k q6`. The seamless directory (`home/seamless`: `records.json`, `journal.jsonl`) is shared and in the same
+   formats, so a conversation's compactions carry over in both directions.
+
+Not in the Rust server (the Python server has them; nothing on this host calls them, see the inventory): the tool-markup retry (did not fire once in
+the production log of Dec 15-23), `/v1/messages`, `/v1/responses`, `/completion`, `/slots`, `/v1/status`, `/v1/feed`, `/v1/vram`, `/v1/telemetry`,
+`response_format`, MCP, the web UI routes, hardware telemetry in `/metrics`, the read-ahead after a reply (`STRATA_SEAMLESS_PREWARM`, off in production).
+Requests that use a field Rust does not act on are refused with a 400 that names it.
+
+### Earlier notes (2026-12-22)
 
 - **G0 done** (above). **G1 done for text**: `bench/serve/rust_corpus_check.py` posts 67 request shapes (effort words, template kwargs,
   history reasoning, tool loops with string / object / nested / unicode arguments, tool results as parts, `tool_choice` in OpenAI and
@@ -149,7 +189,7 @@ port. Nobody here calls `/v1/messages` or `/v1/responses`. The web UI and MCP ar
 | Area | State |
 |---|---|
 | `/v1/chat/completions`, text, thinking, stop strings, `stream_options`, usage, logprobs | done, equal on the corpus |
-| what chatus reads: `return_progress` (`prompt_progress` chunks), `timings`, usage placement, `strata_checkpoint:false`, `/props`, `/v1/models`, `/health` | done, **18 / 18 equal** (`rust_chatus_check.py`, G2c) |
+| what chatus reads: `return_progress` (`prompt_progress` chunks), `timings`, usage placement, `strata_checkpoint:false`, `/props`, `/v1/models`, `/health` | done, **50 / 50 equal** (`rust_chatus_check.py`, G2c), and chatus's own live tests pass (G7) |
 | tools: typed parameters, recovery forms, aliases, calls in the reasoning, streamed arguments, history tools | done, equal on the corpus |
 | reasoning budget (+ aliases), answer room, wrap-up, forced `tool_choice` after the thinking, repeated-token stop | done, **48 / 48 equal** (`rust_passes_check.py`, G2b) |
 | request queue (one turn at a time, keep-alive comments, a gone client never takes the turn) | done |
@@ -160,8 +200,11 @@ port. Nobody here calls `/v1/messages` or `/v1/responses`. The web UI and MCP ar
 | keyless start (`STRATA_API_KEY` unset), as the Python server | done |
 | the tool-markup retry (`ToolMarkupHold`: the reply's end written again once when it ends in markup that is no call) | **not done**; it did not fire once in the production log of Dec 15-23 |
 | loop recovery, the reasoning-close retry, non-finite-logits retry | not done (off in production / never seen in the log) |
-| `/v1/responses`, `/v1/messages` (+ `count_tokens`), `/completion` | not done |
-| `/metrics`, `/metrics/prometheus`, `/slots`, `/v1/status`, `/v1/feed`, `/v1/vram`, `/v1/telemetry` | not done (`/health`, `/props`, `/v1/models` done) |
+| `/v1/responses`, `/v1/messages` (+ `count_tokens`), `/completion` | not done; no client on this host calls them (chatus, ikuri and dzambala use `/v1/chat/completions`) |
+| `/metrics` (JSON, `?requests=all`, Prometheus by `Accept: text/plain` or `?format=prometheus`), `/metrics/prometheus` | done: keys, counts and the Prometheus names equal to Python's; the hardware telemetry, the conversation-cache view and batch slots are not there |
+| `/slots`, `/v1/status`, `/v1/feed`, `/v1/vram`, `/v1/telemetry` | not done (`/health`, `/props`, `/v1/models`, `/metrics` done) |
+| context fit (`fit_max_tokens`: 8-token slack, 1,024-token answer floor, the 400 text) and `token_limit` validation | done, equal on 13 `max_tokens` shapes and 5 context rooms |
+| resilience: engine killed (stream and idle), reader killed, client leaves, SIGTERM | done, G5 |
 | embeddings proxy (the engine serves its own listener), MCP, structured output (`response_format`), `logit_bias` validation, `/v1/images/generations`, the web UI routes | not done |
 | the engine protocol's newer lines (`JOB` etc. and `RESUME` / `PP` / `DONE` timing done) | done |
 

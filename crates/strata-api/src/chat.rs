@@ -1087,7 +1087,16 @@ type Terminal = (&'static str, Value, Option<Value>);
 type AnnotatedDelta = (Delta, Option<Vec<Value>>);
 
 impl Reader {
+    /// The next deltas and, when the reply is over, its end. A reply that fails (the engine died or refused) is recorded as an error for `/metrics`.
     async fn next(&mut self) -> Result<(Vec<AnnotatedDelta>, Option<Terminal>), ApiError> {
+        let result = self.next_inner().await;
+        if result.is_err() {
+            self.passes.live.finish(crate::metrics::Ended { finish: "error", ..Default::default() });
+        }
+        result
+    }
+
+    async fn next_inner(&mut self) -> Result<(Vec<AnnotatedDelta>, Option<Terminal>), ApiError> {
         if !self.carry.is_empty() {
             return Ok((std::mem::take(&mut self.carry), None));
         }
@@ -1251,7 +1260,8 @@ impl Reader {
                     _ => "stop",
                 };
                 self.passes.live.finish(crate::metrics::Ended {
-                    finish,
+                    // the record keeps the engine's word (Python's `finish`); "tool_calls" is only what the reply tells the client
+                    finish: if finish == "tool_calls" { "stop" } else { finish },
                     prompt_tokens: Some(prompt_tokens),
                     reused: Some(reused_tokens),
                     completion_tokens: Some(completion_tokens),

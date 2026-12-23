@@ -1,0 +1,10 @@
+
+running 1 test
+model=qwen4-35b-a3b-ud-q6_k_xl source=2416 summary=262 estimated tokens; retained both reference facts; first segment reused 14629 of 16085 prompt tokens
+disconnect to server-reported idle: 29 ms; server finish=disconnect; second segment reused 14629 of 16085 prompt tokens
+test app_context::tests::live_strata_stage_preempt_and_activate ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 653 filtered out; finished in 7.44s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running unittests src/main.rs (/tmp/claude-1001/s/592477851625/scratchpad/g7/chatus-target/debug/deps/chatus-08b53571adfb1a95)

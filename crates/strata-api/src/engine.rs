@@ -35,6 +35,14 @@ pub struct Side {
     pub lines: mpsc::UnboundedSender<String>,
 }
 
+impl Job {
+    fn told_abandoned(&self, done: &Event) {
+        if let Some(hook) = &self.abandoned {
+            hook(done);
+        }
+    }
+}
+
 pub struct Job {
     pub command: String,
     pub logprobs: bool,
@@ -44,6 +52,8 @@ pub struct Job {
     /// shared: a reply of several passes (a wrap-up, a forced call) holds it from the first pass to the last, so no other request takes the turn between them
     pub slot: Arc<OwnedSemaphorePermit>,
     pub stop_request: oneshot::Receiver<()>,
+    /// told the engine's DONE line of a job whose reader went away (the client left): the reply is stopped and the line is read here, nobody else sees it
+    pub abandoned: Option<Arc<dyn Fn(&Event) + Send + Sync>>,
 }
 
 #[derive(Serialize)]
@@ -261,7 +271,8 @@ impl Engine {
                     continue;
                 }
                 _ = job.events.closed() => {
-                    timeout(STOP_TIMEOUT, self.stop(side)).await??;
+                    let done = timeout(STOP_TIMEOUT, self.stop(side)).await??;
+                    job.told_abandoned(&done);
                     return Ok(None);
                 }
             };
@@ -279,7 +290,8 @@ impl Engine {
                     let ms = f.get(3).and_then(|n| n.parse::<f64>().ok()).unwrap_or(0.0) as usize;
                     let event = Event::Progress { read, total, cache: resumed, ms };
                     if timeout(PROGRESS_TIMEOUT, job.events.send(event)).await?.is_err() {
-                        timeout(STOP_TIMEOUT, self.stop(side)).await??;
+                        let done = timeout(STOP_TIMEOUT, self.stop(side)).await??;
+                        job.told_abandoned(&done);
                         return Ok(None);
                     }
                 }
@@ -300,7 +312,8 @@ impl Engine {
                 .await?
                 .is_err()
             {
-                timeout(STOP_TIMEOUT, self.stop(side)).await??;
+                let done = timeout(STOP_TIMEOUT, self.stop(side)).await??;
+                job.told_abandoned(&done);
                 return Ok(None);
             }
         }
