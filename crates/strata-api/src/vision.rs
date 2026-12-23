@@ -161,13 +161,18 @@ impl Vision {
         self.ensure_started(&mut g).await
     }
 
-    pub async fn shutdown(&self) {
+    /// Stop the reader: the next picture (or `warm`) starts it again.
+    pub async fn unload(&self) {
         let mut g = self.inner.lock().await;
         if let Some(mut r) = g.reader.take() {
             let _ = r.stdin.write_all(b"QUIT\n").await;
             let _ = tokio::time::timeout(Duration::from_secs(10), r.child.wait()).await;
             let _ = r.child.kill().await;
         }
+    }
+
+    pub async fn shutdown(&self) {
+        self.unload().await;
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 

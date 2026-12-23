@@ -14,7 +14,8 @@ import json, sys
 out, port, p = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 json.dump({"exe": f"{out}/engine", "arch": "qwen4exp_q4_lite", "tokenizer": f"{p}/pack/tokenizer",
            "model_name": "qwen4-35b-a3b-mock", "args": ["--model", f"{out}/model.strata", "--ple-gguf", f"{out}/ple.gguf", "--max-ctx", "147456"],
-           "host": "127.0.0.1", "port": port, "open_browser": False}, open(f"{out}/run.json", "w"))
+           "host": "127.0.0.1", "port": port, "open_browser": False,
+           **json.loads(__import__("os").environ.get("MOCK_CONFIG") or "{}")}, open(f"{out}/run.json", "w"))
 import os, shutil
 if os.environ.get("MOCK_SCRIPT"):                                  # a JSON list of token-id lists, one per request in turn
     shutil.copy(os.environ["MOCK_SCRIPT"], f"{out}/script.json")
@@ -34,7 +35,7 @@ out, port = sys.argv[1], sys.argv[2]
 sys.path.insert(0, ".")
 from strata_control import qwen4_family
 qwen4_family.card_vram_mib = lambda *a, **k: None if False else 24000          # no card read here
-sys.argv = ["serve/server.py", "--engine", "strata", "--config", f"{out}/run.json", "--host", "127.0.0.1", "--port", port, "--no-api-key"]
+sys.argv = ["serve/server.py", "--engine", "strata", "--config", f"{out}/run.json", "--host", "127.0.0.1", "--port", port, *([] if __import__("os").environ.get("STRATA_API_KEY") else ["--no-api-key"])]
 runpy.run_path("serve/server.py", run_name="__main__")
 PY
   echo $! > "$OUT/server.pid"

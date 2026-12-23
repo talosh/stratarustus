@@ -81,10 +81,11 @@ struct Converted {
 fn convert(body: &[u8]) -> Result<Converted, ApiError> {
     let raw: Value = crate::jsonsplit::parse(body).map_err(|_| bad("invalid request body"))?;
     let Value::Object(mut req) = raw else { return Err(bad("send a JSON object")) };
+    super::shared_limit(&mut req);
     // the config's thinking level, where the request says nothing (`with_shared`)
     if !set(req.get("thinking")) && !set(req.get("output_config")) {
         match default_effort() {
-            Some("none") => drop(req.insert("thinking".into(), json!({"type": "disabled"}))),
+            Some(level) if level == "none" => drop(req.insert("thinking".into(), json!({"type": "disabled"}))),
             Some(level) => drop(req.insert("output_config".into(), json!({"effort": level}))),
             None => {}
         }
@@ -192,6 +193,7 @@ fn convert(body: &[u8]) -> Result<Converted, ApiError> {
     for m in messages.iter_mut().skip(1).filter(|m| m["role"] == "system") {
         m["role"] = "user".into();
     }
+    crate::normalize::environment_to_user(&mut messages);
 
     // "thinking" and "output_config": the level, and Anthropic's budget_tokens as a real budget
     let thinking = req.remove("thinking").unwrap_or_default();
@@ -219,6 +221,8 @@ fn convert(body: &[u8]) -> Result<Converted, ApiError> {
             None => Value::Null,
         }
     };
+    // config "anthropic_thinking": "on_request": no thinking that the request did not ask for
+    let level = if level.is_null() && !asked && std::env::var("STRATA_API_ANTHROPIC_THINKING").as_deref() == Ok("on_request") { json!("off") } else { level };
     req.insert("reasoning_effort".into(), level);
     req.insert("tools".into(), declared.iter().filter(|t| !is_deferred(t)).map(template_tool).collect());
     let mut request = typed(req)?;
@@ -279,9 +283,7 @@ pub async fn handle(api: Api, body: hyper::body::Bytes) -> Result<HttpResponse, 
     let Converted { mut request, messages, callable, deferred, asked } =
         tokio::task::spawn_blocking(move || convert(&body)).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "request parsing failed"))??;
     let model = model_name(&api, &request)?;
-    if !api.loaded() {
-        return Err(unavailable());
-    }
+    api.ready().await?;
     let tokenizer = api.tokenizer.clone().ok_or_else(unavailable)?;
     let mut prep = prepare(&tokenizer, &mut request, &messages, Some(&api)).await?;
     // #6460: thinking nobody asked for must not use up the little room left (Claude Code's own compaction summary runs there)
@@ -412,7 +414,7 @@ async fn stream(mut reader: Reader, mut events: Events, out: mpsc::Sender<Option
                     events.end(done, reader.stop_string(), &mut ready);
                 }
             }
-            Err(error) => ready.push(("error", json!({"type": "error", "error": {"type": "api_error", "message": error.1}}))),
+            Err(error) => ready.push(("error", json!({"type": "error", "error": error.in_stream("api_error")}))),
         }
     }
 }

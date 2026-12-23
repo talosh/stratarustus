@@ -532,7 +532,39 @@ fn normalize_on(messages: Option<Value>, tools: Option<&Value>, workers: Option<
             m["role"] = Value::String("user".into());
         }
     }
+    environment_to_user(&mut messages);
     Ok(messages)
+}
+
+/// Config `env_to_user`: see `move_environment`.
+pub fn environment_to_user(messages: &mut [Value]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("STRATA_API_ENV_TO_USER").as_deref() == Ok("1")) {
+        move_environment(messages);
+    }
+}
+
+/// `_env_to_user`: the `<env>` block some clients write near the start of the system message (the folder, the date) goes to the front of the first user
+/// message, so that the long rest of the system turn is the same in every session and need not be read again.
+fn move_environment(messages: &mut [Value]) {
+    if messages.first().is_none_or(|m| m["role"] != "system") {
+        return;
+    }
+    let Some(text) = messages[0]["content"].as_str() else { return };
+    // `(?:[^\n]*environment you are running in:\n)?<env>\n.*?\n</env>\n?`
+    let Some((open, close)) = text.match_indices("<env>\n").find_map(|(i, _)| text[i + 6..].find("\n</env>").map(|j| (i, i + 6 + j + 7))) else { return };
+    let lead = "environment you are running in:\n";
+    let start = if text[..open].ends_with(lead) { text[..open - lead.len()].rfind('\n').map_or(0, |i| i + 1) } else { open };
+    let end = close + usize::from(text[close..].starts_with('\n'));
+    let block = text[start..end].trim_end_matches('\n').to_string() + "\n\n";
+    let rest = format!("{}{}", &text[..start], &text[end..]);
+    let Some(user) = messages.iter().skip(1).position(|m| m["role"] == "user").map(|i| i + 1) else { return };
+    match &mut messages[user]["content"] {
+        Value::String(s) => s.insert_str(0, &block),
+        Value::Array(parts) => parts.insert(0, serde_json::json!({"type": "text", "text": block})),
+        _ => return,
+    }
+    messages[0]["content"] = Value::String(rest);
 }
 
 pub(crate) fn order_tool_results(messages: &mut Vec<Value>, ids: &mut Vec<(Value, Vec<Value>)>) {
@@ -1173,12 +1205,28 @@ mod tests {
           {"role":"tool","tool_call_id":"a","content":"ok"},
           {"role":"tool","tool_call_id":"b","content":[{"type":"text","text":"fine"}]},
           {"role":"tool","tool_call_id":"c","content":"AI_NoSuchToolError: Model tried to call unavailable tool 'gone'"}]"#).unwrap();
-        assert_eq!(history_call_names(&m), vec!["edit".to_string(), "read".to_string()]);
+        let names = |declared: &[&str]| undeclared_calls(m.iter().filter_map(Value::as_object), &[], &declared.iter().map(|n| n.to_string()).collect());
+        assert_eq!(names(&[]), vec!["edit".to_string(), "read".to_string()]);
+        assert_eq!(names(&["read"]), vec!["edit".to_string()]);
         let tools = vec![serde_json::json!({"name":"read","parameters":{}})];
-        let out = with_history_tools(tools.clone(), &history_call_names(&m));
+        let out = with_history_tools(tools, &names(&["read"]));
         assert_eq!(out.len(), 2);
         assert_eq!(out[1]["name"], "edit");
         assert_eq!(with_history_tools(Vec::new(), &["x".to_string()]).len(), 0);
+    }
+
+    #[test]
+    fn the_environment_block_moves_to_the_first_user_message() {
+        let m = |system: &str, user: Value| vec![json!({"role": "system", "content": system}), json!({"role": "assistant", "content": "x"}), json!({"role": "user", "content": user})];
+        let moved = |system: &str, user: Value| {
+            let mut all = m(system, user);
+            move_environment(&mut all);
+            (all[0]["content"].clone(), all[2]["content"].clone())
+        };
+        let said = "Hi.\nHere is the environment you are running in:\n<env>\n  dir: /a\n</env>\nRest";
+        assert_eq!(moved(said, json!("go")), (json!("Hi.\nRest"), json!("Here is the environment you are running in:\n<env>\n  dir: /a\n</env>\n\ngo")));
+        assert_eq!(moved("<env>\na\n</env>", json!([])), (json!(""), json!([{"type": "text", "text": "<env>\na\n</env>\n\n"}])));
+        assert_eq!(moved("no block", json!("go")), (json!("no block"), json!("go")));
     }
 
     #[test]

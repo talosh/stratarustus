@@ -5,7 +5,7 @@ use super::*;
 use crate::normalize::{cut_arguments, declared_parameters, dumps, parts_of, truthy as set, undeclared_calls};
 
 type Object = Map<String, Value>;
-type Fail = Box<Failure>;
+pub type Fail = Box<Failure>;
 
 const ENCRYPTED_PREFIX: &str = "strata.r1:"; // our own reasoning replay strings
 const TOOL_SEARCH: &str = "tool_search"; // the template name of a client-side tool_search (it has none)
@@ -41,6 +41,7 @@ impl From<ApiError> for Fail {
             400 => (message.split_once(':').map(|(field, _)| field).filter(|f| !f.contains(' ')).map(String::from), None),
             404 if other_model => (None, Some("model_not_found")),
             409 => (None, Some("model_busy")),
+            429 => (None, if message == crate::QUEUE_FULL { Some("admission_full") } else { Some("queue_wait_timeout") }),
             500.. => (None, Some("server_error")),
             _ => (None, None),
         };
@@ -50,7 +51,7 @@ impl From<ApiError> for Fail {
 
 impl Failure {
     pub fn response(self) -> HttpResponse {
-        let kind = if self.status.is_server_error() || self.status == StatusCode::CONFLICT { "server_error" } else { "invalid_request_error" };
+        let kind = if self.status.is_server_error() || [StatusCode::CONFLICT, StatusCode::TOO_MANY_REQUESTS].contains(&self.status) { "server_error" } else { "invalid_request_error" };
         json_response(self.status, json!({"error": {"message": self.message, "type": kind, "param": self.param, "code": self.code}}))
     }
 }
@@ -626,6 +627,11 @@ fn convert(body: &[u8]) -> Result<Converted, Fail> {
 
     // the request is also the settings of the chat path (temperature, top_p, seed, stop, ...), without what has another meaning or shape here
     let effort = req.remove("reasoning").map(|mut r| r["effort"].take()).filter(|e| !e.is_null()).or_else(|| default_effort().map(Value::from));
+    if req.get("max_output_tokens").is_none_or(Value::is_null) {
+        if let Some(shared) = crate::settings::shared_get("max_tokens") {
+            req.insert("max_output_tokens".into(), shared);
+        }
+    }
     let limit = req.remove("max_output_tokens").and_then(|n| n.as_f64()).filter(|n| *n > 0.0).map(|n| n as i64);
     for key in ["chat_template_kwargs", "reasoning_effort", "max_tokens", "max_completion_tokens", "strata_seamless", "strata_base", "response_format", "logprobs", "top_logprobs", "functions", "messages", "text"] {
         req.remove(key);
@@ -941,9 +947,7 @@ pub async fn handle(api: Api, body: hyper::body::Bytes) -> Result<HttpResponse, 
     let Converted { mut request, messages, callable, check, mut assembler } =
         tokio::task::spawn_blocking(move || convert(&body)).await.map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "request parsing failed"))??;
     assembler.response["model"] = model_name(&api, &request)?.into();
-    if !api.loaded() {
-        return Err(unavailable().into());
-    }
+    api.ready().await?;
     let tokenizer = api.tokenizer.clone().ok_or_else(unavailable)?;
     let mut prep = prepare(&tokenizer, &mut request, &messages, Some(&api)).await?;
     prep.tools = Arc::new(callable);
@@ -1009,7 +1013,7 @@ async fn stream(mut reader: Reader, mut asm: Assembler, mut check: Option<struct
                     }
                 }
             }
-            Err(error) => ready.push(asm.failed(&error.1, "server_error")),
+            Err(error) => ready.push(asm.failed(&error.1, error.queue_code().unwrap_or("server_error"))),
         }
     }
 }
