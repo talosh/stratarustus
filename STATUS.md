@@ -5,7 +5,7 @@
 - **Next here: deploy the unified engine and the Rust server, `docs/prompts/p5000-unified.md`** (driver `bench/p5k/unified.sh`: build, compare tokens with the engine in production,
   install, check, roll back). `seamless` = `seamless-rtx` since 2026-12-23: one commit, the card decides the path (`HANDOVER.md`). New here against production: the Rust server with every
   route of the Python one (`docs/RUST_SERVER.md`), `strata_base` (SC144-14), the memory fix (SC144-13), the embedding review fixes, pictures and live text in the engine.
-  Checked on the RTX machine with `WM_CC=61` (T090); **not yet run on a P5000**: speed and 16 GB memory are open.
+  Checked on the RTX machine with `WM_CC=61`, also with the cards held to 16 GB (T090: same tokens as the old engine up to 112K, no OOM); **not yet run on a real P5000**.
 
 - **2026-12-21 late: engine b5dd04ee (EM7, branch `embed-cpu` = `seamless-mem` + EM7)**: embeddings on the CPU through the new
   SSE serving path (6 threads, nice 10): query ~15 ms, 8 x 430 tokens ~2.1 s (reference path 56 ms / 19 s), 1 - cos vs
