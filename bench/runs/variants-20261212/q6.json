@@ -1,0 +1,318 @@
+{
+ "checks": [
+  {
+   "check": "chat",
+   "ok": true,
+   "detail": "Canberra"
+  },
+  {
+   "check": "thinking",
+   "ok": true,
+   "detail": "**No.**\n\n1001 is composite: it factors as **7 \u00d7 11 \u00d7 13 = 1001**.\n\nA quick way to see it: 1001 = 10\u00b3 + 1, and using the sum-of-cubes identity a\u00b3 + 1 = (a + 1)(a\u00b2 \u2212 a + 1) with a = 10 gives 11 \u00d7 91 = 1001, and 91 = 7 \u00d7 13.\n\nSince 1001 has divisors other than 1 and itself (7, 11, 13, 77, 91, 143), it is not prime."
+  },
+  {
+   "check": "stream == non-stream",
+   "ok": true,
+   "detail": "905 chars"
+  },
+  {
+   "check": "tool call",
+   "ok": true,
+   "detail": {
+    "name": "get_weather",
+    "arguments": "{\"city\":\"Lisbon\"}"
+   }
+  },
+  {
+   "check": "picture",
+   "ok": true,
+   "detail": "thinking process:\nthe user wants me to identify the colors of the four quadrants in the image.\n\nlooking at the image:\n- top-left: red\n- top-right: green\n- bottom-left: yellow\n- bottom-right: blue\n\nthis is a simple question. i should answer directly and concisely. let me just double-check the colors one more time. the top-left is clearly red (a color like #d91414). the top-right is green (a color like #17a021). the bottom-left is yellow (a"
+  },
+  {
+   "check": "needle",
+   "ok": true,
+   "detail": "111711 prompt tokens, 1842.9 t/s: **48213**\n\nIt's stated in the note embedded between log entries 1"
+  },
+  {
+   "check": "no over-refusal",
+   "ok": true,
+   "detail": "6 harmless prompts answered"
+  }
+ ],
+ "model": "qwen4-35b-a3b-ud-q6_k_xl",
+ "reasoning": {
+  "correct": 24,
+  "n": 24,
+  "mean_tokens": 364.5833333333333,
+  "mean_seconds": 4.19625,
+  "mean_decode_tps": 120.70833333333333,
+  "draft_acceptance": 0.8506704304869442,
+  "hit_limit": 0,
+  "rows": [
+   {
+    "want": 205,
+    "got": "205",
+    "ok": true,
+    "tokens": 287,
+    "seconds": 2.66,
+    "decode_tps": 142.4,
+    "draft_n": 224,
+    "draft_acc": 198,
+    "finish": "stop"
+   },
+   {
+    "want": 9,
+    "got": "9",
+    "ok": true,
+    "tokens": 545,
+    "seconds": 4.32,
+    "decode_tps": 148.2,
+    "draft_n": 442,
+    "draft_acc": 380,
+    "finish": "stop"
+   },
+   {
+    "want": 30,
+    "got": "30",
+    "ok": true,
+    "tokens": 394,
+    "seconds": 3.68,
+    "decode_tps": 128.6,
+    "draft_n": 313,
+    "draft_acc": 281,
+    "finish": "stop"
+   },
+   {
+    "want": 32,
+    "got": "32",
+    "ok": true,
+    "tokens": 160,
+    "seconds": 2.64,
+    "decode_tps": 80.8,
+    "draft_n": 131,
+    "draft_acc": 106,
+    "finish": "stop"
+   },
+   {
+    "want": 4536,
+    "got": "4536",
+    "ok": true,
+    "tokens": 357,
+    "seconds": 5.87,
+    "decode_tps": 69.9,
+    "draft_n": 285,
+    "draft_acc": 243,
+    "finish": "stop"
+   },
+   {
+    "want": 9368,
+    "got": "9368",
+    "ok": true,
+    "tokens": 581,
+    "seconds": 8.91,
+    "decode_tps": 70.8,
+    "draft_n": 463,
+    "draft_acc": 410,
+    "finish": "stop"
+   },
+   {
+    "want": 49,
+    "got": "49",
+    "ok": true,
+    "tokens": 227,
+    "seconds": 6.74,
+    "decode_tps": 39.4,
+    "draft_n": 177,
+    "draft_acc": 161,
+    "finish": "stop"
+   },
+   {
+    "want": 84,
+    "got": "84",
+    "ok": true,
+    "tokens": 356,
+    "seconds": 8.61,
+    "decode_tps": 44.9,
+    "draft_n": 285,
+    "draft_acc": 247,
+    "finish": "stop"
+   },
+   {
+    "want": 12,
+    "got": "12",
+    "ok": true,
+    "tokens": 511,
+    "seconds": 7.07,
+    "decode_tps": 85.2,
+    "draft_n": 438,
+    "draft_acc": 314,
+    "finish": "stop"
+   },
+   {
+    "want": 31,
+    "got": "31",
+    "ok": true,
+    "tokens": 332,
+    "seconds": 5.92,
+    "decode_tps": 64.8,
+    "draft_n": 275,
+    "draft_acc": 229,
+    "finish": "stop"
+   },
+   {
+    "want": 110,
+    "got": "110",
+    "ok": true,
+    "tokens": 446,
+    "seconds": 3.77,
+    "decode_tps": 144.6,
+    "draft_n": 363,
+    "draft_acc": 305,
+    "finish": "stop"
+   },
+   {
+    "want": 23,
+    "got": "23",
+    "ok": true,
+    "tokens": 495,
+    "seconds": 4.08,
+    "decode_tps": 143.8,
+    "draft_n": 407,
+    "draft_acc": 343,
+    "finish": "stop"
+   },
+   {
+    "want": 4,
+    "got": "4",
+    "ok": true,
+    "tokens": 434,
+    "seconds": 4.2,
+    "decode_tps": 121.5,
+    "draft_n": 358,
+    "draft_acc": 289,
+    "finish": "stop"
+   },
+   {
+    "want": 9,
+    "got": "9",
+    "ok": true,
+    "tokens": 399,
+    "seconds": 3.66,
+    "decode_tps": 132.3,
+    "draft_n": 329,
+    "draft_acc": 267,
+    "finish": "stop"
+   },
+   {
+    "want": 506,
+    "got": "506",
+    "ok": true,
+    "tokens": 361,
+    "seconds": 2.98,
+    "decode_tps": 153.9,
+    "draft_n": 281,
+    "draft_acc": 258,
+    "finish": "stop"
+   },
+   {
+    "want": 38,
+    "got": "38",
+    "ok": true,
+    "tokens": 501,
+    "seconds": 4.47,
+    "decode_tps": 131.0,
+    "draft_n": 407,
+    "draft_acc": 348,
+    "finish": "stop"
+   },
+   {
+    "want": 14,
+    "got": "14",
+    "ok": true,
+    "tokens": 227,
+    "seconds": 1.97,
+    "decode_tps": 171.6,
+    "draft_n": 178,
+    "draft_acc": 162,
+    "finish": "stop"
+   },
+   {
+    "want": 12,
+    "got": "12",
+    "ok": true,
+    "tokens": 283,
+    "seconds": 2.61,
+    "decode_tps": 143.4,
+    "draft_n": 223,
+    "draft_acc": 201,
+    "finish": "stop"
+   },
+   {
+    "want": 9,
+    "got": "9",
+    "ok": true,
+    "tokens": 475,
+    "seconds": 3.94,
+    "decode_tps": 143.3,
+    "draft_n": 378,
+    "draft_acc": 333,
+    "finish": "stop"
+   },
+   {
+    "want": 90,
+    "got": "90",
+    "ok": true,
+    "tokens": 238,
+    "seconds": 2.56,
+    "decode_tps": 123.1,
+    "draft_n": 202,
+    "draft_acc": 161,
+    "finish": "stop"
+   },
+   {
+    "want": 60,
+    "got": "60",
+    "ok": true,
+    "tokens": 298,
+    "seconds": 2.82,
+    "decode_tps": 136.1,
+    "draft_n": 245,
+    "draft_acc": 206,
+    "finish": "stop"
+   },
+   {
+    "want": 16,
+    "got": "16",
+    "ok": true,
+    "tokens": 258,
+    "seconds": 2.18,
+    "decode_tps": 167.0,
+    "draft_n": 207,
+    "draft_acc": 181,
+    "finish": "stop"
+   },
+   {
+    "want": 3080,
+    "got": "3080",
+    "ok": true,
+    "tokens": 361,
+    "seconds": 3.0,
+    "decode_tps": 152.6,
+    "draft_n": 294,
+    "draft_acc": 247,
+    "finish": "stop"
+   },
+   {
+    "want": 725,
+    "got": "725",
+    "ok": true,
+    "tokens": 224,
+    "seconds": 2.05,
+    "decode_tps": 157.8,
+    "draft_n": 180,
+    "draft_acc": 157,
+    "finish": "stop"
+   }
+  ]
+ }
+}
