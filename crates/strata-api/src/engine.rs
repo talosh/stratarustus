@@ -2,6 +2,14 @@ use serde::Serialize;
 use std::ffi::OsString;
 use std::io;
 use std::process::Stdio;
+
+/// Where the engine's own log lines go: `STRATA_API_ENGINE_LOG` (appended, like the Python server's config "log": tools read `engine.log`),
+/// else this process's stderr.
+fn engine_stderr() -> Stdio {
+    std::env::var_os("STRATA_API_ENGINE_LOG")
+        .and_then(|path| std::fs::OpenOptions::new().create(true).append(true).open(path).ok())
+        .map_or_else(Stdio::inherit, Stdio::from)
+}
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,6 +101,7 @@ impl Engine {
             .env_remove("STRATA_API_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(engine_stderr())
             .kill_on_drop(true)
             .spawn()?;
         let mut engine = Self {

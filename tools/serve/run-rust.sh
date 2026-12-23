@@ -58,6 +58,7 @@ fi
 export STRATA_API_TOKENIZER=$P/pack/tokenizer
 export STRATA_SEAMLESS_DIR=${STRATA_SEAMLESS_DIR:-$P/home/seamless}      # the Python server's default: the records carry over
 export STRATA_API_VISION=$VCFG
+export STRATA_API_ENGINE_LOG=${STRATA_API_ENGINE_LOG:-$P/logs/engine.log}  # the engine's own lines, where the Python server's config "log" puts them
 export STRATA_API_PYTHON=${STRATA_API_PYTHON:-$P/venv/bin/python}        # Pillow: WebP / TIFF / AVIF and turned JPEGs
 mkdir -p "$STRATA_SEAMLESS_DIR" "$P/logs"
 cd "$P"
