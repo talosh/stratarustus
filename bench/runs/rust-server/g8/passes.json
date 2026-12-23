@@ -1,0 +1,4322 @@
+{
+ "cases": 48,
+ "different": 0,
+ "results": [
+  {
+   "case": "budget-wrap",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "The answer is 42.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 34,
+     "cached": 0,
+     "reasoning_tokens": 25
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "The answer is 42.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 34,
+     "cached": 0,
+     "reasoning_tokens": 25
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-wrap",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "The answer is 42.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 34,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "The answer is 42.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 34,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-alias-thinking_budget_tokens",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "Fine.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 29,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Fine.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 29,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-alias-thinking_budget_tokens",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "Fine.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 29,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Fine.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 29,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-alias-null-first",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "Fine.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 29,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Fine.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 29,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-alias-null-first",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "Fine.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 29,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Fine.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 29,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-not-reached",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "OK.",
+     "reasoning": "short thought",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 7,
+     "cached": 23,
+     "reasoning_tokens": 3
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "OK.",
+     "reasoning": "short thought",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 7,
+     "cached": 23,
+     "reasoning_tokens": 3
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-not-reached",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "OK.",
+     "reasoning": "short thought",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 7,
+     "cached": 23,
+     "reasoning_tokens": 3
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "OK.",
+     "reasoning": "short thought",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 7,
+     "cached": 23,
+     "reasoning_tokens": 3
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-zero-is-none",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "OK.",
+     "reasoning": "short thought",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 7,
+     "cached": 23,
+     "reasoning_tokens": 3
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "OK.",
+     "reasoning": "short thought",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 7,
+     "cached": 23,
+     "reasoning_tokens": 3
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-zero-is-none",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "OK.",
+     "reasoning": "short thought",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 7,
+     "cached": 23,
+     "reasoning_tokens": 3
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "OK.",
+     "reasoning": "short thought",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 7,
+     "cached": 23,
+     "reasoning_tokens": 3
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-off-thinking-ignored",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "plain answer",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 3,
+     "cached": 0,
+     "reasoning_tokens": 0
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "plain answer",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 3,
+     "cached": 0,
+     "reasoning_tokens": 0
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     24,
+     "b68b31593d",
+     [
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068,
+      248069
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     24,
+     "b68b31593d",
+     [
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068,
+      248069
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-off-thinking-ignored",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "plain answer",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 3,
+     "cached": 24,
+     "reasoning_tokens": 0
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "plain answer",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 3,
+     "cached": 24,
+     "reasoning_tokens": 0
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     24,
+     "b68b31593d",
+     [
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068,
+      248069
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     24,
+     "b68b31593d",
+     [
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068,
+      248069
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-wrap-tool-call",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 50,
+     "cached": 0,
+     "reasoning_tokens": 23
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 50,
+     "cached": 0,
+     "reasoning_tokens": 23
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3976,
+     286,
+     "e2d32527cc",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3976,
+     286,
+     "e2d32527cc",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-wrap-tool-call",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 50,
+     "cached": 262,
+     "reasoning_tokens": 23
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 50,
+     "cached": 262,
+     "reasoning_tokens": 23
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3976,
+     286,
+     "e2d32527cc",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3976,
+     286,
+     "e2d32527cc",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "answer-room-wrap",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "Done.",
+     "reasoning": "alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 609,
+     "cached": 0,
+     "reasoning_tokens": 605
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Done.",
+     "reasoning": "alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 609,
+     "cached": 0,
+     "reasoning_tokens": 605
+    }
+   ],
+   "gens_python": [
+    [
+     1100,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     494,
+     629,
+     "70cd349e40",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     1100,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     494,
+     629,
+     "70cd349e40",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "answer-room-wrap",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "Done.",
+     "reasoning": "alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 609,
+     "cached": 23,
+     "reasoning_tokens": 605
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Done.",
+     "reasoning": "alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 609,
+     "cached": 23,
+     "reasoning_tokens": 605
+    }
+   ],
+   "gens_python": [
+    [
+     1100,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     494,
+     629,
+     "70cd349e40",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     1100,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     494,
+     629,
+     "70cd349e40",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "answer-room-below-1024",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 1000,
+     "cached": 23,
+     "reasoning_tokens": 1000
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 1000,
+     "cached": 23,
+     "reasoning_tokens": 1000
+    }
+   ],
+   "gens_python": [
+    [
+     1000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     1000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "answer-room-below-1024",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 1000,
+     "cached": 23,
+     "reasoning_tokens": 1000
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 1000,
+     "cached": 23,
+     "reasoning_tokens": 1000
+    }
+   ],
+   "gens_python": [
+    [
+     1000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     1000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-capped-by-room",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "Done.",
+     "reasoning": "alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 321,
+     "cached": 23,
+     "reasoning_tokens": 317
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Done.",
+     "reasoning": "alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 321,
+     "cached": 23,
+     "reasoning_tokens": 317
+    }
+   ],
+   "gens_python": [
+    [
+     600,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     282,
+     341,
+     "75b39e622e",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     600,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     282,
+     341,
+     "75b39e622e",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-capped-by-room",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "Done.",
+     "reasoning": "alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 321,
+     "cached": 23,
+     "reasoning_tokens": 317
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Done.",
+     "reasoning": "alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7 eta8 xi9 phi0 delta1 lambda2 sigma3 alpha4 theta5 omicron6 chi7 epsilon8 mu9 tau0 beta1 iota2 pi3 psi4 zeta5 nu6 upsilon7 gamma8 kappa9 rho0 omega1 eta2 xi3 phi4 delta5 lambda6 sigma7 alpha8 theta9 omicron0 chi1 epsilon2 mu3 tau4 beta5 iota6 pi7 psi8 zeta9 nu0 upsilon1 gamma2 kappa3 rho4 omega5 eta6 xi7 phi8 delta9 lambda0 sigma1 alpha2 theta3 omicron4 chi5 epsilon6 mu7 tau8 beta9 iota0 pi1 psi2 zeta3 nu4 upsilon5 gamma6 kappa7 rho8 omega9 eta0 xi1 phi2 delta3 lambda4 sigma5 alpha6 theta7 omicron8 chi9 epsilon0 mu1 tau2 beta3 iota4 pi5 psi6 zeta7 nu8 upsilon9 gamma0 kappa1 rho2 omega3 eta4 xi5 phi6 delta7 lambda8 sigma9 alpha0 theta1 omicron2 chi3 epsilon4 mu5 tau6 beta7 iota8 pi9 psi0 zeta1 nu2 upsilon3 gamma4 kappa5 rho6 omega7\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 321,
+     "cached": 23,
+     "reasoning_tokens": 317
+    }
+   ],
+   "gens_python": [
+    [
+     600,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     282,
+     341,
+     "75b39e622e",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     600,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     282,
+     341,
+     "75b39e622e",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-no-room-for-wrap",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "w w w w w w w w w w",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 10,
+     "cached": 23,
+     "reasoning_tokens": 10
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "w w w w w w w w w w",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 10,
+     "cached": 23,
+     "reasoning_tokens": 10
+    }
+   ],
+   "gens_python": [
+    [
+     20,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     20,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-no-room-for-wrap",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "w w w w w w w w w w",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 10,
+     "cached": 23,
+     "reasoning_tokens": 10
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "w w w w w w w w w w",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 10,
+     "cached": 23,
+     "reasoning_tokens": 10
+    }
+   ],
+   "gens_python": [
+    [
+     20,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     20,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "forced-named-after-thinking",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "Let me think.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 33,
+     "cached": 0,
+     "reasoning_tokens": 6
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "Let me think.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 33,
+     "cached": 0,
+     "reasoning_tokens": 6
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3985,
+     277,
+     "8391d7b97b",
+     [
+      13,
+      198,
+      248069,
+      271,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3985,
+     277,
+     "8391d7b97b",
+     [
+      13,
+      198,
+      248069,
+      271,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "forced-named-after-thinking",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "Let me think.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 33,
+     "cached": 262,
+     "reasoning_tokens": 6
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "Let me think.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 33,
+     "cached": 262,
+     "reasoning_tokens": 6
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3985,
+     277,
+     "8391d7b97b",
+     [
+      13,
+      198,
+      248069,
+      271,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3985,
+     277,
+     "8391d7b97b",
+     [
+      13,
+      198,
+      248069,
+      271,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "forced-required-two-tools",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "Hmm.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 31,
+     "cached": 262,
+     "reasoning_tokens": 4
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "Hmm.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 31,
+     "cached": 262,
+     "reasoning_tokens": 4
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3993,
+     269,
+     "2b1c80d6e8",
+     [
+      198,
+      248045,
+      74455,
+      198,
+      248068,
+      77264,
+      13,
+      198,
+      248069,
+      271,
+      248058,
+      198
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3993,
+     269,
+     "2b1c80d6e8",
+     [
+      198,
+      248045,
+      74455,
+      198,
+      248068,
+      77264,
+      13,
+      198,
+      248069,
+      271,
+      248058,
+      198
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "forced-required-two-tools",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "Hmm.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 31,
+     "cached": 262,
+     "reasoning_tokens": 4
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "Hmm.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 31,
+     "cached": 262,
+     "reasoning_tokens": 4
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3993,
+     269,
+     "2b1c80d6e8",
+     [
+      198,
+      248045,
+      74455,
+      198,
+      248068,
+      77264,
+      13,
+      198,
+      248069,
+      271,
+      248058,
+      198
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3993,
+     269,
+     "2b1c80d6e8",
+     [
+      198,
+      248045,
+      74455,
+      198,
+      248068,
+      77264,
+      13,
+      198,
+      248069,
+      271,
+      248058,
+      198
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "forced-after-think-then-stop",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "reasoning only",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 31,
+     "cached": 262,
+     "reasoning_tokens": 4
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "reasoning only",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 31,
+     "cached": 262,
+     "reasoning_tokens": 4
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3987,
+     275,
+     "9bc63cbd7d",
+     [
+      286,
+      1132,
+      248069,
+      271,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3987,
+     275,
+     "9bc63cbd7d",
+     [
+      286,
+      1132,
+      248069,
+      271,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "forced-after-think-then-stop",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "reasoning only",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 31,
+     "cached": 262,
+     "reasoning_tokens": 4
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "reasoning only",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 31,
+     "cached": 262,
+     "reasoning_tokens": 4
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3987,
+     275,
+     "9bc63cbd7d",
+     [
+      286,
+      1132,
+      248069,
+      271,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3987,
+     275,
+     "9bc63cbd7d",
+     [
+      286,
+      1132,
+      248069,
+      271,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "forced-no-think-close-then-stop",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "reasoning and nothing else",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 262,
+     "completion_tokens": 6,
+     "cached": 262,
+     "reasoning_tokens": 5
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "reasoning and nothing else",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 262,
+     "completion_tokens": 6,
+     "cached": 262,
+     "reasoning_tokens": 5
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "forced-no-think-close-then-stop",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "reasoning and nothing else",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 262,
+     "completion_tokens": 6,
+     "cached": 262,
+     "reasoning_tokens": 5
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "reasoning and nothing else",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 262,
+     "completion_tokens": 6,
+     "cached": 262,
+     "reasoning_tokens": 5
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "forced-with-budget-wrap",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 49,
+     "cached": 262,
+     "reasoning_tokens": 22
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 49,
+     "cached": 262,
+     "reasoning_tokens": 22
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3969,
+     293,
+     "143aacd159",
+     [
+      13,
+      198,
+      248069,
+      271,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3969,
+     293,
+     "143aacd159",
+     [
+      13,
+      198,
+      248069,
+      271,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "forced-with-budget-wrap",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 49,
+     "cached": 262,
+     "reasoning_tokens": 22
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 49,
+     "cached": 262,
+     "reasoning_tokens": 22
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3969,
+     293,
+     "143aacd159",
+     [
+      13,
+      198,
+      248069,
+      271,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     262,
+     "39f1b60e08",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3969,
+     293,
+     "143aacd159",
+     [
+      13,
+      198,
+      248069,
+      271,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "forced-thinking-off",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 271,
+     "completion_tokens": 18,
+     "cached": 0,
+     "reasoning_tokens": 0
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 271,
+     "completion_tokens": 18,
+     "cached": 0,
+     "reasoning_tokens": 0
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     271,
+     "59731b2299",
+     [
+      74455,
+      198,
+      248068,
+      248069,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     271,
+     "59731b2299",
+     [
+      74455,
+      198,
+      248068,
+      248069,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "forced-thinking-off",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 271,
+     "completion_tokens": 18,
+     "cached": 271,
+     "reasoning_tokens": 0
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 271,
+     "completion_tokens": 18,
+     "cached": 271,
+     "reasoning_tokens": 0
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     271,
+     "59731b2299",
+     [
+      74455,
+      198,
+      248068,
+      248069,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     271,
+     "59731b2299",
+     [
+      74455,
+      198,
+      248068,
+      248069,
+      248058,
+      198,
+      27,
+      1628,
+      28,
+      898,
+      29,
+      198
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "repeated-token",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": " a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 256,
+     "cached": 0,
+     "reasoning_tokens": 256
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": " a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 256,
+     "cached": 0,
+     "reasoning_tokens": 256
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "repeated-token",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": " a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 256,
+     "cached": 23,
+     "reasoning_tokens": 256
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": " a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 256,
+     "cached": 23,
+     "reasoning_tokens": 256
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "repeated-token-answer",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": " b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b",
+     "reasoning": "fine",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 259,
+     "cached": 23,
+     "reasoning_tokens": 2
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": " b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b",
+     "reasoning": "fine",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 259,
+     "cached": 23,
+     "reasoning_tokens": 2
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "repeated-token-answer",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": " b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b",
+     "reasoning": "fine",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 259,
+     "cached": 23,
+     "reasoning_tokens": 2
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": " b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b b",
+     "reasoning": "fine",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 259,
+     "cached": 23,
+     "reasoning_tokens": 2
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-bad-string",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    400,
+    {
+     "error": {
+      "type": "invalid_request_error",
+      "message": "reasoning_budget_tokens='abc': expected a whole number of tokens (0: no budget)"
+     }
+    }
+   ],
+   "rust": [
+    400,
+    {
+     "error": {
+      "type": "invalid_request_error",
+      "message": "reasoning_budget_tokens='abc': expected a whole number of tokens (0: no budget)"
+     }
+    }
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "budget-bad-string",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    400,
+    {
+     "error": {
+      "type": "invalid_request_error",
+      "message": "reasoning_budget_tokens='abc': expected a whole number of tokens (0: no budget)"
+     }
+    }
+   ],
+   "rust": [
+    400,
+    {
+     "error": {
+      "type": "invalid_request_error",
+      "message": "reasoning_budget_tokens='abc': expected a whole number of tokens (0: no budget)"
+     }
+    }
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "budget-bad-float",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    400,
+    {
+     "error": {
+      "type": "invalid_request_error",
+      "message": "reasoning_budget_tokens=2.5: expected a whole number of tokens (0: no budget)"
+     }
+    }
+   ],
+   "rust": [
+    400,
+    {
+     "error": {
+      "type": "invalid_request_error",
+      "message": "reasoning_budget_tokens=2.5: expected a whole number of tokens (0: no budget)"
+     }
+    }
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "budget-bad-float",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    400,
+    {
+     "error": {
+      "type": "invalid_request_error",
+      "message": "reasoning_budget_tokens=2.5: expected a whole number of tokens (0: no budget)"
+     }
+    }
+   ],
+   "rust": [
+    400,
+    {
+     "error": {
+      "type": "invalid_request_error",
+      "message": "reasoning_budget_tokens=2.5: expected a whole number of tokens (0: no budget)"
+     }
+    }
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "budget-bad-bool",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    400,
+    {
+     "error": {
+      "type": "invalid_request_error",
+      "message": "reasoning_budget_tokens=True: expected a whole number of tokens (0: no budget)"
+     }
+    }
+   ],
+   "rust": [
+    400,
+    {
+     "error": {
+      "type": "invalid_request_error",
+      "message": "reasoning_budget_tokens=True: expected a whole number of tokens (0: no budget)"
+     }
+    }
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "budget-bad-bool",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    400,
+    {
+     "error": {
+      "type": "invalid_request_error",
+      "message": "reasoning_budget_tokens=True: expected a whole number of tokens (0: no budget)"
+     }
+    }
+   ],
+   "rust": [
+    400,
+    {
+     "error": {
+      "type": "invalid_request_error",
+      "message": "reasoning_budget_tokens=True: expected a whole number of tokens (0: no budget)"
+     }
+    }
+   ],
+   "gens_python": [],
+   "gens_rust": []
+  },
+  {
+   "case": "budget-float-whole",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "Ok.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 29,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Ok.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 29,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-float-whole",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "Ok.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 29,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Ok.",
+     "reasoning": "w w w w w w w w\n\nI have thought about this long enough; time to give my answer.\n",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 29,
+     "cached": 23,
+     "reasoning_tokens": 25
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ],
+    [
+     3974,
+     49,
+     "488c7e5134",
+     [
+      1248,
+      3213,
+      26,
+      854,
+      310,
+      2873,
+      821,
+      4087,
+      13,
+      198,
+      248069,
+      271
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-negative",
+   "stream": false,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "OK.",
+     "reasoning": "short",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 6,
+     "cached": 23,
+     "reasoning_tokens": 2
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "OK.",
+     "reasoning": "short",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 6,
+     "cached": 23,
+     "reasoning_tokens": 2
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  },
+  {
+   "case": "budget-negative",
+   "stream": true,
+   "same": true,
+   "same_reply": true,
+   "same_engine_lines": true,
+   "python": [
+    200,
+    {
+     "content": "OK.",
+     "reasoning": "short",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 6,
+     "cached": 23,
+     "reasoning_tokens": 2
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "OK.",
+     "reasoning": "short",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 6,
+     "cached": 23,
+     "reasoning_tokens": 2
+    }
+   ],
+   "gens_python": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ],
+   "gens_rust": [
+    [
+     4000,
+     23,
+     "062f00a7b0",
+     [
+      248046,
+      198,
+      248045,
+      846,
+      198,
+      3237,
+      248046,
+      198,
+      248045,
+      74455,
+      198,
+      248068
+     ]
+    ]
+   ]
+  }
+ ]
+}

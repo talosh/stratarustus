@@ -1,0 +1,168 @@
+{
+ "compared": 27,
+ "different": 0,
+ "results": [
+  {
+   "phase": "chain",
+   "step": "request 1 (long: a job is planned)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 1 (long: a job is planned)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 1 (long: a job is planned)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 1 (long: a job is planned)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 1 (long: a job is planned)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 2 (the compaction applies)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 2 (the compaction applies)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 2 (the compaction applies)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 2 (the compaction applies)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 2 (the compaction applies)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 2",
+   "what": "the header says compacted",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 3 (strata_base: the tail only)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 3 (strata_base: the tail only)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 3 (strata_base: the tail only)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 3 (strata_base: the tail only)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 3 (strata_base: the tail only)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 4 (longer: the second job carries the first memory)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 4 (longer: the second job carries the first memory)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 4 (longer: the second job carries the first memory)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 4 (longer: the second job carries the first memory)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 4 (longer: the second job carries the first memory)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 5 (second compaction applies)",
+   "what": "status",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 5 (second compaction applies)",
+   "what": "X-Strata-Seamless",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 5 (second compaction applies)",
+   "what": "lines sent to the engine",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 5 (second compaction applies)",
+   "what": "records.json",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "request 5 (second compaction applies)",
+   "what": "journal",
+   "equal": true
+  },
+  {
+   "phase": "chain",
+   "step": "status",
+   "what": "/v1/seamless",
+   "equal": true
+  }
+ ]
+}

@@ -1,0 +1,1765 @@
+{
+ "/health": {
+  "status": 200,
+  "s": 0.032,
+  "body": {
+   "status": "ok",
+   "model": "qwen4-35b-a3b-ud-q6_k_xl",
+   "max_context": 147456,
+   "loaded": true,
+   "family": "qwen4",
+   "api_key": false,
+   "service": "strata",
+   "images": true,
+   "image_generation": false,
+   "seamless": "opt-in",
+   "seamless_base": true,
+   "seamless_oversize": true,
+   "seamless_wait": true
+  }
+ },
+ "/v1/models": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "object": "list",
+   "data": [
+    {
+     "id": "qwen4-35b-a3b-ud-q6_k_xl",
+     "object": "model",
+     "created": 1798023532,
+     "owned_by": "strata",
+     "status": {
+      "value": "loaded"
+     },
+     "max_model_len": 147456,
+     "context_length": 147456,
+     "max_context_length": 147456,
+     "limit": {
+      "context": 147456,
+      "output": 147448
+     },
+     "meta": {
+      "n_ctx": 147456,
+      "llamaswap": {
+       "max_output_tokens": 147448
+      }
+     },
+     "architecture": {
+      "input_modalities": [
+       "text",
+       "image"
+      ],
+      "output_modalities": [
+       "text"
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "/props": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "default_generation_settings": {
+    "n_ctx": 147456,
+    "params": {
+     "temperature": 1.0,
+     "top_p": 0.95,
+     "top_k": 20,
+     "n_predict": -1
+    }
+   },
+   "total_slots": 1,
+   "model_alias": "qwen4-35b-a3b-ud-q6_k_xl",
+   "chat_template": "{#- Qwen4 Jinja chat template for compatibility only. Deliberate omissions:\n    - tool-result ordering is limited to text-only runs with explicit tool_call_id.\n      Media runs keep input order: HF collects media before rendering this template.\n      Missing/null tool_call_id never falls back to id: newer HF versions strip null\n      fields before rendering, so these cases cannot be distinguished here.\n      For full Python ordering semantics, reorder messages before media collection.\n    - tool_calls[].function.arguments is only read as a dict; other types cause exceptions.\n    - no anti-injection: the encoder tokenizes data with allow_special=false, so message\n      text can never become a control token. A flat string cannot express that, and\n      re-tokenizing it does not reproduce the encoder's token ids -- use the Qwen4\n      tokenizer's apply_chat_template(tokenize=True) for exact ids.\n    - the generation blocks (return_assistant_tokens_mask) cover a whole assistant\n      body; the encoder additionally masks out media placeholders inside it.\n-#}\n{%- macro render_content(content) -%}\n    {%- if content is string -%}\n        {{- content -}}\n    {%- elif content is iterable and content is not mapping -%}\n        {%- for item in content -%}\n            {%- if item is string -%}\n                {{- item -}}\n            {%- elif item.get('type') == 'text' -%}\n                {{- item.get('text', '') | default('', true) -}}\n            {%- elif item.get('type') in ('image', 'image_url') -%}\n                {{- '<|vision_start|><|image_pad|><|vision_end|>' -}}\n            {%- elif item.get('type') in ('video', 'video_url') -%}\n                {{- '<|vision_start|><|video_pad|><|vision_end|>' -}}\n            {%- elif item.get('type') in ('audio', 'audio_url') -%}\n                {{- '<|audio_start|><|audio_pad|><|audio_end|>' -}}\n            {%- else -%}\n                {{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '. Supported types are text, image, image_url, video, video_url, audio and audio_url.') -}}\n            {%- endif -%}\n        {%- endfor -%}\n    {%- elif content is not none -%}\n        {{- content | tojson -}}\n    {%- endif -%}\n{%- endmacro -%}\n{%- macro render_reasoning(reasoning) -%}\n    {%- if reasoning is string -%}\n        {{- reasoning -}}\n    {%- elif reasoning is iterable and reasoning is not mapping -%}\n        {%- for item in reasoning -%}\n            {%- if item is string -%}\n                {{- item -}}\n            {%- elif item.get('type') in (none, 'text') -%}\n                {{- item.get('text', '') | default('', true) -}}\n            {%- else -%}\n                {{- item | tojson -}}\n            {%- endif -%}\n        {%- endfor -%}\n    {%- elif reasoning is not none -%}\n        {{- reasoning | tojson -}}\n    {%- endif -%}\n{%- endmacro -%}\n{%- macro render_tools(tools) -%}\n    {{- '# Tools\\n\\nYou may call one or more functions to assist with the user query.\\n\\nYou are provided with function signatures within <tools></tools> XML tags:\\n<tools>\\n' -}}\n    {%- for tool in tools -%}\n        {%- if tool is not mapping -%}\n            {{- raise_exception('Unexpected tool spec ' ~ tool ~ '. Expected a function schema dict.') -}}\n        {%- elif tool.get('type') == 'function' and 'function' in tool -%}\n            {{- tool | tojson -}}\n        {%- elif 'function' in tool -%}\n            {{- ({'type': 'function', 'function': tool['function']}) | tojson -}}\n        {%- else -%}\n            {{- ({'type': 'function', 'function': tool}) | tojson -}}\n        {%- endif -%}\n        {{- '\\n' -}}\n    {%- endfor -%}\n    {{- '</tools>\\n\\nIf you choose to call a function, use exactly this format:\\n' -}}\n    {{- '<tool_call>\\n<function={function-name}>\\n<parameter={parameter-name}>\\n{parameter-value}\\n</parameter>\\n</function>\\n</tool_call>' -}}\n{%- endmacro -%}\n{%- macro render_tool_calls(tool_calls) -%}\n    {%- for tool_call in tool_calls -%}\n        {%- if tool_call.function is mapping -%}\n            {%- set name = tool_call.function.get('name', '') -%}\n            {%- set arguments = tool_call.function.get('arguments') -%}\n        {%- else -%}\n            {%- set name = tool_call.get('name', '') -%}\n            {%- set arguments = tool_call.get('arguments') -%}\n        {%- endif -%}\n        {{- '<tool_call>\\n<function=' ~ name ~ '>\\n' -}}\n        {%- if arguments is mapping -%}\n            {%- for arg_name, arg_value in arguments | items -%}\n                {{- '<parameter=' ~ (arg_name if arg_name is string else arg_name | tojson) ~ '>\\n' -}}\n                {{- arg_value if arg_value is string else arg_value | tojson -}}\n                {{- '\\n</parameter>\\n' -}}\n            {%- endfor -%}\n        {%- elif arguments is not none and (arguments is not string or (arguments | trim) != '')  -%}\n            {{- raise_exception('Unexpected argument types. Expected dict.') -}}\n        {%- endif -%}\n        {{- '</function>\\n</tool_call>' -}}\n    {%- endfor -%}\n{%- endmacro -%}\n{%- set enable_thinking = enable_thinking | default(none) -%}\n{%- if enable_thinking is not none and enable_thinking is not boolean -%}\n    {{- raise_exception('Unexpected enable_thinking ' ~ enable_thinking ~ '. Expected true, false or none.') -}}\n{%- endif -%}\n{%- set reasoning_effort = reasoning_effort | default(none) -%}\n{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\n    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}\n{%- endif -%}\n{%- if enable_thinking is none -%}\n    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\n{%- elif enable_thinking -%}\n    {%- if reasoning_effort == 'off' -%}\n        {{- raise_exception('Conflicting thinking settings: enable_thinking=true with reasoning_effort=off.') -}}\n    {%- endif -%}\n    {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\n{%- else -%}\n    {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}\n        {{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}\n    {%- endif -%}\n    {%- set effort = 'off' -%}\n{%- endif -%}\n{%- set preserve_thinking = preserve_thinking | default(true) -%}\n{%- if preserve_thinking is not none and preserve_thinking is not boolean -%}\n    {{- raise_exception('Unexpected preserve_thinking ' ~ preserve_thinking ~ '. Expected true, false or none.') -}}\n{%- endif -%}\n{%- set preserve_thinking = true if preserve_thinking is none else preserve_thinking -%}\n{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}}\n{%- if tools -%}\n    {{- '\\n\\n' -}}\n    {{- render_tools(tools) -}}\n{%- endif -%}\n{{- '<|im_end|>\\n' -}}\n{#- Sort text-only tool-result runs only when every explicit tool_call_id resolves. -#}\n{%- set order = namespace(messages=[], call_ids=[], pending=[], unresolved=false) -%}\n{%- for message in messages + [none] -%}\n    {%- if message is none or message.get('role') != 'tool' -%}\n        {%- if not order.unresolved -%}\n            {%- set order.pending = order.pending | sort(attribute='position') -%}\n        {%- endif -%}\n        {%- for item in order.pending -%}\n            {%- set order.messages = order.messages + [item.message] -%}\n        {%- endfor -%}\n        {%- set order.pending = [] -%}\n        {%- set order.unresolved = false -%}\n        {%- if message is not none -%}\n            {%- if message.get('role') == 'assistant' -%}\n                {%- set order.call_ids = [] -%}\n                {%- for call in message.get('tool_calls') or [] -%}\n                    {%- if call is mapping and call.get('id') is not none -%}\n                        {%- set order.call_ids = order.call_ids + [call.id | string] -%}\n                    {%- endif -%}\n                {%- endfor -%}\n            {%- endif -%}\n            {%- set order.messages = order.messages + [message] -%}\n        {%- endif -%}\n    {%- else -%}\n        {#- Do not reorder media independently of the processor's already-collected inputs. -#}\n        {%- set content = message.get('content') -%}\n        {%- if content is iterable and content is not string and content is not mapping -%}\n            {%- for part in content -%}\n                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}\n                    {%- set order.unresolved = true -%}\n                {%- endif -%}\n            {%- endfor -%}\n        {%- elif content is not none and content is not string -%}\n            {%- set order.unresolved = true -%}\n        {%- endif -%}\n        {%- set cid = message.get('tool_call_id') -%}\n        {%- set match = namespace(position=none) -%}\n        {%- for call_id in order.call_ids -%}\n            {%- if cid is not none and call_id == (cid | string) and match.position is none -%}\n                {%- set match.position = loop.index0 -%}\n            {%- endif -%}\n        {%- endfor -%}\n        {%- if match.position is none -%}\n            {%- set order.unresolved = true -%}\n        {%- endif -%}\n        {%- set order.pending = order.pending + [{'position': match.position, 'message': message}] -%}\n    {%- endif -%}\n{%- endfor -%}\n{%- set messages = order.messages -%}\n{#- with preserve_thinking=false, reasoning survives only on and after the last user turn -#}\n{%- set ns = namespace(last_user=-1) -%}\n{%- if not preserve_thinking -%}\n    {%- for message in messages -%}\n        {%- if message.get('role') == 'user' -%}\n            {%- set ns.last_user = loop.index0 -%}\n        {%- endif -%}\n    {%- endfor -%}\n{%- endif -%}\n{%- for message in messages -%}\n    {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') -%}\n    {%- if role in ('system', 'user') -%}\n        {{- '<|im_start|>' + role + '\\n' + render_content(message.get('content')) + '<|im_end|>\\n' -}}\n    {%- elif role == 'assistant' -%}\n        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}\n            {%- set reasoning = '' -%}\n        {%- elif 'reasoning_content' in message -%}\n            {%- set reasoning = render_reasoning(message['reasoning_content']) | trim -%}\n        {%- elif 'reasoning' in message -%}\n            {%- set reasoning = render_reasoning(message['reasoning']) | trim -%}\n        {%- else -%}\n            {%- set reasoning = '' -%}\n        {%- endif -%}\n        {%- set content = render_content(message.get('content')) | trim -%}\n        {{- '<|im_start|>assistant\\n<think>' -}}\n        {#- Keep prefilled tags outside the assistant loss mask. -#}\n        {%- if effort == 'off' and not reasoning -%}\n            {{- '</think>' -}}\n            {%- set think_completion = '' -%}\n        {%- else -%}\n            {%- set think_completion = reasoning + '</think>' -%}\n        {%- endif -%}\n        {%- generation -%}\n        {{- think_completion + content -}}\n        {%- if message.get('tool_calls') -%}\n            {{- render_tool_calls(message['tool_calls']) -}}\n        {%- endif -%}\n        {{- '<|im_end|>' -}}\n        {%- endgeneration -%}\n        {{- '\\n' -}}\n    {%- elif role == 'tool' -%}\n        {{- '<|im_start|>tool\\n' + render_content(message.get('content')) + '\\n<|im_end|>\\n' -}}\n    {%- else -%}\n        {{- raise_exception('Unexpected message role ' ~ message.get('role') ~ '. Supported roles are system, developer, user, assistant and tool.') -}}\n    {%- endif -%}\n{%- endfor -%}\n{%- if add_generation_prompt -%}\n    {{- '<|im_start|>assistant\\n' -}}\n    {{- '<think>' -}}\n    {%- if effort == 'off' -%}\n        {{- '</think>' -}}\n    {%- endif -%}\n{%- endif -%}\n",
+   "chat_template_caps": {
+    "supports_tools": true,
+    "supports_tool_calls": true,
+    "supports_system_role": true,
+    "supports_parallel_tool_calls": true,
+    "supports_preserve_reasoning": true
+   },
+   "modalities": {
+    "vision": true
+   },
+   "models_autoload": true,
+   "is_sleeping": false,
+   "build_info": "Strata strata-wm-serve-0",
+   "model_path": "pack/full"
+  }
+ },
+ "/status": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "busy": false,
+   "queued": 0,
+   "phase": "answering",
+   "prompt_tokens": 198,
+   "generated": 8,
+   "max_tokens": 16,
+   "reasoning_recoveries": 0,
+   "thinking_budget": null
+  }
+ },
+ "/slots": {
+  "status": 200,
+  "s": 0.001,
+  "body": [
+   {
+    "id": 0,
+    "n_ctx": 147456,
+    "is_processing": false,
+    "n_prompt_tokens": 198
+   }
+  ]
+ },
+ "/v1/status": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "service": "strata",
+   "model": "qwen4-35b-a3b-ud-q6_k_xl",
+   "loaded": true,
+   "auto_load": true,
+   "structured_output": {
+    "formats": [
+     "json_object",
+     "json_schema"
+    ],
+    "method": "prompt_and_validate",
+    "constrained_decoding": false,
+    "stream_buffered": true
+   },
+   "engine": "strata-wm-serve-0",
+   "started": 1798023532,
+   "uptime_s": 2,
+   "cache_max_tokens": 147456,
+   "context": {
+    "native": 147456,
+    "max_positions": 147456
+   },
+   "concurrency": {
+    "serving": 1,
+    "requested": 1
+   },
+   "dialects": [
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/responses"
+   ],
+   "vision": {
+    "enabled": true,
+    "available": true,
+    "error": null
+   },
+   "image_generation": {
+    "enabled": false
+   },
+   "activity": {
+    "requests": 2,
+    "in_flight": 0,
+    "last_request_at": 1798023534
+   },
+   "last_timings": {
+    "cache_n": 0,
+    "prompt_n": 198,
+    "prompt_ms": 201.4,
+    "prompt_per_token_ms": 1.017,
+    "prompt_per_second": 983.1,
+    "predicted_n": 8,
+    "predicted_ms": 70.3,
+    "predicted_per_token_ms": 8.788,
+    "predicted_per_second": 113.8,
+    "draft_n": 9,
+    "draft_n_accepted": 4,
+    "at": 1798023534
+   },
+   "vram": {
+    "elastic": false
+   },
+   "machine": {
+    "at": 1798023535,
+    "gpu": {
+     "name": "Quadro RTX 6000 + Quadro RTX 6000",
+     "used_mib": 34476.0,
+     "total_mib": 49152.0,
+     "util_pct": 0.0,
+     "temp_c": 51,
+     "power_w": 150.671
+    },
+    "ram": {
+     "used_gib": 5.4,
+     "total_gib": 125.8
+    }
+   }
+  }
+ },
+ "/v1/telemetry": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "schema_version": 1,
+   "source": "server-v1",
+   "sampled_at": 1798023535.0213356,
+   "instance": {
+    "boot_time": 1798023532,
+    "server": "strata",
+    "id": "cdd0ed33f29cd1651f4fb4700614acfb",
+    "state": "ready"
+   },
+   "model": {
+    "id": "qwen4-35b-a3b-ud-q6_k_xl",
+    "loaded": true,
+    "context": 147456
+   },
+   "work": {
+    "slots_requested": 1,
+    "slots_effective": 1,
+    "active": 0,
+    "occupied_slots": null,
+    "queued": 0,
+    "waiting": null,
+    "outside_slots": null,
+    "slots": [],
+    "groups": null,
+    "effective_rows_window": null,
+    "batch_active_rows_window": null,
+    "batch_sample_windows": null,
+    "batch_sample_rows": null,
+    "batch_sample_active_rows": null,
+    "batch_sample_span_s": null,
+    "batch_sample_age_s": null,
+    "stage_in_flight": [],
+    "stage_sample_span_s": null,
+    "stage_sample_age_s": null,
+    "requests": [],
+    "requests_omitted": 0,
+    "max_queue": null,
+    "admission_limit": null,
+    "admission_reserved": 0,
+    "admission_rejected": 0,
+    "oldest_queue_s": 0,
+    "queue_timeout_s": null,
+    "queue_timeouts": 0,
+    "client_disconnect_cancels": 0
+   },
+   "rates": {
+    "answer_tok_s": null,
+    "answer_window_s": null,
+    "prefill_tok_s": null,
+    "output_tokens_server_counter": 10
+   },
+   "topology": {
+    "mode": "layer split (configured)",
+    "stages": [],
+    "selected_devices": [
+     0,
+     1
+    ],
+    "replica_devices": [],
+    "replica_stages": [],
+    "configured_split": "auto",
+    "resolved": false,
+    "source": null
+   },
+   "devices": [
+    {
+     "index": 0,
+     "name": "Quadro RTX 6000",
+     "mem_used": 17433755648,
+     "mem_total": 25769803776,
+     "util": 0,
+     "temp": 51,
+     "power": 72.576,
+     "power_limit": 260.0,
+     "pcie_gen": 2,
+     "pcie_gen_max": 2,
+     "pcie_width": 16,
+     "pcie_width_max": 16
+    },
+    {
+     "index": 1,
+     "name": "Quadro RTX 6000",
+     "mem_used": 18717212672,
+     "mem_total": 25769803776,
+     "util": 0,
+     "temp": 47,
+     "power": 78.095,
+     "power_limit": 260.0,
+     "pcie_gen": 2,
+     "pcie_gen_max": 2,
+     "pcie_width": 16,
+     "pcie_width_max": 16
+    }
+   ],
+   "ram": {
+    "used": 5809369088,
+    "total": 135056805888
+   },
+   "recent": [
+    {
+     "id": "e61202decea5",
+     "time": 1798023534.6432736,
+     "duration_s": 0.3,
+     "finish": "stop",
+     "prompt_tokens": 198,
+     "reused": 0,
+     "output_tokens": 8,
+     "prompt_ms": 201.4,
+     "decode_ms": 70.3,
+     "first_engine_token_s": 0.202
+    },
+    {
+     "id": "0f0e45997aed",
+     "time": 1798023534.2511277,
+     "duration_s": 0.3,
+     "finish": "stop",
+     "prompt_tokens": 32,
+     "reused": 0,
+     "output_tokens": 2,
+     "prompt_ms": 216.4,
+     "decode_ms": 36.8,
+     "first_engine_token_s": 0.217
+    }
+   ],
+   "totals": {
+    "since": 1798023532.771891,
+    "requests": 2,
+    "prompt_tokens": 230,
+    "output_tokens": 10
+   },
+   "quality": {
+    "request_correlation": "reported",
+    "batch_window_rows": "unavailable",
+    "batch_window_source": null,
+    "stage_in_flight": "unavailable",
+    "stage_in_flight_source": null,
+    "per_device": "measured",
+    "placement": "unavailable"
+   },
+   "activity": {
+    "last_seq": 10,
+    "events": [
+     {
+      "seq": 1,
+      "at": 1798023534.2510767,
+      "request_id": "0f0e45997aed",
+      "event": "queued"
+     },
+     {
+      "seq": 2,
+      "at": 1798023534.2511265,
+      "request_id": "0f0e45997aed",
+      "event": "admitted"
+     },
+     {
+      "seq": 3,
+      "at": 1798023534.4417515,
+      "request_id": "0f0e45997aed",
+      "event": "reading"
+     },
+     {
+      "seq": 4,
+      "at": 1798023534.46775,
+      "request_id": "0f0e45997aed",
+      "event": "first_token"
+     },
+     {
+      "seq": 5,
+      "at": 1798023534.5046113,
+      "request_id": "0f0e45997aed",
+      "event": "finished",
+      "outcome": "stop"
+     },
+     {
+      "seq": 6,
+      "at": 1798023534.6432347,
+      "request_id": "e61202decea5",
+      "event": "queued"
+     },
+     {
+      "seq": 7,
+      "at": 1798023534.643272,
+      "request_id": "e61202decea5",
+      "event": "admitted"
+     },
+     {
+      "seq": 8,
+      "at": 1798023534.8343434,
+      "request_id": "e61202decea5",
+      "event": "reading"
+     },
+     {
+      "seq": 9,
+      "at": 1798023534.8450003,
+      "request_id": "e61202decea5",
+      "event": "first_token"
+     },
+     {
+      "seq": 10,
+      "at": 1798023534.9154017,
+      "request_id": "e61202decea5",
+      "event": "finished",
+      "outcome": "stop"
+     }
+    ]
+   }
+  }
+ },
+ "/metrics": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "engine": {
+    "model": "qwen4-35b-a3b",
+    "max_context": 147456,
+    "images": 1,
+    "gen": 1,
+    "engine": "strata-wm-serve-0",
+    "arch": "qwen4exp_q4_lite",
+    "backend": "cuda",
+    "layers": 40,
+    "vocab": 248320,
+    "chunk": 2048,
+    "logit_bias": 1,
+    "logprobs": 1,
+    "session_reuse": 1,
+    "tier": "A",
+    "vram_ranks": 2,
+    "host_ranks": 0,
+    "spec": "mtp",
+    "loop": 0,
+    "bg_sessions": 1,
+    "bg_jobs": 1,
+    "version": "strata-wm-serve-0",
+    "drafting": "off",
+    "drafting_note": ""
+   },
+   "live": {
+    "state": "idle",
+    "queued": 0,
+    "phase": null,
+    "prompt_tokens": null,
+    "prompt_read": null,
+    "prompt_total": null,
+    "generated": null,
+    "max_tokens": null,
+    "elapsed_s": null,
+    "tok_s": null,
+    "tok_s_mean": null,
+    "prefill_tok_s_mean": null,
+    "reused": null,
+    "tok_s_window_s": null
+   },
+   "requests": [
+    {
+     "id": "e61202decea5",
+     "projection": null,
+     "time": 1798023534.6432736,
+     "duration_s": 0.3,
+     "finish": "stop",
+     "gen": 1,
+     "prompt_tokens": 198,
+     "reused": 0,
+     "output_tokens": 8,
+     "first_engine_token_s": 0.202,
+     "prompt_total": 198,
+     "prompt_read": null,
+     "reasoning_recoveries": 0,
+     "reasoning_repeat_coverage": 0.0,
+     "engine_generated": 8,
+     "prompt_ms": 201.4,
+     "decode_ms": 70.3,
+     "decode_tok_s": 113.8,
+     "hit_rate": null,
+     "pcie_share": null,
+     "ram_blobs": null,
+     "file_blobs": null,
+     "file_mb": null,
+     "drafts_offered": 9,
+     "drafts_accepted": 4
+    },
+    {
+     "id": "0f0e45997aed",
+     "projection": null,
+     "time": 1798023534.2511277,
+     "duration_s": 0.3,
+     "finish": "stop",
+     "gen": 1,
+     "prompt_tokens": 32,
+     "reused": 0,
+     "output_tokens": 2,
+     "first_engine_token_s": 0.217,
+     "prompt_total": 32,
+     "prompt_read": null,
+     "reasoning_recoveries": 0,
+     "reasoning_repeat_coverage": 0.0,
+     "engine_generated": 2,
+     "prompt_ms": 216.4,
+     "decode_ms": 36.8,
+     "decode_tok_s": 54.3,
+     "hit_rate": null,
+     "pcie_share": null,
+     "ram_blobs": null,
+     "file_blobs": null,
+     "file_mb": null,
+     "drafts_offered": 4,
+     "drafts_accepted": 0
+    }
+   ],
+   "conversation_cache": {
+    "enabled": false,
+    "budget_mib": null,
+    "slots": null,
+    "parked": 0,
+    "bytes": 0,
+    "evictions": 0,
+    "parks": 0,
+    "restores": 0,
+    "last_event": null,
+    "last_tokens": null,
+    "last_at": null,
+    "refused": {},
+    "refused_total": 0,
+    "last_refused": null,
+    "disk_on": false,
+    "disk_files": 0,
+    "disk_mib": 0.0,
+    "disk_cap_mib": 0.0,
+    "disk_writes": 0,
+    "disk_reads": 0,
+    "requests": 2,
+    "requests_reused": 0,
+    "reused_tokens": 0,
+    "prompt_tokens": 230,
+    "last_reused": 0,
+    "last_prompt": 198
+   },
+   "requests_kept": 2,
+   "totals": {
+    "since": 1798023532.771891,
+    "requests": 2,
+    "prompt_tokens": 230,
+    "reused": 0,
+    "output_tokens": 10,
+    "prompt_ms": 417.8,
+    "decode_ms": 107.1,
+    "drafts_offered": 13,
+    "drafts_accepted": 4
+   },
+   "hardware": {
+    "gpus": [
+     {
+      "index": 0,
+      "name": "Quadro RTX 6000",
+      "util": 0,
+      "mem_used": 17433755648,
+      "mem_total": 25769803776,
+      "temp": 51,
+      "power": 72.576,
+      "power_limit": 260.0,
+      "pcie_gen": 2,
+      "pcie_gen_max": 2,
+      "pcie_width": 16,
+      "pcie_width_max": 16,
+      "pcie_rx_mb": 0.28515625,
+      "pcie_tx_mb": 0.380859375,
+      "pcie_own_gen": null,
+      "pcie_path": null
+     },
+     {
+      "index": 1,
+      "name": "Quadro RTX 6000",
+      "util": 0,
+      "mem_used": 18717212672,
+      "mem_total": 25769803776,
+      "temp": 47,
+      "power": 78.095,
+      "power_limit": 260.0,
+      "pcie_gen": 2,
+      "pcie_gen_max": 2,
+      "pcie_width": 16,
+      "pcie_width_max": 16,
+      "pcie_rx_mb": 0.28515625,
+      "pcie_tx_mb": 0.380859375,
+      "pcie_own_gen": null,
+      "pcie_path": null
+     }
+    ],
+    "gpu_util": 0.0,
+    "gpu_mem_used": 36150968320,
+    "gpu_mem_total": 51539607552,
+    "gpu_temp": 51,
+    "gpu_power": 150.671,
+    "gpu_power_limit": 520.0,
+    "gpu_pcie_gen": 2,
+    "gpu_pcie_gen_max": 2,
+    "gpu_pcie_width": 16,
+    "gpu_pcie_width_max": 16,
+    "gpu_pcie_rx_mb": 0.5703125,
+    "gpu_pcie_tx_mb": 0.76171875,
+    "gpu_pcie_bottleneck": {
+     "card": 0,
+     "gen": 2,
+     "gen_max": 2,
+     "width": 16,
+     "width_max": 16
+    },
+    "cpu": 4.4,
+    "ram_used": 5809369088,
+    "ram_total": 135056805888,
+    "disk_read_mb": 0.0,
+    "disk_write_mb": 2.5332190044276346,
+    "tok_s": 0.0,
+    "tok_s_mean": 0.0,
+    "prefill_tok_s_mean": 0.0
+   },
+   "hardware_static": {
+    "gpu_name": "Quadro RTX 6000 + Quadro RTX 6000",
+    "gpu_vram_total_mib": null,
+    "gpu_count": 2,
+    "gpu_note": null,
+    "cpu_name": "Intel(R) Xeon(R) CPU           X5690  @ 3.47GHz",
+    "cores": 12,
+    "threads": 24,
+    "sockets": 2,
+    "numa_nodes": 1,
+    "psutil": true
+   },
+   "history": {
+    "gpu_util": [
+     2.5,
+     0.0
+    ],
+    "gpu_mem_used": [
+     36150968320,
+     36150968320
+    ],
+    "gpu_temp": [
+     51,
+     51
+    ],
+    "gpu_power": [
+     150.52,
+     150.67
+    ],
+    "gpu_pcie_rx_mb": [
+     0.57,
+     0.57
+    ],
+    "cpu": [
+     5.1,
+     4.4
+    ],
+    "ram_used": [
+     5738610688,
+     5809369088
+    ],
+    "disk_read_mb": [
+     null,
+     0.0
+    ],
+    "tok_s": [
+     0.0,
+     0.0
+    ],
+    "prefill_tok_s_mean": [
+     0.0,
+     0.0
+    ]
+   },
+   "time": 1798023535.0221765
+  }
+ },
+ "/settings": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "shared": false,
+   "defaults": {}
+  }
+ },
+ "/config": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "file": "q6-144k.json",
+   "keys": [
+    {
+     "key": "sampling.temperature",
+     "value": null,
+     "help": "Default temperature for requests that send none (0 = greedy; without it the model card's: 1.0 thinking, 0.7 not)",
+     "kind": "number"
+    },
+    {
+     "key": "sampling.top_p",
+     "value": null,
+     "help": "Default top_p for requests that send none",
+     "kind": "number"
+    },
+    {
+     "key": "sampling.top_k",
+     "value": null,
+     "help": "Default top_k for requests that send none (1-64)",
+     "kind": "number"
+    },
+    {
+     "key": "sampling.min_p",
+     "value": null,
+     "help": "Default min_p for requests that send none",
+     "kind": "number"
+    },
+    {
+     "key": "reasoning_budget_tokens",
+     "value": null,
+     "help": "Cap the thinking of every request at this many tokens (0 or empty: no cap)",
+     "kind": "number"
+    },
+    {
+     "key": "fit_max_tokens",
+     "value": null,
+     "help": "Shorten a max_tokens that does not fit the context (on by default); off: answer 400 like llama.cpp",
+     "kind": "bool"
+    },
+    {
+     "key": "anthropic_thinking",
+     "value": null,
+     "help": "Anthropic requests that do not ask for thinking: think as the model does (model) or not (on_request)",
+     "kind": "enum",
+     "choices": [
+      "model",
+      "on_request"
+     ]
+    },
+    {
+     "key": "effort_position",
+     "value": null,
+     "help": "Where a non-default reasoning effort goes: start (the default) or end (keeps the cache when it changes)",
+     "kind": "enum",
+     "choices": [
+      "start",
+      "end"
+     ]
+    },
+    {
+     "key": "slot_cache_mib",
+     "value": null,
+     "help": "Inkling-2-Mini: MiB of RAM that keep a conversation the engine would overwrite (a title, a summary) and put it back; 0 or empty: off",
+     "kind": "number"
+    },
+    {
+     "key": "conversation_cache_gb",
+     "value": null,
+     "help": "Inkling-2-Mini (CUDA): GB of disk that keep conversations across a slot overwrite or an engine restart (default 8; 0: off)",
+     "kind": "number"
+    },
+    {
+     "key": "aliases",
+     "value": null,
+     "help": "Other model names the server lists and answers to (comma-separated)",
+     "kind": "names"
+    },
+    {
+     "key": "idle_unload_s",
+     "value": null,
+     "help": "Unload the model after this many seconds without requests (0 or empty: never)",
+     "kind": "number"
+    },
+    {
+     "key": "mtp",
+     "value": null,
+     "help": "Draft layer (MTP): off starts the engine without it (about 1 GB less graphics memory, slower words per second); empty or on: as installed",
+     "kind": "bool"
+    },
+    {
+     "key": "lazy_load",
+     "value": null,
+     "help": "Start without loading the model; the first request loads it (text only)",
+     "kind": "bool"
+    },
+    {
+     "key": "engine_silence_s",
+     "value": null,
+     "help": "End a request when the engine says nothing for this long (default 300 s, 0 = wait)",
+     "kind": "number"
+    },
+    {
+     "key": "api_monitor",
+     "value": null,
+     "help": "Keep the last 100 requests' prompts and answers in memory for /api-monitor",
+     "kind": "bool"
+    },
+    {
+     "key": "open_browser",
+     "value": false,
+     "help": "Open the chat page in the browser when the model is ready",
+     "kind": "bool"
+    },
+    {
+     "key": "vram_reserve_mib",
+     "value": null,
+     "help": "VRAM in MiB the engine leaves free for other programs (engine default 700)",
+     "kind": "number"
+    }
+   ],
+   "note": "Saved to the run config; used from the next start of the model."
+  }
+ },
+ "ask": {
+  "status": 200,
+  "s": 0.085,
+  "body": {
+   "id": "chatcmpl-18f3dce0f6f2a5ee-6",
+   "created": 1798023535,
+   "model": "qwen4-35b-a3b-ud-q6_k_xl",
+   "object": "chat.completion",
+   "usage": {
+    "prompt_tokens": 36,
+    "completion_tokens": 4,
+    "total_tokens": 40,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 0
+    }
+   },
+   "choices": [
+    {
+     "index": 0,
+     "message": {
+      "role": "assistant",
+      "content": "391"
+     },
+     "finish_reason": "stop"
+    }
+   ],
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 36,
+    "prompt_ms": 68.1,
+    "prompt_per_token_ms": 1.892,
+    "prompt_per_second": 528.6,
+    "predicted_n": 4,
+    "predicted_ms": 15.0,
+    "predicted_per_token_ms": 3.75,
+    "predicted_per_second": 266.7,
+    "draft_n": 5,
+    "draft_n_accepted": 2
+   }
+  }
+ },
+ "after /status": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "busy": false,
+   "queued": 0,
+   "phase": "answering",
+   "prompt_tokens": 36,
+   "generated": 4,
+   "max_tokens": 60,
+   "reasoning_recoveries": 0,
+   "thinking_budget": null
+  }
+ },
+ "after /slots": {
+  "status": 200,
+  "s": 0.001,
+  "body": [
+   {
+    "id": 0,
+    "n_ctx": 147456,
+    "is_processing": false,
+    "n_prompt_tokens": 36
+   }
+  ]
+ },
+ "after /v1/status": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "service": "strata",
+   "model": "qwen4-35b-a3b-ud-q6_k_xl",
+   "loaded": true,
+   "auto_load": true,
+   "structured_output": {
+    "formats": [
+     "json_object",
+     "json_schema"
+    ],
+    "method": "prompt_and_validate",
+    "constrained_decoding": false,
+    "stream_buffered": true
+   },
+   "engine": "strata-wm-serve-0",
+   "started": 1798023532,
+   "uptime_s": 2,
+   "cache_max_tokens": 147456,
+   "context": {
+    "native": 147456,
+    "max_positions": 147456
+   },
+   "concurrency": {
+    "serving": 1,
+    "requested": 1
+   },
+   "dialects": [
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/responses"
+   ],
+   "vision": {
+    "enabled": true,
+    "available": true,
+    "error": null
+   },
+   "image_generation": {
+    "enabled": false
+   },
+   "activity": {
+    "requests": 3,
+    "in_flight": 0,
+    "last_request_at": 1798023535
+   },
+   "last_timings": {
+    "cache_n": 0,
+    "prompt_n": 36,
+    "prompt_ms": 68.1,
+    "prompt_per_token_ms": 1.892,
+    "prompt_per_second": 528.6,
+    "predicted_n": 4,
+    "predicted_ms": 15.0,
+    "predicted_per_token_ms": 3.75,
+    "predicted_per_second": 266.7,
+    "draft_n": 5,
+    "draft_n_accepted": 2,
+    "at": 1798023535
+   },
+   "vram": {
+    "elastic": false
+   },
+   "machine": {
+    "at": 1798023535,
+    "gpu": {
+     "name": "Quadro RTX 6000 + Quadro RTX 6000",
+     "used_mib": 34690.0,
+     "total_mib": 49152.0,
+     "util_pct": 73.0,
+     "temp_c": 52,
+     "power_w": 239.791
+    },
+    "ram": {
+     "used_gib": 5.4,
+     "total_gib": 125.8
+    }
+   }
+  }
+ },
+ "after /v1/telemetry": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "schema_version": 1,
+   "source": "server-v1",
+   "sampled_at": 1798023535.1113057,
+   "instance": {
+    "boot_time": 1798023532,
+    "server": "strata",
+    "id": "cdd0ed33f29cd1651f4fb4700614acfb",
+    "state": "ready"
+   },
+   "model": {
+    "id": "qwen4-35b-a3b-ud-q6_k_xl",
+    "loaded": true,
+    "context": 147456
+   },
+   "work": {
+    "slots_requested": 1,
+    "slots_effective": 1,
+    "active": 0,
+    "occupied_slots": null,
+    "queued": 0,
+    "waiting": null,
+    "outside_slots": null,
+    "slots": [],
+    "groups": null,
+    "effective_rows_window": null,
+    "batch_active_rows_window": null,
+    "batch_sample_windows": null,
+    "batch_sample_rows": null,
+    "batch_sample_active_rows": null,
+    "batch_sample_span_s": null,
+    "batch_sample_age_s": null,
+    "stage_in_flight": [],
+    "stage_sample_span_s": null,
+    "stage_sample_age_s": null,
+    "requests": [],
+    "requests_omitted": 0,
+    "max_queue": null,
+    "admission_limit": null,
+    "admission_reserved": 0,
+    "admission_rejected": 0,
+    "oldest_queue_s": 0,
+    "queue_timeout_s": null,
+    "queue_timeouts": 0,
+    "client_disconnect_cancels": 0
+   },
+   "rates": {
+    "answer_tok_s": null,
+    "answer_window_s": null,
+    "prefill_tok_s": null,
+    "output_tokens_server_counter": 14
+   },
+   "topology": {
+    "mode": "layer split (configured)",
+    "stages": [],
+    "selected_devices": [
+     0,
+     1
+    ],
+    "replica_devices": [],
+    "replica_stages": [],
+    "configured_split": "auto",
+    "resolved": false,
+    "source": null
+   },
+   "devices": [
+    {
+     "index": 0,
+     "name": "Quadro RTX 6000",
+     "mem_used": 17544904704,
+     "mem_total": 25769803776,
+     "util": 61,
+     "temp": 52,
+     "power": 125.374,
+     "power_limit": 260.0,
+     "pcie_gen": 2,
+     "pcie_gen_max": 2,
+     "pcie_width": 16,
+     "pcie_width_max": 16
+    },
+    {
+     "index": 1,
+     "name": "Quadro RTX 6000",
+     "mem_used": 18830458880,
+     "mem_total": 25769803776,
+     "util": 85,
+     "temp": 48,
+     "power": 114.417,
+     "power_limit": 260.0,
+     "pcie_gen": 2,
+     "pcie_gen_max": 2,
+     "pcie_width": 16,
+     "pcie_width_max": 16
+    }
+   ],
+   "ram": {
+    "used": 5834514432,
+    "total": 135056805888
+   },
+   "recent": [
+    {
+     "id": "20b9d52687ec",
+     "time": 1798023535.024868,
+     "duration_s": 0.1,
+     "finish": "stop",
+     "prompt_tokens": 36,
+     "reused": 0,
+     "output_tokens": 4,
+     "prompt_ms": 68.1,
+     "decode_ms": 15.0,
+     "first_engine_token_s": 0.068
+    },
+    {
+     "id": "e61202decea5",
+     "time": 1798023534.6432736,
+     "duration_s": 0.3,
+     "finish": "stop",
+     "prompt_tokens": 198,
+     "reused": 0,
+     "output_tokens": 8,
+     "prompt_ms": 201.4,
+     "decode_ms": 70.3,
+     "first_engine_token_s": 0.202
+    },
+    {
+     "id": "0f0e45997aed",
+     "time": 1798023534.2511277,
+     "duration_s": 0.3,
+     "finish": "stop",
+     "prompt_tokens": 32,
+     "reused": 0,
+     "output_tokens": 2,
+     "prompt_ms": 216.4,
+     "decode_ms": 36.8,
+     "first_engine_token_s": 0.217
+    }
+   ],
+   "totals": {
+    "since": 1798023532.771891,
+    "requests": 3,
+    "prompt_tokens": 266,
+    "output_tokens": 14
+   },
+   "quality": {
+    "request_correlation": "reported",
+    "batch_window_rows": "unavailable",
+    "batch_window_source": null,
+    "stage_in_flight": "unavailable",
+    "stage_in_flight_source": null,
+    "per_device": "measured",
+    "placement": "unavailable"
+   },
+   "activity": {
+    "last_seq": 15,
+    "events": [
+     {
+      "seq": 1,
+      "at": 1798023534.2510767,
+      "request_id": "0f0e45997aed",
+      "event": "queued"
+     },
+     {
+      "seq": 2,
+      "at": 1798023534.2511265,
+      "request_id": "0f0e45997aed",
+      "event": "admitted"
+     },
+     {
+      "seq": 3,
+      "at": 1798023534.4417515,
+      "request_id": "0f0e45997aed",
+      "event": "reading"
+     },
+     {
+      "seq": 4,
+      "at": 1798023534.46775,
+      "request_id": "0f0e45997aed",
+      "event": "first_token"
+     },
+     {
+      "seq": 5,
+      "at": 1798023534.5046113,
+      "request_id": "0f0e45997aed",
+      "event": "finished",
+      "outcome": "stop"
+     },
+     {
+      "seq": 6,
+      "at": 1798023534.6432347,
+      "request_id": "e61202decea5",
+      "event": "queued"
+     },
+     {
+      "seq": 7,
+      "at": 1798023534.643272,
+      "request_id": "e61202decea5",
+      "event": "admitted"
+     },
+     {
+      "seq": 8,
+      "at": 1798023534.8343434,
+      "request_id": "e61202decea5",
+      "event": "reading"
+     },
+     {
+      "seq": 9,
+      "at": 1798023534.8450003,
+      "request_id": "e61202decea5",
+      "event": "first_token"
+     },
+     {
+      "seq": 10,
+      "at": 1798023534.9154017,
+      "request_id": "e61202decea5",
+      "event": "finished",
+      "outcome": "stop"
+     },
+     {
+      "seq": 11,
+      "at": 1798023535.0248144,
+      "request_id": "20b9d52687ec",
+      "event": "queued"
+     },
+     {
+      "seq": 12,
+      "at": 1798023535.0248666,
+      "request_id": "20b9d52687ec",
+      "event": "admitted"
+     },
+     {
+      "seq": 13,
+      "at": 1798023535.0841322,
+      "request_id": "20b9d52687ec",
+      "event": "reading"
+     },
+     {
+      "seq": 14,
+      "at": 1798023535.0932689,
+      "request_id": "20b9d52687ec",
+      "event": "first_token"
+     },
+     {
+      "seq": 15,
+      "at": 1798023535.1083336,
+      "request_id": "20b9d52687ec",
+      "event": "finished",
+      "outcome": "stop"
+     }
+    ]
+   }
+  }
+ },
+ "after /metrics": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "engine": {
+    "model": "qwen4-35b-a3b",
+    "max_context": 147456,
+    "images": 1,
+    "gen": 1,
+    "engine": "strata-wm-serve-0",
+    "arch": "qwen4exp_q4_lite",
+    "backend": "cuda",
+    "layers": 40,
+    "vocab": 248320,
+    "chunk": 2048,
+    "logit_bias": 1,
+    "logprobs": 1,
+    "session_reuse": 1,
+    "tier": "A",
+    "vram_ranks": 2,
+    "host_ranks": 0,
+    "spec": "mtp",
+    "loop": 0,
+    "bg_sessions": 1,
+    "bg_jobs": 1,
+    "version": "strata-wm-serve-0",
+    "drafting": "off",
+    "drafting_note": ""
+   },
+   "live": {
+    "state": "idle",
+    "queued": 0,
+    "phase": null,
+    "prompt_tokens": null,
+    "prompt_read": null,
+    "prompt_total": null,
+    "generated": null,
+    "max_tokens": null,
+    "elapsed_s": null,
+    "tok_s": null,
+    "tok_s_mean": null,
+    "prefill_tok_s_mean": null,
+    "reused": null,
+    "tok_s_window_s": null
+   },
+   "requests": [
+    {
+     "id": "20b9d52687ec",
+     "projection": null,
+     "time": 1798023535.024868,
+     "duration_s": 0.1,
+     "finish": "stop",
+     "gen": 1,
+     "prompt_tokens": 36,
+     "reused": 0,
+     "output_tokens": 4,
+     "first_engine_token_s": 0.068,
+     "prompt_total": 36,
+     "prompt_read": null,
+     "reasoning_recoveries": 0,
+     "reasoning_repeat_coverage": 0.0,
+     "engine_generated": 4,
+     "prompt_ms": 68.1,
+     "decode_ms": 15.0,
+     "decode_tok_s": 266.7,
+     "hit_rate": null,
+     "pcie_share": null,
+     "ram_blobs": null,
+     "file_blobs": null,
+     "file_mb": null,
+     "drafts_offered": 5,
+     "drafts_accepted": 2
+    },
+    {
+     "id": "e61202decea5",
+     "projection": null,
+     "time": 1798023534.6432736,
+     "duration_s": 0.3,
+     "finish": "stop",
+     "gen": 1,
+     "prompt_tokens": 198,
+     "reused": 0,
+     "output_tokens": 8,
+     "first_engine_token_s": 0.202,
+     "prompt_total": 198,
+     "prompt_read": null,
+     "reasoning_recoveries": 0,
+     "reasoning_repeat_coverage": 0.0,
+     "engine_generated": 8,
+     "prompt_ms": 201.4,
+     "decode_ms": 70.3,
+     "decode_tok_s": 113.8,
+     "hit_rate": null,
+     "pcie_share": null,
+     "ram_blobs": null,
+     "file_blobs": null,
+     "file_mb": null,
+     "drafts_offered": 9,
+     "drafts_accepted": 4
+    },
+    {
+     "id": "0f0e45997aed",
+     "projection": null,
+     "time": 1798023534.2511277,
+     "duration_s": 0.3,
+     "finish": "stop",
+     "gen": 1,
+     "prompt_tokens": 32,
+     "reused": 0,
+     "output_tokens": 2,
+     "first_engine_token_s": 0.217,
+     "prompt_total": 32,
+     "prompt_read": null,
+     "reasoning_recoveries": 0,
+     "reasoning_repeat_coverage": 0.0,
+     "engine_generated": 2,
+     "prompt_ms": 216.4,
+     "decode_ms": 36.8,
+     "decode_tok_s": 54.3,
+     "hit_rate": null,
+     "pcie_share": null,
+     "ram_blobs": null,
+     "file_blobs": null,
+     "file_mb": null,
+     "drafts_offered": 4,
+     "drafts_accepted": 0
+    }
+   ],
+   "conversation_cache": {
+    "enabled": false,
+    "budget_mib": null,
+    "slots": null,
+    "parked": 0,
+    "bytes": 0,
+    "evictions": 0,
+    "parks": 0,
+    "restores": 0,
+    "last_event": null,
+    "last_tokens": null,
+    "last_at": null,
+    "refused": {},
+    "refused_total": 0,
+    "last_refused": null,
+    "disk_on": false,
+    "disk_files": 0,
+    "disk_mib": 0.0,
+    "disk_cap_mib": 0.0,
+    "disk_writes": 0,
+    "disk_reads": 0,
+    "requests": 3,
+    "requests_reused": 0,
+    "reused_tokens": 0,
+    "prompt_tokens": 266,
+    "last_reused": 0,
+    "last_prompt": 36
+   },
+   "requests_kept": 3,
+   "totals": {
+    "since": 1798023532.771891,
+    "requests": 3,
+    "prompt_tokens": 266,
+    "reused": 0,
+    "output_tokens": 14,
+    "prompt_ms": 485.9,
+    "decode_ms": 122.1,
+    "drafts_offered": 18,
+    "drafts_accepted": 6
+   },
+   "hardware": {
+    "gpus": [
+     {
+      "index": 0,
+      "name": "Quadro RTX 6000",
+      "util": 61,
+      "mem_used": 17544904704,
+      "mem_total": 25769803776,
+      "temp": 52,
+      "power": 125.374,
+      "power_limit": 260.0,
+      "pcie_gen": 2,
+      "pcie_gen_max": 2,
+      "pcie_width": 16,
+      "pcie_width_max": 16,
+      "pcie_rx_mb": 0.3330078125,
+      "pcie_tx_mb": 0.380859375,
+      "pcie_own_gen": null,
+      "pcie_path": null
+     },
+     {
+      "index": 1,
+      "name": "Quadro RTX 6000",
+      "util": 85,
+      "mem_used": 18830458880,
+      "mem_total": 25769803776,
+      "temp": 48,
+      "power": 114.417,
+      "power_limit": 260.0,
+      "pcie_gen": 2,
+      "pcie_gen_max": 2,
+      "pcie_width": 16,
+      "pcie_width_max": 16,
+      "pcie_rx_mb": 604.15234375,
+      "pcie_tx_mb": 146.626953125,
+      "pcie_own_gen": null,
+      "pcie_path": null
+     }
+    ],
+    "gpu_util": 73.0,
+    "gpu_mem_used": 36375363584,
+    "gpu_mem_total": 51539607552,
+    "gpu_temp": 52,
+    "gpu_power": 239.791,
+    "gpu_power_limit": 520.0,
+    "gpu_pcie_gen": 2,
+    "gpu_pcie_gen_max": 2,
+    "gpu_pcie_width": 16,
+    "gpu_pcie_width_max": 16,
+    "gpu_pcie_rx_mb": 604.4853515625,
+    "gpu_pcie_tx_mb": 147.0078125,
+    "gpu_pcie_bottleneck": {
+     "card": 0,
+     "gen": 2,
+     "gen_max": 2,
+     "width": 16,
+     "width_max": 16
+    },
+    "cpu": 8.2,
+    "ram_used": 5834514432,
+    "ram_total": 135056805888,
+    "disk_read_mb": 0.0,
+    "disk_write_mb": 0.0,
+    "tok_s": 0.0,
+    "tok_s_mean": 0.0,
+    "prefill_tok_s_mean": null
+   },
+   "hardware_static": {
+    "gpu_name": "Quadro RTX 6000 + Quadro RTX 6000",
+    "gpu_vram_total_mib": null,
+    "gpu_count": 2,
+    "gpu_note": null,
+    "cpu_name": "Intel(R) Xeon(R) CPU           X5690  @ 3.47GHz",
+    "cores": 12,
+    "threads": 24,
+    "sockets": 2,
+    "numa_nodes": 1,
+    "psutil": true
+   },
+   "history": {
+    "gpu_util": [
+     2.5,
+     0.0,
+     73.0
+    ],
+    "gpu_mem_used": [
+     36150968320,
+     36150968320,
+     36375363584
+    ],
+    "gpu_temp": [
+     51,
+     51,
+     52
+    ],
+    "gpu_power": [
+     150.52,
+     150.67,
+     239.79
+    ],
+    "gpu_pcie_rx_mb": [
+     0.57,
+     0.57,
+     604.49
+    ],
+    "cpu": [
+     5.1,
+     4.4,
+     8.2
+    ],
+    "ram_used": [
+     5738610688,
+     5809369088,
+     5834514432
+    ],
+    "disk_read_mb": [
+     null,
+     0.0,
+     0.0
+    ],
+    "tok_s": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "prefill_tok_s_mean": [
+     0.0,
+     0.0,
+     null
+    ]
+   },
+   "time": 1798023535.1121662
+  }
+ },
+ "feed 1": {
+  "status": 200,
+  "s": 0.138,
+  "body": {
+   "fed": 158,
+   "context": 159,
+   "ms": 136.0
+  }
+ },
+ "feed 2": {
+  "status": 200,
+  "s": 0.131,
+  "body": {
+   "fed": 144,
+   "context": 303,
+   "ms": 128.8
+  }
+ },
+ "ask about it": {
+  "status": 200,
+  "s": 0.061,
+  "body": {
+   "id": "chatcmpl-18f3dce10c3fe610-8",
+   "created": 1798023535,
+   "model": "qwen4-35b-a3b-ud-q6_k_xl",
+   "object": "chat.completion",
+   "usage": {
+    "prompt_tokens": 320,
+    "completion_tokens": 2,
+    "total_tokens": 322,
+    "prompt_tokens_details": {
+     "cached_tokens": 302
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 0
+    }
+   },
+   "choices": [
+    {
+     "index": 0,
+     "message": {
+      "role": "assistant",
+      "content": "Anna"
+     },
+     "finish_reason": "stop"
+    }
+   ],
+   "timings": {
+    "cache_n": 302,
+    "prompt_n": 18,
+    "prompt_ms": 46.0,
+    "prompt_per_token_ms": 2.556,
+    "prompt_per_second": 391.3,
+    "predicted_n": 2,
+    "predicted_ms": 12.9,
+    "predicted_per_token_ms": 6.45,
+    "predicted_per_second": 155.0,
+    "draft_n": 4,
+    "draft_n_accepted": 0
+   }
+  }
+ },
+ "unload": {
+  "status": 200,
+  "s": 1.16,
+  "body": {
+   "status": "unloaded"
+  }
+ },
+ "health unloaded": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "status": "ok",
+   "model": "qwen4-35b-a3b-ud-q6_k_xl",
+   "max_context": 147456,
+   "loaded": false,
+   "family": "qwen4",
+   "api_key": false,
+   "service": "strata",
+   "images": true,
+   "image_generation": false,
+   "seamless": "opt-in",
+   "seamless_base": true,
+   "seamless_oversize": true,
+   "seamless_wait": true
+  }
+ },
+ "status unloaded": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "service": "strata",
+   "model": "qwen4-35b-a3b-ud-q6_k_xl",
+   "loaded": false,
+   "auto_load": true,
+   "structured_output": {
+    "formats": [
+     "json_object",
+     "json_schema"
+    ],
+    "method": "prompt_and_validate",
+    "constrained_decoding": false,
+    "stream_buffered": true
+   },
+   "engine": "strata-wm-serve-0",
+   "started": 1798023532,
+   "uptime_s": 6,
+   "cache_max_tokens": 147456,
+   "context": {
+    "native": 147456,
+    "max_positions": 147456
+   },
+   "concurrency": {
+    "serving": 1,
+    "requested": 1
+   },
+   "dialects": [
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/responses"
+   ],
+   "vision": {
+    "enabled": true,
+    "available": true,
+    "error": null
+   },
+   "image_generation": {
+    "enabled": false
+   },
+   "activity": {
+    "requests": 4,
+    "in_flight": 0,
+    "last_request_at": 1798023535
+   },
+   "last_timings": {
+    "cache_n": 302,
+    "prompt_n": 18,
+    "prompt_ms": 46.0,
+    "prompt_per_token_ms": 2.556,
+    "prompt_per_second": 391.3,
+    "predicted_n": 2,
+    "predicted_ms": 12.9,
+    "predicted_per_token_ms": 6.45,
+    "predicted_per_second": 155.0,
+    "draft_n": 4,
+    "draft_n_accepted": 0,
+    "at": 1798023535
+   },
+   "vram": {
+    "elastic": false
+   },
+   "machine": {
+    "at": 1798023539,
+    "gpu": {
+     "name": "Quadro RTX 6000 + Quadro RTX 6000",
+     "used_mib": 1110.0,
+     "total_mib": 49152.0,
+     "util_pct": 0.0,
+     "temp_c": 52,
+     "power_w": 123.292
+    },
+    "ram": {
+     "used_gib": 4.4,
+     "total_gib": 125.8
+    }
+   }
+  }
+ },
+ "ask, which loads": {
+  "status": 200,
+  "s": 35.045,
+  "body": {
+   "id": "chatcmpl-18f3dcea21608d9d-a",
+   "created": 1798023574,
+   "model": "qwen4-35b-a3b-ud-q6_k_xl",
+   "object": "chat.completion",
+   "usage": {
+    "prompt_tokens": 36,
+    "completion_tokens": 4,
+    "total_tokens": 40,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 0
+    }
+   },
+   "choices": [
+    {
+     "index": 0,
+     "message": {
+      "role": "assistant",
+      "content": "391"
+     },
+     "finish_reason": "stop"
+    }
+   ],
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 36,
+    "prompt_ms": 221.0,
+    "prompt_per_token_ms": 6.139,
+    "prompt_per_second": 162.9,
+    "predicted_n": 4,
+    "predicted_ms": 36.2,
+    "predicted_per_token_ms": 9.05,
+    "predicted_per_second": 110.5,
+    "draft_n": 5,
+    "draft_n_accepted": 2
+   }
+  }
+ },
+ "unload again": {
+  "status": 200,
+  "s": 1.193,
+  "body": {
+   "status": "unloaded"
+  }
+ },
+ "load": {
+  "status": 200,
+  "s": 34.281,
+  "body": {
+   "status": "loaded"
+  }
+ },
+ "health loaded": {
+  "status": 200,
+  "s": 0.001,
+  "body": {
+   "status": "ok",
+   "model": "qwen4-35b-a3b-ud-q6_k_xl",
+   "max_context": 147456,
+   "loaded": true,
+   "family": "qwen4",
+   "api_key": false,
+   "service": "strata",
+   "images": true,
+   "image_generation": false,
+   "seamless": "opt-in",
+   "seamless_base": true,
+   "seamless_oversize": true,
+   "seamless_wait": true
+  }
+ }
+}

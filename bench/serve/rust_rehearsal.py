@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""G7: the cutover rehearsal, with the real client. The production launch script (`tools/serve/run-rust.sh 144k`) on port 8080 with the real
+"""G7: the cutover rehearsal, with the real client. Production's own launch script with the switch of `tools/serve/cutover.sh` (a copy), on port 8080 with the real
 engine, vision and seamless, then chatus's own live tests against it, interleaved with the same tests on the Python server production runs now.
 
     /nvme/stratarustus-prod/venv/bin/python bench/serve/rust_rehearsal.py --out bench/runs/rust-server/g7/rehearsal-1 --work SCRATCH \
         --chatus /nvme/stratachatus --order rust,python,python,rust
 
-For a rust round: production is stopped (`llama-ctl use off`), `run-rust.sh 144k` is started the way the service would start it (a copy of production's
+For a rust round: production is stopped (`llama-ctl use off`), the switched `run.sh 144k` is started the way the service would start it (a copy of production's
 seamless directory, so production's own records are not touched), the smoke checks and the chatus tests run, the server is stopped with SIGTERM, and
 production is restored. A python round tests the production server as it is (nothing is stopped). Production is restored at the end whatever happened.
 chatus runs with its own config copied without the keys, and its state directories in the scratch tree.
@@ -127,16 +127,23 @@ def main():
                 if seam.exists():
                     shutil.rmtree(seam)
                 shutil.copytree(PROD / "home/seamless", seam)
-                env = dict(os.environ, STRATA_API_BIN=str(REPO / "crates/strata-api/target/release/strata-api"), STRATA_SEAMLESS_DIR=str(seam),
-                           STRATA_VISION_CFG=str(args.work / f"vision-{label}.json"), STRATA_API_ENGINE_LOG=str(args.work / f"engine-{label}.log"))
+                launch = args.work / "launch"          # production's launcher with the switch on, exactly as the cutover makes it
+                shutil.rmtree(launch, ignore_errors=True)
+                (launch / "bin").mkdir(parents=True)
+                shutil.copy(PROD / "bin/run.sh", launch / "bin/run.sh")
+                cut = dict(os.environ, STRATA_PROD=str(launch), STRATA_API_BUILD=os.environ.get("STRATA_API_BIN", str(REPO / "crates/strata-api/target/release/strata-api")))
+                for step in ("install", "enable"):
+                    subprocess.run(["bash", str(REPO / "tools/serve/cutover.sh"), step], env=cut, check=True)
+                env = dict(os.environ, STRATA_SEAMLESS_DIR=str(seam), STRATA_PROD=str(PROD))
                 env.pop("STRATA_API_KEY", None)
                 log = open(args.work / f"server-{label}.log", "wb")
-                server = subprocess.Popen(["bash", str(REPO / "tools/serve/run-rust.sh"), "144k"], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                server = subprocess.Popen(["bash", str(launch / "bin/run.sh"), "144k"], env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 began = time.time()
                 if not g.wait_health(URL, 600):
                     raise SystemExit("the Rust server did not come up")
                 g.log(f"up after {round(time.time() - began)} s")
                 summary[label] = {"smoke": smoke(out)}
+                subprocess.run([sys.executable, str(HERE / "rust_routes_live.py"), "--url", URL, "--out", str(out / f"routes-{label}.json"), *(["--against", str(out.parent / "routes-python.json")] if (out.parent / "routes-python.json").exists() else [])])
                 g.log(f"smoke: {summary[label]['smoke']}")
             else:
                 summary[label] = {}

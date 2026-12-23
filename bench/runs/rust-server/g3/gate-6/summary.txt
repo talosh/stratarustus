@@ -1,0 +1,123 @@
+EQUAL  plain
+EQUAL  plain-stream
+EQUAL  thinking
+EQUAL  thinking-stream
+EQUAL  system-prompt
+EQUAL  unicode
+EQUAL  stop-string
+EQUAL  tool-call
+EQUAL  tool-call-stream
+EQUAL  tool-loop
+EQUAL  tool-big-write-stream
+EQUAL  tool-big-write-json
+EQUAL  tool-history-undeclared
+EQUAL  stop-string-stream
+EQUAL  tool-thinking
+EQUAL  logprobs
+EQUAL  long-30k
+EQUAL  long-30k-next
+EQUAL  max-tokens-cut
+EQUAL  overflow
+EQUAL  picture-png
+EQUAL  picture-png-stream
+EQUAL  picture-png-again
+EQUAL  picture-jpeg
+EQUAL  picture-webp
+EQUAL  picture-exif-turned
+EQUAL  picture-two
+EQUAL  picture-thinking
+EQUAL  picture-followup
+EQUAL  picture-second-then-first
+EQUAL  picture-tool-result
+DIFF   picture-tool-result-broken
+    python: {"content": "I can't read the contents of the file `chart.png` because it appears to be corrupted or not a valid image file. The system is unable to identify or process it as an image.\n\n", "reasoning": "", "calls": [], "finish": "length", "usage": {"prompt_tokens": 329, "completion_tokens": 40, "total_tokens": 369, "prompt_tokens_details": {"cached_tokens": 247}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.28}
+    rust:   {"content": "I can't read the contents of the file `chart.png` because it appears to be corrupted or not a valid image file. The system is unable to identify or process it as an image.\n\n", "reasoning": "", "calls": [], "finish": "length", "usage": {"prompt_tokens": 330, "completion_tokens": 40, "total_tokens": 370, "prompt_tokens_details": {"cached_tokens": 247}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.373}
+EQUAL  picture-broken-user
+EQUAL  picture-bad-base64
+EQUAL  picture-not-an-image
+EQUAL  picture-no-source
+EQUAL  picture-literal-pad
+EQUAL  cancel
+EQUAL  concurrent
+{'/health': True, '/v1/models': True, '/v1/models/qwen4-35b-a3b-ud-q6_k_xl': True, 'bad-json': True, 'no-messages': True, 'unknown-route': True} routes
+    python: {"/health": {"status": 200, "keys": ["api_key", "family", "image_generation", "images", "loaded", "max_context", "model", "seamless", "seamless_base", "seamless_oversize", "seamless_wait", "service", "status"], "model_ids": null}, "/v1/models": {"status": 200, "keys": ["data", "object"], "model_ids": ["qwen4-35b-a3b-ud-q6_k_xl"]}, "/v1/models/qwen4-35b-a3b-ud-q6_k_xl": {"status": 200, "keys": ["architecture", "context_length", "created", "id", "limit", "max_context_length", "max_model_len", "meta", "object", "owned_by", "status"], "model_ids": null}, "bad-json": {"status": 400}, "no-messages": {"status": 400}, "unknown-route": {"status": 404}}
+    rust:   {"/health": {"status": 200, "keys": ["api_key", "family", "image_generation", "images", "loaded", "max_context", "model", "seamless", "seamless_base", "seamless_oversize", "seamless_wait", "service", "status"], "model_ids": null}, "/v1/models": {"status": 200, "keys": ["data", "object"], "model_ids": ["qwen4-35b-a3b-ud-q6_k_xl"]}, "/v1/models/qwen4-35b-a3b-ud-q6_k_xl": {"status": 200, "keys": ["architecture", "context_length", "created", "id", "limit", "max_context_length", "max_model_len", "meta", "object", "owned_by", "status"], "model_ids": null}, "bad-json": {"status": 400}, "no-messages": {"status": 400}, "unknown-route": {"status": 404}}
+
+python: start 40.0 s
+   plain                    0.35 s  ttft -  usage 33/48
+   plain-stream             0.22 s  ttft 0.02  usage 33/48
+   thinking                 0.14 s  ttft -  usage 38/17
+   thinking-stream          0.07 s  ttft 0.019  usage 38/17
+   system-prompt            0.12 s  ttft -  usage 39/8
+   unicode                  0.12 s  ttft -  usage 36/12
+   stop-string              0.12 s  ttft -  usage 35/19
+   tool-call                0.31 s  ttft -  usage 253/50
+   tool-call-stream         0.25 s  ttft 0.203  usage 250/31
+   tool-loop                0.43 s  ttft -  usage 306/25
+   tool-big-write-stream     4.48 s  ttft 0.197  usage 214/1400
+   tool-big-write-json      4.28 s  ttft -  usage 214/1400
+   tool-history-undeclared     0.53 s  ttft -  usage 253/33
+   stop-string-stream       0.16 s  ttft 0.087  usage 35/37
+   tool-thinking            0.31 s  ttft -  usage 246/45
+   logprobs                 0.14 s  ttft -  usage 26/6
+   long-30k                 6.89 s  ttft -  usage 26225/13
+   long-30k-next            0.12 s  ttft -  usage 26246/2
+   max-tokens-cut           0.10 s  ttft -  usage 31/7
+   overflow                 0.47 s  ttft -  usage None/None
+   picture-png              0.26 s  ttft -  usage 198/8
+   picture-png-stream       0.06 s  ttft 0.024  usage 198/8
+   picture-png-again        0.06 s  ttft -  usage 198/8
+   picture-jpeg             0.28 s  ttft -  usage 198/8
+   picture-webp             0.25 s  ttft -  usage 198/8
+   picture-exif-turned      0.25 s  ttft -  usage 198/8
+   picture-two              0.21 s  ttft -  usage 168/4
+   picture-thinking         0.40 s  ttft -  usage 197/60
+   picture-followup         0.24 s  ttft -  usage 224/2
+   picture-second-then-first     0.37 s  ttft -  usage 384/8
+   picture-tool-result      0.40 s  ttft -  usage 454/16
+   picture-tool-result-broken     0.28 s  ttft -  usage 329/40
+   picture-broken-user      0.00 s  ttft -  usage None/None
+   picture-bad-base64       0.00 s  ttft -  usage None/None
+   picture-not-an-image     0.00 s  ttft -  usage None/None
+   picture-no-source        0.00 s  ttft -  usage None/None
+   picture-literal-pad      0.23 s  ttft -  usage 43/30
+   concurrent               0.15 s  ttft -  usage None/None
+rust: start 37.0 s
+   plain                    0.34 s  ttft -  usage 33/48
+   plain-stream             0.22 s  ttft 0.019  usage 33/48
+   thinking                 0.13 s  ttft -  usage 38/17
+   thinking-stream          0.07 s  ttft 0.018  usage 38/17
+   system-prompt            0.12 s  ttft -  usage 39/8
+   unicode                  0.12 s  ttft -  usage 36/12
+   stop-string              0.12 s  ttft -  usage 35/19
+   tool-call                0.31 s  ttft -  usage 253/50
+   tool-call-stream         0.25 s  ttft 0.205  usage 250/31
+   tool-loop                0.43 s  ttft -  usage 306/25
+   tool-big-write-stream     4.50 s  ttft 0.199  usage 214/1400
+   tool-big-write-json      4.30 s  ttft -  usage 214/1400
+   tool-history-undeclared     0.53 s  ttft -  usage 253/33
+   stop-string-stream       0.16 s  ttft 0.087  usage 35/37
+   tool-thinking            0.30 s  ttft -  usage 246/45
+   logprobs                 0.13 s  ttft -  usage 26/6
+   long-30k                 6.87 s  ttft -  usage 26225/13
+   long-30k-next            0.11 s  ttft -  usage 26246/2
+   max-tokens-cut           0.10 s  ttft -  usage 31/7
+   overflow                 0.36 s  ttft -  usage None/None
+   picture-png              0.25 s  ttft -  usage 198/8
+   picture-png-stream       0.06 s  ttft 0.024  usage 198/8
+   picture-png-again        0.06 s  ttft -  usage 198/8
+   picture-jpeg             0.22 s  ttft -  usage 198/8
+   picture-webp             0.31 s  ttft -  usage 198/8
+   picture-exif-turned      0.30 s  ttft -  usage 198/8
+   picture-two              0.21 s  ttft -  usage 168/4
+   picture-thinking         0.40 s  ttft -  usage 197/60
+   picture-followup         0.24 s  ttft -  usage 224/2
+   picture-second-then-first     0.37 s  ttft -  usage 384/8
+   picture-tool-result      0.40 s  ttft -  usage 454/16
+   picture-tool-result-broken     0.37 s  ttft -  usage 330/40
+   picture-broken-user      0.10 s  ttft -  usage None/None
+   picture-bad-base64       0.00 s  ttft -  usage None/None
+   picture-not-an-image     0.10 s  ttft -  usage None/None
+   picture-no-source        0.00 s  ttft -  usage None/None
+   picture-literal-pad      0.23 s  ttft -  usage 43/30
+   concurrent               0.15 s  ttft -  usage None/None

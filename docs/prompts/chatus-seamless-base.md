@@ -62,3 +62,8 @@ The client is the same for the RTX 6000 and the P5000 host, and client and serve
 
 Do not repair the server and do not weaken a test. Set `CHATUS_SEAMLESS_BASE=0` (whole chat every time, as before), and report the
 command, its output and the server's `X-Strata-Seamless` header.
+
+## A test that fails without the patch too
+
+chatus 0.5.68's own live test `live_strata_stage_preempt_and_activate` (`src/app_context.rs`, near line 3932) fails on this server and is out of date: it expects
+`CacheWarmed` as the first event, but `WarmStream` now comes first. Neither the server nor this patch causes it. Fix the test's expectation; do not work around it in the code.

@@ -2,7 +2,7 @@
 
 Goal (owner): the HTTP server that fronts `strata-wm --serve` moves from Python (upstream `serve/server.py` + our patches +
 `serve/seamless.py`) to Rust, with every optimisation that follows from owning the whole path. Accuracy first: the prompt token ids and the
-replies must be what Python gives (AGENTS.md rules 1 and 2). Production stays the Python server until each gate below is passed.
+replies must be what Python gives (AGENTS.md rules 1 and 2). The gates are below; the cutover has its own section.
 
 ## What the Python server costs (measured, not guessed)
 
@@ -92,21 +92,13 @@ per stage); `STRATA_API_ENGINE_LOG` (the engine's stderr to a file, as the Pytho
 
 ### Cutover (an owner decision: it changes the service)
 
-Nothing is installed. To run the Rust server in production, and to go back:
+`tools/serve/cutover.sh` works on both installations (`STRATA_PROD`: `/nvme/stratarustus-prod` with `bin/run.sh`, `/home/agent/stratarustus-q6-rc2` with
+`run-rc2.sh`). `install` copies the binary and puts one switch before the launcher's last line; that line then runs `strata-api --config <the same file>`
+instead of `serve/server.py` when `<install>/use-rust` exists. Unit, profiles, config files, API key, seamless directory and port stay.
 
-1. `cargo build --release` in `crates/strata-api` (`RUSTFLAGS="-C target-cpu=westmere"`); copy `target/release/strata-api` to `$P/bin/strata-api`
-   and `tools/serve/run-rust.sh` to `$P/bin/run-rust.sh` (`$P` = `/nvme/stratarustus-prod`).
-2. `tools/serve/cutover.sh install` adds one line to `$P/bin/run.sh` (a copy is kept as `run.sh.python`): when the file `$P/use-rust` exists, `run.sh`
-   executes `run-rust.sh` with the same argument, so the unit, `llama-ctl` and the profile names stay as they are.
-3. `touch $P/use-rust; llama-ctl use 144k q6` starts the Rust server. Check `llama-ctl status` (it reads `"api_key":false` from `/health`, which the
-   Rust server writes), `curl :8080/props`, one chat turn and one picture.
-4. Back: `rm $P/use-rust; llama-ctl use 144k q6`. The seamless directory (`home/seamless`: `records.json`, `journal.jsonl`) is shared and in the same
-   formats, so a conversation's compactions carry over in both directions.
-
-Not in the Rust server (the Python server has them; nothing on this host calls them, see the inventory): the tool-markup retry (did not fire once in
-the production log of Dec 15-23), `/v1/messages`, `/v1/responses`, `/completion`, `/slots`, `/v1/status`, `/v1/feed`, `/v1/vram`, `/v1/telemetry`,
-`response_format`, MCP, the web UI routes, hardware telemetry in `/metrics`, the read-ahead after a reply (`STRATA_SEAMLESS_PREWARM`, off in production).
-Requests that use a field Rust does not act on are refused with a 400 that names it.
+1. `RUSTFLAGS="-C target-cpu=westmere" cargo build --release` in `crates/strata-api`; `cutover.sh install --dry-run`, `install`, `enable`.
+2. Restart the unit (`llama-ctl use 144k q6`; P5000: `llama-ctl use rc2-144k`). Check `/health`, one text turn, one picture, one tool call.
+3. Back: `cutover.sh disable` and restart. `records.json` / `journal.jsonl` are the same formats, so compactions carry over both ways.
 
 ### Earlier notes (2026-12-22)
 
@@ -123,7 +115,6 @@ Requests that use a field Rust does not act on are refused with a 400 that names
 - Preparation time, same requests (`corpus-3.json`; Python's figure is the whole HTTP request incl. the mock engine, so it is an upper bound):
   91,827-token tool loop Rust 116 ms against Python 210 ms; 31,671 tokens 40 ms against 78 ms; small requests under 1 ms. A cold encode is
   1.3 us/token in Rust; the bigger saving is not parsing and not re-rendering what did not change (design point 2), which is still to do.
-- Known gaps: see the feature inventory below.
 
 - **Normalisation and hash chain in Rust** (`crates/strata-api/src/normalize.rs`; `bench/serve/rust_chain_check.py`): the server's message
   normalisation (parts, refusals, images, tool-argument repair incl. cut / single-quoted / non-JSON text, tool-result reordering, late
@@ -180,38 +171,29 @@ Requests that use a field Rust does not act on are refused with a 400 that names
   `X-Strata-Seamless` header, the wait comments of a stream, `records.json`, the journal, `/v1/seamless`. **66 / 66 equal**: two compactions in a row
   (the second carries the first memory), a `strata_base` request against the first, a memory without its sections (job fails, planned again), a
   memory that points back (written again), and waiting requests as JSON and as stream (4.4 s each; early header `on; job=waiting`).
-  Differences on purpose: the read-ahead after a reply (`STRATA_SEAMLESS_PREWARM`) is not ported; the job lines are handled at the tick. Needs
-  the real engine next (G3-style soak with the job lines) before it counts.
-- **Scale of what is left, measured from the Python source:** `server.py` is 10.7K lines. Besides the parts above, what a request can still reach
-  and Rust does not do: see the inventory below.
 
 ## Feature inventory (Rust against the Python server, 2026-12-23)
 
-| Area | State |
+Every route and run-config key the Python server has for this engine was listed from its source and is either here or named under "not here".
+Checked by `bench/serve/rust_api_check.py`: whole bodies, response headers, stream events and the engine lines, both servers on the mock engine, 611 comparisons.
+
+| Area | Cases equal |
 |---|---|
-| `/v1/chat/completions`, text, thinking, stop strings, `stream_options`, usage, logprobs | done, equal on the corpus |
-| what chatus reads: `return_progress` (`prompt_progress` chunks), `timings`, usage placement, `strata_checkpoint:false`, `/props`, `/v1/models`, `/health` | done, **50 / 50 equal** (`rust_chatus_check.py`, G2c), and chatus's own live tests pass (G7) |
-| tools: typed parameters, recovery forms, aliases, calls in the reasoning, streamed arguments, history tools | done, equal on the corpus |
-| reasoning budget (+ aliases), answer room, wrap-up, forced `tool_choice` after the thinking, repeated-token stop | done, **48 / 48 equal** (`rust_passes_check.py`, G2b) |
-| request queue (one turn at a time, keep-alive comments, a gone client never takes the turn) | done |
-| prompt, sampling and the GEN line | done, equal on 119 request shapes, and on 5,500 random requests over HTTP (status, 400 message, engine line: `rust_fuzz_http.py`, T083) |
-| seamless: request side (`strata_base`, view, header, hash chain with cache) | done |
-| seamless: the compaction jobs (`JOB` lines, summary, rebuild, journal, pacing, wait, `/v1/seamless`) | done, equal to Python on the job mock (66 / 66); two real-engine soaks of 25 min (below) |
-| pictures (`image_url` data / file / http(s), `GENI`, picture keys, the resident reader, tool pictures left out when unreadable) | done, **17 / 18 equal** on the real engine (`rust_real_gate.py --pictures`; the 18th differs only by a Python object address in a note) |
-| keyless start (`STRATA_API_KEY` unset), as the Python server | done |
-| the tool-markup retry (`ToolMarkupHold`: the reply's end written again once when it ends in markup that is no call) | **not done**; it did not fire once in the production log of Dec 15-23 |
-| loop recovery, the reasoning-close retry, non-finite-logits retry | not done (off in production / never seen in the log) |
-| `/v1/responses`, `/v1/messages` (+ `count_tokens`), `/completion` | not done; no client on this host calls them (chatus, ikuri and dzambala use `/v1/chat/completions`) |
-| `/metrics` (JSON, `?requests=all`, Prometheus by `Accept: text/plain` or `?format=prometheus`), `/metrics/prometheus` | done: keys, counts and the Prometheus names equal to Python's; the hardware telemetry, the conversation-cache view and batch slots are not there |
-| `/slots`, `/v1/status`, `/v1/feed`, `/v1/vram`, `/v1/telemetry` | not done (`/health`, `/props`, `/v1/models`, `/metrics` done) |
-| context fit (`fit_max_tokens`: 8-token slack, 1,024-token answer floor, the 400 text) and `token_limit` validation | done, equal on 13 `max_tokens` shapes and 5 context rooms |
-| resilience: engine killed (stream and idle), reader killed, client leaves, SIGTERM | done, G5 |
-| embeddings proxy (the engine serves its own listener), MCP, structured output (`response_format`), `/v1/images/generations`, the web UI routes | not done |
-| the engine protocol's newer lines (`JOB` etc. and `RESUME` / `PP` / `DONE` timing done) | done |
+| `/v1/chat/completions`: text, thinking, tools and their recovery forms, stop, usage, logprobs, `allowed_token_ids`, budgets, forced calls | corpus 119, fuzz 5,500, passes 48, markup 42, what chatus reads 50 |
+| `response_format` (`json_object`, `json_schema`) | 44 |
+| `/v1/messages`, `count_tokens` | 93 |
+| `/v1/responses` | 133 |
+| page files, `/settings`, `/config`, `/status`, `/slots`, `/props`, `/v1/models`, `/v1/status`, `/v1/telemetry`, `/metrics` (+ Prometheus, hardware), `/load`, `/unload`, `/v1/feed`, `/v1/vram`, Host / Origin rules, CORS | 166 |
+| settings: request monitor, aliases, strict model, `fit_max_tokens`, default budget and sampling, `env_to_user`, `anthropic_thinking`, trusted / CORS origins | 38 |
+| several API keys, the telemetry key | 68 |
+| lazy load, idle unload, `before_load` | 13 |
+| `max_queue`, `queue_timeout` | 12 |
+| seamless: view, `strata_base`, jobs, wait, read-ahead after a reply | jobs 93, hash chain 119 |
+| pictures, live text, unload / load, engine killed, client gone | on the real engine: `rust_real_gate.py`, `rust_routes_live.py`, `rust_resilience.py` |
 
-## First steps (this branch, `rust-server`)
+**Not here.** Refused at the start when a config asks for it, never ignored:
+- other engines' parts: batch slots (`parallel`), `replicas`, `split_serve`, slot files, Inkling / Hy4 / Ling keys, `vram_elastic`, the Loop adapter;
+- side programs: MCP tools in the web page, image generation;
+- opt-in extras nobody here has on: per-key limits (`api_keys`), `reasoning_loop_recovery`, `reasoning_close_retry`, `codex_*`.
 
-1. ~~G0~~, ~~G1 (text)~~: done.
-2. Per-message render and token cache keyed by the message hash (design point 2); the corpus must stay equal.
-3. Drive the real engine from the Rust server (`bench/serve/rust_real_gate.py`; gate 1 found the differences now fixed, a second run is due).
-4. ~~The seamless job machine~~ (mock-equal); a real-engine soak of it (`bench/serve/seamless_soak.py` against the Rust server), then pictures.
+`json_schema` is checked as "one JSON object", not against the schema: so does the Python server here, whose venv has no `jsonschema`.
