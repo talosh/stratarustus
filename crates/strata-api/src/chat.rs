@@ -20,6 +20,8 @@ const THINK_END: &str = "</think>";
 const REASONING_WRAP_UP: &str = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n";
 /// A run of one token this long is a degenerate output, not an answer (`repeat_stop_tokens`, #606).
 const REPEAT_STOP_TOKENS: usize = 256;
+/// No progress chunk for the last tokens of a prompt read (`PP_DONE_TAIL`).
+const PP_DONE_TAIL: usize = 64;
 /// The smallest max_tokens that gets the answer-room budget, and the answer's least reserve (ANSWER_ROOM_MIN_CAP, ANSWER_RESERVE_MIN).
 const ANSWER_ROOM_MIN_CAP: usize = 1024;
 const ANSWER_RESERVE_MIN: usize = 512;
@@ -180,6 +182,18 @@ fn explicit_budget(extra: &Map<String, Value>) -> Result<Option<usize>, ApiError
     Ok((whole > 0).then_some(whole as usize))
 }
 
+/// Python truthiness of a JSON value (`bool(req.get(..))`)
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+    }
+}
+
 /// `answer_room` (the run config's switch, default on): STRATA_API_ANSWER_ROOM=0 turns the answer-room budget off.
 fn answer_room() -> bool {
     !matches!(std::env::var("STRATA_API_ANSWER_ROOM").as_deref(), Ok("0" | "off" | "false"))
@@ -265,10 +279,10 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
 }
 
 /// Fields the Python server acts on that this one does not do yet: refused, so that nothing is silently ignored.
-const UNSUPPORTED: [&str; 21] = [
+const UNSUPPORTED: [&str; 20] = [
     "response_format",
     "strata_effort", "stop_sequences", "allowed_token_ids", "loop_passes", "ignore_eos", "n_predict", "strata_mcp", "strata_prefix",
-    "strata_min_completion_tokens", "return_progress", "reserve_mib", "max_output_tokens", "functions", "function_call", "thinking", "output_config",
+    "strata_min_completion_tokens", "reserve_mib", "max_output_tokens", "functions", "function_call", "thinking", "output_config",
     "loop_cd_omega", "loop_cd_thinking", "parallel_tool_calls_required", "image_generation",
 ];
 
@@ -379,6 +393,9 @@ pub fn generate_for(request: &mut Request, prompt_ids: Vec<u32>, thinking: bool,
         return Err(bad("top_logprobs requires logprobs"));
     }
     Ok(Generate {
+        progress: request.stream && truthy(request.extra.get("return_progress")),
+        // "strata_checkpoint": false - a one-shot call whose turn no later request extends: no conversation checkpoint for it (#830)
+        no_checkpoint: request.extra.get("strata_checkpoint") == Some(&Value::Bool(false)),
         prompt_ids,
         max_tokens,
         temperature: request
@@ -588,6 +605,8 @@ async fn finish(
             slot: None,
             first: None,
             done: 0,
+            progress: request.stream && truthy(request.extra.get("return_progress")),
+            spent: Spent::default(),
         },
     };
     if let Some(opening) = forced.filter(|_| !thinking) {
@@ -634,9 +653,10 @@ async fn finish(
                             calls.push((call.id, call.name, args));
                         }
                     }
+                    Delta::Progress(_) => {}
                 }
             }
-            if let Some((finish, usage)) = done {
+            if let Some((finish, usage, timed)) = done {
                 if finish != "tool_calls" {
                     calls.retain(|c| serde_json::from_str::<Value>(&c.2).is_ok());
                 }
@@ -658,13 +678,14 @@ async fn finish(
                 if request.logprobs {
                     choice["logprobs"] = Value::Object(logprobs);
                 }
-                return Ok(Some(with_header(json_response(
-                    StatusCode::OK,
-                    json!({
-                        "id": response.id, "created": response.created, "model": response.model.as_ref(),
-                        "object": "chat.completion", "usage": usage, "choices": [choice]
-                    }),
-                ), &seam_header)));
+                let mut body = json!({
+                    "id": response.id, "created": response.created, "model": response.model.as_ref(),
+                    "object": "chat.completion", "usage": usage, "choices": [choice]
+                });
+                if let Some(timed) = timed {
+                    body["timings"] = timed;
+                }
+                return Ok(Some(with_header(json_response(StatusCode::OK, body), &seam_header)));
             }
         }
     }
@@ -682,20 +703,21 @@ impl Completion {
             "function": {"name": call.name, "arguments": py_dumps(&Value::Object(call.arguments.clone()))}})
     }
 
-    fn chunk(&self, choices: Value, usage: Option<Value>) -> String {
+    fn chunk_value(&self, choices: Value, usage: Option<Value>) -> Value {
         let mut value = json!({"id": self.id, "created": self.created, "model": self.model.as_ref(),
             "object": "chat.completion.chunk", "choices": choices});
         if let Some(usage) = usage {
             value["usage"] = usage;
         }
-        value.to_string()
+        value
     }
 
-    fn delta(&self, delta: Value, finish: Option<&str>, include_usage: bool) -> String {
-        self.chunk(
-            json!([{"index": 0, "delta": delta, "finish_reason": finish}]),
-            include_usage.then_some(Value::Null),
-        )
+    fn chunk(&self, choices: Value, usage: Option<Value>) -> String {
+        self.chunk_value(choices, usage).to_string()
+    }
+
+    fn delta(&self, delta: Value, finish: Option<&str>) -> String {
+        self.chunk(json!([{"index": 0, "delta": delta, "finish_reason": finish}]), None)
     }
 }
 
@@ -728,16 +750,13 @@ async fn stream(
                         json!({"error": {"type":"server_error","message":error.1}}).to_string(),
                     ))
                     .await;
+                let _ = out.send(Some("[DONE]".into())).await;
                 return;
             }
         };
         if !opened && (!deltas.is_empty() || done.is_some()) {
             opened = true;
-            let role = response.delta(
-                json!({"role": "assistant", "content": ""}),
-                None,
-                include_usage,
-            );
+            let role = response.delta(json!({"role": "assistant", "content": ""}), None);
             if out.send(Some(role)).await.is_err() {
                 return;
             }
@@ -767,6 +786,15 @@ async fn stream(
                     index += 1;
                     json!({"tool_calls": [tool]})
                 }
+                Delta::Progress(progress) => {
+                    // an empty delta with llama.cpp's field beside the choices
+                    let mut chunk = response.chunk_value(json!([{"index": 0, "delta": {}, "finish_reason": null}]), None);
+                    chunk["prompt_progress"] = progress;
+                    if out.send(Some(chunk.to_string())).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
             };
             let mut choice = json!({"index": 0, "delta": delta, "finish_reason": null});
             if let Some(logprobs) = logprobs {
@@ -774,7 +802,7 @@ async fn stream(
             }
             if out
                 .send(Some(
-                    response.chunk(json!([choice]), include_usage.then_some(Value::Null)),
+                    response.chunk(json!([choice]), None),
                 ))
                 .await
                 .is_err()
@@ -782,12 +810,16 @@ async fn stream(
                 return;
             }
         }
-        if let Some((finish, usage)) = done {
-            if out
-                .send(Some(response.delta(json!({}), Some(finish), include_usage)))
-                .await
-                .is_ok()
-            {
+        if let Some((finish, usage, timed)) = done {
+            // the finish chunk carries llama.cpp's `timings`; the usage rides on it too unless the client asked for its own chunk (stream_options)
+            let mut last = response.chunk_value(json!([{"index": 0, "delta": {}, "finish_reason": finish}]), None);
+            if !include_usage {
+                last["usage"] = usage.clone();
+            }
+            if let Some(timed) = timed {
+                last["timings"] = timed;
+            }
+            if out.send(Some(last.to_string())).await.is_ok() {
                 if include_usage
                     && out
                         .send(Some(response.chunk(json!([]), Some(usage))))
@@ -858,9 +890,45 @@ struct Passes {
     /// the first pass's prompt and reused tokens: what the usage reports (a later pass reads the earlier ones' output as prompt)
     first: Option<(usize, usize)>,
     done: usize,
+    /// `return_progress` on a stream: the engine's PP lines become `prompt_progress` chunks
+    progress: bool,
+    /// what the engine's DONE lines add up to over the passes (llama.cpp's `timings`)
+    spent: Spent,
 }
 
-type Terminal = (&'static str, Value);
+/// The engine's own clock summed over a reply's passes (Python `request_stats`).
+#[derive(Default)]
+struct Spent {
+    prompt_ms: f64,
+    decode_ms: f64,
+    generated: usize,
+    drafted: usize,
+    accepted: usize,
+}
+
+/// Python `round(x, digits)` for the figures of `timings`
+fn round_to(x: f64, digits: i32) -> f64 {
+    let m = 10f64.powi(digits);
+    (x * m).round() / m
+}
+
+/// llama.cpp's `timings` for the reply (Python `request_timings`): `prompt_tokens` and the reused prefix are the first pass's, `predicted_n` is
+/// the reply's token count, the clocks and the engine's own count of tokens are summed over the passes.
+fn timings(prompt_tokens: usize, cache_n: usize, predicted_n: usize, spent: &Spent) -> Value {
+    let prompt_n = prompt_tokens.saturating_sub(cache_n);
+    let (prompt_ms, decode_ms) = (spent.prompt_ms, spent.decode_ms);
+    let per = |n: usize, ms: f64, digits: i32| (n > 0).then(|| json!(round_to(ms / n as f64, digits))).unwrap_or(Value::Null);
+    let rate = |n: usize, ms: f64| (n > 0 && ms > 0.0).then(|| json!(round_to(n as f64 / (ms / 1000.0), 1))).unwrap_or(Value::Null);
+    json!({
+        "cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round_to(prompt_ms, 1),
+        "prompt_per_token_ms": per(prompt_n, prompt_ms, 3), "prompt_per_second": rate(prompt_n, prompt_ms),
+        "predicted_n": predicted_n, "predicted_ms": round_to(decode_ms, 1),
+        "predicted_per_token_ms": per(spent.generated, decode_ms, 3), "predicted_per_second": rate(spent.generated, decode_ms),
+        "draft_n": spent.drafted, "draft_n_accepted": spent.accepted,
+    })
+}
+
+type Terminal = (&'static str, Value, Option<Value>);
 type AnnotatedDelta = (Delta, Option<Vec<Value>>);
 
 impl Reader {
@@ -957,12 +1025,28 @@ impl Reader {
                 }
                 Ok((deltas, None))
             }
+            Event::Progress { read, total, cache, ms } => {
+                // Python `prompt_progress`: nothing to say before the first line or for the last 64 tokens of the read
+                if !self.passes.progress || total == 0 || total - read.min(total) <= PP_DONE_TAIL {
+                    return Ok((Vec::new(), None));
+                }
+                Ok((vec![(Delta::Progress(json!({"total": total, "cache": cache, "processed": read, "time_ms": ms})), None)], None))
+            }
             Event::Done {
                 completion_tokens,
                 prompt_tokens,
                 reused_tokens,
                 finish_reason,
+                prompt_ms,
+                decode_ms,
+                drafted,
+                accepted,
             } => {
+                self.passes.spent.prompt_ms += prompt_ms;
+                self.passes.spent.decode_ms += decode_ms;
+                self.passes.spent.generated += completion_tokens;
+                self.passes.spent.drafted += drafted;
+                self.passes.spent.accepted += accepted;
                 self.passes.done += 1;
                 if self.passes.first.is_none() {
                     self.passes.first = Some((prompt_tokens, reused_tokens));
@@ -998,6 +1082,7 @@ impl Reader {
                 };
                 // later passes read the earlier ones' output as prompt: the usage keeps the first pass's figures
                 let (prompt_tokens, reused_tokens) = self.passes.first.unwrap_or((prompt_tokens, reused_tokens));
+                let timed = timings(prompt_tokens, reused_tokens, completion_tokens, &self.passes.spent);
                 // the turn is given up here, not when the client has read the last chunk
                 self.passes.slot = None;
                 // Python: "tool_calls" only for a turn that ended on its own with every announced call finished; a call cut off keeps the engine's reason
@@ -1017,6 +1102,7 @@ impl Reader {
                             "prompt_tokens_details": {"cached_tokens": reused_tokens},
                             "completion_tokens_details": {"reasoning_tokens": self.thinking}
                         }),
+                        Some(timed),
                     )),
                 ))
             }
@@ -1172,6 +1258,8 @@ enum Delta {
     /// stream_tools: a piece of that call's JSON arguments
     ToolArgs(String, String),
     Tool(Call),
+    /// llama.cpp's `prompt_progress` (only when the client asked with `return_progress`): the prompt is being read
+    Progress(Value),
 }
 
 /// The Python server's `StopMatcher`: the answer's text cut at the first stop string; what could still be the start of one is held back.

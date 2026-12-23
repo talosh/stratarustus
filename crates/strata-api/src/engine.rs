@@ -31,6 +31,8 @@ pub struct Job {
     pub command: String,
     pub logprobs: bool,
     pub events: mpsc::Sender<Event>,
+    /// send `Event::Progress` for the engine's PP lines
+    pub progress: bool,
     /// shared: a reply of several passes (a wrap-up, a forced call) holds it from the first pass to the last, so no other request takes the turn between them
     pub slot: Arc<OwnedSemaphorePermit>,
     pub stop_request: oneshot::Receiver<()>,
@@ -49,6 +51,23 @@ pub enum Event {
         prompt_tokens: usize,
         finish_reason: String,
         reused_tokens: usize,
+        /// the engine's own clock for this pass (not part of the internal route's output): llama.cpp's `timings` are made from them
+        #[serde(skip)]
+        prompt_ms: f64,
+        #[serde(skip)]
+        decode_ms: f64,
+        #[serde(skip)]
+        drafted: usize,
+        #[serde(skip)]
+        accepted: usize,
+    },
+    /// the prompt is being read (a PP line), only for a job that asked (`Job::progress`): llama.cpp's `prompt_progress`
+    Progress {
+        read: usize,
+        total: usize,
+        /// the reused prefix (the engine's RESUME line)
+        cache: usize,
+        ms: usize,
     },
     Error {
         message: &'static str,
@@ -205,6 +224,8 @@ impl Engine {
         )
         .await??;
         let mut can_stop = true;
+        // the reused prefix, from the RESUME line before the prompt is read
+        let mut resumed = 0usize;
         loop {
             let line = tokio::select! {
                 line = timeout(PROGRESS_TIMEOUT, self.read_line()) => line??,
@@ -228,6 +249,22 @@ impl Engine {
             };
             if is_job_line(&line) {
                 let _ = side.lines.send(line);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("RESUME ") {
+                resumed = rest.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                continue;
+            }
+            if job.progress && line.starts_with("PP ") {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if let (Some(read), Some(total)) = (f.get(1).and_then(|n| n.parse().ok()), f.get(2).and_then(|n| n.parse().ok())) {
+                    let ms = f.get(3).and_then(|n| n.parse::<f64>().ok()).unwrap_or(0.0) as usize;
+                    let event = Event::Progress { read, total, cache: resumed, ms };
+                    if timeout(PROGRESS_TIMEOUT, job.events.send(event)).await?.is_err() {
+                        timeout(STOP_TIMEOUT, self.stop(side)).await??;
+                        return Ok(None);
+                    }
+                }
                 continue;
             }
             let Some(mut event) = parse_event(&line)? else {
@@ -334,12 +371,16 @@ fn parse_event(line: &str) -> io::Result<Option<Event>> {
             id: id.parse().map_err(|_| invalid())?,
             probabilities: None,
         })),
-        ["DONE", made, prompt, _, _, finish @ ("stop" | "length" | "cancel"), _, _, reused, ..] => {
+        ["DONE", made, prompt, prompt_ms, decode_ms, finish @ ("stop" | "length" | "cancel"), accepted, drafted, reused, ..] => {
             Ok(Some(Event::Done {
                 completion_tokens: made.parse().map_err(|_| invalid())?,
                 prompt_tokens: prompt.parse().map_err(|_| invalid())?,
                 finish_reason: (*finish).to_owned(),
                 reused_tokens: reused.parse().map_err(|_| invalid())?,
+                prompt_ms: prompt_ms.parse().unwrap_or(0.0),
+                decode_ms: decode_ms.parse().unwrap_or(0.0),
+                drafted: drafted.parse().unwrap_or(0),
+                accepted: accepted.parse().unwrap_or(0),
             }))
         }
         ["ERR", ..] => Ok(Some(Event::Error {

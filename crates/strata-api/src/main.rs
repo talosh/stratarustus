@@ -83,6 +83,25 @@ impl Api {
         self.context.load(Ordering::Acquire)
     }
 
+    /// llama.cpp's `/props` (Python `_props`): the context, the model card's sampling for a thinking request, one slot, the chat template
+    fn props(&self) -> Value {
+        let mut props = json!({
+            "default_generation_settings": {"n_ctx": self.context(), "params": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "n_predict": -1}},
+            "total_slots": 1,
+            "model_alias": self.model.as_ref(),
+            "chat_template": include_str!("../qwen4_chat_template.jinja").replace("\r\n", "\n"), // Python reads the file in text mode: LF
+            "chat_template_caps": {"supports_tools": true, "supports_tool_calls": true, "supports_system_role": true,
+                                   "supports_parallel_tool_calls": true, "supports_preserve_reasoning": true},
+            "modalities": {"vision": false},
+            "models_autoload": true,
+            "is_sleeping": false,
+        });
+        if let Ok(path) = env::var("STRATA_API_MODEL_PATH") {
+            props["model_path"] = json!(path);
+        }
+        props
+    }
+
     fn model(&self) -> Value {
         let context = self.context();
         json!({
@@ -163,6 +182,18 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
                 None => json!({"mode": env::var("STRATA_SEAMLESS").unwrap_or_else(|_| "opt-in".into()), "started": false}),
             },
         )),
+        (&Method::GET, "/props") => {
+            api.authorize(request.headers())?;
+            // `?model=NAME`: only the served model (Python: svc.model_names())
+            let asked = request.uri().query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("model="))).map(str::to_owned);
+            if asked.as_deref().is_some_and(|m| m != api.model.as_ref()) {
+                return Err(api_error(StatusCode::NOT_FOUND, "model not found"));
+            }
+            if !api.loaded() {
+                return Err(api_error(StatusCode::SERVICE_UNAVAILABLE, "the engine is not running"));
+            }
+            Ok(json_response(StatusCode::OK, api.props()))
+        }
         (&Method::GET, "/v1/models" | "/models") => {
             api.authorize(request.headers())?;
             let data = if api.loaded() {
@@ -191,7 +222,7 @@ async fn route(api: Api, request: Request<Incoming>) -> Result<HttpResponse, Api
             let (headers, body) = read_body(&api, request).await?;
             chat::handle(api.clone(), headers, body).await
         }
-        _ => Err(api_error(StatusCode::NOT_FOUND, "route not found")),
+        _ => Err(api_error(StatusCode::NOT_FOUND, "not found")),
     }
 }
 
@@ -252,6 +283,12 @@ struct Generate {
     penalty_last_n: Option<i64>,
     logit_bias: Option<std::collections::BTreeMap<u32, f32>>,
     logprobs: Option<u8>,
+    /// ask the engine for the prompt's progress (`return_progress` on a stream)
+    #[serde(skip)]
+    progress: bool,
+    /// `strata_checkpoint: false`: a one-shot call whose turn no later request extends, so the engine keeps no conversation checkpoint for it
+    #[serde(skip)]
+    no_checkpoint: bool,
 }
 
 impl Generate {
@@ -301,6 +338,9 @@ impl Generate {
         }
         if last_n != 64 {
             write!(line, " penalty_last_n={last_n}").unwrap();
+        }
+        if self.no_checkpoint {
+            line.push_str(" ckpt=0");
         }
         if let Some(k) = self.logprobs {
             if k > 20 {
@@ -382,6 +422,7 @@ fn submit_pass(
     let (events, rx) = mpsc::channel(32);
     let (stop, stop_request) = tokio::sync::oneshot::channel();
     let logprobs = request.logprobs.is_some();
+    let progress = request.progress;
     let api = api.clone();
     tokio::spawn(async move {
         let wait = Duration::from_secs(
@@ -411,7 +452,7 @@ fn submit_pass(
                 slot
             }
         };
-        let job = Job { command, logprobs, events: events.clone(), slot, stop_request };
+        let job = Job { command, logprobs, events: events.clone(), progress, slot, stop_request };
         tokio::select! {
             sent = api.jobs.send(job) => {
                 if sent.is_err() {
@@ -475,6 +516,7 @@ async fn generate(api: Api, request: Generate) -> Result<HttpResponse, ApiError>
                 return Ok(json_response(StatusCode::OK, body));
             }
             Event::Error { message } => return Err(api_error(StatusCode::BAD_GATEWAY, message)),
+            Event::Progress { .. } => {} // only a job that asked gets them; this route does not
         }
     }
     Err(unavailable())
