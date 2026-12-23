@@ -271,10 +271,19 @@ async fn request_json<T: serde::de::DeserializeOwned>(
 async fn read_body(api: &Api, request: Request<Incoming>) -> Result<(HeaderMap, Bytes), ApiError> {
     api.authorize(request.headers())?;
     let headers = request.headers().clone();
-    let body = tokio::time::timeout(
-        Duration::from_secs(120),
-        Limited::new(request.into_body(), BODY_LIMIT).collect(),
-    )
+    // read straight into one buffer of the announced size (a chat re-sent whole is tens of megabytes: no second copy of it); an announced size is
+    // believed up to 256 MB, past that the buffer grows with what arrives
+    let announced = headers.get(hyper::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<usize>().ok()).unwrap_or(0).min(256 << 20);
+    let body = tokio::time::timeout(Duration::from_secs(120), async {
+        let mut body = Limited::new(request.into_body(), BODY_LIMIT);
+        let mut buffer = Vec::with_capacity(announced);
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame?.into_data() {
+                buffer.extend_from_slice(&data);
+            }
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(buffer)
+    })
     .await
     .map_err(|_| api_error(StatusCode::REQUEST_TIMEOUT, "request body timed out"))?
     .map_err(|err| {
@@ -284,7 +293,7 @@ async fn read_body(api: &Api, request: Request<Incoming>) -> Result<(HeaderMap, 
             api_error(StatusCode::BAD_REQUEST, "could not read request body")
         }
     })?;
-    Ok((headers, body.to_bytes()))
+    Ok((headers, body.into()))
 }
 
 async fn serve_connection(api: Api, io: impl AsyncRead + AsyncWrite + Unpin) {

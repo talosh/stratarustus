@@ -598,15 +598,13 @@ pub fn parse(body: &[u8]) -> Result<Parsed, ApiError> {
         Some(value) => normalize_logit_bias(value, VOCAB_FOR_BIAS.load(std::sync::atomic::Ordering::Relaxed)).map_err(bad)?,
         None => Default::default(),
     };
-    let messages = crate::normalize::normalize(&raw).map_err(bad)?;
-    lap("normalise", &mut clock);
     let Some(object) = raw.as_object_mut() else { return Err(bad("invalid request body")) };
+    // the parsed messages are used up: their strings move into the normalised ones (66 MB at the scale of a long chat)
+    let given = object.remove("messages");
+    let messages = crate::normalize::normalize_owned(given, object.get("tools")).map_err(bad)?;
+    lap("normalise", &mut clock);
     if messages.is_empty() {
         return Err(bad("messages must be a non-empty list: send at least one message"));
-    }
-    // the parsed messages are 66 MB at the scale of a long chat: freeing them takes tens of milliseconds, which the request need not wait for
-    if let Some(parsed) = object.remove("messages") {
-        std::thread::spawn(move || drop(parsed));
     }
     let tools = crate::normalize::tools_of(&Value::Object(object.clone())).map_err(bad)?;
     object.insert("tools".into(), Value::Array(tools));

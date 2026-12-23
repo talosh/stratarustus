@@ -44,6 +44,12 @@ pub struct History {
     pub messages: Arc<Vec<Value>>,
 }
 
+impl Drop for History {
+    fn drop(&mut self) {
+        crate::normalize::let_go(std::mem::take(&mut self.messages));
+    }
+}
+
 pub struct View {
     pub messages: Vec<Value>,
     pub replaced: usize,

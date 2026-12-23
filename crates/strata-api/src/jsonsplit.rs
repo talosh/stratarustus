@@ -114,6 +114,7 @@ fn value_end(b: &[u8], i: usize) -> Option<usize> {
 }
 
 fn split(b: &[u8]) -> Option<Value> {
+    let mut clock = std::time::Instant::now();
     let mut i = skip_ws(b, 0);
     if b.get(i) != Some(&b'{') {
         return None;
@@ -121,8 +122,6 @@ fn split(b: &[u8]) -> Option<Value> {
     i = skip_ws(b, i + 1);
     let mut object = Map::new();
     let mut elements: Option<Vec<(usize, usize)>> = None;
-    let mut slot = 0usize; // where `messages` sits among the keys, to put it back
-    let mut keys = 0usize;
     if b.get(i) == Some(&b'}') {
         return None; // an empty object: nothing to split
     }
@@ -159,7 +158,6 @@ fn split(b: &[u8]) -> Option<Value> {
             }
             i += 1; // the ]
             elements = Some(spans);
-            slot = keys;
             object.insert(key, Value::Null); // its place; filled in below
         } else {
             let end = value_end(b, i)?;
@@ -167,7 +165,6 @@ fn split(b: &[u8]) -> Option<Value> {
             object.insert(key, value);
             i = end;
         }
-        keys += 1;
         i = skip_ws(b, i);
         match b.get(i) {
             Some(b',') => i = skip_ws(b, i + 1),
@@ -182,7 +179,7 @@ fn split(b: &[u8]) -> Option<Value> {
         return None;
     }
     let spans = elements?;
-    let _ = slot;
+    crate::chat::lap("  json: find the messages", &mut clock);
     // cut the elements into pieces of about the same number of bytes, one thread each
     let total: usize = spans.iter().map(|(s, e)| e - s).sum();
     let workers = std::thread::available_parallelism().map_or(1, |p| p.get()).min(12).min((total / CHUNK_MIN).max(1));

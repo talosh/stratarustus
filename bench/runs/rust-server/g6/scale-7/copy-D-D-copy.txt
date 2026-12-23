@@ -1,0 +1,24 @@
+copy: warm 0.32 s   next-turn 0.32 s | cold 1.02 s | RSS 468 MB, peak 613 MB
+   find the messages: 
+   json parse: 104 65 74 69 74 72 74 
+   normalise: 106 97 93 59 54 58 55 
+   seamless expand: 607 34 40 73 34 66 34 
+   seamless observe: 22 4 36 4 32 4 32 
+D: warm 0.23 s   next-turn 0.23 s | cold 0.95 s | RSS 361 MB, peak 422 MB
+   find the messages: 48 47 46 46 46 46 46 
+   json parse: 96 95 88 70 69 74 72 
+   normalise: 40 42 42 42 43 43 44 
+   seamless expand: 618 14 14 14 14 14 14 
+   seamless observe: 19 4 4 4 4 4 4 
+D: warm 0.23 s   next-turn 0.23 s | cold 0.97 s | RSS 359 MB, peak 420 MB
+   find the messages: 48 47 46 46 46 46 46 
+   json parse: 103 89 89 70 70 72 73 
+   normalise: 40 42 41 42 42 43 43 
+   seamless expand: 616 13 13 13 14 15 14 
+   seamless observe: 19 4 4 4 4 4 4 
+copy: warm 0.32 s   next-turn 0.32 s | cold 1.05 s | RSS 481 MB, peak 633 MB
+   find the messages: 
+   json parse: 104 66 67 70 72 72 75 
+   normalise: 106 98 93 51 57 60 58 
+   seamless expand: 609 35 36 72 35 4 73 34 
+   seamless observe: 22 4 39 4 37 4 37 

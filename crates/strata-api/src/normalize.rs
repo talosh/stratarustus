@@ -36,69 +36,77 @@ fn truthy(v: Option<&Value>) -> bool {
     }
 }
 
-/// `_object_list`: a list of objects; a string is decoded as JSON first; null / missing is empty.
-fn object_list(value: Option<&Value>, name: &str) -> R<Vec<Map<String, Value>>> {
-    let decoded;
-    let value = match value {
-        None | Some(Value::Null) => return Ok(Vec::new()),
-        Some(Value::String(s)) => {
-            decoded = serde_json::from_str::<Value>(s)
-                .map_err(|_| format!("{name} must be a list of objects (a string was sent that is not JSON)"))?;
-            &decoded
-        }
-        Some(v) => v,
-    };
-    match value {
-        Value::Array(items) if items.iter().all(Value::is_object) => {
-            Ok(items.iter().map(|v| v.as_object().unwrap().clone()).collect())
-        }
-        _ => Err(format!("{name} must be a list of objects")),
+/// The value of `key`, moved out of the map (null is left in its place).
+fn take(m: &mut Map<String, Value>, key: &str) -> Option<Value> {
+    m.get_mut(key).map(Value::take)
+}
+
+/// A string value's text, moved; "" for anything else.
+fn take_str(m: &mut Map<String, Value>, key: &str) -> String {
+    match take(m, key) {
+        Some(Value::String(s)) => s,
+        _ => String::new(),
     }
 }
 
+/// `_object_list`: a list of objects; a string is decoded as JSON first; null / missing is empty.
+fn object_list(value: Option<Value>, name: &str) -> R<Vec<Map<String, Value>>> {
+    let value = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(s)) => serde_json::from_str::<Value>(&s)
+            .map_err(|_| format!("{name} must be a list of objects (a string was sent that is not JSON)"))?,
+        Some(v) => v,
+    };
+    let wrong = || format!("{name} must be a list of objects");
+    let Value::Array(items) = value else { return Err(wrong()) };
+    items.into_iter().map(|v| if let Value::Object(o) = v { Ok(o) } else { Err(wrong()) }).collect()
+}
+
 /// `_check_parts`: content is null, a string or a list of parts; a refusal part is read as text.
-fn check_parts(content: Option<&Value>, path: &str) -> R<Value> {
+fn check_parts(content: Option<Value>, path: impl Fn() -> String) -> R<Value> {
     match content {
         None | Some(Value::Null) => Ok(Value::Null),
-        Some(Value::String(s)) => Ok(Value::String(s.clone())),
-        Some(Value::Array(parts)) => {
-            let mut out = parts.clone();
-            for (j, part) in parts.iter().enumerate() {
-                let Some(p) = part.as_object() else { continue };
+        Some(text @ Value::String(_)) => Ok(text),
+        Some(Value::Array(mut parts)) => {
+            for (j, part) in parts.iter_mut().enumerate() {
+                let Some(p) = part.as_object_mut() else { continue };
                 let kind = p.get("type");
                 if is_text_part(kind) && p.contains_key("text") && !p["text"].is_string() {
-                    return Err(format!("{path}[{j}].text must be a string"));
+                    return Err(format!("{}[{j}].text must be a string", path()));
                 }
                 if kind.and_then(Value::as_str) == Some("refusal") {
-                    let refusal = match p.get("refusal") {
-                        Some(v) if truthy(Some(v)) => v.clone(),
-                        _ => Value::String(String::new()),
-                    };
+                    let refusal = if truthy(p.get("refusal")) { p["refusal"].take() } else { Value::String(String::new()) };
                     if !refusal.is_string() {
-                        return Err(format!("{path}[{j}].refusal must be a string"));
+                        return Err(format!("{}[{j}].refusal must be a string", path()));
                     }
                     let mut o = Map::new();
                     o.insert("type".into(), "text".into());
                     o.insert("text".into(), refusal);
-                    out[j] = Value::Object(o);
+                    *part = Value::Object(o);
                 }
             }
-            Ok(Value::Array(out))
+            Ok(Value::Array(parts))
         }
-        Some(_) => Err(format!("{path} must be a string or an array of content parts")),
+        Some(_) => Err(format!("{} must be a string or an array of content parts", path())),
     }
 }
 
-fn text_of(content: &Value) -> String {
+/// The text of a checked content: its text parts joined. The first one's string is moved (nearly always the only one), the rest are added to it.
+fn text_of(content: Value) -> String {
     match content {
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(Value::as_object)
-            .filter(|p| is_text_part(p.get("type")))
-            .map(|p| p.get("text").and_then(Value::as_str).unwrap_or(""))
-            .collect(),
+        Value::String(s) => s,
+        Value::Array(mut parts) => {
+            let mut out = String::new();
+            for p in parts.iter_mut().filter_map(Value::as_object_mut).filter(|p| is_text_part(p.get("type"))) {
+                let text = take_str(p, "text");
+                if out.is_empty() {
+                    out = text;
+                } else {
+                    out.push_str(&text);
+                }
+            }
+            out
+        }
         _ => String::new(),
     }
 }
@@ -107,40 +115,39 @@ fn has_image(content: &Value) -> bool {
     content.as_array().is_some_and(|a| a.iter().any(|p| p.as_object().is_some_and(|p| is_image_part(p.get("type")))))
 }
 
-fn image_source(part: &Map<String, Value>) -> String {
-    let s = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string).unwrap_or_default();
+fn image_source(part: &mut Map<String, Value>) -> String {
     if part.get("type").and_then(Value::as_str) == Some("image") {
-        let empty = Map::new();
-        let src = part.get("source").and_then(Value::as_object).unwrap_or(&empty);
+        let Some(src) = part.get_mut("source").and_then(Value::as_object_mut) else { return String::new() };
         if src.get("type").and_then(Value::as_str) == Some("base64") {
             let media = src.get("media_type").and_then(Value::as_str).unwrap_or("image/png");
-            return format!("data:{media};base64,{}", s(src.get("data")));
+            return format!("data:{media};base64,{}", src.get("data").and_then(Value::as_str).unwrap_or(""));
         }
-        let url = s(src.get("url"));
-        return if url.is_empty() { s(src.get("path")) } else { url };
+        let url = take_str(src, "url");
+        return if url.is_empty() { take_str(src, "path") } else { url };
     }
-    match part.get("image_url") {
-        Some(Value::Object(o)) => s(o.get("url")),
-        other => s(other),
+    match part.get_mut("image_url") {
+        Some(Value::Object(o)) => take_str(o, "url"),
+        _ => take_str(part, "image_url"),
     }
 }
 
-fn parts_of(content: &Value) -> Value {
-    if !has_image(content) {
+fn parts_of(content: Value) -> Value {
+    if !has_image(&content) {
         return Value::String(text_of(content));
     }
+    let Value::Array(parts) = content else { unreachable!("has_image: an array") };
     let mut items = Vec::new();
-    for part in content.as_array().unwrap() {
-        let Some(p) = part.as_object() else { continue };
+    for part in parts {
+        let Value::Object(mut p) = part else { continue };
         if is_image_part(p.get("type")) {
             let mut o = Map::new();
             o.insert("type".into(), "image".into());
-            o.insert("source".into(), Value::String(image_source(p)));
+            o.insert("source".into(), Value::String(image_source(&mut p)));
             items.push(Value::Object(o));
         } else if is_text_part(p.get("type")) && p.contains_key("text") {
             let mut o = Map::new();
             o.insert("type".into(), "text".into());
-            o.insert("text".into(), p.get("text").cloned().unwrap_or(Value::String(String::new())));
+            o.insert("text".into(), p["text"].take());
             items.push(Value::Object(o));
         }
     }
@@ -390,7 +397,7 @@ fn declared_parameters(tools: Option<&Value>, name: Option<&str>) -> Option<Hash
     None
 }
 
-fn tool_arguments(raw: Option<&Value>, declared: Option<&HashSet<String>>) -> Value {
+fn tool_arguments(raw: Option<Value>, declared: Option<&HashSet<String>>) -> Value {
     let wrap = |text: String| {
         let mut o = Map::new();
         o.insert("arguments".into(), Value::String(text));
@@ -399,20 +406,20 @@ fn tool_arguments(raw: Option<&Value>, declared: Option<&HashSet<String>>) -> Va
     match raw {
         None | Some(Value::Null) => Value::Object(Map::new()),
         Some(Value::String(s)) if s.trim().is_empty() => Value::Object(Map::new()),
-        Some(v @ Value::Object(_)) => v.clone(),
-        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+        Some(v @ Value::Object(_)) => v,
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(&s) {
             Ok(v @ Value::Object(_)) => v,
-            Ok(_) => wrap(s.clone()),
+            Ok(_) => wrap(s),
             Err(_) => {
                 if declared.is_none_or(|d| !d.contains("arguments")) {
-                    if let Some(cut) = cut_arguments(s) {
+                    if let Some(cut) = cut_arguments(&s) {
                         return Value::Object(cut);
                     }
                 }
-                wrap(s.clone())
+                wrap(s)
             }
         },
-        Some(other) => wrap(dumps(other, false)),
+        Some(other) => wrap(dumps(&other, false)),
     }
 }
 
@@ -422,46 +429,41 @@ fn tool_arguments(raw: Option<&Value>, declared: Option<&HashSet<String>>) -> Va
 /// What one message becomes, and its call ids (the message's own, and its tool calls').
 type PerMessage = (Value, (Value, Vec<Value>));
 
-/// One message of the request (`openai_to_messages`' loop body). Reads the message where it is (no copy of it); a string content is copied once.
-fn normalize_one(req: &Value, i: usize, m: &Map<String, Value>) -> R<PerMessage> {
-    let mut role = m.get("role").cloned().unwrap_or(Value::Null);
+/// One message of the request (`openai_to_messages`' loop body). The message is used up: its strings (content, thinking, arguments) are moved into the
+/// normalised message, not copied, because a chat that is re-sent whole has tens of megabytes of them.
+fn normalize_one(tools: Option<&Value>, i: usize, mut m: Map<String, Value>) -> R<PerMessage> {
+    let mut role = take(&mut m, "role").unwrap_or(Value::Null);
     if role.as_str() == Some("developer") {
         role = Value::String("system".into());
     }
     let images = matches!(role.as_str(), Some("user" | "tool" | "assistant"));
-    let content = match m.get("content") {
-        // the usual case: a string is text for every role (no image to find), so it is copied once, as it is
-        Some(Value::String(s)) => Value::String(s.clone()),
-        other => {
-            let content = check_parts(other, &format!("messages[{i}].content"))?;
-            if images { parts_of(&content) } else { Value::String(text_of(&content)) }
-        }
-    };
+    let content = check_parts(take(&mut m, "content"), || format!("messages[{i}].content"))?;
+    let content = if images { parts_of(content) } else { Value::String(text_of(content)) };
+    let call_id = if role.as_str() == Some("tool") { take(&mut m, "tool_call_id").unwrap_or(Value::Null) } else { Value::Null };
     let mut out = Map::new();
-    out.insert("role".into(), role.clone());
+    out.insert("role".into(), role);
     out.insert("content".into(), content);
-    let call_id = if role.as_str() == Some("tool") { m.get("tool_call_id").cloned().unwrap_or(Value::Null) } else { Value::Null };
     if truthy(m.get("reasoning_content")) {
-        out.insert("reasoning_content".into(), m["reasoning_content"].clone());
+        out.insert("reasoning_content".into(), m["reasoning_content"].take());
     }
     let mut call_ids = Vec::new();
     if truthy(m.get("tool_calls")) {
         let mut calls = Vec::new();
-        for c in object_list(m.get("tool_calls"), "tool_calls")? {
-            let fun = match c.get("function") {
-                None => &c,
-                Some(Value::Object(f)) => f,
+        for mut c in object_list(take(&mut m, "tool_calls"), "tool_calls")? {
+            call_ids.push(take(&mut c, "id").unwrap_or(Value::Null));
+            let mut fun = match c.get_mut("function") {
+                None => c,
+                Some(Value::Object(f)) => std::mem::take(f),
                 Some(_) => return Err("tool_calls must be a list of objects (each with a \"function\" object)".into()),
             };
-            let name = fun.get("name");
-            let declared = declared_parameters(req.get("tools"), name.and_then(Value::as_str));
+            let name = take(&mut fun, "name").unwrap_or(Value::Null);
+            let declared = declared_parameters(tools, name.as_str());
             let mut f = Map::new();
-            f.insert("name".into(), name.cloned().unwrap_or(Value::Null));
-            f.insert("arguments".into(), tool_arguments(fun.get("arguments"), declared.as_ref()));
+            f.insert("name".into(), name);
+            f.insert("arguments".into(), tool_arguments(take(&mut fun, "arguments"), declared.as_ref()));
             let mut call = Map::new();
             call.insert("function".into(), Value::Object(f));
             calls.push(Value::Object(call));
-            call_ids.push(c.get("id").cloned().unwrap_or(Value::Null));
         }
         out.insert("tool_calls".into(), Value::Array(calls));
     }
@@ -471,46 +473,46 @@ fn normalize_one(req: &Value, i: usize, m: &Map<String, Value>) -> R<PerMessage>
 /// Messages this many or more are normalised on several threads (each message is independent; the order of the result and of the first error stay).
 const PARALLEL_FROM: usize = 256;
 
+/// `normalize_owned` for a request that is kept (the checks and tests): works on a copy of its messages.
 pub fn normalize(req: &Value) -> R<Vec<Value>> {
-    normalize_on(req, None)
+    normalize_on(req.get("messages").cloned(), req.get("tools"), None)
 }
 
-/// `normalize`, on `workers` threads (None: as many as the history is worth).
-fn normalize_on(req: &Value, workers: Option<usize>) -> R<Vec<Value>> {
-    let decoded;
-    let list: &[Value] = match req.get("messages") {
-        None | Some(Value::Null) => &[],
-        Some(value) => {
-            let value = match value {
-                Value::String(text) => {
-                    decoded = serde_json::from_str::<Value>(text)
-                        .map_err(|_| "messages must be a list of objects (a string was sent that is not JSON)".to_string())?;
-                    &decoded
-                }
-                other => other,
-            };
-            match value {
-                Value::Array(items) if items.iter().all(Value::is_object) => items.as_slice(),
-                _ => return Err("messages must be a list of objects".into()),
-            }
+/// The request's `messages` (taken out of it) and its `tools`: the normalised messages.
+pub fn normalize_owned(messages: Option<Value>, tools: Option<&Value>) -> R<Vec<Value>> {
+    normalize_on(messages, tools, None)
+}
+
+/// `normalize_owned`, on `workers` threads (None: as many as the history is worth).
+fn normalize_on(messages: Option<Value>, tools: Option<&Value>, workers: Option<usize>) -> R<Vec<Value>> {
+    let value = match messages {
+        None | Some(Value::Null) => Value::Array(Vec::new()),
+        Some(Value::String(text)) => {
+            serde_json::from_str::<Value>(&text).map_err(|_| "messages must be a list of objects (a string was sent that is not JSON)".to_string())?
         }
+        Some(other) => other,
+    };
+    let mut list = match value {
+        Value::Array(items) if items.iter().all(Value::is_object) => items,
+        _ => return Err("messages must be a list of objects".into()),
+    };
+    let one = |i: usize, m: &mut Value| {
+        let Value::Object(m) = m.take() else { unreachable!("checked above") };
+        normalize_one(tools, i, m)
     };
     let n = list.len();
     let workers = workers.unwrap_or(if n >= PARALLEL_FROM { std::thread::available_parallelism().map_or(1, |p| p.get()).min(8) } else { 1 });
     let mut done: Vec<R<PerMessage>> = Vec::with_capacity(n);
     if workers <= 1 {
-        done.extend(list.iter().enumerate().map(|(i, m)| normalize_one(req, i, m.as_object().expect("checked above"))));
+        done.extend(list.iter_mut().enumerate().map(|(i, m)| one(i, m)));
     } else {
         let chunk = n.div_ceil(workers);
+        let one = &one;
         let parts: Vec<Vec<R<PerMessage>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = list
-                .chunks(chunk)
+                .chunks_mut(chunk)
                 .enumerate()
-                .map(|(c, items)| {
-                    scope.spawn(move || {
-                        items.iter().enumerate().map(|(j, m)| normalize_one(req, c * chunk + j, m.as_object().expect("checked above"))).collect::<Vec<_>>()
-                    })
-                })
+                .map(|(c, items)| scope.spawn(move || items.iter_mut().enumerate().map(|(j, m)| one(c * chunk + j, m)).collect::<Vec<_>>()))
                 .collect();
             handles.into_iter().map(|h| h.join().expect("a normalise worker panicked")).collect()
         });
@@ -545,6 +547,11 @@ fn order_tool_results(messages: &mut Vec<Value>, ids: &mut Vec<(Value, Vec<Value
         while j < n && messages[j]["role"].as_str() == Some("tool") {
             j += 1;
         }
+        // the results are in their calls' order (nearly always): nothing to move, and nothing to build to find that out
+        if i > 0 && messages[i - 1]["role"].as_str() == Some("assistant") && ids[i - 1].1.len() == j - i && ids[i - 1].1.iter().zip(&ids[i..j]).all(|(c, (r, _))| c == r) {
+            i = j;
+            continue;
+        }
         let calls: Vec<Value> = if i > 0 && messages[i - 1]["role"].as_str() == Some("assistant") { ids[i - 1].1.clone() } else { Vec::new() };
         let results: Vec<Value> = ids[i..j].iter().map(|(c, _)| c.clone()).collect();
         let good = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
@@ -553,11 +560,14 @@ fn order_tool_results(messages: &mut Vec<Value>, ids: &mut Vec<(Value, Vec<Value
             let rs: HashSet<&str> = results.iter().filter_map(Value::as_str).collect();
             if cs.len() == calls.len() && rs.len() == results.len() && cs == rs {
                 let rank = |id: &Value| calls.iter().position(|c| c == id).unwrap();
-                let mut run: Vec<(Value, (Value, Vec<Value>))> = (i..j).map(|k| (messages[k].clone(), ids[k].clone())).collect();
-                run.sort_by_key(|(_, (id, _))| rank(id));
-                for (k, (m, d)) in (i..j).zip(run) {
-                    messages[k] = m;
-                    ids[k] = d;
+                // nearly always in the calls' order already: nothing to do then (the results are most of a tool chat's text)
+                if !results.iter().map(rank).is_sorted() {
+                    let mut run: Vec<(Value, (Value, Vec<Value>))> = (i..j).map(|k| (messages[k].take(), std::mem::take(&mut ids[k]))).collect();
+                    run.sort_by_key(|(_, (id, _))| rank(id));
+                    for (k, (m, d)) in (i..j).zip(run) {
+                        messages[k] = m;
+                        ids[k] = d;
+                    }
                 }
             }
         }
@@ -609,7 +619,7 @@ pub fn tools_of(req: &Value) -> R<Vec<Value>> {
     if !truthy(value) {
         return Ok(Vec::new());
     }
-    let list = object_list(value, "tools").map_err(|_| format!("tools must be a list of tool objects, each {shape}"))?;
+    let list = object_list(value.cloned(), "tools").map_err(|_| format!("tools must be a list of tool objects, each {shape}"))?;
     let mut tools = Vec::new();
     for (i, t) in list.into_iter().enumerate() {
         let function = if t.get("type").and_then(Value::as_str) == Some("function") { t.get("function").cloned().unwrap_or(Value::Object(t.clone())) } else { Value::Object(t.clone()) };
@@ -890,6 +900,41 @@ pub fn chain(messages: &[Value], h0: &[u8]) -> Vec<String> {
 
 /// The hash chain of the last few conversations, so that a request which continues one only hashes what is new (`seamless._chain`,
 /// T069): the entry keeps the normalised messages it hashed and their chain; the common start of a new list and a kept one is taken over.
+/// Give up a history. When this was its last holder and it is long, it is freed on a thread of its own: freeing tens of megabytes in small pieces takes
+/// tens of milliseconds, which a request should not wait for.
+pub fn let_go(messages: std::sync::Arc<Vec<Value>>) {
+    if let Some(list) = std::sync::Arc::into_inner(messages).filter(|list| list.len() >= PARALLEL_FROM) {
+        std::thread::spawn(move || drop(list));
+    }
+}
+
+/// How many messages at the start of the two lists are equal. A long history is compared on several threads (each finds the first difference in its part).
+fn common_prefix(a: &[Value], b: &[Value]) -> usize {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let first = |a: &[Value], b: &[Value]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    // another conversation differs early: found without threads
+    let head = n.min(64);
+    let same = first(&a[..head], &b[..head]);
+    if same < head || n < PARALLEL_FROM {
+        return same + if same == head { first(&a[head..], &b[head..]) } else { 0 };
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |p| p.get()).min(8);
+    let chunk = n.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = a.chunks(chunk).zip(b.chunks(chunk)).map(|(x, y)| (x.len(), scope.spawn(move || first(x, y)))).collect();
+        let mut total = 0;
+        for (len, part) in parts {
+            let same = part.join().expect("a comparing worker panicked");
+            total += same;
+            if same < len {
+                break;
+            }
+        }
+        total
+    })
+}
+
 pub struct ChainCache {
     keep: usize,
     entries: std::sync::Mutex<Vec<Entry>>,
@@ -921,7 +966,7 @@ impl ChainCache {
                 let common = if std::sync::Arc::ptr_eq(&e.messages, messages) {
                     messages.len()
                 } else {
-                    e.messages.iter().zip(messages.iter()).take_while(|(a, b)| a == b).count()
+                    common_prefix(&e.messages, messages)
                 };
                 if common > best.map_or(0, |b| b.1) {
                     best = Some((k, common));
@@ -943,12 +988,14 @@ impl ChainCache {
         if let Some((k, n)) = best {
             if let Some(e) = entries.get(k) {
                 if n * 2 >= e.messages.len() && std::sync::Arc::ptr_eq(&e.messages, &entries[k].messages) {
-                    entries.remove(k);
+                    let_go(entries.remove(k).messages);
                 }
             }
         }
         entries.insert(0, entry);
-        entries.truncate(self.keep);
+        while entries.len() > self.keep {
+            entries.pop().map(|e| let_go(e.messages));
+        }
         (out, taken)
     }
 }
@@ -1059,19 +1106,19 @@ mod tests {
             });
         }
         let request = json!({"model": "x", "messages": messages, "tools": [{"type": "function", "function": {"name": "sh", "parameters": {"properties": {"cmd": {"type": "string"}}}}}]});
-        let plain = normalize_on(&request, Some(1)).unwrap();
+        let plain = normalize_on(request.get("messages").cloned(), request.get("tools"), Some(1)).unwrap();
         assert_eq!(plain.len(), 901);
         for workers in [2, 3, 8, 64] {
-            assert_eq!(normalize_on(&request, Some(workers)).unwrap(), plain, "{workers} workers");
+            assert_eq!(normalize_on(request.get("messages").cloned(), request.get("tools"), Some(workers)).unwrap(), plain, "{workers} workers");
         }
         // errors: the first message in order that is refused, whichever thread meets it first
         let mut bad = request.clone();
         bad["messages"][700]["content"] = json!({"not": "parts"});
         bad["messages"][100]["content"] = json!(5);
-        let one = normalize_on(&bad, Some(1)).unwrap_err();
+        let one = normalize_on(bad.get("messages").cloned(), bad.get("tools"), Some(1)).unwrap_err();
         assert!(one.contains("messages[100]"), "{one}");
         for workers in [2, 8] {
-            assert_eq!(normalize_on(&bad, Some(workers)).unwrap_err(), one);
+            assert_eq!(normalize_on(bad.get("messages").cloned(), bad.get("tools"), Some(workers)).unwrap_err(), one);
         }
     }
 
@@ -1123,6 +1170,42 @@ mod tests {
         assert_eq!(Value::Object(c), json!({"a": 1, "b": "hel"}));
         assert!(cut_arguments("{cut").is_none());
         assert_eq!(Value::Object(cut_arguments("{\"pa").unwrap()), json!({}));
+    }
+
+    #[test]
+    fn common_prefix_equals_the_plain_count() {
+        let base: Vec<Value> = (0..3000).map(|i| json!({"role": "user", "content": format!("m{i}")})).collect();
+        let plain = |a: &[Value], b: &[Value]| a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        for at in [0, 1, 63, 64, 65, 374, 375, 376, 1500, 2998, 2999] {
+            let mut other = base.clone();
+            other[at]["content"] = json!("changed");
+            assert_eq!(common_prefix(&base, &other), at);
+            other[2999]["content"] = json!("changed too"); // the first difference counts
+            assert_eq!(common_prefix(&base, &other), at);
+        }
+        for n in [0, 1, 64, 100, 255, 256, 257, 2999, 3000] {
+            assert_eq!(common_prefix(&base, &base[..n]), plain(&base, &base[..n]));
+            assert_eq!(common_prefix(&base[..n], &base), n);
+        }
+    }
+
+    #[test]
+    fn tool_results_go_in_their_calls_order() {
+        let call = |id: &str| json!({"id": id, "function": {"name": "f", "arguments": "{}"}});
+        let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": format!("result {id}")});
+        let texts = |results: &[&str]| {
+            let mut m = vec![json!({"role": "user", "content": "go"}), json!({"role": "assistant", "content": null, "tool_calls": [call("a"), call("b"), call("c")]})];
+            m.extend(results.iter().map(|r| result(r)));
+            m.push(json!({"role": "user", "content": "next"}));
+            let out = normalize(&json!({"messages": m})).unwrap();
+            assert_eq!(out.last().unwrap()["content"], "next");
+            out[2..out.len() - 1].iter().map(|m| m["content"].as_str().unwrap()[7..].to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&["a", "b", "c"]), ["a", "b", "c"]);
+        assert_eq!(texts(&["c", "a", "b"]), ["a", "b", "c"]);
+        assert_eq!(texts(&["c", "a"]), ["c", "a"]); // one is missing: left as sent
+        assert_eq!(texts(&["b", "a", "a"]), ["b", "a", "a"]); // not the calls' ids: left as sent
+        assert_eq!(texts(&["b", "a", "x"]), ["b", "a", "x"]);
     }
 
     #[test]
