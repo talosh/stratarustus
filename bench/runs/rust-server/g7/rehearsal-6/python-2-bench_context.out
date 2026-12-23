@@ -1,0 +1,20 @@
+
+running 2 tests
+test bench_context::bench_replay_final ... ok
+0.5.64 turn {"error":null,"estimate_before":70444,"maintenance_during_turn":["segment"],"prompt_tokens":70661,"reply":"OK","reply_done_s":19.197861158,"server_id":"bbf05acc5eec","server_prompt_ms":18961.4,"server_reused":0,"ttft_s":19.185335234,"turn":1}
+0.5.64 gap after turn 1: ["segment"]
+0.5.64 turn {"error":null,"estimate_before":74407,"maintenance_during_turn":["segment"],"prompt_tokens":73601,"reply":"OK","reply_done_s":1.556748134,"server_id":"b13b6ee853e8","server_prompt_ms":947.1,"server_reused":70657,"ttft_s":1.544694069,"turn":2}
+0.5.64 gap after turn 2: ["segment"]
+0.5.64 turn {"error":null,"estimate_before":77348,"maintenance_during_turn":["segment"],"prompt_tokens":76537,"reply":"OK","reply_done_s":1.135199277,"server_id":"5c4569f1db6f","server_prompt_ms":959.6,"server_reused":73597,"ttft_s":1.119494254,"turn":3}
+0.5.64 gap after turn 3: ["segment"]
+0.5.64 turn {"error":null,"estimate_before":80278,"maintenance_during_turn":["segment"],"prompt_tokens":79489,"reply":"OK","reply_done_s":1.207774199,"server_id":"c94d2f0557a1","server_prompt_ms":971.9,"server_reused":76533,"ttft_s":1.191948759,"turn":4}
+0.5.64 gap after turn 4: ["segment"]
+0.5.64 turn {"error":null,"estimate_before":79660,"maintenance_during_turn":["segment"],"prompt_tokens":79624,"reply":"1. RL-4821\n2. 7319\n3. BLUE HERON\n4. config/flags/rollout-v3.","reply_done_s":0.738132556,"server_id":"8f8526065f63","server_prompt_ms":171.0,"server_reused":79485,"ttft_s":0.332842901,"turn":5}
+test bench_context::bench_context has been running for over 60 seconds
+0.5.64 total 56s, facts 10/10, restarted false
+test bench_context::bench_context ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 652 filtered out; finished in 63.45s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running unittests src/main.rs (/tmp/claude-1001/s/592477851625/scratchpad/reh6w/chatus-target/debug/deps/chatus-08b53571adfb1a95)

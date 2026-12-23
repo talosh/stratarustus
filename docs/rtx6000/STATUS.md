@@ -44,12 +44,13 @@ in `serve/server.py` an automatic budget of about half of `max_tokens` when the 
 request 0.11 s, was 2.7 s+), and the `strata_base` protocol lets the client send only what follows the compacted part
 (`docs/SEAMLESS_BASE_PROTOCOL.md`, prompt for chatus `docs/prompts/chatus-seamless-base.md`). Offline 71 tests; staging end to end under the stub. **Not deployed to
 production** (the owner asked for the branches): `tools/seamless/server/seamless.py`, `seamless_memory.md`, and `patch -p1 < server-seamless-base.patch` in `terminal/`.
-**Rust server (branch `rust-server`, `docs/RUST_SERVER.md`; ledger T071-T078): ready for an owner decision, not installed.** Against the Python server production runs it matches on
-119 / 119 request shapes, 50 / 50 chatus-visible checks, 66 / 66 seamless job-machine comparisons, several clients at once (identical), engine / reader / client failures (G5),
-and chatus's own live tests on the production launch script (ABBA, facts 10 / 10, warm first token 1.03-1.07 s vs 1.11-1.14 s). Real-engine soaks: 25 min docs-only with pictures
-(143 / 143 turns, recall 7 / 7), 15 min agent mode with thinking (151 / 151, task recall 11 / 11, no failed compaction); server RSS 68-83 MB (Python 214-220 MB). On the 66 MB chat a turn
-costs 0.46 s (Python 2.62 s), 0.04 s with `strata_base`. The two compactions that fail ("the memory lacks its sections") fail the same way on Python. Not in Rust (nothing here calls them):
-`/v1/messages`, `/v1/responses`, `/completion`, `/slots`, `/v1/status|feed|vram|telemetry`, `response_format`, MCP, hardware telemetry in `/metrics`.
+**Rust server (branch `rust-server`, `docs/RUST_SERVER.md`; ledger T071-T085): ready for an owner decision, not installed.** Against the Python server production runs it matches on
+119 / 119 request shapes, **5,500 / 5,500 random requests over HTTP (status, 400 text and engine line; T083)**, 50 / 50 chatus-visible checks, 66 / 66 seamless job-machine comparisons, several clients
+at once (identical), engine / reader / client failures (G5), and chatus's own live tests on the production launch script (ABBA, facts 10 / 10). Final binary on the real engine (T084): 38 / 39 gate cases
+equal (the 39th is a Python object address in a note), a 20 min agent soak 201 / 201 turns with recall 15 / 15 and no failed compaction, warm first token 74-86 ms against 84-141 ms (server share
+2.7-13.6 ms against 5.7-69.9 ms), decode equal; server RSS 68-81 MB (Python 214-220 MB). On the 66 MB chat a turn costs 0.32 s (Python 2.62 s; T085 reads big bodies on several threads), 0.04 s with
+`strata_base`. The two compactions that fail ("the memory lacks its sections") fail the same way on Python. Not in Rust (nothing here calls them): `/v1/messages`, `/v1/responses`,
+`/completion`, `/slots`, `/v1/status|feed|vram|telemetry`, `response_format`, MCP, hardware telemetry in `/metrics`. Not tried on the P5000 line (same engine protocol lines by a source check).
 **Cutover = owner decision** (it changes the unit's start-up): `tools/serve/cutover.sh install|enable|disable|uninstall|status` (flag file `use-rust`, `run.sh` keeps a `.python` copy;
 tested on a copy only); back = `cutover.sh disable; llama-ctl use 144k q6`.
 

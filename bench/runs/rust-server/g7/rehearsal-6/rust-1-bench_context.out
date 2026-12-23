@@ -1,0 +1,20 @@
+
+running 2 tests
+test bench_context::bench_replay_final ... ok
+0.5.64 turn {"error":null,"estimate_before":70444,"maintenance_during_turn":["segment"],"prompt_tokens":70661,"reply":"OK","reply_done_s":18.454683846000002,"server_id":"6","server_prompt_ms":18272.5,"server_reused":0,"ttft_s":18.441643782,"turn":1}
+0.5.64 gap after turn 1: ["segment"]
+0.5.64 turn {"error":null,"estimate_before":74407,"maintenance_during_turn":["segment"],"prompt_tokens":73601,"reply":"OK","reply_done_s":1.5702984789999999,"server_id":"b","server_prompt_ms":922.5,"server_reused":70657,"ttft_s":1.554932626,"turn":2}
+0.5.64 gap after turn 2: ["segment"]
+0.5.64 turn {"error":null,"estimate_before":77348,"maintenance_during_turn":["segment"],"prompt_tokens":76537,"reply":"OK","reply_done_s":1.608903014,"server_id":"11","server_prompt_ms":939.7,"server_reused":73597,"ttft_s":1.596905274,"turn":3}
+0.5.64 gap after turn 3: ["segment"]
+0.5.64 turn {"error":null,"estimate_before":80278,"maintenance_during_turn":["segment"],"prompt_tokens":79489,"reply":"OK","reply_done_s":1.064333583,"server_id":"15","server_prompt_ms":958.3,"server_reused":76533,"ttft_s":1.052272928,"turn":4}
+0.5.64 gap after turn 4: ["segment"]
+0.5.64 turn {"error":null,"estimate_before":79660,"maintenance_during_turn":["segment"],"prompt_tokens":79624,"reply":"1. RL-4821\n2. 7319\n3. BLUE HERON\n4. config/flags/rollout-v3.","reply_done_s":0.669697342,"server_id":"19","server_prompt_ms":168.6,"server_reused":79485,"ttft_s":0.259445141,"turn":5}
+test bench_context::bench_context has been running for over 60 seconds
+0.5.64 total 56s, facts 10/10, restarted false
+test bench_context::bench_context ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 652 filtered out; finished in 60.08s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.15s
+     Running unittests src/main.rs (/tmp/claude-1001/s/592477851625/scratchpad/reh6w/chatus-target/debug/deps/chatus-08b53571adfb1a95)
