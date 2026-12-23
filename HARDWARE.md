@@ -157,3 +157,16 @@ LDS.128 ×1 : 16 DP4A falls to 53% at 8 warps/SM, 68% at 16, and 75% at 32.
 | CUDA 12.9 context on a Quadro RTX 6000 (72 SMs), heap and printf limits 0 | stack limit 0 / 16 / 256 / 512 / 1024 B → 98 / 100 / 116 / 134 / 170 MiB (default 1 KiB = 168 MiB) | EM2 probe (`cudaMemGetInfo` after one kernel) |
 | Context create / destroy | first in a process 0.36 s, then 0.20 s; `cudaDeviceReset` 0.08 s | EM5 probe |
 
+## NVLink between the two Quadro RTX 6000 (2026-12-21; `bench/kern/nvlink_bench.cu`, T048)
+
+| What | Measured |
+|---|---|
+| Links | 2 of 2 up at 25.781 GB/s each, `nvidia-smi topo -m`: NV2; replay / recovery / CRC errors 0 after the tests |
+| Peer access, both directions | `cudaDeviceCanAccessPeer` 1, native atomics 1 |
+| Integrity | 10 GiB of random words written to the peer (kernel stores and DMA copies): 0 wrong |
+| DMA copy peer to peer / device to host / host to device | 47.1 / 6.7 / 6.0 GB/s (the cards sit on PCIe 2.0 x16) |
+| Kernel write to / read from the peer | 45.8 / 45.8 GB/s |
+| Exchange in a CUDA graph, mapped host → peer | 2,048 floats 9.1 → 5.7 µs; 8,192: 16.3 → 5.9; 524,288: 675 → 54 µs |
+
+The P5000 finding above (never enable peer access) stands for the P5000s: the engine enables it only after Pascal, and only
+where native atomics are reported.

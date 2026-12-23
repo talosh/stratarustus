@@ -1,0 +1,9 @@
+15:08:26 arm a start (WM_TIGHT=0 STRATA_VISION_ELASTIC=true)
+up after 17x2s
+stopped
+15:28:49 arm a done
+15:28:49 arm b start (WM_TIGHT=1 STRATA_VISION_ELASTIC=true)
+up after 17x2s
+stopped
+15:49:13 arm b done
+ALLDONE

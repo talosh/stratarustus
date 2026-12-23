@@ -65,6 +65,10 @@ mod sys {
         pub fn wm_mtp_down_q8(ex: *const c_void, blob: usize, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, k: c_int, rows: c_int, s: *mut c_void) -> c_int;
         pub fn cudaFreeHost(p: *mut c_void) -> c_int;
         pub fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int, s: *mut c_void) -> c_int;
+        pub fn cudaDeviceCanAccessPeer(can: *mut c_int, dev: c_int, peer: c_int) -> c_int;
+        pub fn cudaDeviceGetP2PAttribute(value: *mut c_int, attr: c_int, src: c_int, dst: c_int) -> c_int;
+        pub fn cudaDeviceEnablePeerAccess(peer: c_int, flags: u32) -> c_int;
+        pub fn cudaMemcpyPeerAsync(dst: *mut c_void, dst_dev: c_int, src: *const c_void, src_dev: c_int, n: usize, s: *mut c_void) -> c_int;
         pub fn wm_quantize_x_q8(
             x: *const f32,
             xq: *mut i8,
@@ -618,7 +622,47 @@ impl<T: Copy> Drop for DeviceBuffer<T> {
     }
 }
 
-// ---- pinned host memory, events, async copies: the host-staged card-to-card exchange (HARDWARE.md: never peer access)
+// ---- pinned host memory, events, async copies: the host-staged card-to-card exchange (HARDWARE.md: never peer access
+// on the P5000s, whose only path is PCIe)
+
+/// NV1: whether the two cards exchange partials by writing straight into each other's memory over NVLink, instead of
+/// through pinned host memory over PCIe. On when both directions report peer access with native atomics (NVLink; PCIe
+/// peer access has no atomics) and `WM_NVLINK` is not `0`. Enables peer access on both cards the first time it says yes.
+pub fn peer_link(devs: [i32; 2]) -> Result<bool> {
+    static ON: std::sync::Mutex<Vec<([i32; 2], bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut g = ON.lock().unwrap();
+    if let Some(&(_, on)) = g.iter().find(|(d, _)| *d == devs) {
+        return Ok(on);
+    }
+    // never on Pascal: the P5000s report peer access over PCIe, and using it is about 2000x slower (HARDWARE.md)
+    let mut on = devs[0] != devs[1] && compute_capability() >= 70 && std::env::var("WM_NVLINK").as_deref() != Ok("0");
+    for c in 0..2 {
+        if on {
+            let (mut access, mut atomics) = (0, 0);
+            ck(unsafe { sys::cudaDeviceCanAccessPeer(&mut access, devs[c], devs[1 - c]) })?;
+            // cudaDevP2PAttrNativeAtomicSupported = 3 (only asked when access is there: it errors otherwise)
+            if access != 0 {
+                ck(unsafe { sys::cudaDeviceGetP2PAttribute(&mut atomics, 3, devs[c], devs[1 - c]) })?;
+            }
+            on = access != 0 && atomics != 0;
+        }
+    }
+    if on {
+        let cur = cur_device();
+        for c in 0..2 {
+            set_device(devs[c])?;
+            let r = unsafe { sys::cudaDeviceEnablePeerAccess(devs[1 - c], 0) };
+            // 704: cudaErrorPeerAccessAlreadyEnabled
+            if r != 0 && r != 704 {
+                ck(r)?;
+            }
+        }
+        set_device(cur)?;
+        eprintln!("[nvlink] cards {} and {} exchange directly (peer writes)", devs[0], devs[1]);
+    }
+    g.push((devs, on));
+    Ok(on)
+}
 
 /// Page-locked host memory, usable from every device (cudaHostAllocPortable).
 pub struct PinnedHost<T: Copy> {
@@ -827,6 +871,9 @@ pub struct Allreduce2 {
     n_calls: usize,
     /// Kernels read and write the mapped host slots directly instead of D2H / H2D copies (`WM_AR_MAPPED=1` default).
     pub mapped: bool,
+    /// NV1 (mapped mode over NVLink, `peer_link`): card c's partial goes to slots in the other card's memory
+    /// (`peer[c]`, owned by card 1 - c, written by card c over the link, read by card 1 - c from its own memory).
+    peer: Option<[DeviceBuffer<f32>; 2]>,
 }
 impl Allreduce2 {
     pub fn new(devs: [i32; 2], cap: usize) -> Result<Self> {
@@ -838,7 +885,29 @@ impl Allreduce2 {
         let (e0, r0) = mk(devs[0])?;
         let (e1, r1) = mk(devs[1])?;
         let mapped = std::env::var("WM_AR_MAPPED").as_deref() != Ok("0");
-        Ok(Allreduce2 { devs, host: [PinnedHost::new(2 * cap)?, PinnedHost::new(2 * cap)?], ready: [e0, e1], recv: [r0, r1], cap, n_calls: 0, mapped })
+        let peer = if mapped && peer_link(devs)? {
+            let at = |d: i32| -> Result<DeviceBuffer<f32>> {
+                set_device(d)?;
+                DeviceBuffer::new(2 * cap)
+            };
+            Some([at(devs[1])?, at(devs[0])?])
+        } else {
+            None
+        };
+        // (the host slots stay: copy mode, which `mapped` can be switched to, uses them)
+        Ok(Allreduce2 { devs, host: [PinnedHost::new(2 * cap)?, PinnedHost::new(2 * cap)?], ready: [e0, e1], recv: [r0, r1], cap, n_calls: 0, mapped, peer })
+    }
+    /// Where card c puts its partial at offset `off` (< 2 * cap) in mapped mode: in pinned host memory, or in the
+    /// other card's memory (NVLink). Ordered by the events either way.
+    fn slot(&self, c: usize, off: usize) -> *mut f32 {
+        // SAFETY: slots hold 2 * cap f32 and callers keep off + n <= 2 * cap; pinned mapped memory and peer-enabled
+        // device memory are both addressable from kernels on either card (UVA)
+        unsafe {
+            match &self.peer {
+                Some(p) => (p[c].ptr as *mut f32).add(off),
+                None => (self.host[c].ptr as *mut f32).add(off),
+            }
+        }
     }
     pub fn devices(&self) -> [i32; 2] {
         self.devs
@@ -852,24 +921,24 @@ impl Allreduce2 {
     pub fn next_slot(&self, c: usize, n: usize) -> *mut f32 {
         assert!(self.mapped && n <= self.cap);
         let off = (self.n_calls % 2) * self.cap;
-        unsafe { (self.host[c].ptr as *mut f32).add(off) }
+        self.slot(c, off)
     }
     /// `run` for partials already written to `next_slot(0)` / `next_slot(1)` by their producers (mapped mode only).
     pub fn run_staged(&mut self, x0: &mut DeviceBuffer<f32>, x1: &mut DeviceBuffer<f32>, n: usize) -> Result<()> {
         assert!(self.mapped && n <= self.cap && x0.len() >= n && x1.len() >= n);
         let off = (self.n_calls % 2) * self.cap;
         self.n_calls += 1;
-        let slot = |h: &PinnedHost<f32>| unsafe { (h.ptr as *mut f32).add(off) };
+        let (s0, s1) = (self.slot(0, off), self.slot(1, off));
         set_device(self.devs[0])?;
         self.ready[0].record()?;
         set_device(self.devs[1])?;
         self.ready[1].record()?;
         set_device(self.devs[0])?;
         self.ready[1].wait()?;
-        ck(unsafe { sys::wm_axpy(x0.as_mut_ptr(), slot(&self.host[1]), 1.0, n as c_int, cur_stream()) })?;
+        ck(unsafe { sys::wm_axpy(x0.as_mut_ptr(), s1, 1.0, n as c_int, cur_stream()) })?;
         set_device(self.devs[1])?;
         self.ready[0].wait()?;
-        ck(unsafe { sys::wm_axpy(x1.as_mut_ptr(), slot(&self.host[0]), 1.0, n as c_int, cur_stream()) })
+        ck(unsafe { sys::wm_axpy(x1.as_mut_ptr(), s0, 1.0, n as c_int, cur_stream()) })
     }
     /// E061: the all-reduce of the two partials o0 / o1 (2048 each) fused with the hyper-connection inject on both
     /// cards: h_c [4][2048] += (o_c + o_peer) * inj_c [4]. o_c is left unreduced (callers only inject it). Same
@@ -895,19 +964,19 @@ impl Allreduce2 {
         }
         let off = (self.n_calls % 2) * self.cap;
         self.n_calls += 1;
-        let slot = |h: &PinnedHost<f32>| unsafe { (h.ptr as *mut f32).add(off) };
+        let (s0, s1) = (self.slot(0, off), self.slot(1, off));
         set_device(self.devs[0])?;
-        ck(unsafe { sys::wm_copy_f32(slot(&self.host[0]), o0.as_ptr(), N as c_int, cur_stream()) })?;
+        ck(unsafe { sys::wm_copy_f32(s0, o0.as_ptr(), N as c_int, cur_stream()) })?;
         self.ready[0].record()?;
         set_device(self.devs[1])?;
-        ck(unsafe { sys::wm_copy_f32(slot(&self.host[1]), o1.as_ptr(), N as c_int, cur_stream()) })?;
+        ck(unsafe { sys::wm_copy_f32(s1, o1.as_ptr(), N as c_int, cur_stream()) })?;
         self.ready[1].record()?;
         set_device(self.devs[0])?;
         self.ready[1].wait()?;
-        ck(unsafe { sys::wm_add_inject(h0.as_mut_ptr(), o0.as_ptr(), slot(&self.host[1]), inj0.as_ptr(), cur_stream()) })?;
+        ck(unsafe { sys::wm_add_inject(h0.as_mut_ptr(), o0.as_ptr(), s1, inj0.as_ptr(), cur_stream()) })?;
         set_device(self.devs[1])?;
         self.ready[0].wait()?;
-        ck(unsafe { sys::wm_add_inject(h1.as_mut_ptr(), o1.as_ptr(), slot(&self.host[0]), inj1.as_ptr(), cur_stream()) })
+        ck(unsafe { sys::wm_add_inject(h1.as_mut_ptr(), o1.as_ptr(), s0, inj1.as_ptr(), cur_stream()) })
     }
     /// RC2-G3: `run_inject` for t rows (o [t][2048], h [t][4][2048], inj [t][4]); same operations per row. `staged` (mapped
     /// mode): the producers already wrote their partials to `next_slot`.
@@ -935,23 +1004,23 @@ impl Allreduce2 {
         }
         let off = (self.n_calls % 2) * self.cap;
         self.n_calls += 1;
-        let slot = |h: &PinnedHost<f32>| unsafe { (h.ptr as *mut f32).add(off) };
+        let (s0, s1) = (self.slot(0, off), self.slot(1, off));
         set_device(self.devs[0])?;
         if !staged {
-            ck(unsafe { sys::wm_copy_f32(slot(&self.host[0]), o0.as_ptr(), n as c_int, cur_stream()) })?;
+            ck(unsafe { sys::wm_copy_f32(s0, o0.as_ptr(), n as c_int, cur_stream()) })?;
         }
         self.ready[0].record()?;
         set_device(self.devs[1])?;
         if !staged {
-            ck(unsafe { sys::wm_copy_f32(slot(&self.host[1]), o1.as_ptr(), n as c_int, cur_stream()) })?;
+            ck(unsafe { sys::wm_copy_f32(s1, o1.as_ptr(), n as c_int, cur_stream()) })?;
         }
         self.ready[1].record()?;
         set_device(self.devs[0])?;
         self.ready[1].wait()?;
-        ck(unsafe { sys::wm_add_inject_rows(h0.as_mut_ptr(), o0.as_ptr(), slot(&self.host[1]), inj0.as_ptr(), t as c_int, cur_stream()) })?;
+        ck(unsafe { sys::wm_add_inject_rows(h0.as_mut_ptr(), o0.as_ptr(), s1, inj0.as_ptr(), t as c_int, cur_stream()) })?;
         set_device(self.devs[1])?;
         self.ready[0].wait()?;
-        ck(unsafe { sys::wm_add_inject_rows(h1.as_mut_ptr(), o1.as_ptr(), slot(&self.host[0]), inj1.as_ptr(), t as c_int, cur_stream()) })
+        ck(unsafe { sys::wm_add_inject_rows(h1.as_mut_ptr(), o1.as_ptr(), s0, inj1.as_ptr(), t as c_int, cur_stream()) })
     }
     /// Enqueue; leaves the current device set to devs[1].
     pub fn run(&mut self, x0: &mut DeviceBuffer<f32>, x1: &mut DeviceBuffer<f32>, n: usize) -> Result<()> {
@@ -959,20 +1028,19 @@ impl Allreduce2 {
         let off = (self.n_calls % 2) * self.cap;
         self.n_calls += 1;
         if self.mapped {
-            // SAFETY: slots hold 2 * cap f32; off + n <= 2 * cap. Pinned mapped memory is device-addressable (UVA).
-            let slot = |h: &PinnedHost<f32>| unsafe { (h.ptr as *mut f32).add(off) };
+            let (s0, s1) = (self.slot(0, off), self.slot(1, off));
             set_device(self.devs[0])?;
-            ck(unsafe { sys::wm_copy_f32(slot(&self.host[0]), x0.as_ptr(), n as c_int, cur_stream()) })?;
+            ck(unsafe { sys::wm_copy_f32(s0, x0.as_ptr(), n as c_int, cur_stream()) })?;
             self.ready[0].record()?;
             set_device(self.devs[1])?;
-            ck(unsafe { sys::wm_copy_f32(slot(&self.host[1]), x1.as_ptr(), n as c_int, cur_stream()) })?;
+            ck(unsafe { sys::wm_copy_f32(s1, x1.as_ptr(), n as c_int, cur_stream()) })?;
             self.ready[1].record()?;
             set_device(self.devs[0])?;
             self.ready[1].wait()?;
-            ck(unsafe { sys::wm_axpy(x0.as_mut_ptr(), slot(&self.host[1]), 1.0, n as c_int, cur_stream()) })?;
+            ck(unsafe { sys::wm_axpy(x0.as_mut_ptr(), s1, 1.0, n as c_int, cur_stream()) })?;
             set_device(self.devs[1])?;
             self.ready[0].wait()?;
-            return ck(unsafe { sys::wm_axpy(x1.as_mut_ptr(), slot(&self.host[0]), 1.0, n as c_int, cur_stream()) });
+            return ck(unsafe { sys::wm_axpy(x1.as_mut_ptr(), s0, 1.0, n as c_int, cur_stream()) });
         }
         set_device(self.devs[0])?;
         copy_d2h_async(&self.host[0], off, x0, n)?;
@@ -1017,6 +1085,8 @@ pub struct PipeXchg {
     own_up: bool,
     /// per half: the last piece of its latest `start`
     last: [usize; 2],
+    /// NV1: over NVLink (`peer_link`) each card copies its partial straight into the other's receive buffer
+    peer: bool,
 }
 const PIPE_NS: usize = 4;
 const PIPE_PIECES: usize = 4;
@@ -1039,9 +1109,11 @@ impl PipeXchg {
         let rv0 = [DeviceBuffer::new(cap)?, DeviceBuffer::new(cap)?];
         set_device(devs[1])?;
         let rv1 = [DeviceBuffer::new(cap)?, DeviceBuffer::new(cap)?];
+        let peer = peer_link(devs)?;
+        let n_host = if peer { 1 } else { PIPE_NS * cap };
         Ok(PipeXchg {
             devs,
-            host: [PinnedHost::new(PIPE_NS * cap)?, PinnedHost::new(PIPE_NS * cap)?],
+            host: [PinnedHost::new(n_host)?, PinnedHost::new(n_host)?],
             recv: [rv0, rv1],
             prod: [p0, p1],
             sent: [s0, s1],
@@ -1052,10 +1124,29 @@ impl PipeXchg {
             pieces,
             own_up,
             last: [0; 2],
+            peer,
         })
     }
     pub fn start(&mut self, h: usize, x0: &DeviceBuffer<f32>, x1: &DeviceBuffer<f32>, n: usize) -> Result<()> {
         assert!(h < 2 && n <= self.cap && x0.len() >= n && x1.len() >= n);
+        if self.peer {
+            // NV1: one DMA copy per card on its side stream, into the peer's receive buffer of this half, once the peer
+            // has used what that buffer held (its `used` record of the previous finish)
+            let xs = [x0, x1];
+            for c in 0..2 {
+                set_device(self.devs[c])?;
+                self.prod[c][h].record()?;
+                set_side(true);
+                let down = cur_stream();
+                set_side(false);
+                self.prod[c][h].wait_on(down)?;
+                self.used[1 - c][h].wait_on(down)?;
+                // SAFETY: n <= cap, within x and the peer's receive buffer; ordered by the events
+                ck(unsafe { sys::cudaMemcpyPeerAsync(self.recv[1 - c][h].ptr.cast(), self.devs[1 - c], xs[c].ptr.cast_const().cast(), self.devs[c], n * 4, down) })?;
+                self.sent[c][h][0].record_on(down)?;
+            }
+            return Ok(());
+        }
         let off = (self.calls % PIPE_NS) * self.cap;
         self.calls += 1;
         // piece boundaries on 4 Ki elements
@@ -1102,6 +1193,14 @@ impl PipeXchg {
         let xs = [x0, x1];
         for (c, x) in xs.into_iter().enumerate() {
             set_device(self.devs[c])?;
+            if self.peer {
+                // NV1: the peer's partial has arrived, and this card's own x has left (x changes in place)
+                self.sent[1 - c][h][0].wait()?;
+                self.sent[c][h][0].wait()?;
+                axpy(x, &self.recv[c][h], 1.0, n)?;
+                self.used[c][h].record()?;
+                continue;
+            }
             self.recvd[c][h].wait()?;
             // T022: x changes in place, so this card's own copy of it must have left too (the uploads' own stream no
             // longer implies that); the downloads are serial, the last piece covers all

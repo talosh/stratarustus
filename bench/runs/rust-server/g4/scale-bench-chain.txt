@@ -1,0 +1,5 @@
+body 66.4 MB
+pass 0: parse 0.184 s  normalise 0.184 s  chain 0.621 s (from cache: 0 of 28000)  last 4dd54ca6e87a
+pass 1: parse 0.177 s  normalise 0.184 s  chain 0.075 s (from cache: 28000 of 28000)  last 4dd54ca6e87a
+pass 2: parse 0.162 s  normalise 0.150 s  chain 0.076 s (from cache: 28000 of 28002)  last 0d35632951be
+pass 3: parse 0.163 s  normalise 0.148 s  chain 0.075 s (from cache: 28000 of 28004)  last 1ccaff354c22

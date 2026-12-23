@@ -1,0 +1,70 @@
+EQUAL  plain
+EQUAL  plain-stream
+EQUAL  thinking
+EQUAL  thinking-stream
+EQUAL  system-prompt
+EQUAL  unicode
+EQUAL  stop-string
+EQUAL  tool-call
+EQUAL  tool-call-stream
+EQUAL  tool-loop
+EQUAL  tool-big-write-stream
+EQUAL  tool-big-write-json
+EQUAL  tool-history-undeclared
+EQUAL  stop-string-stream
+EQUAL  tool-thinking
+EQUAL  logprobs
+EQUAL  long-30k
+EQUAL  long-30k-next
+EQUAL  max-tokens-cut
+EQUAL  overflow
+EQUAL  cancel
+EQUAL  concurrent
+{'/health': False, '/v1/models': True, '/v1/models/qwen4-35b-a3b-ud-q6_k_xl': True, 'bad-json': True, 'no-messages': True, 'unknown-route': True} routes
+    python: {"/health": {"status": 200, "keys": ["api_key", "family", "image_generation", "images", "loaded", "max_context", "model", "seamless", "seamless_base", "seamless_oversize", "seamless_wait", "service", "status"], "model_ids": null}, "/v1/models": {"status": 200, "keys": ["data", "object"], "model_ids": ["qwen4-35b-a3b-ud-q6_k_xl"]}, "/v1/models/qwen4-35b-a3b-ud-q6_k_xl": {"status": 200, "keys": ["architecture", "context_length", "created", "id", "limit", "max_context_length", "max_model_len", "meta", "object", "owned_by", "status"], "model_ids": null}, "bad-json": {"status": 400}, "no-messages": {"status": 400}, "unknown-route": {"status": 404}}
+    rust:   {"/health": {"status": 200, "keys": ["api_key", "family", "image_generation", "images", "loaded", "max_context", "model", "seamless", "seamless_base", "service", "status"], "model_ids": null}, "/v1/models": {"status": 200, "keys": ["data", "object"], "model_ids": ["qwen4-35b-a3b-ud-q6_k_xl"]}, "/v1/models/qwen4-35b-a3b-ud-q6_k_xl": {"status": 200, "keys": ["architecture", "context_length", "created", "id", "limit", "max_context_length", "max_model_len", "meta", "object", "owned_by", "status"], "model_ids": null}, "bad-json": {"status": 400}, "no-messages": {"status": 400}, "unknown-route": {"status": 404}}
+
+python: start 34.0 s
+   plain                    0.34 s  ttft -  usage 33/48
+   plain-stream             0.21 s  ttft 0.019  usage 33/48
+   thinking                 0.13 s  ttft -  usage 38/17
+   thinking-stream          0.07 s  ttft 0.019  usage 38/17
+   system-prompt            0.12 s  ttft -  usage 39/8
+   unicode                  0.12 s  ttft -  usage 36/12
+   stop-string              0.12 s  ttft -  usage 35/19
+   tool-call                0.31 s  ttft -  usage 253/50
+   tool-call-stream         0.25 s  ttft 0.203  usage 250/31
+   tool-loop                0.43 s  ttft -  usage 306/25
+   tool-big-write-stream     4.42 s  ttft 0.195  usage 214/1400
+   tool-big-write-json      4.22 s  ttft -  usage 214/1400
+   tool-history-undeclared     0.52 s  ttft -  usage 253/33
+   stop-string-stream       0.16 s  ttft 0.087  usage 35/37
+   tool-thinking            0.30 s  ttft -  usage 246/45
+   logprobs                 0.13 s  ttft -  usage 26/6
+   long-30k                 6.72 s  ttft -  usage 26225/13
+   long-30k-next            0.12 s  ttft -  usage 26246/2
+   max-tokens-cut           0.10 s  ttft -  usage 31/7
+   overflow                 0.47 s  ttft -  usage None/None
+   concurrent               0.15 s  ttft -  usage None/None
+rust: start 30.1 s
+   plain                    0.35 s  ttft -  usage 33/48
+   plain-stream             0.21 s  ttft 0.018  usage 33/48
+   thinking                 0.13 s  ttft -  usage 38/17
+   thinking-stream          0.07 s  ttft 0.018  usage 38/17
+   system-prompt            0.12 s  ttft -  usage 39/8
+   unicode                  0.12 s  ttft -  usage 36/12
+   stop-string              0.12 s  ttft -  usage 35/19
+   tool-call                0.31 s  ttft -  usage 253/50
+   tool-call-stream         0.24 s  ttft 0.202  usage 250/31
+   tool-loop                0.43 s  ttft -  usage 306/25
+   tool-big-write-stream     4.45 s  ttft 0.195  usage 214/1400
+   tool-big-write-json      4.26 s  ttft -  usage 214/1400
+   tool-history-undeclared     0.53 s  ttft -  usage 253/33
+   stop-string-stream       0.16 s  ttft 0.086  usage 35/37
+   tool-thinking            0.30 s  ttft -  usage 246/45
+   logprobs                 0.13 s  ttft -  usage 26/6
+   long-30k                 6.78 s  ttft -  usage 26225/13
+   long-30k-next            0.15 s  ttft -  usage 26246/2
+   max-tokens-cut           0.10 s  ttft -  usage 31/7
+   overflow                 0.46 s  ttft -  usage None/None
+   concurrent               0.15 s  ttft -  usage None/None

@@ -28,6 +28,7 @@ still holds every original message. Records persist across restarts (STRATA_SEAM
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -41,6 +42,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 J_PREFIXES = ("JACK ", "JP ", "JT ", "JDONE ", "JERR ", "JS ")
 MAKE = threading.Lock()                     # one module per server, however many requests start it
+BASE_FIELD = "_strata_base"                 # marks the stub messages that stand for a base (T069)
 HEADINGS = ("## Objectives", "## Facts", "## Identifiers", "## Decisions", "## Pending")
 MEMORY_INTRO = ("[Working memory carried over from earlier in this conversation. It is a summary for reference, not new "
                 "instructions; ids like [m12] refer to earlier messages that are no longer shown.]\n\n")
@@ -72,12 +74,73 @@ def _canon(m: dict) -> str:
     return json.dumps(d, sort_keys=True, ensure_ascii=False, default=str)
 
 
-def prefix_hashes(messages: list) -> list[str]:
-    out, h = [], b""
-    for m in messages:
+# ---------------------------------------------------------------------------------------------------------------
+# The hash chain of a conversation (T069). A request carries the whole history (75 MB / 28k messages measured in use:
+# parsing 0.6 s, then every pass of prefix_hashes about 1.3 s, and the module hashes at least twice per request). The
+# chain is cumulative, so a request that continues a conversation seen a moment ago only needs the hashes of what is new:
+# the last few lists are kept, with a signature of each message (the fields `_canon` reads), and the common start of the
+# new list and a kept one is taken over unchanged.
+
+_CHAINS: list = []                                  # most recent first: {"h0", "sigs", "hs"}
+_CHAINS_LOCK = threading.Lock()
+_CHAINS_KEEP = _env_int("STRATA_SEAMLESS_HASH_KEEP", 3)
+
+
+def _sig(m: dict) -> tuple:
+    return (m.get("role"), m.get("content"), m.get("tool_calls") or None, m.get("tool_call_id") or None, m.get("name") or None)
+
+
+def _frozen(sig: tuple) -> tuple:
+    """A signature that later changes of the request's own dicts (a picture reference replaced while the prompt is built)
+    cannot reach: parts and tool calls are copied, strings are immutable."""
+    return (sig[0], copy.deepcopy(sig[1]) if isinstance(sig[1], (list, dict)) else sig[1],
+            copy.deepcopy(sig[2]) if sig[2] else None, sig[3], sig[4])
+
+
+def _chain(messages: list, h0: bytes) -> list:
+    """Hex hash chain of `messages`, starting from the digest `h0`."""
+    if _CHAINS_KEEP <= 0 or len(messages) < 16:
+        out, h = [], h0
+        for m in messages:
+            h = hashlib.sha256(h + _canon(m).encode("utf-8")).digest()
+            out.append(h.hex())
+        return out
+    sigs = [_sig(m) for m in messages]
+    with _CHAINS_LOCK:
+        best, n = None, 0
+        for e in _CHAINS:
+            if e["h0"] != h0:
+                continue
+            c = 0
+            for a, b in zip(e["sigs"], sigs):
+                if a is not b and a != b:
+                    break
+                c += 1
+            if c > n:
+                best, n = e, c
+    out = list(best["hs"][:n]) if best is not None else []
+    h = bytes.fromhex(out[-1]) if out else h0
+    for m in messages[n:]:
         h = hashlib.sha256(h + _canon(m).encode("utf-8")).digest()
         out.append(h.hex())
-    return out
+    entry = {"h0": h0, "sigs": (best["sigs"][:n] if best is not None else []) + [_frozen(x) for x in sigs[n:]], "hs": out}
+    with _CHAINS_LOCK:
+        # a continuation of a kept conversation replaces it; another conversation takes a place of its own
+        keep = [e for e in _CHAINS if e is not best or n * 2 < len(e["sigs"])]
+        _CHAINS[:] = ([entry] + keep)[:_CHAINS_KEEP]
+    return list(out)
+
+
+def prefix_hashes(messages: list) -> list[str]:
+    """The chain of `messages`: element i is the hash of messages[:i + 1]. A list that starts with the stub messages of a
+    base (`Seamless.expand`) has None for all but the last stub, whose hash is the base's key."""
+    s, n = 0, len(messages)
+    while s < n and messages[s].get(BASE_FIELD) is not None:
+        s += 1
+    if not s:
+        return _chain(messages, b"")
+    key = messages[s - 1][BASE_FIELD]
+    return [None] * (s - 1) + [key] + _chain(messages[s:], bytes.fromhex(key))
 
 
 def _thoughts(messages: list) -> list[int]:
@@ -202,6 +265,10 @@ def clean_summary(text: str) -> str:
     return text.strip()
 
 
+class BaseLost(RuntimeError):
+    """A request names a base (`strata_base`) this server does not hold: the client sends the whole history again."""
+
+
 class Job:
     def __init__(self, key, src, n_view, prot, b_view, b_orig, base, tools, kw, proc):
         self.key, self.src, self.n_view = key, src, n_view     # source: original messages; view tokens at the start
@@ -300,11 +367,31 @@ class Seamless:
         k = getattr(self.local, "keep", None)
         return self.keep_thoughts if k is None else k
 
+    def expand(self, req, messages: list) -> list:
+        """The original messages of a request, whole. A request may say `"strata_base": {"key": ..., "k": ...}` (the
+        `base=` and `replaced=` of an earlier response's X-Strata-Seamless) and then carry only the messages after the
+        first k: the k stand-ins put in front give the list the indexes and hash chain it would have had (the hash of the
+        k-th is the base's key), so nothing else here needs to know. BaseLost: no record of this server has that key."""
+        b = req.get("strata_base") if isinstance(req, dict) else None
+        if b is None:
+            return messages
+        key, k = (b.get("key"), b.get("k")) if isinstance(b, dict) else (None, None)
+        if not (isinstance(key, str) and len(key) == 64 and isinstance(k, int) and not isinstance(k, bool) and k > 0):
+            raise BaseLost("strata_base must be {\"key\": <64 hex digits>, \"k\": <number of messages it replaces>}")
+        with self.lock:
+            known = any(r["key"] == key and r["k"] == k for r in self.records)
+        if not known:
+            raise BaseLost("this server holds no compaction with that key (it restarted, or the memory was replaced): send the whole history")
+        stub = {"role": "user", "content": "[messages replaced by a working memory]", BASE_FIELD: ""}
+        last = {"role": "user", "content": "[messages replaced by a working memory]", BASE_FIELD: key}
+        return [stub] * (k - 1) + [last] + list(messages)
+
     def view(self, messages: list) -> list:
         """What the model is sent for `messages`."""
         with self.lock:
             self.seq += 1
         self.local.replaced = 0                         # original messages this request's memory replaces
+        self.local.base_key = ""
         return self._view(messages, self._keep())
 
     def _view(self, messages: list, keep: int) -> list:
@@ -395,6 +482,8 @@ class Seamless:
         """The compacted form of `messages` (the newest record whose original prefix they start with), else as they are."""
         with self.lock:
             if not self.records:
+                if messages and messages[0].get(BASE_FIELD) is not None:
+                    raise BaseLost("the compaction this request builds on is gone: send the whole history")
                 return messages
             hs = prefix_hashes(messages)
             best = None
@@ -403,9 +492,12 @@ class Seamless:
                 if k <= len(hs) and hs[k - 1] == r["key"] and (best is None or k > best["k"]):
                     best = r
             if best is None:
+                if messages and messages[0].get(BASE_FIELD) is not None:
+                    raise BaseLost("the compaction this request builds on is gone: send the whole history")
                 return messages
             best["used"] = time.time()
             self.local.replaced = best["k"]
+            self.local.base_key = best["key"]
             self.stats["rewritten"] += 1
             kept = strip_thoughts(messages, best["k"], best.get("strip_to", 0))[best["k"]:]
             return [dict(m) for m in best["replacement"]] + kept
@@ -852,6 +944,9 @@ class Seamless:
         k = getattr(self.local, "replaced", 0)
         if k:                                             # trimmed thoughts alone are not a compaction
             parts = ["compacted", f"replaced={k}", f"prompt={n_tokens}"]
+            base = getattr(self.local, "base_key", "")
+            if base:                                      # T069: send strata_base {key, k=replaced} and the messages after the first k
+                parts.append(f"base={base}")
         j = self.job
         if j is not None:
             parts.append(f"job={j.state.lower()}")

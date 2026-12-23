@@ -1,0 +1,8 @@
+a {'WM_BG_RAMP': '0'} alone 212.6 | idle job 2246 t/s | loaded fg 158.2 t/s (-25.6%) job read 5632 tok meanwhile | token gap p95/p99/max ms 11.8 15.3 242.2 | ids same True | arrival TTFT ms [77, 137, 224, 85, 215, 87, 183, 59] | SHORT replies alone 196.9 loaded 131.9 (-33.0%)
+b {} alone 211.3 | idle job 2550 t/s | loaded fg 157.3 t/s (-25.6%) job read 5632 tok meanwhile | token gap p95/p99/max ms 11.9 15.4 245.7 | ids same True | arrival TTFT ms [232, 212, 72, 153, 59, 157, 30, 139] | SHORT replies alone 196.8 loaded 159.4 (-19.0%)
+b {} alone 210.9 | idle job 2547 t/s | loaded fg 157.3 t/s (-25.4%) job read 5632 tok meanwhile | token gap p95/p99/max ms 11.9 15.4 244.9 | ids same True | arrival TTFT ms [233, 214, 74, 157, 60, 161, 27, 140] | SHORT replies alone 196.3 loaded 159.4 (-18.8%)
+a {'WM_BG_RAMP': '0'} alone 211.1 | idle job 2222 t/s | loaded fg 157.3 t/s (-25.5%) job read 5632 tok meanwhile | token gap p95/p99/max ms 11.9 15.4 242.7 | ids same True | arrival TTFT ms [76, 140, 229, 86, 218, 91, 188, 63] | SHORT replies alone 196.2 loaded 131.2 (-33.1%)
+
+arm   idle job t/s   fg loaded vs alone   job tokens during fg   job total s   gap p99 ms   gap max ms   TTFT median / max ms   short replies loaded vs alone
+a           2234               -25.5%                   5632         28.3          15         242        114 /   229                -33.0%   {'WM_BG_RAMP': '0'}
+b           2548               -25.5%                   5632         27.3          15         245        147 /   233                -18.9%   {}

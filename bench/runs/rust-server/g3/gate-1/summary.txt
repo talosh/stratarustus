@@ -1,0 +1,94 @@
+DIFF   plain
+    python: {"content": "A hash table is a data structure that stores key-value pairs and uses a hash function to compute an index into an array of buckets, enabling fast data insertion, deletion, and lookup\u2014typically in O(1) average time complexity.", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 33, "completion_tokens": 48, "total_tokens": 81, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.351}
+    rust:   {"content": "A hash table is a data structure that stores key-value pairs and uses a hash function to compute an index into an array of buckets, enabling fast insertion, deletion, and lookup operations\u2014typically in average O(1) time.", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 33, "completion_tokens": 47, "total_tokens": 80, "prompt_tokens_details": {"cached_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.341}
+DIFF   plain-stream
+    python: {"content": "A hash table is a data structure that stores key-value pairs and uses a hash function to compute an index into an array of buckets, enabling fast data insertion, deletion, and lookup\u2014typically in O(1) average time complexity.", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 33, "completion_tokens": 48, "total_tokens": 81, "prompt_tokens_details": {"cached_tokens": 29}, "completion_tokens_details": {"reasoning_tokens": 0}}, "chunks": 50, "status": 200, "seconds": 0.215, "ttft": 0.02}
+    rust:   {"content": "A hash table is a data structure that stores key-value pairs and uses a hash function to compute an index into an array of buckets, enabling fast insertion, deletion, and lookup operations\u2014typically in average O(1) time.", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 33, "completion_tokens": 47, "total_tokens": 80, "prompt_tokens_details": {"cached_tokens": 29}}, "chunks": 49, "status": 200, "seconds": 0.211, "ttft": 0.019}
+DIFF   thinking
+    python: {"content": "391", "reasoning": "17 * 23 = 391.", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 38, "completion_tokens": 17, "total_tokens": 55, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 13}}, "logprobs": false, "status": 200, "seconds": 0.132}
+    rust:   {"content": "391", "reasoning": "17 * 23 = 391.", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 38, "completion_tokens": 17, "total_tokens": 55, "prompt_tokens_details": {"cached_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.132}
+DIFF   thinking-stream
+    python: {"content": "391", "reasoning": "17 * 23 = 391.", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 38, "completion_tokens": 17, "total_tokens": 55, "prompt_tokens_details": {"cached_tokens": 35}, "completion_tokens_details": {"reasoning_tokens": 13}}, "chunks": 18, "status": 200, "seconds": 0.07, "ttft": 0.019}
+    rust:   {"content": "391", "reasoning": "17 * 23 = 391.", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 38, "completion_tokens": 17, "total_tokens": 55, "prompt_tokens_details": {"cached_tokens": 35}}, "chunks": 18, "status": 200, "seconds": 0.069, "ttft": 0.018}
+DIFF   system-prompt
+    python: {"content": "Vast, deep, powerful.", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 39, "completion_tokens": 8, "total_tokens": 47, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.119}
+    rust:   {"content": "Vast, deep, powerful.", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 39, "completion_tokens": 8, "total_tokens": 47, "prompt_tokens_details": {"cached_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.118}
+DIFF   unicode
+    python: {"content": "caf\u00e9 \u4f60\u597d \ud83e\uddea na\u00efve \u2014 done", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 36, "completion_tokens": 12, "total_tokens": 48, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.117}
+    rust:   {"content": "caf\u00e9 \u4f60\u597d \ud83e\uddea na\u00efve \u2014 done", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 36, "completion_tokens": 12, "total_tokens": 48, "prompt_tokens_details": {"cached_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.117}
+DIFF   stop-string
+    python: {"content": "1, 2, 3, 4, 5, 6, ", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 35, "completion_tokens": 19, "total_tokens": 54, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.117}
+    rust:   {"content": "1, 2, 3, 4, 5, 6, ", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 35, "completion_tokens": 19, "total_tokens": 54, "prompt_tokens_details": {"cached_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.116}
+DIFF   tool-call
+    python: {"content": "", "reasoning": "", "calls": [["get_weather", "{\"city\":\"Paris\",\"days\":3,\"metric\":true}"]], "finish": "tool_calls", "usage": {"prompt_tokens": 253, "completion_tokens": 50, "total_tokens": 303, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.307}
+    rust:   {"content": "I'll fetch the 3-day weather forecast for Paris in metric units for you.", "reasoning": "", "calls": [["get_weather", "{\"city\":\"Paris\",\"days\":3,\"metric\":\"True\"}"]], "finish": "tool_calls", "usage": {"prompt_tokens": 253, "completion_tokens": 67, "total_tokens": 320, "prompt_tokens_details": {"cached_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.362}
+DIFF   tool-call-stream
+    python: {"content": "", "reasoning": "", "calls": [["run_shell", "{\"cmd\":\"ls -la /tmp\"}"]], "finish": "tool_calls", "usage": {"prompt_tokens": 250, "completion_tokens": 31, "total_tokens": 281, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "chunks": 13, "status": 200, "seconds": 0.245, "ttft": 0.202}
+    rust:   {"content": "I'm sorry, but I can't run arbitrary shell commands. The only tools available to me are:\n\n1. **get_weather** \u2013 Fetches current weather for a city.\n2. **run_shell** \u2013 Runs a shell command (but I need to confirm this is something you'd like me to execute).\n\nWould you like me to go ahead and run `ls -la /tmp`? If so, I'll proceed.", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 250, "completion_tokens": 91, "total_tokens": 341, "prompt_tokens_details": {"cached_tokens": 0}}, "chunks": 90, "status": 200, "seconds": 0.533, "ttft": 0.174}
+DIFF   tool-loop
+    python: {"content": "The current weather in Paris is **14\u00b0C** with **light rain**. Don't forget your umbrella! \u2614", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 306, "completion_tokens": 25, "total_tokens": 331, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.426}
+    rust:   {"content": "The current weather in Paris is **14\u00b0C** with **light rain**. Don't forget your umbrella! \u2614", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 306, "completion_tokens": 25, "total_tokens": 331, "prompt_tokens_details": {"cached_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.428}
+DIFF   tool-thinking
+    python: {"content": "", "reasoning": "The user is asking me to list /tmp using a tool.", "calls": [["run_shell", "{\"cmd\":\"ls -la /tmp\"}"]], "finish": "tool_calls", "usage": {"prompt_tokens": 246, "completion_tokens": 45, "total_tokens": 291, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 14}}, "logprobs": false, "status": 200, "seconds": 0.3}
+    rust:   {"content": "", "reasoning": "The user is asking me to list /tmp using a tool.", "calls": [["run_shell", "{\"cmd\":\"ls -la /tmp\"}"]], "finish": "tool_calls", "usage": {"prompt_tokens": 246, "completion_tokens": 45, "total_tokens": 291, "prompt_tokens_details": {"cached_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.3}
+DIFF   logprobs
+    python: {"content": "Hello! How's it going", "reasoning": "", "calls": [], "finish": "length", "usage": {"prompt_tokens": 26, "completion_tokens": 6, "total_tokens": 32, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": true, "logprob_tokens": ["Hello", "!", " How", "'s", " it", " going"], "status": 200, "seconds": 0.127}
+    rust:   {"content": "Hello! How's it going", "reasoning": "", "calls": [], "finish": "length", "usage": {"prompt_tokens": 26, "completion_tokens": 6, "total_tokens": 32, "prompt_tokens_details": {"cached_tokens": 0}}, "logprobs": true, "logprob_tokens": ["Hello", "!", " How", "'s", " it", " going"], "status": 200, "seconds": 0.129}
+DIFF   long-30k
+    python: {"content": "**strata-embed \u2014 embeddings for llama-chat memory**", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 26225, "completion_tokens": 13, "total_tokens": 26238, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 6.669}
+    rust:   {"content": "**strata-embed \u2014 embeddings for llama-chat memory**", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 26225, "completion_tokens": 13, "total_tokens": 26238, "prompt_tokens_details": {"cached_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 6.683}
+DIFF   long-30k-next
+    python: {"content": "DONE", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 26246, "completion_tokens": 2, "total_tokens": 26248, "prompt_tokens_details": {"cached_tokens": 26221}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.118}
+    rust:   {"content": "DONE", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 26246, "completion_tokens": 2, "total_tokens": 26248, "prompt_tokens_details": {"cached_tokens": 26221}}, "logprobs": false, "status": 200, "seconds": 0.148}
+DIFF   max-tokens-cut
+    python: {"content": "# The Sea\n\n---\n\nThere", "reasoning": "", "calls": [], "finish": "length", "usage": {"prompt_tokens": 31, "completion_tokens": 7, "total_tokens": 38, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.096}
+    rust:   {"content": "# The Sea\n\n---\n\nThere", "reasoning": "", "calls": [], "finish": "length", "usage": {"prompt_tokens": 31, "completion_tokens": 7, "total_tokens": 38, "prompt_tokens_details": {"cached_tokens": 0}}, "logprobs": false, "status": 200, "seconds": 0.096}
+DIFF   overflow
+    python: {"status": 400, "error": ["invalid_request_error", null, "request exceeds the context window: prompt (347300 tokens) leaves no room to answer in the context (147456); requests are never truncated"], "seconds": 0.455}
+    rust:   {"status": 400, "error": ["invalid_request_error", null, "prompt exceeds the engine context"], "seconds": 0.462}
+DIFF   cancel
+    python: {"content": "OK.", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 26, "completion_tokens": 3, "total_tokens": 29, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200, "after_cancel_seconds": 0.085}
+    rust:   {"content": "OK.", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 26, "completion_tokens": 3, "total_tokens": 29, "prompt_tokens_details": {"cached_tokens": 0}}, "logprobs": false, "status": 200, "after_cancel_seconds": 0.084}
+DIFF   concurrent
+    python: {"a": {"content": "Blue.", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 27, "completion_tokens": 3, "total_tokens": 30, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200}, "b": {"content": "The cheetah.", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 27, "completion_tokens": 6, "total_tokens": 33, "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}, "logprobs": false, "status": 200}, "seconds": 0.148}
+    rust:   {"b": {"status": 429, "error": ["invalid_request_error", null, "engine busy"]}, "a": {"content": "Blue.", "reasoning": "", "calls": [], "finish": "stop", "usage": {"prompt_tokens": 27, "completion_tokens": 3, "total_tokens": 30, "prompt_tokens_details": {"cached_tokens": 0}}, "logprobs": false, "status": 200}, "seconds": 0.071}
+{'/health': False, '/v1/models': True, '/v1/models/qwen4-35b-a3b-ud-q6_k_xl': False, 'bad-json': True, 'no-messages': True, 'unknown-route': True} routes
+    python: {"/health": {"status": 200, "keys": ["api_key", "family", "image_generation", "images", "loaded", "max_context", "model", "seamless", "seamless_base", "seamless_oversize", "seamless_wait", "service", "status"], "model_ids": null}, "/v1/models": {"status": 200, "keys": ["data", "object"], "model_ids": ["qwen4-35b-a3b-ud-q6_k_xl"]}, "/v1/models/qwen4-35b-a3b-ud-q6_k_xl": {"status": 200, "keys": ["architecture", "context_length", "created", "id", "limit", "max_context_length", "max_model_len", "meta", "object", "owned_by", "status"], "model_ids": null}, "bad-json": {"status": 400}, "no-messages": {"status": 400}, "unknown-route": {"status": 404}}
+    rust:   {"/health": {"status": 200, "keys": ["api_key", "family", "loaded", "max_context", "model", "service", "status"], "model_ids": null}, "/v1/models": {"status": 200, "keys": ["data", "object"], "model_ids": ["qwen4-35b-a3b-ud-q6_k_xl"]}, "/v1/models/qwen4-35b-a3b-ud-q6_k_xl": {"status": 200, "keys": ["context_length", "id", "max_model_len", "object", "owned_by", "status"], "model_ids": null}, "bad-json": {"status": 400}, "no-messages": {"status": 400}, "unknown-route": {"status": 404}}
+
+python: start 34.0 s
+   plain                    0.35 s  ttft -  usage 33/48
+   plain-stream             0.21 s  ttft 0.02  usage 33/48
+   thinking                 0.13 s  ttft -  usage 38/17
+   thinking-stream          0.07 s  ttft 0.019  usage 38/17
+   system-prompt            0.12 s  ttft -  usage 39/8
+   unicode                  0.12 s  ttft -  usage 36/12
+   stop-string              0.12 s  ttft -  usage 35/19
+   tool-call                0.31 s  ttft -  usage 253/50
+   tool-call-stream         0.24 s  ttft 0.202  usage 250/31
+   tool-loop                0.43 s  ttft -  usage 306/25
+   tool-thinking            0.30 s  ttft -  usage 246/45
+   logprobs                 0.13 s  ttft -  usage 26/6
+   long-30k                 6.67 s  ttft -  usage 26225/13
+   long-30k-next            0.12 s  ttft -  usage 26246/2
+   max-tokens-cut           0.10 s  ttft -  usage 31/7
+   overflow                 0.46 s  ttft -  usage None/None
+   concurrent               0.15 s  ttft -  usage None/None
+rust: start 30.0 s
+   plain                    0.34 s  ttft -  usage 33/47
+   plain-stream             0.21 s  ttft 0.019  usage 33/47
+   thinking                 0.13 s  ttft -  usage 38/17
+   thinking-stream          0.07 s  ttft 0.018  usage 38/17
+   system-prompt            0.12 s  ttft -  usage 39/8
+   unicode                  0.12 s  ttft -  usage 36/12
+   stop-string              0.12 s  ttft -  usage 35/19
+   tool-call                0.36 s  ttft -  usage 253/67
+   tool-call-stream         0.53 s  ttft 0.174  usage 250/91
+   tool-loop                0.43 s  ttft -  usage 306/25
+   tool-thinking            0.30 s  ttft -  usage 246/45
+   logprobs                 0.13 s  ttft -  usage 26/6
+   long-30k                 6.68 s  ttft -  usage 26225/13
+   long-30k-next            0.15 s  ttft -  usage 26246/2
+   max-tokens-cut           0.10 s  ttft -  usage 31/7
+   overflow                 0.46 s  ttft -  usage None/None
+   concurrent               0.07 s  ttft -  usage None/None

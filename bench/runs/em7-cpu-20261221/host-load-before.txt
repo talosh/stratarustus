@@ -1,0 +1,2 @@
+ 22:39:02 up 14 days, 17:24, 18 users,  load average: 7.22, 7.15, 7.41
+%Cpu(s): 12.2 us,  5.5 sy, 14.6 ni, 66.0 id,  0.0 wa,  0.0 hi,  1.7 si,  0.0 st 

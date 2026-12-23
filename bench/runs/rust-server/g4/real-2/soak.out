@@ -1,0 +1,72 @@
+00:23:22 soak for 0.4166666666666667 h -> bench/runs/rust-server/g4/real-2/soak
+00:25:54 turn 24: compacted (replaced 23), prompt 23549: recall locker 1 OK
+00:28:39 turn 43: compacted (replaced 53), prompt 38958: recall locker 2 OK
+00:30:51 turn 59: compacted (replaced 79), prompt 38344: recall locker 3 OK
+00:33:03 turn 74: compacted (replaced 111), prompt 40491: recall locker 4 OK
+00:35:31 turn 89: compacted (replaced 145), prompt 42630: recall locker 5 OK
+00:38:04 turn 105: compacted (replaced 177), prompt 42863: recall locker 6 OK
+00:41:10 turn 121: compacted (replaced 211), prompt 42560: recall locker 7 OK
+00:44:06 turn 137: compacted (replaced 245), prompt 45032: recall locker 8 OK
+{
+ "main_turns": 161,
+ "main_ok": 161,
+ "main_failed": [],
+ "empty_replies": 0,
+ "ttft_p50_s": 0.73,
+ "ttft_p95_s": 17.17,
+ "ttft_p99_s": 19.5,
+ "ttft_max_s": 22.7,
+ "max_prompt_tokens": 83858,
+ "task_recall": "0/0",
+ "recall": "8/8",
+ "recall_by_age": {
+  "1-2": [
+   1,
+   1
+  ],
+  "3-5": [
+   2,
+   2
+  ],
+  "6+": [
+   5,
+   5
+  ]
+ },
+ "other": "11/11",
+ "other_failed": [],
+ "embed_failures": 0,
+ "engine_pids": [
+  373077
+ ],
+ "seamless_end": {
+  "records": 8,
+  "compactions": 8,
+  "failed": 2,
+  "rewritten": 146,
+  "job": {
+   "n": 11,
+   "state": "PLANNED",
+   "s": 10.6,
+   "view_tokens": 83858,
+   "memory_tokens_so_far": 0
+  },
+  "error": null
+ },
+ "gpu_mib_first10min": [
+  17595,
+  17590
+ ],
+ "gpu_mib_last10min": [
+  18316,
+  18307
+ ],
+ "engine_rss_mb_first_last": [
+  44527,
+  49286
+ ],
+ "server_rss_mb_first_last": [
+  null,
+  null
+ ]
+}

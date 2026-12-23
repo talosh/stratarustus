@@ -1,0 +1,16 @@
+{
+ "ctx": 147456,
+ "measure_js": "JS mode=FULL_SPEED fg=30007 pool=- jobs=0 share=0.25 chunk=512 free=8803,8795 slices=0 adopted=0 failed=0",
+ "min_free_mb": 8945,
+ "result": {
+  "reply_tokens": 300,
+  "job": "JERR d1 memory: 8751 MiB free on a card, a background session needs 8945 MiB (WM_BG_MIN_FREE_MB)",
+  "job_ran": false,
+  "adopt_resume": 0,
+  "expect_resume": 3999,
+  "first_diff_vs_resident_ref": null,
+  "ref_tps": 238.82012545099616
+ },
+ "demoted_lines": [],
+ "oom": false
+}

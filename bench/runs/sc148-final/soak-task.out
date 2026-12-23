@@ -1,0 +1,114 @@
+03:19:56 one task, tool calls only, for 0.5 h -> bench/runs/sc148-final/soak-task
+03:21:54 turn 27: compacted (replaced 32), prompt 12068: the task OK
+03:21:55 turn 27: compacted (replaced 32), prompt 12068: locker 1 OK
+03:22:59 turn 42: compacted (replaced 60), prompt 13013: the task OK
+03:22:59 turn 42: compacted (replaced 60), prompt 13013: locker 2 OK
+03:24:00 turn 56: compacted (replaced 90), prompt 11683: the task OK
+03:24:00 turn 56: compacted (replaced 90), prompt 11683: locker 3 OK
+03:25:12 turn 72: compacted (replaced 120), prompt 12864: the task OK
+03:25:12 turn 72: compacted (replaced 120), prompt 12864: locker 4 OK
+03:26:06 turn 85: compacted (replaced 150), prompt 12433: the task OK
+03:26:06 turn 85: compacted (replaced 150), prompt 12433: locker 5 OK
+03:27:19 turn 101: compacted (replaced 174), prompt 12410: the task OK
+03:27:20 turn 101: compacted (replaced 174), prompt 12410: locker 6 OK
+03:28:21 turn 116: compacted (replaced 208), prompt 12443: the task OK
+03:28:21 turn 116: compacted (replaced 208), prompt 12443: locker 7 OK
+03:29:33 turn 132: compacted (replaced 240), prompt 12173: the task OK
+03:29:33 turn 132: compacted (replaced 240), prompt 12173: locker 8 OK
+03:30:37 turn 144: compacted (replaced 270), prompt 11733: the task OK
+03:30:37 turn 144: compacted (replaced 270), prompt 11733: locker 9 OK
+03:32:05 turn 162: compacted (replaced 296), prompt 15270: the task OK
+03:32:05 turn 162: compacted (replaced 296), prompt 15270: locker 10 OK
+03:32:54 turn 173: compacted (replaced 326), prompt 13113: the task OK
+03:32:54 turn 173: compacted (replaced 326), prompt 13113: locker 11 OK
+03:33:52 turn 185: compacted (replaced 350), prompt 12616: the task OK
+03:33:52 turn 185: compacted (replaced 350), prompt 12616: locker 12 OK
+03:35:01 turn 199: compacted (replaced 374), prompt 14195: the task OK
+03:35:01 turn 199: compacted (replaced 374), prompt 14195: locker 13 OK
+03:36:04 turn 212: compacted (replaced 400), prompt 13698: the task OK
+03:36:04 turn 212: compacted (replaced 400), prompt 13698: locker 14 OK
+03:37:07 turn 225: compacted (replaced 428), prompt 13444: the task OK
+03:37:07 turn 225: compacted (replaced 428), prompt 13444: locker 15 OK
+03:38:14 turn 238: compacted (replaced 454), prompt 13382: the task OK
+03:38:14 turn 238: compacted (replaced 454), prompt 13382: locker 16 OK
+03:39:14 turn 250: compacted (replaced 478), prompt 12791: the task OK
+03:39:15 turn 250: compacted (replaced 478), prompt 12791: locker 17 OK
+03:40:13 turn 262: compacted (replaced 506), prompt 11058: the task OK
+03:40:13 turn 262: compacted (replaced 506), prompt 11058: locker 18 OK
+03:41:36 turn 278: compacted (replaced 534), prompt 12227: the task OK
+03:41:36 turn 278: compacted (replaced 534), prompt 12227: locker 19 OK
+03:42:42 turn 290: compacted (replaced 564), prompt 18244: the task OK
+03:42:42 turn 290: compacted (replaced 564), prompt 18244: locker 20 OK
+03:43:36 turn 299: compacted (replaced 584), prompt 17344: the task OK
+03:43:37 turn 299: compacted (replaced 584), prompt 17344: locker 21 OK
+03:44:31 turn 309: compacted (replaced 602), prompt 19960: the task OK
+03:44:32 turn 309: compacted (replaced 602), prompt 19960: locker 22 OK
+03:45:23 turn 319: compacted (replaced 616), prompt 14782: the task OK
+03:45:24 turn 319: compacted (replaced 616), prompt 14782: locker 23 OK
+03:46:13 turn 329: compacted (replaced 638), prompt 11918: the task OK
+03:46:13 turn 329: compacted (replaced 638), prompt 11918: locker 24 OK
+03:47:18 turn 343: compacted (replaced 666), prompt 12506: the task OK
+03:47:19 turn 343: compacted (replaced 666), prompt 12506: locker 25 OK
+03:48:42 turn 360: compacted (replaced 694), prompt 14632: the task OK
+03:48:43 turn 360: compacted (replaced 694), prompt 14632: locker 26 OK
+03:49:42 turn 372: compacted (replaced 722), prompt 12154: the task OK
+03:49:43 turn 372: compacted (replaced 722), prompt 12154: locker 27 MISS ''
+{
+ "main_turns": 374,
+ "main_ok": 374,
+ "main_failed": [],
+ "empty_replies": 0,
+ "ttft_p50_s": 0.91,
+ "ttft_p95_s": 0.91,
+ "ttft_p99_s": 0.91,
+ "ttft_max_s": 0.91,
+ "max_prompt_tokens": 35407,
+ "task_recall": "27/27",
+ "recall": "26/27",
+ "recall_by_age": {
+  "3-5": [
+   2,
+   2
+  ],
+  "6+": [
+   24,
+   25
+  ]
+ },
+ "other": "19/19",
+ "other_failed": [],
+ "embed_failures": 0,
+ "engine_pids": [
+  2241532
+ ],
+ "seamless_end": {
+  "records": 40,
+  "compactions": 26,
+  "failed": 0,
+  "rewritten": 1176,
+  "job": {
+   "n": 27,
+   "state": "COMPACTING",
+   "s": 12.6,
+   "view_tokens": 20781,
+   "memory_tokens_so_far": 530
+  },
+  "error": null
+ },
+ "gpu_mib_first10min": [
+  16764,
+  18012
+ ],
+ "gpu_mib_last10min": [
+  17104,
+  18351
+ ],
+ "engine_rss_mb_first_last": [
+  42632,
+  49467
+ ],
+ "server_rss_mb_first_last": [
+  228,
+  233
+ ]
+}

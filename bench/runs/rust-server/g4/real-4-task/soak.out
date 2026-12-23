@@ -1,0 +1,86 @@
+03:31:29 one task, tool calls only, for 0.25 h -> bench/runs/rust-server/g4/real-4-task/soak
+03:33:11 turn 20: compacted (replaced 20), prompt 18485: the task OK
+03:33:11 turn 20: compacted (replaced 20), prompt 18485: locker 1 OK
+03:34:27 turn 31: compacted (replaced 42), prompt 20932: the task OK
+03:34:27 turn 31: compacted (replaced 42), prompt 20932: locker 2 OK
+03:35:56 turn 46: compacted (replaced 66), prompt 27290: the task OK
+03:35:56 turn 46: compacted (replaced 66), prompt 27290: locker 3 OK
+03:36:52 turn 56: compacted (replaced 90), prompt 23613: the task OK
+03:36:52 turn 56: compacted (replaced 90), prompt 23613: locker 4 OK
+03:38:03 turn 67: compacted (replaced 114), prompt 19265: the task OK
+03:38:03 turn 67: compacted (replaced 114), prompt 19265: locker 5 OK
+03:39:32 turn 81: compacted (replaced 140), prompt 22095: the task OK
+03:39:32 turn 81: compacted (replaced 140), prompt 22095: locker 6 OK
+03:41:11 turn 98: compacted (replaced 166), prompt 30829: the task OK
+03:41:11 turn 98: compacted (replaced 166), prompt 30829: locker 7 OK
+03:42:09 turn 107: compacted (replaced 190), prompt 22257: the task OK
+03:42:09 turn 107: compacted (replaced 190), prompt 22257: locker 8 OK
+03:43:19 turn 120: compacted (replaced 216), prompt 21800: the task OK
+03:43:19 turn 120: compacted (replaced 216), prompt 21800: locker 9 OK
+03:44:33 turn 133: compacted (replaced 244), prompt 23501: the task OK
+03:44:33 turn 133: compacted (replaced 244), prompt 23501: locker 10 OK
+03:45:48 turn 144: compacted (replaced 268), prompt 23932: the task OK
+03:45:48 turn 144: compacted (replaced 268), prompt 23932: locker 11 OK
+{
+ "main_turns": 151,
+ "main_ok": 151,
+ "main_failed": [],
+ "empty_replies": 0,
+ "ttft_p50_s": 1.64,
+ "ttft_p95_s": 1.64,
+ "ttft_p99_s": 1.64,
+ "ttft_max_s": 1.64,
+ "max_prompt_tokens": 54253,
+ "task_recall": "11/11",
+ "recall": "11/11",
+ "recall_by_age": {
+  "1-2": [
+   1,
+   1
+  ],
+  "3-5": [
+   3,
+   3
+  ],
+  "6+": [
+   7,
+   7
+  ]
+ },
+ "other": "7/7",
+ "other_failed": [],
+ "embed_failures": 0,
+ "engine_pids": [
+  1118780
+ ],
+ "seamless_end": {
+  "records": 11,
+  "compactions": 11,
+  "failed": 0,
+  "rewritten": 154,
+  "job": {
+   "n": 12,
+   "state": "COMPACTING",
+   "s": 16.7,
+   "view_tokens": 33767,
+   "memory_tokens_so_far": 306
+  },
+  "error": null
+ },
+ "gpu_mib_first10min": [
+  17127,
+  18344
+ ],
+ "gpu_mib_last10min": [
+  17300,
+  18513
+ ],
+ "engine_rss_mb_first_last": [
+  45177,
+  49002
+ ],
+ "server_rss_mb_first_last": [
+  69,
+  76
+ ]
+}

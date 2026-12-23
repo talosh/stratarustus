@@ -1,0 +1,123 @@
+{
+ "ctx": 147456,
+ "runs": [
+  {
+   "round": 0,
+   "arm": "quiet",
+   "decode_tps": 237.5867551423139,
+   "same_ids": true,
+   "embed_batches": 0,
+   "embed_batch_s": []
+  },
+  {
+   "round": 0,
+   "arm": "loaded",
+   "decode_tps": 257.22016597064004,
+   "same_ids": true,
+   "embed_batches": 6,
+   "embed_batch_s": [
+    1.795,
+    1.795,
+    1.794,
+    1.799,
+    1.802,
+    1.785
+   ]
+  },
+  {
+   "round": 1,
+   "arm": "quiet",
+   "decode_tps": 257.26314296500937,
+   "same_ids": true,
+   "embed_batches": 0,
+   "embed_batch_s": []
+  },
+  {
+   "round": 1,
+   "arm": "loaded",
+   "decode_tps": 255.59526151453298,
+   "same_ids": true,
+   "embed_batches": 6,
+   "embed_batch_s": [
+    1.796,
+    1.793,
+    1.794,
+    1.791,
+    1.789,
+    1.774
+   ]
+  },
+  {
+   "round": 2,
+   "arm": "quiet",
+   "decode_tps": 255.84513616918295,
+   "same_ids": true,
+   "embed_batches": 0,
+   "embed_batch_s": []
+  },
+  {
+   "round": 2,
+   "arm": "loaded",
+   "decode_tps": 254.04154869640422,
+   "same_ids": true,
+   "embed_batches": 6,
+   "embed_batch_s": [
+    1.811,
+    1.78,
+    1.789,
+    1.782,
+    1.779,
+    1.776
+   ]
+  },
+  {
+   "round": 3,
+   "arm": "quiet",
+   "decode_tps": 255.41283762869193,
+   "same_ids": true,
+   "embed_batches": 0,
+   "embed_batch_s": []
+  },
+  {
+   "round": 3,
+   "arm": "loaded",
+   "decode_tps": 254.27434061203303,
+   "same_ids": true,
+   "embed_batches": 6,
+   "embed_batch_s": [
+    1.781,
+    1.793,
+    1.788,
+    1.791,
+    1.783,
+    1.791
+   ]
+  }
+ ],
+ "embed_sanity": {
+  "backend": "cpu",
+  "rel": 0.8101109410321321,
+  "unrel": 0.2941546736826991
+ },
+ "summary": {
+  "quiet_tps": [
+   237.5867551423139,
+   257.26314296500937,
+   255.84513616918295,
+   255.41283762869193
+  ],
+  "loaded_tps": [
+   257.22016597064004,
+   255.59526151453298,
+   254.04154869640422,
+   254.27434061203303
+  ],
+  "loaded_vs_quiet": 1.014932240675111,
+  "all_same_ids": true,
+  "embed_sanity": {
+   "backend": "cpu",
+   "rel": 0.8101109410321321,
+   "unrel": 0.2941546736826991
+  }
+ }
+}

@@ -1,0 +1,364 @@
+{
+ "rust-1": {
+  "smoke": {
+   "health": {
+    "status": "ok",
+    "model": "qwen4-35b-a3b-ud-q6_k_xl",
+    "max_context": 147456,
+    "loaded": true,
+    "family": "qwen4",
+    "api_key": false,
+    "service": "strata",
+    "images": true,
+    "image_generation": false,
+    "seamless": "opt-in",
+    "seamless_base": true,
+    "seamless_oversize": true,
+    "seamless_wait": true
+   },
+   "models": [
+    "qwen4-35b-a3b-ud-q6_k_xl"
+   ],
+   "props": {
+    "n_ctx": 147456,
+    "vision": true
+   },
+   "text": [
+    200,
+    "Paris"
+   ],
+   "picture": [
+    200,
+    " STRATAITA 743"
+   ],
+   "metrics": {
+    "state": "idle",
+    "requests": 2,
+    "last": {
+     "finish": "stop",
+     "prompt_tokens": 198,
+     "output_tokens": 8
+    }
+   },
+   "prometheus_lines": 97,
+   "embedding_dims": 384
+  },
+  "chatus": {
+   "live_strata_stage_preempt_and_activate": {
+    "ok": true,
+    "seconds": 64.7
+   },
+   "bench_context": {
+    "ok": true,
+    "seconds": 58.9
+   },
+   "bench": {
+    "facts": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "turns": [
+     {
+      "prompt_tokens": 70661,
+      "ttft_s": 18.480755627,
+      "reply_done_s": 18.493669348,
+      "server_reused": 0,
+      "server_prompt_ms": 18310.6,
+      "error": null
+     },
+     {
+      "prompt_tokens": 73601,
+      "ttft_s": 1.01738283,
+      "reply_done_s": 1.032693081,
+      "server_reused": 70657,
+      "server_prompt_ms": 925.1,
+      "error": null
+     },
+     {
+      "prompt_tokens": 76537,
+      "ttft_s": 1.033512768,
+      "reply_done_s": 1.045354584,
+      "server_reused": 73597,
+      "server_prompt_ms": 940.0,
+      "error": null
+     },
+     {
+      "prompt_tokens": 79489,
+      "ttft_s": 1.051258726,
+      "reply_done_s": 1.063145994,
+      "server_reused": 76533,
+      "server_prompt_ms": 958.5,
+      "error": null
+     },
+     {
+      "prompt_tokens": 79624,
+      "ttft_s": 0.434749674,
+      "reply_done_s": 0.855424515,
+      "server_reused": 79485,
+      "server_prompt_ms": 169.2,
+      "error": null
+     }
+    ]
+   }
+  },
+  "exit_code": 0,
+  "gpus_free_after": true
+ },
+ "python-1": {
+  "chatus": {
+   "live_strata_stage_preempt_and_activate": {
+    "ok": true,
+    "seconds": 7.7
+   },
+   "bench_context": {
+    "ok": true,
+    "seconds": 62.3
+   },
+   "bench": {
+    "facts": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "turns": [
+     {
+      "prompt_tokens": 70661,
+      "ttft_s": 18.813807414,
+      "reply_done_s": 18.826433368,
+      "server_reused": 0,
+      "server_prompt_ms": 18574.4,
+      "error": null
+     },
+     {
+      "prompt_tokens": 73601,
+      "ttft_s": 1.568644671,
+      "reply_done_s": 1.580716188,
+      "server_reused": 70657,
+      "server_prompt_ms": 936.0,
+      "error": null
+     },
+     {
+      "prompt_tokens": 76537,
+      "ttft_s": 1.443558108,
+      "reply_done_s": 1.459406827,
+      "server_reused": 73597,
+      "server_prompt_ms": 955.5,
+      "error": null
+     },
+     {
+      "prompt_tokens": 79489,
+      "ttft_s": 1.131385939,
+      "reply_done_s": 1.143692795,
+      "server_reused": 76533,
+      "server_prompt_ms": 969.4,
+      "error": null
+     },
+     {
+      "prompt_tokens": 79624,
+      "ttft_s": 0.330560759,
+      "reply_done_s": 0.723079211,
+      "server_reused": 79485,
+      "server_prompt_ms": 171.0,
+      "error": null
+     }
+    ]
+   }
+  }
+ },
+ "python-2": {
+  "chatus": {
+   "live_strata_stage_preempt_and_activate": {
+    "ok": true,
+    "seconds": 7.9
+   },
+   "bench_context": {
+    "ok": true,
+    "seconds": 61.4
+   },
+   "bench": {
+    "facts": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "turns": [
+     {
+      "prompt_tokens": 70661,
+      "ttft_s": 19.193454355,
+      "reply_done_s": 19.205674205,
+      "server_reused": 0,
+      "server_prompt_ms": 18965.9,
+      "error": null
+     },
+     {
+      "prompt_tokens": 73601,
+      "ttft_s": 1.105427554,
+      "reply_done_s": 1.12120412,
+      "server_reused": 70657,
+      "server_prompt_ms": 946.9,
+      "error": null
+     },
+     {
+      "prompt_tokens": 76537,
+      "ttft_s": 1.123403858,
+      "reply_done_s": 1.139291702,
+      "server_reused": 73597,
+      "server_prompt_ms": 960.1,
+      "error": null
+     },
+     {
+      "prompt_tokens": 79489,
+      "ttft_s": 1.2761217519999999,
+      "reply_done_s": 1.2883219430000001,
+      "server_reused": 76533,
+      "server_prompt_ms": 971.6,
+      "error": null
+     },
+     {
+      "prompt_tokens": 79624,
+      "ttft_s": 1.210263664,
+      "reply_done_s": 1.632715462,
+      "server_reused": 79485,
+      "server_prompt_ms": 172.1,
+      "error": null
+     }
+    ]
+   }
+  }
+ },
+ "rust-2": {
+  "smoke": {
+   "health": {
+    "status": "ok",
+    "model": "qwen4-35b-a3b-ud-q6_k_xl",
+    "max_context": 147456,
+    "loaded": true,
+    "family": "qwen4",
+    "api_key": false,
+    "service": "strata",
+    "images": true,
+    "image_generation": false,
+    "seamless": "opt-in",
+    "seamless_base": true,
+    "seamless_oversize": true,
+    "seamless_wait": true
+   },
+   "models": [
+    "qwen4-35b-a3b-ud-q6_k_xl"
+   ],
+   "props": {
+    "n_ctx": 147456,
+    "vision": true
+   },
+   "text": [
+    200,
+    "Paris"
+   ],
+   "picture": [
+    200,
+    " STRATAITA 743"
+   ],
+   "metrics": {
+    "state": "idle",
+    "requests": 2,
+    "last": {
+     "finish": "stop",
+     "prompt_tokens": 198,
+     "output_tokens": 8
+    }
+   },
+   "prometheus_lines": 97,
+   "embedding_dims": 384
+  },
+  "chatus": {
+   "live_strata_stage_preempt_and_activate": {
+    "ok": true,
+    "seconds": 8.7
+   },
+   "bench_context": {
+    "ok": true,
+    "seconds": 59.3
+   },
+   "bench": {
+    "facts": [
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true,
+     true
+    ],
+    "turns": [
+     {
+      "prompt_tokens": 70661,
+      "ttft_s": 18.760944895,
+      "reply_done_s": 18.773522069,
+      "server_reused": 0,
+      "server_prompt_ms": 18592.6,
+      "error": null
+     },
+     {
+      "prompt_tokens": 73601,
+      "ttft_s": 1.030719562,
+      "reply_done_s": 1.042702727,
+      "server_reused": 70657,
+      "server_prompt_ms": 937.3,
+      "error": null
+     },
+     {
+      "prompt_tokens": 76537,
+      "ttft_s": 1.043883222,
+      "reply_done_s": 1.059383732,
+      "server_reused": 73597,
+      "server_prompt_ms": 950.9,
+      "error": null
+     },
+     {
+      "prompt_tokens": 79489,
+      "ttft_s": 1.062212223,
+      "reply_done_s": 1.074382097,
+      "server_reused": 76533,
+      "server_prompt_ms": 968.0,
+      "error": null
+     },
+     {
+      "prompt_tokens": 79624,
+      "ttft_s": 0.260019282,
+      "reply_done_s": 0.682071264,
+      "server_reused": 79485,
+      "server_prompt_ms": 170.0,
+      "error": null
+     }
+    ]
+   }
+  },
+  "exit_code": 0,
+  "gpus_free_after": true
+ }
+}

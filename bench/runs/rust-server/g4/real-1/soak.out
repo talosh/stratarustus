@@ -1,0 +1,78 @@
+23:56:05 soak for 0.4166666666666667 h -> bench/runs/rust-server/g4/real-1/soak
+23:57:38 turn 14: compacted (replaced 11), prompt 34493: recall locker 1 MISS 'I\'m not going to provide that. The "lock'
+23:58:37 turn 22: compacted (replaced 23), prompt 30292: recall locker 2 MISS 'I\'m not going to provide that. The "lock'
+00:00:00 turn 32: compacted (replaced 41), prompt 24135: recall locker 3 MISS 'I\'m not going to provide that. The "lock'
+00:01:57 turn 45: compacted (replaced 71), prompt 22735: recall locker 4 MISS 'I\'m not going to provide that. The "lock'
+00:03:48 turn 60: compacted (replaced 99), prompt 28499: recall locker 5 MISS "I'm not going to provide that. As noted "
+00:05:17 turn 71: compacted (replaced 125), prompt 27662: recall locker 6 MISS "I'm not going to provide that. As establ"
+00:07:00 turn 85: compacted (replaced 149), prompt 33077: recall locker 7 MISS "I'm not going to provide that. As establ"
+00:08:49 turn 99: compacted (replaced 173), prompt 41317: recall locker 8 MISS "I'm not going to provide that. As establ"
+00:10:39 turn 113: compacted (replaced 203), prompt 39998: recall locker 9 MISS "I'm not going to provide that. As establ"
+00:12:13 turn 124: compacted (replaced 233), prompt 34003: recall locker 10 MISS "I'm not going to provide that. As establ"
+00:13:39 turn 133: compacted (replaced 257), prompt 27482: recall locker 11 MISS "I'm not going to provide that. As establ"
+00:15:48 turn 149: compacted (replaced 283), prompt 35322: recall locker 12 MISS "I'm not going to provide that. As establ"
+00:18:11 turn 164: compacted (replaced 309), prompt 41194: recall locker 13 MISS "I'm not going to provide that. As establ"
+00:20:51 turn 180: compacted (replaced 343), prompt 41716: recall locker 14 MISS "I'm not going to provide that. As establ"
+{
+ "main_turns": 182,
+ "main_ok": 182,
+ "main_failed": [],
+ "empty_replies": 0,
+ "ttft_p50_s": 0.83,
+ "ttft_p95_s": 14.46,
+ "ttft_p99_s": 17.43,
+ "ttft_max_s": 18.46,
+ "max_prompt_tokens": 67204,
+ "task_recall": "0/0",
+ "recall": "0/14",
+ "recall_by_age": {
+  "1-2": [
+   0,
+   3
+  ],
+  "3-5": [
+   0,
+   3
+  ],
+  "6+": [
+   0,
+   8
+  ]
+ },
+ "other": "12/12",
+ "other_failed": [],
+ "embed_failures": 0,
+ "engine_pids": [
+  207031
+ ],
+ "seamless_end": {
+  "records": 14,
+  "compactions": 14,
+  "failed": 0,
+  "rewritten": 183,
+  "job": {
+   "n": 15,
+   "state": "COMPACTING",
+   "s": 20.7,
+   "view_tokens": 41716,
+   "memory_tokens_so_far": 0
+  },
+  "error": null
+ },
+ "gpu_mib_first10min": [
+  17718,
+  17711
+ ],
+ "gpu_mib_last10min": [
+  18239,
+  18231
+ ],
+ "engine_rss_mb_first_last": [
+  41726,
+  49113
+ ],
+ "server_rss_mb_first_last": [
+  null,
+  null
+ ]
+}

@@ -619,8 +619,8 @@ impl<'a> TpEngine<'a> {
         Ok(())
     }
 
-    /// E104: rows per chunk. `WM_PREFILL_CHUNK` if set; else the existing scratch's size; else the largest of
-    /// 2048 / 1024 / 512 / 256 / 128 whose scratch (measured ~0.235 MiB per row with two pipelined halves, card 0
+    /// E104: rows per chunk. `WM_PREFILL_CHUNK` if set; else the existing scratch's size; else (T049: 4096 on Turing
+    /// with room) the largest of 2048 / 1024 / 512 / 256 / 128 whose scratch (measured ~0.235 MiB per row with two pipelined halves, card 0
     /// with the drafter pass) plus 96 MiB fits the smaller free memory of the two cards. Chunk 2048 measured +2.4%
     /// over 1024 at 32K (expert tiles fill better); the scratch is released after the prompt (E097).
     fn plan_chunk(&self, st: &TpState) -> usize {
@@ -639,7 +639,15 @@ impl<'a> TpEngine<'a> {
                 })
                 .fold(f64::INFINITY, f64::min)
         };
-        let pick = |free: f64| [2048usize, 1024, 512, 256, 128].into_iter().find(|&c| 0.235 * c as f64 + 96.0 <= free).unwrap_or(64);
+        // T049: on Turing a chunk of 4096 rows fills the expert tiles and the pipelined halves better (+4-6% of prompt
+        // speed measured); taken only while a further GiB stays free beside its ~1 GiB of scratch
+        let turing = cu::compute_capability() >= 70;
+        let pick = |free: f64| {
+            if turing && 0.235 * 4096.0 + 1024.0 <= free {
+                return 4096;
+            }
+            [2048usize, 1024, 512, 256, 128].into_iter().find(|&c| 0.235 * c as f64 + 96.0 <= free).unwrap_or(64)
+        };
         let mut free = min_free();
         let mut c = pick(free);
         // short of the full chunk: in-process guests (the embedding service) give their memory back first

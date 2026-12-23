@@ -1,0 +1,11 @@
+{
+ "messages": 28000,
+ "k": 27958,
+ "tail": 40,
+ "cold_s": 3.7346419210080057,
+ "body_mb": 66.411915,
+ "code": 200,
+ "header": "compacted; replaced=27958; prompt=49255; job=planned",
+ "warm_s": 2.61635842898977,
+ "next_s": 2.6064756750129163
+}

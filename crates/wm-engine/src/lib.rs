@@ -16,7 +16,12 @@ mod tp;
 pub use tp::{ImgRows, KvStorage, StateOpts, STEPS, TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
 /// T041: drafts per window: 5 where a window row is cheap (sm_70+), 3 on Pascal (T025, Q6F-D2).
 pub fn mtp_depth_default() -> usize {
-    if wm_cuda::compute_capability() >= 70 { 5 } else { 3 }
+    if after_pascal() { 5 } else { 3 }
+}
+
+/// Whether the cards are newer than Pascal (the gate of the changes measured on Turing only).
+pub fn after_pascal() -> bool {
+    wm_cuda::compute_capability() >= 70
 }
 
 const D: usize = 2048;
@@ -1019,6 +1024,10 @@ impl<'a> AnyEngine<'a> {
     /// E078: whether the engine has the MTP drafter (`WM_MTP`, H2 only).
     pub fn has_mtp(&self) -> bool {
         matches!(self, AnyEngine::Tp(en) if en.has_mtp())
+    }
+    /// Whether this state holds the drafter's cache (drafts can be asked for it).
+    pub fn state_has_mtp(&self, st: &AnyState) -> bool {
+        matches!((self, st), (AnyEngine::Tp(en), AnyState::Tp(s)) if en.has_mtp() && en.state_has_mtp(s))
     }
     /// G0: timing of the last `mtp_drafts` call (see `TpEngine::mtp_last_times`).
     pub fn mtp_last_times(&self) -> [f64; 4] {

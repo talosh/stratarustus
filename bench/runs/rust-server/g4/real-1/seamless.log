@@ -1,0 +1,81 @@
+[seamless] 0 records
+[seamless] 23:56:47 #1 planned: prompt 25115 tokens, 16 messages, summarise view[1:11] (originals [..11]), keep 5 messages
+[seamless] 23:56:54 #1 COMPACTING: memory from 14488 prompt tokens
+[seamless] 23:57:07 #1 REBUILDING: memory 564 tokens in 12.8 s; reading the compacted conversation (19244 tokens) in the background
+[seamless] 23:57:19 #1 CATCHING_UP: 26599 tokens
+[seamless] 23:57:24 #1 CATCHING_UP: 30396 tokens
+[seamless] 23:57:26 #1 DONE in 38.9 s: 25115 -> about 30396 tokens; the next request switches over
+[seamless] 23:57:27 #2 planned: prompt 34493 tokens, 28 messages, summarise view[2:14] (originals [..23]), keep 5 messages
+[seamless] 23:57:38 #2 COMPACTING: memory from 23346 prompt tokens
+[seamless] 23:57:56 #2 REBUILDING: memory 723 tokens in 18.4 s; reading the compacted conversation (23328 tokens) in the background
+[seamless] 23:58:24 #2 CATCHING_UP: 28566 tokens
+[seamless] 23:58:27 #2 DONE in 60.3 s: 34493 -> about 28566 tokens; the next request switches over
+[seamless] 23:58:47 #3 planned: prompt 33636 tokens, 52 messages, summarise view[2:20] (originals [..41]), keep 11 messages
+[seamless] 23:58:48 #3 COMPACTING: memory from 25754 prompt tokens
+[seamless] 23:59:32 #3 REBUILDING: memory 1275 tokens in 44.1 s; reading the compacted conversation (18587 tokens) in the background
+[seamless] 23:59:42 #3 CATCHING_UP: 20382 tokens
+[seamless] 23:59:56 #3 CATCHING_UP: 22189 tokens
+[seamless] 23:59:57 #3 DONE in 70.1 s: 33636 -> about 22189 tokens; the next request switches over
+[seamless] 00:00:45 #4 planned: prompt 33652 tokens, 82 messages, summarise view[2:32] (originals [..71]), keep 11 messages
+[seamless] 00:00:45 #4 COMPACTING: memory from 24802 prompt tokens
+[seamless] 00:01:19 #4 REBUILDING: memory 1345 tokens in 33.3 s; reading the compacted conversation (17827 tokens) in the background
+[seamless] 00:01:51 #4 CATCHING_UP: 20880 tokens
+[seamless] 00:01:53 #4 DONE in 67.6 s: 33652 -> about 20880 tokens; the next request switches over
+[seamless] 00:02:39 #5 planned: prompt 32010 tokens, 110 messages, summarise view[2:30] (originals [..99]), keep 11 messages
+[seamless] 00:02:40 #5 COMPACTING: memory from 23391 prompt tokens
+[seamless] 00:03:18 #5 REBUILDING: memory 2170 tokens in 37.7 s; reading the compacted conversation (20791 tokens) in the background
+[seamless] 00:03:42 #5 CATCHING_UP: 26161 tokens
+[seamless] 00:03:45 #5 DONE in 65.7 s: 32010 -> about 26161 tokens; the next request switches over
+[seamless] 00:03:57 #6 planned: prompt 32979 tokens, 134 messages, summarise view[2:28] (originals [..125]), keep 9 messages
+[seamless] 00:03:58 #6 COMPACTING: memory from 24787 prompt tokens
+[seamless] 00:04:46 #6 REBUILDING: memory 2732 tokens in 48.7 s; reading the compacted conversation (20964 tokens) in the background
+[seamless] 00:05:12 #6 CATCHING_UP: 25933 tokens
+[seamless] 00:05:14 #6 DONE in 76.8 s: 32979 -> about 25933 tokens; the next request switches over
+[seamless] 00:05:28 #7 planned: prompt 33021 tokens, 160 messages, summarise view[2:26] (originals [..149]), keep 11 messages
+[seamless] 00:05:29 #7 COMPACTING: memory from 24803 prompt tokens
+[seamless] 00:06:26 #7 REBUILDING: memory 3757 tokens in 56.5 s; reading the compacted conversation (25494 tokens) in the background
+[seamless] 00:06:40 #7 CATCHING_UP: 29240 tokens
+[seamless] 00:06:57 #7 CATCHING_UP: 31125 tokens
+[seamless] 00:06:58 #7 DONE in 89.3 s: 33021 -> about 31125 tokens; the next request switches over
+[seamless] 00:06:59 #8 planned: prompt 33077 tokens, 182 messages, summarise view[2:26] (originals [..173]), keep 9 messages
+[seamless] 00:07:01 #8 COMPACTING: memory from 24341 prompt tokens
+[seamless] 00:08:07 #8 REBUILDING: memory 4949 tokens in 66.3 s; reading the compacted conversation (29956 tokens) in the background
+[seamless] 00:08:26 #8 CATCHING_UP: 37244 tokens
+[seamless] 00:08:46 #8 CATCHING_UP: 39258 tokens
+[seamless] 00:08:47 #8 DONE in 108.1 s: 33077 -> about 39258 tokens; the next request switches over
+[seamless] 00:08:47 #9 planned: prompt 41317 tokens, 212 messages, summarise view[2:32] (originals [..203]), keep 9 messages
+[seamless] 00:08:49 #9 COMPACTING: memory from 32478 prompt tokens
+[seamless] 00:09:51 #9 REBUILDING: memory 2451 tokens in 62.1 s; reading the compacted conversation (25642 tokens) in the background
+[seamless] 00:10:09 #9 CATCHING_UP: 33966 tokens
+[seamless] 00:10:14 #9 CATCHING_UP: 35859 tokens
+[seamless] 00:10:34 #9 DONE in 106.8 s: 41317 -> about 35859 tokens; the next request switches over
+[seamless] 00:10:36 #10 planned: prompt 39998 tokens, 242 messages, summarise view[2:32] (originals [..233]), keep 9 messages
+[seamless] 00:10:39 #10 COMPACTING: memory from 30295 prompt tokens
+[seamless] 00:11:52 #10 REBUILDING: memory 3041 tokens in 73.3 s; reading the compacted conversation (27086 tokens) in the background
+[seamless] 00:12:09 #10 CATCHING_UP: 32185 tokens
+[seamless] 00:12:12 #10 DONE in 95.1 s: 39998 -> about 32185 tokens; the next request switches over
+[seamless] 00:12:12 #11 planned: prompt 34003 tokens, 266 messages, summarise view[2:26] (originals [..257]), keep 9 messages
+[seamless] 00:12:13 #11 COMPACTING: memory from 25747 prompt tokens
+[seamless] 00:13:14 #11 REBUILDING: memory 3074 tokens in 61.1 s; reading the compacted conversation (20559 tokens) in the background
+[seamless] 00:13:27 #11 CATCHING_UP: 25775 tokens
+[seamless] 00:13:30 #11 DONE in 78.3 s: 34003 -> about 25775 tokens; the next request switches over
+[seamless] 00:13:56 #12 planned: prompt 33271 tokens, 294 messages, summarise view[2:28] (originals [..283]), keep 11 messages
+[seamless] 00:13:57 #12 COMPACTING: memory from 24779 prompt tokens
+[seamless] 00:14:57 #12 REBUILDING: memory 4215 tokens in 60.1 s; reading the compacted conversation (27155 tokens) in the background
+[seamless] 00:15:27 #12 CATCHING_UP: 32160 tokens
+[seamless] 00:15:45 #12 CATCHING_UP: 33738 tokens
+[seamless] 00:15:46 #12 DONE in 110.0 s: 33271 -> about 33738 tokens; the next request switches over
+[seamless] 00:15:47 #13 planned: prompt 35322 tokens, 320 messages, summarise view[2:28] (originals [..309]), keep 11 messages
+[seamless] 00:15:48 #13 COMPACTING: memory from 26144 prompt tokens
+[seamless] 00:16:57 #13 REBUILDING: memory 5089 tokens in 68.7 s; reading the compacted conversation (30738 tokens) in the background
+[seamless] 00:17:47 #13 CATCHING_UP: 37689 tokens
+[seamless] 00:18:07 #13 CATCHING_UP: 39411 tokens
+[seamless] 00:18:08 #13 DONE in 141.2 s: 35322 -> about 39411 tokens; the next request switches over
+[seamless] 00:18:10 #14 planned: prompt 41194 tokens, 352 messages, summarise view[2:36] (originals [..343]), keep 9 messages
+[seamless] 00:18:11 #14 COMPACTING: memory from 33080 prompt tokens
+[seamless] 00:19:31 #14 REBUILDING: memory 6144 tokens in 80.1 s; reading the compacted conversation (32991 tokens) in the background
+[seamless] 00:20:40 #14 CATCHING_UP: 37984 tokens
+[seamless] 00:20:42 #14 CATCHING_UP: 40081 tokens
+[seamless] 00:20:45 #14 DONE in 154.8 s: 41194 -> about 40081 tokens; the next request switches over
+[seamless] 00:20:49 #15 planned: prompt 41716 tokens, 386 messages, summarise view[2:36] (originals [..377]), keep 9 messages
+[seamless] 00:20:50 #15 COMPACTING: memory from 33625 prompt tokens

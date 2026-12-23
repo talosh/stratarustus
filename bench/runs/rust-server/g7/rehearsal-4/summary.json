@@ -1,0 +1,152 @@
+{
+ "rust-1": {
+  "smoke": {
+   "health": {
+    "status": "ok",
+    "model": "qwen4-35b-a3b-ud-q6_k_xl",
+    "max_context": 147456,
+    "loaded": true,
+    "family": "qwen4",
+    "api_key": false,
+    "service": "strata",
+    "images": true,
+    "image_generation": false,
+    "seamless": "opt-in",
+    "seamless_base": true,
+    "seamless_oversize": true,
+    "seamless_wait": true
+   },
+   "models": [
+    "qwen4-35b-a3b-ud-q6_k_xl"
+   ],
+   "props": {
+    "n_ctx": 147456,
+    "vision": true
+   },
+   "text": [
+    200,
+    "Paris"
+   ],
+   "picture": [
+    200,
+    " STRATAITA 743"
+   ],
+   "metrics": {
+    "state": "idle",
+    "requests": 2,
+    "last": {
+     "finish": "stop",
+     "prompt_tokens": 198,
+     "output_tokens": 8
+    }
+   },
+   "prometheus_lines": 97,
+   "embedding_dims": 384
+  },
+  "chatus": {
+   "live_strata_stage_preempt_and_activate": {
+    "ok": true,
+    "seconds": 7.7
+   },
+   "bench_context": {
+    "ok": true,
+    "seconds": 59.5
+   },
+   "bench": {
+    "error": "TypeError(\"'int' object is not iterable\")"
+   }
+  },
+  "exit_code": 0,
+  "gpus_free_after": true
+ },
+ "python-1": {
+  "chatus": {
+   "live_strata_stage_preempt_and_activate": {
+    "ok": true,
+    "seconds": 8.8
+   },
+   "bench_context": {
+    "ok": true,
+    "seconds": 60.0
+   },
+   "bench": {
+    "error": "TypeError(\"'int' object is not iterable\")"
+   }
+  }
+ },
+ "python-2": {
+  "chatus": {
+   "live_strata_stage_preempt_and_activate": {
+    "ok": true,
+    "seconds": 7.6
+   },
+   "bench_context": {
+    "ok": false,
+    "seconds": 56.4
+   },
+   "bench": {
+    "error": "FileNotFoundError(2, 'No such file or directory')"
+   }
+  }
+ },
+ "rust-2": {
+  "smoke": {
+   "health": {
+    "status": "ok",
+    "model": "qwen4-35b-a3b-ud-q6_k_xl",
+    "max_context": 147456,
+    "loaded": true,
+    "family": "qwen4",
+    "api_key": false,
+    "service": "strata",
+    "images": true,
+    "image_generation": false,
+    "seamless": "opt-in",
+    "seamless_base": true,
+    "seamless_oversize": true,
+    "seamless_wait": true
+   },
+   "models": [
+    "qwen4-35b-a3b-ud-q6_k_xl"
+   ],
+   "props": {
+    "n_ctx": 147456,
+    "vision": true
+   },
+   "text": [
+    200,
+    "Paris"
+   ],
+   "picture": [
+    200,
+    " STRATAITA 743"
+   ],
+   "metrics": {
+    "state": "idle",
+    "requests": 2,
+    "last": {
+     "finish": "stop",
+     "prompt_tokens": 198,
+     "output_tokens": 8
+    }
+   },
+   "prometheus_lines": 97,
+   "embedding_dims": 384
+  },
+  "chatus": {
+   "live_strata_stage_preempt_and_activate": {
+    "ok": true,
+    "seconds": 8.3
+   },
+   "bench_context": {
+    "ok": true,
+    "seconds": 60.3
+   },
+   "bench": {
+    "error": "TypeError(\"'int' object is not iterable\")"
+   }
+  },
+  "exit_code": 0,
+  "gpus_free_after": true
+ }
+}

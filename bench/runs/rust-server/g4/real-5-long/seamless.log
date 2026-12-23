@@ -1,0 +1,207 @@
+[seamless] 0 records
+[seamless] 03:54:52 #1 planned: prompt 24780 tokens, 30 messages, summarise view[1:19] (originals [..19]), keep 11 messages
+[seamless] 03:54:52 #1 COMPACTING: memory from 15812 prompt tokens
+[seamless] 03:55:20 #1 REBUILDING: memory 1914 tokens in 28.4 s; reading the compacted conversation (20053 tokens) in the background
+[seamless] 03:55:40 #1 CATCHING_UP: 21703 tokens
+[seamless] 03:55:52 #1 CATCHING_UP: 23549 tokens
+[seamless] 03:55:53 #1 DONE in 60.7 s: 24780 -> about 23549 tokens; the next request switches over
+[seamless] 03:56:22 #2 planned: prompt 33205 tokens, 58 messages, summarise view[2:28] (originals [..45]), keep 13 messages
+[seamless] 03:56:32 #2 COMPACTING: memory from 24223 prompt tokens
+[seamless] 03:57:28 #2 REBUILDING: memory 3967 tokens in 56.1 s; reading the compacted conversation (25533 tokens) in the background
+[seamless] 03:58:09 #2 CATCHING_UP: 31043 tokens
+[seamless] 03:58:13 #2 CATCHING_UP: 33057 tokens
+[seamless] 03:58:14 #2 DONE in 112.0 s: 33205 -> about 33057 tokens; the next request switches over
+[seamless] 03:58:17 #3 planned: prompt 34945 tokens, 80 messages, summarise view[2:28] (originals [..71]), keep 9 messages
+[seamless] 03:58:27 #3 COMPACTING: memory from 26219 prompt tokens
+[seamless] 03:59:51 #3 REBUILDING: memory 6144 tokens in 83.9 s; reading the compacted conversation (31565 tokens) in the background
+[seamless] 04:00:38 #3 CATCHING_UP: 36683 tokens
+[seamless] 04:00:42 #3 CATCHING_UP: 38498 tokens
+[seamless] 04:00:43 #3 DONE in 146.7 s: 34945 -> about 38498 tokens; the next request switches over
+[seamless] 04:00:46 #4 planned: prompt 40320 tokens, 112 messages, summarise view[2:32] (originals [..101]), keep 11 messages
+[seamless] 04:00:47 #4 COMPACTING: memory from 32252 prompt tokens
+[seamless] 04:02:47 #4 REBUILDING: memory 6144 tokens in 119.3 s; reading the compacted conversation (30782 tokens) in the background
+[seamless] 04:03:06 #4 CATCHING_UP: 37510 tokens
+[seamless] 04:03:10 #4 DONE in 144.0 s: 40320 -> about 37510 tokens; the next request switches over
+[seamless] 04:03:10 #5 planned: prompt 39509 tokens, 144 messages, summarise view[2:36] (originals [..135]), keep 9 messages
+[seamless] 04:03:12 #5 COMPACTING: memory from 31460 prompt tokens
+[seamless] 04:05:06 #5 failed in COMPACTING: the memory lacks its sections (2 of 5, 13463 chars); the conversation goes on uncompacted
+[seamless] 04:05:06 #6 planned: prompt 57266 tokens, 166 messages, summarise view[2:56] (originals [..155]), keep 11 messages
+[seamless] 04:05:06 engine: JERR sc5s no such job
+[seamless] 04:05:08 #6 COMPACTING: memory from 47975 prompt tokens
+[seamless] 04:06:45 #6 the memory points back to the one it replaces ("previous memory"): writing it again
+[seamless] 04:06:45 #6 COMPACTING: memory from 47975 prompt tokens
+[seamless] 04:08:14 background share 0.25 -> 0.5 (prompt 89043 of 147456 tokens)
+[seamless] 04:09:46 #6 failed in COMPACTING: the memory lacks its sections (2 of 5, 13829 chars); the conversation goes on uncompacted
+[seamless] 04:09:46 background share 0.5 -> 0.25
+[seamless] 04:09:46 engine: JERR sc6sr no such job
+[seamless] 04:09:49 #7 planned: prompt 101337 tokens, 212 messages, summarise view[2:104] (originals [..203]), keep 9 messages
+[seamless] 04:09:50 #7 COMPACTING: memory from 93689 prompt tokens
+[seamless] 04:09:50 background share 0.25 -> 0.5 (prompt 101337 of 147456 tokens)
+[seamless] 04:11:21 background share 0.5 -> 0.75 (prompt 111258 of 147456 tokens)
+[seamless] 04:13:50 #7 a request is waiting for this job (COMPACTING)
+[seamless] 04:13:50 #7 a request is waiting for this job (COMPACTING)
+[seamless] 04:13:54 #7 failed in COMPACTING: the memory lacks its sections (2 of 5, 13310 chars); the conversation goes on uncompacted
+[seamless] 04:13:54 background share 0.75 -> 0.25
+[seamless] 04:13:54 #7 the request waited 4.0 s: goes on as it is
+[seamless] 04:13:54 engine: JERR sc7s no such job
+[seamless] 04:13:59 #8 planned: prompt 127105 tokens, 242 messages, summarise view[2:134] (originals [..233]), keep 9 messages
+[seamless] 04:13:59 #8 a request is waiting for this job (PLANNED)
+[seamless] 04:13:59 #8 a request is waiting for this job (PLANNED)
+[seamless] 04:13:59 #8 COMPACTING: memory from 119314 prompt tokens
+[seamless] 04:13:59 background share 0.25 -> 0.75 (prompt 147456 of 147456 tokens)
+[seamless] 04:15:11 #8 REBUILDING: memory 6144 tokens in 71.6 s; reading the compacted conversation (14670 tokens) in the background
+[seamless] 04:15:11 #8 DONE in 71.7 s: 127105 -> about 14670 tokens (the next request reads what the background has not); the next request switches over
+[seamless] 04:15:11 #8 the request waited 71.7 s: compacted
+[seamless] 04:15:11 background share 0.75 -> 0.25
+[seamless] 04:15:21 engine: JDONE sc8p0 0 10920 10309 cancel
+[seamless] 04:16:00 #9 planned: prompt 27082 tokens, 258 messages, summarise view[2:18] (originals [..249]), keep 9 messages
+[seamless] 04:16:01 #9 COMPACTING: memory from 18288 prompt tokens
+[seamless] 04:17:02 #9 REBUILDING: memory 6144 tokens in 61.1 s; reading the compacted conversation (30905 tokens) in the background
+[seamless] 04:17:57 #9 CATCHING_UP: 36577 tokens
+[seamless] 04:18:00 #9 DONE in 120.2 s: 27082 -> about 36577 tokens; the next request switches over
+[seamless] 04:18:00 #10 planned: prompt 38551 tokens, 282 messages, summarise view[2:26] (originals [..273]), keep 9 messages
+[seamless] 04:18:00 #10 COMPACTING: memory from 29532 prompt tokens
+[seamless] 04:19:26 #10 REBUILDING: memory 6144 tokens in 85.5 s; reading the compacted conversation (30001 tokens) in the background
+[seamless] 04:19:57 #10 CATCHING_UP: 33013 tokens
+[seamless] 04:20:15 #10 CATCHING_UP: 34864 tokens
+[seamless] 04:20:16 #10 DONE in 135.6 s: 38551 -> about 34864 tokens; the next request switches over
+[seamless] 04:20:18 #11 planned: prompt 36726 tokens, 310 messages, summarise view[2:28] (originals [..299]), keep 11 messages
+[seamless] 04:20:20 #11 COMPACTING: memory from 28149 prompt tokens
+[seamless] 04:21:33 #11 failed in COMPACTING: the memory lacks its sections (2 of 5, 13476 chars); the conversation goes on uncompacted
+[seamless] 04:21:33 engine: JERR sc11s no such job
+[seamless] 04:21:34 #12 planned: prompt 51617 tokens, 332 messages, summarise view[2:50] (originals [..321]), keep 11 messages
+[seamless] 04:21:35 #12 COMPACTING: memory from 43986 prompt tokens
+[seamless] 04:23:41 #12 failed in COMPACTING: the memory lacks its sections (2 of 5, 13283 chars); the conversation goes on uncompacted
+[seamless] 04:23:41 engine: JERR sc12s no such job
+[seamless] 04:23:44 #13 planned: prompt 73943 tokens, 356 messages, summarise view[2:76] (originals [..347]), keep 9 messages
+[seamless] 04:23:45 #13 COMPACTING: memory from 65653 prompt tokens
+[seamless] 04:25:35 background share 0.25 -> 0.5 (prompt 88541 of 147456 tokens)
+[seamless] 04:27:15 #13 failed in COMPACTING: the memory lacks its sections (2 of 5, 13474 chars); the conversation goes on uncompacted
+[seamless] 04:27:15 background share 0.5 -> 0.25
+[seamless] 04:27:16 engine: JERR sc13s no such job
+[seamless] 04:27:18 #14 planned: prompt 98233 tokens, 382 messages, summarise view[2:102] (originals [..373]), keep 9 messages
+[seamless] 04:27:20 #14 COMPACTING: memory from 89294 prompt tokens
+[seamless] 04:27:20 background share 0.25 -> 0.5 (prompt 98233 of 147456 tokens)
+[seamless] 04:29:00 background share 0.5 -> 0.75 (prompt 111964 of 147456 tokens)
+[seamless] 04:30:50 #14 REBUILDING: memory 6144 tokens in 210.5 s; reading the compacted conversation (39358 tokens) in the background
+[seamless] 04:30:53 #14 urgent at 123299 tokens: switching now with what the background has read
+[seamless] 04:30:53 #14 DONE in 215.0 s: 98233 -> about 39358 tokens (the next request reads what the background has not); the next request switches over
+[seamless] 04:30:53 background share 0.75 -> 0.25
+[seamless] 04:31:30 #15 planned: prompt 42330 tokens, 412 messages, summarise view[2:30] (originals [..401]), keep 11 messages
+[seamless] 04:31:30 engine: JDONE sc14p0 0 11048 39939 cancel
+[seamless] 04:31:40 #15 COMPACTING: memory from 33412 prompt tokens
+[seamless] 04:33:09 #15 the memory points back to the one it replaces ("prior memory"): writing it again
+[seamless] 04:33:09 #15 COMPACTING: memory from 33412 prompt tokens
+[seamless] 04:35:33 #15 failed in COMPACTING: the memory lacks its sections (2 of 5, 12905 chars); the conversation goes on uncompacted
+[seamless] 04:35:33 engine: JERR sc15sr no such job
+[seamless] 04:35:35 #16 planned: prompt 77431 tokens, 454 messages, summarise view[2:74] (originals [..445]), keep 9 messages
+[seamless] 04:35:37 #16 COMPACTING: memory from 68054 prompt tokens
+[seamless] 04:36:36 background share 0.25 -> 0.5 (prompt 88716 of 147456 tokens)
+[seamless] 04:37:59 #16 REBUILDING: memory 6144 tokens in 142.8 s; reading the compacted conversation (37117 tokens) in the background
+[seamless] 04:39:42 #16 CATCHING_UP: 42693 tokens
+[seamless] 04:39:45 #16 CATCHING_UP: 44859 tokens
+[seamless] 04:39:47 #16 DONE in 252.1 s: 77431 -> about 44859 tokens; the next request switches over
+[seamless] 04:39:47 background share 0.5 -> 0.25
+[seamless] 04:39:52 #17 planned: prompt 46364 tokens, 486 messages, summarise view[2:34] (originals [..477]), keep 9 messages
+[seamless] 04:39:54 #17 COMPACTING: memory from 37778 prompt tokens
+[seamless] 04:41:48 #17 failed in COMPACTING: the memory lacks its sections (2 of 5, 13117 chars); the conversation goes on uncompacted
+[seamless] 04:41:49 engine: JERR sc17s no such job
+[seamless] 04:41:50 #18 planned: prompt 64460 tokens, 512 messages, summarise view[2:60] (originals [..503]), keep 9 messages
+[seamless] 04:41:51 #18 COMPACTING: memory from 56823 prompt tokens
+[seamless] 04:43:54 #18 REBUILDING: memory 6144 tokens in 122.4 s; reading the compacted conversation (29952 tokens) in the background
+[seamless] 04:44:57 #18 CATCHING_UP: 37640 tokens
+[seamless] 04:45:02 #18 DONE in 191.6 s: 64460 -> about 37640 tokens; the next request switches over
+[seamless] 04:45:04 #19 planned: prompt 39708 tokens, 542 messages, summarise view[2:32] (originals [..533]), keep 9 messages
+[seamless] 04:45:05 #19 COMPACTING: memory from 30641 prompt tokens
+[seamless] 04:46:30 #19 REBUILDING: memory 6144 tokens in 84.3 s; reading the compacted conversation (29775 tokens) in the background
+[seamless] 04:47:20 #19 CATCHING_UP: 37690 tokens
+[seamless] 04:47:25 #19 CATCHING_UP: 39705 tokens
+[seamless] 04:47:26 #19 DONE in 142.6 s: 39708 -> about 39705 tokens; the next request switches over
+[seamless] 04:47:29 #20 planned: prompt 41626 tokens, 572 messages, summarise view[2:34] (originals [..565]), keep 7 messages
+[seamless] 04:47:29 #20 COMPACTING: memory from 34093 prompt tokens
+[seamless] 04:49:16 #20 failed in COMPACTING: the memory lacks its sections (2 of 5, 13110 chars); the conversation goes on uncompacted
+[seamless] 04:49:16 engine: JERR sc20s no such job
+[seamless] 04:49:18 #21 planned: prompt 62147 tokens, 596 messages, summarise view[2:56] (originals [..587]), keep 9 messages
+[seamless] 04:49:18 #21 COMPACTING: memory from 53743 prompt tokens
+[seamless] 04:51:39 #21 REBUILDING: memory 6144 tokens in 140.4 s; reading the compacted conversation (36877 tokens) in the background
+[seamless] 04:52:37 background share 0.25 -> 0.5 (prompt 88939 of 147456 tokens)
+[seamless] 04:52:47 #21 CATCHING_UP: 43813 tokens
+[seamless] 04:52:50 #21 DONE in 212.5 s: 62147 -> about 43813 tokens; the next request switches over
+[seamless] 04:52:50 background share 0.5 -> 0.25
+[seamless] 04:52:50 #22 planned: prompt 92396 tokens, 632 messages, summarise view[2:92] (originals [..623]), keep 9 messages
+[seamless] 04:52:52 #22 COMPACTING: memory from 84565 prompt tokens
+[seamless] 04:52:52 background share 0.25 -> 0.5 (prompt 92396 of 147456 tokens)
+[seamless] 04:52:55 background share 0.5 -> 0.25 (prompt 46883 of 147456 tokens)
+[seamless] 04:56:00 #22 REBUILDING: memory 6144 tokens in 188.1 s; reading the compacted conversation (42322 tokens) in the background
+[seamless] 04:57:29 #22 CATCHING_UP: 51871 tokens
+[seamless] 04:57:36 #22 CATCHING_UP: 53739 tokens
+[seamless] 04:57:38 #22 DONE in 287.7 s: 92396 -> about 53739 tokens; the next request switches over
+[seamless] 04:57:42 #23 planned: prompt 57777 tokens, 680 messages, summarise view[2:50] (originals [..671]), keep 9 messages
+[seamless] 04:57:42 #23 COMPACTING: memory from 48660 prompt tokens
+[seamless] 05:00:09 #23 failed in COMPACTING: the memory lacks its sections (2 of 5, 13278 chars); the conversation goes on uncompacted
+[seamless] 05:00:09 engine: JERR sc23s no such job
+[seamless] 05:00:11 #24 planned: prompt 76182 tokens, 706 messages, summarise view[2:76] (originals [..697]), keep 9 messages
+[seamless] 05:00:11 #24 COMPACTING: memory from 68029 prompt tokens
+[seamless] 05:01:59 background share 0.25 -> 0.5 (prompt 89471 of 147456 tokens)
+[seamless] 05:03:47 #24 failed in COMPACTING: the memory lacks its sections (2 of 5, 13267 chars); the conversation goes on uncompacted
+[seamless] 05:03:47 background share 0.5 -> 0.25
+[seamless] 05:03:47 engine: JERR sc24s no such job
+[seamless] 05:03:49 #25 planned: prompt 100909 tokens, 736 messages, summarise view[2:106] (originals [..727]), keep 9 messages
+[seamless] 05:03:50 #25 COMPACTING: memory from 91982 prompt tokens
+[seamless] 05:03:50 background share 0.25 -> 0.5 (prompt 100909 of 147456 tokens)
+[seamless] 05:05:47 background share 0.5 -> 0.75 (prompt 110836 of 147456 tokens)
+[seamless] 05:07:46 #25 failed in COMPACTING: the memory lacks its sections (2 of 5, 13130 chars); the conversation goes on uncompacted
+[seamless] 05:07:46 background share 0.75 -> 0.25
+[seamless] 05:07:46 engine: JERR sc25s no such job
+[seamless] 05:07:46 #26 planned: prompt 124913 tokens, 762 messages, summarise view[2:132] (originals [..753]), keep 9 messages
+[seamless] 05:08:06 #26 COMPACTING: memory from 115600 prompt tokens
+[seamless] 05:08:06 background share 0.25 -> 0.75 (prompt 124913 of 147456 tokens)
+[seamless] 05:08:26 #26 a request is waiting for this job (COMPACTING)
+[seamless] 05:08:26 #26 a request is waiting for this job (COMPACTING)
+[seamless] 05:09:33 #26 failed in COMPACTING: the memory lacks its sections (2 of 5, 13057 chars); the conversation goes on uncompacted
+[seamless] 05:09:33 background share 0.75 -> 0.25
+[seamless] 05:09:33 #26 the request waited 67.0 s: goes on as it is
+[seamless] 05:09:33 engine: JERR sc26s no such job
+[seamless] 05:09:38 #27 planned: prompt 128848 tokens, 766 messages, summarise view[2:138] (originals [..759]), keep 7 messages
+[seamless] 05:09:38 #27 a request is waiting for this job (PLANNED)
+[seamless] 05:09:38 #27 a request is waiting for this job (PLANNED)
+[seamless] 05:09:38 #27 COMPACTING: memory from 121434 prompt tokens
+[seamless] 05:09:38 background share 0.25 -> 0.75 (prompt 147456 of 147456 tokens)
+[seamless] 05:10:51 #27 failed in COMPACTING: the memory lacks its sections (2 of 5, 13235 chars); the conversation goes on uncompacted
+[seamless] 05:10:51 background share 0.75 -> 0.25
+[seamless] 05:10:51 #27 the request waited 73.3 s: goes on as it is
+[seamless] 05:10:52 engine: JERR sc27s no such job
+[seamless] 05:11:32 #28 planned: prompt 130688 tokens, 768 messages, summarise view[2:138] (originals [..759]), keep 9 messages
+[seamless] 05:11:32 #28 a request is waiting for this job (PLANNED)
+[seamless] 05:11:32 #28 a request is waiting for this job (PLANNED)
+[seamless] 05:11:33 #28 COMPACTING: memory from 121434 prompt tokens
+[seamless] 05:11:33 background share 0.25 -> 0.75 (prompt 147456 of 147456 tokens)
+[seamless] 05:12:45 #28 REBUILDING: memory 6109 tokens in 72.2 s; reading the compacted conversation (16107 tokens) in the background
+[seamless] 05:12:45 #28 DONE in 72.5 s: 130688 -> about 16107 tokens (the next request reads what the background has not); the next request switches over
+[seamless] 05:12:45 #28 the request waited 72.4 s: compacted
+[seamless] 05:12:45 background share 0.75 -> 0.25
+[seamless] 05:13:05 engine: JDONE sc28p0 0 16106 20317 length
+[seamless] 05:13:31 #29 planned: prompt 29671 tokens, 784 messages, summarise view[2:18] (originals [..775]), keep 9 messages
+[seamless] 05:13:36 #29 COMPACTING: memory from 20413 prompt tokens
+[seamless] 05:14:38 #29 REBUILDING: memory 6144 tokens in 62.1 s; reading the compacted conversation (27682 tokens) in the background
+[seamless] 05:15:18 #29 CATCHING_UP: 32270 tokens
+[seamless] 05:15:21 #29 CATCHING_UP: 34058 tokens
+[seamless] 05:15:22 #29 DONE in 110.9 s: 29671 -> about 34058 tokens; the next request switches over
+[seamless] 05:15:23 #30 planned: prompt 35704 tokens, 808 messages, summarise view[2:24] (originals [..797]), keep 11 messages
+[seamless] 05:15:33 #30 COMPACTING: memory from 26633 prompt tokens
+[seamless] 05:17:23 #30 failed in COMPACTING: the memory lacks its sections (2 of 5, 13731 chars); the conversation goes on uncompacted
+[seamless] 05:17:23 engine: JERR sc30s no such job
+[seamless] 05:17:26 #31 planned: prompt 53943 tokens, 832 messages, summarise view[2:48] (originals [..821]), keep 11 messages
+[seamless] 05:17:27 #31 COMPACTING: memory from 44973 prompt tokens
+[seamless] 05:19:18 #31 REBUILDING: memory 6144 tokens in 110.9 s; reading the compacted conversation (34730 tokens) in the background
+[seamless] 05:20:43 #31 CATCHING_UP: 44173 tokens
+[seamless] 05:20:50 #31 CATCHING_UP: 47992 tokens
+[seamless] 05:20:52 #31 DONE in 206.7 s: 53943 -> about 47992 tokens; the next request switches over
+[seamless] 05:20:53 #32 planned: prompt 49902 tokens, 868 messages, summarise view[2:40] (originals [..859]), keep 9 messages
+[seamless] 05:20:54 #32 COMPACTING: memory from 41091 prompt tokens
+[seamless] 05:22:50 #32 REBUILDING: memory 6144 tokens in 115.7 s; reading the compacted conversation (28977 tokens) in the background
+[seamless] 05:23:08 #32 CATCHING_UP: 34356 tokens
+[seamless] 05:23:12 #32 CATCHING_UP: 36198 tokens
+[seamless] 05:23:13 #32 DONE in 140.1 s: 49902 -> about 36198 tokens; the next request switches over
+[seamless] 05:23:15 #33 planned: prompt 38016 tokens, 898 messages, summarise view[2:32] (originals [..889]), keep 9 messages
+[seamless] 05:23:15 #33 COMPACTING: memory from 29613 prompt tokens

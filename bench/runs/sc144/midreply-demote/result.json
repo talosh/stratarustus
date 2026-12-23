@@ -1,0 +1,20 @@
+{
+ "ctx": 147456,
+ "measure_js": "JS mode=FULL_SPEED fg=30007 pool=- jobs=0 share=0.25 chunk=128 free=1025,1019 slices=0 adopted=0 failed=0",
+ "min_free_mb": 1169,
+ "result": {
+  "reply_tokens": 300,
+  "job": "JDONE d1 0 3999 7256 length",
+  "job_ran": true,
+  "adopt_resume": 3999,
+  "expect_resume": 3999,
+  "first_diff_vs_resident_ref": null,
+  "ref_tps": 107.5369123178667
+ },
+ "demoted_lines": [
+  "[mem] C10: resident KV demoted to paged at 30299 positions (promoted at 29999)",
+  "[mem] C10: resident KV demoted to paged at 30022 positions (promoted at 29999)",
+  "[bg] foreground KV demoted to paged for a background session (993 MiB free on a card before)"
+ ],
+ "oom": false
+}

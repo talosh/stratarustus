@@ -1,0 +1,18 @@
+{
+ "ctx": 147456,
+ "measure_js": "JS mode=FULL_SPEED fg=30007 pool=- jobs=0 share=0.25 chunk=512 free=685,677 slices=0 adopted=0 failed=0",
+ "min_free_mb": 827,
+ "result": {
+  "reply_tokens": 300,
+  "job": "JDONE d1 0 3999 3086 length",
+  "job_ran": true,
+  "adopt_resume": 3999,
+  "expect_resume": 3999,
+  "first_diff_vs_resident_ref": null,
+  "ref_tps": 240.33033934051528
+ },
+ "demoted_lines": [
+  "[bg] foreground KV demoted to paged for a background session (633 MiB free on a card before)"
+ ],
+ "oom": false
+}

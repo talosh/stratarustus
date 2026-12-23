@@ -1,0 +1,76 @@
+{
+ "events": [
+  {
+   "step": 13,
+   "k": 14,
+   "messages_total": 29,
+   "whole_bytes": 61448,
+   "tail_bytes": 33020,
+   "whole_s": 0.09,
+   "tail_s": 0.05,
+   "prompt_tokens": [
+    5715,
+    5715
+   ],
+   "reply": [
+    "ready",
+    "ready"
+   ],
+   "equal": true,
+   "tail_hdr": "compacted; replaced=14; prompt=5715; base=889a81a438c1e6d5bfd1cfc367cdb2d245fcb016afd854216fd81d132da76e04"
+  },
+  {
+   "step": 22,
+   "k": 30,
+   "messages_total": 47,
+   "whole_bytes": 103461,
+   "tail_bytes": 37614,
+   "whole_s": 0.1,
+   "tail_s": 0.06,
+   "prompt_tokens": [
+    6473,
+    6473
+   ],
+   "reply": [
+    "ready",
+    "ready"
+   ],
+   "equal": true,
+   "tail_hdr": "compacted; replaced=30; prompt=6473; base=aa0968b8c4f647d03bfc795f04a7730b16308e89861032c16ece751eb1d00eb2"
+  },
+  {
+   "refusal": "unknown key",
+   "code": 409,
+   "error_code": "strata_base_unknown"
+  },
+  {
+   "refusal": "wrong k",
+   "code": 409,
+   "error_code": "strata_base_unknown"
+  },
+  {
+   "refusal": "malformed",
+   "code": 409,
+   "error_code": "strata_base_unknown"
+  },
+  {
+   "refusal": "base without the seamless header",
+   "code": 409,
+   "error_code": "strata_base_unknown"
+  }
+ ],
+ "bases": [
+  {
+   "key": "889a81a438c1e6d5bfd1cfc367cdb2d245fcb016afd854216fd81d132da76e04",
+   "k": 14,
+   "step": 13
+  },
+  {
+   "key": "aa0968b8c4f647d03bfc795f04a7730b16308e89861032c16ece751eb1d00eb2",
+   "k": 30,
+   "step": 22
+  }
+ ],
+ "steps": 22,
+ "pass": true
+}

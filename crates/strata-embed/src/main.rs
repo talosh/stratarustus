@@ -4,6 +4,7 @@ use strata_embed::server;
 use std::sync::Arc;
 use std::time::Instant;
 use strata_embed::cpu::{cosine, Cpu};
+use strata_embed::cpu_sse::CpuSse;
 use strata_embed::gpu::{Act, Gpu, Weights};
 use strata_embed::model::Model;
 use strata_embed::service::Service;
@@ -12,7 +13,7 @@ const USAGE: &str = "usage:
   strata-embed serve    [--config FILE] [--listen ADDR] [--model GGUF] [--gpu N] [--act x2|int8|f32] [--weights q8|q4]
                         [--backend cuda|cpu] [--residency on-demand|resident] [--idle-release SECS]
                         [--max-batch-tokens N] [--min-free-mib N] [--cpu-threads N] [--no-cpu-fallback]
-  strata-embed check    [--config FILE] [--model GGUF] [--gpu N]      GPU modes vs the CPU reference
+  strata-embed check    [--config FILE] [--model GGUF] [--gpu N]      CPU serving path (and GPU modes with --backend cuda) vs the CPU reference
   strata-embed bench    [--config FILE] [--model GGUF] [--gpu N] [--reps N] [--out FILE.jsonl]
   strata-embed tokenize [--model GGUF] TEXT";
 
@@ -136,6 +137,29 @@ fn check(m: &Model, cfg: &Config) -> Result<(), String> {
     if s_rel <= s_unrel {
         return Err("reference failed the sanity ranking".into());
     }
+    // EM7: the CPU serving path, one input per pass and every input in one pass, at 1 and the configured threads
+    for threads in [1, cfg.device.cpu_threads.max(2)] {
+        let c = CpuSse::new(m, threads, 0);
+        let t0 = Instant::now();
+        let single: Vec<Vec<f32>> = seqs.iter().map(|s| c.embed(m, std::slice::from_ref(s), true).remove(0)).collect();
+        let ms_single = t0.elapsed().as_secs_f64() * 1e3;
+        let packed = c.embed(m, &seqs, true);
+        let cos: Vec<f64> = single.iter().zip(&refv).map(|(a, b)| cosine(a, b)).collect();
+        let worst = cos.iter().cloned().fold(1.0, f64::min);
+        let packed_max = packed.iter().zip(&single).map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs() as f64).fold(0.0, f64::max)).fold(0.0, f64::max);
+        let max_abs = single.iter().zip(&refv).map(|(a, b)| a.iter().zip(b).map(|(x, y)| (x - y).abs() as f64).fold(0.0, f64::max)).fold(0.0, f64::max);
+        println!(
+            "cpu-sse {threads:2}t: cos vs reference min {worst:.9} (1-cos max {:.2e}), max |diff| {max_abs:.2e}; packed vs single max |diff| {packed_max:.1e}; {ms_single:.0} ms one by one",
+            1.0 - worst
+        );
+        let (rel, unrel) = (cosine(&single[1], &single[2]), cosine(&single[1], &single[8]));
+        if rel <= unrel || worst < 1.0 - 1e-6 {
+            return Err(format!("cpu-sse {threads} threads: accuracy check failed (min cos {worst:.9})"));
+        }
+    }
+    if cfg.device.backend != "cuda" {
+        return Ok(());
+    }
     let mut worst_all = 1.0f64;
     for (act, wf) in [(Act::F32, Weights::Q8), (Act::X2, Weights::Q8), (Act::Int8, Weights::Q8), (Act::X2, Weights::Q4), (Act::Int8, Weights::Q4)] {
         let mut g = Gpu::new(m, cfg.device.gpu, act, wf, 2048.max(m.hp.ctx), 64, 0, false)?;
@@ -202,6 +226,63 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 /// Interleaved rounds over the activation modes: load (cold context), process VRAM, query latency
 /// (one ~20-token input, what llama-chat embeds per turn) and chunk throughput (8 x ~500 tokens).
+/// EM7: CPU bench, the same workload as the GPU bench (one ~20-token query, 8 x ~430-token chunks): the serving path
+/// at 2 / 4 / 6 / 8 threads interleaved per round, and the f32 reference once (round 0, `cpu_threads`).
+fn bench_cpu(m: &Model, cfg: &Config, reps: usize, query: &[u32], chunks: &[Vec<u32>]) -> Vec<String> {
+    let chunk_tok: usize = chunks.iter().map(Vec::len).sum();
+    let mut lines = Vec::new();
+    let emit = |lines: &mut Vec<String>, rep: usize, kernel: &str, threads: usize, q: Vec<f64>, b: Vec<f64>, load_ms: f64| {
+        let line = format!(
+            "{{\"rep\":{rep},\"backend\":\"cpu\",\"kernel\":\"{kernel}\",\"threads\":{threads},\"load_ms\":{load_ms:.1},\"query_tokens\":{},\"query_ms_median\":{:.3},\"query_ms_min\":{:.3},\"batch_tokens\":{chunk_tok},\"batch_ms_median\":{:.2},\"batch_tok_per_s\":{:.0}}}",
+            query.len(),
+            median(q.clone()),
+            q.iter().cloned().fold(f64::MAX, f64::min),
+            median(b.clone()),
+            chunk_tok as f64 / (median(b) / 1e3)
+        );
+        println!("{line}");
+        lines.push(line);
+    };
+    for rep in 0..reps {
+        for threads in [2usize, 4, 6, 8] {
+            let t0 = Instant::now();
+            let c = CpuSse::new(m, threads, cfg.device.cpu_nice);
+            let load_ms = t0.elapsed().as_secs_f64() * 1e3;
+            c.embed(m, std::slice::from_ref(&query.to_vec()), true);
+            let q: Vec<f64> = (0..30)
+                .map(|_| {
+                    let t = Instant::now();
+                    c.embed(m, std::slice::from_ref(&query.to_vec()), true);
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            let b: Vec<f64> = (0..5)
+                .map(|_| {
+                    let t = Instant::now();
+                    c.embed(m, chunks, true);
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            emit(&mut lines, rep, "sse", threads, q, b, load_ms);
+        }
+        if rep == 0 {
+            let r = Cpu { threads: cfg.device.cpu_threads.max(1) };
+            let q: Vec<f64> = (0..5)
+                .map(|_| {
+                    let t = Instant::now();
+                    r.embed(m, std::slice::from_ref(&query.to_vec()), true);
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            let t = Instant::now();
+            r.embed(m, chunks, true);
+            let b = vec![t.elapsed().as_secs_f64() * 1e3];
+            emit(&mut lines, rep, "reference", r.threads, q, b, 0.0);
+        }
+    }
+    lines
+}
+
 fn bench(m: &Model, cfg: &Config, reps: usize, out: Option<String>) -> Result<(), String> {
     let words = "the strata engine loads experts into page locked memory and streams the rest from the ssd \
                  while two quadro cards hold the hot experts and the kv cache for a long context window \
@@ -221,6 +302,13 @@ fn bench(m: &Model, cfg: &Config, reps: usize, out: Option<String>) -> Result<()
     let query = m.tok.encode(&text(15), 512).0;
     let chunks: Vec<Vec<u32>> = (0..8).map(|_| m.tok.encode(&text(380), 512).0).collect();
     let chunk_tok: usize = chunks.iter().map(Vec::len).sum();
+    if cfg.device.backend != "cuda" {
+        let lines = bench_cpu(m, cfg, reps, &query, &chunks);
+        if let Some(p) = out {
+            std::fs::write(&p, lines.join("\n") + "\n").map_err(|e| format!("{p}: {e}"))?;
+        }
+        return Ok(());
+    }
     let mut lines = Vec::new();
     let max_t = cfg.device.max_batch_tokens.max(m.hp.ctx);
     for rep in 0..reps {

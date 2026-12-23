@@ -1,0 +1,154 @@
+{
+ "park": {
+  "resume": [
+   0,
+   0,
+   9730,
+   8524,
+   8848
+  ],
+  "a2_ids": [
+   13,
+   19,
+   60793,
+   82,
+   13,
+   3038,
+   3892,
+   369,
+   3835,
+   16,
+   15,
+   15,
+   60793,
+   82,
+   26,
+   279
+  ],
+  "b2_ids": [
+   91,
+   458,
+   15,
+   20,
+   24,
+   735,
+   220,
+   17,
+   15,
+   17,
+   21,
+   12,
+   16,
+   17,
+   12,
+   16
+  ],
+  "job": "JDONE g1 8 413 771 length",
+  "lines": [
+   "[serve] GEN prompt 9715 max_new 16 greedy resident 0 common 0 -> fresh",
+   "[serve] GEN prompt 8509 max_new 16 greedy resident 9730 common 3 -> fresh",
+   "[bg] foreground conversation parked as session 1: 9730 tokens, 3 checkpoints, in 80 ms",
+   "[bg] the parked conversation comes back with 3 checkpoints of its own",
+   "[bg] the conversation left for a parked one parked as session 2: 8524 tokens, 2 checkpoints, in 71 ms",
+   "[bg] adopted parked session 1: 9730 of 10039 prompt tokens held (foreground could reuse 0); KV promoted true in 40 ms",
+   "[serve] GEN prompt 10039 max_new 16 greedy resident 9730 common 9730 -> adopt",
+   "[bg] the parked conversation comes back with 2 checkpoints of its own",
+   "[bg] the conversation left for a parked one parked as session 3: 10054 tokens, 4 checkpoints, in 45 ms",
+   "[bg] adopted parked session 2: 8524 of 8833 prompt tokens held (foreground could reuse 0); KV promoted true in 36 ms",
+   "[serve] GEN prompt 8833 max_new 16 greedy resident 8524 common 8524 -> adopt",
+   "[bg] foreground KV reserve 556 MiB",
+   "[serve] GEN prompt 8957 max_new 8 greedy resident 8848 common 8848 -> resume"
+  ],
+  "lens": [
+   9715,
+   8509,
+   10039,
+   8833
+  ]
+ },
+ "control": {
+  "resume": [
+   0,
+   0,
+   0,
+   0,
+   8848
+  ],
+  "a2_ids": [
+   13,
+   19,
+   60793,
+   82,
+   13,
+   3038,
+   3892,
+   369,
+   3835,
+   16,
+   15,
+   15,
+   60793,
+   82,
+   26,
+   279
+  ],
+  "b2_ids": [
+   91,
+   458,
+   15,
+   20,
+   24,
+   735,
+   220,
+   17,
+   15,
+   17,
+   21,
+   12,
+   16,
+   17,
+   12,
+   16
+  ],
+  "job": "JDONE g1 8 413 820 length",
+  "lines": [
+   "[serve] GEN prompt 9715 max_new 16 greedy resident 0 common 0 -> fresh",
+   "[serve] GEN prompt 8509 max_new 16 greedy resident 9730 common 3 -> fresh",
+   "[serve] GEN prompt 10039 max_new 16 greedy resident 8524 common 3 -> fresh",
+   "[serve] GEN prompt 8833 max_new 16 greedy resident 10054 common 3 -> fresh",
+   "[bg] foreground KV reserve 556 MiB",
+   "[serve] GEN prompt 8957 max_new 8 greedy resident 8848 common 8848 -> resume"
+  ],
+  "lens": [
+   9715,
+   8509,
+   10039,
+   8833
+  ]
+ },
+ "verdict": {
+  "resume_park": [
+   0,
+   0,
+   9730,
+   8524,
+   8848
+  ],
+  "resume_control": [
+   0,
+   0,
+   0,
+   0,
+   8848
+  ],
+  "lens": [
+   9715,
+   8509,
+   10039,
+   8833
+  ],
+  "same_ids": true,
+  "side_parked_on_return": true,
+  "reserve_held_after_gen_job": true
+ }
+}

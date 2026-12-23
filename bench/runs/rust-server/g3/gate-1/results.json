@@ -1,0 +1,840 @@
+{
+ "python": {
+  "start_seconds": 34.0,
+  "cases": {
+   "plain": {
+    "content": "A hash table is a data structure that stores key-value pairs and uses a hash function to compute an index into an array of buckets, enabling fast data insertion, deletion, and lookup\u2014typically in O(1) average time complexity.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 33,
+     "completion_tokens": 48,
+     "total_tokens": 81,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.351
+   },
+   "plain-stream": {
+    "content": "A hash table is a data structure that stores key-value pairs and uses a hash function to compute an index into an array of buckets, enabling fast data insertion, deletion, and lookup\u2014typically in O(1) average time complexity.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 33,
+     "completion_tokens": 48,
+     "total_tokens": 81,
+     "prompt_tokens_details": {
+      "cached_tokens": 29
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "chunks": 50,
+    "status": 200,
+    "seconds": 0.215,
+    "ttft": 0.02
+   },
+   "thinking": {
+    "content": "391",
+    "reasoning": "17 * 23 = 391.",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 38,
+     "completion_tokens": 17,
+     "total_tokens": 55,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 13
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.132
+   },
+   "thinking-stream": {
+    "content": "391",
+    "reasoning": "17 * 23 = 391.",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 38,
+     "completion_tokens": 17,
+     "total_tokens": 55,
+     "prompt_tokens_details": {
+      "cached_tokens": 35
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 13
+     }
+    },
+    "chunks": 18,
+    "status": 200,
+    "seconds": 0.07,
+    "ttft": 0.019
+   },
+   "system-prompt": {
+    "content": "Vast, deep, powerful.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 39,
+     "completion_tokens": 8,
+     "total_tokens": 47,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.119
+   },
+   "unicode": {
+    "content": "caf\u00e9 \u4f60\u597d \ud83e\uddea na\u00efve \u2014 done",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 36,
+     "completion_tokens": 12,
+     "total_tokens": 48,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.117
+   },
+   "stop-string": {
+    "content": "1, 2, 3, 4, 5, 6, ",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 35,
+     "completion_tokens": 19,
+     "total_tokens": 54,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.117
+   },
+   "tool-call": {
+    "content": "",
+    "reasoning": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Paris\",\"days\":3,\"metric\":true}"
+     ]
+    ],
+    "finish": "tool_calls",
+    "usage": {
+     "prompt_tokens": 253,
+     "completion_tokens": 50,
+     "total_tokens": 303,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.307
+   },
+   "tool-call-stream": {
+    "content": "",
+    "reasoning": "",
+    "calls": [
+     [
+      "run_shell",
+      "{\"cmd\":\"ls -la /tmp\"}"
+     ]
+    ],
+    "finish": "tool_calls",
+    "usage": {
+     "prompt_tokens": 250,
+     "completion_tokens": 31,
+     "total_tokens": 281,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "chunks": 13,
+    "status": 200,
+    "seconds": 0.245,
+    "ttft": 0.202
+   },
+   "tool-loop": {
+    "content": "The current weather in Paris is **14\u00b0C** with **light rain**. Don't forget your umbrella! \u2614",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 306,
+     "completion_tokens": 25,
+     "total_tokens": 331,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.426
+   },
+   "tool-thinking": {
+    "content": "",
+    "reasoning": "The user is asking me to list /tmp using a tool.",
+    "calls": [
+     [
+      "run_shell",
+      "{\"cmd\":\"ls -la /tmp\"}"
+     ]
+    ],
+    "finish": "tool_calls",
+    "usage": {
+     "prompt_tokens": 246,
+     "completion_tokens": 45,
+     "total_tokens": 291,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 14
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.3
+   },
+   "logprobs": {
+    "content": "Hello! How's it going",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 26,
+     "completion_tokens": 6,
+     "total_tokens": 32,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": true,
+    "logprob_tokens": [
+     "Hello",
+     "!",
+     " How",
+     "'s",
+     " it",
+     " going"
+    ],
+    "status": 200,
+    "seconds": 0.127
+   },
+   "long-30k": {
+    "content": "**strata-embed \u2014 embeddings for llama-chat memory**",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 26225,
+     "completion_tokens": 13,
+     "total_tokens": 26238,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 6.669
+   },
+   "long-30k-next": {
+    "content": "DONE",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 26246,
+     "completion_tokens": 2,
+     "total_tokens": 26248,
+     "prompt_tokens_details": {
+      "cached_tokens": 26221
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.118
+   },
+   "max-tokens-cut": {
+    "content": "# The Sea\n\n---\n\nThere",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 31,
+     "completion_tokens": 7,
+     "total_tokens": 38,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.096
+   },
+   "overflow": {
+    "status": 400,
+    "error": [
+     "invalid_request_error",
+     null,
+     "request exceeds the context window: prompt (347300 tokens) leaves no room to answer in the context (147456); requests are never truncated"
+    ],
+    "seconds": 0.455
+   },
+   "cancel": {
+    "content": "OK.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 26,
+     "completion_tokens": 3,
+     "total_tokens": 29,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "after_cancel_seconds": 0.085
+   },
+   "concurrent": {
+    "a": {
+     "content": "Blue.",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "usage": {
+      "prompt_tokens": 27,
+      "completion_tokens": 3,
+      "total_tokens": 30,
+      "prompt_tokens_details": {
+       "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+       "reasoning_tokens": 0
+      }
+     },
+     "logprobs": false,
+     "status": 200
+    },
+    "b": {
+     "content": "The cheetah.",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "usage": {
+      "prompt_tokens": 27,
+      "completion_tokens": 6,
+      "total_tokens": 33,
+      "prompt_tokens_details": {
+       "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+       "reasoning_tokens": 0
+      }
+     },
+     "logprobs": false,
+     "status": 200
+    },
+    "seconds": 0.148
+   },
+   "routes": {
+    "/health": {
+     "status": 200,
+     "keys": [
+      "api_key",
+      "family",
+      "image_generation",
+      "images",
+      "loaded",
+      "max_context",
+      "model",
+      "seamless",
+      "seamless_base",
+      "seamless_oversize",
+      "seamless_wait",
+      "service",
+      "status"
+     ],
+     "model_ids": null
+    },
+    "/v1/models": {
+     "status": 200,
+     "keys": [
+      "data",
+      "object"
+     ],
+     "model_ids": [
+      "qwen4-35b-a3b-ud-q6_k_xl"
+     ]
+    },
+    "/v1/models/qwen4-35b-a3b-ud-q6_k_xl": {
+     "status": 200,
+     "keys": [
+      "architecture",
+      "context_length",
+      "created",
+      "id",
+      "limit",
+      "max_context_length",
+      "max_model_len",
+      "meta",
+      "object",
+      "owned_by",
+      "status"
+     ],
+     "model_ids": null
+    },
+    "bad-json": {
+     "status": 400
+    },
+    "no-messages": {
+     "status": 400
+    },
+    "unknown-route": {
+     "status": 404
+    }
+   }
+  }
+ },
+ "rust": {
+  "start_seconds": 30.0,
+  "cases": {
+   "plain": {
+    "content": "A hash table is a data structure that stores key-value pairs and uses a hash function to compute an index into an array of buckets, enabling fast insertion, deletion, and lookup operations\u2014typically in average O(1) time.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 33,
+     "completion_tokens": 47,
+     "total_tokens": 80,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.341
+   },
+   "plain-stream": {
+    "content": "A hash table is a data structure that stores key-value pairs and uses a hash function to compute an index into an array of buckets, enabling fast insertion, deletion, and lookup operations\u2014typically in average O(1) time.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 33,
+     "completion_tokens": 47,
+     "total_tokens": 80,
+     "prompt_tokens_details": {
+      "cached_tokens": 29
+     }
+    },
+    "chunks": 49,
+    "status": 200,
+    "seconds": 0.211,
+    "ttft": 0.019
+   },
+   "thinking": {
+    "content": "391",
+    "reasoning": "17 * 23 = 391.",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 38,
+     "completion_tokens": 17,
+     "total_tokens": 55,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.132
+   },
+   "thinking-stream": {
+    "content": "391",
+    "reasoning": "17 * 23 = 391.",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 38,
+     "completion_tokens": 17,
+     "total_tokens": 55,
+     "prompt_tokens_details": {
+      "cached_tokens": 35
+     }
+    },
+    "chunks": 18,
+    "status": 200,
+    "seconds": 0.069,
+    "ttft": 0.018
+   },
+   "system-prompt": {
+    "content": "Vast, deep, powerful.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 39,
+     "completion_tokens": 8,
+     "total_tokens": 47,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.118
+   },
+   "unicode": {
+    "content": "caf\u00e9 \u4f60\u597d \ud83e\uddea na\u00efve \u2014 done",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 36,
+     "completion_tokens": 12,
+     "total_tokens": 48,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.117
+   },
+   "stop-string": {
+    "content": "1, 2, 3, 4, 5, 6, ",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 35,
+     "completion_tokens": 19,
+     "total_tokens": 54,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.116
+   },
+   "tool-call": {
+    "content": "I'll fetch the 3-day weather forecast for Paris in metric units for you.",
+    "reasoning": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Paris\",\"days\":3,\"metric\":\"True\"}"
+     ]
+    ],
+    "finish": "tool_calls",
+    "usage": {
+     "prompt_tokens": 253,
+     "completion_tokens": 67,
+     "total_tokens": 320,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.362
+   },
+   "tool-call-stream": {
+    "content": "I'm sorry, but I can't run arbitrary shell commands. The only tools available to me are:\n\n1. **get_weather** \u2013 Fetches current weather for a city.\n2. **run_shell** \u2013 Runs a shell command (but I need to confirm this is something you'd like me to execute).\n\nWould you like me to go ahead and run `ls -la /tmp`? If so, I'll proceed.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 250,
+     "completion_tokens": 91,
+     "total_tokens": 341,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "chunks": 90,
+    "status": 200,
+    "seconds": 0.533,
+    "ttft": 0.174
+   },
+   "tool-loop": {
+    "content": "The current weather in Paris is **14\u00b0C** with **light rain**. Don't forget your umbrella! \u2614",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 306,
+     "completion_tokens": 25,
+     "total_tokens": 331,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.428
+   },
+   "tool-thinking": {
+    "content": "",
+    "reasoning": "The user is asking me to list /tmp using a tool.",
+    "calls": [
+     [
+      "run_shell",
+      "{\"cmd\":\"ls -la /tmp\"}"
+     ]
+    ],
+    "finish": "tool_calls",
+    "usage": {
+     "prompt_tokens": 246,
+     "completion_tokens": 45,
+     "total_tokens": 291,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.3
+   },
+   "logprobs": {
+    "content": "Hello! How's it going",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 26,
+     "completion_tokens": 6,
+     "total_tokens": 32,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "logprobs": true,
+    "logprob_tokens": [
+     "Hello",
+     "!",
+     " How",
+     "'s",
+     " it",
+     " going"
+    ],
+    "status": 200,
+    "seconds": 0.129
+   },
+   "long-30k": {
+    "content": "**strata-embed \u2014 embeddings for llama-chat memory**",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 26225,
+     "completion_tokens": 13,
+     "total_tokens": 26238,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 6.683
+   },
+   "long-30k-next": {
+    "content": "DONE",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 26246,
+     "completion_tokens": 2,
+     "total_tokens": 26248,
+     "prompt_tokens_details": {
+      "cached_tokens": 26221
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.148
+   },
+   "max-tokens-cut": {
+    "content": "# The Sea\n\n---\n\nThere",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 31,
+     "completion_tokens": 7,
+     "total_tokens": 38,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.096
+   },
+   "overflow": {
+    "status": 400,
+    "error": [
+     "invalid_request_error",
+     null,
+     "prompt exceeds the engine context"
+    ],
+    "seconds": 0.462
+   },
+   "cancel": {
+    "content": "OK.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 26,
+     "completion_tokens": 3,
+     "total_tokens": 29,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "after_cancel_seconds": 0.084
+   },
+   "concurrent": {
+    "b": {
+     "status": 429,
+     "error": [
+      "invalid_request_error",
+      null,
+      "engine busy"
+     ]
+    },
+    "a": {
+     "content": "Blue.",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "usage": {
+      "prompt_tokens": 27,
+      "completion_tokens": 3,
+      "total_tokens": 30,
+      "prompt_tokens_details": {
+       "cached_tokens": 0
+      }
+     },
+     "logprobs": false,
+     "status": 200
+    },
+    "seconds": 0.071
+   },
+   "routes": {
+    "/health": {
+     "status": 200,
+     "keys": [
+      "api_key",
+      "family",
+      "loaded",
+      "max_context",
+      "model",
+      "service",
+      "status"
+     ],
+     "model_ids": null
+    },
+    "/v1/models": {
+     "status": 200,
+     "keys": [
+      "data",
+      "object"
+     ],
+     "model_ids": [
+      "qwen4-35b-a3b-ud-q6_k_xl"
+     ]
+    },
+    "/v1/models/qwen4-35b-a3b-ud-q6_k_xl": {
+     "status": 200,
+     "keys": [
+      "context_length",
+      "id",
+      "max_model_len",
+      "object",
+      "owned_by",
+      "status"
+     ],
+     "model_ids": null
+    },
+    "bad-json": {
+     "status": 400
+    },
+    "no-messages": {
+     "status": 400
+    },
+    "unknown-route": {
+     "status": 404
+    }
+   }
+  }
+ }
+}

@@ -1,0 +1,14 @@
+{
+ "messages": 28000,
+ "k": 27958,
+ "tail": 40,
+ "cold_s": 1.2242699099879246,
+ "body_mb": 66.411915,
+ "code": 200,
+ "header": "compacted; replaced=27958; prompt=49255; base=1308a1f593c9936fbabb095ae0df21e3d25b23b36efbca273601a43ad436d6b2; job=plan",
+ "base_code": 200,
+ "base_body_kb": 99.777,
+ "warm_s": 0.4295633749861736,
+ "next_s": 0.45716448698658496,
+ "base_s": 0.03371606700238772
+}

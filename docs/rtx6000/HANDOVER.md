@@ -6,8 +6,11 @@ The general guide is `HANDOVER.md` at the top of the repository. This page holds
 - Fat binary: `WM_CUDA_ARCH=sm_61,sm_75 cargo build --release -p strata-wm`. Kernels are chosen at run time by compute
   capability (7.0 and up, or 7.5 and up for the tensor cores), so one binary serves both machines.
 - Run with `WM_Q8_PLANES=1 WM_GRAPH=1`, as production does. The parallel graph branches (T009, T013) exist only with graphs.
-- No NVLink; the cards exchange through pinned host memory. Do not enable PCIe peer copies without measuring: they were
-  pathological on the P5000 machine.
+- NVLink (T048): where both cards report peer access with native atomics, the exchanges are peer writes (`[nvlink]` line at
+  start); else pinned host memory. Never enable peer access on the P5000 machine: over its PCIe it was about 2000x slower.
+  Check the link: `nvidia-smi nvlink -s` / `-e`, `bench/kern/nvlink_bench.cu`.
+- Speed A/B and output identity over the serve protocol: `bench/serve/engine_ab.py`; a background job beside the
+  foreground: `bench/serve/bgspec_interleave.py`.
 
 ## Which card runs what
 `kernels/cc.cuh` (`wm_cc`, `wm_turing`, `wm_on`) and `cu::turing` / `cu::on` / `cu::compute_capability` are the only places that
@@ -47,7 +50,10 @@ Bitwise unless the row says otherwise: output ids do not depend on them. "Force"
 | `WM_STATE_KEEP=0` | on, all | - | T029: a new conversation empties the state in place |
 | `WM_TOPK_PIN=0` | on, all | - | T034: sampled read-back behind the head, through pinned memory |
 | `WM_SPEC_SAMPLE=0` | T >= 0.95, all | `=1` | T035/T036: drafts drawn from the drafter's distribution (`WM_MTP_MIN_S` 0.9: their chain cut); same distribution, other text per seed |
-| `WM_PREFILL_CHUNK=N` | 2048 | | T010: rows per prompt chunk, up to 8192 (sm_61: 2048); larger is not faster |
+| `WM_PREFILL_CHUNK=N` | 4096 on sm_70+ with room, else 2048 | | T049: rows per prompt chunk, up to 8192 (sm_61: 2048) |
+| `WM_BG_SPEC=0` | on, sm_70+ | `=1` | T050: background generation drafts and verifies like the foreground's |
+| `WM_NVLINK=0` | on where peer access has native atomics | - | T048: exchanges go straight into the other card's memory over NVLink |
+| `WM_TIGHT=1` / `0` | auto: on for Pascal and for cards of 20 GiB or less, **off on the 24 GB RTX 6000** | `=1` | T068 (SC144-11 from the P5000 line): background jobs may demote the foreground's KV mid-reply (`WM_BG_FG_DEMOTE`), reserve = `WM_BG_MIN_FREE_MB` + 64 MiB kept `WM_BG_RESERVE_HOLD_S` (120) s after a generation job, `WM_PARK_SLOTS` 2 and the conversation a parked one replaces is parked in turn. Each part has its own override |
 
 Kernel scratch is per card and per stream slot (`set_side`). A new grow-on-demand buffer used by a kernel that can run on
 the side stream needs both slots.

@@ -1,0 +1,3 @@
+28000 messages, body 66 MB, record cut at 27958: cold 1.16 s [200] 'compacted; replaced=27958; prompt=49255; base=1308a1f593c9936fbabb095a' prompt_tokens=49255
+warm 0.43 s   next-turn 0.48 s
+next-turn as a tail with strata_base: 0.03 s (100 KB) [200]

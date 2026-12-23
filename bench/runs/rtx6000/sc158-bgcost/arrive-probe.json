@@ -1,0 +1,56 @@
+[
+ {
+  "alone_tps": 211.20744573424895,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 13.53,
+   "tps": 2217,
+   "jdone": "JDONE i1 0 30000 13469 length"
+  },
+  "alone_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 11.7,
+   "p99_ms": 15.2,
+   "max_ms": 36.0
+  },
+  "loaded": {
+   "tps": 158.28164700026542,
+   "same_ids": true,
+   "job_tokens_during": 1328,
+   "fg_wall_s": 17.2,
+   "job_tps_during": 77,
+   "gaps": {
+    "p50_ms": 0.0,
+    "p95_ms": 23.7,
+    "p99_ms": 26.2,
+    "max_ms": 48.6
+   },
+   "job_total_s": 30.27
+  },
+  "after_s": 13.07,
+  "arrive_resume": [
+   30000,
+   30006,
+   30012,
+   30018,
+   30024,
+   30030,
+   30036,
+   30042
+  ],
+  "arrive_ttft_ms": [
+   88,
+   149,
+   236,
+   97,
+   230,
+   106,
+   199,
+   72
+  ],
+  "stat": "JS mode=FULL_SPEED fg=30048 pool=3:60000 jobs=0 share=0.25 chunk=128 free=6195,6203 slices=407 adopted=0 failed=0",
+  "arm": "a",
+  "env": {},
+  "rep": 0
+ }
+]

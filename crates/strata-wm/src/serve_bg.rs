@@ -68,8 +68,8 @@ pub(super) struct Sess {
 pub(super) enum Work {
     /// feed `ids[..ids.len() - 1]`, `chunk` rows per slice (0: the configured sizes)
     Prefill { chunk: usize },
-    /// feed the prompt, then generate
-    Gen { q: Req, seq: Vec<u32>, cur: Option<u32>, made: usize, rng: Rng },
+    /// feed the prompt, then generate; `nd`: the drafts for the next step (T050)
+    Gen { q: Req, seq: Vec<u32>, cur: Option<u32>, made: usize, rng: Rng, nd: Drafts },
 }
 
 pub(super) struct Job {
@@ -87,6 +87,8 @@ pub(super) struct Job {
 pub(super) struct Cfg {
     /// share of wall time background slices may take while the foreground decodes (0: none; idle time is always used)
     pub share: f64,
+    /// background generation drafts and verifies like the foreground's
+    pub spec: bool,
     /// prompt rows per background slice while the foreground decodes
     pub chunk: usize,
     /// ... and while it is idle (a GEN that arrives waits for at most one such slice)
@@ -109,6 +111,10 @@ pub(super) struct Cfg {
     pub park: bool,
     /// SC144-9: ... when it holds at least this many tokens
     pub park_min: usize,
+    /// SC144-11: the reserve stays this long after a generation job ends (its compacted conversation's read follows)
+    pub reserve_hold_s: f64,
+    /// SC144-11: parked conversations kept at most (the main one and a side conversation)
+    pub park_slots: usize,
     /// a GEN adopts a pool session only when it agrees with it for at least this many tokens more
     pub adopt_min: usize,
     /// keep the old foreground state in the pool after an adoption
@@ -117,19 +123,38 @@ pub(super) struct Cfg {
     pub fault: String,
     /// between two foreground decode steps, background slices stop once they took this long (the gap they add)
     pub gap_ms: f64,
+    /// T065: a request's share accounting starts with the background's overshoot of the previous requests (a slice runs
+    /// whole, so the first slice of every request was free: 512 rows cost a short reply a third of its speed), and slices
+    /// run while the foreground is idle do not count against it (`WM_BG_CARRY=0` reverts; sm_70+ only)
+    pub carry: bool,
+    /// T066: while the foreground is idle, the first `ramp_s` seconds after its last decode step feed the job through
+    /// 8-row windows (a request that follows at once waits about 10 ms, not a whole slice), then `chunk_idle` rows, and
+    /// after `far_s` quiet seconds `chunk_far` rows. Needs `carry` (sm_70+); `WM_BG_RAMP=0` turns the ramp off
+    pub ramp_s: f64,
+    pub far_s: f64,
+    pub chunk_far: usize,
 }
 impl Cfg {
     pub fn from_env() -> Self {
         let num = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
         Cfg {
             share: num("WM_BG_SHARE", 0.25).clamp(0.0, 0.9),
-            chunk: num("WM_BG_CHUNK", 128.0).clamp(8.0, 4096.0) as usize,
+            // T050: speculative decoding for background jobs; on after Pascal (`WM_BG_SPEC=0` / `1`: never / always)
+            spec: std::env::var("WM_BG_SPEC").ok().map_or(wm_engine::after_pascal(), |v| v != "0"),
+            // T064: sm_70+ feeds a job in 512-row slices while the foreground decodes (4.2x the rows per decode tax of the
+            // 8-row windows; a slice pauses the foreground for about 250 ms); Pascal keeps 128 rows and the windows
+            chunk: num("WM_BG_CHUNK", if wm_engine::after_pascal() { 512.0 } else { 128.0 }).clamp(8.0, 4096.0) as usize,
             chunk_idle: num("WM_BG_CHUNK_IDLE", 512.0).clamp(8.0, 8192.0) as usize,
             chunk_max: num("WM_BG_CHUNK_MAX", 8192.0).clamp(8.0, 8192.0) as usize,
-            win_rows: num("WM_BG_WIN_ROWS", 8.0).clamp(0.0, 256.0) as usize,
+            win_rows: num("WM_BG_WIN_ROWS", if wm_engine::after_pascal() { 0.0 } else { 8.0 }).clamp(0.0, 256.0) as usize,
             sessions: num("WM_BG_SESSIONS", 1.0).clamp(0.0, 8.0) as usize,
-            min_free_mb: num("WM_BG_MIN_FREE_MB", 1536.0) as usize,
-            reserve_mb: num("WM_BG_RESERVE_MB", num("WM_BG_MIN_FREE_MB", 1536.0)) as usize,
+            // 16 GB cards: 492 MiB, what a background session needs there (P5000 line, SC144-1 / SC144-7 measurement); 24 GB: 1536
+            min_free_mb: num("WM_BG_MIN_FREE_MB", if tight() { 492.0 } else { 1536.0 }) as usize,
+            // SC144-11: the threshold plus 64 MiB (small allocations after promotion took the margin: 483-487 MiB free
+            // against 492 in production 2026-12-21)
+            reserve_mb: num("WM_BG_RESERVE_MB", num("WM_BG_MIN_FREE_MB", if tight() { 492.0 } else { 1536.0 }) + if tight() { 64.0 } else { 0.0 }) as usize,
+            reserve_hold_s: num("WM_BG_RESERVE_HOLD_S", if tight() { 120.0 } else { 0.0 }),
+            park_slots: num("WM_PARK_SLOTS", if tight() { 2.0 } else { 1.0 }) as usize,
             demote: std::env::var("WM_BG_DEMOTE").as_deref() != Ok("0"),
             park: std::env::var("WM_PARK").as_deref() != Ok("0"),
             park_min: num("WM_PARK_MIN", 8192.0) as usize,
@@ -137,6 +162,10 @@ impl Cfg {
             keep_old: std::env::var("WM_BG_KEEP_OLD").as_deref() == Ok("1"),
             fault: std::env::var("WM_BG_FAULT").unwrap_or_default(),
             gap_ms: num("WM_BG_GAP_MS", 40.0).clamp(1.0, 1000.0),
+            carry: std::env::var("WM_BG_CARRY").as_deref() != Ok("0") && wm_engine::after_pascal(),
+            ramp_s: if std::env::var("WM_BG_RAMP").as_deref() == Ok("0") { 0.0 } else { num("WM_BG_RAMP_S", 0.3) },
+            far_s: num("WM_BG_FAR_S", 5.0),
+            chunk_far: num("WM_BG_CHUNK_FAR", 1024.0).clamp(8.0, 8192.0) as usize,
         }
     }
 }
@@ -157,11 +186,15 @@ pub(super) struct Bg {
     pub failed: u64,
     /// SC144-7: the reserve last given to the engine (bytes)
     pub reserve_set: usize,
+    /// T066: when the foreground last decoded or began a request
+    pub last_fg: Instant,
+    /// SC144-11: the reserve is kept until then (a generation job ended; its prefill job comes next)
+    pub reserve_until: Option<Instant>,
 }
 
 impl Bg {
     pub fn new() -> Self {
-        Bg { cfg: Cfg::from_env(), pool: vec![], jobs: VecDeque::new(), next_sess: 1, mode: Mode::FullSpeed, fg_s: 0.0, bg_s: 0.0, slices: 0, adopted: 0, failed: 0, reserve_set: 0 }
+        Bg { cfg: Cfg::from_env(), pool: vec![], jobs: VecDeque::new(), next_sess: 1, mode: Mode::FullSpeed, fg_s: 0.0, bg_s: 0.0, slices: 0, adopted: 0, failed: 0, reserve_set: 0, last_fg: Instant::now(), reserve_until: None }
     }
     fn sess_mut(&mut self, id: u64) -> Option<&mut Sess> {
         self.pool.iter_mut().find(|s| s.id == id)
@@ -178,6 +211,25 @@ impl Bg {
             Some(_) => Mode::Rebuilding,
         }
     }
+}
+
+/// SC144-11 as an option: memory is short on the cards (16 GB Turing, Pascal), so background jobs may demote the
+/// foreground's KV mid-reply (`WM_BG_FG_DEMOTE`), the reserve gets 64 MiB of slack and stays 120 s after a generation
+/// job (`WM_BG_RESERVE_HOLD_S`), and two conversations are parked (`WM_PARK_SLOTS`). `WM_TIGHT=1` / `0` forces it on /
+/// off; unset: on for Pascal (the P5000 line's production setting) and for any card of 20 GiB or less, off for the 24 GB
+/// RTX 6000 (no memory pressure there: 0 refusals in a day; the demotion drops the captured graphs).
+pub(super) fn tight() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let total = wm_cuda::mem_info().1;
+        let on = match std::env::var("WM_TIGHT").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => !wm_engine::after_pascal() || total <= 20usize << 30,
+        };
+        eprintln!("[bg] WM_TIGHT {} ({} GiB per card; mid-reply demotion, reserve slack + hold, two parking slots)", if on { "on" } else { "off" }, total >> 30);
+        on
+    })
 }
 
 /// May a background slice run now? `fg_s` / `bg_s`: busy seconds of each since the foreground request began.
@@ -232,7 +284,7 @@ pub(super) fn parse_job(line: &str) -> Result<(String, Work, Vec<u32>), (String,
             }
             let ids = q.ids.clone();
             let rng = Rng(if q.seed != 0 { q.seed } else { 0x5eed ^ std::process::id() as u64 ^ Instant::now().elapsed().as_nanos() as u64 });
-            Ok((id.clone(), Work::Gen { seq: ids.clone(), q, cur: None, made: 0, rng }, ids))
+            Ok((id.clone(), Work::Gen { seq: ids.clone(), q, cur: None, made: 0, rng, nd: Drafts::default() }, ids))
         }
         Some(k) => Err(err(format!("unknown job kind {k}"))),
         None => Err(err("JOB needs a kind".into())),
@@ -363,36 +415,51 @@ impl Server<'_> {
         if !self.bg.cfg.park || n < self.bg.cfg.park_min || common * 2 >= n {
             return false;
         }
-        let Some(mut st) = self.st.take() else { return false };
+        let Some(st) = self.st.take() else { return false };
+        let (held, ckpts, spans) = (std::mem::take(&mut self.resident), std::mem::take(&mut self.ckpts), std::mem::take(&mut self.spans));
+        match self.bg_park_state(st, held, spans, ckpts, "foreground conversation") {
+            Ok(()) => true,
+            Err(Some((st, held, spans, ckpts))) => {
+                self.st = Some(st);
+                self.resident = held;
+                self.spans = spans;
+                self.ckpts = ckpts;
+                false
+            }
+            Err(None) => true, // dropped (parking failed); `self.st` is empty, as after parking
+        }
+    }
+
+    /// SC144-9 / SC144-11: park a state with its tokens and checkpoints (the oldest parked one goes when
+    /// `park_slots` are taken). Err(Some(..)): it cannot be parked, given back unchanged; Err(None): parking failed
+    /// and the state was dropped.
+    #[allow(clippy::type_complexity)]
+    fn bg_park_state(&mut self, mut st: AnyState, held: Vec<u32>, spans: Vec<crate::vision::Span>, ckpts: Vec<wm_engine::TpCheckpoint>, what: &str) -> Result<(), Option<(AnyState, Vec<u32>, Vec<crate::vision::Span>, Vec<wm_engine::TpCheckpoint>)>> {
         let t = Instant::now();
         match self.en.park(&mut st) {
             Ok(true) => {}
-            Ok(false) => {
-                self.st = Some(st);
-                return false;
-            }
+            Ok(false) => return Err(Some((st, held, spans, ckpts))),
             Err(m) => {
                 // the state is in an unknown condition: dropped, as without parking
                 eprintln!("[bg] parking failed ({m}); the conversation is dropped");
-                return false;
+                return Err(None);
             }
         }
-        if let Some(i) = self.bg.pool.iter().position(|s| s.parked) {
+        while self.bg.pool.iter().filter(|s| s.parked).count() >= self.bg.cfg.park_slots.max(1) {
+            let i = (0..self.bg.pool.len()).filter(|&i| self.bg.pool[i].parked).min_by_key(|&i| self.bg.pool[i].used).unwrap();
             let old = self.bg.pool.remove(i);
             eprintln!("[bg] parked session {} released ({} tokens): a newer conversation is parked", old.id, old.held.len());
         }
         let id = self.bg.next_sess;
         self.bg.next_sess += 1;
-        let (held, ckpts) = (std::mem::take(&mut self.resident), std::mem::take(&mut self.ckpts));
-        let spans = std::mem::take(&mut self.spans);
-        eprintln!("[bg] foreground conversation parked as session {id}: {} tokens, {} checkpoints, in {:.0} ms", held.len(), ckpts.len(), t.elapsed().as_secs_f64() * 1e3);
+        eprintln!("[bg] {what} parked as session {id}: {} tokens, {} checkpoints, in {:.0} ms", held.len(), ckpts.len(), t.elapsed().as_secs_f64() * 1e3);
         self.bg.pool.push(Sess { st, held, spans, id, used: Instant::now(), parked: true, ckpts });
-        true
+        Ok(())
     }
 
     /// SC144-9: drop the parked conversation (its memory is needed now).
     pub(super) fn bg_unpark(&mut self) -> bool {
-        let Some(i) = self.bg.pool.iter().position(|s| s.parked) else { return false };
+        let Some(i) = (0..self.bg.pool.len()).filter(|&i| self.bg.pool[i].parked).min_by_key(|&i| self.bg.pool[i].used) else { return false };
         let old = self.bg.pool.remove(i);
         eprintln!("[bg] parked session {} released for memory ({} tokens)", old.id, old.held.len());
         drop(old);
@@ -401,8 +468,9 @@ impl Server<'_> {
     }
 
     /// SC144-7: the engine keeps `reserve_mb` free from the foreground's KV promotion and growth while a job is queued.
-    fn bg_reserve_sync(&mut self) {
-        let want = if self.bg.jobs.is_empty() { 0 } else { self.bg.cfg.reserve_mb << 20 };
+    pub(super) fn bg_reserve_sync(&mut self) {
+        let hold = self.bg.reserve_until.is_some_and(|t| Instant::now() < t);
+        let want = if self.bg.jobs.is_empty() && !hold { 0 } else { self.bg.cfg.reserve_mb << 20 };
         if want != self.bg.reserve_set {
             self.en.set_reserve(want);
             self.bg.reserve_set = want;
@@ -480,6 +548,11 @@ impl Server<'_> {
         // a generation's session holds a conversation nobody continues: give it back
         if matches!(j.work, Work::Gen { .. }) {
             self.bg.pool.retain(|s| s.id != j.sess);
+            if fin != "cancel" && self.bg.cfg.reserve_hold_s > 0.0 {
+                self.bg.reserve_until = Some(Instant::now() + std::time::Duration::from_secs_f64(self.bg.cfg.reserve_hold_s));
+            }
+        } else if matches!(j.work, Work::Prefill { .. }) && self.bg.reserve_until.is_some() {
+            self.bg.reserve_until = None;
         } else if std::env::var("WM_BG_TRIM").as_deref() == Ok("0") {
         } else if let Some(i) = self.bg.pool.iter().position(|s| s.id == j.sess) {
             let s = &mut self.bg.pool[i];
@@ -521,7 +594,9 @@ impl Server<'_> {
             }
         }
         self.bg.slices += 1;
-        self.bg.bg_s += t.elapsed().as_secs_f64();
+        if !(idle && self.bg.cfg.carry) {
+            self.bg.bg_s += t.elapsed().as_secs_f64();
+        }
         true
     }
 
@@ -532,12 +607,18 @@ impl Server<'_> {
         // the foreground's work is finished before a background session uses the shared kernel scratch
         self.en.sync()?;
         let asked = matches!(self.bg.jobs.front().map(|j| &j.work), Some(Work::Prefill { chunk }) if *chunk > 0);
+        // T066: how long the foreground has been quiet (idle slices only, with `carry`)
+        let quiet = self.bg.last_fg.elapsed().as_secs_f64();
+        let ramp = idle && self.bg.cfg.carry && self.bg.cfg.ramp_s > 0.0;
         let chunk = match self.bg.jobs.front().map(|j| &j.work) {
             Some(Work::Prefill { chunk }) if *chunk > 0 => *chunk,
+            _ if idle && ramp && quiet >= self.bg.cfg.far_s => self.bg.cfg.chunk_far,
             _ if idle => self.bg.cfg.chunk_idle,
             _ => self.bg.cfg.chunk,
         }
         .min(self.bg.cfg.chunk_max);
+        // windows: between foreground tokens (`win_rows`), or just after the foreground's last one (the ramp)
+        let (use_win, win_n) = if idle { (ramp && quiet < self.bg.cfg.ramp_s, 8) } else { (self.bg.cfg.win_rows > 0, self.bg.cfg.win_rows) };
         let en = &self.en;
         let bg = &mut self.bg;
         let job = bg.jobs.front_mut().unwrap();
@@ -548,10 +629,10 @@ impl Server<'_> {
         // the prompt: all but its last token
         if fed + 1 < n {
             // between foreground tokens: decode's windows where the session allows them (resident KV), else a chunk
-            let win = if idle || asked || bg.cfg.win_rows == 0 { None } else { en.short_window(&sess.st) };
+            let win = if asked || !use_win { None } else { en.short_window(&sess.st) };
             let b = match win {
                 Some(w) => {
-                    let b = (fed + bg.cfg.win_rows).min(n - 1);
+                    let b = (fed + win_n).min(n - 1);
                     en.feed_rows(&mut sess.st, &job.ids[fed..b], job.ids[b], w)?;
                     b
                 }
@@ -571,25 +652,48 @@ impl Server<'_> {
             }
             return Ok(());
         }
-        let Work::Gen { q, seq, cur, made, rng } = &mut job.work else {
+        let Work::Gen { q, seq, cur, made, rng, nd } = &mut job.work else {
             let j = bg.jobs.pop_front().unwrap();
             self.bg_finish(j, "length");
             return Ok(());
         };
-        // one generated token: the first from the prompt's last token
+        // one step: a generated token (the first from the prompt's last one) or, with drafts, one verified window
+        // (T050: the foreground's speculative step and its accept rule)
+        let st = &mut sess.st;
+        let fast = q.fast();
+        let dev_top = !fast && q.logprobs < 0 && std::env::var("WM_GPU_TOPK").as_deref() != Ok("0");
+        let depth = if bg.cfg.spec && self.mtp && en.state_has_mtp(st) { q.mtp_depth.unwrap_or(self.depth) } else { 0 };
+        let dq = (!q.greedy() && q.spec.unwrap_or_else(|| spec_sample(q.temperature))).then(|| Req { temperature: q.temperature * q.draft_t.unwrap_or(1.0), ..q.clone() });
+        let chain_min = q.mtp_min.unwrap_or(if dq.is_some() { 0.9 } else { self.chain_min });
+        // tokens this step may still emit: the request's, and the context's
+        let room = (q.max_new - *made).min(self.max_ctx.saturating_sub(sess.held.len() + 2)).max(1);
         let feed = cur.unwrap_or(job.ids[n - 1]);
-        let tok = if q.greedy() && !q.edits_logits() {
-            en.forward_greedy(&mut sess.st, feed)?
+        let mut drafts: Vec<u32> = std::mem::take(&mut nd.toks).into_iter().map(|x| x.0).collect();
+        drafts.truncate((room - 1).min(depth));
+        let mut win = vec![feed];
+        win.extend_from_slice(&drafts);
+        let toks = if drafts.is_empty() {
+            let tok = if fast {
+                en.forward_greedy(st, feed)?
+            } else if dev_top {
+                let r = en.forward_topk(st, feed, dev_k(q, seq))?;
+                draw(&row_dist(en, st, q, &r, false, 0, seq)?, rng, None)
+            } else {
+                let lg = en.forward(st, feed)?.logits;
+                draw(&dist(&lg, q, seq), rng, None)
+            };
+            vec![tok]
         } else {
-            let lg = en.forward(&mut sess.st, feed)?.logits;
-            draw(&dist(&lg, q, seq), rng, None)
+            let lenient = q.lenient.unwrap_or_else(lenient_default).clamp(0.0, 1.0) as f64;
+            let spec = Spec { q, fast, dev_top, lp: false, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature) };
+            spec.window(en, st, &win, seq, &nd.qd, rng, &mut Lenient::default(), &mut None, &mut [0f64; 4])?.0
         };
-        en.sync()?;
-        sess.held.push(feed);
-        seq.push(tok);
+        let keep = toks.len(); // the state holds win[..keep]
+        sess.held.extend_from_slice(&win[..keep]);
+        seq.extend_from_slice(&toks);
+        let tok = *toks.last().unwrap();
         *cur = Some(tok);
-        *made += 1;
-        let line = format!("JT {} {tok}", job.id);
+        *made += keep;
         let end = if EOS.contains(&tok) {
             Some("stop")
         } else if *made >= q.max_new || sess.held.len() + 2 > self.max_ctx {
@@ -597,7 +701,13 @@ impl Server<'_> {
         } else {
             None
         };
-        self.out.line(&line);
+        if end.is_none() && depth > 0 {
+            let w: &[u32] = if drafts.is_empty() { &[] } else { &win };
+            nd.next(en, st, w, if drafts.is_empty() { 0 } else { keep }, tok, depth, chain_min, dq.as_ref(), rng)?;
+        }
+        en.sync()?;
+        let lines: Vec<String> = toks.iter().map(|t| format!("JT {} {t}", job.id)).collect();
+        self.out.lines(&lines);
         if let Some(fin) = end {
             let j = self.bg.jobs.pop_front().unwrap();
             self.bg_finish(j, fin);
@@ -605,11 +715,22 @@ impl Server<'_> {
         Ok(())
     }
 
+    /// A foreground request begins: the busy-time counters restart (T065: with `carry`, the background's overshoot of the
+    /// share so far, at most a second, is the new request's starting debt).
+    pub(super) fn bg_new_request(&mut self) {
+        let b = &mut self.bg;
+        let ratio = b.cfg.share / (1.0 - b.cfg.share);
+        b.bg_s = if b.cfg.carry { (b.bg_s - ratio * b.fg_s).clamp(0.0, 1.0) } else { 0.0 };
+        b.fg_s = 0.0;
+        b.last_fg = Instant::now();
+    }
+
     /// Between foreground decode steps: a background slice if the share allows it. `fg`: the foreground's busy time
     /// since the last call.
     pub(super) fn bg_between(&mut self, fg: f64) {
         self.bg_take_lines();
         self.bg.fg_s += fg;
+        self.bg.last_fg = Instant::now();
         // as many slices as the share allows, until they add `gap_ms` to the foreground's token gap
         let t = Instant::now();
         while !self.bg.jobs.is_empty()
@@ -653,11 +774,11 @@ impl Server<'_> {
         };
         // SC144-9: a parked conversation that the prompt leaves inside: adopted when one of its own checkpoints lies in
         // the common part (the request then restores it, as it would have without the unrelated request in between)
-        let parked = self.bg.pool.iter().filter(|s| s.parked).find_map(|s| {
+        let parked = self.bg.pool.iter().filter(|s| s.parked).filter_map(|s| {
             let c = crate::vision::common_cells(common(&s.held, prompt), &s.spans, req_spans);
             let p = s.ckpts.iter().map(|k| k.pos).filter(|&p| p <= c && p + 1 < prompt.len()).max()?;
             (c < s.held.len() && p >= fg + self.bg.cfg.adopt_min).then_some((s.id, p))
-        });
+        }).max_by_key(|x| x.1);
         // V1: a session whose pictures are not the request's (same place, same picture) cannot be used
         let cand: Vec<(u64, &[u32])> = self.bg.pool.iter()
             .filter(|s| crate::vision::common_cells(s.held.len(), &s.spans, req_spans) == s.held.len())
@@ -688,6 +809,10 @@ impl Server<'_> {
         // V1: ... and only before the first picture the two do not share
         let keep_to = if std::env::var("WM_CKPT_KEEP_ADOPT").as_deref() == Ok("0") { 0 } else { crate::vision::common_cells(common(&old_held, &self.resident), &old_spans, &self.spans) };
         let (before, mut kept) = (self.ckpts.len(), vec![]);
+        // SC144-11: when a parked conversation comes back, the one it replaces (a side conversation) is parked in turn,
+        // with all its checkpoints (those both hold are copied for the adopted state)
+        let park_old = was_parked && self.bg.cfg.park && self.bg.cfg.park_slots >= 2 && old_st.is_some() && old_held.len() >= self.bg.cfg.park_min && !self.bg.cfg.keep_old;
+        let old_ckpts = if park_old { self.ckpts.iter().filter_map(|c| c.try_clone()).collect() } else { vec![] };
         if let Some(st) = self.st.as_mut() {
             for c in std::mem::take(&mut self.ckpts) {
                 if c.pos > 0 && c.pos <= keep_to && self.en.checkpoint_fits(st, &c) {
@@ -710,7 +835,13 @@ impl Server<'_> {
             self.ckpts.sort_by_key(|c| c.pos);
             eprintln!("[bg] the parked conversation comes back with {n} checkpoints of its own");
         }
-        if self.bg.cfg.keep_old {
+        if park_old {
+            // parked before the adopted state is promoted: its memory is back first
+            let st = old_st.unwrap();
+            if let Err(Some((st, ..))) = self.bg_park_state(st, old_held, old_spans, old_ckpts, "the conversation left for a parked one") {
+                drop(st);
+            }
+        } else if self.bg.cfg.keep_old {
             if let Some(st) = old_st {
                 let id = self.bg.next_sess;
                 self.bg.next_sess += 1;

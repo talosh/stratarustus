@@ -1,0 +1,153 @@
+{
+ "park": {
+  "resume": [
+   0,
+   0,
+   9730,
+   0,
+   8848
+  ],
+  "a2_ids": [
+   220,
+   8239,
+   11112,
+   11,
+   321,
+   39277,
+   264,
+   5227,
+   8742,
+   1056,
+   279,
+   9969,
+   2243,
+   13,
+   561,
+   878
+  ],
+  "b2_ids": [
+   198,
+   198,
+   1464,
+   198,
+   1643,
+   25,
+   641,
+   5039,
+   2805,
+   72,
+   14,
+   741,
+   2631,
+   14,
+   4670,
+   3645
+  ],
+  "job": "JDONE g1 8 413 493 length",
+  "lines": [
+   "[serve] GEN prompt 9715 max_new 16 greedy resident 0 common 0 -> fresh",
+   "[serve] GEN prompt 8509 max_new 16 greedy resident 9730 common 3 -> fresh",
+   "[bg] foreground conversation parked as session 1: 9730 tokens, 3 checkpoints, in 66 ms",
+   "[bg] the parked conversation comes back with 3 checkpoints of its own",
+   "[bg] adopted parked session 1: 9730 of 10039 prompt tokens held (foreground could reuse 0); KV promoted true in 43 ms",
+   "[serve] GEN prompt 10039 max_new 16 greedy resident 9730 common 9730 -> adopt",
+   "[serve] GEN prompt 8833 max_new 16 greedy resident 10054 common 3 -> fresh",
+   "[bg] foreground conversation parked as session 2: 10054 tokens, 4 checkpoints, in 25 ms",
+   "[bg] foreground KV reserve 1536 MiB",
+   "[bg] foreground KV reserve 0 MiB",
+   "[serve] GEN prompt 8957 max_new 8 greedy resident 8848 common 8848 -> resume"
+  ],
+  "lens": [
+   9715,
+   8509,
+   10039,
+   8833
+  ]
+ },
+ "control": {
+  "resume": [
+   0,
+   0,
+   0,
+   0,
+   8848
+  ],
+  "a2_ids": [
+   220,
+   9969,
+   2243,
+   11,
+   321,
+   39277,
+   264,
+   5227,
+   8742,
+   1056,
+   279,
+   9969,
+   2243,
+   11,
+   321,
+   39277
+  ],
+  "b2_ids": [
+   198,
+   198,
+   1464,
+   198,
+   1643,
+   25,
+   641,
+   5039,
+   2805,
+   72,
+   14,
+   741,
+   2631,
+   14,
+   4670,
+   3645
+  ],
+  "job": "JDONE g1 8 413 492 length",
+  "lines": [
+   "[serve] GEN prompt 9715 max_new 16 greedy resident 0 common 0 -> fresh",
+   "[serve] GEN prompt 8509 max_new 16 greedy resident 9730 common 3 -> fresh",
+   "[serve] GEN prompt 10039 max_new 16 greedy resident 8524 common 3 -> fresh",
+   "[serve] GEN prompt 8833 max_new 16 greedy resident 10054 common 3 -> fresh",
+   "[bg] foreground KV reserve 1536 MiB",
+   "[bg] foreground KV reserve 0 MiB",
+   "[serve] GEN prompt 8957 max_new 8 greedy resident 8848 common 8848 -> resume"
+  ],
+  "lens": [
+   9715,
+   8509,
+   10039,
+   8833
+  ]
+ },
+ "verdict": {
+  "resume_park": [
+   0,
+   0,
+   9730,
+   0,
+   8848
+  ],
+  "resume_control": [
+   0,
+   0,
+   0,
+   0,
+   8848
+  ],
+  "lens": [
+   9715,
+   8509,
+   10039,
+   8833
+  ],
+  "same_ids": false,
+  "side_parked_on_return": false,
+  "reserve_held_after_gen_job": true
+ }
+}

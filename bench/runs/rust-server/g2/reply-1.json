@@ -1,0 +1,1459 @@
+{
+ "cases": 44,
+ "different": 3,
+ "results": [
+  {
+   "case": "plain-off",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "Hello there, friend.",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 6
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Hello there, friend.",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 6
+    }
+   ]
+  },
+  {
+   "case": "plain-off",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "Hello there, friend.",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 6
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Hello there, friend.",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 6
+    }
+   ]
+  },
+  {
+   "case": "think-then-answer",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "The answer is 42.",
+     "reasoning": "Let me think.\nStep one.",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 18
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "The answer is 42.",
+     "reasoning": "Let me think.\nStep one.",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 18
+    }
+   ]
+  },
+  {
+   "case": "think-then-answer",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "The answer is 42.",
+     "reasoning": "Let me think.\nStep one.",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 18
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "The answer is 42.",
+     "reasoning": "Let me think.\nStep one.",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 18
+    }
+   ]
+  },
+  {
+   "case": "think-no-close-length",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "still thinking and thinking and thinking",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 6
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "still thinking and thinking and thinking",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 6
+    }
+   ]
+  },
+  {
+   "case": "think-no-close-length",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "still thinking and thinking and thinking",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 6
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "still thinking and thinking and thinking",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 23,
+     "completion_tokens": 6
+    }
+   ]
+  },
+  {
+   "case": "answer-length",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "one two three four five",
+     "reasoning": "",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 24,
+     "completion_tokens": 5
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "one two three four five",
+     "reasoning": "",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 24,
+     "completion_tokens": 5
+    }
+   ]
+  },
+  {
+   "case": "answer-length",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "one two three four five",
+     "reasoning": "",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 24,
+     "completion_tokens": 5
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "one two three four five",
+     "reasoning": "",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 24,
+     "completion_tokens": 5
+    }
+   ]
+  },
+  {
+   "case": "empty-reply",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 1
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 1
+    }
+   ]
+  },
+  {
+   "case": "empty-reply",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 1
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 1
+    }
+   ]
+  },
+  {
+   "case": "think-only",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "reasoning only",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 5
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "reasoning only",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 5
+    }
+   ]
+  },
+  {
+   "case": "think-only",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "reasoning only",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 5
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "reasoning only",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 5
+    }
+   ]
+  },
+  {
+   "case": "tool-one",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls -la"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 30
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls -la"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 30
+    }
+   ]
+  },
+  {
+   "case": "tool-one",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls -la"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 30
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls -la"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 30
+    }
+   ]
+  },
+  {
+   "case": "tool-with-text",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "Checking now.",
+     "reasoning": "I will look.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "pwd"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 37
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Checking now.",
+     "reasoning": "I will look.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "pwd"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 37
+    }
+   ]
+  },
+  {
+   "case": "tool-with-text",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "Checking now.",
+     "reasoning": "I will look.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "pwd"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 37
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Checking now.",
+     "reasoning": "I will look.\n",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "pwd"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 37
+    }
+   ]
+  },
+  {
+   "case": "tool-two",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "a"
+       }
+      ],
+      [
+       "noargs",
+       {}
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 42
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "a"
+       }
+      ],
+      [
+       "noargs",
+       {}
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 42
+    }
+   ]
+  },
+  {
+   "case": "tool-two",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "a"
+       }
+      ],
+      [
+       "noargs",
+       {}
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 42
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "a"
+       }
+      ],
+      [
+       "noargs",
+       {}
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 42
+    }
+   ]
+  },
+  {
+   "case": "tool-typed",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "x",
+        "timeout": 30,
+        "ratio": 0.5,
+        "verbose": true,
+        "flags": [
+         "-a",
+         "-b"
+        ],
+        "opts": {
+         "k": 1
+        },
+        "any": false
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 114
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "x",
+        "timeout": 30,
+        "ratio": 0.5,
+        "verbose": true,
+        "flags": [
+         "-a",
+         "-b"
+        ],
+        "opts": {
+         "k": 1
+        },
+        "any": false
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 114
+    }
+   ]
+  },
+  {
+   "case": "tool-typed",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "x",
+        "timeout": 30,
+        "ratio": 0.5,
+        "verbose": true,
+        "flags": [
+         "-a",
+         "-b"
+        ],
+        "opts": {
+         "k": 1
+        },
+        "any": false
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 114
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "x",
+        "timeout": 30,
+        "ratio": 0.5,
+        "verbose": true,
+        "flags": [
+         "-a",
+         "-b"
+        ],
+        "opts": {
+         "k": 1
+        },
+        "any": false
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 114
+    }
+   ]
+  },
+  {
+   "case": "tool-bad-int",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "x",
+        "timeout": "soon"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 40
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "x",
+        "timeout": "soon"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 40
+    }
+   ]
+  },
+  {
+   "case": "tool-bad-int",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "x",
+        "timeout": "soon"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 40
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "x",
+        "timeout": "soon"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 40
+    }
+   ]
+  },
+  {
+   "case": "tool-unknown-fn",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "<tool_call>\n<function=nope>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 262,
+     "completion_tokens": 27
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "<tool_call>\n<function=nope>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 262,
+     "completion_tokens": 27
+    }
+   ]
+  },
+  {
+   "case": "tool-unknown-fn",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "<tool_call>\n<function=nope>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 262,
+     "completion_tokens": 27
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "<tool_call>\n<function=nope>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 262,
+     "completion_tokens": 27
+    }
+   ]
+  },
+  {
+   "case": "tool-unclosed",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 262,
+     "completion_tokens": 17
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 262,
+     "completion_tokens": 17
+    }
+   ]
+  },
+  {
+   "case": "tool-unclosed",
+   "stream": true,
+   "same": false,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       "raw:{\"cmd\":\"ls"
+      ]
+     ],
+     "finish": "length",
+     "prompt_tokens": 262,
+     "completion_tokens": 17
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [],
+     "finish": "length",
+     "prompt_tokens": 262,
+     "completion_tokens": 17
+    }
+   ]
+  },
+  {
+   "case": "tool-multiline-param",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "echo a\necho b\n  indented"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 36
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "echo a\necho b\n  indented"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 36
+    }
+   ]
+  },
+  {
+   "case": "tool-multiline-param",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "echo a\necho b\n  indented"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 36
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "echo a\necho b\n  indented"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 262,
+     "completion_tokens": 36
+    }
+   ]
+  },
+  {
+   "case": "tool-off-thinking",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 263,
+     "completion_tokens": 26
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 263,
+     "completion_tokens": 26
+    }
+   ]
+  },
+  {
+   "case": "tool-off-thinking",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 263,
+     "completion_tokens": 26
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "",
+     "reasoning": "",
+     "calls": [
+      [
+       "sh",
+       {
+        "cmd": "ls"
+       }
+      ]
+     ],
+     "finish": "tool_calls",
+     "prompt_tokens": 263,
+     "completion_tokens": 26
+    }
+   ]
+  },
+  {
+   "case": "tool-tags-in-text-no-tools",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "use <tool_call> tags like this",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 7
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "use <tool_call> tags like this",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 7
+    }
+   ]
+  },
+  {
+   "case": "tool-tags-in-text-no-tools",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "use <tool_call> tags like this",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 7
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "use <tool_call> tags like this",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 7
+    }
+   ]
+  },
+  {
+   "case": "stop-string",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "alpha beta ",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 3
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "alpha beta ",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 3
+    }
+   ]
+  },
+  {
+   "case": "stop-string",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "alpha beta ",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 3
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "alpha beta ",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 3
+    }
+   ]
+  },
+  {
+   "case": "stop-two",
+   "stream": false,
+   "same": false,
+   "python": [
+    200,
+    {
+     "content": "one",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 3
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "one",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 2
+    }
+   ]
+  },
+  {
+   "case": "stop-two",
+   "stream": true,
+   "same": false,
+   "python": [
+    200,
+    {
+     "content": "one",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 3
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "one",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 2
+    }
+   ]
+  },
+  {
+   "case": "unicode",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "Zürich — 東京 😀 naïve",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 10
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Zürich — 東京 😀 naïve",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 10
+    }
+   ]
+  },
+  {
+   "case": "unicode",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "Zürich — 東京 😀 naïve",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 10
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "Zürich — 東京 😀 naïve",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 10
+    }
+   ]
+  },
+  {
+   "case": "think-unicode",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "答え: 四十二 🙂",
+     "reasoning": "考えている…",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 12
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "答え: 四十二 🙂",
+     "reasoning": "考えている…",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 12
+    }
+   ]
+  },
+  {
+   "case": "think-unicode",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "答え: 四十二 🙂",
+     "reasoning": "考えている…",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 12
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "答え: 四十二 🙂",
+     "reasoning": "考えている…",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 23,
+     "completion_tokens": 12
+    }
+   ]
+  },
+  {
+   "case": "think-in-answer-off",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "<think>inner</think>visible",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 5
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "<think>inner</think>visible",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 5
+    }
+   ]
+  },
+  {
+   "case": "think-in-answer-off",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "<think>inner</think>visible",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 5
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "<think>inner</think>visible",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 5
+    }
+   ]
+  },
+  {
+   "case": "long-answer",
+   "stream": false,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 word40 word41 word42 word43 word44 word45 word46 word47 word48 word49 word50 word51 word52 word53 word54 word55 word56 word57 word58 word59 word60 word61 word62 word63 word64 word65 word66 word67 word68 word69 word70 word71 word72 word73 word74 word75 word76 word77 word78 word79 word80 word81 word82 word83 word84 word85 word86 word87 word88 word89 word90 word91 word92 word93 word94 word95 word96 word97 word98 word99 word100 word101 word102 word103 word104 word105 word106 word107 word108 word109 word110 word111 word112 word113 word114 word115 word116 word117 word118 word119 word120 word121 word122 word123 word124 word125 word126 word127 word128 word129 word130 word131 word132 word133 word134 word135 word136 word137 word138 word139 word140 word141 word142 word143 word144 word145 word146 word147 word148 word149 word150 word151 word152 word153 word154 word155 word156 word157 word158 word159 word160 word161 word162 word163 word164 word165 word166 word167 word168 word169 word170 word171 word172 word173 word174 word175 word176 word177 word178 word179 word180 word181 word182 word183 word184 word185 word186 word187 word188 word189 word190 word191 word192 word193 word194 word195 word196 word197 word198 word199",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 691
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 word40 word41 word42 word43 word44 word45 word46 word47 word48 word49 word50 word51 word52 word53 word54 word55 word56 word57 word58 word59 word60 word61 word62 word63 word64 word65 word66 word67 word68 word69 word70 word71 word72 word73 word74 word75 word76 word77 word78 word79 word80 word81 word82 word83 word84 word85 word86 word87 word88 word89 word90 word91 word92 word93 word94 word95 word96 word97 word98 word99 word100 word101 word102 word103 word104 word105 word106 word107 word108 word109 word110 word111 word112 word113 word114 word115 word116 word117 word118 word119 word120 word121 word122 word123 word124 word125 word126 word127 word128 word129 word130 word131 word132 word133 word134 word135 word136 word137 word138 word139 word140 word141 word142 word143 word144 word145 word146 word147 word148 word149 word150 word151 word152 word153 word154 word155 word156 word157 word158 word159 word160 word161 word162 word163 word164 word165 word166 word167 word168 word169 word170 word171 word172 word173 word174 word175 word176 word177 word178 word179 word180 word181 word182 word183 word184 word185 word186 word187 word188 word189 word190 word191 word192 word193 word194 word195 word196 word197 word198 word199",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 691
+    }
+   ]
+  },
+  {
+   "case": "long-answer",
+   "stream": true,
+   "same": true,
+   "python": [
+    200,
+    {
+     "content": "word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 word40 word41 word42 word43 word44 word45 word46 word47 word48 word49 word50 word51 word52 word53 word54 word55 word56 word57 word58 word59 word60 word61 word62 word63 word64 word65 word66 word67 word68 word69 word70 word71 word72 word73 word74 word75 word76 word77 word78 word79 word80 word81 word82 word83 word84 word85 word86 word87 word88 word89 word90 word91 word92 word93 word94 word95 word96 word97 word98 word99 word100 word101 word102 word103 word104 word105 word106 word107 word108 word109 word110 word111 word112 word113 word114 word115 word116 word117 word118 word119 word120 word121 word122 word123 word124 word125 word126 word127 word128 word129 word130 word131 word132 word133 word134 word135 word136 word137 word138 word139 word140 word141 word142 word143 word144 word145 word146 word147 word148 word149 word150 word151 word152 word153 word154 word155 word156 word157 word158 word159 word160 word161 word162 word163 word164 word165 word166 word167 word168 word169 word170 word171 word172 word173 word174 word175 word176 word177 word178 word179 word180 word181 word182 word183 word184 word185 word186 word187 word188 word189 word190 word191 word192 word193 word194 word195 word196 word197 word198 word199",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 691
+    }
+   ],
+   "rust": [
+    200,
+    {
+     "content": "word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 word40 word41 word42 word43 word44 word45 word46 word47 word48 word49 word50 word51 word52 word53 word54 word55 word56 word57 word58 word59 word60 word61 word62 word63 word64 word65 word66 word67 word68 word69 word70 word71 word72 word73 word74 word75 word76 word77 word78 word79 word80 word81 word82 word83 word84 word85 word86 word87 word88 word89 word90 word91 word92 word93 word94 word95 word96 word97 word98 word99 word100 word101 word102 word103 word104 word105 word106 word107 word108 word109 word110 word111 word112 word113 word114 word115 word116 word117 word118 word119 word120 word121 word122 word123 word124 word125 word126 word127 word128 word129 word130 word131 word132 word133 word134 word135 word136 word137 word138 word139 word140 word141 word142 word143 word144 word145 word146 word147 word148 word149 word150 word151 word152 word153 word154 word155 word156 word157 word158 word159 word160 word161 word162 word163 word164 word165 word166 word167 word168 word169 word170 word171 word172 word173 word174 word175 word176 word177 word178 word179 word180 word181 word182 word183 word184 word185 word186 word187 word188 word189 word190 word191 word192 word193 word194 word195 word196 word197 word198 word199",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "prompt_tokens": 24,
+     "completion_tokens": 691
+    }
+   ]
+  }
+ ]
+}

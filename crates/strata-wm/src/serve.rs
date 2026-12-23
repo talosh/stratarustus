@@ -56,6 +56,16 @@ fn tail_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("WM_TAIL_WIN").as_deref() != Ok("0"))
 }
+/// SC144-11 (opt-in off the P5000 line): background jobs may demote the foreground's KV between decode steps
+/// (`WM_BG_FG_DEMOTE=0`: no). On by default where `wm_engine::tight()` says memory is short.
+fn bg_fg_demote() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("WM_BG_FG_DEMOTE").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => bg::tight(),
+    })
+}
 /// Q6F-I1: `WM_CKPT=0` disables prompt-end checkpoints.
 fn ckpt_off() -> bool {
     std::env::var("WM_CKPT").as_deref() == Ok("0")
@@ -673,8 +683,117 @@ fn spec_sample(temperature: f32) -> bool {
     static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     V.get_or_init(|| std::env::var("WM_SPEC_SAMPLE").ok().map(|v| v != "0")).unwrap_or(temperature >= 0.95)
 }
+/// T043: the lossy acceptance threshold of requests that name none (`WM_SPEC_LENIENT`, 0: exact).
+fn lenient_default() -> f32 {
+    static LN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    envf_once(&LN, "WM_SPEC_LENIENT", 0.3)
+}
 fn envf_once(v: &'static std::sync::OnceLock<f32>, name: &str, d: f32) -> f32 {
     *v.get_or_init(|| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(d))
+}
+/// Row r of the last head (the window's when `win`) as the request samples from it.
+fn row_dist(en: &AnyEngine, st: &mut AnyState, q: &Req, row: &wm_engine::TopRow, win: bool, r: usize, seq: &[u32]) -> Result<Vec<(u32, f64)>, String> {
+    Ok(match row {
+        wm_engine::TopRow::Top(t) => match top_dist(t, q, seq) {
+            Some(d) => d,
+            None => dist(&en.logits_row(st, win, r)?, q, seq),
+        },
+        wm_engine::TopRow::Full(lg) => dist(lg, q, seq),
+    })
+}
+/// T043: what lossy acceptance did over a request.
+#[derive(Default)]
+struct Lenient {
+    pos: usize,
+    fired: usize,
+    tv: f64,
+}
+/// How a request's drafts are verified (the foreground's requests and, T050, background jobs).
+struct Spec<'a> {
+    q: &'a Req,
+    fast: bool,
+    dev_top: bool,
+    /// logits rows are wanted back (logprobs)
+    lp: bool,
+    lenient: f64,
+    /// temperature the drafts were drawn at (for `WM_SPEC_LOG`)
+    draft_temp: f32,
+}
+impl Spec<'_> {
+    /// One window over `win` = the last token and its drafts: the emitted tokens (accepted drafts, then the correction
+    /// or bonus token; cut after an EOS) and, with logprobs, their rows. The state is left holding `win[..tokens]`.
+    /// `seq`: prompt and emitted tokens before this window (penalties); `qd`: the drawn drafts' distributions.
+    #[allow(clippy::too_many_arguments)]
+    fn window(&self, en: &AnyEngine, st: &mut AnyState, win: &[u32], seq: &[u32], qd_all: &[Vec<(u32, f64)>], rng: &mut Rng, ln: &mut Lenient, spec_log: &mut Option<std::fs::File>, prof: &mut [f64; 4]) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
+        let (q, drafts, lenient) = (self.q, &win[1..], self.lenient);
+        let mut toks: Vec<u32> = Vec::with_capacity(win.len());
+        let mut rows_lp = vec![];
+        if self.fast {
+            let p = en.forward_window_greedy(st, win)?;
+            let mut a = 0;
+            while a < drafts.len() && drafts[a] == p[a] {
+                a += 1;
+            }
+            toks.extend_from_slice(&p[..=a]);
+        } else {
+            let tf = Instant::now();
+            // the penalty window grows by up to win.len() - 1 accepted drafts within the window
+            let kw = if self.dev_top { (dev_k(q, seq) + if q.has_penalty() { win.len() } else { 0 }).min(wm_engine::TOPK_MAX) } else { 0 };
+            let (rows, trows) = if self.dev_top { (vec![], en.forward_window_topk(st, win, kw)?) } else { (en.forward_window_pending(st, win)?, vec![]) };
+            let th = Instant::now();
+            prof[0] += (th - tf).as_secs_f64() * 1e3;
+            prof[3] += win.len() as f64;
+            let mut s2 = seq.to_vec();
+            for i in 0..win.len() {
+                let d = if self.dev_top { row_dist(en, st, q, &trows[i], true, i, &s2)? } else { dist(&rows[i], q, &s2) };
+                if i < drafts.len() {
+                    let pd = d.iter().find(|x| x.0 == drafts[i]).map_or(0.0, |x| x.1);
+                    let qd = qd_all.get(i);
+                    let qx = qd.map_or(1.0, |q| q.iter().find(|x| x.0 == drafts[i]).map_or(1.0, |x| x.1));
+                    let mut ok = rng.uniform() * qx < pd;
+                    if lenient > 0.0 {
+                        // T043: kept whatever the draw when the model rates it near its own top token; the emitted
+                        // token's distribution is then the draft alone: total variation 1 - p(draft) against exact
+                        let pmax = d.iter().fold(0.0f64, |m, x| m.max(x.1 as f64));
+                        ln.pos += 1;
+                        if pd as f64 >= lenient * pmax {
+                            ln.tv += 1.0 - pd as f64;
+                            if !ok {
+                                ln.fired += 1;
+                            }
+                            ok = true;
+                        }
+                    }
+                    if let (Some(f), Some(q)) = (spec_log.as_mut(), qd) {
+                        let both: f64 = d.iter().map(|&(t, a)| a.min(q.iter().find(|x| x.0 == t).map_or(0.0, |x| x.1))).sum();
+                        let top = q.first().map_or(0, |x| x.0);
+                        let ptop = d.iter().find(|x| x.0 == top).map_or(0.0, |x| x.1);
+                        let _ = writeln!(f, "{i} {} {qx:.4} {:.4} {pd:.4} {both:.4} {ptop:.4} {} {:.3}", drafts.len(), q[0].1, ok as u8, self.draft_temp);
+                    }
+                    if ok {
+                        toks.push(drafts[i]);
+                        s2.push(drafts[i]);
+                        continue;
+                    }
+                    toks.push(match qd {
+                        Some(q) => draw_rest(&d, q, rng),
+                        None => draw(&d, rng, Some(drafts[i])),
+                    });
+                    break;
+                }
+                toks.push(draw(&d, rng, None));
+            }
+            prof[1] += th.elapsed().as_secs_f64() * 1e3;
+            if self.lp {
+                rows_lp = rows.into_iter().take(toks.len()).collect();
+            }
+        }
+        // an EOS ends the window there: keep only the rows that produced the emitted tokens
+        let cut = toks.iter().position(|t| EOS.contains(t)).map_or(toks.len(), |j| j + 1);
+        toks.truncate(cut);
+        en.window_accept(st, toks.len())?;
+        Ok((toks, rows_lp))
+    }
 }
 /// The next window's drafts; for a sampled request also the distribution each was drawn from.
 #[derive(Default)]
@@ -823,8 +942,8 @@ impl Server<'_> {
         // SC-2: a background session that holds more of this prompt than the foreground becomes the foreground
         // (a job's session holds text only: it is used when the request's pictures all come after it)
         self.bg_take_lines();
-        self.bg.fg_s = 0.0;
-        self.bg.bg_s = 0.0;
+        self.bg_new_request();
+        self.bg_reserve_sync(); // SC144-11: the reserve held after a generation job expires here
         let adopted = self.bg_adopt(&q.ids, req_spans);
         // prefix reuse: continue when the prompt extends what the state holds (V1: pictures compare by key)
         let common = self.resident.iter().zip(&q.ids).take_while(|(a, b)| a == b).count();
@@ -874,11 +993,12 @@ impl Server<'_> {
             // SC144-9: the conversation this request leaves is parked, not dropped, when it is worth keeping; a new
             // state that does not fit next to it costs the parked one, never the request
             self.bg_park(common);
-            if let Err(m) = self.fresh_state() {
+            let mut r = self.fresh_state();
+            while let Err(m) = r {
                 if !self.bg_unpark() {
                     return Err(m);
                 }
-                self.fresh_state()?;
+                r = self.fresh_state();
             }
         }
         let start = self.resident.len();
@@ -997,16 +1117,6 @@ impl Server<'_> {
         // RC2-G2: requests without logprobs select the top-k on the device (default; `WM_GPU_TOPK=0` reverts); edits are applied to
         // the selected values on the host, and a row the selection cannot decide exactly is downloaded whole
         let dev_top = !fast && !lp && std::env::var("WM_GPU_TOPK").as_deref() != Ok("0");
-        // row r of the last head (the window's when `win`) -> its distribution
-        let pick = |en: &AnyEngine, st: &mut AnyState, row: &wm_engine::TopRow, win: bool, r: usize, seq: &[u32]| -> Result<Vec<(u32, f64)>, String> {
-            Ok(match row {
-                wm_engine::TopRow::Top(t) => match top_dist(t, &q, seq) {
-                    Some(d) => d,
-                    None => dist(&en.logits_row(st, win, r)?, &q, seq),
-                },
-                wm_engine::TopRow::Full(lg) => dist(lg, &q, seq),
-            })
-        };
         let mut rng = Rng(if q.seed != 0 { q.seed } else { t_req.elapsed().as_nanos() as u64 ^ std::process::id() as u64 ^ 0x5eed });
         let mut seq: Vec<u32> = q.ids.clone(); // prompt + emitted (penalty window)
         // the last prompt token: the first emitted token
@@ -1022,7 +1132,7 @@ impl Server<'_> {
                 *self.en.forward_window_greedy(&mut st, &head)?.last().unwrap()
             } else if dev_top {
                 let r = self.en.forward_window_topk(&mut st, &head, dev_k(&q, &seq))?;
-                draw(&pick(&self.en, &mut st, &r[tail], true, tail, &seq)?, &mut rng, None)
+                draw(&row_dist(&self.en, &mut st, &q, &r[tail], true, tail, &seq)?, &mut rng, None)
             } else {
                 let r = self.en.forward_window_pending(&mut st, &head)?;
                 draw(&dist(&r[tail], &q, &seq), &mut rng, None)
@@ -1034,7 +1144,7 @@ impl Server<'_> {
             self.en.forward_greedy(&mut st, last)?
         } else if dev_top {
             let r = self.en.forward_topk(&mut st, last, dev_k(&q, &seq))?;
-            draw(&pick(&self.en, &mut st, &r, false, 0, &seq)?, &mut rng, None)
+            draw(&row_dist(&self.en, &mut st, &q, &r, false, 0, &seq)?, &mut rng, None)
         } else {
             let lg = self.en.forward(&mut st, last)?.logits;
             let d = dist(&lg, &q, &seq);
@@ -1085,9 +1195,8 @@ impl Server<'_> {
         let depth = if has_img && std::env::var("WM_VISION_MTP").as_deref() == Ok("0") { 0 } else { q.mtp_depth.unwrap_or(self.depth) };
         // T043: lossy acceptance (sampled requests only). Default 0.3 (owner's decision 2026-12-16: +8.7% decode, no
         // measurable quality loss); WM_SPEC_LENIENT=0 or the request key lenient=0 gives exact sampling.
-        static LN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        let lenient = q.lenient.unwrap_or_else(|| envf_once(&LN, "WM_SPEC_LENIENT", 0.3)).clamp(0.0, 1.0) as f64;
-        let (mut ln_pos, mut ln_fired, mut ln_tv) = (0usize, 0usize, 0.0f64);
+        let lenient = q.lenient.unwrap_or_else(lenient_default).clamp(0.0, 1.0) as f64;
+        let mut ln = Lenient::default();
         let chain_min = q.mtp_min.unwrap_or(if dq.is_some() { envf_once(&MS, "WM_MTP_MIN_S", 0.9) } else { self.chain_min });
         let use_mtp = self.mtp && depth > 0;
         if finish != "stop" && made < max_new && use_mtp {
@@ -1100,8 +1209,16 @@ impl Server<'_> {
                 finish = "cancel";
                 break;
             }
-            // SC-2: a background slice between decode steps, within its share of the time
-            self.bg_between(mark.elapsed().as_secs_f64());
+            // SC-2: a background slice between decode steps, within its share of the time. SC144-11: the state is
+            // back in `self.st` meanwhile, so a job that needs memory can demote its promoted KV (it decodes on from
+            // paged KV; demotion drops the captured graphs). `WM_BG_FG_DEMOTE=0`: as before (refused mid-reply).
+            if bg_fg_demote() {
+                self.st = Some(st);
+                self.bg_between(mark.elapsed().as_secs_f64());
+                st = self.st.take().ok_or("the foreground state went away during a background slice")?;
+            } else {
+                self.bg_between(mark.elapsed().as_secs_f64());
+            }
             mark = Instant::now();
             let room = max_new - made; // tokens still allowed; a window of d drafts emits up to d + 1
             let mut drafts: Vec<u32> = std::mem::take(&mut nd.toks).into_iter().map(|x| x.0).collect();
@@ -1114,7 +1231,7 @@ impl Server<'_> {
                     let tf = Instant::now();
                     let r = self.en.forward_topk(&mut st, cur, dev_k(&q, &seq))?;
                     let th = Instant::now();
-                    let t = draw(&pick(&self.en, &mut st, &r, false, 0, &seq)?, &mut rng, None);
+                    let t = draw(&row_dist(&self.en, &mut st, &q, &r, false, 0, &seq)?, &mut rng, None);
                     prof[0] += (th - tf).as_secs_f64() * 1e3;
                     prof[1] += th.elapsed().as_secs_f64() * 1e3;
                     prof[3] += 1.0;
@@ -1147,73 +1264,10 @@ impl Server<'_> {
             }
             let mut win = vec![cur];
             win.extend_from_slice(&drafts);
-            // emitted tokens of this window: accepted drafts, then the correction / bonus token
-            let mut toks: Vec<u32> = Vec::with_capacity(win.len());
-            if fast {
-                let p = self.en.forward_window_greedy(&mut st, &win)?;
-                let mut a = 0;
-                while a < drafts.len() && drafts[a] == p[a] {
-                    a += 1;
-                }
-                toks.extend_from_slice(&p[..=a]);
-            } else {
-                let tf = Instant::now();
-                // the penalty window grows by up to win.len() - 1 accepted drafts within the window
-                let kw = if dev_top { (dev_k(&q, &seq) + if q.has_penalty() { win.len() } else { 0 }).min(wm_engine::TOPK_MAX) } else { 0 };
-                let (rows, trows) = if dev_top { (vec![], self.en.forward_window_topk(&mut st, &win, kw)?) } else { (self.en.forward_window_pending(&mut st, &win)?, vec![]) };
-                let th = Instant::now();
-                prof[0] += (th - tf).as_secs_f64() * 1e3;
-                prof[3] += win.len() as f64;
-                let mut s2 = seq.clone();
-                for i in 0..win.len() {
-                    let d = if dev_top { pick(&self.en, &mut st, &trows[i], true, i, &s2)? } else { dist(&rows[i], &q, &s2) };
-                    if i < drafts.len() {
-                        let pd = d.iter().find(|x| x.0 == drafts[i]).map_or(0.0, |x| x.1);
-                        let qd = nd.qd.get(i);
-                        let qx = qd.map_or(1.0, |q| q.iter().find(|x| x.0 == drafts[i]).map_or(1.0, |x| x.1));
-                        let mut ok = rng.uniform() * qx < pd;
-                        if lenient > 0.0 {
-                            // T043: kept whatever the draw when the model rates it near its own top token; the emitted
-                            // token's distribution is then the draft alone: total variation 1 - p(draft) against exact
-                            let pmax = d.iter().fold(0.0f64, |m, x| m.max(x.1 as f64));
-                            ln_pos += 1;
-                            if pd as f64 >= lenient * pmax {
-                                ln_tv += 1.0 - pd as f64;
-                                if !ok {
-                                    ln_fired += 1;
-                                }
-                                ok = true;
-                            }
-                        }
-                        if let (Some(f), Some(q)) = (spec_log.as_mut(), qd) {
-                            let both: f64 = d.iter().map(|&(t, a)| a.min(q.iter().find(|x| x.0 == t).map_or(0.0, |x| x.1))).sum();
-                            let top = q.first().map_or(0, |x| x.0);
-                            let ptop = d.iter().find(|x| x.0 == top).map_or(0.0, |x| x.1);
-                            let _ = writeln!(f, "{i} {} {qx:.4} {:.4} {pd:.4} {both:.4} {ptop:.4} {} {:.3}", drafts.len(), q[0].1, ok as u8, dq.as_ref().map_or(0.0, |r| r.temperature));
-                        }
-                        if ok {
-                            toks.push(drafts[i]);
-                            s2.push(drafts[i]);
-                            continue;
-                        }
-                        toks.push(match qd {
-                            Some(q) => draw_rest(&d, q, &mut rng),
-                            None => draw(&d, &mut rng, Some(drafts[i])),
-                        });
-                        break;
-                    }
-                    toks.push(draw(&d, &mut rng, None));
-                }
-                prof[1] += th.elapsed().as_secs_f64() * 1e3;
-                if lp {
-                    rows_lp = rows.into_iter().take(toks.len()).collect();
-                }
-            }
-            // an EOS ends the window there: keep only the rows that produced the emitted tokens
-            let cut = toks.iter().position(|t| EOS.contains(t)).map_or(toks.len(), |j| j + 1);
-            toks.truncate(cut);
+            let spec = Spec { q: &q, fast, dev_top, lp, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature) };
+            let (toks, rows) = spec.window(&self.en, &mut st, &win, &seq, &nd.qd, &mut rng, &mut ln, &mut spec_log, &mut prof)?;
+            rows_lp = rows;
             let keep = toks.len(); // row j predicts toks[j]; rows 0..keep are fed
-            self.en.window_accept(&mut st, keep)?;
             self.resident.extend_from_slice(&win[..keep]);
             accepted += keep - 1;
             drafted += drafts.len();
@@ -1250,7 +1304,7 @@ impl Server<'_> {
             (n - start) as f64 / (prompt_ms / 1e3).max(1e-9)
         ));
         if lenient > 0.0 {
-            eprintln!("[spec] lenient {lenient}: {ln_pos} draft positions, {ln_fired} kept only by the rule, distortion {:.4} per token ({made} tokens)", ln_tv / made.max(1) as f64);
+            eprintln!("[spec] lenient {lenient}: {} draft positions, {} kept only by the rule, distortion {:.4} per token ({made} tokens)", ln.pos, ln.fired, ln.tv / made.max(1) as f64);
         }
         if bg::trace_on() {
             eprintln!("[serve] DONE {made} tokens, prompt {n} ({prompt_ms:.0} ms), decode {dec_ms:.0} ms, {finish}, drafts {accepted}/{drafted}");
@@ -1282,19 +1336,27 @@ fn start_embed(cfg_path: Option<&str>, args: &[String], gpu: i32) -> Result<(), 
     let model = Model::load(std::path::Path::new(&cfg.model.path), cfg.pooling()?)?;
     let mut opt = cfg.options(model.hp.ctx)?;
     opt.shared_context = true;
-    eprintln!(
-        "[embed] {} loaded in {:.0} ms; cuda:{} {} (act {}, weights {}), cpu fallback {}",
-        model.name,
-        t0.elapsed().as_secs_f64() * 1e3,
-        opt.gpu,
-        if opt.residency == strata_embed::service::Residency::Resident { "resident" } else { "on demand" },
-        opt.act.name(),
-        opt.weights.name(),
-        opt.cpu_fallback
-    );
+    let on_gpu = opt.backend == strata_embed::service::Backend::Cuda;
+    if on_gpu {
+        eprintln!(
+            "[embed] {} loaded in {:.0} ms; cuda:{} {} (act {}, weights {}), cpu fallback {}",
+            model.name,
+            t0.elapsed().as_secs_f64() * 1e3,
+            opt.gpu,
+            if opt.residency == strata_embed::service::Residency::Resident { "resident" } else { "on demand" },
+            opt.act.name(),
+            opt.weights.name(),
+            opt.cpu_fallback
+        );
+    } else {
+        // EM7: CPU only (the default): no CUDA state, nothing on the cards
+        eprintln!("[embed] {} loaded in {:.0} ms; CPU only ({} threads, kernel {})", model.name, t0.elapsed().as_secs_f64() * 1e3, opt.cpu_threads, if opt.cpu_sse { "sse" } else { "reference" });
+    }
     let dev = opt.gpu;
     let svc = Service::start(std::sync::Arc::new(model), opt);
-    wm_cuda::guest_register(dev, Box::new(svc.releaser()));
+    if on_gpu {
+        wm_cuda::guest_register(dev, Box::new(svc.releaser()));
+    }
     std::thread::Builder::new()
         .name("embed-http".into())
         .spawn(move || {
@@ -1351,8 +1413,12 @@ pub fn serve(args: &[String]) -> Result<(), String> {
                 embed_args.extend(["--listen".to_string(), format!("127.0.0.1:{p}")]);
                 i += 2;
             }
-            "--embed-listen" | "--embed-model" | "--embed-gpu" | "--embed-act" | "--embed-residency" | "--embed-idle-release" | "--embed-min-free-mib" => {
+            "--embed-listen" | "--embed-model" | "--embed-gpu" | "--embed-act" | "--embed-residency" | "--embed-idle-release" | "--embed-min-free-mib" | "--embed-backend" | "--embed-cpu-threads" | "--embed-cpu-nice" | "--embed-cpu-kernel" => {
                 let k = match a {
+                    "--embed-backend" => "--backend",
+                    "--embed-cpu-threads" => "--cpu-threads",
+                    "--embed-cpu-nice" => "--cpu-nice",
+                    "--embed-cpu-kernel" => "--cpu-kernel",
                     "--embed-listen" => "--listen",
                     "--embed-model" => "--model",
                     "--embed-gpu" => "--gpu",

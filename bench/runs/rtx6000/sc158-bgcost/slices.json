@@ -1,0 +1,574 @@
+[
+ {
+  "alone_tps": 211.1022907453773,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 13.55,
+   "tps": 2215,
+   "jdone": "JDONE i1 0 30000 13486 length"
+  },
+  "alone_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 11.7,
+   "p99_ms": 15.2,
+   "max_ms": 36.2
+  },
+  "loaded": {
+   "tps": 158.29462382126536,
+   "same_ids": true,
+   "job_tokens_during": 1328,
+   "fg_wall_s": 17.2,
+   "job_tps_during": 77,
+   "gaps": {
+    "p50_ms": 0.0,
+    "p95_ms": 23.7,
+    "p99_ms": 26.2,
+    "max_ms": 48.4
+   },
+   "job_total_s": 30.27
+  },
+  "after_s": 13.07,
+  "arrive_resume": [
+   30000,
+   30006,
+   30012,
+   30018,
+   30024,
+   30030,
+   30036,
+   30042
+  ],
+  "arrive_ttft_ms": [
+   86,
+   147,
+   235,
+   95,
+   229,
+   105,
+   200,
+   73
+  ],
+  "stat": "JS mode=FULL_SPEED fg=30048 pool=3:60000 jobs=0 share=0.25 chunk=128 free=6195,6203 slices=407 adopted=0 failed=0",
+  "arm": "a",
+  "env": {},
+  "rep": 0
+ },
+ {
+  "alone_tps": 210.8504921614253,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 9.06,
+   "tps": 3311,
+   "jdone": "JDONE i1 0 30000 8997 length"
+  },
+  "alone_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 11.8,
+   "p99_ms": 15.2,
+   "max_ms": 36.0
+  },
+  "loaded": {
+   "tps": 157.31542582180938,
+   "same_ids": true,
+   "job_tokens_during": 5632,
+   "fg_wall_s": 17.25,
+   "job_tps_during": 327,
+   "gaps": {
+    "p50_ms": 0.0,
+    "p95_ms": 11.9,
+    "p99_ms": 15.5,
+    "max_ms": 247.8
+   },
+   "job_total_s": 24.7
+  },
+  "after_s": 7.45,
+  "arrive_resume": [
+   30000,
+   30006,
+   30012,
+   30018,
+   30024,
+   30030,
+   30036,
+   30042
+  ],
+  "arrive_ttft_ms": [
+   395,
+   213,
+   90,
+   598,
+   474,
+   356,
+   249,
+   133
+  ],
+  "stat": "JS mode=FULL_SPEED fg=30048 pool=3:60000 jobs=0 share=0.25 chunk=512 free=6247,6255 slices=74 adopted=0 failed=0",
+  "arm": "b",
+  "env": {
+   "WM_BG_WIN_ROWS": "0",
+   "WM_BG_CHUNK": "512",
+   "WM_BG_CHUNK_IDLE": "2048"
+  },
+  "rep": 0
+ },
+ {
+  "alone_tps": 210.92415685983352,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 8.58,
+   "tps": 3495,
+   "jdone": "JDONE i1 0 30000 8516 length"
+  },
+  "alone_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 11.8,
+   "p99_ms": 15.2,
+   "max_ms": 35.9
+  },
+  "loaded": {
+   "tps": 158.11339346999776,
+   "same_ids": true,
+   "job_tokens_during": 7168,
+   "fg_wall_s": 17.2,
+   "job_tps_during": 417,
+   "gaps": {
+    "p50_ms": 0.0,
+    "p95_ms": 11.8,
+    "p99_ms": 15.3,
+    "max_ms": 368.0
+   },
+   "job_total_s": 23.85
+  },
+  "after_s": 6.65,
+  "arrive_resume": [
+   30000,
+   30006,
+   30012,
+   30018,
+   30024,
+   30030,
+   30036,
+   30042
+  ],
+  "arrive_ttft_ms": [
+   337,
+   141,
+   21,
+   1091,
+   974,
+   882,
+   779,
+   579
+  ],
+  "stat": "JS mode=FULL_SPEED fg=30048 pool=3:60000 jobs=0 share=0.25 chunk=1024 free=6247,6255 slices=41 adopted=0 failed=0",
+  "arm": "c",
+  "env": {
+   "WM_BG_WIN_ROWS": "0",
+   "WM_BG_CHUNK": "1024",
+   "WM_BG_CHUNK_IDLE": "4096"
+  },
+  "rep": 0
+ },
+ {
+  "alone_tps": 210.944587450746,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 8.58,
+   "tps": 3496,
+   "jdone": "JDONE i1 0 30000 8511 length"
+  },
+  "alone_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 11.8,
+   "p99_ms": 15.2,
+   "max_ms": 35.8
+  },
+  "loaded": {
+   "tps": 158.77208142205757,
+   "same_ids": true,
+   "job_tokens_during": 8192,
+   "fg_wall_s": 17.16,
+   "job_tps_during": 477,
+   "gaps": {
+    "p50_ms": 0.0,
+    "p95_ms": 11.8,
+    "p99_ms": 15.3,
+    "max_ms": 625.0
+   },
+   "job_total_s": 23.55
+  },
+  "after_s": 6.39,
+  "arrive_resume": [
+   30000,
+   30006,
+   30012,
+   30018,
+   30024,
+   30030,
+   30036,
+   30042
+  ],
+  "arrive_ttft_ms": [
+   334,
+   142,
+   24,
+   1092,
+   993,
+   896,
+   799,
+   18
+  ],
+  "stat": "JS mode=FULL_SPEED fg=30048 pool=3:60000 jobs=0 share=0.25 chunk=2048 free=6247,6255 slices=37 adopted=0 failed=0",
+  "arm": "d",
+  "env": {
+   "WM_BG_WIN_ROWS": "0",
+   "WM_BG_CHUNK": "2048",
+   "WM_BG_CHUNK_IDLE": "4096"
+  },
+  "rep": 0
+ },
+ {
+  "alone_tps": 210.9629371752577,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 9.06,
+   "tps": 3310,
+   "jdone": "JDONE i1 0 30000 8999 length"
+  },
+  "alone_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 11.8,
+   "p99_ms": 15.2,
+   "max_ms": 35.9
+  },
+  "loaded": {
+   "tps": 158.50177364750894,
+   "same_ids": true,
+   "job_tokens_during": 3840,
+   "fg_wall_s": 17.18,
+   "job_tps_during": 224,
+   "gaps": {
+    "p50_ms": 0.0,
+    "p95_ms": 11.9,
+    "p99_ms": 162.8,
+    "max_ms": 178.9
+   },
+   "job_total_s": 25.18
+  },
+  "after_s": 8.0,
+  "arrive_resume": [
+   30000,
+   30006,
+   30012,
+   30018,
+   30024,
+   30030,
+   30036,
+   30042
+  ],
+  "arrive_ttft_ms": [
+   396,
+   212,
+   89,
+   593,
+   473,
+   352,
+   245,
+   128
+  ],
+  "stat": "JS mode=FULL_SPEED fg=30048 pool=3:60000 jobs=0 share=0.25 chunk=256 free=6247,6255 slices=80 adopted=0 failed=0",
+  "arm": "e",
+  "env": {
+   "WM_BG_WIN_ROWS": "0",
+   "WM_BG_CHUNK": "256",
+   "WM_BG_CHUNK_IDLE": "2048"
+  },
+  "rep": 0
+ },
+ {
+  "alone_tps": 210.93333442800974,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 9.07,
+   "tps": 3309,
+   "jdone": "JDONE i1 0 30000 9002 length"
+  },
+  "alone_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 11.8,
+   "p99_ms": 15.2,
+   "max_ms": 35.7
+  },
+  "loaded": {
+   "tps": 158.4938504691639,
+   "same_ids": true,
+   "job_tokens_during": 3840,
+   "fg_wall_s": 17.18,
+   "job_tps_during": 223,
+   "gaps": {
+    "p50_ms": 0.0,
+    "p95_ms": 11.9,
+    "p99_ms": 163.2,
+    "max_ms": 179.1
+   },
+   "job_total_s": 25.2
+  },
+  "after_s": 8.01,
+  "arrive_resume": [
+   30000,
+   30006,
+   30012,
+   30018,
+   30024,
+   30030,
+   30036,
+   30042
+  ],
+  "arrive_ttft_ms": [
+   393,
+   214,
+   90,
+   594,
+   471,
+   353,
+   246,
+   131
+  ],
+  "stat": "JS mode=FULL_SPEED fg=30048 pool=3:60000 jobs=0 share=0.25 chunk=256 free=6247,6255 slices=80 adopted=0 failed=0",
+  "arm": "e",
+  "env": {
+   "WM_BG_WIN_ROWS": "0",
+   "WM_BG_CHUNK": "256",
+   "WM_BG_CHUNK_IDLE": "2048"
+  },
+  "rep": 0
+ },
+ {
+  "alone_tps": 210.8771807374977,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 8.59,
+   "tps": 3491,
+   "jdone": "JDONE i1 0 30000 8525 length"
+  },
+  "alone_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 11.8,
+   "p99_ms": 15.2,
+   "max_ms": 35.7
+  },
+  "loaded": {
+   "tps": 158.6526543793513,
+   "same_ids": true,
+   "job_tokens_during": 8192,
+   "fg_wall_s": 17.18,
+   "job_tps_during": 477,
+   "gaps": {
+    "p50_ms": 0.0,
+    "p95_ms": 11.9,
+    "p99_ms": 15.3,
+    "max_ms": 624.9
+   },
+   "job_total_s": 23.56
+  },
+  "after_s": 6.38,
+  "arrive_resume": [
+   30000,
+   30006,
+   30012,
+   30018,
+   30024,
+   30030,
+   30036,
+   30042
+  ],
+  "arrive_ttft_ms": [
+   334,
+   141,
+   26,
+   1096,
+   994,
+   896,
+   798,
+   18
+  ],
+  "stat": "JS mode=FULL_SPEED fg=30048 pool=3:60000 jobs=0 share=0.25 chunk=2048 free=6247,6255 slices=37 adopted=0 failed=0",
+  "arm": "d",
+  "env": {
+   "WM_BG_WIN_ROWS": "0",
+   "WM_BG_CHUNK": "2048",
+   "WM_BG_CHUNK_IDLE": "4096"
+  },
+  "rep": 0
+ },
+ {
+  "alone_tps": 211.01236220246136,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 8.58,
+   "tps": 3495,
+   "jdone": "JDONE i1 0 30000 8515 length"
+  },
+  "alone_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 11.8,
+   "p99_ms": 15.1,
+   "max_ms": 35.5
+  },
+  "loaded": {
+   "tps": 158.1241319745224,
+   "same_ids": true,
+   "job_tokens_during": 7168,
+   "fg_wall_s": 17.21,
+   "job_tps_during": 417,
+   "gaps": {
+    "p50_ms": 0.0,
+    "p95_ms": 11.9,
+    "p99_ms": 15.4,
+    "max_ms": 367.4
+   },
+   "job_total_s": 23.86
+  },
+  "after_s": 6.65,
+  "arrive_resume": [
+   30000,
+   30006,
+   30012,
+   30018,
+   30024,
+   30030,
+   30036,
+   30042
+  ],
+  "arrive_ttft_ms": [
+   336,
+   141,
+   19,
+   1088,
+   975,
+   882,
+   777,
+   579
+  ],
+  "stat": "JS mode=FULL_SPEED fg=30048 pool=3:60000 jobs=0 share=0.25 chunk=1024 free=6247,6255 slices=41 adopted=0 failed=0",
+  "arm": "c",
+  "env": {
+   "WM_BG_WIN_ROWS": "0",
+   "WM_BG_CHUNK": "1024",
+   "WM_BG_CHUNK_IDLE": "4096"
+  },
+  "rep": 0
+ },
+ {
+  "alone_tps": 210.82845347584336,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 9.05,
+   "tps": 3315,
+   "jdone": "JDONE i1 0 30000 8985 length"
+  },
+  "alone_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 11.8,
+   "p99_ms": 15.2,
+   "max_ms": 35.9
+  },
+  "loaded": {
+   "tps": 157.29320364233365,
+   "same_ids": true,
+   "job_tokens_during": 5632,
+   "fg_wall_s": 17.25,
+   "job_tps_during": 327,
+   "gaps": {
+    "p50_ms": 0.0,
+    "p95_ms": 11.9,
+    "p99_ms": 15.5,
+    "max_ms": 243.1
+   },
+   "job_total_s": 24.7
+  },
+  "after_s": 7.45,
+  "arrive_resume": [
+   30000,
+   30006,
+   30012,
+   30018,
+   30024,
+   30030,
+   30036,
+   30042
+  ],
+  "arrive_ttft_ms": [
+   391,
+   211,
+   89,
+   596,
+   475,
+   358,
+   249,
+   134
+  ],
+  "stat": "JS mode=FULL_SPEED fg=30048 pool=3:60000 jobs=0 share=0.25 chunk=512 free=6247,6255 slices=74 adopted=0 failed=0",
+  "arm": "b",
+  "env": {
+   "WM_BG_WIN_ROWS": "0",
+   "WM_BG_CHUNK": "512",
+   "WM_BG_CHUNK_IDLE": "2048"
+  },
+  "rep": 0
+ },
+ {
+  "alone_tps": 210.91513603932813,
+  "idle_job": {
+   "tokens": 30001,
+   "wall_s": 13.55,
+   "tps": 2214,
+   "jdone": "JDONE i1 0 30000 13489 length"
+  },
+  "alone_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 11.8,
+   "p99_ms": 15.2,
+   "max_ms": 35.6
+  },
+  "loaded": {
+   "tps": 158.44946527674358,
+   "same_ids": true,
+   "job_tokens_during": 1320,
+   "fg_wall_s": 17.2,
+   "job_tps_during": 77,
+   "gaps": {
+    "p50_ms": 0.0,
+    "p95_ms": 23.7,
+    "p99_ms": 26.1,
+    "max_ms": 48.6
+   },
+   "job_total_s": 30.36
+  },
+  "after_s": 13.16,
+  "arrive_resume": [
+   30000,
+   30006,
+   30012,
+   30018,
+   30024,
+   30030,
+   30036,
+   30042
+  ],
+  "arrive_ttft_ms": [
+   87,
+   147,
+   236,
+   95,
+   230,
+   105,
+   201,
+   76
+  ],
+  "stat": "JS mode=FULL_SPEED fg=30048 pool=3:60000 jobs=0 share=0.25 chunk=128 free=6195,6203 slices=407 adopted=0 failed=0",
+  "arm": "a",
+  "env": {},
+  "rep": 0
+ }
+]

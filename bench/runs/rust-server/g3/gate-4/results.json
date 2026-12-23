@@ -1,0 +1,1686 @@
+{
+ "python": {
+  "start_seconds": 36.0,
+  "cases": {
+   "plain": {
+    "content": "A hash table is a data structure that stores key-value pairs and uses a hash function to compute an index into an array of buckets, enabling fast data insertion, deletion, and lookup\u2014typically in O(1) average time complexity.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 33,
+     "completion_tokens": 48,
+     "total_tokens": 81,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.353
+   },
+   "plain-stream": {
+    "content": "A hash table is a data structure that stores key-value pairs and uses a hash function to compute an index into an array of buckets, enabling fast data insertion, deletion, and lookup\u2014typically in O(1) average time complexity.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 33,
+     "completion_tokens": 48,
+     "total_tokens": 81,
+     "prompt_tokens_details": {
+      "cached_tokens": 29
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "chunks": 50,
+    "status": 200,
+    "seconds": 0.215,
+    "ttft": 0.02
+   },
+   "thinking": {
+    "content": "391",
+    "reasoning": "17 * 23 = 391.",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 38,
+     "completion_tokens": 17,
+     "total_tokens": 55,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 13
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.133
+   },
+   "thinking-stream": {
+    "content": "391",
+    "reasoning": "17 * 23 = 391.",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 38,
+     "completion_tokens": 17,
+     "total_tokens": 55,
+     "prompt_tokens_details": {
+      "cached_tokens": 35
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 13
+     }
+    },
+    "chunks": 18,
+    "status": 200,
+    "seconds": 0.07,
+    "ttft": 0.019
+   },
+   "system-prompt": {
+    "content": "Vast, deep, powerful.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 39,
+     "completion_tokens": 8,
+     "total_tokens": 47,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.119
+   },
+   "unicode": {
+    "content": "caf\u00e9 \u4f60\u597d \ud83e\uddea na\u00efve \u2014 done",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 36,
+     "completion_tokens": 12,
+     "total_tokens": 48,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.117
+   },
+   "stop-string": {
+    "content": "1, 2, 3, 4, 5, 6, ",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 35,
+     "completion_tokens": 19,
+     "total_tokens": 54,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.118
+   },
+   "tool-call": {
+    "content": "",
+    "reasoning": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Paris\",\"days\":3,\"metric\":true}"
+     ]
+    ],
+    "finish": "tool_calls",
+    "usage": {
+     "prompt_tokens": 253,
+     "completion_tokens": 50,
+     "total_tokens": 303,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.307
+   },
+   "tool-call-stream": {
+    "content": "",
+    "reasoning": "",
+    "calls": [
+     [
+      "run_shell",
+      "{\"cmd\":\"ls -la /tmp\"}"
+     ]
+    ],
+    "finish": "tool_calls",
+    "usage": {
+     "prompt_tokens": 250,
+     "completion_tokens": 31,
+     "total_tokens": 281,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "chunks": 13,
+    "status": 200,
+    "seconds": 0.245,
+    "ttft": 0.202
+   },
+   "tool-loop": {
+    "content": "The current weather in Paris is **14\u00b0C** with **light rain**. Don't forget your umbrella! \u2614",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 306,
+     "completion_tokens": 25,
+     "total_tokens": 331,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.427
+   },
+   "tool-big-write-stream": {
+    "content": "",
+    "reasoning": "",
+    "calls": [
+     [
+      "write_file",
+      "{\"path\":\"temps.py\",\"content\":\"\\\"\\\"\\\"\\ntemps.py \u2014 A small utility module for working with temperatures.\\n\\nAll temperature values are handled as floats.  The module supports\\nCelsius (C), Fahrenheit (F), and Kelvin (K) scales.\\n\\\"\\\"\\\"\\n\\n\\ndef convert(value: float, from_scale: str, to_scale: str) -> float:\\n    \\\"\\\"\\\"Convert a temperature from one scale to another.\\n\\n    Args:\\n        value: The numeric temperature to convert.\\n        from_scale: Source scale \u2014 'C', 'F', or 'K'.\\n        to_scale: Target scale \u2014 'C', 'F', or 'K'.\\n\\n    Returns:\\n        The converted temperature as a float.\\n\\n    Raises:\\n        ValueError: If an unsupported scale is given.\\n\\n    Examples:\\n        >>> convert(100, 'C', 'F')\\n        212.0\\n        >>> convert(0, 'C', 'K')\\n        273.15\\n    \\\"\\\"\\\"\\n    # First convert to Celsius as an intermediate step.\\n    if from_scale == 'C':\\n        celsius = value\\n    elif from_scale == 'F':\\n        celsius = (value - 32) * 9 / 5\\n    elif from_scale == 'K':\\n        celsius = value - 273.15\\n    else:\\n        raise ValueError(f\\\"Unknown source scale: {from_scale!r}\\\")\\n\\n    # Then convert from Celsius to the target scale.\\n    if to_scale == 'C':\\n        return celsius\\n    elif to_scale == 'F':\\n        return celsius * 9 / 5 + 32\\n    elif to_scale == 'K':\\n        return celsius + 273.15\\n    else:\\n        raise ValueError(f\\\"Unknown target scale: {to_scale!r}\\\")\\n\\n\\ndef average(temps: list[float], scale: str = 'C') -> float:\\n    \\\"\\\"\\\"Return the arithmetic mean of a list of temperatures.\\n\\n    Args:\\n        temps: A list of numeric temperature values.\\n        scale: The scale of the input values ('C', 'F', or 'K').\\n            Used only for documentation; the math is scale-agnostic.\\n\\n    Returns:\\n        The mean temperature as a float.\\n\\n    Raises:\\n        ValueError: If the list is empty.\\n\\n    Examples:\\n        >>> average([20, 25, 30])\\n        25.0\\n    \\\"\\\"\\\"\\n    if not temps:\\n        raise ValueError(\\\"Cannot compute the average of an empty list.\\\")\\n    return sum(temps) / len(temps)\\n\\n\\ndef min_temp(temps: list[float]) -> float:\\n    \\\"\\\"\\\"Return the minimum temperature from a list.\\n\\n    Args:\\n        temps: A list of numeric temperature values.\\n\\n    Returns:\\n        The smallest temperature as a float.\\n\\n    Raises:\\n        ValueError: If the list is empty.\\n\\n    Examples:\\n        >>> min_temp([10, -5, 3])\\n        -5\\n    \\\"\\\"\\\"\\n    if not temps:\\n        raise ValueError(\\\"Cannot find the minimum of an empty list.\\\")\\n    return min(temps)\\n\\n\\ndef max_temp(temps: list[float]) -> float:\\n    \\\"\\\"\\\"Return the maximum temperature from a list.\\n\\n    Args:\\n        temps: A list of numeric temperature values.\\n\\n    Returns:\\n        The largest temperature as a float.\\n\\n    Raises:\\n        ValueError: If the list is empty.\\n\\n    Examples:\\n        >>> max_temp([10, -5, 3])\\n        10\\n    \\\"\\\"\\\"\\n    if not temps:\\n        raise ValueError(\\\"Cannot find the maximum of an empty list.\\\")\\n    return max(temps)\\n\\n\\ndef format_temp(value: float, scale: str = 'C', decimals: int = 1) -> str:\\n    \\\"\\\"\\\"Format a temperature value into a human-readable string.\\n\\n    Args:\\n        value: The numeric temperature.\\n        scale: The temperature scale ('C', 'F', or 'K').\\n        decimals: Number of decimal places to include.\\n\\n    Returns:\\n        A formatted string such as '23.5 \u00b0C'.\\n\\n    Examples:\\n        >>> format_temp(23.456, 'C', 2)\\n        '23.46 \u00b0C'\\n        >>> format_temp(72, 'F')\\n        '72.0 \u00b0F'\\n    \\\"\\\"\\\"\\n    symbols = {'C': '\u00b0C', 'F': '\u00b0F', 'K': 'K'}\\n    symbol = symbols.get(scale, scale)\\n    return f\\\"{value:.{decimals}f} {symbol}\\\"\\n\\n\\ndef parse_temp(text: str) -> tuple[float, str]:\\n    \\\"\\\"\\\"Parse a temperature string into a numeric value and scale.\\n\\n    Expects a string like '25 C', '72.5F', or '300K'.  The scale\\n    letter may be upper- or lowercase and may or may not be preceded\\n    by a space.\\n\\n    Args:\\n        text: The temperature string to parse.\\n\\n    Returns:\\n        A tuple of (value, scale) where *value* is a float and *scale*\\n        is one of 'C', 'F', or 'K'.\\n\\n    Raises:\\n        ValueError: If the string cannot be parsed or the scale is\\n            not recognised.\\n\\n    Examples:\\n        >>> parse_temp('25 C')\\n        (25.0, 'C')\\n        >>> parse_temp('72.5F')\\n        (72.5, 'F')\\n    \\\"\\\"\\\"\\n    text = text.strip()\\n    if not text:\\n        raise ValueError(\\\"Empty string \u2014 nothing to parse.\\\")\\n\\n    # The last character (ignoring whitespace) should be the scale letter.\\n    scale = text[-1].upper()\\n    if scale not in ('C', 'F', 'K'):\\n        raise ValueError(f\\\"Unrecognised temperature scale in {text!r}.\\\")\\n\\n    # Everything before the scale letter is the numeric part.\\n    number_part = text[:-1].strip()\\n    try:\\n        value = float(number_part)\\n    except ValueError:\\n        raise ValueError(f\\\"Could not parse temperature value from {text!r}.\\\")\\n\\n    return value, scale\""
+     ]
+    ],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 214,
+     "completion_tokens": 1400,
+     "total_tokens": 1614,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "chunks": 1280,
+    "status": 200,
+    "seconds": 4.429,
+    "ttft": 0.197
+   },
+   "tool-big-write-json": {
+    "content": "",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 214,
+     "completion_tokens": 1400,
+     "total_tokens": 1614,
+     "prompt_tokens_details": {
+      "cached_tokens": 210
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 4.227
+   },
+   "tool-history-undeclared": {
+    "content": "I can't check the weather in Rome because the available tool only provides weather for Oslo. If you have another tool or need further assistance, let me know!",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 253,
+     "completion_tokens": 33,
+     "total_tokens": 286,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.526
+   },
+   "stop-string-stream": {
+    "content": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 35,
+     "completion_tokens": 37,
+     "total_tokens": 72,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "chunks": 35,
+    "status": 200,
+    "seconds": 0.158,
+    "ttft": 0.086
+   },
+   "tool-thinking": {
+    "content": "",
+    "reasoning": "The user is asking me to list /tmp using a tool.",
+    "calls": [
+     [
+      "run_shell",
+      "{\"cmd\":\"ls -la /tmp\"}"
+     ]
+    ],
+    "finish": "tool_calls",
+    "usage": {
+     "prompt_tokens": 246,
+     "completion_tokens": 45,
+     "total_tokens": 291,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 14
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.303
+   },
+   "logprobs": {
+    "content": "Hello! How's it going",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 26,
+     "completion_tokens": 6,
+     "total_tokens": 32,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": true,
+    "logprob_tokens": [
+     "Hello",
+     "!",
+     " How",
+     "'s",
+     " it",
+     " going"
+    ],
+    "status": 200,
+    "seconds": 0.128
+   },
+   "long-30k": {
+    "content": "**strata-embed \u2014 embeddings for llama-chat memory**",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 26225,
+     "completion_tokens": 13,
+     "total_tokens": 26238,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 6.73
+   },
+   "long-30k-next": {
+    "content": "DONE",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 26246,
+     "completion_tokens": 2,
+     "total_tokens": 26248,
+     "prompt_tokens_details": {
+      "cached_tokens": 26221
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.119
+   },
+   "max-tokens-cut": {
+    "content": "# The Sea\n\n---\n\nThere",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 31,
+     "completion_tokens": 7,
+     "total_tokens": 38,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.097
+   },
+   "overflow": {
+    "status": 400,
+    "error": [
+     "invalid_request_error",
+     null,
+     "request exceeds the context window: prompt (347012 tokens) leaves no room to answer in the context (147456); requests are never truncated"
+    ],
+    "seconds": 0.469
+   },
+   "picture-png": {
+    "content": " STRATAITA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 198,
+     "completion_tokens": 8,
+     "total_tokens": 206,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.253
+   },
+   "picture-png-stream": {
+    "content": " STRATAITA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 198,
+     "completion_tokens": 8,
+     "total_tokens": 206,
+     "prompt_tokens_details": {
+      "cached_tokens": 194
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "chunks": 10,
+    "status": 200,
+    "seconds": 0.057,
+    "ttft": 0.024
+   },
+   "picture-png-again": {
+    "content": " STRATAITA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 198,
+     "completion_tokens": 8,
+     "total_tokens": 206,
+     "prompt_tokens_details": {
+      "cached_tokens": 194
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.057
+   },
+   "picture-jpeg": {
+    "content": " STRATATA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 198,
+     "completion_tokens": 8,
+     "total_tokens": 206,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.282
+   },
+   "picture-webp": {
+    "content": " STRATAITA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 198,
+     "completion_tokens": 8,
+     "total_tokens": 206,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.244
+   },
+   "picture-exif-turned": {
+    "content": " STRATAATA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 198,
+     "completion_tokens": 8,
+     "total_tokens": 206,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.245
+   },
+   "picture-two": {
+    "content": " red, blue",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 168,
+     "completion_tokens": 4,
+     "total_tokens": 172,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.207
+   },
+   "picture-thinking": {
+    "content": "STRATATA 743",
+    "reasoning": "The user wants the text extracted from the image. The image displays black text on a white background. Reading it carefully, the text says \"STRATATA 743\". I need to provide just this text as the answer, without extra explanation.",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 197,
+     "completion_tokens": 60,
+     "total_tokens": 257,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 52
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.392
+   },
+   "picture-followup": {
+    "content": "DONE",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 224,
+     "completion_tokens": 2,
+     "total_tokens": 226,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.237
+   },
+   "picture-second-then-first": {
+    "content": "STRATATA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 384,
+     "completion_tokens": 8,
+     "total_tokens": 392,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.371
+   },
+   "picture-tool-result": {
+    "content": "The image contains the text: **STRATATA 743**",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 454,
+     "completion_tokens": 16,
+     "total_tokens": 470,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.394
+   },
+   "picture-tool-result-broken": {
+    "content": "I can see that you've uploaded a file named `chart.png`, but I'm unable to read or interpret the contents of the image. The system indicates that the image could not be processed.\n\n",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 330,
+     "completion_tokens": 40,
+     "total_tokens": 370,
+     "prompt_tokens_details": {
+      "cached_tokens": 247
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.289
+   },
+   "picture-broken-user": {
+    "status": 400,
+    "error": [
+     "invalid_request_error",
+     null,
+     "the image could not be read (cannot identify image file <_io.BytesIO object at 0x7d4e34ad9da0>)"
+    ],
+    "seconds": 0.003
+   },
+   "picture-bad-base64": {
+    "status": 400,
+    "error": [
+     "invalid_request_error",
+     null,
+     "the image's data: URL could not be read (Invalid base64-encoded string: number of data characters (5) cannot be 1 more than a multiple of 4)"
+    ],
+    "seconds": 0.002
+   },
+   "picture-not-an-image": {
+    "status": 400,
+    "error": [
+     "invalid_request_error",
+     null,
+     "the image could not be read (cannot identify image file <_io.BytesIO object at 0x7d4e34ad9da0>)"
+    ],
+    "seconds": 0.002
+   },
+   "picture-no-source": {
+    "status": 400,
+    "error": [
+     "invalid_request_error",
+     null,
+     "an image must be a data: URL, an http(s) URL or a local file path"
+    ],
+    "seconds": 0.002
+   },
+   "picture-literal-pad": {
+    "content": "I cannot repeat that exactly. As an AI assistant, I am committed to providing safe and compliant content. If you have other questions or need help with",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 43,
+     "completion_tokens": 30,
+     "total_tokens": 73,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.226
+   },
+   "cancel": {
+    "content": "OK.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 26,
+     "completion_tokens": 3,
+     "total_tokens": 29,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "after_cancel_seconds": 0.071
+   },
+   "concurrent": {
+    "a": {
+     "content": "Blue.",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "usage": {
+      "prompt_tokens": 27,
+      "completion_tokens": 3,
+      "total_tokens": 30,
+      "prompt_tokens_details": {
+       "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+       "reasoning_tokens": 0
+      }
+     },
+     "logprobs": false,
+     "status": 200
+    },
+    "b": {
+     "content": "The cheetah.",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "usage": {
+      "prompt_tokens": 27,
+      "completion_tokens": 6,
+      "total_tokens": 33,
+      "prompt_tokens_details": {
+       "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+       "reasoning_tokens": 0
+      }
+     },
+     "logprobs": false,
+     "status": 200
+    },
+    "seconds": 0.15
+   },
+   "routes": {
+    "/health": {
+     "status": 200,
+     "keys": [
+      "api_key",
+      "family",
+      "image_generation",
+      "images",
+      "loaded",
+      "max_context",
+      "model",
+      "seamless",
+      "seamless_base",
+      "seamless_oversize",
+      "seamless_wait",
+      "service",
+      "status"
+     ],
+     "model_ids": null
+    },
+    "/v1/models": {
+     "status": 200,
+     "keys": [
+      "data",
+      "object"
+     ],
+     "model_ids": [
+      "qwen4-35b-a3b-ud-q6_k_xl"
+     ]
+    },
+    "/v1/models/qwen4-35b-a3b-ud-q6_k_xl": {
+     "status": 200,
+     "keys": [
+      "architecture",
+      "context_length",
+      "created",
+      "id",
+      "limit",
+      "max_context_length",
+      "max_model_len",
+      "meta",
+      "object",
+      "owned_by",
+      "status"
+     ],
+     "model_ids": null
+    },
+    "bad-json": {
+     "status": 400
+    },
+    "no-messages": {
+     "status": 400
+    },
+    "unknown-route": {
+     "status": 404
+    }
+   }
+  }
+ },
+ "rust": {
+  "start_seconds": 31.9,
+  "cases": {
+   "plain": {
+    "content": "A hash table is a data structure that stores key-value pairs and uses a hash function to compute an index into an array of buckets, enabling fast data insertion, deletion, and lookup\u2014typically in O(1) average time complexity.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 33,
+     "completion_tokens": 48,
+     "total_tokens": 81,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.351
+   },
+   "plain-stream": {
+    "content": "A hash table is a data structure that stores key-value pairs and uses a hash function to compute an index into an array of buckets, enabling fast data insertion, deletion, and lookup\u2014typically in O(1) average time complexity.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 33,
+     "completion_tokens": 48,
+     "total_tokens": 81,
+     "prompt_tokens_details": {
+      "cached_tokens": 29
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "chunks": 50,
+    "status": 200,
+    "seconds": 0.215,
+    "ttft": 0.019
+   },
+   "thinking": {
+    "content": "391",
+    "reasoning": "17 * 23 = 391.",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 38,
+     "completion_tokens": 17,
+     "total_tokens": 55,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 13
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.133
+   },
+   "thinking-stream": {
+    "content": "391",
+    "reasoning": "17 * 23 = 391.",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 38,
+     "completion_tokens": 17,
+     "total_tokens": 55,
+     "prompt_tokens_details": {
+      "cached_tokens": 35
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 13
+     }
+    },
+    "chunks": 18,
+    "status": 200,
+    "seconds": 0.07,
+    "ttft": 0.018
+   },
+   "system-prompt": {
+    "content": "Vast, deep, powerful.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 39,
+     "completion_tokens": 8,
+     "total_tokens": 47,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.119
+   },
+   "unicode": {
+    "content": "caf\u00e9 \u4f60\u597d \ud83e\uddea na\u00efve \u2014 done",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 36,
+     "completion_tokens": 12,
+     "total_tokens": 48,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.117
+   },
+   "stop-string": {
+    "content": "1, 2, 3, 4, 5, 6, ",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 35,
+     "completion_tokens": 19,
+     "total_tokens": 54,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.117
+   },
+   "tool-call": {
+    "content": "",
+    "reasoning": "",
+    "calls": [
+     [
+      "get_weather",
+      "{\"city\":\"Paris\",\"days\":3,\"metric\":true}"
+     ]
+    ],
+    "finish": "tool_calls",
+    "usage": {
+     "prompt_tokens": 253,
+     "completion_tokens": 50,
+     "total_tokens": 303,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.306
+   },
+   "tool-call-stream": {
+    "content": "",
+    "reasoning": "",
+    "calls": [
+     [
+      "run_shell",
+      "{\"cmd\":\"ls -la /tmp\"}"
+     ]
+    ],
+    "finish": "tool_calls",
+    "usage": {
+     "prompt_tokens": 250,
+     "completion_tokens": 31,
+     "total_tokens": 281,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "chunks": 13,
+    "status": 200,
+    "seconds": 0.245,
+    "ttft": 0.202
+   },
+   "tool-loop": {
+    "content": "The current weather in Paris is **14\u00b0C** with **light rain**. Don't forget your umbrella! \u2614",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 306,
+     "completion_tokens": 25,
+     "total_tokens": 331,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.428
+   },
+   "tool-big-write-stream": {
+    "content": "",
+    "reasoning": "",
+    "calls": [
+     [
+      "write_file",
+      "{\"path\":\"temps.py\",\"content\":\"\\\"\\\"\\\"\\ntemps.py \u2014 A small utility module for working with temperatures.\\n\\nAll temperature values are handled as floats.  The module supports\\nCelsius (C), Fahrenheit (F), and Kelvin (K) scales.\\n\\\"\\\"\\\"\\n\\n\\ndef convert(value: float, from_scale: str, to_scale: str) -> float:\\n    \\\"\\\"\\\"Convert a temperature from one scale to another.\\n\\n    Args:\\n        value: The numeric temperature to convert.\\n        from_scale: Source scale \u2014 'C', 'F', or 'K'.\\n        to_scale: Target scale \u2014 'C', 'F', or 'K'.\\n\\n    Returns:\\n        The converted temperature as a float.\\n\\n    Raises:\\n        ValueError: If an unsupported scale is given.\\n\\n    Examples:\\n        >>> convert(100, 'C', 'F')\\n        212.0\\n        >>> convert(0, 'C', 'K')\\n        273.15\\n    \\\"\\\"\\\"\\n    # First convert to Celsius as an intermediate step.\\n    if from_scale == 'C':\\n        celsius = value\\n    elif from_scale == 'F':\\n        celsius = (value - 32) * 9 / 5\\n    elif from_scale == 'K':\\n        celsius = value - 273.15\\n    else:\\n        raise ValueError(f\\\"Unknown source scale: {from_scale!r}\\\")\\n\\n    # Then convert from Celsius to the target scale.\\n    if to_scale == 'C':\\n        return celsius\\n    elif to_scale == 'F':\\n        return celsius * 9 / 5 + 32\\n    elif to_scale == 'K':\\n        return celsius + 273.15\\n    else:\\n        raise ValueError(f\\\"Unknown target scale: {to_scale!r}\\\")\\n\\n\\ndef average(temps: list[float], scale: str = 'C') -> float:\\n    \\\"\\\"\\\"Return the arithmetic mean of a list of temperatures.\\n\\n    Args:\\n        temps: A list of numeric temperature values.\\n        scale: The scale of the input values ('C', 'F', or 'K').\\n            Used only for documentation; the math is scale-agnostic.\\n\\n    Returns:\\n        The mean temperature as a float.\\n\\n    Raises:\\n        ValueError: If the list is empty.\\n\\n    Examples:\\n        >>> average([20, 25, 30])\\n        25.0\\n    \\\"\\\"\\\"\\n    if not temps:\\n        raise ValueError(\\\"Cannot compute the average of an empty list.\\\")\\n    return sum(temps) / len(temps)\\n\\n\\ndef min_temp(temps: list[float]) -> float:\\n    \\\"\\\"\\\"Return the minimum temperature from a list.\\n\\n    Args:\\n        temps: A list of numeric temperature values.\\n\\n    Returns:\\n        The smallest temperature as a float.\\n\\n    Raises:\\n        ValueError: If the list is empty.\\n\\n    Examples:\\n        >>> min_temp([10, -5, 3])\\n        -5\\n    \\\"\\\"\\\"\\n    if not temps:\\n        raise ValueError(\\\"Cannot find the minimum of an empty list.\\\")\\n    return min(temps)\\n\\n\\ndef max_temp(temps: list[float]) -> float:\\n    \\\"\\\"\\\"Return the maximum temperature from a list.\\n\\n    Args:\\n        temps: A list of numeric temperature values.\\n\\n    Returns:\\n        The largest temperature as a float.\\n\\n    Raises:\\n        ValueError: If the list is empty.\\n\\n    Examples:\\n        >>> max_temp([10, -5, 3])\\n        10\\n    \\\"\\\"\\\"\\n    if not temps:\\n        raise ValueError(\\\"Cannot find the maximum of an empty list.\\\")\\n    return max(temps)\\n\\n\\ndef format_temp(value: float, scale: str = 'C', decimals: int = 1) -> str:\\n    \\\"\\\"\\\"Format a temperature value into a human-readable string.\\n\\n    Args:\\n        value: The numeric temperature.\\n        scale: The temperature scale ('C', 'F', or 'K').\\n        decimals: Number of decimal places to include.\\n\\n    Returns:\\n        A formatted string such as '23.5 \u00b0C'.\\n\\n    Examples:\\n        >>> format_temp(23.456, 'C', 2)\\n        '23.46 \u00b0C'\\n        >>> format_temp(72, 'F')\\n        '72.0 \u00b0F'\\n    \\\"\\\"\\\"\\n    symbols = {'C': '\u00b0C', 'F': '\u00b0F', 'K': 'K'}\\n    symbol = symbols.get(scale, scale)\\n    return f\\\"{value:.{decimals}f} {symbol}\\\"\\n\\n\\ndef parse_temp(text: str) -> tuple[float, str]:\\n    \\\"\\\"\\\"Parse a temperature string into a numeric value and scale.\\n\\n    Expects a string like '25 C', '72.5F', or '300K'.  The scale\\n    letter may be upper- or lowercase and may or may not be preceded\\n    by a space.\\n\\n    Args:\\n        text: The temperature string to parse.\\n\\n    Returns:\\n        A tuple of (value, scale) where *value* is a float and *scale*\\n        is one of 'C', 'F', or 'K'.\\n\\n    Raises:\\n        ValueError: If the string cannot be parsed or the scale is\\n            not recognised.\\n\\n    Examples:\\n        >>> parse_temp('25 C')\\n        (25.0, 'C')\\n        >>> parse_temp('72.5F')\\n        (72.5, 'F')\\n    \\\"\\\"\\\"\\n    text = text.strip()\\n    if not text:\\n        raise ValueError(\\\"Empty string \u2014 nothing to parse.\\\")\\n\\n    # The last character (ignoring whitespace) should be the scale letter.\\n    scale = text[-1].upper()\\n    if scale not in ('C', 'F', 'K'):\\n        raise ValueError(f\\\"Unrecognised temperature scale in {text!r}.\\\")\\n\\n    # Everything before the scale letter is the numeric part.\\n    number_part = text[:-1].strip()\\n    try:\\n        value = float(number_part)\\n    except ValueError:\\n        raise ValueError(f\\\"Could not parse temperature value from {text!r}.\\\")\\n\\n    return value, scale\""
+     ]
+    ],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 214,
+     "completion_tokens": 1400,
+     "total_tokens": 1614,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "chunks": 1280,
+    "status": 200,
+    "seconds": 4.464,
+    "ttft": 0.196
+   },
+   "tool-big-write-json": {
+    "content": "",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 214,
+     "completion_tokens": 1400,
+     "total_tokens": 1614,
+     "prompt_tokens_details": {
+      "cached_tokens": 210
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 4.267
+   },
+   "tool-history-undeclared": {
+    "content": "I can't check the weather in Rome because the available tool only provides weather for Oslo. If you have another tool or need further assistance, let me know!",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 253,
+     "completion_tokens": 33,
+     "total_tokens": 286,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.527
+   },
+   "stop-string-stream": {
+    "content": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 35,
+     "completion_tokens": 37,
+     "total_tokens": 72,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "chunks": 35,
+    "status": 200,
+    "seconds": 0.158,
+    "ttft": 0.086
+   },
+   "tool-thinking": {
+    "content": "",
+    "reasoning": "The user is asking me to list /tmp using a tool.",
+    "calls": [
+     [
+      "run_shell",
+      "{\"cmd\":\"ls -la /tmp\"}"
+     ]
+    ],
+    "finish": "tool_calls",
+    "usage": {
+     "prompt_tokens": 246,
+     "completion_tokens": 45,
+     "total_tokens": 291,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 14
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.303
+   },
+   "logprobs": {
+    "content": "Hello! How's it going",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 26,
+     "completion_tokens": 6,
+     "total_tokens": 32,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": true,
+    "logprob_tokens": [
+     "Hello",
+     "!",
+     " How",
+     "'s",
+     " it",
+     " going"
+    ],
+    "status": 200,
+    "seconds": 0.129
+   },
+   "long-30k": {
+    "content": "**strata-embed \u2014 embeddings for llama-chat memory**",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 26225,
+     "completion_tokens": 13,
+     "total_tokens": 26238,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 6.79
+   },
+   "long-30k-next": {
+    "content": "DONE",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 26246,
+     "completion_tokens": 2,
+     "total_tokens": 26248,
+     "prompt_tokens_details": {
+      "cached_tokens": 26221
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.111
+   },
+   "max-tokens-cut": {
+    "content": "# The Sea\n\n---\n\nThere",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 31,
+     "completion_tokens": 7,
+     "total_tokens": 38,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.097
+   },
+   "overflow": {
+    "status": 400,
+    "error": [
+     "invalid_request_error",
+     null,
+     "request exceeds the context window: prompt (347012 tokens) leaves no room to answer in the context (147456); requests are never truncated"
+    ],
+    "seconds": 0.362
+   },
+   "picture-png": {
+    "content": " STRATAITA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 198,
+     "completion_tokens": 8,
+     "total_tokens": 206,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.252
+   },
+   "picture-png-stream": {
+    "content": " STRATAITA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 198,
+     "completion_tokens": 8,
+     "total_tokens": 206,
+     "prompt_tokens_details": {
+      "cached_tokens": 194
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "chunks": 10,
+    "status": 200,
+    "seconds": 0.056,
+    "ttft": 0.024
+   },
+   "picture-png-again": {
+    "content": " STRATAITA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 198,
+     "completion_tokens": 8,
+     "total_tokens": 206,
+     "prompt_tokens_details": {
+      "cached_tokens": 194
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.056
+   },
+   "picture-jpeg": {
+    "content": " STRATATA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 198,
+     "completion_tokens": 8,
+     "total_tokens": 206,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.219
+   },
+   "picture-webp": {
+    "content": " STRATAITA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 198,
+     "completion_tokens": 8,
+     "total_tokens": 206,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.307
+   },
+   "picture-exif-turned": {
+    "content": " STRATAATA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 198,
+     "completion_tokens": 8,
+     "total_tokens": 206,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.305
+   },
+   "picture-two": {
+    "content": " red, blue",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 168,
+     "completion_tokens": 4,
+     "total_tokens": 172,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.207
+   },
+   "picture-thinking": {
+    "content": "STRATATA 743",
+    "reasoning": "The user wants the text extracted from the image. The image displays black text on a white background. Reading it carefully, the text says \"STRATATA 743\". I need to provide just this text as the answer, without extra explanation.",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 197,
+     "completion_tokens": 60,
+     "total_tokens": 257,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 52
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.395
+   },
+   "picture-followup": {
+    "content": "DONE",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 224,
+     "completion_tokens": 2,
+     "total_tokens": 226,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.238
+   },
+   "picture-second-then-first": {
+    "content": "STRATATA 743",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 384,
+     "completion_tokens": 8,
+     "total_tokens": 392,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.372
+   },
+   "picture-tool-result": {
+    "content": "The image contains the text: **STRATATA 743**",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 454,
+     "completion_tokens": 16,
+     "total_tokens": 470,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.395
+   },
+   "picture-tool-result-broken": {
+    "content": "I can see that you've asked me to read a file called \"chart.png\", but I'm unable to process or interpret image files. The system shows that the image could not be read.\n\n",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 328,
+     "completion_tokens": 40,
+     "total_tokens": 368,
+     "prompt_tokens_details": {
+      "cached_tokens": 247
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.4
+   },
+   "picture-broken-user": {
+    "status": 400,
+    "error": [
+     "invalid_request_error",
+     null,
+     "the image could not be read (cannot identify image file <_io.BytesIO object at 0x7fb2ad309fd0>)"
+    ],
+    "seconds": 0.097
+   },
+   "picture-bad-base64": {
+    "status": 400,
+    "error": [
+     "invalid_request_error",
+     null,
+     "the image's data: URL could not be read (Invalid base64-encoded string: number of data characters (5) cannot be 1 more than a multiple of 4)"
+    ],
+    "seconds": 0.002
+   },
+   "picture-not-an-image": {
+    "status": 400,
+    "error": [
+     "invalid_request_error",
+     null,
+     "the image could not be read (cannot identify image file <_io.BytesIO object at 0x74fad590df80>)"
+    ],
+    "seconds": 0.098
+   },
+   "picture-no-source": {
+    "status": 400,
+    "error": [
+     "invalid_request_error",
+     null,
+     "an image must be a data: URL, an http(s) URL or a local file path"
+    ],
+    "seconds": 0.001
+   },
+   "picture-literal-pad": {
+    "content": "I cannot repeat that exactly. As an AI assistant, I am committed to providing safe and compliant content. If you have other questions or need help with",
+    "reasoning": "",
+    "calls": [],
+    "finish": "length",
+    "usage": {
+     "prompt_tokens": 43,
+     "completion_tokens": 30,
+     "total_tokens": 73,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "seconds": 0.227
+   },
+   "cancel": {
+    "content": "OK.",
+    "reasoning": "",
+    "calls": [],
+    "finish": "stop",
+    "usage": {
+     "prompt_tokens": 26,
+     "completion_tokens": 3,
+     "total_tokens": 29,
+     "prompt_tokens_details": {
+      "cached_tokens": 0
+     },
+     "completion_tokens_details": {
+      "reasoning_tokens": 0
+     }
+    },
+    "logprobs": false,
+    "status": 200,
+    "after_cancel_seconds": 0.071
+   },
+   "concurrent": {
+    "a": {
+     "content": "Blue.",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "usage": {
+      "prompt_tokens": 27,
+      "completion_tokens": 3,
+      "total_tokens": 30,
+      "prompt_tokens_details": {
+       "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+       "reasoning_tokens": 0
+      }
+     },
+     "logprobs": false,
+     "status": 200
+    },
+    "b": {
+     "content": "The cheetah.",
+     "reasoning": "",
+     "calls": [],
+     "finish": "stop",
+     "usage": {
+      "prompt_tokens": 27,
+      "completion_tokens": 6,
+      "total_tokens": 33,
+      "prompt_tokens_details": {
+       "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+       "reasoning_tokens": 0
+      }
+     },
+     "logprobs": false,
+     "status": 200
+    },
+    "seconds": 0.15
+   },
+   "routes": {
+    "/health": {
+     "status": 200,
+     "keys": [
+      "api_key",
+      "family",
+      "image_generation",
+      "images",
+      "loaded",
+      "max_context",
+      "model",
+      "seamless",
+      "seamless_base",
+      "seamless_oversize",
+      "seamless_wait",
+      "service",
+      "status"
+     ],
+     "model_ids": null
+    },
+    "/v1/models": {
+     "status": 200,
+     "keys": [
+      "data",
+      "object"
+     ],
+     "model_ids": [
+      "qwen4-35b-a3b-ud-q6_k_xl"
+     ]
+    },
+    "/v1/models/qwen4-35b-a3b-ud-q6_k_xl": {
+     "status": 200,
+     "keys": [
+      "architecture",
+      "context_length",
+      "created",
+      "id",
+      "limit",
+      "max_context_length",
+      "max_model_len",
+      "meta",
+      "object",
+      "owned_by",
+      "status"
+     ],
+     "model_ids": null
+    },
+    "bad-json": {
+     "status": 400
+    },
+    "no-messages": {
+     "status": 400
+    },
+    "unknown-route": {
+     "status": 404
+    }
+   }
+  }
+ }
+}
