@@ -685,14 +685,16 @@ impl Server<'_> {
         let st = &mut sess.st;
         let fast = q.fast();
         let dev_top = !fast && q.logprobs < 0 && std::env::var("WM_GPU_TOPK").as_deref() != Ok("0");
-        let depth = if bg.cfg.spec && self.mtp && en.state_has_mtp(st) { q.mtp_depth.unwrap_or(self.depth) } else { 0 };
         let dq = (!q.greedy() && q.spec.unwrap_or_else(|| spec_sample(q.temperature))).then(|| Req { temperature: q.temperature * q.draft_t.unwrap_or(1.0), ..q.clone() });
-        let chain_min = q.mtp_min.unwrap_or(if dq.is_some() { 0.9 } else { self.chain_min });
+        let mut lim = Limits::of(q, dq.is_some(), self.depth, self.chain_min);
+        if !(bg.cfg.spec && self.mtp && en.state_has_mtp(st)) {
+            lim.depth = 0;
+        }
         // tokens this step may still emit: the request's, and the context's
         let room = (q.max_new - *made).min(self.max_ctx.saturating_sub(sess.held.len() + 2)).max(1);
         let feed = cur.unwrap_or(job.ids[n - 1]);
         let mut drafts: Vec<u32> = std::mem::take(&mut nd.toks).into_iter().map(|x| x.0).collect();
-        drafts.truncate((room - 1).min(depth));
+        drafts.truncate((room - 1).min(lim.depth));
         let mut win = vec![feed];
         win.extend_from_slice(&drafts);
         let toks = if drafts.is_empty() {
@@ -724,9 +726,9 @@ impl Server<'_> {
         } else {
             None
         };
-        if end.is_none() && depth > 0 {
+        if end.is_none() && lim.depth > 0 {
             let w: &[u32] = if drafts.is_empty() { &[] } else { &win };
-            nd.next(en, st, w, if drafts.is_empty() { 0 } else { keep }, tok, depth, chain_min, dq.as_ref(), rng)?;
+            nd.next(en, st, w, if drafts.is_empty() { 0 } else { keep }, tok, lim, dq.as_ref(), rng)?;
         }
         en.sync()?;
         let lines: Vec<String> = toks.iter().map(|t| format!("JT {} {t}", job.id)).collect();

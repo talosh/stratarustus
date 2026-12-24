@@ -1,0 +1,10 @@
+two RTX 6000, NVLink, 80 exchanges as one captured graph (GatedResidual, output projection, exchange), us per exchange, median of 40; 120 comparisons, 0 values differ
+before: events, inject. merged: the injection as the first step of the next GatedResidual (T114), with and without events. inject waits: T115. producer injects: T118.
+T 1: before 33.24 us per exchange | merged 28.07 | merged, waits 26.26 | inject waits 26.67 | producer injects 25.14 | before 29.43
+T 2: before 32.87 us per exchange | merged 30.87 | merged, waits 29.75 | inject waits 29.59 | producer injects 28.11 | before 32.82
+T 3: before 37.40 us per exchange | merged 36.84 | merged, waits 35.56 | inject waits 35.18 | producer injects 33.55 | before 37.47
+T 4: before 40.18 us per exchange | merged 40.57 | merged, waits 39.07 | inject waits 37.94 | producer injects 36.53 | before 40.21
+T 5: before 48.58 us per exchange | inject waits 46.63 | producer injects 44.54 | before 48.55
+T 6: before 52.89 us per exchange | inject waits 50.57 | producer injects 48.43 | before 52.91
+T 7: before 57.36 us per exchange | inject waits 54.33 | producer injects 52.40 | before 57.24
+T 8: before 64.54 us per exchange | inject waits 60.16 | producer injects 58.65 | before 64.44

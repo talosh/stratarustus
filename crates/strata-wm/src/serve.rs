@@ -744,7 +744,8 @@ impl Spec<'_> {
             let th = Instant::now();
             prof[0] += (th - tf).as_secs_f64() * 1e3;
             prof[3] += win.len() as f64;
-            let mut s2 = seq.to_vec();
+            // T117: only penalties read the sequence; a copy per window is 0.4 MB at 100K tokens
+            let mut s2 = if q.has_penalty() { seq.to_vec() } else { vec![] };
             // T102: every row's distribution with the drafts' own (one JSON line per window), for offline policy studies
             if let (Some(f), true) = (spec_dump(), !qd_all.is_empty()) {
                 let mut s3 = seq.to_vec();
@@ -785,7 +786,9 @@ impl Spec<'_> {
                     }
                     if ok {
                         toks.push(drafts[i]);
-                        s2.push(drafts[i]);
+                        if q.has_penalty() {
+                            s2.push(drafts[i]);
+                        }
                         continue;
                     }
                     toks.push(match qd {
@@ -814,6 +817,71 @@ fn spec_dump() -> Option<&'static std::sync::Mutex<std::fs::File>> {
     static F: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
     F.get_or_init(|| std::env::var("WM_SPEC_DUMP").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(std::sync::Mutex::new)).as_ref()
 }
+/// How far a request's drafts go: at most `depth` per window; the chain ends once the product of the drafter's top probabilities falls
+/// below `min_p` or, with `rule`, where `StopRule` ends it.
+#[derive(Clone, Copy)]
+struct Limits {
+    depth: usize,
+    min_p: f32,
+    rule: bool,
+}
+impl Limits {
+    /// `drawn`: the request's drafts are drawn (T035); `depth`, `min_p`: the engine's settings. What a request names itself always counts.
+    fn of(q: &Req, drawn: bool, depth: usize, min_p: f32) -> Self {
+        static MS: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        static RULE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static DEPTH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ms = *MS.get_or_init(|| std::env::var("WM_MTP_MIN_S").ok().and_then(|v| v.parse().ok()));
+        // T110: from sm_70 on (its thresholds follow the cost of a window row there); `WM_MTP_RULE=0` or a cut set by hand: the plain cut
+        let rule = drawn && q.mtp_min.is_none() && *RULE.get_or_init(|| std::env::var("WM_MTP_RULE").map_or_else(|_| ms.is_none() && wm_engine::after_pascal(), |v| v != "0"));
+        let own = *DEPTH.get_or_init(|| std::env::var_os("WM_MTP_DEPTH").is_some());
+        Limits {
+            depth: q.mtp_depth.unwrap_or(if rule && !own { 7 } else { depth }),
+            min_p: q.mtp_min.unwrap_or(if rule { 0.0 } else if drawn { ms.unwrap_or(0.9) } else { min_p }),
+            rule,
+        }
+    }
+}
+/// T110: when to stop drafting for a sampled request. A draft joins the window only if the predicted chance that it is reached and kept is at
+/// least `KEEP` (the first always does); another drafter pass runs only if the chance to reach its draft is at least `MORE`. Fitted offline on
+/// 8,057 recorded windows of 72 replies (T 1, top-k 20, top-p 0.95): bench/dflash/rule.py with FEATS=logp.
+struct StopRule {
+    /// drafts so far, and the predicted chance that all of them are kept
+    n: usize,
+    reach: f64,
+    f: [f64; 4],
+}
+impl Default for StopRule {
+    fn default() -> Self {
+        StopRule { n: 0, reach: 1.0, f: [0.0; 4] }
+    }
+}
+impl StopRule {
+    const KEEP: f64 = 0.25;
+    const MORE: f64 = 0.55;
+    /// Chance that a draft is kept, before its token is drawn: 1, logit of the drafter's top probability, first draft, draft / 6.
+    const F: [f64; 4] = [-0.5065, 0.4315, 0.4373, -0.6819];
+    /// And after: the same, then the log of the token's share of the distribution it was drawn from and whether it is the most likely one.
+    const G: [f64; 6] = [0.0137, 0.3843, 0.4415, -0.6669, 0.3477, -0.2684];
+    fn chance(w: &[f64], f: &[f64]) -> f64 {
+        1.0 / (1.0 + (-w.iter().zip(f).map(|(a, b)| a * b).sum::<f64>()).exp())
+    }
+    /// `c`: the drafter's top probability over its whole vocabulary.
+    fn keep(&mut self, c: f32) -> bool {
+        let c = (c as f64).min(0.9999);
+        self.f = [1.0, (c.max(1e-4) / (1.0 - c)).ln(), (self.n == 0) as u8 as f64, self.n as f64 / 6.0];
+        self.n == 0 || self.reach * Self::chance(&Self::F, &self.f) >= Self::KEEP
+    }
+    /// The draft `keep` let in is token `t` of `d`: whether another pass pays.
+    fn more(&mut self, d: &[(u32, f64)], t: u32) -> bool {
+        let top = d.iter().fold(0.0f64, |m, x| m.max(x.1));
+        let qt = d.iter().find(|x| x.0 == t).map_or(1e-9, |x| x.1).max(1e-9);
+        let [a, b, c, e] = self.f;
+        self.n += 1;
+        self.reach *= Self::chance(&Self::G, &[a, b, c, e, qt.ln(), (qt >= top - 1e-9) as u8 as f64]);
+        self.reach >= Self::MORE
+    }
+}
 /// The next window's drafts; for a sampled request also the distribution each was drawn from.
 #[derive(Default)]
 struct Drafts {
@@ -823,19 +891,25 @@ struct Drafts {
 impl Drafts {
     /// `by`: the request when its drafts are drawn (T035), else the most likely tokens.
     #[allow(clippy::too_many_arguments)]
-    fn next(&mut self, en: &AnyEngine, st: &mut AnyState, win: &[u32], keep: usize, cur: u32, depth: usize, min_p: f32, by: Option<&Req>, rng: &mut Rng) -> Result<(), String> {
+    fn next(&mut self, en: &AnyEngine, st: &mut AnyState, win: &[u32], keep: usize, cur: u32, lim: Limits, by: Option<&Req>, rng: &mut Rng) -> Result<(), String> {
         self.qd.clear();
         self.toks = match by {
-            None => en.mtp_drafts(st, win, keep, cur, depth, min_p)?,
+            None => en.mtp_drafts(st, win, keep, cur, lim.depth, lim.min_p)?,
             Some(q) => {
                 let qd = &mut self.qd;
-                let mut f = |top: &[(f32, u32)]| {
+                let mut rule = StopRule::default();
+                let mut f = |top: &[(f32, u32)], c: f32| {
                     let d = dist_top(top, q);
+                    // T110: whether the draft stays is decided before its token is drawn
+                    if lim.rule && !rule.keep(c) {
+                        return (None, false);
+                    }
                     let t = draw(&d, rng, None);
+                    let more = !lim.rule || rule.more(&d, t);
                     qd.push(d);
-                    t
+                    (Some(t), more)
                 };
-                en.mtp_drafts_by(st, win, keep, cur, depth, min_p, Some((q.top_k.clamp(1, 64), &mut f)))?
+                en.mtp_drafts_by(st, win, keep, cur, lim.depth, lim.min_p, Some((q.top_k.clamp(1, 64), &mut f)))?
             }
         };
         if spec_dump().is_some() {
@@ -1210,20 +1284,21 @@ impl Server<'_> {
         let mut nd = Drafts::default();
         // T035: the request the drafts are drawn for: its temperature and cuts, the temperature scaled by WM_DRAFT_T
         static DT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        static MS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
         let dq = (!q.greedy() && q.spec.unwrap_or_else(|| spec_sample(q.temperature))).then(|| Req { temperature: q.temperature * q.draft_t.unwrap_or_else(|| envf_once(&DT, "WM_DRAFT_T", 1.0)), ..q.clone() });
         let mut spec_log = std::env::var("WM_SPEC_LOG").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
         // V1: WM_VISION_MTP=0 decodes picture requests without drafts (MTP stays exact either way: drafts are verified)
-        let depth = if has_img && std::env::var("WM_VISION_MTP").as_deref() == Ok("0") { 0 } else { q.mtp_depth.unwrap_or(self.depth) };
+        let mut lim = Limits::of(&q, dq.is_some(), self.depth, self.chain_min);
+        if has_img && std::env::var("WM_VISION_MTP").as_deref() == Ok("0") {
+            lim.depth = 0;
+        }
         // T043: lossy acceptance (sampled requests only). Default 0.3 (owner's decision 2026-12-16: +8.7% decode, no
         // measurable quality loss); WM_SPEC_LENIENT=0 or the request key lenient=0 gives exact sampling.
         let lenient = q.lenient.unwrap_or_else(lenient_default).clamp(0.0, 1.0) as f64;
         let mut ln = Lenient::default();
-        let chain_min = q.mtp_min.unwrap_or(if dq.is_some() { envf_once(&MS, "WM_MTP_MIN_S", 0.9) } else { self.chain_min });
-        let use_mtp = self.mtp && depth > 0;
+        let use_mtp = self.mtp && lim.depth > 0;
         if finish != "stop" && made < max_new && use_mtp {
             let (w, keep): (&[u32], usize) = if tail > 0 { (&head, head.len()) } else { (&[], 0) };
-            nd.next(&self.en, &mut st, w, keep, cur, depth, chain_min, dq.as_ref(), &mut rng)?;
+            nd.next(&self.en, &mut st, w, keep, cur, lim, dq.as_ref(), &mut rng)?;
         }
         let mut mark = Instant::now();
         while finish != "stop" && made < max_new {
@@ -1244,7 +1319,7 @@ impl Server<'_> {
             mark = Instant::now();
             let room = max_new - made; // tokens still allowed; a window of d drafts emits up to d + 1
             let mut drafts: Vec<u32> = std::mem::take(&mut nd.toks).into_iter().map(|x| x.0).collect();
-            drafts.truncate(room.saturating_sub(1).min(depth));
+            drafts.truncate(room.saturating_sub(1).min(lim.depth));
             if drafts.is_empty() {
                 // single token
                 let nx = if fast {
@@ -1279,7 +1354,7 @@ impl Server<'_> {
                 }
                 if use_mtp && made < max_new {
                     let td = Instant::now();
-                    nd.next(&self.en, &mut st, &[], 0, cur, depth, chain_min, dq.as_ref(), &mut rng)?;
+                    nd.next(&self.en, &mut st, &[], 0, cur, lim, dq.as_ref(), &mut rng)?;
                     prof[2] += td.elapsed().as_secs_f64() * 1e3;
                 }
                 continue;
@@ -1300,7 +1375,7 @@ impl Server<'_> {
             }
             if use_mtp && made < max_new {
                 let td = Instant::now();
-                nd.next(&self.en, &mut st, &win, keep, cur, depth, chain_min, dq.as_ref(), &mut rng)?;
+                nd.next(&self.en, &mut st, &win, keep, cur, lim, dq.as_ref(), &mut rng)?;
                 prof[2] += td.elapsed().as_secs_f64() * 1e3;
             }
         }
@@ -1672,6 +1747,26 @@ mod tests {
         }
     }
 
+    /// T110: a certain drafter is followed for several drafts, a doubtful one ends the chain after the first, which always joins.
+    #[test]
+    fn stop_rule() {
+        let (sure, flat): (Vec<(u32, f64)>, Vec<(u32, f64)>) = (vec![(1, 0.999), (2, 0.001)], (0..20).map(|t| (t, 0.05)).collect());
+        let mut r = StopRule::default();
+        let mut n = 0;
+        while n < 7 && r.keep(0.999) {
+            n += 1;
+            if !r.more(&sure, 1) {
+                break;
+            }
+        }
+        assert!(n >= 5 && r.reach < 1.0, "{n} drafts, {}", r.reach);
+        let mut r = StopRule::default();
+        assert!(r.keep(0.05));
+        assert!(!r.more(&flat, 3));
+        assert!(!r.keep(0.05));
+        // the more certain the drafter, the longer the chain may get
+        assert!((1..100).all(|i| StopRule::chance(&StopRule::F, &[1.0, i as f64 / 10.0, 0.0, 0.5]) < StopRule::chance(&StopRule::F, &[1.0, i as f64 / 10.0 + 0.1, 0.0, 0.5])));
+    }
     /// T035: drafts drawn from q (tokens p lacks, and the other way round), accepted with min(1, p / q), else redrawn from
     /// the rest: the result follows p.
     #[test]

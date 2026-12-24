@@ -1,0 +1,12 @@
+8057 windows, 72 replies; pass 0.45 ms; window [ 6.39  7.41  8.45  9.42 10.56 11.55 12.68 13.57]
+today (0.9, 5 drafts)         264.5 t/s ( +0.0%) 2.58 tokens, 2.26 drafts, 2.26 passes per window
+best single cut               268.4 t/s ( +1.5%) 2.77 tokens, 2.66 drafts, 2.66 passes per window
+calibrated                    270.1 t/s ( +2.1%) 2.73 tokens, 2.44 drafts, 2.68 passes per window
+oracle (knows what is kept)   325.5 t/s (+23.1%) 3.32 tokens, 2.57 drafts, 2.57 passes per window
+all data: keep >= 0.25 more >= 0.55
+ F [-0.2812, 0.3891, -0.2161, 0.4323, -0.6695]
+ G [-0.2778, 0.3888, 0.0216, 0.4411, -0.6729, 0.2467]
+  t0    270.1 -> 275.7 (+2.1%)  chat +0.9% code +1.3% json +3.2% math +2.7% prose +0.8% tool +3.6%
+  n0    258.5 -> 263.6 (+2.0%)  chat -0.4% code +1.6% json +3.3% math +4.0% prose +0.4% tool +3.3%
+  c0    263.5 -> 269.5 (+2.3%)  chat +1.1% code +1.5% json +5.3% math +1.5% prose +0.9% tool +2.8%
+  c35   259.2 -> 266.0 (+2.6%)  chat +0.6% code +3.5% json +6.1% math +1.4% prose +0.9% tool +2.4%

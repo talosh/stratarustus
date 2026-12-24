@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "cc.cuh"
+#include "xspin.cuh"
 
 extern "C" int wm_act_np(const void* w);
 extern "C" int wm_act_np_at(const void* w, const char* fn);
@@ -490,17 +491,30 @@ __device__ __forceinline__ void norm_slice(const float* h, const float* nw, floa
         if ((tid & 3) == 0) xd[t][tid >> 2] = d;
     }
 }
+// T119: both cards need the whole GatedResidual of the same residual; over NVLink each computes one half of the rows of W_down and of the columns of x, and
+// stores it, value by value with the exchange's tag (xspin.cuh), in the other card's memory too. The up kernel waits for the other card's partial sums while
+// its weights load; what computes a column of x then waits for the partner's and stores both. The same numbers: bitwise.
+struct GrX {
+    int c;                          // rows [128 c, 128 c + 128), columns [1024 c, 1024 c + 1024) are this card's
+    const int* ctl;                 // ctl[3]: the window's tag
+    int e;                          // the exchange's number in the window
+    long long *pre_put, *x_put;     // [4][T][128], [T][1024] in the other card's memory
+    const long long *pre_rx, *x_rx; // and in this one's
+    int* late;
+    __device__ int tag() const { return __ldg(ctl + 3) << 8 | e; }
+};
 // gr_a (planar W_down) with the norm in it and AH weight groups requested ahead
-template <int T, int AH>
+template <int T, int AH, bool X = false>
 __global__ void __launch_bounds__(256) gr_a2(const float* __restrict__ h, const float* __restrict__ nw, const uint8_t* __restrict__ wd,
-                                             const uint8_t* __restrict__ wi, float* __restrict__ pre_p, float* __restrict__ inj_p, float* __restrict__ rstd, float eps) {
+                                             const uint8_t* __restrict__ wi, float* __restrict__ pre_p, float* __restrict__ inj_p, float* __restrict__ rstd, float eps, GrX ex) {
     constexpr int NB_G = D / QK;
+    const int tag = X ? ex.tag() : 0;
     __shared__ __align__(16) int8_t xq[T][D];
     __shared__ float xd[T][NB_G];
     __shared__ float ssw[T][8];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, rg = blockIdx.x, g = blockIdx.y, sub = lane & 3;
-    const bool is_inj = rg == R / 8;
-    const int row = is_inj ? warp : rg * 8 + warp;
+    const bool is_inj = rg == (X ? R / 16 : R / 8);
+    const int row = is_inj ? warp : (X ? ex.c * R / 2 : 0) + rg * 8 + warp;
     const bool active = !is_inj || warp < HC;
     const uint8_t* wr = wi + (size_t) row * NB_H * BB + (size_t) g * NB_G * BB;
     const size_t pblk = (size_t) row * NB_H + (size_t) g * NB_G, pn = (size_t) R * NB_H;
@@ -536,7 +550,10 @@ __global__ void __launch_bounds__(256) gr_a2(const float* __restrict__ h, const 
         const float v = warp_sum(acc[t]);
         if (lane == 0) {
             if (is_inj) inj_p[(g * T + t) * HC + row] = v;
-            else pre_p[(g * T + t) * R + row] = v;
+            else {
+                pre_p[(g * T + t) * R + row] = v;
+                if (X) xput(ex.pre_put + (g * T + t) * (R / 2) + row % (R / 2), v, tag);
+            }
         }
     }
 }
@@ -561,14 +578,15 @@ __device__ __forceinline__ float pack_sum(float* v, int lane) {
     return r;
 }
 // gr_b (planar W_up) that quantises its own t (CTA 0 writes inj) and sums its 4 T products packed
-template <int T>
+template <int T, bool X = false>
 __global__ void __launch_bounds__(256) gr_b3(const float* __restrict__ h, const float* __restrict__ nw, const float* __restrict__ rstd,
                                              const float* __restrict__ pre_p, const float* __restrict__ inj_p, float* __restrict__ inj, const uint8_t* __restrict__ wu,
-                                             float* __restrict__ x) {
+                                             float* __restrict__ x, GrX ex) {
     constexpr int TT = T > 4 ? 8 : T > 2 ? 4 : T, M = 4 * TT, SO = 32 / M;   // SO: lanes between the values of s and s + 1
+    const int tag = X ? ex.tag() : 0;
     __shared__ __align__(16) int8_t tq[T][R];
     __shared__ float td[T][NB_R];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, col = blockIdx.x * 8 + warp, b = lane >> 2, sub = lane & 3;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, col = (X ? ex.c * D / 2 : 0) + blockIdx.x * 8 + warp, b = lane >> 2, sub = lane & 3;
     int w0[HC], w1[HC];
     float dw[HC];
 #pragma unroll
@@ -577,10 +595,16 @@ __global__ void __launch_bounds__(256) gr_b3(const float* __restrict__ h, const 
         const float v = inj_p[tid] + inj_p[T * HC + tid] + inj_p[2 * T * HC + tid] + inj_p[3 * T * HC + tid];
         inj[tid] = 2.f * sigmoidf_(v / (float) HC);
     }
+    float px[X ? 4 * T : 1];   // X: the other card's rows, [slice][T] (warps 0-3 or 4-7)
+    const bool other = X && tid / (R / 2) != ex.c;
+    if (other) xwait<X ? 4 * T : 1>(ex.pre_rx + tid % (R / 2), R / 2, tag, px, ex.late);
 #pragma unroll
     for (int t = 0; t < T; ++t) {
         const float* p = pre_p + t * R + tid;
-        const float a = (__ldg(p) + __ldg(p + T * R) + __ldg(p + 2 * T * R) + __ldg(p + 3 * T * R)) / (float) HC, v = a * sigmoidf_(a);
+        float a;
+        if (other) a = (px[X ? t : 0] + px[X ? T + t : 0] + px[X ? 2 * T + t : 0] + px[X ? 3 * T + t : 0]) / (float) HC;
+        else a = (__ldg(p) + __ldg(p + T * R) + __ldg(p + 2 * T * R) + __ldg(p + 3 * T * R)) / (float) HC;
+        const float v = a * sigmoidf_(a);
         const float amax = warp_max(fabsf(v)), d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
         tq[t][tid] = (int8_t) __float2int_rn(v * id);
         if (lane == 0) td[t][warp] = d;
@@ -609,7 +633,15 @@ __global__ void __launch_bounds__(256) gr_b3(const float* __restrict__ h, const 
         const float n = __ldg(h + (size_t) t * H + row) * __ldg(rstd + t * HC + s) * __ldg(nw + row);
         acc += sv[s] * n;
     }
-    x[(size_t) t * D + col] = acc / (float) HC;
+    const float r = acc / (float) HC;
+    x[(size_t) t * D + col] = r;
+    if constexpr (X) {
+        const int at = t * (D / 2) + col % (D / 2);
+        float o;
+        xput(ex.x_put + at, r, tag);
+        xwait<1>(ex.x_rx + at, 0, tag, &o, ex.late);
+        x[(size_t) t * D + (col ^ (D / 2))] = o;
+    }
 }
 
 bool gr_fuse() {
@@ -679,6 +711,25 @@ GrPre* gr_pre_scratch() {
 }
 }  // namespace
 
+// T119: the GatedResidual with the work split between the cards (GrX): both launches. t <= 8, planar weights, over a link only. Each card's slots hold
+// wm_hc_gr_slot() 64-bit values; two in turn. Returns 100 where it does not apply (nothing launched).
+extern "C" int wm_hc_gr_slot() { return 8 * (HC * R / 2 + D / 2); }
+extern "C" int wm_hc_gr_split(const float* h, const float* norm_w, const void* w_down, const void* w_inj, const void* w_up, float* pre_p, float* inj_p, float* rstd, float* inj, float* x, int t, float eps,
+                              int planes, int card, const int* ctl, int e, long long* put, const long long* rx, int* late, void* stream) {
+    if (!gr_fuse() || gr_f32() || gr_passes() != 1 || !planes || t < 1 || t > 8 || e < 0 || e > 255) return 100;
+    cudaStream_t s = (cudaStream_t) stream;
+    const uint8_t *wd = (const uint8_t*) w_down, *wi = (const uint8_t*) w_inj, *wu = (const uint8_t*) w_up;
+    const int xo = 8 * HC * R / 2;
+    const GrX ex{card, ctl, e, put, put + xo, rx, rx + xo, late};
+#define GRX(TT)                                                                                                                              \
+    case TT:                                                                                                                                 \
+        gr_a2<TT, 4, true><<<dim3(R / 16 + (wi != nullptr ? 1 : 0), HC), 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps, ex);       \
+        gr_b3<TT, true><<<D / 16, 256, 0, s>>>(h, norm_w, rstd, pre_p, wi != nullptr ? inj_p : nullptr, inj, wu, x, ex);                     \
+        break;
+    switch (t) { GRX(1) GRX(2) GRX(3) GRX(4) GRX(5) GRX(6) GRX(7) GRX(8) }
+#undef GRX
+    return (int) cudaGetLastError();
+}
 // pre_p [4][T][256] and inj_p [4][T][4] are partial sums (scratch); inj [T][4] (skipped if w_inj == null), rstd [T][4],
 // x [T][2048]; all device pointers.
 extern "C" int wm_hc_gr_a(const float* h, const float* norm_w, const void* w_down, const void* w_inj, float* pre_p, float* inj_p,
@@ -741,7 +792,7 @@ extern "C" int wm_hc_gr_a(const float* h, const float* norm_w, const void* w_dow
         return (int) cudaGetLastError();
     }
     if (gr_fuse() && planes && t <= 4) {
-#define GRA2(TT) case TT: gr_a2<TT, 4><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps); break;
+#define GRA2(TT) case TT: gr_a2<TT, 4><<<grid, 256, 0, s>>>(h, norm_w, wd, wi, pre_p, inj_p, rstd, eps, GrX{}); break;
         switch (t) { GRA2(1) GRA2(2) GRA2(3) GRA2(4) }
 #undef GRA2
         return (int) cudaGetLastError();
@@ -837,7 +888,7 @@ extern "C" int wm_hc_gr_b(const float* h, const float* norm_w, const float* rstd
         return (int) cudaGetLastError();
     }
     if (gr_fuse() && planes && t >= 2 && t <= 4) {
-#define GRB3(TT) case TT: gr_b3<TT><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x); break;
+#define GRB3(TT) case TT: gr_b3<TT><<<D / 8, 256, 0, s>>>(h, norm_w, rstd, pre_p, inj_p, inj, wu, x, GrX{}); break;
         switch (t) { GRB3(2) GRB3(3) GRB3(4) }
 #undef GRB3
         return (int) cudaGetLastError();

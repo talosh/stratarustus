@@ -233,7 +233,7 @@ mod vmm {
             }
             // CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 3. T108: `cudaDeviceEnablePeerAccess` does not cover mapped regions, so with the drafter's direct
             // hand-overs the other card gets its access here
-            let other = if std::env::var("WM_MTP_PEER").as_deref() == Ok("1") { crate::peer_of(d) } else { None };
+            let other = if crate::mtp_peer_wanted() { crate::peer_of(d) } else { None };
             let acc = [Access { loc: Loc { ty: 1, id: d }, flags: 3 }, Access { loc: Loc { ty: 1, id: other.unwrap_or(d) }, flags: 3 }];
             if cuMemSetAccess(at, n, acc.as_ptr(), 1 + usize::from(other.is_some())) != 0 {
                 cuMemUnmap(at, n);

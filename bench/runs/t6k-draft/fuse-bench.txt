@@ -1,0 +1,12 @@
+5160 comparisons, 0 values differ
+T 1: before 51.75 / 48.35 us per layer, merged 48.48 / 46.57: -2.53 us; a replay before took 0.00
+T 2: before 54.20 / 54.35 us per layer, merged 48.60 / 48.54: -5.71 us; a replay before took 5.80
+T 3: before 57.62 / 57.82 us per layer, merged 51.68 / 51.72: -6.02 us; a replay before took 6.32
+T 4: before 60.58 / 60.76 us per layer, merged 54.04 / 53.93: -6.68 us; a replay before took 6.71
+T 5: before 64.09 / 64.19 us per layer, merged 59.04 / 58.93: -5.16 us; a replay before took 7.04
+T 6: before 67.72 / 68.03 us per layer, merged 62.53 / 62.60: -5.31 us; a replay before took 7.72
+T 8: before 77.21 / 77.65 us per layer, merged 74.30 / 74.10: -3.23 us; a replay before took 8.74
+T 2: input projection 26.95 -> 28.06 with the conv, core 11.65 (conv + core) -> 8.45, output 11.97 (with its copy) -> 10.04
+T 3: input projection 27.47 -> 28.80 with the conv, core 13.19 (conv + core) -> 9.82, output 13.52 (with its copy) -> 10.50
+T 4: input projection 28.06 -> 29.29 with the conv, core 15.39 (conv + core) -> 10.71, output 13.92 (with its copy) -> 10.99
+T 6: input projection 31.10 -> 34.32 with the conv, core 17.81 (conv + core) -> 13.72, output 15.59 (with its copy) -> 12.47

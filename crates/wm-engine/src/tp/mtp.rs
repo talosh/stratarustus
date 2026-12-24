@@ -53,10 +53,11 @@ pub(crate) struct Mtp {
     pub bytes: usize,
 }
 
-/// T031 (opt-in, `WM_PRE_ROWS=1`; not measured yet): the next window's host rows, gathered while the drafter runs.
+/// T031: the next window's host rows, gathered while the drafter runs. `WM_PRE_ROWS` forces it off (0) or on; unset: on from sm_75 (never
+/// measured beside a P5000).
 pub(super) fn pre_rows_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("WM_PRE_ROWS").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("WM_PRE_ROWS").map_or_else(|_| cu::compute_capability() >= 75, |v| v != "0"))
 }
 /// One window row of token `tok` at position `pos` (history in `ple`, which ends with `tok`): embedding, then the PLE row.
 pub(super) fn host_row(m: &wm_ref::Model, ple: &mut wm_ref::State, pos: usize, tok: u32, em: &mut [f32], pr: &mut [f32]) {
@@ -183,8 +184,9 @@ impl HeadTopk {
     }
 }
 
-/// T035: chooses the draft token from the drafter's top-k logits (largest first, real token ids).
-pub type Pick<'p> = &'p mut dyn FnMut(&[(f32, u32)]) -> u32;
+/// T035: chooses a draft from the drafter's top-k logits (largest first, real token ids) and its top probability over the whole draft
+/// vocabulary. T110: `None`: not worth a window row, drafting ends without it; the flag: whether another pass may follow.
+pub type Pick<'p> = &'p mut dyn FnMut(&[(f32, u32)], f32) -> (Option<u32>, bool);
 
 /// T005 / T107 (`WM_MTP_GRAPH=1`, opt-in): drafter passes replayed as CUDA graphs when the trunk's windows are.
 fn mtp_graph_on() -> bool {
@@ -198,11 +200,9 @@ fn mtp_graph_topk() -> bool {
     *ON.get_or_init(|| std::env::var("WM_MTP_GRAPH_TOPK").as_deref() != Ok("0"))
 }
 
-/// T108 (`WM_MTP_PEER=1`, opt-in): with NVLink the drafter's hand-overs to card 1 and back are written straight into the other card's memory.
-/// Conversations share those buffers, ordered by card 0's one stream: not beside passes on its side stream (`WM_MTP_SIDE=1`).
+/// T108: the drafter's hand-overs to card 1 and back are written straight into the other card's memory (`cu::mtp_peer_wanted`, NVLink only).
 pub(super) fn mtp_peer(d0: i32, d1: i32) -> R<bool> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    Ok(*ON.get_or_init(|| std::env::var("WM_MTP_PEER").as_deref() == Ok("1") && std::env::var("WM_MTP_SIDE").as_deref() != Ok("1")) && cu::peer_link([d0, d1]).map_err(e)?)
+    Ok(cu::mtp_peer_wanted() && cu::peer_link([d0, d1]).map_err(e)?)
 }
 
 /// C5: the drafter's KV is a ring of RING slots (`WM_MTP_RING=0`: the old 2048-position cache, no drafts past it).
@@ -809,11 +809,14 @@ impl<'a> TpEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn mtp_drafts_by(&self, st: &mut TpState, toks: &[u32], keep: usize, next: u32, depth: usize, min_p: f32, mut pick: Option<(usize, Pick)>) -> R<Vec<(u32, f32)>> {
         let topk = pick.as_ref().map_or(0, |p| p.0);
-        let mut choose = |st: &TpState, d: Option<(u32, f32)>| {
+        let mut choose = |st: &TpState, d: Option<(u32, f32)>| -> (Option<(u32, f32)>, bool) {
             let d = d.unwrap();
             match (pick.as_mut(), st.mtp.as_ref()) {
-                (Some((_, f)), Some(ms)) if !ms.top.is_empty() => (f(&ms.top), d.1),
-                _ => d,
+                (Some((_, f)), Some(ms)) if !ms.top.is_empty() => {
+                    let (t, more) = f(&ms.top, d.1);
+                    (t.map(|t| (t, d.1)), more)
+                }
+                _ => (Some(d), true),
             }
         };
         let mut d = vec![];
@@ -833,13 +836,19 @@ impl<'a> TpEngine<'a> {
             self.mtp_window_rows(st, &nt, st.pos - keep, true, topk)?
         };
         let t1 = std::time::Instant::now();
-        d.push(choose(st, first));
-        while d.len() < depth && d.iter().map(|x| x.1).product::<f32>() >= min_p && last + d.len() + 1 < lim {
-            let p = self.mtp_rows_on(st, Src::Chain, &[d.last().unwrap().0], last + d.len(), true, false, topk)?;
-            d.push(choose(st, p));
+        let (mut x, mut more) = choose(st, first);
+        let mut passes = 0;
+        while let Some(v) = x {
+            d.push(v);
+            if !more || d.len() >= depth || d.iter().map(|x| x.1).product::<f32>() < min_p || last + d.len() + 1 >= lim {
+                break;
+            }
+            let p = self.mtp_rows_on(st, Src::Chain, &[v.0], last + d.len(), true, false, topk)?;
+            passes += 1;
+            (x, more) = choose(st, p);
         }
         // head passes end with a host read, so wall times are the passes' times
-        *TIMES.lock().unwrap() = [(t1 - t0).as_secs_f64() * 1e3, keep.max(1) as f64, t1.elapsed().as_secs_f64() * 1e3, (d.len() - 1) as f64];
+        *TIMES.lock().unwrap() = [(t1 - t0).as_secs_f64() * 1e3, keep.max(1) as f64, t1.elapsed().as_secs_f64() * 1e3, passes as f64];
         Ok(d)
     }
 }

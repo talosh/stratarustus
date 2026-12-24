@@ -22,18 +22,42 @@ pub(super) fn xinj() -> bool {
 
 /// Rows per window: verify windows use T <= 4, prefill windows up to 8 (E067).
 pub(crate) const WMAX: usize = 8;
+/// T112: control words of a window's recurrent layers (gdn_step.cu, gdn_win2_k); T119 uses the tag.
+const CTL: usize = 4;
+/// The bank a window writes when the state is `open`, and its control words: the bank, the rows of the other bank to apply, where
+/// the conv state starts in it (-1: in the layer's own buffer), and a tag no other window of the process has.
+fn lazy_ctl(open: Option<(usize, usize)>) -> [i32; CTL] {
+    static TAG: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+    let mut tag = 0;
+    while tag & 0xff_ffff == 0 {
+        tag = TAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed); // (wraps; 0 is what a new exchange area holds, T119 has 24 bits of it)
+    }
+    open.map_or([0, 0, -1, tag], |(bank, rows)| [1 - bank as i32, rows as i32, rows as i32, tag])
+}
+
+/// What a window ends with: nothing (prompt rows), its rows' logits, or (T116: only greedy requests need it) their argmax too.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Head {
+    No,
+    Logits,
+    Argmax,
+}
 
 /// Window scratch and exchange (room for WMAX rows), created on first use.
 pub(crate) struct WinState {
     pub(super) sc: Vec<Scratch>,
     ar: cu::Allreduce2,
+    /// T115: the captured graphs exchange without events
+    spun: bool,
     /// The pending (not yet accepted) window: start position, PLE history length, rows.
     pending: Option<(usize, usize, usize)>,
+    /// T112: the recurrent state is lazy (`TpState::gdn_open`); its control words follow the positions in `sc.pos`
+    lazy: bool,
     /// E084: double-buffered pinned staging (token embeddings | PLE rows, positions) and per-card "copies done" events
     stage: [(cu::PinnedHost<f32>, cu::PinnedHost<i32>, [cu::Event; 2], bool); 2],
     next_stage: usize,
     /// T004 (`WM_GRAPH=1`, `WM_WIN_GRAPH=0` reverts): captured window bodies per (rows, head) and bank commits per keep.
-    graphs: Vec<((usize, bool), cu::Graph)>,
+    graphs: Vec<((usize, Head), cu::Graph)>,
     commits: Vec<(usize, cu::Graph)>,
     /// One event per card (created on it): orders the other card's stream around a graph launched on card 0.
     order: [cu::Event; 2],
@@ -68,6 +92,9 @@ pub(super) fn win_h(w: &WinState) -> &DeviceBuffer<f32> {
 }
 
 impl WinState {
+    pub(super) fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
     /// T029: forget a window nobody accepted (its request was stopped).
     pub(super) fn drop_pending(&mut self) {
         self.pending = None;
@@ -77,6 +104,17 @@ impl WinState {
         self.graphs.clear();
         self.commits.clear();
     }
+}
+
+/// `Engine::gr_t`; with `s` (T119, over NVLink) this card computes half of it and gets the other half from the other card.
+fn gr_rows(g: &Gr, sc: &mut Scratch, t: usize, s: Option<cu::GrSlot>) -> R<()> {
+    if let Some(s) = s {
+        let ctl = sc.pos.slice(WMAX, CTL);
+        if cu::hc_gated_residual_split(&sc.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut sc.hc, &mut sc.x, t, EPS, g.planes, &ctl, &s).map_err(e)? {
+            return Ok(());
+        }
+    }
+    Engine::gr_t(g, sc, t)
 }
 
 impl<'a> TpEngine<'a> {
@@ -91,6 +129,7 @@ impl<'a> TpEngine<'a> {
                 let l0 = &self.layers[0][c];
                 let _m = cu::mem::scope(cu::mem::Tag::ScratchWin);
                 let mut s = Scratch::new_rows(l0.router.rows(), 8 * l0.ff, [1, 1, 1], Some(self.head[c].rows()), WMAX)?;
+                s.pos = DeviceBuffer::from_slice(&[0i32; WMAX + CTL]).map_err(e)?;
                 if st.cap > cu::ATTN_MAX_CTX {
                     s.qsa = Some(cu::QsaScratch::new(st.cap, WMAX, 8).map_err(e)?);
                 }
@@ -105,7 +144,7 @@ impl<'a> TpEngine<'a> {
                 }
                 let e1 = ev.pop().unwrap();
                 let e0 = ev.pop().unwrap();
-                stage.push((cu::PinnedHost::new(2 * WMAX * D).map_err(e)?, cu::PinnedHost::new(WMAX).map_err(e)?, [e0, e1], false));
+                stage.push((cu::PinnedHost::new(2 * WMAX * D).map_err(e)?, cu::PinnedHost::new(WMAX + CTL).map_err(e)?, [e0, e1], false));
             }
             let s1 = stage.pop().unwrap();
             let s0 = stage.pop().unwrap();
@@ -120,8 +159,10 @@ impl<'a> TpEngine<'a> {
             let done1 = cu::Event::new().map_err(e)?;
             st.win = Some(WinState {
                 sc,
-                ar: cu::Allreduce2::new(self.devs, WMAX * D).map_err(e)?,
+                ar: cu::Allreduce2::new(self.devs, WMAX * D).and_then(|a| a.with_spin()).map_err(e)?,
+                spun: true,
                 pending: None,
+                lazy: self.gdn_lazy(),
                 stage: [s0, s1],
                 next_stage: 0,
                 graphs: vec![],
@@ -146,11 +187,17 @@ impl<'a> TpEngine<'a> {
         // V1: GDN checkpoint banks grow to the largest window used (MTP depth 3: 4 rows), not WMAX. Allocated outside any
         // capture; existing banks keep their addresses, so captured window graphs stay valid. `WM_GDN_BANKS=max` reverts.
         // V12: the last row of a window of t >= 2 writes the live state, so t - 1 banks
+        let lazy = st.win.as_ref().unwrap().lazy;
         let nb = if std::env::var("WM_GDN_BANKS").as_deref() == Ok("max") { WMAX } else if t >= 2 && cu::gdn_live_last() { t - 1 } else { t };
         for pair in st.layers.iter_mut() {
             for (c, ls) in pair.iter_mut().enumerate() {
                 if let MixState::Gdn(g) = &mut ls.mix {
-                    if cu::gdn_win() {
+                    if lazy {
+                        if g.lazy.is_none() {
+                            cu::set_device(self.devs[c]).map_err(e)?;
+                            g.ensure_lazy().map_err(e)?;
+                        }
+                    } else if cu::gdn_win() {
                         if t >= 2 && g.log.is_none() {
                             cu::set_device(self.devs[c]).map_err(e)?;
                             g.ensure_log().map_err(e)?;
@@ -168,6 +215,7 @@ impl<'a> TpEngine<'a> {
         // E084: rows into a pinned staging buffer (the one not used by the previous window: wait for its copies),
         // async copies, the 4-stream expansion of the embeddings on the device
         let w = st.win.as_mut().unwrap();
+        let ctl = lazy || w.ar.gr_splits();
         let si = w.next_stage;
         w.next_stage ^= 1;
         let (f, p, ev, used) = &mut w.stage[si];
@@ -193,13 +241,16 @@ impl<'a> TpEngine<'a> {
                 }
                 ps[j] = (st.pos + j) as i32;
             }
+            if ctl {
+                ps[WMAX..].copy_from_slice(&lazy_ctl(st.gdn_open));
+            }
         }
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
             let sc = &mut w.sc[c];
             cu::copy_h2d_async(&mut sc.x, f, 0, t * D).map_err(e)?;
             cu::copy_h2d_async(&mut sc.emb, f, WMAX * D, t * D).map_err(e)?;
-            cu::copy_h2d_async(&mut sc.pos, p, 0, t).map_err(e)?;
+            cu::copy_h2d_async(&mut sc.pos, p, 0, if ctl { WMAX + CTL } else { t }).map_err(e)?;
             ev[c].record().map_err(e)?;
             cu::expand_streams(&mut sc.h, &sc.x, t).map_err(e)?;
         }
@@ -223,10 +274,12 @@ impl<'a> TpEngine<'a> {
             }
             pv.push((st.pos + j) as i32);
         }
+        let ctl = lazy_ctl(st.gdn_open);
         let w = st.win.as_mut().unwrap();
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
             let sc = &mut w.sc[c];
+            sc.pos.slice_mut(WMAX, CTL).copy_from(&ctl).map_err(e)?;
             sc.h.slice_mut(0, t * H).copy_from(&hv).map_err(e)?;
             sc.emb.slice_mut(0, t * D).copy_from(&ev).map_err(e)?;
             sc.pos.slice_mut(0, t).copy_from(&pv).map_err(e)?;
@@ -248,7 +301,7 @@ impl<'a> TpEngine<'a> {
         let t = tokens.len();
         self.win_state(st)?;
         self.prepare_window(st, tokens)?;
-        self.run_window_body(st, t, false)?;
+        self.run_window_body(st, t, Head::No)?;
         self.window_accept(st, t)
     }
 
@@ -257,7 +310,7 @@ impl<'a> TpEngine<'a> {
         let t = tokens.len();
         self.win_state(st)?;
         self.prepare_window(st, tokens)?;
-        self.run_window_body(st, t, true)?;
+        self.run_window_body(st, t, Head::Logits)?;
         let w = st.win.as_mut().unwrap();
         let mut rows = vec![vec![]; t];
         for c in 0..2 {
@@ -278,9 +331,16 @@ impl<'a> TpEngine<'a> {
     pub fn window_accept(&self, st: &mut TpState, keep: usize) -> R<()> {
         let mut lap = Lap::new();
         let w = st.win.as_mut().ok_or("no window")?;
+        if w.ar.spin_late() {
+            // the state is wrong: callers drop it on an error. New windows exchange with events
+            return Err("the cards' exchange timed out (T115); windows use events from now on".into());
+        }
         let (pos0, ple0, t) = w.pending.take().ok_or("no pending window")?;
         assert!((1..=t).contains(&keep));
-        if keep == t && (cu::gdn_win() || t >= 2 && cu::gdn_live_last()) {
+        if w.lazy {
+            // T112: the next window (or `gdn_settle`) applies the kept rows from this window's bank
+            st.gdn_open = Some((lazy_ctl(st.gdn_open)[0] as usize, keep));
+        } else if keep == t && (cu::gdn_win() || t >= 2 && cu::gdn_live_last()) {
             // V12 / T038: every row kept: the last row already wrote the live state
         } else if self.win_graphed(st) {
             // T004: copy bank keep - 1 into the fixed live buffers (one captured graph per keep): every captured
@@ -322,7 +382,7 @@ impl<'a> TpEngine<'a> {
         let mut lap = Lap::new();
         self.prepare_window(st, tokens)?;
         lap.to(0);
-        self.run_window_body(st, t, true)?;
+        self.run_window_body(st, t, Head::Argmax)?;
         lap.to(1);
         let w = st.win.as_mut().unwrap();
         let mut am = vec![];
@@ -364,11 +424,15 @@ impl<'a> TpEngine<'a> {
     }
 
     /// `window_body`, replayed from a graph captured on first use per (t, head) when `win_graphed`.
-    pub(super) fn run_window_body(&self, st: &mut TpState, t: usize, head: bool) -> R<()> {
+    pub(super) fn run_window_body(&self, st: &mut TpState, t: usize, head: Head) -> R<()> {
         if !self.win_graphed(st) {
             return self.window_body(st, t, head);
         }
         let w = st.win.as_mut().unwrap();
+        if w.spun != w.ar.spins() {
+            w.graphs.clear();   // T115: a wait ran out, in this state or another one: captured again, with events
+            w.spun = w.ar.spins();
+        }
         let g = match w.graphs.iter().position(|(k, _)| *k == (t, head)) {
             Some(i) => w.graphs.swap_remove(i).1,
             None => self.capture_two_card(st, |en, st| en.window_body(st, t, head))?,
@@ -436,14 +500,24 @@ impl<'a> TpEngine<'a> {
         cu::set_device(self.devs[0]).map_err(e)
     }
 
-    fn window_body(&self, st: &mut TpState, t: usize, head: bool) -> R<()> {
+    fn window_body(&self, st: &mut TpState, t: usize, head: Head) -> R<()> {
         let k = self.reference.n_used();
         let pos0 = st.pos;
         let ne = self.reference.n_expert();
+        st.win.as_mut().unwrap().ar.spin_start();
         for (li, pair) in self.layers.iter().enumerate() {
             let w = st.win.as_mut().unwrap();
+            // T040, T111: the expert block and the mixer write their partials into the exchange slot
+            let put = cu::ar_put() && xinj() && rowk() && w.ar.is_mapped();
+            let mput = put && cu::mix_put();
+            // T115: no events; who injects waits for the other card's values themselves. T118: a mixer that has done it says so
+            let spin = mput && w.ar.spins();
+            let split = w.ar.gr_splits();
+            let mut done = [false; 2];
             for c in 0..2 {
                 cu::set_device(self.devs[c]).map_err(e)?;
+                let x = spin.then(|| w.ar.spin_slot(c));
+                let slot = x.map_or_else(|| if mput { w.ar.next_slot(c, t * D) } else { std::ptr::null_mut() }, |x| x.put);
                 let (l, sc, ls) = (&pair[c], &mut w.sc[c], &mut st.layers[li][c]);
                 if let (Some(p), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
                     // E068: f32 key / value projections over all rows in one launch each (per row bitwise)
@@ -468,20 +542,20 @@ impl<'a> TpEngine<'a> {
                         }
                     }
                 }
-                Engine::gr_t(&l.attn_hc, sc, t)?;
-                self.mixer_rows(l, ls, sc, t)?;
+                gr_rows(&l.attn_hc, sc, t, split.then(|| w.ar.gr_slot(c, 2 * li, 0)))?;
+                done[c] = self.mixer_rows(l, ls, sc, t, slot, x, w.lazy)?;
             }
-            {
+            if spin {
+                self.spin_inject(w, t, true, done)?;
+            } else {
                 let (a, b) = w.sc.split_at_mut(1);
                 if xinj() {
                     let (sa, sb) = (&mut a[0], &mut b[0]);
-                    w.ar.run_inject_rows(&mut sa.o, &mut sb.o, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t, false).map_err(e)?;
+                    w.ar.run_inject_rows(&mut sa.o, &mut sb.o, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t, mput).map_err(e)?;
                 } else {
                     w.ar.run(&mut a[0].o, &mut b[0].o, t * D).map_err(e)?;
                 }
             }
-            // T040: the expert block writes its partial into the exchange slot
-            let put = cu::ar_put() && xinj() && rowk() && w.ar.is_mapped();
             for c in 0..2 {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 let (l, sc) = (&pair[c], &mut w.sc[c]);
@@ -494,11 +568,19 @@ impl<'a> TpEngine<'a> {
                         cu::hc_inject(&mut sc.h.slice_mut(j * H, H), &sc.o.slice(j * D, D), &sc.hc.inj.slice(j * 4, 4)).map_err(e)?;
                     }
                 }
-                Engine::gr_t(&l.ffn_hc, sc, t)?;
-                let slot = if put { w.ar.next_slot(c, t * D) } else { std::ptr::null_mut() };
+                gr_rows(&l.ffn_hc, sc, t, split.then(|| w.ar.gr_slot(c, 2 * li + 1, 1)))?;
+                let slot = if spin {
+                    w.ar.spin_slot(c).put
+                } else if put {
+                    w.ar.next_slot(c, t * D)
+                } else {
+                    std::ptr::null_mut()
+                };
                 self.moe_rows(l, &mut w.sc[c], t, k, ne, slot, li, c, pos0)?;
             }
-            {
+            if spin {
+                self.spin_inject(w, t, false, [false; 2])?;
+            } else {
                 let (a, b) = w.sc.split_at_mut(1);
                 if xinj() {
                     let (sa, sb) = (&mut a[0], &mut b[0]);
@@ -521,28 +603,91 @@ impl<'a> TpEngine<'a> {
                 }
             }
         }
-        if !head {
+        if head == Head::No {
             return Ok(());
         }
         let w = st.win.as_mut().unwrap();
+        let split = w.ar.gr_splits();
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
             let sc = &mut w.sc[c];
-            Engine::gr_t(&self.out_hc[c], sc, t)?;
+            gr_rows(&self.out_hc[c], sc, t, split.then(|| w.ar.gr_slot(c, 2 * self.layers.len(), 2)))?;
             sc.qx.set(&sc.x, t * D)?;
             let n = self.head[c].rows();
             let lg = sc.logits.as_mut().unwrap();
             self.head[c].mvq_t(&sc.x, &sc.qx, lg, t)?;
-            for j in 0..t {
+            for j in 0..if head == Head::Argmax { t } else { 0 } {
                 cu::argmax_shard(&lg.slice(j * n, n), n, &mut sc.am.slice_mut(4 * j, 4)).map_err(e)?;
             }
         }
         Ok(())
     }
 
-    /// The mixer over t rows: one projection launch for all rows, the recurrent / causal core row by row.
-    fn mixer_rows(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, t: usize) -> R<()> {
+    /// T115: the end of an exchange without events on both cards (but where the producer has done it), then the other slot's turn.
+    fn spin_inject(&self, w: &mut WinState, t: usize, mixer: bool, done: [bool; 2]) -> R<()> {
+        for c in 0..2 {
+            if !done[c] {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                let sc = &mut w.sc[c];
+                w.ar.spin_inject(c, if mixer { &sc.o } else { &sc.y }, &mut sc.h, &sc.hc.inj, t).map_err(e)?;
+            }
+        }
+        w.ar.spin_next();
+        Ok(())
+    }
+
+    /// T111: y = W x for t rows, stored at `put` (the exchange slot) too unless that is null. T118: with `fin` (slot, residual, injection weights) the launch
+    /// may finish the exchange itself: true.
+    #[allow(clippy::too_many_arguments)]
+    fn out_rows(
+        &self, out: &DevMat, x: &DeviceBuffer<f32>, qx: &mut Qx, y: &mut DeviceBuffer<f32>, t: usize, put: *mut f32, fin: Option<(cu::XSlot, &mut DeviceBuffer<f32>, &DeviceBuffer<f32>)>,
+    ) -> R<bool> {
+        if put.is_null() {
+            return out.mvx_t(x, qx, y, t).map(|_| false);
+        }
+        if let DevMat::Q8Planes(w, r, k) = out {
+            // the launch quantises x itself where `matvec_x` does (T012)
+            let own = t <= 2;
+            if !own {
+                qx.set(x, t * k)?;
+            }
+            if let Some((s, h, inj)) = fin {
+                if w.rows_inj(own.then_some(x), &qx.q, &qx.d, &s, h, inj, *r, *k, t).map_err(e)? {
+                    return Ok(true);
+                }
+            }
+            if w.rows_put(own.then_some(x), &qx.q, &qx.d, y, put, *r, *k, t).map_err(e)? {
+                return Ok(false);
+            }
+        }
+        out.mvx_t(x, qx, y, t)?;
+        cu::copy_to(put, y, t * out.rows()).map_err(e)?;
+        Ok(false)
+    }
+
+    /// The mixer over t rows: one projection launch for all rows, the recurrent / causal core row by row. `put`: `out_rows`;
+    /// `lazy`: T112, the recurrent layers' three launches; `x`: T118, the exchange the output projection may finish: true if it did.
+    #[allow(clippy::too_many_arguments)]
+    fn mixer_rows(&self, l: &TpLayer, ls: &mut LayerState, sc: &mut Scratch, t: usize, put: *mut f32, x: Option<cu::XSlot>, lazy: bool) -> R<bool> {
         match (&l.mixer, &mut ls.mix) {
+            (Mixer::GdnPacked { proj: DevMat::Q8Planes(pw, pr, pk), rows: [r0, r1, r2, _], w, out: DevMat::Q8Planes(ow, or, ok) }, MixState::Gdn(gs)) if lazy => {
+                let ctl = sc.pos.slice(WMAX, CTL);
+                let own = t <= 2;
+                if !own {
+                    sc.qx.set(&sc.x, t * pk)?;
+                }
+                cu::gdn_proj_conv(pw, w, gs, own.then_some(&sc.x), &sc.qx.q, &sc.qx.d, &mut sc.big, *pr, *pk, t, &ctl).map_err(e)?;
+                cu::gdn_window_lazy(w, gs, &sc.big, *pr, *r0, r0 + r1, r0 + r1 + r2, &mut sc.qx.q, &mut sc.qx.d, t, EPS, &ctl).map_err(e)?;
+                if put.is_null() {
+                    ow.matvec_t(&sc.qx.q, &sc.qx.d, &mut sc.o, *or, *ok, t).map_err(e).map(|_| false)
+                } else if x.map_or(Ok(false), |x| ow.rows_inj(None, &sc.qx.q, &sc.qx.d, &x, &mut sc.h, &sc.hc.inj, *or, *ok, t)).map_err(e)? {
+                    Ok(true)
+                } else if ow.rows_put(None, &sc.qx.q, &sc.qx.d, &mut sc.o, put, *or, *ok, t).map_err(e)? {
+                    Ok(false)
+                } else {
+                    Err("T111: the output projection has no merged kernel".into())
+                }
+            }
             (Mixer::GdnPacked { proj, rows, w, out }, MixState::Gdn(gs)) => {
                 let pr = proj.rows();
                 proj.mvx_t(&sc.x, &mut sc.qx, &mut sc.big, t)?;
@@ -550,7 +695,7 @@ impl<'a> TpEngine<'a> {
                 let ok = out.k();
                 if cu::gdn_win() {
                     cu::gdn_window(w, gs, &sc.big, pr, r0, r0 + r1, r0 + r1 + r2, &mut sc.core, ok, t, EPS).map_err(e)?;
-                    return out.mvx_t(&sc.core, &mut sc.qx, &mut sc.o, t);
+                    return self.out_rows(out, &sc.core, &mut sc.qx, &mut sc.o, t, put, x.map(|x| (x, &mut sc.h, &sc.hc.inj)));
                 }
                 for j in 0..t {
                     let b = j * pr;
@@ -561,7 +706,7 @@ impl<'a> TpEngine<'a> {
                     let dst = if j + 1 == t && t >= 2 && cu::gdn_live_last() { None } else { Some(j) };
                     cu::gdn_step_bank(w, gs, src, dst, &raw, &z, &bt, &al, &mut sc.core.slice_mut(j * ok, ok), EPS).map_err(e)?;
                 }
-                out.mvx_t(&sc.core, &mut sc.qx, &mut sc.o, t)
+                self.out_rows(out, &sc.core, &mut sc.qx, &mut sc.o, t, put, x.map(|x| (x, &mut sc.h, &sc.hc.inj)))
             }
             (Mixer::AttnPacked { proj, rows, q_norm, k_norm, out }, MixState::Attn(ast)) => {
                 let pr = proj.rows();
@@ -582,13 +727,13 @@ impl<'a> TpEngine<'a> {
                 }
                 sc.moe_join(sel)?;
                 self.qsa_rows(l, ls, sc, t, &sc.big as *const _, pr, ok, sel)?;
-                out.mvx_t(&sc.mid, &mut sc.qx, &mut sc.o, t)
+                self.out_rows(out, &sc.mid, &mut sc.qx, &mut sc.o, t, put, x.map(|x| (x, &mut sc.h, &sc.hc.inj)))
             }
             _ => Err("verify windows need the packed planar mixers (WM_Q8_PLANES=1, WM_GDN_PACK / WM_ATTN_PACK on)".into()),
         }
     }
 
-    /// Routed + shared experts over t rows (row by row for now; grouping across rows is the next step).
+    /// Routed + shared experts over t rows; `put`: the exchange slot, or null.
     #[allow(clippy::too_many_arguments)]
     fn moe_rows(&self, l: &TpLayer, sc: &mut Scratch, t: usize, k: usize, ne: usize, put: *mut f32, li: usize, card: usize, pos0: usize) -> R<()> {
         let rr = l.router.rows();
@@ -635,6 +780,15 @@ impl<'a> TpEngine<'a> {
                 }
             }
             cu::moe_gate_up_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
+            if branch && rowk() && cu::moe_join() {
+                // T113: the shared expert is ready long before the routed ones are: their last kernel adds it
+                sc.moe_join(br)?;
+                cu::moe_down_add_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t, &sc.o, &sc.logits_r, rr, ne, put).map_err(e)?;
+                if super::route::dump_on() {
+                    super::route::observe(li, card, pos0, t, &sc.logits_r, rr, ne, &sc.ids, &sc.wts)?;
+                }
+                return Ok(());
+            }
             cu::moe_down_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t).map_err(e)?;
         }
         if !branch {

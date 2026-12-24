@@ -1276,6 +1276,46 @@ fn window_test(args: &[String]) -> Result<(), String> {
     if kept_ok != kept_rows {
         return Err("rollback changed the state".into());
     }
+    // T112: windows of up to 8 rows mixed with what else reads or replaces the recurrent state: single tokens, checkpoints, restores
+    let mut f = en.new_state()?;
+    for &t in &prompt {
+        en.forward(&mut f, t)?;
+    }
+    let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let (mut i, mut step, mut n, mut ok, mut restores) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    while i < seq.len() {
+        step += 1;
+        let wrong = |j: usize| (seq[i.min(seq.len() - 1)] + 77 + j as u32) % 248_000;
+        match step % 5 {
+            0 => {
+                n += 1;
+                ok += same(&en.forward(&mut f, seq[i])?.logits, &serial[i]) as usize;
+                i += 1;
+            }
+            3 => {
+                // a detour the state must forget: a partly kept window of wrong tokens
+                let ck = en.checkpoint(&mut f)?.ok_or("no checkpoint")?;
+                en.forward_window_pending(&mut f, &(0..5).map(wrong).collect::<Vec<_>>())?;
+                en.window_accept(&mut f, 1 + step % 4)?;
+                en.restore(&mut f, &ck)?;
+                restores += 1;
+            }
+            _ => {
+                let t = 1 + (step * 5) % 8;
+                let keep = (1 + (step * 3) % t).min(seq.len() - i);
+                let win: Vec<u32> = (0..t).map(|j| if j < keep { seq[i + j] } else { wrong(j) }).collect();
+                let lw = en.forward_window_pending(&mut f, &win)?;
+                en.window_accept(&mut f, keep)?;
+                n += keep;
+                ok += (0..keep).filter(|&j| same(&lw[j], &serial[i + j])).count();
+                i += keep;
+            }
+        }
+    }
+    eprintln!("mixed with single tokens and {restores} restores: {ok}/{n} kept rows bitwise equal over {step} steps");
+    if ok != n {
+        return Err("a window mixed with other steps changed the state".into());
+    }
     // timing: windows of T vs T serial forwards, continuing from the current state
     for t in 1..=8usize {
         let toks: Vec<u32> = seq[..t].to_vec();

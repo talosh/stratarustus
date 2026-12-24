@@ -256,6 +256,8 @@ pub struct TpState {
     pub enqueue_us: f64,
     /// RC2-G2: per-card top-k outputs, created on first use.
     topk: Vec<topk::TopkBuf>,
+    /// T112: (bank, rows kept) of the last window, which the recurrent layers' `s` and `conv` do not hold yet (`gdn_settle`)
+    gdn_open: Option<(usize, usize)>,
     /// RC2-G11: single-token staging, created on first use (`WM_TOK_STAGE=0`: the synchronous uploads).
     tok: Option<TokStage>,
 }
@@ -627,8 +629,35 @@ impl<'a> TpEngine<'a> {
         }
         v
     }
+    /// T112: whether this engine's verify windows keep a lazy recurrent state.
+    fn gdn_lazy(&self) -> bool {
+        let planes = |m: &DevMat| matches!(m, DevMat::Q8Planes(..));
+        cu::gdn_lazy() && self.layers.iter().flatten().all(|l| match &l.mixer {
+            Mixer::Gdn { .. } => false,
+            Mixer::GdnPacked { proj, out, .. } => planes(proj) && planes(out),
+            _ => true,
+        })
+    }
+    /// T112: the kept rows of the last window go into the recurrent layers' own buffers: before anything but a window reads them.
+    fn gdn_settle(&self, st: &mut TpState) -> R<()> {
+        let Some((bank, rows)) = st.gdn_open else { return Ok(()) };
+        if st.win.as_ref().is_some_and(|w| w.is_pending()) {
+            return Err("the recurrent state is read while a window is pending".into());
+        }
+        for pair in st.layers.iter_mut() {
+            for (c, ls) in pair.iter_mut().enumerate() {
+                if let MixState::Gdn(g) = &mut ls.mix {
+                    cu::set_device(self.devs[c]).map_err(e)?;
+                    g.settle(bank, rows).map_err(e)?;
+                }
+            }
+        }
+        st.gdn_open = None;
+        Ok(())
+    }
     /// Q6F-I1: host copy of the state at its current position (prompt-end checkpoint).
     pub fn checkpoint(&self, st: &mut TpState) -> R<TpCheckpoint> {
+        self.gdn_settle(st)?;
         for &d in &self.devs {
             cu::set_device(d).map_err(e)?;
             cu::synchronize().map_err(e)?;
@@ -693,6 +722,7 @@ impl<'a> TpEngine<'a> {
         self.set_mrope(st, None)?;
         st.img = None;
         st.pf = None;
+        st.gdn_open = None;
         if let Some(w) = st.win.as_mut() {
             w.drop_pending();
         }
@@ -743,6 +773,7 @@ impl<'a> TpEngine<'a> {
                 cu::set_device(d).map_err(e)?;
                 cu::stream_synchronize().map_err(e)?;
             }
+            st.gdn_open = None;
             st.pos = ck.pos;
             st.ple.truncate_tokens(ck.pos);
             st.ple.pos = ck.pos.saturating_sub(1);
@@ -759,6 +790,7 @@ impl<'a> TpEngine<'a> {
             cu::set_device(devs[c]).map_err(e)?;
             b.copy_from(h).map_err(e)?;
         }
+        st.gdn_open = None;
         st.pos = ck.pos;
         st.ple.truncate_tokens(ck.pos);
         st.ple.pos = ck.pos.saturating_sub(1);
@@ -929,7 +961,7 @@ impl<'a> TpEngine<'a> {
             }
             _ => None,
         };
-        Ok(TpState { layers, img: None, mrope: vec![], ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, pool_deferred: lazy, mtp, topk: vec![], tok: None, promote: opts.promote, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps && !route::dump_on() && route::replay().is_none() && !route::calib_on() })
+        Ok(TpState { layers, img: None, mrope: vec![], ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, pool_deferred: lazy, mtp, topk: vec![], gdn_open: None, tok: None, promote: opts.promote, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps && !route::dump_on() && route::replay().is_none() && !route::calib_on() })
     }
 
     /// V1: the rotary positions of cells 0 .. tab.len() / 3 (t, h, w), or None for the identity (text). The table is
@@ -1291,13 +1323,17 @@ impl<'a> TpEngine<'a> {
         if !Self::kv_paged(st) {
             return Ok(false);
         }
+        self.gdn_settle(st)?;
         self.trim(st);
         for pair in st.layers.iter_mut() {
             for (c, ls) in pair.iter_mut().enumerate() {
                 cu::set_device(self.devs[c]).map_err(e)?;
                 match &mut ls.mix {
                     MixState::Attn(a) if a.paged.is_some() => a.pool_release().map_err(e)?,
-                    MixState::Gdn(g) => g.bank.clear(),
+                    MixState::Gdn(g) => {
+                        g.bank.clear();
+                        g.lazy = None; // (the window graphs that knew its address went with `trim`)
+                    }
                     _ => {}
                 }
             }
@@ -1576,6 +1612,7 @@ impl<'a> TpEngine<'a> {
     fn prepare(&self, st: &mut TpState, token: u32) -> R<()> {
         let pos = st.pos;
         assert!(pos < st.cap, "context limit {} (state capacity)", st.cap);
+        self.gdn_settle(st)?;
         self.kv_pool_ready(st)?;
         self.kv_grow(st, pos + 1)?;
         st.ple.push_token(token);

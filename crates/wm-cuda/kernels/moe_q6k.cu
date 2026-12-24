@@ -383,6 +383,40 @@ __global__ void __launch_bounds__(256) moe_down_pt_k(const uint8_t* __restrict__
     acc = warp_sum(acc);
     if (lane == 0) y[d] = acc;
 }
+// T113 (sm_70+): moe_down_pt_k with gated_add_rows_k behind it: y = experts + sigmoid(lg [t][ne]) * o, the 8 outputs of a CTA stored by one warp,
+// in y and in the other card's exchange slot (`put`, or null). Same expressions: bitwise.
+template <int NB, int K>
+__global__ void __launch_bounds__(256) moe_down_add_k(const uint8_t* __restrict__ down, const int* __restrict__ ids, const float* __restrict__ w,
+                                                      const float* __restrict__ a, float* __restrict__ y, int dim, const float* __restrict__ o,
+                                                      const float* __restrict__ lg, int rr, int ne, float* __restrict__ put) {
+    constexpr int ff = NB * QK;
+    __shared__ __align__(16) float as[K * ff];
+    __shared__ __align__(16) float ys[8];
+    const int t = blockIdx.x, lane = threadIdx.x & 31, wp = threadIdx.x >> 5, d0 = blockIdx.y * 8, d = d0 + wp;
+    const float gl = __ldg(lg + (size_t) t * rr + ne), ov = __ldg(o + (size_t) t * dim + d);
+    ids += t * K;
+    w += t * K;
+    a += (size_t) t * K * ff;
+    for (int i = threadIdx.x; i < K * ff; i += 256) as[i] = a[i];
+    __syncthreads();
+    const int h = lane >> 4, m = lane & 15;
+    float acc = 0.f;
+#pragma unroll
+    for (int jb = h; jb < K * NB; jb += 2) {
+        const int j = jb / NB, b = jb % NB;
+        const size_t gi = ((size_t) __ldg(ids + j) * dim + d) * NB + b;
+        acc += __ldg(w + j) * q6k_block_dot16(q6s_blk(down, gi), q6s_d(down, gi), as + j * ff + b * QK, m);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) ys[wp] = acc + 1.f / (1.f + __expf(-gl)) * ov;
+    __syncthreads();
+    if (threadIdx.x < 2) {
+        const float4 v = ((const float4*) ys)[threadIdx.x];
+        const size_t at = (size_t) t * dim + d0 + 4 * threadIdx.x;
+        *(float4*) (y + at) = v;
+        if (put) *(float4*) (put + at) = v;
+    }
+}
 // PP-12: a forced expert list (route replay). route_warp's arithmetic with the selection replaced by `forced` in its
 // order: the same max over all 256 logits, the same __expf(logit - max) per expert, the same sequential sum and
 // division. With forced == the native ordered ids the outputs are bit-identical to moe_route_warp_k.
@@ -622,6 +656,15 @@ extern "C" int wm_moe_down_q6k_pt(const void* down, const int* ids, const float*
         moe_down_pt_k<2, 8><<<dim3(t, (dim + 7) / 8), 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
     else
         return 1;
+    return (int) cudaGetLastError();
+}
+// T113: o [t][dim] the shared expert, lg [t][rr] the router's rows (the shared expert's gate at ne)
+extern "C" int wm_moe_down_add_q6k_pt(const void* down, const int* ids, const float* w, const float* a, float* y, int ff, int dim, int k, int t, const float* o, const float* lg, int rr, int ne,
+                                      float* put, void* s) {
+    if (k != 8 || t < 1 || t > 8 || dim % 8 || (ff != 256 && ff != 512)) return 1;
+    const dim3 g(t, dim / 8);
+    if (ff == 256) moe_down_add_k<1, 8><<<g, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim, o, lg, rr, ne, put);
+    else moe_down_add_k<2, 8><<<g, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim, o, lg, rr, ne, put);
     return (int) cudaGetLastError();
 }
 // A4: ids / w [t][8] from router logits rows [t][rr] (n_exp = 256)

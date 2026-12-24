@@ -1,0 +1,5 @@
+reference: 900 tokens
+foreground: 223 tokens, all as in the reference: True; longest pause 69 ms; last line: ERR forward: the cards' exchange timed out (T115); windows use events from now on
+  engine: ended with 1
+background: 391 tokens, then: JERR g1 the cards' exchange timed out (T115); windows use events from now on
+  foreground after it: 900 tokens, as in the reference: True, 240 t/s (with events); ['DONE', '900', '1500', '447.1', '3750.5', 'length', '514', '800']

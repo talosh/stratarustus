@@ -694,3 +694,220 @@ extern "C" int wm_gdn_replay(float* S, float* conv, int nk, int nv, int keep, fl
 #undef GR
     return (int) cudaGetLastError();
 }
+
+namespace {
+// ---- T112: the window with its log in two banks. S holds the state before the last window and that window's bank its rows, so the launch
+// first applies the rows that were kept (gdn_replay_k's operations), stores the state they lead to, and then runs its own rows, which go to the
+// other bank: no copy of the old state, no replay launch. The conv runs in the input projection (q8p_rows_k). The outputs leave as
+// quantize_x_k's codes and scales: a warp holds one 32-block of a row. Same operations on the same values in the same order: bitwise.
+constexpr int LR = 8;   // rows a bank holds
+// one bank: hist [3 + LR][C], k [LR][NK][128], d [LR][NV][128], dc [LR][NV], padded to 32 values
+struct Bank {
+    const float *k, *d, *dc;
+    __device__ __forceinline__ Bank(const float* log, int b, int NK, int NV) {
+        const int C = DK * 2 * NK + DV * NV;
+        const float* p = log + (size_t) b * size(NK, NV);
+        k = p + (size_t) (3 + LR) * C, d = k + (size_t) LR * NK * DK, dc = d + (size_t) LR * NV * DV;
+    }
+    __host__ __device__ static size_t size(int NK, int NV) {
+        return (size_t) (3 + LR) * (DK * 2 * NK + DV * NV) + (size_t) LR * (NK * DK + NV * DV) + (size_t) (LR * NV + 31) / 32 * 32;
+    }
+};
+// 64 CTAs of P warps, each CTA 32 columns of a V head: warp w holds kk in [w KP, (w + 1) KP) of the state in registers, so P warps request it (one warp has only
+// about 32 loads in flight), and gdn_rec_keep_k's scheme runs the rows: all warps update their part at once, then extend the two running sums (the row's output,
+// the next row's s . k) in turn. The rows' outputs are finished by different warps. Only their norm needs the head's other columns: its four CTAs swap partial
+// sums through `ex` [part][row] = {sum, tag} (8 bytes, one store); a reader waits for the tag, which is new for every window. All 64 CTAs are resident at
+// once, so nobody waits for one that cannot start.
+// ctl: {bank of this window, rows kept of the other bank (0: S is settled), start of the conv state (q8p_rows_k), tag}. c [T][ld]: the conv outputs.
+template <int KP>
+__device__ __forceinline__ void apply_rows(float* s, int np, int k0, const float (*kp)[DK], const float* dcp, const float (*dp)[32], int lane) {
+#pragma unroll 1
+    for (int i = 0; i < np; ++i) {
+        const float c = dcp[i], d = dp[i][lane];
+#pragma unroll
+        for (int kk = 0; kk < KP; kk += 4) {
+            const float4 v = *(const float4*) &kp[i][k0 + kk];
+            s[kk] = fmaf(s[kk], c, v.x * d), s[kk + 1] = fmaf(s[kk + 1], c, v.y * d), s[kk + 2] = fmaf(s[kk + 2], c, v.z * d), s[kk + 3] = fmaf(s[kk + 3], c, v.w * d);
+        }
+    }
+}
+// a bank's first `np` rows of K head kh and V head j (32 columns from t0 on) into shared memory, by 128 threads
+__device__ __forceinline__ void stage_rows(const Bank& b, int np, int NK, int NV, int j, int t0, float (*kp)[DK], float* dcp, float (*dp)[32]) {
+    const int kh = j % NK, tid = threadIdx.x;
+    float kv[LR], dv[2] = {0.f, 0.f}, dc = 0.f;
+    const int r0 = tid >> 5;   // warp w: rows w and w + 4 of the deltas
+#pragma unroll
+    for (int i = 0; i < LR; ++i)
+        if (i < np) kv[i] = b.k[(size_t) (i * NK + kh) * DK + tid];
+#pragma unroll
+    for (int u = 0; u < 2; ++u)
+        if (r0 + 4 * u < np) dv[u] = b.d[(size_t) ((r0 + 4 * u) * NV + j) * DV + t0 + (tid & 31)];
+    if (tid < np) dc = b.dc[tid * NV + j];
+#pragma unroll
+    for (int i = 0; i < LR; ++i)
+        if (i < np) kp[i][tid] = kv[i];
+#pragma unroll
+    for (int u = 0; u < 2; ++u)
+        if (r0 + 4 * u < np) dp[r0 + 4 * u][tid & 31] = dv[u];
+    if (tid < np) dcp[tid] = dc;
+}
+template <int T>
+__global__ void __launch_bounds__(128) gdn_win2_k(const float* __restrict__ c, const float* __restrict__ z, const float* __restrict__ bv, const float* __restrict__ av, int ld,
+                                                  const float* __restrict__ A, const float* __restrict__ dt_bias, const float* __restrict__ norm, float* __restrict__ S,
+                                                  int8_t* __restrict__ xq, float* __restrict__ xd, float eps, int NK, int NV, float* __restrict__ log, const int* __restrict__ ctl) {
+    constexpr int P = 4, KP = DK / P;
+    __shared__ __align__(16) float q[T][DK], k[T][DK], kp[LR][DK];
+    __shared__ float dp[LR][32], dec[T], bet[T], dcp[LR], sh[2][T][4], cs[32], co[T][32];
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, j = blockIdx.x >> 2, part = blockIdx.x & 3, t = part * 32 + lane, kh = j % NK, k0 = w * KP;
+    float* Sj = S + (size_t) j * DK * DV + (size_t) k0 * DV + t;
+    const int cur = ctl[0], np = ctl[1], tag = ctl[3];
+    float s[KP], qv[T], kv[T], vv[T];
+#pragma unroll
+    for (int i = 0; i < T; ++i) {
+        const float* cr = c + (size_t) i * ld;
+        qv[i] = __ldg(cr + kh * DK + tid), kv[i] = __ldg(cr + NK * DK + kh * DK + tid), vv[i] = __ldg(cr + 2 * NK * DK + j * DV + t);
+    }
+    const float dt0 = __ldg(dt_bias + j), A0 = __ldg(A + j), a0 = tid < T ? __ldg(av + (size_t) tid * ld + j) : 0.f, b0 = tid < T ? __ldg(bv + (size_t) tid * ld + j) : 0.f;
+    // rows w, w + 4 are finished by this warp
+    const float nt = __ldg(norm + t), z0 = w < T ? __ldg(z + (size_t) w * ld + j * DV + t) : 0.f, z1 = w + 4 < T ? __ldg(z + (size_t) (w + 4) * ld + j * DV + t) : 0.f;
+#pragma unroll
+    for (int kk = 0; kk < KP; ++kk) s[kk] = Sj[kk * DV];
+    const Bank lb(log, cur, NK, NV);
+    float *lk = (float*) lb.k, *ldl = (float*) lb.d, *ldc = (float*) lb.dc;
+    stage_rows(Bank(log, 1 - cur, NK, NV), np, NK, NV, j, part * 32, kp, dcp, dp);
+    if (tid < T) {
+        const float a = a0 + dt0;
+        const float g = A0 * (a > 20.f ? a : log1pf(__expf(a)));
+        const float dy = __expf(g);
+        dec[tid] = dy;
+        bet[tid] = sigm(b0);
+        if (part == 0) ldc[tid * NV + j] = dy;
+    }
+    auto wsum = [&](float v) {
+#pragma unroll
+        for (int x = 16; x > 0; x >>= 1) v += __shfl_xor_sync(0xffffffffu, v, x);
+        return v;
+    };
+#pragma unroll
+    for (int i = 0; i < T; ++i) {
+        const float a = wsum(qv[i] * qv[i]), b = wsum(kv[i] * kv[i]);
+        if (lane == 0) sh[0][i][w] = a, sh[1][i][w] = b;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < T; ++i) {
+        q[i][tid] = qv[i] * rsqrtf(sh[0][i][0] + sh[0][i][1] + sh[0][i][2] + sh[0][i][3] + 1e-6f) * rsqrtf((float) DK);
+        const float kn = kv[i] * rsqrtf(sh[1][i][0] + sh[1][i][1] + sh[1][i][2] + sh[1][i][3] + 1e-6f);
+        k[i][tid] = kn;
+        if (part == 0 && j < NK) lk[(size_t) (i * NK + kh) * DK + tid] = kn;
+    }
+    apply_rows<KP>(s, np, k0, kp, dcp, dp, lane);
+    if (np > 0)
+#pragma unroll
+        for (int kk = 0; kk < KP; ++kk) Sj[kk * DV] = s[kk];
+    __syncthreads();
+    float4 q4[KP / 4], n4[KP / 4];
+#pragma unroll
+    for (int u = 0; u < KP / 4; ++u) n4[u] = *(const float4*) &k[0][k0 + 4 * u];
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        if (w == p) {
+            float a = p ? cs[lane] : 0.f;
+#pragma unroll
+            for (int u = 0; u < KP / 4; ++u) a = fmaf(s[4 * u], n4[u].x, a), a = fmaf(s[4 * u + 1], n4[u].y, a), a = fmaf(s[4 * u + 2], n4[u].z, a), a = fmaf(s[4 * u + 3], n4[u].w, a);
+            cs[lane] = a;
+        }
+        __syncthreads();
+    }
+#pragma unroll 1
+    for (int i = 0; i < T; ++i) {
+        const float decay = dec[i], delta = (vv[i] - decay * cs[lane]) * bet[i];
+        if (w == P - 1) ldl[(size_t) (i * NV + j) * DV + t] = delta;
+        // this row's update with the k values that extended the last sum, then the next row's
+#pragma unroll
+        for (int u = 0; u < KP / 4; ++u) {
+            s[4 * u] = fmaf(s[4 * u], decay, n4[u].x * delta), s[4 * u + 1] = fmaf(s[4 * u + 1], decay, n4[u].y * delta);
+            s[4 * u + 2] = fmaf(s[4 * u + 2], decay, n4[u].z * delta), s[4 * u + 3] = fmaf(s[4 * u + 3], decay, n4[u].w * delta);
+            q4[u] = *(const float4*) &q[i][k0 + 4 * u];
+            if (i + 1 < T) n4[u] = *(const float4*) &k[i + 1][k0 + 4 * u];
+        }
+        __syncthreads();   // everybody has read cs
+#pragma unroll
+        for (int p = 0; p < P; ++p) {
+            if (w == p) {
+                float o = p ? co[i][lane] : 0.f, a = p ? cs[lane] : 0.f;
+#pragma unroll
+                for (int u = 0; u < KP / 4; ++u) {
+                    o = fmaf(s[4 * u], q4[u].x, o), a = fmaf(s[4 * u], n4[u].x, a), o = fmaf(s[4 * u + 1], q4[u].y, o), a = fmaf(s[4 * u + 1], n4[u].y, a);
+                    o = fmaf(s[4 * u + 2], q4[u].z, o), a = fmaf(s[4 * u + 2], n4[u].z, a), o = fmaf(s[4 * u + 3], q4[u].w, o), a = fmaf(s[4 * u + 3], n4[u].w, a);
+                }
+                co[i][lane] = o, cs[lane] = a;
+            }
+            __syncthreads();
+        }
+    }
+    int2* ex = (int2*) (log + 2 * Bank::size(NK, NV)) + j * 4 * LR;
+#pragma unroll
+    for (int u = 0; u < (T + 3) / 4; ++u) {
+        const int i = w + 4 * u;
+        if (i >= T) break;
+        const float out = co[i][lane], ps = wsum(out * out);
+        if (lane == 0) __asm__ volatile("st.volatile.global.v2.b32 [%0], {%1, %2};" : : "l"(ex + part * LR + i), "r"(__float_as_int(ps)), "r"(tag) : "memory");
+        int2 r;
+        int all;
+        do {   // volatile: past the L1, which may keep what an earlier read of the line found
+            __asm__ volatile("ld.volatile.global.v2.b32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(ex + (lane & 3) * LR + i) : "memory");
+            all = __all_sync(0xffffffffu, r.y == tag);
+        } while (!all);
+        const float g = __int_as_float(r.x);
+        const float ms = (__shfl_sync(0xffffffffu, g, 0) + __shfl_sync(0xffffffffu, g, 1) + __shfl_sync(0xffffffffu, g, 2) + __shfl_sync(0xffffffffu, g, 3)) / (float) DV;
+        const float v = out * rsqrtf(ms + eps) * nt * sigm(u ? z1 : z0);
+        float a = fabsf(v);
+#pragma unroll
+        for (int x = 16; x > 0; x >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, x));
+        const float d = a / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+        xq[(size_t) i * NV * DV + j * DV + t] = (int8_t) __float2int_rn(v * id);
+        if (lane == 0) xd[(i * NV + j) * (DV / 32) + part] = d;
+    }
+}
+// S and the conv state <- the state after `np` rows of bank `b` (what the next window would start from)
+__global__ void __launch_bounds__(128) gdn_settle_k(float* __restrict__ S, float* __restrict__ cst, int NK, int NV, const float* __restrict__ log, int b, int np) {
+    constexpr int KP = 32;
+    __shared__ __align__(16) float kp[LR][DK];
+    __shared__ float dp[LR][32], dcp[LR];
+    const int tid = threadIdx.x, lane = tid & 31, j = blockIdx.x >> 2, t = (blockIdx.x & 3) * 32 + lane, k0 = (tid >> 5) * KP, C = DK * 2 * NK + DV * NV;
+    const float* hist = log + (size_t) b * Bank::size(NK, NV);
+    for (int ch = blockIdx.x * 128 + tid; ch < C; ch += gridDim.x * 128)
+#pragma unroll
+        for (int i = 0; i < 3; ++i) cst[i * C + ch] = hist[(size_t) (np + i) * C + ch];
+    if (np == 0) return;
+    float* Sj = S + (size_t) j * DK * DV + (size_t) k0 * DV + t;
+    float s[KP];
+#pragma unroll
+    for (int kk = 0; kk < KP; ++kk) s[kk] = Sj[kk * DV];
+    stage_rows(Bank(log, b, NK, NV), np, NK, NV, j, t - lane, kp, dcp, dp);
+    __syncthreads();
+    apply_rows<KP>(s, np, k0, kp, dcp, dp, lane);
+#pragma unroll
+    for (int kk = 0; kk < KP; ++kk) Sj[kk * DV] = s[kk];
+}
+}  // namespace
+
+// two banks, then the output norm's exchange [nv][4 parts][8 rows] of 8 bytes; zeroed before its first window
+extern "C" size_t wm_gdn_log_values(int nk, int nv) { return 2 * Bank::size(nk, nv) + (size_t) nv * 4 * LR * 2; }
+extern "C" size_t wm_gdn_bank_values(int nk, int nv) { return Bank::size(nk, nv); }
+// The window's rows (1..8) from the projection that ran the conv (c at 0, z / b / a at their offsets, stride ld): codes xq [t][nv * 128] and scales xd.
+extern "C" int wm_gdn_window2(const float* p, int ld, int zo, int bo, int ao, const float* A, const float* dt_bias, const float* norm, float* S, int8_t* xq, float* xd, float eps, int nk, int nv,
+                              int t, float* log, const int* ctl, void* stream) {
+    cudaStream_t s = (cudaStream_t) stream;
+    if (nv % nk) return 1;
+#define GW(T) case T: gdn_win2_k<T><<<4 * nv, 128, 0, s>>>(p, p + zo, p + bo, p + ao, ld, A, dt_bias, norm, S, xq, xd, eps, nk, nv, log, ctl); break;
+    switch (t) { GW(1) GW(2) GW(3) GW(4) GW(5) GW(6) GW(7) GW(8) default: return 1; }
+#undef GW
+    return (int) cudaGetLastError();
+}
+extern "C" int wm_gdn_settle(float* S, float* conv, int nk, int nv, const float* log, int bank, int rows, void* stream) {
+    if (rows < 0 || rows > LR || bank < 0 || bank > 1) return 1;
+    gdn_settle_k<<<4 * nv, 128, 0, (cudaStream_t) stream>>>(S, conv, nk, nv, log, bank, rows);
+    return (int) cudaGetLastError();
+}

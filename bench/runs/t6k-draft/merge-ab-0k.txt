@@ -1,0 +1,11 @@
+  run EXE=strata-wm.t113a WM_MIX_PUT=0 WM_GDN_LAZY=0 WM_MOE_JOIN=0: 266.4 t/s
+  run EXE=strata-wm.t113a: 276.0 t/s
+  run EXE=strata-wm.t113a WM_MOE_JOIN=0: 273.3 t/s
+  run EXE=strata-wm.t113a WM_MOE_JOIN=0: 273.1 t/s
+  run EXE=strata-wm.t113a: 275.1 t/s
+  run EXE=strata-wm.t113a WM_MIX_PUT=0 WM_GDN_LAZY=0 WM_MOE_JOIN=0: 264.4 t/s
+EXE=strata-wm.t113a WM_MIX_PUT=0 WM_GDN_LAZY=0 WM_MOE_JOIN=0  265.40 t/s | window: stage  102 launch  498 wait  8305 | drafter pass: stage  20 launch  334 wait  101 us
+EXE=strata-wm.t113a  275.56 t/s | window: stage  102 launch  502 wait  8017 | drafter pass: stage  21 launch  337 wait   65 us
+EXE=strata-wm.t113a WM_MOE_JOIN=0  273.18 t/s | window: stage  102 launch  498 wait  8103 | drafter pass: stage  21 launch  337 wait   66 us
+EXE=strata-wm.t113a: +3.62% over EXE=strata-wm.t113a WM_MIX_PUT=0 WM_GDN_LAZY=0 WM_MOE_JOIN=0 (paired, n=24); same tokens: True
+EXE=strata-wm.t113a WM_MOE_JOIN=0: +2.81% over EXE=strata-wm.t113a WM_MIX_PUT=0 WM_GDN_LAZY=0 WM_MOE_JOIN=0 (paired, n=24); same tokens: True

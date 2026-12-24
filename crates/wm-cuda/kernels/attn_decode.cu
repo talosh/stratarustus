@@ -547,10 +547,10 @@ __global__ void __launch_bounds__(B) attn_sel_pv3_k(const float* __restrict__ sc
         if (d0 + t == 0) pp[0] = m[k], pp[1] = z[k];
     }
 }
-// `WM_ATTN_V3=1` (opt-in): the two kernels above for decode windows with an f16 KV
+// T106: the two kernels above for decode windows with an f16 KV; `WM_ATTN_V3` forces them off (0) or on, unset: on from sm_75 (never measured on a P5000)
 static int g_v3 = -1;   // bench/kern/pv_bench.cu sets it
 static bool v3() {
-    if (g_v3 < 0) { const char* e = getenv("WM_ATTN_V3"); g_v3 = e && e[0] == '1'; }
+    if (g_v3 < 0) { const char* e = getenv("WM_ATTN_V3"); g_v3 = e ? e[0] != '0' : wm_cc() >= 75; }
     return g_v3;
 }
 static bool hg() {

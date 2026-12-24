@@ -820,10 +820,10 @@ __global__ void __launch_bounds__(128) prep3_k(float* __restrict__ q, const floa
     const float y = norm_rope3(x, key ? kn : qn, key ? g0 : p, rope_dims, base, eps, sh, buf, cs);
     if (key) comp[(size_t) (g0 / GRP) * IHD + d] = __float2half_rn(y); else qh[d] = y;
 }
-// `WM_QSA_V3=1` (opt-in): decode windows of up to 6 rows with BF16 weights and f16 keys. The selection is the critical path of an attention layer once
+// T104 (`WM_QSA_V3` forces it off (0) or on, unset: on from sm_75, never measured on a P5000): decode windows of up to 6 rows with BF16 weights and f16 keys. The selection is the critical path of an attention layer once
 // the context is long: it waits for loads one at a time, on 2-18 of 72 SMs.
 inline bool v3_on(int t, int wf32) {
-    static const bool on = [] { const char* e = std::getenv("WM_QSA_V3"); return e && e[0] == '1'; }();
+    static const bool on = [] { const char* e = std::getenv("WM_QSA_V3"); return e ? e[0] != '0' : wm_cc() >= 75; }();
     return on && t <= 6 && !wf32 && qsa_comp16_host();
 }
 void mv3(const void* W, const float* x, int x_stride, float* y, int R, const int* pos, int t, int ring, int sparse_only, int b, cudaStream_t s) {

@@ -179,6 +179,10 @@ mod sys {
             down: *const c_void, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int,
             s: *mut c_void,
         ) -> c_int;
+        pub fn wm_moe_down_add_q6k_pt(
+            down: *const c_void, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int, o: *const f32,
+            lg: *const f32, rr: c_int, ne: c_int, put: *mut f32, s: *mut c_void,
+        ) -> c_int;
         pub fn wm_moe_fused_init() -> c_int;
         pub fn wm_moe_fused_q6k_pt(
             gate: *const c_void, up: *const c_void, down: *const c_void, logits: *const f32, rr: c_int, n_exp: c_int, k: c_int, ids: *mut i32,
@@ -639,6 +643,12 @@ impl<T: Copy> Drop for DeviceBuffer<T> {
 // on the P5000s, whose only path is PCIe)
 
 static PEERS: std::sync::Mutex<Vec<([i32; 2], bool)>> = std::sync::Mutex::new(Vec::new());
+/// T108: the drafter's hand-overs go straight into the other card's memory where the cards have NVLink (`WM_MTP_PEER=0`: through the host).
+/// Conversations share those buffers, ordered by card 0's one stream: not beside drafter passes on its side stream (`WM_MTP_SIDE=1`).
+pub fn mtp_peer_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WM_MTP_PEER").as_deref() != Ok("0") && std::env::var("WM_MTP_SIDE").as_deref() != Ok("1"))
+}
 /// The card `d` exchanges with directly, once `peer_link` said yes.
 pub(crate) fn peer_of(d: i32) -> Option<i32> {
     PEERS.lock().unwrap().iter().find(|(p, on)| *on && p.contains(&d)).map(|(p, _)| if p[0] == d { p[1] } else { p[0] })
@@ -891,8 +901,116 @@ pub struct Allreduce2 {
     /// NV1 (mapped mode over NVLink, `peer_link`): card c's partial goes to slots in the other card's memory
     /// (`peer[c]`, owned by card 1 - c, written by card c over the link, read by card 1 - c from its own memory).
     peer: Option<[DeviceBuffer<f32>; 2]>,
+    spin: Option<XSpin>,
+}
+/// T115: the slots of exchanges without events (kernels/xspin.cuh): `rx[c]` in card c's memory, written by the other card, empty between uses.
+struct XSpin {
+    rx: [DeviceBuffer<f32>; 2],
+    /// T119: the GatedResiduals' slots, three each: the mixers', the experts' and the head's
+    gr: Option<[DeviceBuffer<i64>; 2]>,
+    /// set by a card whose wait ran out
+    late: PinnedHost<i32>,
+    n: usize,
+}
+/// A wait has run out in this process: events from then on.
+static XSPIN_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `WM_XSPIN`: 0: windows exchange with events; 1: the injection waits for the other card's values itself (T115); 2 (default, over NVLink only): the mixers'
+/// output projections also inject (T118).
+fn xspin() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_XSPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
+}
+/// What a kernel needs for its part in such an exchange: where its partial goes, where the other card's arrives, and `late`.
+#[derive(Clone, Copy)]
+pub struct XSlot {
+    pub put: *mut f32,
+    rx: *mut f32,
+    late: *mut i32,
+}
+/// T119: card `c`'s ends of the exchange of a GatedResidual the two cards compute together, number `e` of its window.
+#[derive(Clone, Copy)]
+pub struct GrSlot {
+    c: usize,
+    e: usize,
+    put: *mut i64,
+    rx: *const i64,
+    late: *mut i32,
 }
 impl Allreduce2 {
+    /// T115: with slots for exchanges without events, where the cards are linked.
+    pub fn with_spin(mut self) -> Result<Self> {
+        if self.peer.is_some() && xspin() > 0 {
+            let _m = mem::scope(mem::Tag::Xchg);
+            let mk = |d: i32| -> Result<DeviceBuffer<f32>> {
+                set_device(d)?;
+                let b = DeviceBuffer::new(2 * self.cap)?;
+                ck(unsafe { sys_rows::wm_xspin_clear(b.ptr as *mut f32, 2 * self.cap as c_int, cur_stream()) })?;
+                stream_synchronize()?;
+                Ok(b)
+            };
+            let mut late = PinnedHost::new(1)?;
+            late.as_mut_slice()[0] = 0;
+            let rx = [mk(self.devs[0])?, mk(self.devs[1])?];
+            let gr = if self.cap == 8 * 2048 && turing("WM_GR_SPLIT") {
+                let n = 3 * unsafe { sys_rows::wm_hc_gr_slot() } as usize;
+                let mk = |d: i32| -> Result<DeviceBuffer<i64>> {
+                    set_device(d)?;
+                    DeviceBuffer::from_slice(&vec![0i64; n]) // tag 0: no window has it
+                };
+                Some([mk(self.devs[0])?, mk(self.devs[1])?])
+            } else {
+                None
+            };
+            self.spin = Some(XSpin { rx, gr, late, n: 0 });
+        }
+        Ok(self)
+    }
+    pub fn spins(&self) -> bool {
+        self.spin.is_some() && !XSPIN_OFF.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Before a window's exchanges, of which there is an even number: they start with the first slot.
+    pub fn spin_start(&mut self) {
+        if let Some(s) = &mut self.spin {
+            s.n = 0;
+        }
+    }
+    pub fn spin_slot(&self, c: usize) -> XSlot {
+        let s = self.spin.as_ref().unwrap();
+        // SAFETY: the slots hold 2 * cap values; peer access is on (`peer_link`)
+        let at = |c: usize| unsafe { (s.rx[c].ptr as *mut f32).add((s.n % 2) * self.cap) };
+        XSlot { put: at(1 - c), rx: at(c), late: s.late.ptr as *mut i32 }
+    }
+    pub fn spin_next(&mut self) {
+        self.spin.as_mut().unwrap().n += 1;
+    }
+    /// T119 (`WM_GR_SPLIT=0` reverts): each card computes half of a window's GatedResiduals and stores it in the other's memory too.
+    pub fn gr_splits(&self) -> bool {
+        self.spins() && self.spin.as_ref().is_some_and(|s| s.gr.is_some())
+    }
+    /// The slots of the window's GatedResidual number `e` (< 256) for card `c`; `k`: 0 before a mixer, 1 before the experts, 2 before the head. The three take
+    /// turns, so a slot is written again only when the other card has been through another exchange since it read it.
+    pub fn gr_slot(&self, c: usize, e: usize, k: usize) -> GrSlot {
+        let s = self.spin.as_ref().unwrap();
+        let g = s.gr.as_ref().unwrap();
+        assert!(c < 2 && e < 256 && k < 3);
+        // SAFETY: three slots per buffer; peer access is on (`peer_link`)
+        let at = |c: usize| unsafe { (g[c].ptr as *mut i64).add(g[c].len / 3 * k) };
+        GrSlot { c, e, put: at(1 - c), rx: at(c), late: s.late.ptr as *mut i32 }
+    }
+    /// Card c's end of an exchange (the current device) behind a producer that stored its partial `o` at `XSlot::put` too: as in `run_inject_rows`.
+    pub fn spin_inject(&self, c: usize, o: &DeviceBuffer<f32>, h: &mut DeviceBuffer<f32>, inj: &DeviceBuffer<f32>, t: usize) -> Result<()> {
+        assert!(t * 2048 <= self.cap && o.len() >= t * 2048 && h.len() >= 4 * t * 2048 && inj.len() >= 4 * t);
+        let s = self.spin_slot(c);
+        ck(unsafe { sys_rows::wm_add_inject_spin(h.as_mut_ptr(), o.as_ptr(), s.rx, inj.as_ptr(), t as c_int, s.late, cur_stream()) })
+    }
+    /// Whether a wait has run out: what the window computed is wrong. No window of this process exchanges this way again.
+    pub fn spin_late(&self) -> bool {
+        let late = self.spin.as_ref().is_some_and(|s| unsafe { std::ptr::read_volatile(s.late.ptr as *const i32) } != 0);
+        if late {
+            XSPIN_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        late
+    }
     pub fn new(devs: [i32; 2], cap: usize) -> Result<Self> {
         let _m = mem::scope(mem::Tag::Xchg);
         let mk = |d: i32| -> Result<(Event, DeviceBuffer<f32>)> {
@@ -912,7 +1030,7 @@ impl Allreduce2 {
             None
         };
         // (the host slots stay: copy mode, which `mapped` can be switched to, uses them)
-        Ok(Allreduce2 { devs, host: [PinnedHost::new(2 * cap)?, PinnedHost::new(2 * cap)?], ready: [e0, e1], recv: [r0, r1], cap, n_calls: 0, mapped, peer })
+        Ok(Allreduce2 { devs, host: [PinnedHost::new(2 * cap)?, PinnedHost::new(2 * cap)?], ready: [e0, e1], recv: [r0, r1], cap, n_calls: 0, mapped, peer, spin: None })
     }
     /// Where card c puts its partial at offset `off` (< 2 * cap) in mapped mode: in pinned host memory, or in the
     /// other card's memory (NVLink). Ordered by the events either way.
@@ -1656,7 +1774,7 @@ mod sys_qw {
         ) -> c_int;
     }
 }
-/// T104 (`WM_QSA_V3=1`): `qsa_keys` and `qsa_select` of a decode window as one chain, the same results; false: not run (off, or not for these shapes).
+/// T104 (`WM_QSA_V3`, on from sm_75): `qsa_keys` and `qsa_select` of a decode window as one chain, the same results; false: not run (off, or not for these shapes).
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_window(w: &QsaWeights, c: &mut QsaCache, sc: &mut QsaScratch, x: &DeviceBuffer<f32>, x_stride: usize, pos: &DeviceBuffer<i32>, t: usize, rope_dims: usize, base: f32, eps: f32) -> Result<bool> {
     assert!(t >= 1 && t <= sc.rows && t + QSA_GROUP - 1 <= QSA_RING && pos.len() >= t && x.len() >= (t - 1) * x_stride + 2048);
@@ -1940,6 +2058,8 @@ pub struct GdnDevState {
     pub bank: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)>,
     /// T038: the pending window's log instead of banks.
     pub log: Option<GdnLog>,
+    /// T112: the lazy state's rows of the last two windows (`gdn_lazy`; layout: gdn_step.cu, `Bank`).
+    pub lazy: Option<DeviceBuffer<f32>>,
 }
 /// T038: what a partly accepted window is replayed from: the state before it and, per row, the conv inputs (`hist`, after
 /// the old conv state), k, delta and decay; `c`: scratch for the rows' conv outputs.
@@ -1982,6 +2102,7 @@ impl GdnDevState {
             nv,
             bank: vec![],
             log: None,
+            lazy: None,
         })
     }
     /// T038: make sure the window log exists.
@@ -1999,6 +2120,21 @@ impl GdnDevState {
             });
         }
         Ok(())
+    }
+    /// T112: make sure the lazy state's banks exist (zeroed: the kernels tell a window's exchange values by its tag).
+    pub fn ensure_lazy(&mut self) -> Result<()> {
+        if self.lazy.is_none() {
+            let _m = mem::scope(mem::Tag::GdnBank);
+            let mut b = DeviceBuffer::new(gdn_lazy_values(self.nk, self.nv))?;
+            b.zero_async()?;
+            self.lazy = Some(b);
+        }
+        Ok(())
+    }
+    /// T112: `s` and `conv` become the state after the first `rows` rows of bank `bank`.
+    pub fn settle(&mut self, bank: usize, rows: usize) -> Result<()> {
+        let l = self.lazy.as_ref().expect("no lazy state");
+        ck(unsafe { sys_rows::wm_gdn_settle(self.s.as_mut_ptr(), self.conv.as_mut_ptr(), self.nk as c_int, self.nv as c_int, l.as_ptr(), bank as c_int, rows as c_int, cur_stream()) })
     }
     /// T038: the live state becomes the one after the first `keep` rows of the logged window.
     pub fn replay(&mut self, keep: usize) -> Result<()> {
@@ -2356,6 +2492,41 @@ impl Q8Planes {
         }
     }
 
+    /// T111: y [t][rows] = W x, also stored at `put` (the exchange slot), bit-identical to `matvec_t`; `x` (quantised here, t <= 2) or its
+    /// codes. Ok(false): not for this device, mode or shape; nothing was launched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rows_put(&self, x: Option<&DeviceBuffer<f32>>, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, put: *mut f32, rows: usize, k: usize, t: usize) -> Result<bool> {
+        assert!(k % 32 == 0 && self.0.len() == rows * (k / 32) * 34 && y.len() >= t * rows && !put.is_null());
+        assert!(x.map_or(xq.len() >= t * k && xd.len() >= t * k / 32, |x| x.len() >= t * k));
+        let xp = x.map_or(std::ptr::null(), |x| x.as_ptr());
+        match unsafe { sys_rows::wm_q8_planes_rows_put(self.0.as_ptr(), xp, xq.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), put, rows as c_int, k as c_int, t as c_int, cur_stream()) } {
+            100 => Ok(false),
+            r => ck(r).map(|_| true),
+        }
+    }
+
+    /// T118: `rows_put` that finishes the exchange in the same launch: h [t][4][rows] += (y + the other card's y) * inj [t][4]; y itself is not kept.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rows_inj(
+        &self, x: Option<&DeviceBuffer<f32>>, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, s: &XSlot, h: &mut DeviceBuffer<f32>, inj: &DeviceBuffer<f32>, rows: usize, k: usize, t: usize,
+    ) -> Result<bool> {
+        assert!(k % 32 == 0 && self.0.len() == rows * (k / 32) * 34 && h.len() >= 4 * t * rows && inj.len() >= 4 * t);
+        assert!(x.map_or(xq.len() >= t * k && xd.len() >= t * k / 32, |x| x.len() >= t * k));
+        if xspin() < 2 {
+            return Ok(false);
+        }
+        let xp = x.map_or(std::ptr::null(), |x| x.as_ptr());
+        let r = unsafe {
+            sys_rows::wm_q8_planes_rows_inj(
+                self.0.as_ptr(), xp, xq.as_ptr(), xd.as_ptr(), s.put, s.rx, h.as_mut_ptr(), inj.as_ptr(), s.late, rows as c_int, k as c_int, t as c_int, cur_stream(),
+            )
+        };
+        if r == 100 {
+            return Ok(false);
+        }
+        ck(r).map(|_| true)
+    }
+
     /// V5: y[i] = row idx[i] . x for i < n (rows = this matrix's row count); bit-identical to the native Q8_0
     /// kernel on a copy of those rows. Default int8 activations only (errors otherwise).
     pub fn gather(&self, idx: &DeviceBuffer<i32>, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, n: usize, rows: usize, k: usize) -> Result<()> {
@@ -2488,6 +2659,25 @@ pub fn hc_gated_residual_p(
             cur_stream(),
         ))
     }
+}
+
+/// T119: `hc_gated_residual_p` of a residual both linked cards hold, card `s.c`'s part: half of W_down's rows and of x's columns, the other halves from the
+/// other card, which makes the same call. Bit-identical. `ctl[3]`: the window's tag (never one of an earlier window). false: does not apply, nothing launched.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_gated_residual_split(
+    h: &DeviceBuffer<f32>, norm_w: &DeviceBuffer<f32>, w_down: &DeviceBuffer<u8>, w_up: &DeviceBuffer<u8>, w_inj: Option<&DeviceBuffer<u8>>, sc: &mut HcScratch, x: &mut DeviceBuffer<f32>, t: usize,
+    eps: f32, planes: bool, ctl: &DeviceBuffer<i32>, s: &GrSlot,
+) -> Result<bool> {
+    assert!((1..=8).contains(&t) && h.len() >= t * 8192 && norm_w.len() >= 8192 && x.len() >= t * 2048 && ctl.len() >= 4);
+    assert!(w_down.len() >= 256 * 8192 / 32 * 34 && w_up.len() >= 8192 * 256 / 32 * 34);
+    let wi = w_inj.map_or(std::ptr::null(), |b| b.ptr as *const c_void);
+    let rc = unsafe {
+        sys_rows::wm_hc_gr_split(
+            h.as_ptr(), norm_w.as_ptr(), w_down.ptr, wi, w_up.ptr, sc.pre.as_mut_ptr(), sc.inj_p.as_mut_ptr(), sc.rstd.as_mut_ptr(), sc.inj.as_mut_ptr(), x.as_mut_ptr(), t as c_int, eps,
+            planes as c_int, s.c as c_int, ctl.as_ptr(), s.e as c_int, s.put, s.rx, s.late, cur_stream(),
+        )
+    };
+    if rc == 100 { Ok(false) } else { ck(rc).map(|_| true) }
 }
 
 // ---- routed MoE on the device (kernels/moe_q6k.cu): no host sync
@@ -2747,6 +2937,24 @@ pub fn moe_gate_up_q6k_pt(gate: &DeviceBuffer<u8>, up: &DeviceBuffer<u8>, ids: &
 pub fn moe_down_q6k_pt(down: &DeviceBuffer<u8>, ids: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
     assert!(ids.len() >= t * k && w.len() >= t * k && a.len() >= t * k * ff && y.len() >= t * dim);
     ck(unsafe { sys::wm_moe_down_q6k_pt(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream()) })
+}
+/// T113: the experts' down kernel of a window also adds the gated shared expert and fills the exchange slot (`WM_MOE_JOIN=0` reverts).
+pub fn moe_join() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| turing("WM_MOE_JOIN"))
+}
+/// T113: `moe_down_q6k_pt` and `gated_add_rows_put(y, o, lg, ..)` in one launch; bit-identical.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_add_q6k_pt(
+    down: &DeviceBuffer<u8>, ids: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize, o: &DeviceBuffer<f32>,
+    lg: &DeviceBuffer<f32>, rr: usize, ne: usize, put: *mut f32,
+) -> Result<()> {
+    assert!(ids.len() >= t * k && w.len() >= t * k && a.len() >= t * k * ff && y.len() >= t * dim && o.len() >= t * dim && lg.len() >= t * rr && ne < rr);
+    ck(unsafe {
+        sys::wm_moe_down_add_q6k_pt(
+            down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, o.as_ptr(), lg.as_ptr(), rr as c_int, ne as c_int, put, cur_stream(),
+        )
+    })
 }
 /// T046: counters of the fused window expert block on the current device (call outside graph capture).
 pub fn moe_fused_init() -> Result<()> {
@@ -3152,6 +3360,81 @@ mod sys_gseq {
             s: *mut f32, conv: *mut f32, nk: c_int, nv: c_int, keep: c_int, hist: *mut f32, lk: *mut f32, lgd: *mut f32, ldc: *mut f32, s0: *mut f32, stream: *mut c_void,
         ) -> c_int;
     }
+}
+mod sys_rows {
+    use std::os::raw::{c_int, c_void};
+    extern "C" {
+        pub fn wm_rows_ok() -> c_int;
+        pub fn wm_xspin_clear(p: *mut f32, n: c_int, stream: *mut c_void) -> c_int;
+        pub fn wm_hc_gr_slot() -> c_int;
+        pub fn wm_hc_gr_split(
+            h: *const f32, norm_w: *const f32, w_down: *const c_void, w_inj: *const c_void, w_up: *const c_void, pre_p: *mut f32, inj_p: *mut f32, rstd: *mut f32, inj: *mut f32, x: *mut f32, t: c_int,
+            eps: f32, planes: c_int, card: c_int, ctl: *const i32, e: c_int, put: *mut i64, rx: *const i64, late: *mut i32, stream: *mut c_void,
+        ) -> c_int;
+        pub fn wm_add_inject_spin(h: *mut f32, o: *const f32, r: *mut f32, inj: *const f32, t: c_int, late: *mut i32, stream: *mut c_void) -> c_int;
+        pub fn wm_q8_planes_rows_inj(
+            w: *const u8, x: *const f32, xq: *const i8, xd: *const f32, put: *mut f32, rx: *mut f32, h: *mut f32, inj: *const f32, late: *mut i32, rows: c_int, k: c_int, t: c_int, stream: *mut c_void,
+        ) -> c_int;
+        pub fn wm_q8_planes_rows_put(w: *const u8, x: *const f32, xq: *const i8, xd: *const f32, y: *mut f32, put: *mut f32, rows: c_int, k: c_int, t: c_int, stream: *mut c_void) -> c_int;
+        pub fn wm_q8_planes_rows_conv(
+            w: *const u8, x: *const f32, xq: *const i8, xd: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, conv_w: *const f32, conv: *const f32, log: *mut f32, bank: usize, ctl: *const i32,
+            c: c_int, stream: *mut c_void,
+        ) -> c_int;
+        pub fn wm_gdn_log_values(nk: c_int, nv: c_int) -> usize;
+        pub fn wm_gdn_bank_values(nk: c_int, nv: c_int) -> usize;
+        pub fn wm_gdn_window2(
+            p: *const f32, ld: c_int, zo: c_int, bo: c_int, ao: c_int, a: *const f32, dt_bias: *const f32, norm: *const f32, s: *mut f32, xq: *mut i8, xd: *mut f32, eps: f32, nk: c_int, nv: c_int, t: c_int,
+            log: *mut f32, ctl: *const i32, stream: *mut c_void,
+        ) -> c_int;
+        pub fn wm_gdn_settle(s: *mut f32, conv: *mut f32, nk: c_int, nv: c_int, log: *const f32, bank: c_int, rows: c_int, stream: *mut c_void) -> c_int;
+    }
+}
+/// T111: a mixer's output projection stores its partial in the exchange slot itself (`WM_MIX_PUT=0`: a copy launch does).
+pub fn mix_put() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| turing("WM_MIX_PUT"))
+}
+/// T112 (`WM_GDN_LAZY=0` reverts): verify windows leave the recurrent state behind by the rows of the last window; the next
+/// window applies the ones that were kept while it loads the state. On from sm_70, for the default activations.
+pub fn gdn_lazy() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| gdn_win() && turing("WM_GDN_LAZY") && unsafe { sys_rows::wm_rows_ok() } != 0)
+}
+/// T112: f32 values of a layer's lazy state (`GdnDevState::lazy`).
+pub fn gdn_lazy_values(nk: usize, nv: usize) -> usize {
+    unsafe { sys_rows::wm_gdn_log_values(nk as c_int, nv as c_int) }
+}
+/// T111: store the first `n` values of `x` at `p` (a mapped exchange slot).
+pub fn copy_to(p: *mut f32, x: &DeviceBuffer<f32>, n: usize) -> Result<()> {
+    assert!(x.len() >= n && !p.is_null());
+    ck(unsafe { sys::wm_copy_f32(p, x.as_ptr(), n as c_int, cur_stream()) })
+}
+/// T112: the packed projection of a recurrent layer over `t` rows with the causal conv behind it, y [t][rows]: convolved values where the
+/// raw ones were, z / beta / alpha after them. `x` (t <= 2) or its codes. `ctl`: gdn_step.cu, gdn_win2_k.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_proj_conv(p: &Q8Planes, w: &GdnWeights, st: &mut GdnDevState, x: Option<&DeviceBuffer<f32>>, xq: &DeviceBuffer<i8>, xd: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, rows: usize, k: usize, t: usize, ctl: &DeviceBuffer<i32>) -> Result<()> {
+    let c = 128 * (2 * st.nk + st.nv);
+    assert!(p.0.len() == rows * (k / 32) * 34 && y.len() >= t * rows && x.is_none_or(|x| x.len() >= t * k) && xq.len() >= t * k && xd.len() >= t * k / 32 && w.conv_w.len() >= 4 * c && ctl.len() >= 4);
+    let log = st.lazy.as_mut().expect("no lazy state");
+    ck(unsafe {
+        sys_rows::wm_q8_planes_rows_conv(
+            p.0.as_ptr(), x.map_or(std::ptr::null(), |x| x.as_ptr()), xq.as_ptr(), xd.as_ptr(), y.as_mut_ptr(), rows as c_int, k as c_int, t as c_int, w.conv_w.as_ptr(), st.conv.as_ptr(), log.as_mut_ptr(),
+            sys_rows::wm_gdn_bank_values(st.nk as c_int, st.nv as c_int), ctl.as_ptr(), c as c_int, cur_stream(),
+        )
+    })
+}
+/// T112: the recurrent core over `t` rows of `gdn_proj_conv`'s output; its result as the codes `quantize_x_q8` would make of it.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_window_lazy(w: &GdnWeights, st: &mut GdnDevState, proj: &DeviceBuffer<f32>, ld: usize, z_off: usize, b_off: usize, a_off: usize, xq: &mut DeviceBuffer<i8>, xd: &mut DeviceBuffer<f32>, t: usize, eps: f32, ctl: &DeviceBuffer<i32>) -> Result<()> {
+    let (nk, nv) = (st.nk, st.nv);
+    assert!((1..=GdnLog::ROWS).contains(&t) && proj.len() >= (t - 1) * ld + a_off + nv && xq.len() >= t * nv * 128 && xd.len() >= t * nv * 4 && ctl.len() >= 4);
+    let log = st.lazy.as_mut().expect("no lazy state");
+    ck(unsafe {
+        sys_rows::wm_gdn_window2(
+            proj.as_ptr(), ld as c_int, z_off as c_int, b_off as c_int, a_off as c_int, w.a.as_ptr(), w.dt_bias.as_ptr(), w.norm.as_ptr(), st.s.as_mut_ptr(), xq.as_mut_ptr(), xd.as_mut_ptr(), eps, nk as c_int,
+            nv as c_int, t as c_int, log.as_mut_ptr(), ctl.as_ptr(), cur_stream(),
+        )
+    })
 }
 /// T038: the recurrent core over a verify window's `t` rows (packed projection as in `gdn_seq`); the live state becomes the one
 /// after row t - 1 and the log (t >= 2, `ensure_log`) can take it back to any earlier row. Bitwise equal to t `gdn_step` calls.

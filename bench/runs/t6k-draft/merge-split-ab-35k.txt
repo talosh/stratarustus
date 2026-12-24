@@ -1,0 +1,11 @@
+  run EXE=strata-wm.t110b: 245.7 t/s
+  run EXE=strata-wm.t119a WM_GR_SPLIT=0: 260.5 t/s
+  run EXE=strata-wm.t119a: 267.6 t/s
+  run EXE=strata-wm.t119a: 267.3 t/s
+  run EXE=strata-wm.t119a WM_GR_SPLIT=0: 260.3 t/s
+  run EXE=strata-wm.t110b: 244.4 t/s
+EXE=strata-wm.t110b  245.08 t/s | window: stage   83 launch  477 wait  8560 | drafter pass: stage  20 launch  335 wait  121 us
+EXE=strata-wm.t119a WM_GR_SPLIT=0  260.38 t/s | window: stage   83 launch  187 wait  8364 | drafter pass: stage  20 launch  330 wait   92 us
+EXE=strata-wm.t119a  267.44 t/s | window: stage   83 launch  177 wait  8113 | drafter pass: stage  21 launch  329 wait   92 us
+EXE=strata-wm.t119a WM_GR_SPLIT=0: +6.27% over EXE=strata-wm.t110b (paired, n=24); same tokens: True
+EXE=strata-wm.t119a: +9.10% over EXE=strata-wm.t110b (paired, n=24); same tokens: True

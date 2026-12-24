@@ -135,7 +135,7 @@ impl<'a> TpEngine<'a> {
         let mut lap = Lap::new();
         self.prepare_window(st, tokens)?;
         lap.to(0);
-        self.run_window_body(st, t, true)?;
+        self.run_window_body(st, t, window::Head::Logits)?;
         lap.to(1);
         for c in 0..if topk_pin() { 0 } else { 2 } {
             cu::set_device(self.devs[c]).map_err(e)?;

@@ -1,0 +1,1 @@
+2336 windows: 0 drafts against the rule; 2.42 drafts, 2.61 passes, 2.77 expected tokens per window; ended by {'reach': 1827, 'dropped': 435, 'full': 74}

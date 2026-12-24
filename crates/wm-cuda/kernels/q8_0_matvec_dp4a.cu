@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "cc.cuh"
+#include "xspin.cuh"
 #include <mutex>
 #include <cstdio>
 #include <cstdlib>
@@ -405,6 +406,165 @@ __global__ void __launch_bounds__(1024) q8p_tq_k(const uint8_t* __restrict__ w, 
             } else if (lane == 0) {
                 y[(size_t) t * rows + row] = v;
             }
+        }
+    }
+}
+// T111 / T112 (sm_70+): q8p_t_tu_k / q8p_tq_k (QF: the CTA quantises x itself) whose outputs take the next small step in the same launch.
+//   PUT:  also into the other card's exchange slot (T111). A CTA's 8 (QF: 16) rows gather in shared memory, one warp stores them: whole 32-byte stores.
+//   CONV: rows below C are the recurrent layer's raw rows; what leaves is their causal conv, c = silu(w . the last four inputs) (T112). The three
+//         inputs before the window come from the bank of the last window (`ctl`: {bank, rows kept (S), row where the conv state starts, or -1: the
+//         settled state `conv`}), and all of the window's go to this window's bank `hist` [3 + 8][C]. gdn_wconv_k's operations, spelled out: bitwise.
+//   INJ:  the CTA finishes the exchange itself (T118): stores its rows into the other card's slot, waits for that card's values of the same rows in its own
+//         (xspin.cuh) and adds both to the four residual streams, add_inject_rows_k's expression. Both cards run the same launch and start CTAs in the same
+//         order, so the first unfinished one always has its partner running: no deadlock.
+enum { XPUT = 1, XCONV = 2, XINJ = 3 };
+struct RowsX {
+    float* put;
+    const float *cw, *conv;
+    float* log;
+    const int* ctl;
+    size_t bank;   // values per bank
+    int C;
+    float *h, *rx;   // INJ: residual [t][4][rows], this card's slot
+    const float* inj;   // [t][4]
+    int* late;
+};
+template <int T, int AH, bool QF, int X>
+__global__ void __launch_bounds__(QF ? 512 : 256) q8p_rows_k(const uint8_t* __restrict__ w, const float* __restrict__ x, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                                             float* __restrict__ y, int rows, int k, RowsX ex) {
+    constexpr int W = QF ? 16 : 8;
+    extern __shared__ int4 smem4[];
+    int* xs = (int*) smem4;
+    const int nb = k / QK;
+    float* ds = (float*) (xs + (size_t) T * k / 4);
+    float* os = ds + T * nb;   // PUT: [T][W]
+    const int tid = threadIdx.y * 32 + threadIdx.x, nth = blockDim.x * blockDim.y;
+    const int lane = threadIdx.x, sub = lane & 3, b0 = lane >> 2;
+    int row = blockIdx.x * W + threadIdx.y;
+    const int step = gridDim.x * W;
+    int2 wv[AH + 1];
+    unsigned short sv[AH + 1];
+    auto req = [&](int slot, int r, int b) {
+        if (r < rows) {
+            const size_t block = (size_t) r * nb + b;
+            sv[slot] = __ldg((const unsigned short*) (w + (size_t) rows * k) + block);
+            wv[slot] = __ldg((const int2*) (w + block * QK) + sub);
+        }
+    };
+#pragma unroll
+    for (int a = 0; a < AH; ++a) req(a, row, b0 + 8 * a);
+    int cur = 0, at = 0;
+    if constexpr (X == XCONV) cur = ex.ctl[0], at = ex.ctl[2];
+    if constexpr (QF) {   // q8p_tq_k's quantiser
+        constexpr int LU = 4;
+        for (int i0 = tid; i0 < T * k / 4; i0 += LU * nth) {
+            float4 v[LU];
+#pragma unroll
+            for (int u = 0; u < LU; ++u) {
+                const int i = i0 + u * nth;
+                v[u] = i < T * k / 4 ? __ldg((const float4*) x + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+            }
+#pragma unroll
+            for (int u = 0; u < LU; ++u) {
+                const int i = i0 + u * nth;
+                if (i >= T * k / 4) break;
+                float a = fmaxf(fmaxf(fabsf(v[u].x), fabsf(v[u].y)), fmaxf(fabsf(v[u].z), fabsf(v[u].w)));
+#pragma unroll
+                for (int o = 4; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+                const float d = a / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+                auto q8 = [&](float f) { return (uint32_t) __float_as_int(__fadd_rn(__fmul_rn(f, id), 12582912.f)) & 255u; };
+                xs[i] = (int) (q8(v[u].x) | q8(v[u].y) << 8 | q8(v[u].z) << 16 | q8(v[u].w) << 24);
+                if ((lane & 7) == 0) ds[i >> 3] = d;
+            }
+        }
+    } else {
+        for (int i = tid; i < T * k / 16; i += nth) smem4[i] = __ldg((const int4*) xq + i);
+        for (int i = tid; i < T * nb; i += nth) ds[i] = __ldg(xd + i);
+    }
+    __syncthreads();
+    const int ng = nb / 8;
+    for (; row < rows; row += step) {
+        float4 cw;
+        float r[3 + T];
+        if constexpr (X == XCONV) {
+            if (row < ex.C) {
+                cw = __ldg((const float4*) (ex.cw + 4 * row));
+                const float* h = at < 0 ? ex.conv : ex.log + (size_t) (1 - cur) * ex.bank + (size_t) at * ex.C;
+#pragma unroll
+                for (int i = 0; i < 3; ++i) r[i] = h[(size_t) i * ex.C + row];
+            }
+        }
+        // INJ: thread = 4 * (four outputs of a token) + stream
+        const int u4 = tid >> 2, it = u4 / (W / 4), io = row - (int) threadIdx.y + 4 * (u4 % (W / 4)), is = tid & 3;
+        float4 hv;
+        float in;
+        if constexpr (X == XINJ)
+            if (tid < T * W) hv = *(const float4*) (ex.h + ((size_t) it * 4 + is) * rows + io), in = __ldg(ex.inj + it * 4 + is);
+        float acc[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) acc[t] = 0.f;
+        for (int g = 0; g < ng; ++g) {
+            const int b = b0 + 8 * g;
+            if (g + AH < ng) req(AH, row, b + 8 * AH);
+            else req(AH, row + step, b0 + 8 * (g + AH - ng));
+            const int2 weights = wv[0];
+            const float dw = __half2float(__ushort_as_half(sv[0]));
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const int2 xv = *(const int2*) (xs + (size_t) t * (k / 4) + (size_t) b * (QK / 4) + 2 * sub);
+                int s = __dp4a(weights.x, xv.x, 0);
+                s = __dp4a(weights.y, xv.y, s);
+                acc[t] += dw * ds[t * nb + b] * (float) s;
+            }
+#pragma unroll
+            for (int a = 0; a < AH; ++a) wv[a] = wv[a + 1], sv[a] = sv[a + 1];
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t)
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], o);   // the same bits on every lane
+        if constexpr (X == XPUT) {
+#pragma unroll
+            for (int t = 0; t < T; ++t)
+                if (lane == t) os[t * W + threadIdx.y] = acc[t];
+            __syncthreads();
+            for (int i = tid; i < T * W; i += nth) {
+                const size_t o = (size_t) (i / W) * rows + (row - (int) threadIdx.y) + i % W;
+                y[o] = os[i];
+                ex.put[o] = os[i];
+            }
+            __syncthreads();
+        } else if (X == XINJ) {
+#pragma unroll
+            for (int t = 0; t < T; ++t)
+                if (lane == t) os[t * W + threadIdx.y] = acc[t];
+            __syncthreads();
+            if (tid < T * W) {
+                const float4 a = ((const float4*) os)[u4];
+                const size_t o = (size_t) it * rows + io;
+                float4 b;
+                if (is == 0) xstore4(ex.put + o, a), b = xrecv4(ex.rx + o, ex.late);
+                const unsigned m = 0xfu << (lane & ~3);
+                b.x = __shfl_sync(m, b.x, lane & ~3), b.y = __shfl_sync(m, b.y, lane & ~3), b.z = __shfl_sync(m, b.z, lane & ~3), b.w = __shfl_sync(m, b.w, lane & ~3);
+                const float v0 = a.x + b.x, v1 = a.y + b.y, v2 = a.z + b.z, v3 = a.w + b.w;
+                *(float4*) (ex.h + ((size_t) it * 4 + is) * rows + io) = make_float4(hv.x + v0 * in, hv.y + v1 * in, hv.z + v2 * in, hv.w + v3 * in);
+            }
+            __syncthreads();
+        } else if (X == XCONV && row < ex.C) {
+            float* hist = ex.log + (size_t) cur * ex.bank;
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                r[3 + t] = acc[t];
+                const float v = fmaf(cw.w, r[t + 3], fmaf(cw.z, r[t + 2], fmaf(cw.x, r[t], cw.y * r[t + 1])));
+                if (lane == t) y[(size_t) t * rows + row] = v * (1.f / (1.f + __expf(-v)));
+            }
+#pragma unroll
+            for (int i = 0; i < 3 + T; ++i)
+                if (lane == i) hist[(size_t) i * ex.C + row] = r[i];
+        } else {
+#pragma unroll
+            for (int t = 0; t < T; ++t)
+                if (lane == t) y[(size_t) t * rows + row] = acc[t];
         }
     }
 }
@@ -843,6 +1003,44 @@ extern "C" int wm_q8_planes_matvec_x(const uint8_t* w, const uint8_t* gate, cons
     switch (t) { QX(1) QX(2) QX(3) QX(4) QX(5) QX(6) QX(7) QX(8) default: return 1; }
 #undef QX
     return (int) cudaGetLastError();
+}
+
+// T111 / T112: y [t][rows] = W x with the next step in the launch (q8p_rows_k); x [t][k] f32 (quantised inside, t <= 2) or its codes xq / xd.
+// Returns 100 when this device / mode / shape keeps the separate launches.
+static int q8_rows(const uint8_t* w, const float* x, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, int mode, const RowsX& ex, cudaStream_t s) {
+    const bool qf = x != nullptr;
+    const int W = qf ? 16 : 8;
+    const size_t sm = (size_t) t * k + (size_t) t * (k / QK) * 4 + (mode != XCONV ? (size_t) t * W * 4 : 0);
+    if (!sm32() || act_f32() || act_passes() != 1 || k % 256 || k < 512 || rows % W || t < 1 || t > 8 || (qf && t > 2) || sm > 40 * 1024) return 100;
+    const dim3 b(32, W);
+    const int g = min(rows / W, sm_count() * 32 / W);
+#define RX(TT, Q, M) q8p_rows_k<TT, 2, Q, M><<<g, b, sm, s>>>(w, x, xq, xd, y, rows, k, ex)
+#define RM(TT, Q) if (mode == XPUT) RX(TT, Q, XPUT); else if (mode == XINJ) RX(TT, Q, XINJ); else RX(TT, Q, XCONV)
+#define RT(TT) case TT: RM(TT, false); break;
+    if (qf) {
+        if (t == 1) { RM(1, true); }
+        else { RM(2, true); }
+        return (int) cudaGetLastError();
+    }
+    switch (t) { RT(1) RT(2) RT(3) RT(4) RT(5) RT(6) RT(7) RT(8) }
+#undef RT
+#undef RM
+#undef RX
+    return (int) cudaGetLastError();
+}
+// T112: whether this device and mode run the merged window kernels: q8_rows applies, and gdn_win2_k's 64 CTAs, which wait for each other, are all
+// resident at once (at least 3 of them fit an SM)
+extern "C" int wm_rows_ok() { return sm32() && !act_f32() && act_planes() == 1 && sm_count() >= 32; }
+extern "C" int wm_q8_planes_rows_put(const uint8_t* w, const float* x, const int8_t* xq, const float* xd, float* y, float* put, int rows, int k, int t, void* stream) {
+    return q8_rows(w, x, xq, xd, y, rows, k, t, XPUT, RowsX{put, nullptr, nullptr, nullptr, nullptr, 0, 0}, (cudaStream_t) stream);
+}
+// T118: the same rows, the exchange finished in the launch: h += (y + the other card's y) * inj
+extern "C" int wm_q8_planes_rows_inj(const uint8_t* w, const float* x, const int8_t* xq, const float* xd, float* put, float* rx, float* h, const float* inj, int* late, int rows, int k, int t, void* stream) {
+    return q8_rows(w, x, xq, xd, nullptr, rows, k, t, XINJ, RowsX{put, nullptr, nullptr, nullptr, nullptr, 0, 0, h, rx, inj, late}, (cudaStream_t) stream);
+}
+extern "C" int wm_q8_planes_rows_conv(const uint8_t* w, const float* x, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, const float* conv_w, const float* conv, float* log,
+                                      size_t bank, const int* ctl, int C, void* stream) {
+    return q8_rows(w, x, xq, xd, y, rows, k, t, XCONV, RowsX{nullptr, conv_w, conv, log, ctl, bank, C}, (cudaStream_t) stream);
 }
 
 extern "C" int wm_q8_0_matvec_dp4a(const void* w, const int8_t* xq, const float* xd, float* y, int rows, int k, int t, void* stream) {

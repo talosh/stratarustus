@@ -42,16 +42,22 @@ Bitwise unless the row says otherwise: output ids do not depend on them. "Force"
 | `WM_PF_XPIECES=1` | 4, all | - | T019: prompt exchange in pieces, uploads on their own stream; 1 = whole, one stream |
 | `WM_PF_AHEAD=0` | on, all | - | T020: prompt staging by a worker, one chunk ahead |
 | `WM_MTP_GRAPH=1` | **off** | `=1` | T005 / T107: drafter passes replayed as CUDA graphs, sampled ones too (`WM_MTP_GRAPH_TOPK=0`: greedy only); no gain alone |
-| `WM_MTP_PEER=1` | **off** | `=1` | T108: the drafter's hand-overs between the cards written straight over NVLink; ignored without it |
+| `WM_MTP_PEER=0` | on, sm_70+ with NVLink | - | T108: the drafter's hand-overs between the cards written straight over NVLink |
 | `WM_KV_STORAGE=paged` | auto | `=resident` | T023, all: past 64K, resident if the whole KV fits and leaves `WM_KV_RESERVE` MiB (4096) free per card |
 | `WM_GR_FUSE=0` | on, sm_70+ | `=1` | T032: GatedResidual of 1–4 rows in two launches |
 | `WM_GDN_WIN=0` | on, sm_70+ | `=1` | T038: the recurrent core of a window in one pass, rollback by replay |
 | `WM_AR_PUT=0` | on, sm_70+ | `=1` | T040: a window's expert block writes its own exchange slot |
 | `WM_MTP_DEPTH=3` | 5 on sm_70+, 3 on Pascal | `=N` | T041: drafts per window |
 | `WM_MV_AHEAD=1` | **off** | `=1` | T039: router loads issued ahead; +0.1% |
-| `WM_PRE_ROWS=1` | **off** | `=1` | T031: window rows gathered while the drafter runs; +0.7% on replies |
-| `WM_QSA_V3=1` | **off** | `=1` | T104: decode selection chain rebuilt, up to 6 rows (`1s`: with separate projection launches) |
-| `WM_ATTN_V3=1` | **off** | `=1` | T106: attention scores and value sums over the selected positions rebuilt; also in the drafter |
+| `WM_PRE_ROWS=0` | on, sm_70+ | `=1` | T031: window rows gathered while the drafter runs; +0.7% on replies |
+| `WM_QSA_V3=0` | on, sm_75+ | `=1` | T104: decode selection chain rebuilt, up to 6 rows (`1s`: with separate projection launches) |
+| `WM_ATTN_V3=0` | on, sm_75+ | `=1` | T106: attention scores and value sums over the selected positions rebuilt; also in the drafter |
+| `WM_MTP_RULE=0` | on, sm_70+ | `=1` | T110: fitted stop rule for drawn drafts, up to 7. Off as soon as `WM_MTP_MIN_S` or a request's `mtp_min` is set; other texts per seed than the plain cut |
+| `WM_MIX_PUT=0` | on, sm_70+ | `=1` | T111: a mixer's output projection fills the exchange slot itself |
+| `WM_GDN_LAZY=0` | on, sm_70+ | `=1` | T112: a window applies the kept rows of the one before while it reads the recurrent state |
+| `WM_MOE_JOIN=0` | on, sm_70+ | `=1` | T113: the experts' last kernel adds the shared expert and fills the exchange slot |
+| `WM_XSPIN=0` | 2, NVLink | - | T115 / T118: a window's exchanges without events, the reader waits for the values (`1`: not inside the output projection). A wait that runs out (4 s) fails the request, and the process goes back to events |
+| `WM_GR_SPLIT=0` | on, sm_70+ with NVLink | - | T119: each card computes half of a window's GatedResiduals; needs `WM_XSPIN` |
 | `WM_ROUTER_BF16=1` | **off** | `=1` | T105: router weights kept as BF16 when that is exact; no speed gain, -40 MiB per card |
 | `WM_SPEC_DUMP=<file>` | **off** | - | T102, debugging: draft and model distributions of every verify window, one JSON line each (holds token ids of the reply) |
 | `WM_SHORT_ROWS=0` | 40, all | `=N` | T028: prompt pieces up to N tokens through decode's windows (not bitwise: decode's rounding) |

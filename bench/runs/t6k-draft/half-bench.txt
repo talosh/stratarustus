@@ -1,0 +1,5 @@
+T113: 288 comparisons, 0 values differ
+T 1: down 10.41 us, with the gated add 12.72 / 12.71, merged 10.87 / 10.88: -1.85 us per layer
+T 2: down 16.11 us, with the gated add 18.21 / 18.58, merged 16.29 / 16.56: -1.97 us per layer
+T 3: down 22.81 us, with the gated add 24.68 / 25.25, merged 22.95 / 23.30: -1.84 us per layer
+T 4: down 28.68 us, with the gated add 30.57 / 31.06, merged 28.67 / 29.06: -1.95 us per layer

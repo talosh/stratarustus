@@ -1,3 +1,4 @@
+#include "xspin.cuh"
 #include <cstdlib>
 // Small ops for the M3 v0 decode loop (docs/QWEN4_MATH.md). f32 throughout.
 #include <cstdint>
@@ -182,6 +183,24 @@ __global__ void add_inject_rows_k(float* __restrict__ h, const float* __restrict
 #pragma unroll
     for (int s = 0; s < HC; ++s) h[((size_t) tt * HC + s) * D + d] += v * inj[tt * HC + s];
 }
+// T115: add_inject_rows_k that waits for the other card's partial itself (xspin.cuh): launched right behind this card's own, no event
+__global__ void add_inject_spin_k(float* __restrict__ h, const float* __restrict__ o, float* r, const float* __restrict__ inj, int* late) {
+    const int i = blockIdx.x * 128 + threadIdx.x, tt = i / (D / 4), d = i % (D / 4);
+    float4* hp[HC];
+    float4 hv[HC];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) hp[s] = (float4*) (h + ((size_t) tt * HC + s) * D) + d, hv[s] = *hp[s];
+    const float4 a = __ldg((const float4*) o + i), j = __ldg((const float4*) inj + tt), b = xrecv4(r + 4 * i, late);
+    const float v[4] = {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}, in[HC] = {j.x, j.y, j.z, j.w};
+#pragma unroll
+    for (int s = 0; s < HC; ++s) *hp[s] = make_float4(hv[s].x + v[0] * in[s], hv[s].y + v[1] * in[s], hv[s].z + v[2] * in[s], hv[s].w + v[3] * in[s]);
+}
+extern "C" int wm_add_inject_spin(float* h, const float* o, float* r, const float* inj, int t, int* late, void* s) {
+    add_inject_spin_k<<<t * (D / 512), 128, 0, (cudaStream_t) s>>>(h, o, r, inj, late);
+    return (int) cudaGetLastError();
+}
+// n values of a slot start empty
+extern "C" int wm_xspin_clear(float* p, int n, void* s) { return (int) cudaMemsetAsync(p, 0xff, (size_t) n * 4, (cudaStream_t) s); }
 extern "C" int wm_add_inject_rows(float* h, const float* o, const float* r, const float* inj, int t, void* s) {
     add_inject_rows_k<<<(t * D + 255) / 256, 256, 0, (cudaStream_t) s>>>(h, o, r, inj, t);
     return (int) cudaGetLastError();
