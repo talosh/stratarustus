@@ -2,9 +2,11 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
-- **2026-12-24 19:20, log review: the later compactions of 13:03 are a step back** (under way 89% of active time against 47%, 7.9K tokens freed against 14.7K; UR5K-7). Prepared, waiting for the
-  owner's restart: `bench/p5k/update.sh rules-back later` (previous server and launcher, new engine kept). Next: the memory prompt (update instead of rewrite, masked tool outputs, pinned
-  instructions); its evaluation needs the cards, and the journal holds the memories only, not the conversations they were written from.
+- **2026-12-24 19:40 (owner-directed): production = `0ed98a3`** (engine e0c3602c as before, server 4281bd94): new compaction memories (UR5K-8): prompt v2 updates instead of rewriting, tool results over
+  1,500 characters masked, standing instructions put back in code, a tidying pass every 5th compaction or over budget. Start and pacing are the marks of 21 Dec again: the later start of
+  13:03 (UR5K-7) had a compaction running 89% of active time against 47%. Undo: production off, `bench/p5k/update.sh undo memory2`, `sudo llama-ctl use rc2-144k`.
+  Only short checks were run (owner: evaluate in production). **Next log review:** `instructions were lost or reworded`, `CURATING`, `the memory is tidied`, `the tidied memory is not used`, `long tool
+  results left out`; journal kinds `curated` and `done` (`restored`, `masked`); time per compaction and share of active time against 187 s / 47%, freed 14.7K, memory words against 2,457.
 - **2026-12-24 13:03 (owner-directed): production = `45435a5`** (engine e0c3602c, server 9cb0b01a): origin/seamless-rtx's reply kernels (UR5K-6: +6.8% empty, +9.5% behind 32K, same
   tokens; its draft stop rule is off, `WM_MTP_RULE=0`, no gain here) and later compactions (UR5K-7: the next one 20,480 tokens after the last, 65,536 to 81,920; urgent mark 117,964).
   Off 11:53-13:03. Undo: production off, `bench/p5k/update.sh undo later`, `sudo llama-ctl use rc2-144k`.
