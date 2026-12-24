@@ -2,6 +2,9 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
+- **2026-12-24 19:20, log review: the later compactions of 13:03 are a step back** (under way 89% of active time against 47%, 7.9K tokens freed against 14.7K; UR5K-7). Prepared, waiting for the
+  owner's restart: `bench/p5k/update.sh rules-back later` (previous server and launcher, new engine kept). Next: the memory prompt (update instead of rewrite, masked tool outputs, pinned
+  instructions); its evaluation needs the cards, and the journal holds the memories only, not the conversations they were written from.
 - **2026-12-24 13:03 (owner-directed): production = `45435a5`** (engine e0c3602c, server 9cb0b01a): origin/seamless-rtx's reply kernels (UR5K-6: +6.8% empty, +9.5% behind 32K, same
   tokens; its draft stop rule is off, `WM_MTP_RULE=0`, no gain here) and later compactions (UR5K-7: the next one 20,480 tokens after the last, 65,536 to 81,920; urgent mark 117,964).
   Off 11:53-13:03. Undo: production off, `bench/p5k/update.sh undo later`, `sudo llama-ctl use rc2-144k`.

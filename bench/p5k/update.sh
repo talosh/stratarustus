@@ -1,5 +1,5 @@
 #!/bin/bash
-# Engine and server of production replaced by this worktree's builds: update.sh install|undo <tag>
+# Engine and server of production replaced by this worktree's builds: update.sh install|undo|rules-back <tag>
 # The launcher's compaction settings at 144k are set as well ($SET). Files only, never the service: production must be off (llama-ctl use off). The replaced files are kept as *.bak-before-<tag>.
 set -euo pipefail
 R=$(cd "$(dirname "$0")/../.." && pwd); P=${STRATA_PROD:-/home/agent/stratarustus-q6-rc2}; T=${2:?a tag}; CFG=$P/serve/strata-rc2-144k.json
@@ -29,6 +29,12 @@ PY
     put 644 tools/seamless/server/seamless.py "$P/terminal/serve/seamless.py"; put 644 tools/seamless/server/seamless_memory.md "$P/terminal/serve/seamless_memory.md"
     echo "q6-rc2 + seamless-144k for two RTX 5000: $(git rev-parse --short HEAD); engine sha256 $(sha256sum "$E" | cut -c1-64), server $(sha256sum "$A" | cut -c1-64). Before: *.bak-before-$T; the P5000 version: *.p5000." > "$P/VERSION"
     echo "installed $(git rev-parse --short HEAD): engine $(sha256sum "$P/bin/strata-wm" | cut -c1-16) server $(sha256sum "$P/bin/strata-api" | cut -c1-16)" ;;
+rules-back)
+    # UR5K-7 did not hold in production: server, launcher and seamless.py of before <tag>, the engine and its settings stay
+    B="bin/strata-api run-rc2.sh terminal/serve/seamless.py terminal/serve/seamless_memory.md"
+    for f in $B; do [ -e "$P/$f.bak-before-$T" ] || { echo "no $f.bak-before-$T: nothing changed"; exit 1; }; done
+    for f in $B; do cp -p "$P/$f.bak-before-$T" "$P/$f.new"; mv "$P/$f.new" "$P/$f"; done
+    echo "compaction rules of before $T: server $(sha256sum "$P/bin/strata-api" | cut -c1-16); engine kept $(sha256sum "$P/bin/strata-wm" | cut -c1-16)" | tee -a "$P/VERSION" ;;
 undo)
     for f in $FILES; do case $f in run-rc2.sh|serve/*) continue;; esac; [ -e "$P/$f.bak-before-$T" ] || { echo "no $f.bak-before-$T: nothing changed"; exit 1; }; done
     for f in $FILES; do [ -e "$P/$f.bak-before-$T" ] || continue; cp -p "$P/$f.bak-before-$T" "$P/$f.new"; mv "$P/$f.new" "$P/$f"; done
