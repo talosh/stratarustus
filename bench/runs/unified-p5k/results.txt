@@ -17,3 +17,21 @@ ok   thinking: '391' (1.0 s)
 ok   tool call: [{'name': 'read_file', 'arguments': '{"path":"/etc/hostname"}'}] (1.2 s)
 ok   speed: 400 tokens, 84 t/s (5.6 s)
 ok   metrics: read (0.0 s)
+== verify 2026-12-23T15:04:23Z
+ok   health: context 147456, the Rust server (0.0 s)
+ok   text: '391' (0.8 s)
+ok   thinking: '391' (0.8 s)
+ok   tool call: [{'name': 'read_file', 'arguments': '{"path":"/etc/hostname"}'}] (0.9 s)
+ok   speed: 370 tokens, 129 t/s (3.6 s)
+ok   metrics: read (0.0 s)
+== build 2026-12-23T23:44:59Z commit cde699a
+server tests: test result: ok. 45 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.07s
+config notes: [strata] config "_note": this server does not know it; ignored
+config accepted; no AVX; engine 8aabc8691dec9b0b server 9ec20173952c105e
+== verify 2026-12-24T00:23:29Z
+ok   health: context 147456, the Rust server (0.0 s)
+ok   text: '391' (0.8 s)
+ok   thinking: '391' (0.8 s)
+ok   tool call: [{'name': 'read_file', 'arguments': '{"path":"/etc/hostname"}'}] (0.9 s)
+ok   speed: 400 tokens, 144 t/s (3.5 s)
+ok   metrics: read (0.0 s)

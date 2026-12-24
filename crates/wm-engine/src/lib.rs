@@ -13,7 +13,7 @@ use wm_cuda as cu;
 use wm_cuda::DeviceBuffer;
 
 mod tp;
-pub use tp::{calib_flush, replay_header, replay_stats, token_hash, ImgRows, KvStorage, ReplayStats, StateOpts, STEPS, TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
+pub use tp::{calib_flush, is_oom, replay_header, replay_stats, token_hash, ImgRows, KvStorage, ReplayStats, StateOpts, STEPS, TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
 /// T041: drafts per window: 5 where a window row is cheap (sm_70+), 3 on Pascal (T025, Q6F-D2).
 pub fn mtp_depth_default() -> usize {
     if after_pascal() { 5 } else { 3 }

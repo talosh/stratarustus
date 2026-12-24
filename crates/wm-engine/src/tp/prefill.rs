@@ -174,6 +174,9 @@ impl PrefillScratch {
     }
 }
 
+/// R5K-3: device memory left free beside a prompt's scratch (the chunks' own late allocations)
+const PF_FLOOR: usize = 48 << 20;
+
 pub(super) fn chunk_rows() -> usize {
     std::env::var("WM_PREFILL_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).map_or(0, |c| c.clamp(8, if cu::compute_capability() >= 70 { 8192 } else { 2048 }))
 }
@@ -266,12 +269,37 @@ impl<'a> TpEngine<'a> {
         let t0 = std::time::Instant::now();
         self.kv_stage_begin(st, st.pos + tokens.len())?;
         let t_stage = t0.elapsed().as_secs_f64();
-        let cap = self.plan_chunk(st).min(tokens.len());
+        let mut cap = self.plan_chunk(st).min(tokens.len());
         cu::mem_log("before prefill scratch", &self.devs);
         // E101: pipelined chunks hold two halves of cap / 2 rows
         // at least 16 rows of scratch: a 2-3 token prompt (1-row halves) left card 0's scratch too narrow for one
         // drafter row of the wider shared expert (E096 forced 1 row: assertion in gemm_swiglu)
-        self.pf_state(st, (if pipe_on() { cap.div_ceil(2) } else { cap }).max(16))?;
+        // R5K-3: nothing of the prompt has run yet, so a scratch that does not fit costs speed, not the request: smaller chunks,
+        // then the resident KV goes back to its host copy. Some memory stays free for what the chunks allocate as they run.
+        loop {
+            let tight = match self.pf_state(st, (if pipe_on() { cap.div_ceil(2) } else { cap }).max(16)) {
+                Ok(()) if self.free_mem()?.iter().all(|&f| f >= PF_FLOOR) => break,
+                Ok(()) => None,
+                Err(m) if super::is_oom(&m) => Some(m),
+                Err(m) => return Err(m),
+            };
+            let fits = tight.is_none();
+            if cap > 128 || st.kv_promoted_at > 0 {
+                st.pf = None;
+                cu::prefill_scratch_release();
+            }
+            if cap > 128 {
+                cap = (cap / 2).max(128);
+            } else if self.demote(st)? {
+                self.kv_stage_begin(st, st.pos + tokens.len())?;
+                cap = self.plan_chunk(st).min(tokens.len());
+                eprintln!("[mem] the prompt needs the memory of the resident KV: back to paged KV, chunks of {cap} rows");
+            } else if fits {
+                break;
+            } else {
+                return Err(tight.unwrap());
+            }
+        }
         cu::mem_log("after prefill scratch", &self.devs);
         let t_pf = t0.elapsed().as_secs_f64();
         let end = st.pos + tokens.len();

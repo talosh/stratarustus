@@ -1980,7 +1980,7 @@ impl Reader {
                 ))
             }
             Event::Error { message } => Err(crate::event_error(message)),
-            Event::Refused { message } => Err(api_error(StatusCode::BAD_REQUEST, message)),
+            Event::Refused { message } => Err(crate::refused(message)),
         }
     }
     /// The stop string that ended the reply.

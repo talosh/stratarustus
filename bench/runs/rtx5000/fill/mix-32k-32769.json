@@ -1,0 +1,124 @@
+{
+ "exe": "target/release/strata-wm",
+ "sha256": "8aabc8691dec9b0be20386516977637d4ae089c215082b995b48fdc4c51a587d",
+ "cmd": [
+  "target/release/strata-wm",
+  "--serve",
+  "--max-context",
+  "147456",
+  "--no-embed",
+  "--vram-reserve-mib",
+  "700",
+  "--layer-split",
+  "auto",
+  "/home/agent/Strata-data-qwen4/models/qwen4-35b-a3b/trunk40-UD-Q6_K_XL.gguf",
+  "/home/agent/Strata-data-qwen4/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+ ],
+ "env": {
+  "WM_KV_STORAGE": "auto",
+  "WM_MTP_DEPTH": "3",
+  "WM_SHORT_ROWS": "0",
+  "WM_BG_MTP": "1",
+  "WM_TAIL_WIN": "0",
+  "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+  "WM_Q8_PLANES": "1",
+  "WM_GRAPH": "1",
+  "WM_SPEC_LENIENT": "0"
+ },
+ "switches": [
+  "tc_late",
+  "gemm_fill",
+  "gdn_keep",
+  "qsa_fill",
+  "tc_fine"
+ ],
+ "arms": [
+  "00000",
+  "11111"
+ ],
+ "median_tps": {
+  "00000": 2642.5973565155687,
+  "11111": 2665.7284404565307
+ },
+ "effects": {
+  "tc_late+gemm_fill+gdn_keep+qsa_fill+tc_fine": [
+   0.012389221457751568,
+   0.0049276763015943855
+  ]
+ },
+ "differ": [],
+ "rows": [
+  {
+   "round": 0,
+   "prompt": 0,
+   "arm": "00000",
+   "rows": 32769,
+   "prompt_ms": 12291.4,
+   "tps": 2666.0103812421694,
+   "out": [
+    "T 383",
+    "LP -0.830616 383:-0.830616 220:-1.496380 11:-1.943039 26:-2.565968 13:-3.307093"
+   ]
+  },
+  {
+   "round": 0,
+   "prompt": 1,
+   "arm": "11111",
+   "rows": 32769,
+   "prompt_ms": 12114.1,
+   "tps": 2705.029676162488,
+   "out": [
+    "T 383",
+    "LP -0.846508 383:-0.846508 11:-1.618422 220:-1.806120 26:-2.716032 13:-3.111443"
+   ]
+  },
+  {
+   "round": 1,
+   "prompt": 0,
+   "arm": "11111",
+   "rows": 32769,
+   "prompt_ms": 12292.7,
+   "tps": 2665.7284404565307,
+   "out": [
+    "T 383",
+    "LP -0.830616 383:-0.830616 220:-1.496380 11:-1.943039 26:-2.565968 13:-3.307093"
+   ]
+  },
+  {
+   "round": 1,
+   "prompt": 1,
+   "arm": "00000",
+   "rows": 32769,
+   "prompt_ms": 12432.6,
+   "tps": 2635.7318662226726,
+   "out": [
+    "T 383",
+    "LP -0.846508 383:-0.846508 11:-1.618422 220:-1.806120 26:-2.716032 13:-3.111443"
+   ]
+  },
+  {
+   "round": 2,
+   "prompt": 0,
+   "arm": "00000",
+   "rows": 32769,
+   "prompt_ms": 12400.3,
+   "tps": 2642.5973565155687,
+   "out": [
+    "T 383",
+    "LP -0.830616 383:-0.830616 220:-1.496380 11:-1.943039 26:-2.565968 13:-3.307093"
+   ]
+  },
+  {
+   "round": 2,
+   "prompt": 1,
+   "arm": "11111",
+   "rows": 32769,
+   "prompt_ms": 12297.2,
+   "tps": 2664.7529518914876,
+   "out": [
+    "T 383",
+    "LP -0.846508 383:-0.846508 11:-1.618422 220:-1.806120 26:-2.716032 13:-3.111443"
+   ]
+  }
+ ]
+}

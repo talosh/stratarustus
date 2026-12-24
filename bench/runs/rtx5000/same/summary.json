@@ -1,0 +1,202 @@
+{
+ "arms": {
+  "p": {
+   "exe": "/mnt/StorageMedia/dev/stratarustus-seamless/target/rtx/release/strata-wm",
+   "env": {
+    "WM_CC": "61",
+    "WM_SHORT_ROWS": "0",
+    "WM_TAIL_WIN": "0",
+    "WM_KV_STORAGE": "auto",
+    "WM_MTP_DEPTH": "3",
+    "WM_BG_MTP": "1"
+   }
+  },
+  "t": {
+   "exe": "/mnt/StorageMedia/dev/stratarustus-seamless/target/rtx/release/strata-wm",
+   "env": {
+    "WM_KV_STORAGE": "auto"
+   }
+  }
+ },
+ "order": "pt",
+ "reps": 1,
+ "extra_args": [],
+ "long": false,
+ "differ": [
+  "t:greedy:at-32k:rep0",
+  "t:sampled:at-32k:rep0",
+  "t:sampled:l4-code1:rep0",
+  "t:sampled:l4-json:rep0",
+  "t:sampled:l4-prose:rep0"
+ ],
+ "rates": {
+  "prefill/mix-8k": {
+   "p": {
+    "median": 265.8,
+    "all": [
+     265.8
+    ]
+   },
+   "t": {
+    "median": 2412.3,
+    "all": [
+     2412.3
+    ]
+   }
+  },
+  "prefill/mix-32k": {
+   "p": {
+    "median": 1158.4,
+    "all": [
+     1158.4
+    ]
+   },
+   "t": {
+    "median": 2742.4,
+    "all": [
+     2742.4
+    ]
+   }
+  },
+  "prefill/mix-64k": {
+   "p": {
+    "median": 1756.6,
+    "all": [
+     1756.6
+    ]
+   },
+   "t": {
+    "median": 2598.2,
+    "all": [
+     2598.2
+    ]
+   }
+  },
+  "greedy/l4-prose": {
+   "p": {
+    "median": 147.1,
+    "all": [
+     147.1
+    ]
+   },
+   "t": {
+    "median": 166.5,
+    "all": [
+     166.5
+    ]
+   }
+  },
+  "sampled/l4-prose": {
+   "p": {
+    "median": 145.4,
+    "all": [
+     145.4
+    ]
+   },
+   "t": {
+    "median": 152.9,
+    "all": [
+     152.9
+    ]
+   }
+  },
+  "greedy/l4-code1": {
+   "p": {
+    "median": 175.2,
+    "all": [
+     175.2
+    ]
+   },
+   "t": {
+    "median": 208.3,
+    "all": [
+     208.3
+    ]
+   }
+  },
+  "sampled/l4-code1": {
+   "p": {
+    "median": 171.4,
+    "all": [
+     171.4
+    ]
+   },
+   "t": {
+    "median": 193.6,
+    "all": [
+     193.6
+    ]
+   }
+  },
+  "greedy/l4-json": {
+   "p": {
+    "median": 147.8,
+    "all": [
+     147.8
+    ]
+   },
+   "t": {
+    "median": 170.6,
+    "all": [
+     170.6
+    ]
+   }
+  },
+  "sampled/l4-json": {
+   "p": {
+    "median": 170.3,
+    "all": [
+     170.3
+    ]
+   },
+   "t": {
+    "median": 177.2,
+    "all": [
+     177.2
+    ]
+   }
+  },
+  "prefill/mix-32k-again": {
+   "p": {
+    "median": 2003.1,
+    "all": [
+     2003.1
+    ]
+   },
+   "t": {
+    "median": 2729.6,
+    "all": [
+     2729.6
+    ]
+   }
+  },
+  "greedy/at-32k": {
+   "p": {
+    "median": 72.5,
+    "all": [
+     72.5
+    ]
+   },
+   "t": {
+    "median": 76.2,
+    "all": [
+     76.2
+    ]
+   }
+  },
+  "sampled/at-32k": {
+   "p": {
+    "median": 148.0,
+    "all": [
+     148.0
+    ]
+   },
+   "t": {
+    "median": 159.7,
+    "all": [
+     159.7
+    ]
+   }
+  }
+ }
+}

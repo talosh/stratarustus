@@ -482,6 +482,17 @@ impl Server<'_> {
         true
     }
 
+    /// R5K-3: the parked conversations go; with `all`, the background jobs (the server plans them again) and every session.
+    pub(super) fn bg_drop_idle(&mut self, all: bool) -> usize {
+        while all && !self.bg.jobs.is_empty() {
+            self.bg_fail("the conversation needs the memory".into());
+        }
+        let n = self.bg.pool.len();
+        self.bg.pool.retain(|s| !(all || s.parked));
+        let _ = self.en.sync();
+        n - self.bg.pool.len()
+    }
+
     /// SC144-7: the engine keeps `reserve_mb` free from the foreground's KV promotion and growth while a job is queued.
     pub(super) fn bg_reserve_sync(&mut self) {
         let hold = self.bg.reserve_until.is_some_and(|t| Instant::now() < t);

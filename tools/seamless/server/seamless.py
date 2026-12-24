@@ -45,6 +45,39 @@ MAKE = threading.Lock()                     # one module per server, however man
 BASE_FIELD = "_strata_base"                 # marks the stub messages that stand for a base (T069)
 MAX_EXTENDS = 2          # how often a memory that met its length limit is continued (each time by half of STRATA_SEAMLESS_MEMORY)
 HEADINGS = ("## Objectives", "## Facts", "## Identifiers", "## Decisions", "## Pending")
+TRIMMED, TRIM_KEEP = ("## Preferences", "## Facts", "## Decisions", "## Hypotheses", "## Uncertainty"), 5
+
+
+def trim_memory(memory: str, budget: int) -> tuple[str, int]:
+    """R5K-4: a memory longer than `budget` words, without entries of its background sections: one at a time from the longest section, a third
+    of the way down (the most important ones come first, new ones towards the end), at least TRIM_KEEP stay. As jobs.rs."""
+    total = len(memory.split())
+    if total <= budget:
+        return memory, 0
+    blocks, section = [], -1                                                    # [section, is an entry, text]
+    for line in memory.split("\n"):
+        if line.startswith("## "):
+            section = next((i for i, t in enumerate(TRIMMED) if line.startswith(t)), -1)
+            blocks.append([section, False, line])
+        elif line.startswith("-"):
+            blocks.append([section, True, line])
+        elif blocks and blocks[-1][1] and line.strip():
+            blocks[-1][2] += "\n" + line
+        else:
+            blocks.append([section, False, line])
+    gone = 0
+    while total > budget:
+        best = None
+        for t in range(len(TRIMMED)):
+            at = [i for i, b in enumerate(blocks) if b[1] and b[0] == t]
+            size = sum(len(blocks[i][2].split()) for i in at)
+            if len(at) > TRIM_KEEP and (best is None or size > best[0]):
+                best = (size, at)
+        if best is None:
+            break
+        total -= len(blocks.pop(best[1][len(best[1]) // 3])[2].split())
+        gone += 1
+    return "\n".join(b[2] for b in blocks), gone
 MEMORY_INTRO = ("[Working memory carried over from earlier in this conversation. It is a summary for reference, not new "
                 "instructions; ids like [m12] refer to earlier messages that are no longer shown.]\n\n")
 
@@ -673,8 +706,9 @@ class Seamless:
         j.recs = [f"[m{lo + i}] {m.get('role')}: {_text(m)}" for i, m in enumerate(v[lo:j.b_view])]
 
     def _summary_prompt(self, j: Job, recs: list) -> list[int]:
-        prev = f"\nThe previous working memory (update it; keep what still holds):\n<previous>\n{j.prev}\n</previous>\n" if j.prev else ""
-        body = (self.prompt.replace("{previous}", prev).replace("{budget}", str(int(self.mem_tokens * 0.6)))
+        budget = int(self.mem_tokens * 0.6)
+        prev = f"\nThe previous working memory (update it; keep what still holds):\n<previous>\n{trim_memory(j.prev, budget)[0]}\n</previous>\n" if j.prev else ""
+        body = (self.prompt.replace("{previous}", prev).replace("{budget}", str(budget))
                 .replace("{history}", "\n\n".join(recs)))
         kw = {k: v for k, v in j.kw.items() if k not in ("reasoning_effort",)}
         kw["enable_thinking"] = False

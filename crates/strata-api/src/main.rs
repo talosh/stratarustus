@@ -753,6 +753,12 @@ impl Generate {
     }
 }
 
+/// The engine refused a request: a bad request, or (R5K-3) no memory for it at this moment, which can be sent again.
+pub(crate) fn refused(message: String) -> ApiError {
+    let status = if message.starts_with("out of memory") { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::BAD_REQUEST };
+    api_error(status, message)
+}
+
 fn unavailable() -> ApiError {
     api_error(StatusCode::SERVICE_UNAVAILABLE, "engine unavailable")
 }
@@ -908,7 +914,7 @@ async fn generate(api: Api, request: Generate) -> Result<HttpResponse, ApiError>
                 return Ok(json_response(StatusCode::OK, body));
             }
             Event::Error { message } => return Err(event_error(message)),
-            Event::Refused { message } => return Err(api_error(StatusCode::BAD_REQUEST, message)),
+            Event::Refused { message } => return Err(refused(message)),
             Event::Progress { .. } => {} // only a job that asked gets them; this route does not
         }
     }
