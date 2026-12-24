@@ -4,16 +4,17 @@ Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T127). Switches and gates: `docs/r
 
 ## 2026-12-24: faster replies (T102–T127)
 
-INSTALLED
+**Passed its gate 2026-12-24 08:44 UTC** (`bench/runs/t6k-moe/gate.txt`), installation in production here is next.
 
 The whole engine profiled, production use included, then the ranked ideas worked through: **`docs/rtx6000/SPEED_SURVEY.md`** (time budget, ideas with their results, what was dropped).
 Sampled replies against the engine before (398c176), 256 tokens, n = 24 each, separate processes a b b a (`bench/runs/t6k-moe/`):
 
 | Context | empty | 35K | 110K |
 |---|---|---|---|
-| Reply t/s, before → now | R0 | R35 | R110 |
+| Reply t/s, before → now | 265.2 → 306.8 (**+21%**) | 236.8 → 282.6 (**+19%**) | 224.1 → 276.3 (**+21%**) |
 
-Prompts unchanged (PROMPTS). Everything but the stop rule (T110: other texts for a fixed seed, same distribution) gives the same tokens as before.
+Prompts unchanged (8K to 64K: +0.1 to +0.7%, `engine-ab.txt`). Everything but the stop rule gives the same tokens as before; the rule (T110) works from temperature 0.95 up and gives
+other texts for a fixed seed, from the same distribution. With the old rule, so with the same tokens: 236.8 → 290.8 at 35K (+23%).
 
 - **DFlash2 as the drafter (T109): dropped.** On our replies its first draft is kept 67–71% of the time, the MTP head's 73–77%; with the best rule for each, +0.8 to +5.8% by
   calculation, half of which the new stop rule gives alone. Again if a checkpoint keeps as many first drafts, or a pass takes 0.4 ms or less.

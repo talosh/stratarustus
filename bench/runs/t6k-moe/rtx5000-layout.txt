@@ -1,0 +1,18 @@
+The other machine's layout (WM_SMS=48 WM_NVLINK=0, its settings, cards held to 15,900 MiB where noted): its engine 3b7db37 (base5k), this branch with the new kernels off (ref) and on, merged with 3b7db37 (nolink, link, merged3)
+06:50:00 window test, 48 SMs, no NVLink:  window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3) mixed with single tokens and 7 restores: 60/60 kept rows bitwise equal over 37 steps   T=1: 12.55 ms T=2: 19.63 ms T=3: 25.39 ms T=4: 32.98 ms T=5: 41.87 ms T=6: 53.63 ms T=7: 60.55 ms T=8: 71.48 ms 
+06:52:46 8K, 96 tokens, 2 runs:       2 9d229b92 c2469f7d deterministic over 2 runs 
+06:55:08 new: 84K beside a memory job on 16 GB: exit 0 | {'spec': '1', 'job_tokens_meanwhile': 337, 'job_tokens': 1200, 'errors': [], 'rc': 0, 'peak_mib': [23882, 23888], 'log': ['[bg] foreground KV demoted to paged for a background session (139 MiB free on a card before)']} foreground ids equal in every run: True | PASS 
+06:57:56 old: 84K beside a memory job on 16 GB: exit 0 | {'spec': '1', 'job_tokens_meanwhile': 464, 'job_tokens': 1200, 'errors': [], 'rc': 0, 'peak_mib': [23836, 23842], 'log': ['[bg] foreground KV demoted to paged for a background session (113 MiB free on a card before)']} foreground ids equal in every run: True | PASS 
+07:22:08 ref: squeezed memory: exit 1 | other than with free memory (chunk size): reply, 80 left at 0 engine rc 0 | replies as the reference's: True | not answered: ['reply, 30 left'] | FAIL 134 s 
+07:25:00 nolink: squeezed memory: exit 1 | replies as the reference engine's: 19 of 19 [] engine rc 0 | replies as the reference's: True | not answered: ['reply, 30 left'] | FAIL 133 s 
+07:27:47 link: squeezed memory: exit 1 | replies as the reference engine's: 19 of 19 [] engine rc 0 | replies as the reference's: True | not answered: ['reply, 30 left'] | FAIL 130 s 
+07:33:30 base5k: squeezed memory: exit 1 | replies as the reference engine's: 19 of 19 [] engine rc 0 | replies as the reference's: True | not answered: ['reply, 30 left'] | FAIL 133 s 
+--- merged3 (what goes to GitHub)
+07:34:46 window test, 48 SMs, no NVLink:  window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3) mixed with single tokens and 7 restores: 60/60 kept rows bitwise equal over 37 steps   T=1: 6.24 ms T=2: 7.32 ms T=3: 8.58 ms T=4: 9.58 ms T=5: 11.20 ms T=6: 12.27 ms T=7: 13.54 ms T=8: 14.88 ms 
+07:37:28 8K, 96 tokens, 2 runs:       2 9d229b92 c2469f7d deterministic over 2 runs 
+07:39:34 merged3: 84K beside a memory job on 16 GB: exit 0 | {'spec': '1', 'job_tokens_meanwhile': 386, 'job_tokens': 1200, 'errors': [], 'rc': 0, 'peak_mib': [23876, 23882], 'log': ['[bg] foreground KV demoted to paged for a background session (137 MiB free on a card before)']} foreground ids equal in every run: True | PASS 
+07:40:48 merged3 with the link: window test  window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3) mixed with single tokens and 7 restores: 60/60 kept rows bitwise equal over 37 steps   T=1: 5.21 ms T=2: 6.07 ms T=3: 7.00 ms T=4: 7.76 ms T=5: 9.15 ms T=6: 10.20 ms T=7: 11.11 ms T=8: 12.43 ms 
+
+device memory, MiB per card (nvidia-smi):
+strata-wm.base5k {'loaded': ['16072', '16078'], 'prompt 9000 + 5': ['16136', '16142'], 'sampled 200': ['16154', '16162'], 'greedy 200': ['16154', '16162']}
+strata-wm.merged3 {'loaded': ['16072', '16078'], 'prompt 9000 + 5': ['16112', '16120'], 'sampled 200': ['16132', '16140'], 'greedy 200': ['16144', '16152']}

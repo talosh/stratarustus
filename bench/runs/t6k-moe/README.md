@@ -14,5 +14,10 @@
 | `chain-ab-{0k,35k}.txt` | T124 on replies |
 | `drafter-ab-{0k,35k}.txt` | T125 and T126 on replies, both off / T125 / both |
 | `nolink-window.txt`, `nolink-ab-{0k,35k}.txt`, `store-bench.txt` | T127: without NVLink, as on the machine with two Quadro RTX 5000: window times before and after the fix, by switch; replies; stores over the link by size |
+| `rule-again-{0k,35k}.txt` | T110 again on the final engine: new stop rule against the old one in one process, 144 and 96 replies each |
+| `same-ab-{0k,110k}.txt` | production against the final engine with the old stop rule: the same tokens (35K: third arm of `prod-ab-35k.txt`) |
 | `prod-ab-{0k,35k,110k}.txt`, `engine-ab.txt` | the production engine (398c176) against the engine to install: replies; prompts and identity |
 | `gate.txt` | the gate of the engine to install |
+| `busy-card.txt` | replies while another program loads one of the cards in bursts: exchanges without events (the default, T115) against with |
+| `rtx5000-layout.txt` | the engine laid out as on the machine with two Quadro RTX 5000 (no link, 48 SMs, 15.9 GB per card): results, memory, a card nearly full |
+| `pascal-code.txt` | machine code for the P5000 (sm_61) of every changed kernel file, before and after |

@@ -1,0 +1,20 @@
+# every kernel file changed since origin/seamless-rtx 3b7db37, compiled for sm_61 before and after (nvcc 12.9): machine code by kernel name (bench/qual/pascal_code.py)
+attn_decode: 36 kernels in the first, 38 in the second: 36 identical, 0 changed, 0 missing, 2 new
+elementwise: 49 kernels in the first, 53 in the second: 47 identical, 0 changed, 2 missing, 6 new
+  missing: _ZNANON8topk_c_kEPKfiiPKiPKjS3_PfPi
+  missing: _ZNANON8topk_a_kEPKfiiPjPiS3_S2_
+gdn_step: 35 kernels in the first, 44 in the second: 35 identical, 0 changed, 0 missing, 9 new
+hc_gated_residual: 295 kernels in the first, 311 in the second: 288 identical, 0 changed, 7 missing, 23 new
+  missing: _ZNANON5gr_b3ILi4EEEvPKfS2_S2_S2_S2_PfPKhS3_
+  missing: _ZNANON5gr_b3ILi3EEEvPKfS2_S2_S2_S2_PfPKhS3_
+  missing: _ZNANON5gr_b3ILi2EEEvPKfS2_S2_S2_S2_PfPKhS3_
+  missing: _ZNANON5gr_a2ILi4ELi4EEEvPKfS2_PKhS4_PfS5_S5_f
+  missing: _ZNANON5gr_a2ILi3ELi4EEEvPKfS2_PKhS4_PfS5_S5_f
+  missing: _ZNANON5gr_a2ILi2ELi4EEEvPKfS2_PKhS4_PfS5_S5_f
+  missing: _ZNANON5gr_a2ILi1ELi4EEEvPKfS2_PKhS4_PfS5_S5_f
+moe_q6k: 18 kernels in the first, 30 in the second: 17 identical, 1 changed, 0 missing, 12 new
+  changed: _ZNANON14moe_fused_pt_kILi8ELi2EEEvPKhS2_S2_PKfiPiPfS4_S6_S6_iPj
+q8_0_matvec_dp4a: 155 kernels in the first, 185 in the second: 155 identical, 0 changed, 0 missing, 30 new
+qsa: 26 kernels in the first, 45 in the second: 26 identical, 0 changed, 0 missing, 19 new
+# topk_a_k and topk_c_k are templates now: the <false> versions the P5000 runs are the old code, instruction for instruction (1596 and 2160)
+# gr_a2, gr_b3: the split kernels, regrouped; moe_fused_pt_k: opt-in (T046)

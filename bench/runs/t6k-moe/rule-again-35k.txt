@@ -1,0 +1,4 @@
+rule    303.0 t/s, 23710 tokens in 96 replies, drafts kept 15253 of 20243
+plain   297.7 t/s, 24043 tokens in 96 replies, drafts kept 15040 of 20106
+context 35000: rule against plain +1.77% (geometric mean of workloads), 95% +0.5 .. +3.1%
+  chat +1.1%  code +1.6%  json +4.0%  math -0.8%  prose +3.0%  tool +1.7%

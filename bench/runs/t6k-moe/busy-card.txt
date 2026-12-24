@@ -1,0 +1,7 @@
+  run EXE=strata-wm.inst3 WM_XSPIN=0: 264.9 s
+EXE=strata-wm.inst3 WM_XSPIN=0  256.55 s | window: stage  110 launch  638 wait  7740 | drafter pass: stage  23 launch  278 wait  197 us
+EXE=strata-wm.inst3  271.61 s | window: stage  111 launch  235 wait  7569 | drafter pass: stage  23 launch  265 wait  223 us
+EXE=strata-wm.inst3: +6.32% over EXE=strata-wm.inst3 WM_XSPIN=0 (paired, n=12); same tokens: True
+T 3: down 22.27 us, with the gated add 24.55 / 24.94, merged 22.53 / 22.74: -2.11 us per layer
+T 4: down 28.25 us, with the gated add 30.63 / 31.06, merged 28.42 / 28.73: -2.28 us per layer
+0

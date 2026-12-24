@@ -1,0 +1,25 @@
+# gate of the engine to install: a633ce4 without 5d8d15f, built for sm_75, sha256 f76ecbef; 2026-12-24, UTC
+07:21:49 isa: strata-wm.inst3: 0 VEX/EVEX instructions
+07:22:45 window test:  window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3) mixed with single tokens and 7 restores: 60/60 kept rows bitwise equal over 37 steps   T=1: 5.33 ms T=2: 6.18 ms T=3: 7.14 ms T=4: 7.88 ms T=5: 9.39 ms T=6: 10.37 ms T=7: 11.20 ms T=8: 12.54 ms 
+07:25:36 window test, switches off:  window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3) mixed with single tokens and 7 restores: 60/60 kept rows bitwise equal over 37 steps   T=1: 6.15 ms T=2: 7.18 ms T=3: 8.17 ms T=4: 9.10 ms T=5: 10.35 ms T=6: 11.43 ms T=7: 12.93 ms T=8: 13.83 ms 
+07:28:23 window test, no link, 48 SMs:  window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3) mixed with single tokens and 7 restores: 60/60 kept rows bitwise equal over 37 steps   T=1: 6.26 ms T=2: 7.32 ms T=3: 8.58 ms T=4: 9.58 ms T=5: 11.24 ms T=6: 12.30 ms T=7: 13.64 ms T=8: 14.91 ms 
+07:45:28 8K, 8 tokens, 12 runs:      12 34ecde31 71352af9 deterministic over 12 runs 
+07:48:10 8K, 96 tokens, 4 runs:       4 9d229b92 c2469f7d deterministic over 4 runs 
+07:49:18 background sessions: {'parity': False, 'bggen': True, 'isolate': True} adopted 3999 / 3999 | catch-up 4299 / 4299 | after stop True | beside a job 259 of 353 t/s
+07:51:04 turns: 7 replies, the same as production
+07:51:07 exchange unit test: test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.70s
+07:51:43 window test without graphs:  window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3) mixed with single tokens and 7 restores: 60/60 kept rows bitwise equal over 37 steps   T=1: 5.39 ms T=2: 6.24 ms T=3: 7.16 ms T=4: 7.97 ms T=5: 9.30 ms T=6: 10.36 ms T=7: 11.30 ms T=8: 12.60 ms 
+08:24:03 speed done
+08:28:30 busy card done
+08:33:26 pictures, feed, server gate done
+08:44:14 soak done
+--- text with --vision on, live feed, server cases with pictures: engine 398c176 against the new one
+475 lines old (5.3 s), 475 new (5.1 s): IDENTICAL
+old vs new: 235 / 235 lines, IDENTICAL
+old: 11 requests; foreign feed refused: True; answer after the feed equals one go: True (48 tokens)
+new: 11 requests; foreign feed refused: True; answer after the feed equals one go: True (48 tokens)
+== 4 gate, old engine vs new: 39 / 40 equal; different: ['picture-tool-result-broken']
+exceptions: []
+(picture-tool-result-broken also differs between two runs of 398c176)
+--- soak, 10 minutes, pictures included
+turns 78 of 78 good, no empty reply: True; recall 5/5; other requests 5/5; compactions 5, failed 0; longest prompt 53957; exchanges that ran out of time: 0
