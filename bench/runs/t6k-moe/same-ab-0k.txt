@@ -1,0 +1,5 @@
+  run EXE=strata-wm: 265.1 t/s
+  run EXE=strata-wm.inst3 WM_MTP_RULE=0: 313.8 t/s
+EXE=strata-wm  265.06 t/s | window: stage  200 launch  467 wait  8434 | drafter pass: stage  21 launch  324 wait  153 us
+EXE=strata-wm.inst3 WM_MTP_RULE=0  313.83 t/s | window: stage  110 launch  111 wait  7554 | drafter pass: stage  23 launch  250 wait  112 us
+EXE=strata-wm.inst3 WM_MTP_RULE=0: +18.40% over EXE=strata-wm (paired, n=12); same tokens: True

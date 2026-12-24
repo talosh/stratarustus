@@ -4,7 +4,9 @@ Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T127). Switches and gates: `docs/r
 
 ## 2026-12-24: faster replies (T102–T127)
 
-**Passed its gate 2026-12-24 08:44 UTC** (`bench/runs/t6k-moe/gate.txt`), installation in production here is next.
+**Installed in production 2026-12-24 08:49 UTC**: strata-wm f76ecbef, a633ce4 without 5d8d15f, built for sm_75 only (`WM_CUDA_ARCH=sm_75`). Gate: `bench/runs/t6k-moe/gate.txt`;
+afterwards on :8080 pictures 10 of 10, live text, unload, load and embeddings. Rollback: copy `bin/strata-wm.seamless-rtx-398c176` over `bin/strata-wm` and
+`VERSION.seamless-rtx-398c176` over `VERSION`, then `sudo llama-ctl restart`. The service was left off, as it was found.
 
 The whole engine profiled, production use included, then the ranked ideas worked through: **`docs/rtx6000/SPEED_SURVEY.md`** (time budget, ideas with their results, what was dropped).
 Sampled replies against the engine before (398c176), 256 tokens, n = 24 each, separate processes a b b a (`bench/runs/t6k-moe/`):
@@ -14,7 +16,8 @@ Sampled replies against the engine before (398c176), 256 tokens, n = 24 each, se
 | Reply t/s, before → now | 265.2 → 306.8 (**+21%**) | 236.8 → 282.6 (**+19%**) | 224.1 → 276.3 (**+21%**) |
 
 Prompts unchanged (8K to 64K: +0.1 to +0.7%, `engine-ab.txt`). Everything but the stop rule gives the same tokens as before; the rule (T110) works from temperature 0.95 up and gives
-other texts for a fixed seed, from the same distribution. With the old rule, so with the same tokens: 236.8 → 290.8 at 35K (+23%).
+other texts for a fixed seed, from the same distribution. With the old rule, so with the same tokens: +18% empty, +23% at 35K, +22% at 110K
+(`same-ab-*.txt`, `prod-ab-35k.txt`).
 
 - **DFlash2 as the drafter (T109): dropped.** On our replies its first draft is kept 67–71% of the time, the MTP head's 73–77%; with the best rule for each, +0.8 to +5.8% by
   calculation, half of which the new stop rule gives alone. Again if a checkpoint keeps as many first drafts, or a pass takes 0.4 ms or less.
@@ -26,8 +29,7 @@ other texts for a fixed seed, from the same distribution. With the old rule, so 
 
 ## 2026-12-23 evening: launches that leave the card idle (T030, T091–T100)
 
-**Installed in production 2026-12-23 23:33 UTC** (398c176, strata-wm dc76b1a9; with it the merged engine of T090). Rollback: copy `bin/strata-wm.seamless-rtx-em7-f83a3dd`
-over `bin/strata-wm` and `VERSION.seamless-rtx-em7-f83a3dd` over `VERSION`, then `sudo llama-ctl restart`. Prompted by VectorWare's "Beating optimized CUDA with ordinary Rust". Its compiler fits neither of our cards; two
+**In production from 2026-12-23 23:33 to 2026-12-24 08:49 UTC** (398c176, strata-wm dc76b1a9; with it the merged engine of T090). Prompted by VectorWare's "Beating optimized CUDA with ordinary Rust". Its compiler fits neither of our cards; two
 of its principles applied to our CUDA kernels: every lane busy, and more work per read. `bench/m5/nsys_fill.py` lists the launches with too few
 blocks: 22% of the kernel time of a 32K prompt, far more of a short one (a 256-token prompt ran the router on 5 of 72 SMs).
 

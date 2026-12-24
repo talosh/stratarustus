@@ -1,6 +1,6 @@
 # Where the time goes, and what is left to gain (2x Quadro RTX 6000, 2026-12-24)
 
-Branch `speed-survey` (the production engine 398c176 plus the compaction fixes of 5d8d15f), Q6_K_XL, both cards, sampled replies (T 1, top-k 20, top-p 0.95), exact verification.
+Measured on branch `speed-survey` (engine 398c176 plus the compaction fixes of 5d8d15f; merged into `seamless-rtx` 2026-12-24), Q6_K_XL, both cards, sampled replies (T 1, top-k 20, top-p 0.95), exact verification.
 Data and scripts: `bench/runs/t6k-survey/`. Ledger: T031, T102-T108. Tools: `bench/m5/decode_trace.py`, `decode_rank.py`, `bench/serve/decode_switch_ab.py`.
 
 ## The engine in one page
@@ -36,7 +36,7 @@ evenly spaced test prompts, so there is still no evidence that parking more conv
 ## What to do, by value
 
 **Ideas 1 to 5 are settled (2026-12-24, T109-T126, `bench/runs/t6k-draft/`, `t6k-moe/`):** 1, 2, 4 and 5 are built and on by default on the RTX cards; 3 was tried offline and dropped.
-The tables above describe the engine before them. Work is an estimate of Claude's own time with builds and measurements, from the pace of T104 and T106.
+The tables above describe the engine before them; together they make replies 18% (empty) to 23% (35K) faster with the same tokens. Work is an estimate of Claude's own time with builds and measurements, from the pace of T104 and T106.
 
 | # | Idea | Gain on replies | Evidence | Work | Output |
 |---|---|---|---|---|---|
