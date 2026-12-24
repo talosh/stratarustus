@@ -1,0 +1,11 @@
+  run -: 230.8 t/s
+  run WM_ATTN_V3=1 WM_QSA_V3=1s WM_PRE_ROWS=1: 239.4 t/s
+  run WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1: 241.7 t/s
+  run WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1: 241.6 t/s
+  run WM_ATTN_V3=1 WM_QSA_V3=1s WM_PRE_ROWS=1: 238.7 t/s
+  run -: 228.7 t/s
+-                                 229.74 t/s | window: stage  132 launch  462 wait  8804 | drafter pass: stage  21 launch  344 wait  174 us
+WM_ATTN_V3=1 WM_QSA_V3=1s WM_PRE_ROWS=1  239.06 t/s | window: stage   89 launch  448 wait  8485 | drafter pass: stage  22 launch  369 wait  131 us
+WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1  241.66 t/s | window: stage   90 launch  456 wait  8369 | drafter pass: stage  21 launch  367 wait  134 us
+WM_ATTN_V3=1 WM_QSA_V3=1s WM_PRE_ROWS=1: +4.03% over - (paired, n=16); same tokens: True
+WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1: +5.14% over - (paired, n=16); same tokens: True

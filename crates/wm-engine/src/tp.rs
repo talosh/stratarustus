@@ -304,6 +304,8 @@ fn mat_bytes(m: &DevMat) -> usize {
 
 impl<'a> TpEngine<'a> {
     pub fn load(files: &'a [GgufFile], devs: [i32; 2]) -> R<Self> {
+        // T108: known before the arena maps its first region, which then gets the other card's access too
+        mtp::mtp_peer(devs[0], devs[1])?;
         // V2: the weights in shared chunks (no 2 MiB rounding per tensor); `WM_ARENA=0` reverts
         let _arena = cu::mem::arena();
         let tl = std::time::Instant::now();

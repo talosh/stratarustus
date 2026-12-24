@@ -1,6 +1,13 @@
-# STATUS — branch `seamless-rtx` (2x Quadro RTX 6000) — 2026-12-23
+# STATUS — branch `seamless-rtx` (2x Quadro RTX 6000) — 2026-12-24
 
-Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T101). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T108). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+
+## 2026-12-24: speed survey (T102–T108), branch `speed-survey`, nothing installed
+
+The whole engine profiled, production use included: **`docs/rtx6000/SPEED_SURVEY.md`** (time budget, ranked ideas, what was dropped). Run package `bench/runs/t6k-survey/`.
+Ready behind switches, off by default, bitwise: `WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1 WM_MTP_PEER=1` (T106, T104, T031, T108). Sampled replies against the production kernels,
+n = 16 each, same tokens: **+6.3% at 35K** (228.7 → 243.3 t/s), +1.8% with an empty context (260.3 → 265.1); without T108 +4.9% at 110K (213.4 → 223.7).
+Not done yet: the gate with pictures and live feed, then the default on sm_75. Not measured on a P5000.
 
 ## 2026-12-23 evening: launches that leave the card idle (T030, T091–T100)
 

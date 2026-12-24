@@ -1,0 +1,10 @@
+Quadro RTX 6000, 72 SMs, f16 keys and values: 1 1
+trunk   1 rows: scores + sums + combine  39.9 -> 29.4 us
+trunk   2 rows: scores + sums + combine  53.9 -> 33.2 us
+trunk   3 rows: scores + sums + combine  63.3 -> 38.9 us
+trunk   4 rows: scores + sums + combine  72.3 -> 41.9 us
+trunk   6 rows: scores + sums + combine  78.6 -> 53.0 us
+drafter 1 rows: scores + sums + combine  40.6 -> 26.8 us
+drafter 2 rows: scores + sums + combine  56.2 -> 30.2 us
+336 comparisons of 3 outputs: all identical
+exit 0

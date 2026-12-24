@@ -147,7 +147,7 @@ pub(crate) struct MtpState {
     pub(super) am_h: cu::PinnedHost<f32>,
     /// T005: captured passes, one per (rows, ring lists used, head); every buffer they touch lives in this state or in
     /// the drafter's weights, so they stay valid as long as the state does (the trunk's KV growth does not matter)
-    pub(super) graphs: Vec<((usize, bool, bool), cu::Graph)>,
+    pub(super) graphs: Vec<((usize, bool, bool, usize), cu::Graph)>,
     /// T035: the draft head's top-k over card 0's rows (created at the first sampled request), and the last merged list
     pub(super) tk: Option<HeadTopk>,
     pub(super) top: Vec<(f32, u32)>,
@@ -186,10 +186,23 @@ impl HeadTopk {
 /// T035: chooses the draft token from the drafter's top-k logits (largest first, real token ids).
 pub type Pick<'p> = &'p mut dyn FnMut(&[(f32, u32)]) -> u32;
 
-/// T005 (`WM_MTP_GRAPH=1`, opt-in: no gain measured): drafter passes replayed as CUDA graphs when the trunk's windows are.
+/// T005 / T107 (`WM_MTP_GRAPH=1`, opt-in): drafter passes replayed as CUDA graphs when the trunk's windows are.
 fn mtp_graph_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("WM_MTP_GRAPH").as_deref() == Ok("1"))
+}
+
+/// T107: with `WM_MTP_GRAPH=1`, sampled passes too (their top-k runs inside the graph; `WM_MTP_GRAPH_TOPK=0`: only greedy ones, as T005).
+fn mtp_graph_topk() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WM_MTP_GRAPH_TOPK").as_deref() != Ok("0"))
+}
+
+/// T108 (`WM_MTP_PEER=1`, opt-in): with NVLink the drafter's hand-overs to card 1 and back are written straight into the other card's memory.
+/// Conversations share those buffers, ordered by card 0's one stream: not beside passes on its side stream (`WM_MTP_SIDE=1`).
+pub(super) fn mtp_peer(d0: i32, d1: i32) -> R<bool> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    Ok(*ON.get_or_init(|| std::env::var("WM_MTP_PEER").as_deref() == Ok("1") && std::env::var("WM_MTP_SIDE").as_deref() != Ok("1")) && cu::peer_link([d0, d1]).map_err(e)?)
 }
 
 /// C5: the drafter's KV is a ring of RING slots (`WM_MTP_RING=0`: the old 2048-position cache, no drafts past it).
@@ -486,7 +499,7 @@ impl<'a> TpEngine<'a> {
         let t = tokens.len();
         assert!((1..=ROWS).contains(&t));
         cu::set_device(self.devs[0]).map_err(e)?;
-        let graphed = st.use_graph && mtp_graph_on() && !side && window::pin_read() && topk == 0;
+        let graphed = st.use_graph && mtp_graph_on() && !side && window::pin_read() && (topk == 0 || mtp_graph_topk());
         let spos = st.pos;
         let TpState { sc, win, mtp, ple, .. } = st;
         let ms = mtp.as_mut().ok_or("no MTP state")?;
@@ -551,14 +564,17 @@ impl<'a> TpEngine<'a> {
         }
         if let Some(hs) = ms.hs.as_mut() {
             hs.topk = if head { topk } else { 0 };
+            if hs.topk > 0 {
+                hs.reserve_topk()?; // before a capture
+            }
         }
         if graphed {
-            let key = (t, ring, head);
+            let key = (t, ring, head, if head { topk } else { 0 });
             let i = match ms.graphs.iter().position(|(k, _)| *k == key) {
                 Some(i) => i,
                 None => {
                     cu::capture_begin().map_err(e)?;
-                    let r = self.mtp_body(m, ms, t, ring, head, true);
+                    let r = self.mtp_body(m, ms, t, ring, head, true, topk);
                     let g = cu::capture_end().map_err(e);
                     r?;
                     ms.graphs.push((key, g?));
@@ -567,7 +583,7 @@ impl<'a> TpEngine<'a> {
             };
             ms.graphs[i].1.launch().map_err(e)?;
         } else {
-            self.mtp_body(m, ms, t, ring, head, false)?;
+            self.mtp_body(m, ms, t, ring, head, false, topk)?;
         }
         if !head {
             return Ok(None);
@@ -575,9 +591,6 @@ impl<'a> TpEngine<'a> {
         let n = m.dvocab.len();
         // card 0's rows of the draft head: all, or (split) its shared rows and those past its vocabulary share
         let n0 = split.map_or(n, |(n_b, na)| n_b + n - na);
-        if let (true, Some(tk)) = (topk > 0, ms.tk.as_mut()) {
-            tk.run(ms.sc.logits.as_ref().unwrap(), n0, topk)?;
-        }
         // T031: while the cards run this pass, the host gathers the next window's row for the token it consumes
         if pre_rows_on() {
             ms.pre.add(&self.reference, ple, spos, tokens[t - 1]);
@@ -630,7 +643,8 @@ impl<'a> TpEngine<'a> {
     /// T005: every device operation of a pass after the input staging (captured once per (t, ring, head)). Only the
     /// contents of `sc.pos` and the inputs change between replays. `cap`: under capture, card 1's head part joins the
     /// graph and the result goes to pinned memory inside it.
-    fn mtp_body(&self, m: &Mtp, ms: &mut MtpState, t: usize, ring: bool, head: bool, cap: bool) -> R<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_body(&self, m: &Mtp, ms: &mut MtpState, t: usize, ring: bool, head: bool, cap: bool, topk: usize) -> R<()> {
         let s = &mut ms.sc;
         let (k, ff, ne) = (m.n_used, m.ff, m.n_exp);
         // inputs: fc_hidden(rms(h) * w_h) per stream (4t rows, 8 per launch) + fc_emb(rms(emb) * w_e)
@@ -732,6 +746,11 @@ impl<'a> TpEngine<'a> {
             if !split {
                 cu::argmax_shard(lg, n, &mut s.am).map_err(e)?;
                 cu::mtp_top_prob(lg, n, &mut s.am).map_err(e)?;
+            }
+            if let (true, Some(tk)) = (topk > 0, ms.tk.as_mut()) {
+                // card 0's rows of the draft head: all, or (split) its shared rows and those past its vocabulary share
+                let n0 = self.head_split(m).map_or(n, |(n_b, na)| n_b + n - na);
+                tk.run(lg, n0, topk)?;
             }
         }
         if head && cap {
@@ -890,6 +909,8 @@ pub(super) struct HeadSplit1 {
     ev0: cu::Event,
     ev1: cu::Event,
     rows: usize,
+    /// T108: the quantised x goes straight to card 1
+    peer: bool,
     /// T035: top-k wanted from the next `start`, and its buffers on this card
     topk: usize,
     tk: Option<HeadTopk>,
@@ -899,6 +920,7 @@ impl HeadSplit1 {
     fn new(dev: i32, rows: usize) -> R<Self> {
         let d0 = cu::cur_device();
         let ev0 = cu::Event::new().map_err(e)?;
+        let peer = mtp_peer(d0, dev)? && !act_x2();
         cu::set_device(dev).map_err(e)?;
         let r = (|| -> R<Self> {
             Ok(HeadSplit1 {
@@ -913,6 +935,7 @@ impl HeadSplit1 {
                 ev0,
                 ev1: cu::Event::new().map_err(e)?,
                 rows,
+                peer,
                 topk: 0,
                 tk: None,
             })
@@ -920,11 +943,25 @@ impl HeadSplit1 {
         cu::set_device(d0).map_err(e)?;
         r
     }
+    /// Card 1's top-k buffers (a capture must not allocate).
+    fn reserve_topk(&mut self) -> R<()> {
+        if self.tk.is_none() {
+            let d0 = cu::cur_device();
+            cu::set_device(self.dev).map_err(e)?;
+            let tk = HeadTopk::new();
+            cu::set_device(d0).map_err(e)?;
+            self.tk = Some(tk?);
+        }
+        Ok(())
+    }
     /// Card 0 (current; its current stream holds the quantised `x`): launch card 1's part on its side stream.
     fn start(&mut self, hb: &DevMat, x: &Qx, xf: &DeviceBuffer<f32>) -> R<()> {
         let d0 = cu::cur_device();
         if let Some((hx, _)) = &self.hx {
             cu::copy_d2h_async(hx, 0, xf, D).map_err(e)?;
+        } else if self.peer {
+            cu::put(&mut self.qx.q, &x.q, D).map_err(e)?;
+            cu::put(&mut self.qx.d, &x.d, D / 32).map_err(e)?;
         } else {
             cu::copy_d2h_async(&self.hq, 0, &x.q, D).map_err(e)?;
             cu::copy_d2h_async(&self.hd, 0, &x.d, D / 32).map_err(e)?;
@@ -938,6 +975,8 @@ impl HeadSplit1 {
             if let Some((hx, x1)) = self.hx.as_mut() {
                 cu::copy_h2d_async(x1, hx, 0, D).map_err(e)?;
                 self.qx.set(x1, D)?;
+            } else if self.peer {
+                self.qx.n = D;
             } else {
                 cu::copy_h2d_async(&mut self.qx.q, &self.hq, 0, D).map_err(e)?;
                 cu::copy_h2d_async(&mut self.qx.d, &self.hd, 0, D / 32).map_err(e)?;
@@ -952,9 +991,6 @@ impl HeadSplit1 {
             cu::mtp_top_sum(&self.lg, self.rows, &mut self.am).map_err(e)?;
             cu::copy_d2h_async(&self.ham, 0, &self.am, 4).map_err(e)?;
             if self.topk > 0 {
-                if self.tk.is_none() {
-                    self.tk = Some(HeadTopk::new()?);
-                }
                 self.tk.as_mut().unwrap().run(&self.lg, self.rows, self.topk.min(self.rows))?;
             }
             self.ev1.record_on(cu::cur_stream()).map_err(e)
@@ -991,6 +1027,8 @@ pub(super) struct Split1 {
     hy: cu::PinnedHost<f32>,
     /// card 0: the partial y landing (B rows)
     y0: DeviceBuffer<f32>,
+    /// T108: card to card without the host buffers
+    peer: bool,
     ev0: cu::Event,
     ev1: cu::Event,
 }
@@ -1002,6 +1040,7 @@ impl Split1 {
         let d0 = cu::cur_device();
         let ev0 = cu::Event::new().map_err(e)?;
         let y0 = DeviceBuffer::new(b * D).map_err(e)?;
+        let peer = mtp_peer(d0, dev)?;
         cu::set_device(dev).map_err(e)?;
         let r = (|| -> R<Self> {
             Ok(Split1 {
@@ -1019,6 +1058,7 @@ impl Split1 {
                 hw: cu::PinnedHost::new(b * 8).map_err(e)?,
                 hy: cu::PinnedHost::new(b * D).map_err(e)?,
                 y0,
+                peer,
                 ev0,
                 ev1: cu::Event::new().map_err(e)?,
             })
@@ -1031,18 +1071,27 @@ impl Split1 {
     pub(super) fn start(&mut self, q1: &[DeviceBuffer<u8>; 3], x: &DeviceBuffer<f32>, ids: &DeviceBuffer<i32>, wts: &DeviceBuffer<f32>, t: usize, k: usize, grouped: bool) -> R<()> {
         assert!(t <= SPLIT_B && (grouped || t <= ROWS));
         let d0 = cu::cur_device();
-        cu::copy_d2h_async(&self.hx, 0, x, t * D).map_err(e)?;
-        cu::copy_d2h_async(&self.hids, 0, ids, t * 8).map_err(e)?;
-        cu::copy_d2h_async(&self.hw, 0, wts, t * 8).map_err(e)?;
+        if self.peer {
+            // card 1 is done with these: card 0's stream waited for it in the last `finish`
+            cu::put(&mut self.x, x, t * D).map_err(e)?;
+            cu::put(&mut self.ids, ids, t * 8).map_err(e)?;
+            cu::put(&mut self.wts, wts, t * 8).map_err(e)?;
+        } else {
+            cu::copy_d2h_async(&self.hx, 0, x, t * D).map_err(e)?;
+            cu::copy_d2h_async(&self.hids, 0, ids, t * 8).map_err(e)?;
+            cu::copy_d2h_async(&self.hw, 0, wts, t * 8).map_err(e)?;
+        }
         self.ev0.record_on(cu::cur_stream()).map_err(e)?;
         let side = cu::side();
         cu::set_device(self.dev).map_err(e)?;
         cu::set_side(true);
         let r = (|| -> R<()> {
             self.ev0.wait_on(cu::cur_stream()).map_err(e)?;
-            cu::copy_h2d_async(&mut self.x, &self.hx, 0, t * D).map_err(e)?;
-            cu::copy_h2d_async(&mut self.ids, &self.hids, 0, t * 8).map_err(e)?;
-            cu::copy_h2d_async(&mut self.wts, &self.hw, 0, t * 8).map_err(e)?;
+            if !self.peer {
+                cu::copy_h2d_async(&mut self.x, &self.hx, 0, t * D).map_err(e)?;
+                cu::copy_h2d_async(&mut self.ids, &self.hids, 0, t * 8).map_err(e)?;
+                cu::copy_h2d_async(&mut self.wts, &self.hw, 0, t * 8).map_err(e)?;
+            }
             let [g, u, d] = q1;
             if grouped {
                 cu::moe_sort(&self.ids, t, &mut self.offs, &mut self.perm).map_err(e)?;
@@ -1050,9 +1099,14 @@ impl Split1 {
                 cu::moe_down_g(d, &self.offs, &self.perm, &self.wts, &self.act, &mut self.yp, &mut self.y, 256, D, k, t).map_err(e)?;
             } else {
                 cu::moe_gate_up_q6k_pt(g, u, &self.ids, &self.x, &mut self.act, 256, D, k, t).map_err(e)?;
-                cu::moe_down_q6k_pt(d, &self.ids, &self.wts, &self.act, &mut self.y, 256, D, k, t).map_err(e)?;
+                let y = if self.peer { &mut self.y0 } else { &mut self.y };
+                cu::moe_down_q6k_pt(d, &self.ids, &self.wts, &self.act, y, 256, D, k, t).map_err(e)?;
             }
-            cu::copy_d2h_async(&self.hy, 0, &self.y, t * D).map_err(e)?;
+            match (self.peer, grouped) {
+                (true, true) => cu::put(&mut self.y0, &self.y, t * D).map_err(e)?,
+                (true, false) => {}
+                _ => cu::copy_d2h_async(&self.hy, 0, &self.y, t * D).map_err(e)?,
+            }
             self.ev1.record_on(cu::cur_stream()).map_err(e)
         })();
         cu::set_side(side);
@@ -1062,7 +1116,9 @@ impl Split1 {
     /// Card 0 (current): y[0 .. t D] += card 1's partial rows.
     pub(super) fn finish(&mut self, y: &mut DeviceBuffer<f32>, t: usize) -> R<()> {
         self.ev1.wait_on(cu::cur_stream()).map_err(e)?;
-        cu::copy_h2d_async(&mut self.y0, &self.hy, 0, t * D).map_err(e)?;
+        if !self.peer {
+            cu::copy_h2d_async(&mut self.y0, &self.hy, 0, t * D).map_err(e)?;
+        }
         cu::axpy(y, &self.y0, 1.0, t * D).map_err(e)
     }
 }

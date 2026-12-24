@@ -1,0 +1,7 @@
+  run -: 265.7 t/s
+  run WM_PRE_ROWS=1: 267.3 t/s
+  run WM_PRE_ROWS=1: 267.0 t/s
+  run -: 264.8 t/s
+-                                 265.28 t/s | window: stage  201 launch  469 wait  8344 | drafter pass: stage  21 launch  324 wait  155 us
+WM_PRE_ROWS=1                     267.19 t/s | window: stage  109 launch  474 wait  8359 | drafter pass: stage  20 launch  367 wait  112 us
+WM_PRE_ROWS=1: +0.72% over - (paired, n=20); same tokens: True

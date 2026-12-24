@@ -1,0 +1,7 @@
+  run (production kernels): 228.8 t/s
+  run WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1 WM_MTP_PEER=1: 243.2 t/s
+  run WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1 WM_MTP_PEER=1: 243.4 t/s
+  run (production kernels): 228.6 t/s
+(production kernels) 228.74 t/s | window: stage  131 launch  455 wait  8855 | drafter pass: stage  21 launch  344 wait  177 us
+WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1 WM_MTP_PEER=1  243.29 t/s | window: stage   88 launch  444 wait  8390 | drafter pass: stage  22 launch  334 wait  127 us
+WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1 WM_MTP_PEER=1: +6.33% over the production kernels (paired, n=16); same tokens: True

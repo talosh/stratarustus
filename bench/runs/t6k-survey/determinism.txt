@@ -1,0 +1,26 @@
+a8266b0d6d3bc7ca
+== WM_ATTN_V3=0
+      1 9d229b92 c2469f7d
+deterministic over 1 runs
+== WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1
+      1 9d229b92 c2469f7d
+deterministic over 1 runs
+
+== WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1 with the drafter switches (T107, T108)
+== WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1 WM_MTP_GRAPH=1
+      1 9d229b92 c2469f7d
+deterministic over 1 runs
+== WM_MTP_PEER=1
+      1 9d229b92 c2469f7d
+deterministic over 1 runs
+== WM_MTP_GRAPH=1 WM_MTP_PEER=1
+      1 9d229b92 c2469f7d
+deterministic over 1 runs
+
+== final build (hand-over switch guarded against WM_MTP_SIDE=1)
+== WM_ATTN_V3=0
+      1 9d229b92 c2469f7d
+deterministic over 1 runs
+== WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1 WM_MTP_PEER=1
+      1 9d229b92 c2469f7d
+deterministic over 1 runs

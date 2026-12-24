@@ -638,12 +638,16 @@ impl<T: Copy> Drop for DeviceBuffer<T> {
 // ---- pinned host memory, events, async copies: the host-staged card-to-card exchange (HARDWARE.md: never peer access
 // on the P5000s, whose only path is PCIe)
 
+static PEERS: std::sync::Mutex<Vec<([i32; 2], bool)>> = std::sync::Mutex::new(Vec::new());
+/// The card `d` exchanges with directly, once `peer_link` said yes.
+pub(crate) fn peer_of(d: i32) -> Option<i32> {
+    PEERS.lock().unwrap().iter().find(|(p, on)| *on && p.contains(&d)).map(|(p, _)| if p[0] == d { p[1] } else { p[0] })
+}
 /// NV1: whether the two cards exchange partials by writing straight into each other's memory over NVLink, instead of
 /// through pinned host memory over PCIe. On when both directions report peer access with native atomics (NVLink; PCIe
 /// peer access has no atomics) and `WM_NVLINK` is not `0`. Enables peer access on both cards the first time it says yes.
 pub fn peer_link(devs: [i32; 2]) -> Result<bool> {
-    static ON: std::sync::Mutex<Vec<([i32; 2], bool)>> = std::sync::Mutex::new(Vec::new());
-    let mut g = ON.lock().unwrap();
+    let mut g = PEERS.lock().unwrap();
     if let Some(&(_, on)) = g.iter().find(|(d, _)| *d == devs) {
         return Ok(on);
     }

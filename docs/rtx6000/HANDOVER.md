@@ -41,14 +41,19 @@ Bitwise unless the row says otherwise: output ids do not depend on them. "Force"
 | `WM_PLE_ROWS=0` | on, all | - | T018: PLE rows of a half chunk in one pass |
 | `WM_PF_XPIECES=1` | 4, all | - | T019: prompt exchange in pieces, uploads on their own stream; 1 = whole, one stream |
 | `WM_PF_AHEAD=0` | on, all | - | T020: prompt staging by a worker, one chunk ahead |
-| `WM_MTP_GRAPH=1` | **off** | `=1` | T005: graphed drafter passes; no gain measured |
+| `WM_MTP_GRAPH=1` | **off** | `=1` | T005 / T107: drafter passes replayed as CUDA graphs, sampled ones too (`WM_MTP_GRAPH_TOPK=0`: greedy only); no gain alone |
+| `WM_MTP_PEER=1` | **off** | `=1` | T108: the drafter's hand-overs between the cards written straight over NVLink; ignored without it |
 | `WM_KV_STORAGE=paged` | auto | `=resident` | T023, all: past 64K, resident if the whole KV fits and leaves `WM_KV_RESERVE` MiB (4096) free per card |
 | `WM_GR_FUSE=0` | on, sm_70+ | `=1` | T032: GatedResidual of 1–4 rows in two launches |
 | `WM_GDN_WIN=0` | on, sm_70+ | `=1` | T038: the recurrent core of a window in one pass, rollback by replay |
 | `WM_AR_PUT=0` | on, sm_70+ | `=1` | T040: a window's expert block writes its own exchange slot |
 | `WM_MTP_DEPTH=3` | 5 on sm_70+, 3 on Pascal | `=N` | T041: drafts per window |
 | `WM_MV_AHEAD=1` | **off** | `=1` | T039: router loads issued ahead; +0.1% |
-| `WM_PRE_ROWS=1` | **off** | `=1` | T031: window rows gathered while the drafter runs; not measured |
+| `WM_PRE_ROWS=1` | **off** | `=1` | T031: window rows gathered while the drafter runs; +0.7% on replies |
+| `WM_QSA_V3=1` | **off** | `=1` | T104: decode selection chain rebuilt, up to 6 rows (`1s`: with separate projection launches) |
+| `WM_ATTN_V3=1` | **off** | `=1` | T106: attention scores and value sums over the selected positions rebuilt; also in the drafter |
+| `WM_ROUTER_BF16=1` | **off** | `=1` | T105: router weights kept as BF16 when that is exact; no speed gain, -40 MiB per card |
+| `WM_SPEC_DUMP=<file>` | **off** | - | T102, debugging: draft and model distributions of every verify window, one JSON line each (holds token ids of the reply) |
 | `WM_SHORT_ROWS=0` | 40, all | `=N` | T028: prompt pieces up to N tokens through decode's windows (not bitwise: decode's rounding) |
 | `WM_TAIL_WIN=0` | on, all | - | T028c: the prompt's last tokens and the first answer token in one window |
 | `WM_CK_PIN=0` | on, all | - | T028b: checkpoints in reused pinned memory |

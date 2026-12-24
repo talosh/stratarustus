@@ -1,0 +1,10 @@
+  run WM_QSA_V3=1: 234.1 t/s
+  run WM_ROUTER_BF16=1: 230.3 t/s
+  run WM_QSA_V3=1 WM_ROUTER_BF16=1 WM_PRE_ROWS=1: 235.7 t/s
+-                                 231.44 t/s | window: stage  131 launch  447 wait  8746 | drafter pass: stage  20 launch  344 wait  173 us
+WM_QSA_V3=1                       234.13 t/s | window: stage  126 launch  452 wait  8622 | drafter pass: stage  22 launch  343 wait  174 us
+WM_ROUTER_BF16=1                  230.32 t/s | window: stage  132 launch  444 wait  8782 | drafter pass: stage  21 launch  355 wait  169 us
+WM_QSA_V3=1 WM_ROUTER_BF16=1 WM_PRE_ROWS=1  235.75 t/s | window: stage   88 launch  440 wait  8604 | drafter pass: stage  20 launch  366 wait  154 us
+WM_QSA_V3=1: +1.13% over - (paired, n=8); same tokens: True
+WM_ROUTER_BF16=1: -0.50% over - (paired, n=8); same tokens: True
+WM_QSA_V3=1 WM_ROUTER_BF16=1 WM_PRE_ROWS=1: +1.82% over - (paired, n=8); same tokens: True

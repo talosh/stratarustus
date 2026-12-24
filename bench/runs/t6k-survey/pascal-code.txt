@@ -1,0 +1,3 @@
+sm_61 machine code of the two changed kernel files, db22937 against 07a4666 (bench/qual/pascal_code.py on objects built with the engine's nvcc flags)
+qsa:         26 kernels before, 45 after: 26 identical, 0 changed, 0 missing, 19 new
+attn_decode: 36 kernels before, 38 after: 36 identical, 0 changed, 0 missing, 2 new

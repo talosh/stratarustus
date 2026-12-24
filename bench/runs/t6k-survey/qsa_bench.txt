@@ -1,0 +1,19 @@
+Quadro RTX 6000, 72 SMs
+context  35000, 1 rows: selection chain   74.6 ->  48.1 separate,  43.4 merged us
+context  35000, 2 rows: selection chain   79.6 ->  52.2 separate,  47.0 merged us
+context  35000, 3 rows: selection chain   86.1 ->  49.3 separate,  45.4 merged us
+context  35000, 4 rows: selection chain   82.6 ->  57.8 separate,  48.3 merged us
+context  60000, 1 rows: selection chain   67.2 ->  49.3 separate,  45.6 merged us
+context  60000, 2 rows: selection chain   75.6 ->  53.7 separate,  49.6 merged us
+context  60000, 3 rows: selection chain   81.3 ->  60.7 separate,  57.3 merged us
+context  60000, 4 rows: selection chain   91.5 ->  69.1 separate,  60.6 merged us
+context 110000, 1 rows: selection chain   82.9 ->  64.8 separate,  60.6 merged us
+context 110000, 2 rows: selection chain   92.4 ->  71.1 separate,  66.2 merged us
+context 110000, 3 rows: selection chain   99.1 ->  81.2 separate,  76.5 merged us
+context 110000, 4 rows: selection chain  110.0 ->  89.9 separate,  79.0 merged us
+context 146000, 1 rows: selection chain   95.1 ->  75.7 separate,  71.4 merged us
+context 146000, 2 rows: selection chain  102.9 ->  83.2 separate,  78.6 merged us
+context 146000, 3 rows: selection chain  108.7 ->  94.6 separate,  89.9 merged us
+context 146000, 4 rows: selection chain  120.3 -> 103.8 separate,  92.8 merged us
+648 comparisons of 5 outputs: all identical
+exit 0
