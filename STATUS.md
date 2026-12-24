@@ -2,6 +2,11 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
+- **2026-12-24 00:23 (owner-directed): production = `13983c4`** (engine 1e1002eb, server 86e7cb0a), with origin/seamless-rtx's prompt kernels (UR5K-5: +1 to +5% here).
+  The engine had stopped on 2026-12-23 23:38 because a prompt read ran out of card memory; that no longer ends it (UR5K-3). Compaction memories had grown to their
+  limit and lost their last sections; the server now takes old background entries out (UR5K-4). Off 23:43-00:23. Undo: `bench/p5k/update.sh undo oomfix`.
+  **Next log review:** `reading the prompt again`, `back to paged KV`, `older background entries left out`, memory lengths (should stay under ~8,000 tokens).
+  Open lead: a 256-token prompt takes 0.63 s here against 0.16 s on the RTX 6000s, mostly outside the prompt kernels.
 - **2026-12-23 15:04 (owner-directed): production runs on two Quadro RTX 5000** (Turing, 16 GB, no NVLink bridge yet) in place of the P5000s. Engine 99f83a98 (sm_61 + sm_75, same
   source as 2452f93d), `WM_SPEC_LENIENT=0` added (these cards default to lossy 0.3), depth 3 (5 is not faster, UR5K-2). Prompts x2.1-2.2, replies x1.2-1.7 (UR5K-1).
   **Watch:** free card memory (173 MiB before a demotion in the full-card test) and power (the 230 W limit is reached). With the bridge: `bench/p5k/rtx5000.sh same` again.

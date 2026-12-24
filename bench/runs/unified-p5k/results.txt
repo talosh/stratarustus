@@ -28,3 +28,10 @@ ok   metrics: read (0.0 s)
 server tests: test result: ok. 45 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 2.07s
 config notes: [strata] config "_note": this server does not know it; ignored
 config accepted; no AVX; engine 8aabc8691dec9b0b server 9ec20173952c105e
+== verify 2026-12-24T00:23:29Z
+ok   health: context 147456, the Rust server (0.0 s)
+ok   text: '391' (0.8 s)
+ok   thinking: '391' (0.8 s)
+ok   tool call: [{'name': 'read_file', 'arguments': '{"path":"/etc/hostname"}'}] (0.9 s)
+ok   speed: 400 tokens, 144 t/s (3.5 s)
+ok   metrics: read (0.0 s)
