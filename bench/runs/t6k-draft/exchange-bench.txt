@@ -8,3 +8,14 @@ T 5: before 48.58 us per exchange | inject waits 46.63 | producer injects 44.54 
 T 6: before 52.89 us per exchange | inject waits 50.57 | producer injects 48.43 | before 52.91
 T 7: before 57.36 us per exchange | inject waits 54.33 | producer injects 52.40 | before 57.24
 T 8: before 64.54 us per exchange | inject waits 60.16 | producer injects 58.65 | before 64.44
+
+T119 as built, all variants again (spin_bench 30):
+T 1: before 33.31 us per exchange | inject waits 30.20 | producer injects 26.10 | and split GatedResidual 22.89 | before 29.49
+T 2: before 32.54 us per exchange | inject waits 30.03 | producer injects 28.53 | and split GatedResidual 25.58 | before 32.49
+T 3: before 37.63 us per exchange | inject waits 35.33 | producer injects 33.87 | and split GatedResidual 30.86 | before 37.58
+T 4: before 40.30 us per exchange | inject waits 37.95 | producer injects 36.77 | and split GatedResidual 33.83 | before 40.32
+T 5: before 49.52 us per exchange | inject waits 46.64 | producer injects 44.70 | and split GatedResidual 42.14 | before 49.31
+T 6: before 53.33 us per exchange | inject waits 50.77 | producer injects 48.77 | and split GatedResidual 45.24 | before 53.30
+T 7: before 57.18 us per exchange | inject waits 54.48 | producer injects 52.71 | and split GatedResidual 49.11 | before 56.97
+T 8: before 65.99 us per exchange | inject waits 60.98 | producer injects 59.19 | and split GatedResidual 56.87 | before 65.57
+120 comparisons, 0 values differ

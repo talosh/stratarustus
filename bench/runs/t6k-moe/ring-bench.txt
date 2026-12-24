@@ -1,0 +1,44 @@
+== WM_Q8_RING=0
+840 comparisons, 0 values differ
+T 1: before 51.75 / 48.37 us per layer, merged 48.47 / 45.94: -2.86 us; a replay before took 0.00
+T 2: before 54.27 / 54.48 us per layer, merged 48.82 / 48.76: -5.59 us; a replay before took 5.82
+T 3: before 57.82 / 57.96 us per layer, merged 51.95 / 51.96: -5.94 us; a replay before took 6.01
+T 5: before 64.29 / 64.59 us per layer, merged 59.46 / 59.34: -5.04 us; a replay before took 7.10
+T 8: before 77.93 / 78.09 us per layer, merged 75.17 / 75.16: -2.84 us; a replay before took 8.79
+T 2: input projection 27.02 -> 28.13 with the conv, core 11.73 (conv + core) -> 8.53, output 12.01 (with its copy) -> 10.10
+T 3: input projection 27.42 -> 28.94 with the conv, core 13.37 (conv + core) -> 9.83, output 13.59 (with its copy) -> 10.51
+T 4: input projection 28.24 -> 29.48 with the conv, core 15.56 (conv + core) -> 10.73, output 14.00 (with its copy) -> 11.00
+T 6: input projection 31.27 -> 34.82 with the conv, core 18.07 (conv + core) -> 13.80, output 15.61 (with its copy) -> 12.55
+== WM_Q8_RING=1
+840 comparisons, 0 values differ
+T 1: before 51.75 / 48.35 us per layer, merged 47.91 / 47.53: -2.33 us; a replay before took 0.00
+T 2: before 54.27 / 54.47 us per layer, merged 51.31 / 51.14: -3.15 us; a replay before took 5.80
+T 3: before 57.82 / 58.03 us per layer, merged 54.83 / 55.11: -2.96 us; a replay before took 6.02
+T 5: before 64.25 / 64.54 us per layer, merged 65.74 / 65.75: +1.35 us; a replay before took 7.11
+T 8: before 78.28 / 78.10 us per layer, merged 83.79 / 84.23: +5.82 us; a replay before took 8.87
+T 2: input projection 27.10 -> 29.86 with the conv, core 11.75 (conv + core) -> 8.53, output 12.04 (with its copy) -> 11.54
+T 3: input projection 27.33 -> 30.08 with the conv, core 13.20 (conv + core) -> 9.83, output 13.50 (with its copy) -> 13.24
+T 4: input projection 28.33 -> 31.72 with the conv, core 15.13 (conv + core) -> 10.79, output 13.99 (with its copy) -> 14.51
+T 6: input projection 31.36 -> 40.57 with the conv, core 17.68 (conv + core) -> 13.69, output 15.69 (with its copy) -> 17.53
+== WM_Q8_RING=1
+840 comparisons, 0 values differ
+T 1: before 51.27 / 48.46 us per layer, merged 50.45 / 48.83: -0.23 us; a replay before took 0.00
+T 2: before 54.41 / 54.48 us per layer, merged 51.35 / 51.40: -3.06 us; a replay before took 5.80
+T 3: before 57.96 / 58.10 us per layer, merged 54.94 / 55.04: -3.04 us; a replay before took 6.03
+T 5: before 64.49 / 64.58 us per layer, merged 66.01 / 65.72: +1.33 us; a replay before took 7.10
+T 8: before 78.34 / 78.06 us per layer, merged 83.81 / 83.83: +5.62 us; a replay before took 8.87
+T 2: input projection 27.07 -> 30.01 with the conv, core 11.76 (conv + core) -> 8.53, output 12.04 (with its copy) -> 11.61
+T 3: input projection 27.47 -> 30.04 with the conv, core 12.98 (conv + core) -> 9.69, output 13.48 (with its copy) -> 13.24
+T 4: input projection 28.13 -> 31.70 with the conv, core 15.39 (conv + core) -> 10.79, output 13.93 (with its copy) -> 14.47
+T 6: input projection 30.86 -> 40.07 with the conv, core 18.02 (conv + core) -> 13.66, output 15.66 (with its copy) -> 17.48
+== WM_Q8_RING=0
+840 comparisons, 0 values differ
+T 1: before 51.75 / 48.46 us per layer, merged 46.14 / 46.08: -4.00 us; a replay before took 0.00
+T 2: before 54.41 / 54.61 us per layer, merged 48.95 / 48.88: -5.60 us; a replay before took 5.84
+T 3: before 57.96 / 58.30 us per layer, merged 52.09 / 52.17: -6.00 us; a replay before took 6.05
+T 5: before 64.57 / 64.88 us per layer, merged 59.80 / 59.57: -5.04 us; a replay before took 7.15
+T 8: before 78.38 / 78.57 us per layer, merged 75.29 / 75.71: -2.98 us; a replay before took 8.84
+T 2: input projection 27.13 -> 28.19 with the conv, core 11.96 (conv + core) -> 8.60, output 12.05 (with its copy) -> 10.11
+T 3: input projection 27.58 -> 29.01 with the conv, core 13.33 (conv + core) -> 9.82, output 13.60 (with its copy) -> 10.52
+T 4: input projection 28.40 -> 29.58 with the conv, core 15.64 (conv + core) -> 10.92, output 14.07 (with its copy) -> 11.06
+T 6: input projection 31.52 -> 35.23 with the conv, core 18.98 (conv + core) -> 13.84, output 15.70 (with its copy) -> 12.63

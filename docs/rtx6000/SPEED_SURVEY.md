@@ -35,15 +35,18 @@ evenly spaced test prompts, so there is still no evidence that parking more conv
 
 ## What to do, by value
 
-Work is an estimate of Claude's own time with builds and measurements, from the pace of T104 and T106.
+**Ideas 1 to 5 are settled (2026-12-24, T109-T126, `bench/runs/t6k-draft/`, `t6k-moe/`):** 1, 2, 4 and 5 are built and on by default on the RTX cards; 3 was tried offline and dropped.
+The tables above describe the engine before them. Work is an estimate of Claude's own time with builds and measurements, from the pace of T104 and T106.
 
 | # | Idea | Gain on replies | Evidence | Work | Output |
 |---|---|---|---|---|---|
-| 1 | **Attention kernels (T104, T106), window staging (T031), drafter hand-overs over NVLink (T108)** | **+1.8% empty**, **+6.3% at 35K**, **+4.9% at 110K** (without T108, which adds 0.7% at 35K) | measured in the engine, same tokens | built, switches off; the gate with pictures and live feed, then installing: about 20 minutes | identical |
-| 2 | **Calibrated stop rule, up to 7 drafts** | +1 to +2% | T102: 1,213 recorded chains, 5-fold cross-validated +1.7%; a perfect rule would give +18% | under an hour; other texts for a fixed seed, so it needs a larger sample | same distribution |
-| 3 | **A one-pass block drafter** (DFlash2 exists for this model, Apache-2.0) | +5 to +12%, a guess | published acceptance is 5-15% above our MTP head at 7 drafts, and one pass of ~1 ms replaces ~0.5 ms per draft; others saw -7 to +37% | the largest by far, no basis for a time yet; 0.5-0.8 GB of VRAM, taps, a context cache, pictures and rewinds | same distribution |
-| 4 | **Fewer, larger kernels in the recurrent layers** (fuse small neighbours, avoid forks) | +1 to +3%, a guess | 24 launches per layer; 0.6 ms of a window is waits of 2-5 us between kernels | 20-40 minutes per fusion, each a small gain | identical |
-| 5 | **Next drafter pass without a round trip through the CPU** (token picked on the card) | up to +1.5% | trace with T108: about 95 of 502 us per pass the card waits for the token and its embedding (T107 leaves that gap) | not estimated; the stop rule then needs a conditional node or a wasted pass | identical |
+| 1 | **Attention kernels (T104, T106), window staging (T031), drafter hand-overs over NVLink (T108)** | **+1.8% empty**, **+6.3% at 35K**, +4.9% at 110K (without T108) | measured in the engine, same tokens | **done, on** | identical |
+| 2 | **Fitted stop rule, up to 7 drafts (T110)** | **+1.0% empty**, **+2.4% at 35K** | 144 and 96 replies per rule | **done, on** | same distribution, other texts per seed |
+| 3 | **A one-pass block drafter** (DFlash2, T109) | +0.8 to +5.8%, half of which idea 2 gives alone | its drafts for our replies are kept less often than the MTP head's (first draft 71 / 67% against 77 / 73%) | **dropped**; again if a checkpoint keeps as many first drafts, or a pass takes <= 0.4 ms | same distribution |
+| 4 | **Fewer steps per window (T111-T113), exchanges without events (T115, T118), each GatedResidual split over the cards (T119)** | **+9.2% empty**, **+9.1% at 35K** | measured in the engine, same tokens | **done, on** | identical |
+| 5 | **Experts with x in registers (T122), their block without a graph branch (T124), shorter drafter passes (T125)** | **+6.5% empty**, **+5.5% at 35K** | measured in the engine one after the other, same tokens | **done, on** | identical |
+| 6 | **Next drafter pass without a round trip through the CPU** (token picked on the card) | up to +0.7% | by arithmetic: about 40 of 386 us per pass after T125, 1.6 chained passes per window | not estimated; the stop rule then needs a conditional node or a wasted pass | identical |
+| 7 | **A draft head in 4 bits that only shortlists, exact scores for the shortlist** | about +1% | guess: the head is 82 of a pass's 376 us and at the memory limit; 4 bits for good cost 0.5-0.9% of the tokens (T121) | not estimated | same distribution |
 
 Settings, the owner's choice:
 
@@ -56,5 +59,9 @@ Settings, the owner's choice:
 
 - Pulling the next weights into L2 ahead of time (T103); block verification (T102: +0.5% at today's lengths); 16-bit router weights (T105);
   drafter passes as CUDA graphs (T107: launching gets cheaper, waiting longer).
+- The injection as the first step of the next GatedResidual (T114: half the card idle); both launches of a split GatedResidual in one (T120: the waiting blocks crowd out
+  the memory); a coarse first pass of the output head (a bound that keeps the result exact is about 45 times the real error, so most of the vocabulary would stay).
+- Low-bit weights for the drafter (T121: loses more drafts than it saves time); the next weight row of a projection on its way while this one is computed (T123: 10-40%
+  slower, memory is the limit there); card 0's drafter kernels launched before card 1's (T126: +0.2 to +0.3%).
 - GPU clocks and power: the memory clock cannot be raised (T056) and the cards are at their highest power limit in both phases.
 - Prompts: T091-T100 took what the launch shapes had to give. What is left is the GDN recurrence (9.9%) and overlapping two chunks.

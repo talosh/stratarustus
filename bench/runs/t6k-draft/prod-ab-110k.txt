@@ -1,0 +1,7 @@
+  run EXE=strata-wm: 224.3 t/s
+  run EXE=strata-wm.inst1: 260.7 t/s
+  run EXE=strata-wm.inst1: 261.1 t/s
+  run EXE=strata-wm: 224.2 t/s
+EXE=strata-wm  224.28 t/s | window: stage  100 launch  470 wait  9502 | drafter pass: stage  21 launch  343 wait  180 us
+EXE=strata-wm.inst1  260.90 t/s | window: stage   76 launch  191 wait  8643 | drafter pass: stage  20 launch  325 wait  101 us
+EXE=strata-wm.inst1: +14.38% over EXE=strata-wm (paired, n=24); same tokens: False

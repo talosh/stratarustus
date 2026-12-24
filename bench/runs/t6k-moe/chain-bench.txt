@@ -1,0 +1,9 @@
+864 comparisons, 0 values differ
+T 1,  8.0 experts: before  46.42 /  46.22 us per layer, chain  41.47 /  41.48: -4.84 us (head 12.70, gate/up with the shared down 17.16, down 10.08)
+T 2, 15.1 experts: before  65.05 /  59.73 us per layer, chain  59.17 /  55.84: -4.89 us (head 12.10, gate/up with the shared down 28.29, down 15.54)
+T 3, 20.4 experts: before  73.93 /  74.24 us per layer, chain  68.61 /  68.78: -5.39 us (head 13.31, gate/up with the shared down 35.90, down 19.97)
+T 4, 25.8 experts: before  89.77 /  90.00 us per layer, chain  83.21 /  83.45: -6.55 us (head 14.57, gate/up with the shared down 46.28, down 25.48)
+T 5, 30.7 experts: before 103.25 / 103.59 us per layer, chain  97.96 /  98.47: -5.21 us (head 17.67, gate/up with the shared down 52.57, down 29.18)
+T 6, 35.2 experts: before 117.47 / 117.97 us per layer, chain 113.83 / 114.34: -3.63 us (head 18.08, gate/up after the shared down 62.37, down 32.19)
+T 7, 39.2 experts: before 135.67 / 136.06 us per layer, chain 127.44 / 127.86: -8.21 us (head 20.81, gate/up after the shared down 70.68, down 36.36)
+T 8, 43.7 experts: before 152.44 / 153.03 us per layer, chain 140.59 / 140.79: -12.05 us (head 21.49, gate/up after the shared down 77.14, down 39.56)

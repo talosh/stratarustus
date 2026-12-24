@@ -928,10 +928,11 @@ extern "C" int wm_attn_decode(const float* qg, const float* k, const float* v, c
 // by rows <= j). qg / k / v of row j at + j * in_stride; q scratch [t][nh][256]; o row j at + j * o_stride; pos [t].
 extern "C" int wm_attn_decode_rows(const float* qg, const float* k, const float* v, const float* q_norm, const float* k_norm, float* q, float* kc,
                                    float* vc, float* o, const int* pos, int rope_dims, float base, float eps, int nh, int nkv, int t, int in_stride,
-                                   int o_stride, void* stream, const int* pt, void* const* hk, void* const* hv, int ring) {
+                                   int o_stride, void* stream, const int* pt, void* const* hk, void* const* hv, int ring, int dense) {
     if (nh % nkv || t < 1 || t > 8) return 1;
     cudaStream_t s = (cudaStream_t) stream;
     if (kv16() == 1) attn_prep_k<__half, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, (__half*) kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride, pt, hk, hv, ring); else if (kv16() == 2) attn_prep_k<float, __half><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, (__half*) vc, pos, rope_dims, base, eps, nh, nkv, in_stride, pt, hk, hv, ring); else if (kv16() == 3) attn_prep_k<__half, float><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, (__half*) kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride, pt, hk, hv, ring); else attn_prep_k<float, float><<<dim3(nh + nkv, t), 256, 0, s>>>(qg, k, v, q_norm, k_norm, q, kc, vc, pos, rope_dims, base, eps, nh, nkv, in_stride, pt, hk, hv, ring);
+    if (!dense) return (int) cudaGetLastError();   // T125: every row is past the dense range, its kernels would do nothing
     if (g_score8 && nh == 8 * nkv) {
         float* scg = scg_buf();
         if (kh()) attn_score8_k<__half><<<dim3(MAXCTX / 32, t, nkv), 256, 0, s>>>(q, (__half*) kc, scg, pos, nh, nkv); else attn_score8_k<float><<<dim3(MAXCTX / 32, t, nkv), 256, 0, s>>>(q, kc, scg, pos, nh, nkv);

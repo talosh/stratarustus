@@ -1,0 +1,9 @@
+768 comparisons, 0 values differ
+T 1,  8.0 experts: before  46.59 /  42.13 us per layer, merged  47.10 /  46.59: +2.49 us (router and routing alone 9.05 -> 8.39)
+T 2, 15.1 experts: before  59.71 /  59.53 us per layer, merged  60.09 /  60.25: +0.55 us (router and routing alone 9.86 -> 8.78)
+T 3, 20.4 experts: before  73.55 /  74.05 us per layer, merged  72.87 /  72.86: -0.93 us (router and routing alone 10.92 -> 8.87)
+T 4, 25.8 experts: before  89.26 /  89.53 us per layer, merged  86.58 /  86.53: -2.84 us (router and routing alone 13.29 -> 9.73)
+T 5, 30.7 experts: before 102.62 / 103.22 us per layer, merged 103.42 / 103.34: +0.46 us (router and routing alone 14.90 -> 14.43)
+T 6, 35.2 experts: before 116.54 / 117.91 us per layer, merged 115.64 / 115.38: -1.72 us (router and routing alone 18.07 -> 14.98)
+T 7, 39.2 experts: before 135.07 / 136.17 us per layer, merged 127.74 / 128.00: -7.75 us (router and routing alone 26.21 -> 16.13)
+T 8, 43.7 experts: before 152.06 / 153.26 us per layer, merged 141.89 / 142.39: -10.53 us (router and routing alone 24.78 -> 16.87)

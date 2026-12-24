@@ -171,7 +171,7 @@ impl HeadTopk {
             val: DeviceBuffer::new(HK).map_err(e)?,
             idx: DeviceBuffer::new(HK).map_err(e)?,
             flag: DeviceBuffer::new(1).map_err(e)?,
-            ws: DeviceBuffer::new(cu::topk_ws_len(1)).map_err(e)?,
+            ws: DeviceBuffer::from_slice(&vec![0i32; cu::topk_ws_len(1)]).map_err(e)?, // zeros: `topk_sum`
             hv: cu::PinnedHost::new(HK).map_err(e)?,
             hi: cu::PinnedHost::new(HK).map_err(e)?,
         })
@@ -187,6 +187,39 @@ impl HeadTopk {
 /// T035: chooses a draft from the drafter's top-k logits (largest first, real token ids) and its top probability over the whole draft
 /// vocabulary. T110: `None`: not worth a window row, drafting ends without it; the flag: whether another pass may follow.
 pub type Pick<'p> = &'p mut dyn FnMut(&[(f32, u32)], f32) -> (Option<u32>, bool);
+
+/// T125: a drafter pass is CPU time first, about 5 us for each of 60 launches and copies. Projections quantise their own input and the shared expert takes two launches
+/// (both as in the windows), three copies to card 1 are one, the attention's dense kernels run only where rows need them, and the draft's top-k, maximum and sum come
+/// from three launches that write to host memory. `WM_MTP_FUSE=0` reverts.
+fn fuse() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| cu::turing("WM_MTP_FUSE"))
+}
+/// y [t][rows] = m x, x quantised on the way.
+fn project(m: &DevMat, x: &DeviceBuffer<f32>, xq: &mut Qx, y: &mut DeviceBuffer<f32>, t: usize) -> R<()> {
+    if fuse() {
+        return m.mvx_t(x, xq, y, t);
+    }
+    xq.set(x, t * m.k())?;
+    m.mvq_t(x, xq, y, t)
+}
+/// The drafter's shared expert: s.o [t][D] and its gate logits s.gl [t] from s.x; `codes`: s.qx holds the codes of s.x.
+fn shared_expert(m: &Mtp, s: &mut Scratch, t: usize, codes: bool) -> R<()> {
+    m.sh_inp.mvq_t(&s.x, &s.qx, &mut s.gl, t)?;
+    let one = match (&m.sh_gate, &m.sh_up) {
+        (DevMat::Q8Planes(g, rows, k), DevMat::Q8Planes(u, ..)) if fuse() => u.matvec_x(Some(g), &s.x, &mut s.a, *rows, *k, t).map_err(e)?,
+        _ => false,
+    };
+    if !one {
+        if !codes {
+            s.qx.set(&s.x, t * D)?;
+        }
+        m.sh_gate.mvq_t(&s.x, &s.qx, &mut s.g, t)?;
+        m.sh_up.mvq_t(&s.x, &s.qx, &mut s.u, t)?;
+        cu::swiglu(&s.g, &s.u, &mut s.a, t * m.sh_gate.rows()).map_err(e)?;
+    }
+    project(&m.sh_down, &s.a, &mut s.qx, &mut s.o, t)
+}
 
 /// T005 / T107 (`WM_MTP_GRAPH=1`, opt-in): drafter passes replayed as CUDA graphs when the trunk's windows are.
 fn mtp_graph_on() -> bool {
@@ -574,7 +607,7 @@ impl<'a> TpEngine<'a> {
                 Some(i) => i,
                 None => {
                     cu::capture_begin().map_err(e)?;
-                    let r = self.mtp_body(m, ms, t, ring, head, true, topk);
+                    let r = self.mtp_body(m, ms, t, ring, head, true, topk, true);
                     let g = cu::capture_end().map_err(e);
                     r?;
                     ms.graphs.push((key, g?));
@@ -583,7 +616,7 @@ impl<'a> TpEngine<'a> {
             };
             ms.graphs[i].1.launch().map_err(e)?;
         } else {
-            self.mtp_body(m, ms, t, ring, head, false, topk)?;
+            self.mtp_body(m, ms, t, ring, head, false, topk, !fuse() || pos0 < cu::ATTN_MAX_CTX)?;
         }
         if !head {
             return Ok(None);
@@ -597,8 +630,9 @@ impl<'a> TpEngine<'a> {
         }
         lap.to(5);
         STEPS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let v = if window::pin_read() {
-            if !graphed {
+        let direct = split.is_some() && ms.hs.is_some() && topk > 0 && fuse(); // the pass wrote the result to host memory
+        let v = if direct || window::pin_read() {
+            if !graphed && !direct {
                 cu::copy_d2h_async(&ms.am_h, 0, &ms.sc.am, 4).map_err(e)?;
             }
             cu::stream_synchronize().map_err(e)?;
@@ -643,8 +677,9 @@ impl<'a> TpEngine<'a> {
     /// T005: every device operation of a pass after the input staging (captured once per (t, ring, head)). Only the
     /// contents of `sc.pos` and the inputs change between replays. `cap`: under capture, card 1's head part joins the
     /// graph and the result goes to pinned memory inside it.
+    /// `dense`: some row may lie inside the attention's dense range (a captured pass is replayed at other positions: always).
     #[allow(clippy::too_many_arguments)]
-    fn mtp_body(&self, m: &Mtp, ms: &mut MtpState, t: usize, ring: bool, head: bool, cap: bool, topk: usize) -> R<()> {
+    fn mtp_body(&self, m: &Mtp, ms: &mut MtpState, t: usize, ring: bool, head: bool, cap: bool, topk: usize, dense: bool) -> R<()> {
         let s = &mut ms.sc;
         let (k, ff, ne) = (m.n_used, m.ff, m.n_exp);
         // inputs: fc_hidden(rms(h) * w_h) per stream (4t rows, 8 per launch) + fc_emb(rms(emb) * w_e)
@@ -655,16 +690,14 @@ impl<'a> TpEngine<'a> {
             m.fc_hidden.mvq_t(&ms.hn.slice(c0 * D, n * D), &ms.qx8, &mut ms.h2.slice_mut(c0 * D, n * D), n)?;
         }
         cu::mtp_rms_norm(&s.emb, &m.w_en, &mut ms.en, D, t, EPS).map_err(e)?;
-        s.qx.set(&ms.en, t * D)?;
-        m.fc_emb.mvq_t(&ms.en, &s.qx, &mut ms.e2, t)?;
+        project(&m.fc_emb, &ms.en, &mut s.qx, &mut ms.e2, t)?;
         cu::mtp_bcast_add(&mut s.h, &ms.h2, &ms.e2, t).map_err(e)?;
         // attention block (own KV cache, 16 q / 2 kv heads)
         let g = &m.attn_gr;
         cu::hc_gated_residual_p(&s.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut s.hc, &mut s.x, t, EPS, g.planes).map_err(e)?;
-        s.qx.set(&s.x, t * D)?;
         let qr = m.qkv.rows();
-        m.qkv.mvq_t(&s.x, &s.qx, &mut ms.qkv, t)?;
-        cu::attn_decode_rows(&ms.qkv, 8192, 8704, qr, &m.q_norm, &m.k_norm, &mut ms.kv, &mut s.mid, 4096, &s.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+        project(&m.qkv, &s.x, &mut s.qx, &mut ms.qkv, t)?;
+        cu::attn_decode_rows(&ms.qkv, 8192, 8704, qr, &m.q_norm, &m.k_norm, &mut ms.kv, &mut s.mid, 4096, &s.pos, t, self.rope_dims, self.rope_base, EPS, dense).map_err(e)?;
         if let Some(qs) = ms.qs.as_mut().filter(|_| ring) {
             // C5: rows past 2048 over their ring lists (the dense kernels skipped them)
             cu::ring_sel(&s.pos, t, RING, qs).map_err(e)?;
@@ -675,8 +708,7 @@ impl<'a> TpEngine<'a> {
         // and a head-less pass stops here altogether. The rows carried on (r0..t) run the same kernels as before.
         let r0 = if kv_only() { if !head { return Ok(()); } t - 1 } else { 0 };
         let tr = t - r0;
-        s.qx.set(&s.mid.slice(r0 * 4096, tr * 4096), tr * 4096)?;
-        m.o.mvq_t(&s.mid.slice(r0 * 4096, tr * 4096), &s.qx, &mut s.o, tr)?;
+        project(&m.o, &s.mid.slice(r0 * 4096, tr * 4096), &mut s.qx, &mut s.o, tr)?;
         for j in 0..tr {
             cu::hc_inject(&mut s.h.slice_mut((r0 + j) * H, H), &s.o.slice(j * D, D), &s.hc.inj.slice((r0 + j) * 4, 4)).map_err(e)?;
         }
@@ -684,7 +716,11 @@ impl<'a> TpEngine<'a> {
         let g = &m.mlp_gr;
         cu::hc_gated_residual_p(&s.h.slice(r0 * H, tr * H), &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut s.hc, &mut s.x, tr, EPS, g.planes).map_err(e)?;
         let t = tr; // the MoE block runs on rows r0..t (scratch rows 0..tr; residual rows r0 + j)
-        s.qx.set(&s.x, t * D)?;
+        // the codes of x: only Q8_0 matrices read them
+        let codes = !fuse() || m.q6.is_none() || !matches!((&m.router, &m.sh_inp), (DevMat::F32(..), DevMat::F32(..)));
+        if codes {
+            s.qx.set(&s.x, t * D)?;
+        }
         m.router.mvq_t(&s.x, &s.qx, &mut s.logits_r, t)?;
         for j in 0..t {
             cu::moe_route(&s.logits_r.slice(j * ne, ne), ne, k, &mut s.ids.slice_mut(j * 8, k), &mut s.wts.slice_mut(j * 8, k)).map_err(e)?;
@@ -708,13 +744,7 @@ impl<'a> TpEngine<'a> {
             cu::mtp_gate_up_q8(&m.experts, m.blob, &s.ids, &s.qx.q, &s.qx.d, &mut s.act, ff, k, t).map_err(e)?;
             cu::mtp_down_q8(&m.experts, m.blob, &s.ids, &s.wts, &s.act, &mut s.y, ff, k, t).map_err(e)?;
         }
-        m.sh_inp.mvq_t(&s.x, &s.qx, &mut s.gl, t)?;
-        m.sh_gate.mvq_t(&s.x, &s.qx, &mut s.g, t)?;
-        m.sh_up.mvq_t(&s.x, &s.qx, &mut s.u, t)?;
-        let sff = m.sh_gate.rows();
-        cu::swiglu(&s.g, &s.u, &mut s.a, t * sff).map_err(e)?;
-        s.qx.set(&s.a, t * sff)?;
-        m.sh_down.mvq_t(&s.a, &s.qx, &mut s.o, t)?;
+        shared_expert(m, s, t, codes)?;
         for j in 0..t {
             cu::gated_add(&mut s.y.slice_mut(j * D, D), &s.o.slice(j * D, D), &s.gl.slice(j, 1), D).map_err(e)?;
             cu::hc_inject(&mut s.h.slice_mut((r0 + j) * H, H), &s.y.slice(j * D, D), &s.hc.inj.slice(j * 4, 4)).map_err(e)?;
@@ -733,8 +763,10 @@ impl<'a> TpEngine<'a> {
                     w.gather(ix, &s.qx.q, &s.qx.d, &mut lg.slice_mut(0, *n_b), *n_b, *wr, *k).map_err(e)?;
                     m.head.mvq(&s.x, &s.qx, &mut lg.slice_mut(*n_b, n - *na))?;
                     let n0 = *n_b + n - *na;
-                    cu::argmax_shard(lg, n0, &mut s.am).map_err(e)?;
-                    cu::mtp_top_sum(lg, n0, &mut s.am).map_err(e)?;
+                    if topk == 0 || !fuse() {
+                        cu::argmax_shard(lg, n0, &mut s.am).map_err(e)?;
+                        cu::mtp_top_sum(lg, n0, &mut s.am).map_err(e)?;
+                    }
                     split = true;
                 }
                 (Some((ix, na)), DevMat::Q8Planes(w, wr, k), ..) => {
@@ -750,11 +782,17 @@ impl<'a> TpEngine<'a> {
             if let (true, Some(tk)) = (topk > 0, ms.tk.as_mut()) {
                 // card 0's rows of the draft head: all, or (split) its shared rows and those past its vocabulary share
                 let n0 = self.head_split(m).map_or(n, |(n_b, na)| n_b + n - na);
-                tk.run(lg, n0, topk)?;
+                if split && fuse() {
+                    cu::topk_sum(lg, n0, topk.min(n0), &tk.hv, &tk.hi, &mut tk.flag, &mut tk.ws, &ms.am_h).map_err(e)?;
+                } else {
+                    tk.run(lg, n0, topk)?;
+                }
             }
         }
         if head && cap {
-            cu::copy_d2h_async(&ms.am_h, 0, &s.am, 4).map_err(e)?;
+            if !(split && topk > 0 && fuse()) {
+                cu::copy_d2h_async(&ms.am_h, 0, &s.am, 4).map_err(e)?;
+            }
             if let (true, Some(hs)) = (split, ms.hs.as_ref()) {
                 hs.ev1.wait_on(cu::cur_stream()).map_err(e)?;
             }
@@ -968,6 +1006,8 @@ impl HeadSplit1 {
         let d0 = cu::cur_device();
         if let Some((hx, _)) = &self.hx {
             cu::copy_d2h_async(hx, 0, xf, D).map_err(e)?;
+        } else if self.peer && fuse() {
+            cu::put3([cu::Put::new(&mut self.qx.q, &x.q, D), cu::Put::new(&mut self.qx.d, &x.d, D / 32), cu::Put::none()]).map_err(e)?;
         } else if self.peer {
             cu::put(&mut self.qx.q, &x.q, D).map_err(e)?;
             cu::put(&mut self.qx.d, &x.d, D / 32).map_err(e)?;
@@ -995,6 +1035,11 @@ impl HeadSplit1 {
                 DevMat::Q8(w, r, k) => cu::q8_0_matvec_dp4a(w, &self.qx.q, &self.qx.d, &mut self.lg, *r, *k, 1).map_err(e)?,
                 DevMat::Q8Planes(w, r, k) => w.matvec(&self.qx.q, &self.qx.d, &mut self.lg, *r, *k).map_err(e)?,
                 _ => return Err("mtp head split: Q8_0 head rows expected".into()),
+            }
+            if self.topk > 0 && fuse() {
+                let tk = self.tk.as_mut().unwrap();
+                cu::topk_sum(&self.lg, self.rows, self.topk.min(self.rows), &tk.hv, &tk.hi, &mut tk.flag, &mut tk.ws, &self.ham).map_err(e)?;
+                return self.ev1.record_on(cu::cur_stream()).map_err(e);
             }
             cu::argmax_shard(&self.lg, self.rows, &mut self.am).map_err(e)?;
             cu::mtp_top_sum(&self.lg, self.rows, &mut self.am).map_err(e)?;
@@ -1080,7 +1125,9 @@ impl Split1 {
     pub(super) fn start(&mut self, q1: &[DeviceBuffer<u8>; 3], x: &DeviceBuffer<f32>, ids: &DeviceBuffer<i32>, wts: &DeviceBuffer<f32>, t: usize, k: usize, grouped: bool) -> R<()> {
         assert!(t <= SPLIT_B && (grouped || t <= ROWS));
         let d0 = cu::cur_device();
-        if self.peer {
+        if self.peer && fuse() {
+            cu::put3([cu::Put::new(&mut self.x, x, t * D), cu::Put::new(&mut self.ids, ids, t * 8), cu::Put::new(&mut self.wts, wts, t * 8)]).map_err(e)?;
+        } else if self.peer {
             // card 1 is done with these: card 0's stream waited for it in the last `finish`
             cu::put(&mut self.x, x, t * D).map_err(e)?;
             cu::put(&mut self.ids, ids, t * 8).map_err(e)?;

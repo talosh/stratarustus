@@ -1,0 +1,11 @@
+  run EXE=strata-wm.t126a WM_MTP_FUSE=0 WM_MTP_ORDER=0: 279.8 t/s
+  run EXE=strata-wm.t126a WM_MTP_FUSE=1 WM_MTP_ORDER=0: 282.9 t/s
+  run EXE=strata-wm.t126a WM_MTP_FUSE=1 WM_MTP_ORDER=1: 283.6 t/s
+  run EXE=strata-wm.t126a WM_MTP_FUSE=1 WM_MTP_ORDER=1: 283.6 t/s
+  run EXE=strata-wm.t126a WM_MTP_FUSE=1 WM_MTP_ORDER=0: 282.7 t/s
+  run EXE=strata-wm.t126a WM_MTP_FUSE=0 WM_MTP_ORDER=0: 279.8 t/s
+EXE=strata-wm.t126a WM_MTP_FUSE=0 WM_MTP_ORDER=0  279.79 t/s | window: stage   84 launch  105 wait  7775 | drafter pass: stage  20 launch  334 wait   84 us
+EXE=strata-wm.t126a WM_MTP_FUSE=1 WM_MTP_ORDER=0  282.79 t/s | window: stage   84 launch  109 wait  7778 | drafter pass: stage  21 launch  238 wait  138 us
+EXE=strata-wm.t126a WM_MTP_FUSE=1 WM_MTP_ORDER=1  283.63 t/s | window: stage   83 launch  104 wait  7779 | drafter pass: stage  20 launch  236 wait  129 us
+EXE=strata-wm.t126a WM_MTP_FUSE=1 WM_MTP_ORDER=0: +1.10% over EXE=strata-wm.t126a WM_MTP_FUSE=0 WM_MTP_ORDER=0 (paired, n=24); same tokens: True
+EXE=strata-wm.t126a WM_MTP_FUSE=1 WM_MTP_ORDER=1: +1.41% over EXE=strata-wm.t126a WM_MTP_FUSE=0 WM_MTP_ORDER=0 (paired, n=24); same tokens: True

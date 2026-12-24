@@ -1,0 +1,60 @@
+== WM_MOE_FEW=0
+768 comparisons, 0 values differ
+T 1,  8.0 experts: before  46.59 /  46.42 us per layer, merged  47.09 /  47.11: +0.59 us (router and routing alone 10.58 -> 9.73)
+T 2, 15.1 experts: before  65.19 /  65.18 us per layer, merged  65.06 /  65.15: -0.08 us (router and routing alone 11.78 -> 10.24)
+T 3, 20.4 experts: before  80.73 /  74.48 us per layer, merged  74.76 /  73.91: -3.27 us (router and routing alone 10.88 -> 9.02)
+T 4, 25.8 experts: before  89.27 /  89.60 us per layer, merged  86.06 /  86.48: -3.17 us (router and routing alone 13.42 -> 9.82)
+T 5, 30.7 experts: before 102.69 / 103.15 us per layer, merged 103.08 / 103.11: +0.18 us (router and routing alone 14.90 -> 14.44)
+T 6, 35.2 experts: before 116.27 / 117.66 us per layer, merged 115.18 / 115.52: -1.62 us (router and routing alone 17.99 -> 14.83)
+T 7, 39.2 experts: before 135.01 / 136.19 us per layer, merged 127.49 / 128.03: -7.84 us (router and routing alone 26.65 -> 16.13)
+T 8, 43.7 experts: before 151.17 / 152.94 us per layer, merged 141.60 / 142.30: -10.10 us (router and routing alone 24.62 -> 16.84)
+== WM_MOE_FEW=1
+768 comparisons, 0 values differ
+T 1,  8.0 experts: before  46.61 /  46.51 us per layer, merged  47.11 /  47.12: +0.55 us (router and routing alone 10.66 -> 9.64)
+T 2, 15.1 experts: before  65.47 /  61.50 us per layer, merged  65.62 /  65.63: +2.13 us (router and routing alone 10.32 -> 9.09)
+T 3, 20.4 experts: before  74.39 /  73.81 us per layer, merged  72.46 /  72.47: -1.63 us (router and routing alone 10.75 -> 8.84)
+T 4, 25.8 experts: before  88.44 /  89.09 us per layer, merged  85.44 /  85.64: -3.23 us (router and routing alone 13.31 -> 9.87)
+T 5, 30.7 experts: before 102.01 / 102.50 us per layer, merged 102.87 / 102.93: +0.64 us (router and routing alone 15.02 -> 14.46)
+T 6, 35.2 experts: before 116.42 / 117.59 us per layer, merged 115.38 / 115.55: -1.54 us (router and routing alone 18.08 -> 14.92)
+T 7, 39.2 experts: before 134.79 / 136.19 us per layer, merged 127.66 / 128.13: -7.60 us (router and routing alone 26.50 -> 16.09)
+T 8, 43.7 experts: before 151.40 / 153.27 us per layer, merged 141.69 / 142.50: -10.25 us (router and routing alone 24.77 -> 16.87)
+== WM_MOE_FEW=1 WM_QFUSE_G=8
+768 comparisons, 0 values differ
+T 1,  8.0 experts: before  49.62 /  50.03 us per layer, merged  50.01 /  49.94: +0.15 us (router and routing alone 10.43 -> 9.59)
+T 2, 15.1 experts: before  66.01 /  61.27 us per layer, merged  64.57 /  64.66: +0.97 us (router and routing alone 9.90 -> 8.87)
+T 3, 20.4 experts: before  74.50 /  74.91 us per layer, merged  72.39 /  72.51: -2.25 us (router and routing alone 10.92 -> 8.91)
+T 4, 25.8 experts: before  87.72 /  88.53 us per layer, merged  84.70 /  85.04: -3.25 us (router and routing alone 13.42 -> 9.92)
+T 5, 30.7 experts: before 107.04 / 107.77 us per layer, merged 103.10 / 103.40: -4.15 us (router and routing alone 14.83 -> 14.37)
+T 6, 35.2 experts: before 120.07 / 120.27 us per layer, merged 139.05 / 138.06: +18.38 us (router and routing alone 18.01 -> 14.68)
+T 7, 39.2 experts: before 135.17 / 135.38 us per layer, merged 149.87 / 148.29: +13.81 us (router and routing alone 26.47 -> 16.04)
+T 8, 43.7 experts: before 179.30 / 179.85 us per layer, merged 170.09 / 170.75: -9.15 us (router and routing alone 24.16 -> 16.38)
+== WM_MOE_FEW=1 WM_QFUSE_G=6
+768 comparisons, 0 values differ
+T 1,  8.0 experts: before  55.20 /  55.35 us per layer, merged  56.54 /  56.60: +1.29 us (router and routing alone 10.52 -> 9.61)
+T 2, 15.1 experts: before  69.57 /  69.47 us per layer, merged  71.47 /  71.62: +2.02 us (router and routing alone 11.77 -> 10.18)
+T 3, 20.4 experts: before  82.12 /  75.26 us per layer, merged  78.76 /  77.97: -0.32 us (router and routing alone 11.07 -> 8.77)
+T 4, 25.8 experts: before  88.08 /  88.58 us per layer, merged  89.07 /  88.96: +0.69 us (router and routing alone 13.16 -> 9.73)
+T 5, 30.7 experts: before 101.41 / 102.72 us per layer, merged 101.94 / 102.15: -0.02 us (router and routing alone 14.83 -> 14.54)
+T 6, 35.2 experts: before 133.47 / 132.65 us per layer, merged 146.41 / 145.74: +13.02 us (router and routing alone 17.84 -> 14.60)
+T 7, 39.2 experts: before 140.35 / 140.80 us per layer, merged 162.65 / 161.52: +21.51 us (router and routing alone 26.45 -> 16.03)
+T 8, 43.7 experts: before 192.68 / 192.96 us per layer, merged 180.81 / 180.79: -12.02 us (router and routing alone 24.07 -> 16.28)
+== WM_MOE_FEW=0 WM_QFUSE_G=8
+768 comparisons, 0 values differ
+T 1,  8.0 experts: before  50.50 /  53.12 us per layer, merged  53.77 /  53.81: +1.98 us (router and routing alone 10.57 -> 9.56)
+T 2, 15.1 experts: before  69.92 /  69.86 us per layer, merged  74.10 /  74.23: +4.28 us (router and routing alone 10.40 -> 9.26)
+T 3, 20.4 experts: before  85.95 /  85.00 us per layer, merged  83.63 /  83.34: -1.99 us (router and routing alone 10.88 -> 8.87)
+T 4, 25.8 experts: before  92.35 /  92.84 us per layer, merged 101.88 / 101.57: +9.13 us (router and routing alone 13.31 -> 9.73)
+T 5, 30.7 experts: before 107.68 / 107.46 us per layer, merged 120.84 / 119.76: +12.73 us (router and routing alone 14.58 -> 14.34)
+T 6, 35.2 experts: before 120.46 / 120.53 us per layer, merged 139.31 / 138.38: +18.35 us (router and routing alone 18.09 -> 14.85)
+T 7, 39.2 experts: before 135.62 / 135.84 us per layer, merged 150.35 / 150.03: +14.46 us (router and routing alone 26.60 -> 16.16)
+T 8, 43.7 experts: before 179.70 / 180.50 us per layer, merged 170.67 / 171.32: -9.11 us (router and routing alone 24.22 -> 16.45)
+== WM_MOE_FEW=0
+768 comparisons, 0 values differ
+T 1,  8.0 experts: before  46.58 /  46.42 us per layer, merged  47.10 /  47.10: +0.60 us (router and routing alone 10.58 -> 9.66)
+T 2, 15.1 experts: before  65.21 /  65.18 us per layer, merged  65.21 /  65.08: -0.05 us (router and routing alone 11.77 -> 10.22)
+T 3, 20.4 experts: before  80.76 /  74.86 us per layer, merged  80.08 /  74.41: -0.56 us (router and routing alone 11.09 -> 9.17)
+T 4, 25.8 experts: before  89.53 /  89.78 us per layer, merged  86.67 /  86.87: -2.88 us (router and routing alone 13.50 -> 9.86)
+T 5, 30.7 experts: before 102.91 / 103.78 us per layer, merged 103.71 / 103.67: +0.35 us (router and routing alone 15.03 -> 14.67)
+T 6, 35.2 experts: before 116.78 / 117.95 us per layer, merged 115.76 / 115.87: -1.55 us (router and routing alone 18.14 -> 15.02)
+T 7, 39.2 experts: before 135.06 / 136.87 us per layer, merged 128.05 / 128.51: -7.68 us (router and routing alone 26.79 -> 16.38)
+T 8, 43.7 experts: before 152.63 / 153.90 us per layer, merged 142.54 / 142.63: -10.68 us (router and routing alone 25.20 -> 17.09)

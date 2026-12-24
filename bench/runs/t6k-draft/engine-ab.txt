@@ -1,0 +1,18 @@
+run 0 (p) done
+run 1 (n) done
+run 2 (n) done
+run 3 (p) done
+kind     label                  n         p   change (t/s, median)
+prefill  mix-8k            3861.9    3826.4   -0.9%
+prefill  mix-32k           4104.0    4078.9   -0.6%
+prefill  mix-64k           4007.7    4004.3   -0.1%
+greedy   l4-prose           260.4     230.1   -11.7%
+sampled  l4-prose           233.7     214.4   -8.3%
+greedy   l4-code1           323.7     290.9   -10.1%
+sampled  l4-code1           309.6     276.7   -10.6%
+greedy   l4-json            261.4     233.0   -10.8%
+sampled  l4-json            276.7     247.6   -10.5%
+prefill  mix-32k-again     4050.4    4042.4   -0.2%
+greedy   at-32k             109.2     102.4   -6.2%
+sampled  at-32k             229.9     192.3   -16.3%
+outputs: IDENTICAL in every run

@@ -716,7 +716,7 @@ impl<'a> TpEngine<'a> {
                 let ok = out.k();
                 if std::env::var("WM_ATTN_ROWS").as_deref() != Ok("0") {
                     // E070: all rows' prep, then all rows' attention (one launch each)
-                    cu::attn_decode_rows(&sc.big, r0, r0 + r1, pr, q_norm, k_norm, ast, &mut sc.mid, ok, &sc.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
+                    cu::attn_decode_rows(&sc.big, r0, r0 + r1, pr, q_norm, k_norm, ast, &mut sc.mid, ok, &sc.pos, t, self.rope_dims, self.rope_base, EPS, true).map_err(e)?;
                 } else {
                     for j in 0..t {
                         let b = j * pr;
@@ -733,6 +733,16 @@ impl<'a> TpEngine<'a> {
         }
     }
 
+    /// The last launch of the expert block: the experts' down, the gated shared expert `sc.o` and the exchange slot (T113).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_last(&self, l: &TpLayer, sc: &mut Scratch, t: usize, k: usize, ne: usize, put: *mut f32, li: usize, card: usize, pos0: usize) -> R<()> {
+        let rr = l.router.rows();
+        cu::moe_down_add_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k, t, &sc.o, &sc.logits_r, rr, ne, put).map_err(e)?;
+        if super::route::dump_on() {
+            super::route::observe(li, card, pos0, t, &sc.logits_r, rr, ne, &sc.ids, &sc.wts)?;
+        }
+        Ok(())
+    }
     /// Routed + shared experts over t rows; `put`: the exchange slot, or null.
     #[allow(clippy::too_many_arguments)]
     fn moe_rows(&self, l: &TpLayer, sc: &mut Scratch, t: usize, k: usize, ne: usize, put: *mut f32, li: usize, card: usize, pos0: usize) -> R<()> {
@@ -754,6 +764,18 @@ impl<'a> TpEngine<'a> {
         // T009: with one launch for the shared expert's rows, it runs as a parallel branch of the captured graph (it shares
         // only x and its quantised rows with the router and the routed experts; the f32 router reads x itself)
         let branch = sh_rows && matches!(l.router, DevMat::F32(..) | DevMat::Bf16(..));
+        // T124: the same work in a chain of three launches, without the branch: the first routes too, the second takes the shared expert's down rows along
+        if branch && rowk() && cu::moe_join() && (ff, rr) == (256, 257) {
+            if let (DevMat::F32(wr, ..), DevMat::Q8Planes(gate, 256, D), DevMat::Q8Planes(up, ..), DevMat::Q8Planes(down, D, 256)) = (&l.router, &l.sh_gate, &l.sh_up, &l.sh_down) {
+                if cu::moe_head_win(wr, gate, up, &sc.x, &mut sc.logits_r, &mut sc.a, &mut sc.ids, &mut sc.wts, &mut sc.cnt, D, t).map_err(e)? {
+                    if !cu::moe_gate_up_sh_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, t, down, &sc.a, &mut sc.o).map_err(e)? {
+                        l.sh_down.mvx_t(&sc.a, &mut sc.qx, &mut sc.o, t)?;
+                        cu::moe_gate_up_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
+                    }
+                    return self.moe_last(l, sc, t, k, ne, put, li, card, pos0);
+                }
+            }
+        }
         if !branch {
             sc.qx.set(&sc.x, t * D)?;
         }
@@ -783,11 +805,7 @@ impl<'a> TpEngine<'a> {
             if branch && rowk() && cu::moe_join() {
                 // T113: the shared expert is ready long before the routed ones are: their last kernel adds it
                 sc.moe_join(br)?;
-                cu::moe_down_add_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t, &sc.o, &sc.logits_r, rr, ne, put).map_err(e)?;
-                if super::route::dump_on() {
-                    super::route::observe(li, card, pos0, t, &sc.logits_r, rr, ne, &sc.ids, &sc.wts)?;
-                }
-                return Ok(());
+                return self.moe_last(l, sc, t, k, ne, put, li, card, pos0);
             }
             cu::moe_down_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t).map_err(e)?;
         }

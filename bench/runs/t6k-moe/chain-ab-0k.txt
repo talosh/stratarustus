@@ -1,0 +1,7 @@
+  run EXE=strata-wm.t124a WM_MOE_CHAIN=0: 297.8 t/s
+  run EXE=strata-wm.t124a: 304.6 t/s
+  run EXE=strata-wm.t124a: 304.5 t/s
+  run EXE=strata-wm.t124a WM_MOE_CHAIN=0: 297.8 t/s
+EXE=strata-wm.t124a WM_MOE_CHAIN=0  297.77 t/s | window: stage  101 launch  196 wait  7613 | drafter pass: stage  21 launch  336 wait   62 us
+EXE=strata-wm.t124a  304.56 t/s | window: stage  100 launch  112 wait  7491 | drafter pass: stage  21 launch  337 wait   61 us
+EXE=strata-wm.t124a: +2.21% over EXE=strata-wm.t124a WM_MOE_CHAIN=0 (paired, n=24); same tokens: True

@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "cc.cuh"
+
 namespace {
 constexpr int QK = 256, BB = 210;
 
@@ -239,12 +241,14 @@ __global__ void __launch_bounds__(256) moe_down_p_k(const uint8_t* __restrict__ 
 // ---- routing inside the gate/up kernel (E044): warp 0 of every CTA computes the same top-k as moe_route_k, bit for
 // bit (same exp arguments, lowest-index ties, sequential renormalisation), so no separate routing launch is needed.
 // n_exp == 256: lane l holds logits l + 32 i.
+// FRESH: the logits were written in this launch
+template <bool FRESH = false>
 __device__ __forceinline__ void route_warp(const float* __restrict__ logits, int k, int* sid, float* sw) {
     const int lane = threadIdx.x & 31;
     float p[8], m = -INFINITY;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        p[i] = __ldg(logits + lane + 32 * i);
+        p[i] = FRESH ? *(const volatile float*) (logits + lane + 32 * i) : __ldg(logits + lane + 32 * i);
         m = fmaxf(m, p[i]);
     }
 #pragma unroll
@@ -417,6 +421,269 @@ __global__ void __launch_bounds__(256) moe_down_add_k(const uint8_t* __restrict_
         if (put) *(float4*) (put + at) = v;
     }
 }
+// ---- T122: the routed experts of a decode window with x in registers. What the arithmetic of the kernels above waits for is shared memory, not its
+// instructions: every 6-bit weight reads its 4-byte x again. A lane always multiplies the same 64 values of x (or of the activations), so a warp here
+// belongs to one token row, keeps them in registers from start to end and walks through weight rows: no shared memory, no barriers, one block per SM.
+// The words of 4 blocks are always on their way: a block is computed, then its registers are loaded for the row after. Two things break that, both seen
+// in the SASS: anything that touches a loaded value early (hence d stays a raw fp16 until it is used) and copies of loaded registers (hence no `next`).
+// Same float operations in the same order per output (fmaf spelled out: contraction must not depend on basic blocks): bitwise.
+struct Q6Raw { uint32_t a, b, h; uint2 sc; uint32_t d; };   // a lane's words of one block: ql (two), qh, the scales of its half; the block's d (fp16 bits)
+struct Q6At { uint32_t l, h, s, d; };                        // where they are, bytes from the tensor's start
+struct Q6Lane { uint32_t l, h, s, se; };                     // the lane's part of that; the byte selector of its first scale
+__device__ __forceinline__ Q6Lane q6_lane(int m) {
+    const int n = m >> 3, p = 4 * (m & 7);
+    return Q6Lane{(uint32_t) (64 * n + p), (uint32_t) (128 + 32 * n + p), (uint32_t) (192 + 8 * n), (uint32_t) (0x7640 + ((m & 7) >> 2))};
+}
+// body: byte of the block's body, d: byte of its fp16 d
+__device__ __forceinline__ Q6At q6_at(const Q6Lane& o, uint32_t body, uint32_t d) { return Q6At{body + o.l, body + o.h, body + o.s, d}; }
+__device__ __forceinline__ void q6_load(Q6Raw& r, const uint8_t* __restrict__ w, const Q6At& p, int body = 0, int d = 0) {   // body, d: constant offsets
+    r.a = __ldg((const uint32_t*) (w + body + p.l)); r.b = __ldg((const uint32_t*) (w + body + 32 + p.l)); r.h = __ldg((const uint32_t*) (w + body + p.h));
+    r.sc = __ldg((const uint2*) (w + body + p.s)); r.d = __ldg((const uint16_t*) (w + d + p.d));
+}
+// the lane's 64 values of a vector of 8 blocks: blocks h, h + 2, .., 16 each
+struct Q6X { float4 v[4][4]; };
+__device__ __forceinline__ void q6_x(Q6X& X, const float* __restrict__ x, int lane) {
+    const int m = lane & 15; const float4* p = (const float4*) (x + (lane >> 4) * QK + 128 * (m >> 3) + 4 * (m & 7));
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) X.v[i][q] = __ldg(p + 2 * QK / 4 * i + 8 * q);
+}
+__device__ __forceinline__ float q6_d(const Q6Raw& r) { return __half2float(__ushort_as_half((unsigned short) r.d)); }
+// scales . codes . x of a lane for one block (without d); codes and scales become exact floats without I2F
+__device__ __forceinline__ float q6_part(const Q6Raw& r, uint32_t se, const float4* xv) {
+    const uint32_t lo[4] = {r.a, r.b, r.a >> 4, r.b >> 4}, hi[4] = {r.h << 4, r.h << 2, r.h, r.h >> 2}, sv[2] = {r.sc.x ^ 0x80808080u, r.sc.y ^ 0x80808080u};
+    float s = 0.f;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const uint32_t c = (lo[q] & 0x0F0F0F0Fu) | (hi[q] & 0x30303030u); const float xa[4] = {xv[q].x, xv[q].y, xv[q].z, xv[q].w}; float part = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) part = fmaf(__int_as_float((int) __byte_perm(c, 0x4B000000u, 0x7640 + i)) - 8388640.f, xa[i], part);   // code - 32
+        s = fmaf(__int_as_float((int) __byte_perm(sv[q >> 1], 0x4B000000u, se + 2 * (q & 1))) - 8388736.f, part, s);                        // int8 scale
+    }
+    return s;
+}
+// This warp's token row, one of 8 columns (a slot; or an output row's place in its group), and the rows it takes there: r0, r0 + step, .. Token rows with
+// the same expert read its rows at the same time. A fixed column: the next address is one addition (a shuffle in the loop would wait for all loads).
+struct Share { int row, col, r0, step; };
+__device__ __forceinline__ Share share(int t, int blocks) {
+    const int per = blockDim.x / 32, w = blockIdx.x * per + (threadIdx.x >> 5), k = w / t, step = blocks * per / t / 8;
+    return Share{w % t, k & 7, k < step * 8 ? k >> 3 : 1 << 30, step};
+}
+
+// Q8 planes: four activations as int8 codes (quantize_x_k's rounding), the dot of 8 codes (exact, out of the mantissa of 1.5 * 2^23 instead of I2F)
+__device__ __forceinline__ int q8_codes(float4 v, float id) {
+    auto q = [&](float f) { return (uint32_t) __float_as_int(__fadd_rn(__fmul_rn(f, id), 12582912.f)) & 255u; };
+    return (int) (q(v.x) | q(v.y) << 8 | q(v.z) << 16 | q(v.w) << 24);
+}
+__device__ __forceinline__ int2 q8_codes2(float4 a, float4 b, float id) { return make_int2(q8_codes(a, id), q8_codes(b, id)); }
+__device__ __forceinline__ float q8_dot2(int2 w, int2 x) { return __int_as_float(__dp4a(w.y, x.y, __dp4a(w.x, x.x, 0x4B400000))) - 12582912.f; }
+// Rows a warp can take: its sums wait in shared memory until its loop is over, then its 32 lanes finish them together (a division or a store inside the
+// loop costs registers that x needs).
+constexpr int RMAX = 64;
+
+// T124: o [t][2048] = sd . sa, the shared expert's down rows (int8 planes [2048][256], sa f32 [t][256]) as q8p_tq_k computes them; for one CTA of `blocks`
+template <int WPS>
+__device__ __forceinline__ void shared_down(const uint8_t* __restrict__ sd, const float* __restrict__ sa, float* __restrict__ o, int blk, int blocks, int t, int* xq, float* xd) {
+    constexpr int D = 2048, K = 256, NR = 8;   // rows at a time
+    const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, sub = lane & 3, b0 = lane >> 2;
+    if (wp < t) {   // a token row's 256 activations: 8 per lane
+        const float4* p = (const float4*) (sa + wp * K + b0 * 32 + sub * 8); const float4 f0 = __ldg(p), f1 = __ldg(p + 1);
+        float m = fmaxf(fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f0.z), fabsf(f0.w))), fmaxf(fmaxf(fabsf(f1.x), fabsf(f1.y)), fmaxf(fabsf(f1.z), fabsf(f1.w))));
+        for (int v = 2; v > 0; v >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, v));
+        const float d = m / 127.f; ((int2*) xq)[wp * 32 + lane] = q8_codes2(f0, f1, d != 0.f ? 1.f / d : 0.f);
+        if (sub == 0) xd[wp * 8 + b0] = d;
+    }
+    __syncthreads();
+    const int step = blocks * WPS, rows = (D + step - 1) / step, r0 = blk * WPS + wp;
+#pragma unroll 1
+    for (int n0 = 0; n0 < rows; n0 += NR) {
+        int2 w[NR]; uint32_t h[NR];
+#pragma unroll
+        for (int i = 0; i < NR; ++i) {
+            const int r = min(r0 + (n0 + i) * step, D - 1);   // past the end: not used
+            w[i] = __ldg((const int2*) (sd + r * K) + lane); h[i] = __ldg((const unsigned short*) (sd + D * K) + r * 8 + b0);
+        }
+#pragma unroll
+        for (int i = 0; i < NR; ++i) {
+            const int r = r0 + (n0 + i) * step; const float dw = __half2float(__ushort_as_half((unsigned short) h[i]));
+#pragma unroll 1
+            for (int k = 0; k < t; ++k) {
+                const float v = warp_sum(fmaf(dw * xd[k * 8 + b0], q8_dot2(w[i], ((const int2*) xq)[k * 32 + lane]), 0.f));
+                if (lane == 0 && r < D) o[k * D + r] = v;
+            }
+        }
+    }
+}
+
+// a [t][8][ff] = silu(gate . x) * (up . x). T124: CTAs from `nb` on compute the shared expert's down rows (shared_down).
+template <int WPS, bool SH>
+__global__ void __launch_bounds__(WPS * 32, 1) moe_gate_up_reg_k(const uint8_t* __restrict__ gate, const uint8_t* __restrict__ up, const int* __restrict__ ids,
+                                                                 const float* __restrict__ x, float* __restrict__ a, int ff, int t, int nb,
+                                                                 const uint8_t* __restrict__ sd, const float* __restrict__ sa, float* __restrict__ o) {
+    __shared__ float2 sums[WPS][RMAX];
+    if constexpr (SH) {
+        if ((int) blockIdx.x >= nb) return shared_down<WPS>(sd, sa, o, blockIdx.x - nb, gridDim.x - nb, t, (int*) sums, (float*) (sums + 8));
+    }
+    const Share sh = share(t, nb); const int lane = threadIdx.x & 31, h = lane >> 4;
+    if (sh.r0 >= ff) return;
+    float2* const out = sums[threadIdx.x >> 5];
+    {
+        Q6X X; q6_x(X, x + (size_t) sh.row * 8 * QK, lane);
+        const Q6Lane o = q6_lane(lane & 15);
+        const uint32_t g = (uint32_t) (__ldg(ids + sh.row * 8 + sh.col) * ff + sh.r0) * GB8, inc = (uint32_t) sh.step * GB8;
+        Q6At p = q6_at(o, g + 208 * h, g + 1664 + 2 * h); Q6Raw c[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) q6_load(c[i], gate, p, 416 * i, 4 * i);
+        for (int r = sh.r0, n = 0;; ++n) {
+            r += sh.step; float sg = 0.f, su = 0.f; const uint32_t add = r < ff ? inc : 0;   // 0: the last row again, not used
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { sg = fmaf(q6_d(c[i]), q6_part(c[i], o.se, X.v[i]), sg); q6_load(c[i], up, p, 416 * i, 4 * i); }
+            p.l += add; p.h += add; p.s += add; p.d += add;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { su = fmaf(q6_d(c[i]), q6_part(c[i], o.se, X.v[i]), su); q6_load(c[i], gate, p, 416 * i, 4 * i); }
+            sg = warp_sum(sg); su = warp_sum(su);
+            if (lane == 0) out[n] = make_float2(sg, su);
+            if (r >= ff) break;
+        }
+    }
+    __syncwarp();
+    float* const as = a + (size_t) (sh.row * 8 + sh.col) * ff;
+    for (int n = lane; sh.r0 + n * sh.step < ff; n += 32) as[sh.r0 + n * sh.step] = silu(out[n].x) * out[n].y;
+}
+
+// y [t][dim] = sum over the 8 experts of w * (down . a), ff = 256 (8 output rows are one group of every expert).
+// ADD: plus the gated shared expert, also in `put` (moe_down_add_k).
+template <int WPS, bool ADD>
+__global__ void __launch_bounds__(WPS * 32, 1) moe_down_reg_k(const uint8_t* __restrict__ down, const int* __restrict__ ids, const float* __restrict__ w,
+                                                              const float* __restrict__ a, float* __restrict__ y, int dim, int t, const float* __restrict__ o,
+                                                              const float* __restrict__ lg, int rr, int ne, float* __restrict__ put) {
+    __shared__ float sums[WPS][RMAX];
+    const Share sh = share(t, gridDim.x); const int lane = threadIdx.x & 31, h = lane >> 4, groups = dim / 8;
+    if (sh.r0 >= groups) return;
+    float* const out = sums[threadIdx.x >> 5];
+    {
+        uint32_t e[4]; float wt[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { e[i] = (uint32_t) (__ldg(ids + sh.row * 8 + h + 2 * i) * groups) * GB8; wt[i] = __ldg(w + sh.row * 8 + h + 2 * i); }
+        Q6X X; q6_x(X, a + (size_t) sh.row * 8 * QK, lane);
+        const Q6Lane ol = q6_lane(lane & 15);
+        const uint32_t inc = (uint32_t) sh.step * GB8;
+        Q6At p = q6_at(ol, sh.r0 * GB8 + 208 * sh.col, sh.r0 * GB8 + 1664 + 2 * sh.col);   // within an expert
+        auto load = [&](Q6Raw& r, int i) { q6_load(r, down, Q6At{e[i] + p.l, e[i] + p.h, e[i] + p.s, e[i] + p.d}); };
+        Q6Raw c[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) load(c[i], i);
+        for (int r = sh.r0, n = 0;; ++n) {
+            r += sh.step; float acc = 0.f; const uint32_t add = r < groups ? inc : 0;
+            p.l += add; p.h += add; p.s += add; p.d += add;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { acc = fmaf(wt[i], q6_d(c[i]) * q6_part(c[i], ol.se, X.v[i]), acc); load(c[i], i); }
+            acc = warp_sum(acc);
+            if (lane == 0) out[n] = acc;
+            if (r >= groups) break;
+        }
+    }
+    __syncwarp();
+    float gl = 0.f;
+    if (ADD) gl = 1.f / (1.f + __expf(-__ldg(lg + (size_t) sh.row * rr + ne)));
+    for (int n = lane; sh.r0 + n * sh.step < groups; n += 32) {
+        const int d = sh.row * dim + (sh.r0 + n * sh.step) * 8 + sh.col; const float v = ADD ? fmaf(gl, __ldg(o + d), out[n]) : out[n];
+        y[d] = v; if (ADD && put) put[d] = v;
+    }
+}
+// ---- T124: the expert block of a window in three launches instead of six on two graph branches. This is the first: the router's logits [t][257], the shared
+// expert's activations [t][256] = silu(gate . x) * (up . x) and, by the last CTA to finish, the routing of every row. Warps 0 .. 3 of a CTA take router rows,
+// 4 .. 7 rows of the shared expert; all weights are requested first, then x is staged, as it is and as int8 codes, HT token rows per pass. Per output the
+// operations of f32_matvec_t_k, q8p_tq_k and moe_route_rows_k: bitwise. `cnt`: a counter that is 0 between launches.
+// No shuffle stands under a condition that differs between warps: it would become a call that waits for every load (rows past t are the last row again).
+template <int HT, int PASSES>
+__global__ void __launch_bounds__(256, 1) moe_head_win_k(const float* __restrict__ wr, const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, const float* __restrict__ x,
+                                                         float* __restrict__ lg, float* __restrict__ sa, int* __restrict__ ids, float* __restrict__ w, int* __restrict__ cnt, int t) {
+    constexpr int D = 2048, RR = 257, SF = 256, NB = D / 32;
+    __shared__ __align__(16) float xs[HT][D];
+    __shared__ __align__(16) int xq[HT][D / 4];
+    __shared__ float xd[HT][NB];
+    __shared__ int sid[8][8];
+    __shared__ float sw[8][8];
+    __shared__ int last;
+    const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, row = blockIdx.x * 4 + (wp & 3), sub = lane & 3, b0 = lane >> 2;
+    const bool router = wp < 4, on = row < (router ? RR : SF);
+    float v[64]; int2 g[8], u[8]; uint32_t gs[8], us[8];
+    if (router) {
+        const float* p = wr + min(row, RR - 1) * D + lane;
+#pragma unroll
+        for (int i = 0; i < 64; ++i) v[i] = __ldg(p + 32 * i);
+    } else {
+        const uint32_t r = min(row, SF - 1), at = r * D + b0 * 32 + sub * 8, as = SF * D + (r * NB + b0) * 2;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            g[i] = __ldg((const int2*) (wg + 256 * i + at)); gs[i] = __ldg((const unsigned short*) (wg + 16 * i + as));
+            u[i] = __ldg((const int2*) (wu + 256 * i + at)); us[i] = __ldg((const unsigned short*) (wu + 16 * i + as));
+        }
+    }
+#pragma unroll 1
+    for (int p = 0; p < PASSES; ++p) {
+        float4 f[2 * HT];
+#pragma unroll
+        for (int i = 0; i < 2 * HT; ++i) {   // half of a token row each
+            const int k = PASSES > 1 ? min(p * HT + i / 2, t - 1) : i / 2;
+            f[i] = __ldg((const float4*) (x + k * D) + tid + 256 * (i & 1));
+        }
+#pragma unroll
+        for (int i = 0; i < 2 * HT; ++i) {
+            const int at = tid + 256 * i;
+            ((float4*) xs)[at] = f[i];
+            float a = fmaxf(fmaxf(fabsf(f[i].x), fabsf(f[i].y)), fmaxf(fabsf(f[i].z), fabsf(f[i].w)));
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            const float d = a / 127.f;
+            ((int*) xq)[at] = q8_codes(f[i], d != 0.f ? 1.f / d : 0.f);
+            if ((lane & 7) == 0) ((float*) xd)[at >> 3] = d;
+        }
+        __syncthreads();
+        float s[HT], r[HT];
+#pragma unroll
+        for (int k = 0; k < HT; ++k) s[k] = r[k] = 0.f;
+        if (router) {
+#pragma unroll
+            for (int i = 0; i < 64; ++i)
+#pragma unroll
+                for (int k = 0; k < HT; ++k) s[k] = fmaf(v[i], xs[k][32 * i + lane], s[k]);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float dg = __half2float(__ushort_as_half((unsigned short) gs[i])), du = __half2float(__ushort_as_half((unsigned short) us[i]));
+#pragma unroll
+                for (int k = 0; k < HT; ++k) {
+                    const int2 xv = *(const int2*) &xq[k][(b0 + 8 * i) * 8 + 2 * sub]; const float dx = xd[k][b0 + 8 * i];
+                    s[k] = fmaf(du * dx, q8_dot2(u[i], xv), s[k]);
+                    r[k] = fmaf(dg * dx, q8_dot2(g[i], xv), r[k]);
+                }
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < HT; ++k) {
+            const float a = warp_sum(s[k]), b = warp_sum(r[k]); const int tk = p * HT + k;
+            if (lane == 0 && on && tk < t) {
+                if (router) lg[tk * RR + row] = a;
+                else sa[tk * SF + row] = b * (1.f / (1.f + __expf(-b))) * a;
+            }
+        }
+        __syncthreads();
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) last = atomicAdd(cnt, 1) == (int) gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    route_warp<true>(lg + min(wp, t - 1) * RR, 8, sid[wp], sw[wp]);
+    __syncwarp();
+    if (wp < t && lane < 8) ids[wp * 8 + lane] = sid[wp][lane], w[wp * 8 + lane] = sw[wp][lane];
+    if (tid == 0) *cnt = 0;
+}
+
 // PP-12: a forced expert list (route replay). route_warp's arithmetic with the selection replaced by `forced` in its
 // order: the same max over all 256 logits, the same __expf(logit - max) per expert, the same sequential sum and
 // division. With forced == the native ordered ids the outputs are bit-identical to moe_route_warp_k.
@@ -523,6 +790,30 @@ __global__ void __launch_bounds__(256) moe_fused_pt_k(const uint8_t* __restrict_
     if (last && threadIdx.x <= 8) ctr[threadIdx.x] = 0;
 }
 }  // namespace
+
+// T122: `WM_MOE_REG` forces them off (0) or on; unset: on from sm_75 (not measured on a P5000). wm_moe_reg: for benches; -1: read the setting again.
+static int g_moe_reg = -1;
+extern "C" void wm_moe_reg(int on) { g_moe_reg = on; }
+static int moe_reg() {
+    if (g_moe_reg < 0) { const char* e = getenv("WM_MOE_REG"); g_moe_reg = e ? atoi(e) : wm_cc() >= 75; }
+    return g_moe_reg;
+}
+constexpr int WPS = 16;   // warps per SM: 128 registers each
+// The fewest blocks whose busiest warp has no more of a column's `rows` rows than with one block on every SM: whole rows leave some SMs free.
+static int reg_blocks(int rows, int t) {
+    const int step = wm_sms() * WPS / t / 8, most = (rows + step - 1) / step, need = (rows + most - 1) / most;
+    return (need * 8 * t + WPS - 1) / WPS;
+}
+static int gate_up_reg(const void* gate, const void* up, const int* ids, const float* x, float* a, int ff, int t, void* s) {
+    moe_gate_up_reg_k<WPS, false><<<wm_sms(), WPS * 32, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, ids, x, a, ff, t, wm_sms(), nullptr, nullptr, nullptr);
+    return (int) cudaGetLastError();
+}
+template <bool ADD> static int down_reg(const void* down, const int* ids, const float* w, const float* a, float* y, int dim, int t, const float* o, const float* lg, int rr, int ne, float* put, void* s) {
+    moe_down_reg_k<WPS, ADD><<<wm_sms(), WPS * 32, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim, t, o, lg, rr, ne, put);
+    return (int) cudaGetLastError();
+}
+// can `rows` rows in each of 8 columns be done for t token rows: some warps for every token row, at most RMAX rows each?
+static bool reg_fits(int rows, int t) { const int step = wm_sms() * WPS / t / 8; return moe_reg() && step > 0 && rows <= RMAX * step; }
 
 extern "C" {
 int wm_moe_route(const float* logits, int n_exp, int k, int* ids, float* w, void* s) {
@@ -645,11 +936,13 @@ extern "C" int wm_moe_gate_up_route_q6k_p(const void* gate, const void* up, cons
 // E059: T-row (verify window) variants; ids / w with row stride 8 = k.
 extern "C" int wm_moe_gate_up_q6k_pt(const void* gate, const void* up, const int* ids, const float* x, float* a, int ff, int dim, int k, int t, void* s) {
     if (dim != 2048 || k != 8 || t < 1 || t > 8) return 1;
+    if (k == 8 && dim == 8 * QK && reg_fits(ff, t)) return gate_up_reg(gate, up, ids, x, a, ff, t, s);
     moe_gate_up_pt_k<8><<<dim3(t * k, (ff + 7) / 8), 256, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, ids, x, a, ff, k);
     return (int) cudaGetLastError();
 }
 extern "C" int wm_moe_down_q6k_pt(const void* down, const int* ids, const float* w, const float* a, float* y, int ff, int dim, int k, int t, void* s) {
     if (k != 8 || t < 1 || t > 8) return 1;
+    if (k == 8 && ff == 256 && dim % 8 == 0 && reg_fits(dim / 8, t)) return down_reg<false>(down, ids, w, a, y, dim, t, nullptr, nullptr, 0, 0, nullptr, s);
     if (ff == 256)
         moe_down_pt_k<1, 8><<<dim3(t, (dim + 7) / 8), 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim);
     else if (ff == 512)
@@ -663,8 +956,30 @@ extern "C" int wm_moe_down_add_q6k_pt(const void* down, const int* ids, const fl
                                       float* put, void* s) {
     if (k != 8 || t < 1 || t > 8 || dim % 8 || (ff != 256 && ff != 512)) return 1;
     const dim3 g(t, dim / 8);
+    if (k == 8 && ff == 256 && dim % 8 == 0 && reg_fits(dim / 8, t)) return down_reg<true>(down, ids, w, a, y, dim, t, o, lg, rr, ne, put, s);
     if (ff == 256) moe_down_add_k<1, 8><<<g, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim, o, lg, rr, ne, put);
     else moe_down_add_k<2, 8><<<g, 256, 0, (cudaStream_t) s>>>((const uint8_t*) down, ids, w, a, y, dim, o, lg, rr, ne, put);
+    return (int) cudaGetLastError();
+}
+// T124: the expert block of a window as a chain of launches without a graph branch; `WM_MOE_CHAIN=0` keeps the branch. Both return 100 when they do not apply.
+static bool moe_chain(int dim, int t) {
+    static const bool on = [] { const char* e = getenv("WM_MOE_CHAIN"); return e ? e[0] != '0' : wm_cc() >= 75; }();
+    return on && dim == 2048 && t >= 1 && t <= 8;
+}
+// wr: router rows and the shared gate row, f32 [257][dim]; wg / wu: the shared expert's gate and up, int8 planes [256][dim]
+extern "C" int wm_moe_head_win(const float* wr, const void* wg, const void* wu, const float* x, float* lg, float* sa, int* ids, float* w, int* cnt, int dim, int t, void* s) {
+    if (!moe_chain(dim, t)) return 100;
+#define HEAD(H, P) moe_head_win_k<H, P><<<65, 256, 0, (cudaStream_t) s>>>(wr, (const uint8_t*) wg, (const uint8_t*) wu, x, lg, sa, ids, w, cnt, t)
+    if (t == 1) HEAD(1, 1); else if (t == 2) HEAD(2, 1); else if (t == 3) HEAD(3, 1); else if (t == 4) HEAD(4, 1); else if (t <= 6) HEAD(3, 2); else HEAD(4, 2);
+#undef HEAD
+    return (int) cudaGetLastError();
+}
+// moe_gate_up_q6k_pt with the shared expert's down (o [t][dim] = sd . sa) on the SMs its whole rows leave free; needs 4 of them
+extern "C" int wm_moe_gate_up_sh_q6k_pt(const void* gate, const void* up, const int* ids, const float* x, float* a, int ff, int dim, int t, const void* sd, const float* sa, float* o, void* s) {
+    if (!moe_chain(dim, t) || ff != 256 || !reg_fits(ff, t)) return 100;
+    const int nb = reg_blocks(ff, t);
+    if (wm_sms() - nb < 4) return 100;
+    moe_gate_up_reg_k<WPS, true><<<wm_sms(), WPS * 32, 0, (cudaStream_t) s>>>((const uint8_t*) gate, (const uint8_t*) up, ids, x, a, ff, t, nb, (const uint8_t*) sd, sa, o);
     return (int) cudaGetLastError();
 }
 // A4: ids / w [t][8] from router logits rows [t][rr] (n_exp = 256)

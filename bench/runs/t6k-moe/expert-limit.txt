@@ -1,0 +1,10 @@
+  512 KB read by every SM: 2301 GB/s in all
+ 1024 KB read by every SM: 2285 GB/s in all
+ 2048 KB read by every SM: 2280 GB/s in all
+32768 KB read by every SM: 708 GB/s in all
+T 1 none shared gate/up: full  15.4 us, loads only  14.0, loads without x  14.0, weights in L1   9.0 | down: full   9.1, loads only   8.0, without a   8.0, weights in L1   7.2
+T 1 all shared  gate/up: full  15.5 us, loads only  14.0, loads without x  14.0, weights in L1   9.0 | down: full   9.2, loads only   8.1, without a   8.2, weights in L1   7.2
+T 3 none shared gate/up: full  39.1 us, loads only  36.8, loads without x  36.9, weights in L1  19.1 | down: full  21.4, loads only  19.8, without a  19.8, weights in L1  15.9
+T 3 all shared  gate/up: full  20.9 us, loads only  15.2, loads without x  14.5, weights in L1  19.0 | down: full  16.3, loads only  10.3, without a   8.6, weights in L1  15.9
+T 8 none shared gate/up: full  96.6 us, loads only  93.4, loads without x  93.4, weights in L1  47.9 | down: full  50.0, loads only  48.0, without a  48.1, weights in L1  36.5
+T 8 all shared  gate/up: full  52.4 us, loads only  38.3, loads without x  31.3, weights in L1  49.2 | down: full  40.7, loads only  25.1, without a  18.3, weights in L1  39.8

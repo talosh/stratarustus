@@ -314,6 +314,23 @@ extern "C" int wm_copy_f32(float* dst, const float* src, int n, void* s) {
     return (int) cudaGetLastError();
 }
 
+// T125: three copies of 32-bit words in one launch (n = 0: none)
+namespace {
+__global__ void copy3_k(float* __restrict__ d0, const float* __restrict__ s0, int n0, float* __restrict__ d1, const float* __restrict__ s1, int n1, float* __restrict__ d2,
+                        const float* __restrict__ s2, int n2) {
+    int b = blockIdx.x;
+    const int b0 = (n0 + 255) / 256, b1 = (n1 + 255) / 256;
+    float* d = d0; const float* s = s0; int n = n0;
+    if (b >= b0 + b1) d = d2, s = s2, n = n2, b -= b0 + b1; else if (b >= b0) d = d1, s = s1, n = n1, b -= b0;
+    const int i = b * 256 + threadIdx.x;
+    if (i < n) d[i] = s[i];
+}
+}  // namespace
+extern "C" int wm_copy3(void* d0, const void* s0, int n0, void* d1, const void* s1, int n1, void* d2, const void* s2, int n2, void* s) {
+    copy3_k<<<(n0 + 255) / 256 + (n1 + 255) / 256 + (n2 + 255) / 256, 256, 0, (cudaStream_t) s>>>((float*) d0, (const float*) s0, n0, (float*) d1, (const float*) s1, n1, (float*) d2, (const float*) s2, n2);
+    return (int) cudaGetLastError();
+}
+
 extern "C" int wm_gated_add_at(float* y, const float* x, const float* gl, int n, void* s) {
     return wm_gated_add(y, x, gl, n, s);
 }
@@ -386,8 +403,10 @@ __device__ __forceinline__ void tk_chunk(int n, int c, int& lo, int& hi) {
     lo = min(n, c * per), hi = min(n, lo + per);
 }
 // A: grid (TK_CH, rows), 256 threads. The last chunk of a row to finish (counter `done`) also computes tau.
+// ZERO (T125): it also clears B's element counters, which saves a memset.
+template <bool ZERO>
 __global__ void __launch_bounds__(256) topk_a_k(const float* __restrict__ x, int n, int K, unsigned* __restrict__ cmax, int* __restrict__ flag,
-                                                int* __restrict__ done, unsigned* __restrict__ tau) {
+                                                int* __restrict__ done, unsigned* __restrict__ tau, int* __restrict__ zero) {
     const float* row = x + (size_t) blockIdx.y * n;
     int lo, hi;
     tk_chunk(n, blockIdx.x, lo, hi);
@@ -425,7 +444,10 @@ __global__ void __launch_bounds__(256) topk_a_k(const float* __restrict__ x, int
         rank += (w > v) || (w == v && j < (int) threadIdx.x);
     }
     if (rank == min(K, min(TK_CH, n)) - 1) tau[blockIdx.y] = v;
-    if (threadIdx.x == 0) done[blockIdx.y] = 0;   // ready for the next call
+    if (threadIdx.x == 0) {
+        done[blockIdx.y] = 0;   // ready for the next call
+        if constexpr (ZERO) zero[blockIdx.y] = 0;
+    }
 }
 // B: grid (TK_CH, rows), 256 threads: each chunk appends its elements with key >= tau
 __global__ void __launch_bounds__(256) topk_b_k(const float* __restrict__ x, int n, const unsigned* __restrict__ tau, int* __restrict__ cnt,
@@ -521,9 +543,10 @@ __device__ void tk_radix_row(const float* row, int n, int kk, unsigned* sk, int*
         if (base_gt >= (unsigned) n_gt && base_eq >= need_eq) break;   // uniform
     }
 }
-// C: grid rows, 1024 threads
+// C: grid rows, 1024 threads. SUM (T125, one row): out = argmax_shard_k's [max, index bits, isnan(x[0])] and top_prob_k<false>'s sum exp(x_i - max), same bits.
+template <bool SUM>
 __global__ void __launch_bounds__(1024) topk_c_k(const float* __restrict__ x, int n, int K, const int* __restrict__ cnt, const unsigned* __restrict__ ck,
-                                                 const int* __restrict__ ci, float* __restrict__ val, int* __restrict__ idx) {
+                                                 const int* __restrict__ ci, float* __restrict__ val, int* __restrict__ idx, float* __restrict__ out) {
     __shared__ unsigned sk[TK_CAP];
     __shared__ int si[TK_CAP];
     const float* row = x + (size_t) blockIdx.x * n;
@@ -545,6 +568,22 @@ __global__ void __launch_bounds__(1024) topk_c_k(const float* __restrict__ x, in
         val[(size_t) blockIdx.x * K + threadIdx.x] = row[si[threadIdx.x]];
         idx[(size_t) blockIdx.x * K + threadIdx.x] = si[threadIdx.x];
     }
+    if constexpr (SUM) {
+        __shared__ float sh[32];
+        const float mx = row[si[0]];
+        float s = 0.f;
+        for (int i = threadIdx.x; i < n; i += 1024) s += __expf(row[i] - mx);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = s;
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            s = sh[threadIdx.x];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            if (threadIdx.x == 0) out[0] = mx, out[1] = __int_as_float(si[0]), out[2] = isnan(row[0]) ? 1.f : 0.f, out[3] = s;
+        }
+    }
 }
 }  // namespace
 // scratch: ws >= rows * (TK_CH + 2 * TK_CAP + 3) ints; the `done` counters (zeroed here once per call) reset themselves
@@ -559,9 +598,22 @@ extern "C" int wm_topk_rows(const float* x, int n, int K, int rows, float* val, 
     int* ci = (int*) (ck + rows * TK_CAP);
     cudaMemsetAsync(flag, 0, rows * sizeof(int), st);
     cudaMemsetAsync(ws, 0, 2 * rows * sizeof(int), st);
-    topk_a_k<<<dim3(TK_CH, rows), 256, 0, st>>>(x, n, K, cmax, flag, done, tau);
+    topk_a_k<false><<<dim3(TK_CH, rows), 256, 0, st>>>(x, n, K, cmax, flag, done, tau, nullptr);
     topk_b_k<<<dim3(TK_CH, rows), 256, 0, st>>>(x, n, tau, cnt, ck, ci);
-    topk_c_k<<<rows, 1024, 0, st>>>(x, n, K, cnt, ck, ci, val, idx);
+    topk_c_k<false><<<rows, 1024, 0, st>>>(x, n, K, cnt, ck, ci, val, idx, nullptr);
+    return (int) cudaGetLastError();
+}
+// T125: one row's top K, its maximum and its sum in three launches (argmax_shard, top_sum, two memsets, the top-k's three and the copies before). val, idx and out may
+// be pinned host memory; ws as above, all 0 before the first call; flag: set once a NaN was seen, never cleared.
+extern "C" int wm_topk_sum(const float* x, int n, int K, float* val, int* idx, int* flag, int* ws, float* out, void* s) {
+    if (K < 1 || K > TK_MAX) return (int) cudaErrorInvalidValue;
+    cudaStream_t st = (cudaStream_t) s;
+    int *cnt = ws, *done = ws + 1;
+    unsigned *tau = (unsigned*) (ws + 2), *cmax = tau + 1, *ck = cmax + TK_CH;
+    int* ci = (int*) (ck + TK_CAP);
+    topk_a_k<true><<<dim3(TK_CH, 1), 256, 0, st>>>(x, n, K, cmax, flag, done, tau, cnt);
+    topk_b_k<<<dim3(TK_CH, 1), 256, 0, st>>>(x, n, tau, cnt, ck, ci);
+    topk_c_k<true><<<1, 1024, 0, st>>>(x, n, K, cnt, ck, ci, val, idx, out);
     return (int) cudaGetLastError();
 }
 extern "C" int wm_topk_ws_ints(int rows) { return rows * (TK_CH + 2 * TK_CAP + 3); }

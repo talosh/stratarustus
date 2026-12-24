@@ -390,6 +390,8 @@ struct LayerState {
 struct Scratch {
     /// T009: fork / join events of the shared-expert branch (this card), created on first use
     fork: Option<[cu::Event; 2]>,
+    /// T124: counts the blocks of `moe_head_win` that have finished; 0 between launches
+    cnt: DeviceBuffer<i32>,
     h: DeviceBuffer<f32>,
     x: DeviceBuffer<f32>,
     o: DeviceBuffer<f32>,
@@ -460,6 +462,7 @@ impl Scratch {
         let sb = |n| DeviceBuffer::<u8>::new(n).map_err(e);
         Ok(Scratch {
             fork: None,
+            cnt: DeviceBuffer::from_slice(&[0i32]).map_err(e)?,
             h: nb(H)?,
             x: nb(D)?,
             o: nb(D)?,

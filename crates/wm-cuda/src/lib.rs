@@ -39,6 +39,8 @@ mod sys {
             n: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn wm_copy_f32(dst: *mut f32, src: *const f32, n: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_copy3(d0: *mut c_void, s0: *const c_void, n0: c_int, d1: *mut c_void, s1: *const c_void, n1: c_int, d2: *mut c_void, s2: *const c_void, n2: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_topk_sum(x: *const f32, n: c_int, k: c_int, val: *mut f32, idx: *mut i32, flag: *mut i32, ws: *mut i32, out: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_mtp_top_prob(x: *const f32, n: c_int, out: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_mtp_top_sum(x: *const f32, n: c_int, out: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_expand_streams(h: *mut f32, e: *const f32, rows: c_int, s: *mut c_void) -> c_int;
@@ -179,6 +181,13 @@ mod sys {
             down: *const c_void, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int,
             s: *mut c_void,
         ) -> c_int;
+        // T124
+        #[allow(clippy::too_many_arguments)]
+        pub fn wm_moe_head_win(wr: *const f32, wg: *const u8, wu: *const u8, x: *const f32, lg: *mut f32, sa: *mut f32, ids: *mut c_int, w: *mut f32, cnt: *mut c_int, dim: c_int, t: c_int, s: *mut c_void) -> c_int;
+        #[allow(clippy::too_many_arguments)]
+        pub fn wm_moe_gate_up_sh_q6k_pt(
+            gate: *const c_void, up: *const c_void, ids: *const c_int, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, t: c_int, sd: *const u8, sa: *const f32, o: *mut f32, s: *mut c_void,
+        ) -> c_int;
         pub fn wm_moe_down_add_q6k_pt(
             down: *const c_void, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int, o: *const f32,
             lg: *const f32, rr: c_int, ne: c_int, put: *mut f32, s: *mut c_void,
@@ -230,7 +239,7 @@ mod sys {
         pub fn wm_attn_decode_rows(
             qg: *const f32, k: *const f32, v: *const f32, q_norm: *const f32, k_norm: *const f32, q: *mut f32, kc: *mut f32, vc: *mut f32,
             o: *mut f32, pos: *const i32, rope_dims: c_int, base: f32, eps: f32, nh: c_int, nkv: c_int, t: c_int, in_stride: c_int,
-            o_stride: c_int, s: *mut c_void, pt: *const i32, hk: *const *mut c_void, hv: *const *mut c_void, ring: c_int,
+            o_stride: c_int, s: *mut c_void, pt: *const i32, hk: *const *mut c_void, hv: *const *mut c_void, ring: c_int, dense: c_int,
         ) -> c_int;
         pub fn wm_attn_decode(
             qg: *const f32,
@@ -918,7 +927,8 @@ static XSPIN_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// output projections also inject (T118).
 fn xspin() -> i32 {
     static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("WM_XSPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
+    // the route dump waits for one card in the middle of a window, before the kernels the other card waits for are launched
+    *V.get_or_init(|| if std::env::var_os("WM_ROUTE_DUMP").is_some() { 0 } else { std::env::var("WM_XSPIN").ok().and_then(|v| v.parse().ok()).unwrap_or(2) })
 }
 /// What a kernel needs for its part in such an exchange: where its partial goes, where the other card's arrives, and `late`.
 #[derive(Clone, Copy)]
@@ -1949,6 +1959,7 @@ pub fn attn_set_score8(on: bool) -> Result<()> {
 }
 /// E070: `attn_decode_at` for t window rows in one prep + one attention launch. Row j's q|gate at qkv + j * in_stride,
 /// its k at + k_off, v at + v_off (same stride), output at o + j * o_stride, position pos[j]. Per row bit-identical.
+/// `dense` false (T125): only the prep launch, for rows that all lie past `ATTN_MAX_CTX` (the dense kernels skip those).
 #[allow(clippy::too_many_arguments)]
 pub fn attn_decode_rows(
     qkv: &DeviceBuffer<f32>,
@@ -1965,6 +1976,7 @@ pub fn attn_decode_rows(
     rope_dims: usize,
     base: f32,
     eps: f32,
+    dense: bool,
 ) -> Result<()> {
     let (nh, nkv) = (st.nh, st.nkv);
     assert!((1..=8).contains(&t) && pos.len() >= t && st.q.len() >= t * nh * 256);
@@ -1996,6 +2008,7 @@ pub fn attn_decode_rows(
             pg.1,
             pg.2,
             st.ring as c_int,
+            dense as c_int,
         )
     })
 }
@@ -2956,6 +2969,42 @@ pub fn moe_down_add_q6k_pt(
         )
     })
 }
+/// T124: the first launch of a window's expert block without a graph branch: router logits [t][257] (`wr`: the merged f32 router), the shared expert's
+/// activations sa [t][256] and the routing (ids, w [t][8]); bit-identical to the separate launches. `cnt`: one i32, 0 between launches.
+/// Ok(false): not for this device or size (`WM_MOE_CHAIN=0` reverts); nothing was launched.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_head_win(
+    wr: &DeviceBuffer<f32>, gate: &Q8Planes, up: &Q8Planes, x: &DeviceBuffer<f32>, lg: &mut DeviceBuffer<f32>, sa: &mut DeviceBuffer<f32>, ids: &mut DeviceBuffer<i32>, w: &mut DeviceBuffer<f32>,
+    cnt: &mut DeviceBuffer<i32>, dim: usize, t: usize,
+) -> Result<bool> {
+    let planes = 256 * (dim / 32) * 34;
+    assert!(wr.len() >= 257 * dim && gate.0.len() == planes && up.0.len() == planes && x.len() >= t * dim && lg.len() >= t * 257 && sa.len() >= t * 256 && ids.len() >= t * 8 && w.len() >= t * 8 && cnt.len() == 1);
+    match unsafe {
+        sys::wm_moe_head_win(
+            wr.as_ptr(), gate.0.as_ptr(), up.0.as_ptr(), x.as_ptr(), lg.as_mut_ptr(), sa.as_mut_ptr(), ids.as_mut_ptr(), w.as_mut_ptr(), cnt.as_mut_ptr(), dim as c_int, t as c_int, cur_stream(),
+        )
+    } {
+        100 => Ok(false),
+        r => ck(r).map(|_| true),
+    }
+}
+/// T124: `moe_gate_up_q6k_pt` with the shared expert's down rows, o [t][dim] = sd . sa, on the SMs that whole rows leave free; bit-identical.
+/// Ok(false): no SMs to spare at this size; nothing was launched.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_sh_q6k_pt(
+    gate: &DeviceBuffer<u8>, up: &DeviceBuffer<u8>, ids: &DeviceBuffer<i32>, x: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, ff: usize, dim: usize, t: usize, sd: &Q8Planes, sa: &DeviceBuffer<f32>,
+    o: &mut DeviceBuffer<f32>,
+) -> Result<bool> {
+    assert!(ids.len() >= t * 8 && x.len() >= t * dim && a.len() >= t * 8 * ff && sd.0.len() == dim * 8 * 34 && sa.len() >= t * 256 && o.len() >= t * dim);
+    match unsafe {
+        sys::wm_moe_gate_up_sh_q6k_pt(
+            gate.ptr, up.ptr, ids.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, sd.0.as_ptr(), sa.as_ptr(), o.as_mut_ptr(), cur_stream(),
+        )
+    } {
+        100 => Ok(false),
+        r => ck(r).map(|_| true),
+    }
+}
 /// T046: counters of the fused window expert block on the current device (call outside graph capture).
 pub fn moe_fused_init() -> Result<()> {
     ck(unsafe { sys::wm_moe_fused_init() })
@@ -3082,6 +3131,30 @@ pub fn put<T: Copy>(dst: &mut DeviceBuffer<T>, src: &DeviceBuffer<T>, n: usize) 
     let b = n * std::mem::size_of::<T>();
     assert!(dst.len() >= n && src.len() >= n && b % 4 == 0);
     ck(unsafe { sys::wm_copy_f32(dst.as_mut_ptr().cast(), src.as_ptr().cast(), (b / 4) as c_int, cur_stream()) })
+}
+/// One range of `put3`: dst[..n] = src[..n], whole 32-bit words.
+pub struct Put(*mut c_void, *const c_void, usize);
+impl Put {
+    pub fn new<T: Copy>(dst: &mut DeviceBuffer<T>, src: &DeviceBuffer<T>, n: usize) -> Put {
+        let b = n * std::mem::size_of::<T>();
+        assert!(dst.len() >= n && src.len() >= n && b % 4 == 0);
+        Put(dst.as_mut_ptr().cast(), src.as_ptr().cast(), b / 4)
+    }
+    pub fn none() -> Put {
+        Put(std::ptr::null_mut(), std::ptr::null(), 0)
+    }
+}
+/// T125: up to three `put`s in one launch.
+pub fn put3(p: [Put; 3]) -> Result<()> {
+    let [a, b, c] = p;
+    ck(unsafe { sys::wm_copy3(a.0, a.1, a.2 as c_int, b.0, b.1, b.2 as c_int, c.0, c.1, c.2 as c_int, cur_stream()) })
+}
+/// T125: `argmax_shard` + `mtp_top_sum` (out [4]) and `topk_rows` for one row in three launches that write straight to pinned host memory, same bits.
+/// `ws` (`topk_ws_len(1)` ints) starts as zeros and belongs to this call alone; `flag[0]` is set once a NaN was seen.
+#[allow(clippy::too_many_arguments)]
+pub fn topk_sum(x: &DeviceBuffer<f32>, n: usize, k: usize, val: &PinnedHost<f32>, idx: &PinnedHost<i32>, flag: &mut DeviceBuffer<i32>, ws: &mut DeviceBuffer<i32>, out: &PinnedHost<f32>) -> Result<()> {
+    assert!((1..=128).contains(&k) && k <= n && x.len() >= n && val.len >= k && idx.len >= k && !flag.is_empty() && ws.len() >= topk_ws_len(1) && out.len >= 4);
+    ck(unsafe { sys::wm_topk_sum(x.as_ptr(), n as c_int, k as c_int, val.ptr.cast(), idx.ptr.cast(), flag.as_mut_ptr(), ws.as_mut_ptr(), out.ptr.cast(), cur_stream()) })
 }
 /// Per row of n values: y = x * rsqrt(mean(x^2) + eps) * w.
 pub fn mtp_rms_norm(x: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, n: usize, rows: usize, eps: f32) -> Result<()> {

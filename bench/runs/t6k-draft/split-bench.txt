@@ -1,0 +1,4 @@
+T 1: down 6.94, half 4.95, quarter 4.12 | up 7.33, half 4.89, quarter 3.96 | both 14.81, both halves 10.28 us
+T 2: down 7.34, half 5.26, quarter 4.31 | up 7.51, half 4.91, quarter 4.22 | both 15.47, both halves 11.05 us
+T 3: down 8.67, half 5.93, quarter 4.98 | up 9.43, half 6.49, quarter 5.36 | both 18.22, both halves 12.53 us
+T 4: down 10.11, half 6.61, quarter 5.59 | up 10.40, half 7.49, quarter 6.32 | both 20.64, both halves 14.25 us

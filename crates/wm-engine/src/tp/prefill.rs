@@ -1054,6 +1054,7 @@ impl<'a> TpEngine<'a> {
                         self.rope_dims,
                         self.rope_base,
                         EPS,
+                        true,
                     )
                     .map_err(e)?;
                     j0 += n;
