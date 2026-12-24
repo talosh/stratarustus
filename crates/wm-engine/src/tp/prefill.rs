@@ -254,6 +254,10 @@ impl<'a> TpEngine<'a> {
         if tokens.len() > st.cap.saturating_sub(st.pos) {
             return Err(format!("context limit {}", st.cap));
         }
+        if st.gdn_open.is_some() {
+            self.gdn_settle(st)?;
+            self.sync()?; // the chunks run on streams of their own
+        }
         // C10: resident KV promoted at a smaller occupancy grows before this prompt writes past it (+1: the last token)
         if !Self::kv_paged(st) {
             self.kv_grow(st, (st.pos + tokens.len() + 1).min(st.cap))?;
@@ -537,6 +541,7 @@ impl<'a> TpEngine<'a> {
         let ne = self.reference.n_expert();
         let phase = cu::PrefillPhase::enter(pos0 + t <= st.pf.as_ref().unwrap().tail_from);
         let nl = self.layers.len();
+        let tap_end = st.pf.as_ref().map_or(0, |p| if p.mtp_from > 0 { p.mtp_from + mtp::MTP_WIN } else { 0 });
         for li in 0..=nl {
             let p = st.pf.as_mut().unwrap();
             let PfState { sc, half, offs, perm, inj, gr, qsa, dense, .. } = p;
@@ -587,6 +592,9 @@ impl<'a> TpEngine<'a> {
                         gr_chunk_inj(&l.attn_hc, s, g, ij, n, true)?;
                     } else {
                         gr_chunk(&l.attn_hc, s, g, ij, n)?;
+                    }
+                    if c == 0 {
+                        tap_dump(li, pos0 + rows[h].0, n, &s.x, tap_end)?;
                     }
                     self.mixer_chunk(l, ls, s, qsa[c].as_mut(), dense[c].as_mut(), n, st.kv_stage.get_mut(c), li, pos0 + rows[h].0, (pos0, pos0 + t))?;
                 }
@@ -922,6 +930,7 @@ impl<'a> TpEngine<'a> {
                 st.layers
                     .iter()
                     .map(|p| match &p[c].mix {
+                        MixState::Gdn(g) if self.gdn_lazy() => if g.lazy.is_some() { 0 } else { 4 * cu::gdn_lazy_values(g.nk, g.nv) },
                         MixState::Gdn(g) if cu::gdn_win() => if g.log.is_some() { 0 } else { 4 * cu::GdnLog::values(g.nk, g.nv) },
                         MixState::Gdn(g) => (if cu::gdn_live_last() { 3usize } else { 4 }).saturating_sub(g.bank.len()) * 4 * (g.conv.len() + g.s.len()),
                         _ => 0,
@@ -1099,6 +1108,22 @@ fn gemm_any(m: &DevMat, x: &DeviceBuffer<f32>, qx: &mut Qx, y: &mut DeviceBuffer
         DevMat::Bf16(w, ..) => cu::sgemm_bf16(w, x, y, r, k, t).map_err(e),
         _ => Err("chunked prefill: unsupported matrix type (needs Q8 planes or f32)".into()),
     }
+}
+
+/// T109, evaluation only: `WM_TAP_DUMP=<file>` appends the mixer inputs a DFlash2 drafter reads (layers 20, 24, 28, 32, 36) of every prompt row:
+/// i32 layer, first position, rows, then rows x 2048 f32. `WM_TAP_LAST=<n>`: only halves that reach into the last n rows of the prompt.
+fn tap_dump(li: usize, p0: usize, n: usize, x: &DeviceBuffer<f32>, end: usize) -> R<()> {
+    static F: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let Some(f) = F.get_or_init(|| std::env::var("WM_TAP_DUMP").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(std::sync::Mutex::new)) else { return Ok(()) };
+    let last = std::env::var("WM_TAP_LAST").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
+    if !matches!(li, 20 | 24 | 28 | 32 | 36) || (p0 + n).saturating_add(last) <= end {
+        return Ok(());
+    }
+    use std::io::Write;
+    let v = x.slice(0, n * D).to_vec().map_err(e)?;
+    let mut b: Vec<u8> = [li as i32, p0 as i32, n as i32].iter().flat_map(|i| i.to_le_bytes()).collect();
+    b.extend(v.iter().flat_map(|f| f.to_le_bytes()));
+    f.lock().unwrap().write_all(&b).map_err(|x| x.to_string())
 }
 
 /// GatedResidual over the chunk: GEMM form (planes weights; `WM_PREFILL_GR=rows` reverts to sub-batches of 8).

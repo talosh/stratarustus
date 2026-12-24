@@ -1,0 +1,9 @@
+1704 windows from 18 replies; MTP pass 0.45 ms, window {0: 6.4, 1: 7.4, 2: 8.4, 3: 9.4, 4: 10.6, 5: 11.5, 6: 12.7, 7: 13.6} for DFlash2 {0: 6.4, 1: 7.5, 2: 8.6, 3: 9.6, 4: 10.8, 5: 11.8, 6: 12.9, 7: 13.9}
+MTP today                 256.1 t/s ( +0.0%)  2.50 tokens and 2.22 drafts per window
+MTP calibrated            260.4 t/s ( +1.7%)  2.63 tokens and 2.36 drafts per window
+DFlash2, pass 0.4 ms      267.1 t/s ( +4.3%)  2.47 tokens and 2.14 drafts per window
+DFlash2, pass 0.5 ms      263.5 t/s ( +2.9%)  2.49 tokens and 2.23 drafts per window
+DFlash2, pass 0.6 ms      260.7 t/s ( +1.8%)  2.49 tokens and 2.23 drafts per window
+DFlash2, pass 0.7 ms      258.0 t/s ( +0.8%)  2.49 tokens and 2.23 drafts per window
+DFlash2, pass 0.8 ms      255.3 t/s ( -0.3%)  2.49 tokens and 2.23 drafts per window
+all 7 verified: MTP 3.11, DFlash2 2.81 tokens per window; first draft kept 0.73, 0.67
