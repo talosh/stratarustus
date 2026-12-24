@@ -10,6 +10,7 @@ mod runconfig;
 mod mini_re;
 mod normalize;
 mod markup;
+mod memory;
 mod models;
 mod jobs;
 mod jsonsplit;
@@ -932,6 +933,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut input = String::new();
         io::Read::read_to_string(&mut io::stdin(), &mut input)?;
         print!("{}", chat::parse_lines(&input));
+        return Ok(());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--memory-step")) {
+        for line in io::stdin().lines() {
+            println!("{}", memory::step(&line?).unwrap_or_else(|e| serde_json::json!({ "error": e })));
+        }
         return Ok(());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--prepare")) {

@@ -317,7 +317,6 @@ class Job:
         self.now = n_view                                      # prompt tokens of its newest request
         self.shadow_n, self.catchups, self.repl = 0, 0, None
         self.fed, self.total, self.bg_s = 0, 0, 0.0             # prompt progress (JP), background engine-seconds
-        self.read, self.made = 0, 0                              # tokens read and written so far, over all the job's parts
         # the memory is written in as many passes as it takes for each prompt to fit the context
         self.recs, self.pos, self.upto, self.prev, self.passes = [], 0, 0, "", 0
         self.t_pass = self.t0
@@ -331,9 +330,6 @@ class Seamless:
         self.svc = svc
         self.mode = os.environ.get("STRATA_SEAMLESS", "opt-in").strip().lower()   # off | opt-in | all
         self.start = _env_int("STRATA_SEAMLESS_START", 40960)       # view tokens that start a compaction
-        # UR5K-7: a conversation that was compacted starts the next one `grow` tokens after that (0: at `start`), at `start_max` at the latest
-        self.grow = _env_int("STRATA_SEAMLESS_GROW", 0)
-        self.start_max = _env_int("STRATA_SEAMLESS_START_MAX", self.start + 16384)
         self.retain = _env_int("STRATA_SEAMLESS_RETAIN", 16384)     # recent tokens kept verbatim
         self.mem_tokens = _env_int("STRATA_SEAMLESS_MEMORY", 4096)  # the memory's length at most
         self.min_gap = _env_int("STRATA_SEAMLESS_MIN_GAP_S", 90)
@@ -546,21 +542,11 @@ class Seamless:
             kept = strip_thoughts(messages, best["k"], best.get("strip_to", 0))[best["k"]:]
             return [dict(m) for m in best["replacement"]] + kept
 
-    def _start_at(self, messages: list) -> int:
-        """UR5K-7: the prompt length that starts a compaction of this history. The caller holds the lock."""
-        if not self.grow:
-            return self.start
-        hs = prefix_hashes(messages)
-        newest = max((r for r in self.records if r["k"] <= len(hs) and hs[r["k"] - 1] == r["key"]), key=lambda r: r["k"], default={})
-        after = newest.get("shadow_tokens") or 0
-        return max(self.start, min(after + self.grow, self.start_max)) if after else self.start
-
     def observe(self, orig: list, view: list, tools, kw, n_tokens: int):
         """After a request was prepared: plan a compaction when the view is long enough."""
         if self.prewarm:
             self.local.ctx = {"orig": list(orig), "tools": tools, "kw": dict(kw or {}), "keep": self._keep(), "seq": self.seq}
         with self.lock:
-            start = self._start_at(orig) if n_tokens >= self.start else self.start
             j = self.job
             if j is not None:
                 hs = prefix_hashes(orig[:j.b_orig])
@@ -575,11 +561,11 @@ class Seamless:
                     return
                 if _marks(orig) & _marks(j.latest[j.b_orig:]):
                     self._cancel(j, "the client rewrote the messages it was summarising")
-                elif n_tokens >= start and silent > self.orphan_s:
+                elif n_tokens >= self.start and silent > self.orphan_s:
                     self._cancel(j, f"nothing from its conversation for {silent:.0f} s and another one needs the slot")
                 else:
                     return                                # another conversation: this one's job goes on
-            if n_tokens < start or (time.monotonic() - self.last_end < self.min_gap and n_tokens < min(self.urgent, self.start + self.retain)):
+            if n_tokens < self.start or (time.monotonic() - self.last_end < self.min_gap and n_tokens < min(self.urgent, self.start + self.retain)):
                 return
             # UP5K-4: a compaction landed while this request was being prepared: its view, and its length, are the old ones. A
             # job planned from it would push the prepared session out of the engine just before the next request adopts it.
@@ -763,7 +749,6 @@ class Seamless:
         ids = self._summary_ids(j)
         j.jid = f"sc{self.n}s" + (str(j.passes) if j.passes else "") + "r" * j.retries
         j.done, j.tokens, j.t_pass, j.extends, j.asked = None, [], time.monotonic(), 0, ids
-        j.fed, j.total = 0, len(ids)                   # the engine's JACK corrects it
         self._send(f"JOB {j.jid} gen {int(self.mem_tokens * 1.5)} temperature=0.6 top_p=0.95 top_k=20 seed={self.n + 1000 * j.retries} "
                    + ",".join(map(str, ids)))
         part = "" if j.passes == 0 and j.upto == len(j.recs) else f" (part {j.passes + 1}: messages {j.pos + 1}-{j.upto} of {len(j.recs)})"
@@ -778,7 +763,6 @@ class Seamless:
             return False
         j.extends += 1
         j.jid = f"sc{self.n}s" + (str(j.passes) if j.passes else "") + "r" * j.retries + f"c{j.extends}"
-        j.fed = j.total = len(j.asked) + len(j.tokens)
         j.done, j.t_pass = None, time.monotonic()
         self._send(f"JOB {j.jid} gen {more} temperature=0.6 top_p=0.95 top_k=20 seed={self.n + 1000 * j.retries} "
                    + ",".join(map(str, j.asked + j.tokens)))
@@ -864,12 +848,8 @@ class Seamless:
             k = l.split()
             if k[0] == "JT" and len(k) > 2:
                 j.tokens.append(int(k[2]))
-                j.made += 1
             elif k[0] == "JP" and len(k) > 3:
-                j.read += max(0, int(k[2]) - j.fed)
                 j.fed, j.total = int(k[2]), int(k[3])
-            elif k[0] == "JACK" and len(k) > 4:               # a new part: what its session holds already is not read again
-                j.fed, j.total = int(k[3]), int(k[4])
             elif k[0] in ("JDONE", "JERR"):
                 j.done = l
 
@@ -922,7 +902,6 @@ class Seamless:
             ids = self._stable_ids(j, self._stable_view(j, latest))
             j.shadow_n, j.done, j.tokens = len(ids), None, []
             j.jid = f"sc{self.n}p0"
-            j.fed, j.total = 0, j.shadow_n
             j.state, j.t_state = "REBUILDING", time.monotonic()
             self._send(f"JOB {j.jid} prefill " + ",".join(map(str, ids)))
             log(f"#{self.n} REBUILDING: memory {len(self.svc.tok.encode(mem))} tokens in {t_mem:.1f} s; reading the "
@@ -936,7 +915,6 @@ class Seamless:
                 if len(ids) - j.shadow_n > 1024:            # CATCHING_UP: messages arrived meanwhile; extend the session
                     j.catchups += 1
                     j.src = latest
-                    j.fed, j.total = j.shadow_n, len(ids)             # the session holds the rest
                     j.shadow_n, j.done = len(ids), None
                     j.jid = f"sc{self.n}p{j.catchups}"
                     self._send(f"JOB {j.jid} prefill " + ",".join(map(str, ids)))
@@ -984,13 +962,6 @@ class Seamless:
             log(f"background share {self.share:g} -> {want:g}" + (f" (prompt {j.now} of {self.ctx} tokens)" if j is not None else ""))
             self.share = want
 
-    def _pace_need(self, done, left, bg_s: float) -> float:
-        """UR5K-6: background engine-seconds a job still needs. `done` and `left` are (tokens read, tokens written); `bg_s` is
-        what the job had of the engine so far, which gives its real rate against the nominal speeds."""
-        did = done[0] / self.pf_tps + done[1] / self.gen_tps
-        rate = did / bg_s if bg_s > 10 and did > 0 else 1.0
-        return (left[0] / self.pf_tps + left[1] / self.gen_tps) / max(rate, 0.25)
-
     def _paced(self, j: Job, t: float) -> float:
         """SC144-2: the share that finishes `j` when the conversation is `pace_at` of the way to the urgent mark.
         Work is counted in engine-seconds (memory tokens at `gen_tps`, rebuilt tokens at `pf_tps`), and its rate is the
@@ -998,12 +969,12 @@ class Seamless:
         started (the previous job's until a minute has passed). Changed at most every 15 s, in steps of 0.05."""
         if t - self.pace_set < 15 and self.share != self.share_base:
             return self.share
-        if j.state == "COMPACTING":
-            prompt = j.total - min(j.fed, j.total) if j.total else len(j.asked)
-            left = prompt + (self.last_shadow or int(j.n_view * 0.8)), max(0, self.mem_tokens * 3 // 2 - len(j.tokens))
-        else:
-            left = (j.total - min(j.fed, j.total) if j.total else j.shadow_n), 0
-        need = self._pace_need((j.read, j.made), left, j.bg_s)
+        mem_est = max(self.mem_tokens, len(j.tokens))
+        shadow = j.total or self.last_shadow or int(j.n_view * 0.8)
+        c_mem, c_pf = mem_est / self.gen_tps, shadow / self.pf_tps
+        done = len(j.tokens) / self.gen_tps if j.state == "COMPACTING" else c_mem + j.fed / self.pf_tps
+        rate = done / j.bg_s if j.bg_s > 10 and done > 0 else 1.0
+        need = max(0.0, c_mem + c_pf - done) / max(rate, 0.05)          # background engine-seconds still needed
         age = t - j.t0
         growth = (j.now - j.n_view) / age if age > 60 and j.now > j.n_view else self.last_growth
         j.growth = max(growth, 1.0)

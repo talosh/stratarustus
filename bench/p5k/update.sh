@@ -5,8 +5,9 @@ set -euo pipefail
 R=$(cd "$(dirname "$0")/../.." && pwd); P=${STRATA_PROD:-/home/agent/stratarustus-q6-rc2}; T=${2:?a tag}; CFG=$P/serve/strata-rc2-144k.json
 E=$R/target/rtx/release/strata-wm; A=$R/crates/strata-api/target/release/strata-api; cd "$R"
 FILES="bin/strata-wm bin/strata-api VERSION terminal/serve/seamless.py terminal/serve/seamless_memory.md run-rc2.sh serve/strata-rc2-144k.json"
-# UR5K-7: compaction settings at 144k (the start mark of SC144-10 stays the earliest one)
-SET="STRATA_SEAMLESS_START=65536 STRATA_SEAMLESS_RETAIN=12288 STRATA_SEAMLESS_GROW=20480 STRATA_SEAMLESS_START_MAX=81920 STRATA_SEAMLESS_URGENT=117964 STRATA_SEAMLESS_PACE_AT=0.85 STRATA_SEAMLESS_GEN_TPS=160 STRATA_SEAMLESS_PF_TPS=1900"
+V2=terminal/serve/seamless_memory_v2.md   # new here: nothing to keep a copy of
+# compaction settings at 144k: SC144-10's marks (UR5K-7's later start did not hold), UR5K-8's memories
+SET="STRATA_SEAMLESS_START=65536 STRATA_SEAMLESS_RETAIN=12288 STRATA_SEAMLESS_PROMPT_FILE=$P/$V2 STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=5"
 pgrep -f "^$P/bin/strata-(wm|api)" > /dev/null && { echo "production is running: llama-ctl use off first"; exit 1; }
 case "$1" in
 install)
@@ -26,6 +27,7 @@ import json, os, sys
 p = sys.argv[1]; c = json.load(open(p)); c["env"]["WM_MTP_RULE"] = "0"
 json.dump(c, open(p + ".new", "w"), indent=1, ensure_ascii=False); os.chmod(p + ".new", os.stat(p).st_mode & 0o777); os.replace(p + ".new", p)
 PY
+    put 644 tools/seamless/server/seamless_memory_v2.md "$P/$V2"
     put 644 tools/seamless/server/seamless.py "$P/terminal/serve/seamless.py"; put 644 tools/seamless/server/seamless_memory.md "$P/terminal/serve/seamless_memory.md"
     echo "q6-rc2 + seamless-144k for two RTX 5000: $(git rev-parse --short HEAD); engine sha256 $(sha256sum "$E" | cut -c1-64), server $(sha256sum "$A" | cut -c1-64). Before: *.bak-before-$T; the P5000 version: *.p5000." > "$P/VERSION"
     echo "installed $(git rev-parse --short HEAD): engine $(sha256sum "$P/bin/strata-wm" | cut -c1-16) server $(sha256sum "$P/bin/strata-api" | cut -c1-16)" ;;
