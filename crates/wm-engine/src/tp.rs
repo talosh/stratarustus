@@ -79,6 +79,11 @@ pub(crate) fn kv_rows_min(upto: usize, cap: usize) -> usize {
     kv_rows_h(upto, cap, 1024)
 }
 
+/// R5K-3: the message of a failed device allocation (`CudaError` 2).
+pub fn is_oom(m: &str) -> bool {
+    m.contains("cuda error 2:")
+}
+
 /// Q6F-Q2: `upto` + `h` positions in 1024-position steps (`h` = 0: `kv_rows_for`).
 pub(crate) fn kv_rows_h(upto: usize, cap: usize, h: usize) -> usize {
     if h == 0 {

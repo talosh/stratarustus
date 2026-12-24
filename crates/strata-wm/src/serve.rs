@@ -869,6 +869,17 @@ impl Out {
     }
 }
 
+/// `WM_FG_FAULT=oom:N` (tests): the next N request attempts end as a failed device allocation.
+fn fg_fault() -> Option<String> {
+    static LEFT: std::sync::OnceLock<std::sync::atomic::AtomicUsize> = std::sync::OnceLock::new();
+    let left = LEFT.get_or_init(|| {
+        std::env::var("WM_FG_FAULT").ok().and_then(|v| v.strip_prefix("oom:").and_then(|n| n.parse().ok())).unwrap_or(0).into()
+    });
+    let o = std::sync::atomic::Ordering::Relaxed;
+    #[allow(deprecated)] // `try_update` on newer toolchains
+    left.fetch_update(o, o, |n| n.checked_sub(1)).ok().map(|_| "cuda error 2: out of memory (WM_FG_FAULT)".into())
+}
+
 struct Server<'a> {
     en: AnyEngine<'a>,
     st: Option<AnyState>,
@@ -887,6 +898,8 @@ struct Server<'a> {
     rx: mpsc::Receiver<Ctl>,
     pending: VecDeque<String>,
     quit: bool,
+    /// R5K-3: the request being answered has given a token out
+    started: bool,
     out: Out,
     /// SC-2: background sessions and jobs
     bg: bg::Bg,
@@ -913,7 +926,33 @@ impl Server<'_> {
         Ok(())
     }
 
+    /// R5K-3: a request that runs out of device memory does not end the engine. The conversation in the context is dropped (its state
+    /// stopped in the middle of a step) with the parked ones, and the prompt is read again; a second time every idle session and
+    /// the background jobs go too. After the third, or when part of the answer is out, the request alone fails.
+    fn run_or_make_room(&mut self, q: Req) -> Result<(), String> {
+        for round in 0.. {
+            self.started = false;
+            let m = match self.run(q.clone()) {
+                Err(m) if wm_engine::is_oom(&m) => m,
+                r => return r,
+            };
+            (self.st, self.resident, self.spans, self.ckpts) = (None, vec![], vec![], vec![]);
+            let _ = self.en.sync();
+            let gone = self.bg_drop_idle(round > 0);
+            let again = !self.started && round < 2;
+            eprintln!("[serve] {m}: the conversation in the context and {gone} idle ones are dropped; {}", if again { "reading the prompt again" } else { "the request fails" });
+            if !again {
+                self.out.line("ERR out of memory: the graphics cards had no room for this request; it can be sent again");
+                return Ok(());
+            }
+        }
+        unreachable!()
+    }
+
     fn run(&mut self, q: Req) -> Result<(), String> {
+        if let Some(m) = fg_fault() {
+            return Err(m);
+        }
         let t_req = Instant::now();
         let n = q.ids.len();
         if n + 1 > self.max_ctx {
@@ -1179,6 +1218,7 @@ impl Server<'_> {
                     break;
                 }
             }
+            s.started = true;
             s.out.lines(&lines);
             rows.clear();
             eos
@@ -1533,7 +1573,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         chain_min: envf("WM_MTP_MIN", 0.8), // Q6F-D2 (main.rs)
         rx,
         pending: VecDeque::new(),
-        quit: false,
+        quit: false, started: false,
         out: Out(std::io::stdout()),
         bg: bg::Bg::new(),
     };
@@ -1566,7 +1606,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
             _ if bg::is_job_line(l) => s.bg_line(l),
             _ if l.starts_with("GEN ") || l.starts_with("GENI ") => match parse_gen(l) {
                 Ok(q) => {
-                    if let Err(e) = s.run(q) {
+                    if let Err(e) = s.run_or_make_room(q) {
                         s.out.line(&format!("ERR forward: {e}"));
                         return Err(e);
                     }

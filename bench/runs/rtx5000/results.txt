@@ -33,3 +33,10 @@ a memory written beside 84K tokens: foreground ids equal in every run: True | PA
 a memory continued at its limit: PASS
 {"reply_tokens": 300, "job": "JDONE d1 0 3999 4173 length", "job_ran": true, "adopt_resume": 3999, "expect_resume": 3999, "first_diff_vs_resident_ref": null, "ref_tps": 175.4084600559661} demoted: 1 oom: False
 peak: card 0 15690 MiB  card 1 15696 MiB  
+== install 2026-12-23T15:03:20Z
+installed: engine 99f83a98492d6d3e for sm_61 sm_75 , WM_SPEC_LENIENT=0 WM_MTP_DEPTH=3
+== full 2026-12-24T00:17:28Z
+a memory written beside 84K tokens: foreground ids equal in every run: True | PASS
+a memory continued at its limit: PASS
+{"reply_tokens": 300, "job": "JDONE d1 0 3999 3912 length", "job_ran": true, "adopt_resume": 3999, "expect_resume": 3999, "first_diff_vs_resident_ref": null, "ref_tps": 177.9799700078711} demoted: 1 oom: False
+peak: card 0 15674 MiB  card 1 15666 MiB  

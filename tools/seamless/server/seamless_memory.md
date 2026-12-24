@@ -18,13 +18,13 @@ belongs there. Do not invent anything. Keep tentative things tentative ("probabl
 
 ## Objectives
 ## Instructions and constraints (from the user)
+## Pending actions and open questions
+## Tool calls (what ran, outcome, anything unfinished)
 ## Preferences
 ## Facts and numbers (exact values, units)
 ## Identifiers (file paths, commands, names, ids: copied exactly)
 ## Decisions (with the reason)
 ## Hypotheses (active) and rejected ideas or failed experiments (with why)
-## Pending actions and open questions
-## Tool calls (what ran, outcome, anything unfinished)
 ## Uncertainty
 
 The history may stop in the middle of a task. Then "Pending actions" says what is being done right now and what the

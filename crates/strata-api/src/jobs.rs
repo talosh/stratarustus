@@ -27,6 +27,54 @@ const MAX_EXTENDS: u32 = 2;
 const HEADINGS: [&str; 5] = ["## Objectives", "## Facts", "## Identifiers", "## Decisions", "## Pending"];
 
 /// A memory job's id in the engine: the compaction, the pass of a long history, `r` when written again.
+/// The sections `trim_memory` takes entries from; the others (what the user asked, unfinished work, what ran, identifiers) stay whole.
+const TRIMMED: [&str; 5] = ["## Preferences", "## Facts", "## Decisions", "## Hypotheses", "## Uncertainty"];
+/// ... and the entries each of them keeps
+const TRIM_KEEP: usize = 5;
+
+/// R5K-4: a memory longer than `budget` words, without entries of its background sections: one at a time from the longest section, a third of the way
+/// down (the list starts with the most important ones, new ones are added towards its end). The model only ever adds entries: production's memories grew
+/// from 4,000 to the 10,240-token limit in a day and then lost their last sections; asked to shorten them, it dropped unfinished work too.
+/// Returns the memory and how many entries went.
+pub fn trim_memory(memory: &str, budget: usize) -> (String, usize) {
+    let words = |t: &str| t.split_whitespace().count();
+    let mut total = words(memory);
+    if total <= budget {
+        return (memory.to_string(), 0);
+    }
+    // blocks in order: (section, is an entry, text); an entry is a line that starts with "-" and the lines under it
+    let mut blocks: Vec<(usize, bool, String)> = vec![];
+    let mut section = usize::MAX;
+    for line in memory.split('\n') {
+        if line.starts_with("## ") {
+            section = TRIMMED.iter().position(|t| line.starts_with(t)).unwrap_or(usize::MAX);
+            blocks.push((section, false, line.into()));
+        } else if line.starts_with('-') {
+            blocks.push((section, true, line.into()));
+        } else if let Some(last) = blocks.last_mut().filter(|b| b.1 && !line.trim().is_empty()) {
+            last.2.push('\n');
+            last.2.push_str(line);
+        } else {
+            blocks.push((section, false, line.into()));
+        }
+    }
+    let mut gone = 0;
+    while total > budget {
+        let mut best: Option<(usize, Vec<usize>)> = None;
+        for t in 0..TRIMMED.len() {
+            let at: Vec<usize> = (0..blocks.len()).filter(|&i| blocks[i].1 && blocks[i].0 == t).collect();
+            let size: usize = at.iter().map(|&i| words(&blocks[i].2)).sum();
+            if at.len() > TRIM_KEEP && best.as_ref().is_none_or(|b| size > b.0) {
+                best = Some((size, at));
+            }
+        }
+        let Some((_, at)) = best else { break };
+        total -= words(&blocks.remove(at[at.len() / 3]).2);
+        gone += 1;
+    }
+    (blocks.into_iter().map(|b| b.2).collect::<Vec<_>>().join("\n"), gone)
+}
+
 fn memory_jid(n: u64, j: &Job) -> String {
     format!("sc{n}s{}{}", if j.passes > 0 { j.passes.to_string() } else { String::new() }, "r".repeat(j.retries as usize))
 }
@@ -816,16 +864,17 @@ impl Seamless {
     }
 
     fn summary_prompt(&self, j: &Job, recs: &[String]) -> Result<Vec<u32>, String> {
+        let cfg = &self.machine.cfg;
+        let budget = (cfg.mem_tokens as f64 * 0.6) as usize;
         let prev = if j.prev.is_empty() {
             String::new()
         } else {
-            format!("\nThe previous working memory (update it; keep what still holds):\n<previous>\n{}\n</previous>\n", j.prev)
+            format!("\nThe previous working memory (update it; keep what still holds):\n<previous>\n{}\n</previous>\n", trim_memory(&j.prev, budget).0)
         };
-        let cfg = &self.machine.cfg;
         let body = cfg
             .prompt
             .replace("{previous}", &prev)
-            .replace("{budget}", &((cfg.mem_tokens as f64 * 0.6) as usize).to_string())
+            .replace("{budget}", &budget.to_string())
             .replace("{history}", &recs.join("\n\n"));
         self.encode_prompt(&[json!({"role": "user", "content": body})], &[], "off")
     }
@@ -894,6 +943,10 @@ impl Seamless {
             format!(" (part {}: messages {}-{} of {})", j.passes + 1, j.pos + 1, j.upto, j.recs.len())
         };
         log(&format!("#{} COMPACTING: memory from {} prompt tokens{part}", g.n, ids.len()));
+        let gone = trim_memory(&j.prev, (cfg.mem_tokens as f64 * 0.6) as usize).1;
+        if gone > 0 {
+            log(&format!("#{} the previous memory is over its budget: {gone} older background entries left out", g.n));
+        }
         j.asked = ids;
         Ok(())
     }
@@ -1327,6 +1380,19 @@ mod tests {
         assert!(t[1].get("reasoning_content").is_none() && t[3].get("reasoning_content").is_some());
         assert_eq!(stable_part(m.clone(), 2).len(), 1);
         assert_eq!(stable_part(m.clone(), 0).len(), 5);
+    }
+
+    #[test]
+    fn trim_memory_takes_background_entries_only() {
+        let list = |n: usize, w: &str| (0..n).map(|i| format!("- {w} {i} one two three\n")).collect::<String>();
+        let m = format!("## Objectives\n{}## Pending actions\n{}## Preferences\n- none\n## Decisions (why)\n{}## Facts\n{}", list(8, "o"), list(9, "p"), list(30, "d"), list(6, "f"));
+        assert_eq!(trim_memory(&m, 10_000), (m.clone(), 0));
+        let (t, gone) = trim_memory(&m, 200);
+        assert!(gone > 0 && t.split_whitespace().count() <= 200 && t.split_whitespace().count() > 190);
+        assert!(t.contains(&list(8, "o")) && t.contains(&list(9, "p")) && t.contains(&list(6, "f")) && t.contains("- none"));
+        assert!(t.contains("- d 0 ") && t.contains("- d 29 ") && !t.contains("- d 10 "));
+        // nothing left to take: five entries a section stay
+        assert_eq!(trim_memory(&m, 1).0.matches("- d ").count(), 5);
     }
 
     #[test]

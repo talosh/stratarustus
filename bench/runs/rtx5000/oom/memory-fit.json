@@ -1,0 +1,260 @@
+[
+{
+"arm": "A",
+"memory": 0,
+"seed": 1,
+"prev_words": 3832,
+"tokens": 3748,
+"end": "stop",
+"sections": 10,
+"instructions": [
+7,
+7
+],
+"pending": [
+13,
+13
+],
+"paths": [
+9,
+18
+],
+"s": 33,
+"run": "memory-fit-ab"
+},
+{
+"arm": "B",
+"memory": 0,
+"seed": 1,
+"prev_words": 3832,
+"tokens": 8945,
+"end": "stop",
+"sections": 10,
+"instructions": [
+7,
+7
+],
+"pending": [
+13,
+13
+],
+"paths": [
+18,
+18
+],
+"s": 61,
+"run": "memory-fit-ab"
+},
+{
+"arm": "A",
+"memory": 1,
+"seed": 1,
+"prev_words": 2905,
+"tokens": 2796,
+"end": "stop",
+"sections": 10,
+"instructions": [
+6,
+7
+],
+"pending": [
+7,
+13
+],
+"paths": [
+6,
+10
+],
+"s": 26,
+"run": "memory-fit-ab"
+},
+{
+"arm": "B",
+"memory": 1,
+"seed": 1,
+"prev_words": 2905,
+"tokens": 2859,
+"end": "stop",
+"sections": 10,
+"instructions": [
+4,
+7
+],
+"pending": [
+11,
+13
+],
+"paths": [
+9,
+10
+],
+"s": 27,
+"run": "memory-fit-ab"
+},
+{
+"arm": "A",
+"memory": 2,
+"seed": 1,
+"prev_words": 2812,
+"tokens": 3196,
+"end": "stop",
+"sections": 10,
+"instructions": [
+7,
+7
+],
+"pending": [
+12,
+12
+],
+"paths": [
+4,
+7
+],
+"s": 28,
+"run": "memory-fit-ab"
+},
+{
+"arm": "B",
+"memory": 2,
+"seed": 1,
+"prev_words": 2812,
+"tokens": 3720,
+"end": "stop",
+"sections": 10,
+"instructions": [
+7,
+7
+],
+"pending": [
+10,
+12
+],
+"paths": [
+5,
+7
+],
+"s": 31,
+"run": "memory-fit-ab"
+},
+{
+"arm": "new",
+"memory": 0,
+"seed": 1,
+"prev_words": 3832,
+"trimmed": 68,
+"tokens": 4636,
+"end": "stop",
+"sections": 10,
+"instructions": [
+7,
+7
+],
+"pending": [
+13,
+13
+],
+"paths": [
+6,
+18
+],
+"s": 36,
+"run": "memory-fit-trim"
+},
+{
+"arm": "new",
+"memory": 1,
+"seed": 1,
+"prev_words": 2905,
+"trimmed": 25,
+"tokens": 6672,
+"end": "stop",
+"sections": 10,
+"instructions": [
+7,
+7
+],
+"pending": [
+13,
+13
+],
+"paths": [
+10,
+10
+],
+"s": 47,
+"run": "memory-fit-trim"
+},
+{
+"arm": "new",
+"memory": 2,
+"seed": 1,
+"prev_words": 2812,
+"trimmed": 23,
+"tokens": 6180,
+"end": "stop",
+"sections": 10,
+"instructions": [
+7,
+7
+],
+"pending": [
+12,
+12
+],
+"paths": [
+6,
+7
+],
+"s": 44,
+"run": "memory-fit-trim"
+},
+{
+"arm": "new",
+"memory": 0,
+"seed": 2,
+"prev_words": 3832,
+"trimmed": 68,
+"tokens": 7171,
+"end": "stop",
+"sections": 9,
+"instructions": [
+7,
+7
+],
+"pending": [
+13,
+13
+],
+"paths": [
+14,
+18
+],
+"s": 50,
+"run": "memory-fit-seeds"
+},
+{
+"arm": "new",
+"memory": 0,
+"seed": 3,
+"prev_words": 3832,
+"trimmed": 68,
+"tokens": 4039,
+"end": "stop",
+"sections": 10,
+"instructions": [
+7,
+7
+],
+"pending": [
+13,
+13
+],
+"paths": [
+12,
+18
+],
+"s": 23,
+"run": "memory-fit-seeds"
+}
+]
