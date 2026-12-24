@@ -608,7 +608,7 @@ impl<'a> TpEngine<'a> {
         let sh_rows = rowk() && grouped && matches!((&l.sh_gate, &l.sh_up), (DevMat::Q8Planes(..), DevMat::Q8Planes(..)));
         // T009: with one launch for the shared expert's rows, it runs as a parallel branch of the captured graph (it shares
         // only x and its quantised rows with the router and the routed experts; the f32 router reads x itself)
-        let branch = sh_rows && matches!(l.router, DevMat::F32(..));
+        let branch = sh_rows && matches!(l.router, DevMat::F32(..) | DevMat::Bf16(..));
         if !branch {
             sc.qx.set(&sc.x, t * D)?;
         }

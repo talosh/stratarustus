@@ -1643,6 +1643,31 @@ pub fn qsa_keys(w: &QsaWeights, c: &mut QsaCache, x: &DeviceBuffer<f32>, x_strid
         sys::wm_qsa_keys(w.k.as_ptr() as *const c_void, w.f32w as c_int, w.k_norm.as_ptr(), x.as_ptr(), x_stride as c_int, c.raw.as_mut_ptr(), c.comp.as_mut_ptr(), pos.as_ptr(), t as c_int, rope_dims as c_int, base, eps, cur_stream())
     })
 }
+mod sys_qw {
+    use std::os::raw::{c_int, c_void};
+    extern "C" {
+        pub fn wm_qsa_window(
+            wk: *const c_void, wq: *const c_void, wf32: c_int, kn: *const f32, qn: *const f32, x: *const f32, x_stride: c_int, raw: *mut f32, comp: *mut f32, qbuf: *mut f32, gs: *mut f32,
+            gs_stride: c_int, sel: *mut i32, pos: *const i32, t: c_int, rope_dims: c_int, base: f32, eps: f32, s: *mut c_void,
+        ) -> c_int;
+    }
+}
+/// T104 (`WM_QSA_V3=1`): `qsa_keys` and `qsa_select` of a decode window as one chain, the same results; false: not run (off, or not for these shapes).
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_window(w: &QsaWeights, c: &mut QsaCache, sc: &mut QsaScratch, x: &DeviceBuffer<f32>, x_stride: usize, pos: &DeviceBuffer<i32>, t: usize, rope_dims: usize, base: f32, eps: f32) -> Result<bool> {
+    assert!(t >= 1 && t <= sc.rows && t + QSA_GROUP - 1 <= QSA_RING && pos.len() >= t && x.len() >= (t - 1) * x_stride + 2048);
+    assert!(c.groups <= sc.gs_stride, "scratch smaller than the cache capacity");
+    let r = unsafe {
+        sys_qw::wm_qsa_window(
+            w.k.as_ptr() as *const c_void, w.q.as_ptr() as *const c_void, w.f32w as c_int, w.k_norm.as_ptr(), w.q_norm.as_ptr(), x.as_ptr(), x_stride as c_int, c.raw.as_mut_ptr(), c.comp.as_mut_ptr(),
+            sc.qbuf.as_mut_ptr(), sc.gs.as_mut_ptr(), sc.gs_stride as c_int, sc.sel.as_mut_ptr(), pos.as_ptr(), t as c_int, rope_dims as c_int, base, eps, cur_stream(),
+        )
+    };
+    if r == 100 {
+        return Ok(false);
+    }
+    ck(r).map(|_| true)
+}
 /// The selection of t rows into `sc.sel` (after `qsa_keys` of the same rows): see docs/mvp/CTX_STATUS.md.
 #[allow(clippy::too_many_arguments)]
 pub fn qsa_select(w: &QsaWeights, c: &QsaCache, sc: &mut QsaScratch, x: &DeviceBuffer<f32>, x_stride: usize, pos: &DeviceBuffer<i32>, t: usize, rope_dims: usize, base: f32, eps: f32) -> Result<()> {
@@ -2839,6 +2864,12 @@ pub fn gpu_tests_enabled() -> Option<i32> {
 pub fn copy_f32(dst: &mut DeviceBuffer<f32>, src: &DeviceBuffer<f32>, n: usize) -> Result<()> {
     assert!(dst.len() >= n && src.len() >= n);
     ck(unsafe { sys::wm_copy_f32(dst.as_mut_ptr(), src.as_ptr(), n as c_int, cur_stream()) })
+}
+/// T108: dst[..n] = src[..n] by a kernel of the current card, bits kept; `dst` may lie in the other card's memory once `peer_link` said yes.
+pub fn put<T: Copy>(dst: &mut DeviceBuffer<T>, src: &DeviceBuffer<T>, n: usize) -> Result<()> {
+    let b = n * std::mem::size_of::<T>();
+    assert!(dst.len() >= n && src.len() >= n && b % 4 == 0);
+    ck(unsafe { sys::wm_copy_f32(dst.as_mut_ptr().cast(), src.as_ptr().cast(), (b / 4) as c_int, cur_stream()) })
 }
 /// Per row of n values: y = x * rsqrt(mean(x^2) + eps) * w.
 pub fn mtp_rms_norm(x: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, n: usize, rows: usize, eps: f32) -> Result<()> {

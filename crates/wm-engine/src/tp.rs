@@ -477,7 +477,14 @@ impl<'a> TpEngine<'a> {
                         if merge_router && rty == dequant::F32 && sty == dequant::F32 && rk == sk && srows == 1 {
                             let mut v = rb.to_vec();
                             v.extend_from_slice(sb);
-                            DevMat::from_raw(&v, rty, rrows + 1, rk)?
+                            // T105 (`WM_ROUTER_BF16=1`, opt-in): the GGUF widened these from BF16; kept as BF16 when that loses nothing
+                            let exact = std::env::var("WM_ROUTER_BF16").as_deref() == Ok("1") && v.chunks_exact(4).all(|x| x[0] == 0 && x[1] == 0);
+                            if exact {
+                                let h: Vec<u16> = v.chunks_exact(4).map(|x| u16::from_le_bytes([x[2], x[3]])).collect();
+                                DevMat::Bf16(DeviceBuffer::from_slice(&h).map_err(e)?, rrows + 1, rk)
+                            } else {
+                                DevMat::from_raw(&v, rty, rrows + 1, rk)?
+                            }
                         } else {
                             DevMat::upload(files, &b("ffn_gate_inp.weight"))?
                         }
@@ -1039,6 +1046,9 @@ impl<'a> TpEngine<'a> {
         }
         sc.branch(true, |sc| {
             let qs = sc.qsa.as_mut().unwrap();
+            if cu::qsa_window(w, cache, qs, &sc.x, D, &sc.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)? {
+                return Ok(());
+            }
             cu::qsa_keys(w, cache, &sc.x, D, &sc.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)?;
             cu::qsa_select(w, cache, qs, &sc.x, D, &sc.pos, t, self.rope_dims, self.rope_base, EPS).map_err(e)
         })

@@ -195,7 +195,7 @@ impl<'a> TpEngine<'a> {
                     gemm(proj) && gemm(out),
                 _ => false,
             };
-            mixer && l.padded && l.router.rows() == 257 && gemm(&l.router)
+            mixer && l.padded && l.router.rows() == 257 && (gemm(&l.router) || matches!(l.router, DevMat::Bf16(..)))
                 && matches!((&l.sh_gate, &l.sh_up), (DevMat::Q8Planes(_, _, k), DevMat::Q8Planes(..)) if k % 64 == 0)
                 && gemm(&l.sh_down)
                 && l.ple.as_ref().is_none_or(|p| [&p.key, &p.value].iter().all(|m| matches!(m, DevMat::F32(..) | DevMat::Bf16(..))))

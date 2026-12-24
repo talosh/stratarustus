@@ -745,6 +745,18 @@ impl Spec<'_> {
             prof[0] += (th - tf).as_secs_f64() * 1e3;
             prof[3] += win.len() as f64;
             let mut s2 = seq.to_vec();
+            // T102: every row's distribution with the drafts' own (one JSON line per window), for offline policy studies
+            if let (Some(f), true) = (spec_dump(), !qd_all.is_empty()) {
+                let mut s3 = seq.to_vec();
+                let mut p = vec![];
+                for i in 0..win.len() {
+                    p.push(if self.dev_top { row_dist(en, st, q, &trows[i], true, i, &s3)? } else { dist(&rows[i], q, &s3) });
+                    s3.extend(drafts.get(i));
+                }
+                let js = |v: &[(u32, f64)]| v.iter().map(|x| format!("[{},{:.6}]", x.0, x.1)).collect::<Vec<_>>().join(",");
+                let all = |v: &[Vec<(u32, f64)>]| v.iter().map(|d| format!("[{}]", js(d))).collect::<Vec<_>>().join(",");
+                let _ = writeln!(f.lock().unwrap(), "{{\"x\":{drafts:?},\"c\":{:?},\"p\":[{}],\"q\":[{}]}}", CONF.lock().unwrap(), all(&p), all(&qd_all[..drafts.len()]));
+            }
             for i in 0..win.len() {
                 let d = if self.dev_top { row_dist(en, st, q, &trows[i], true, i, &s2)? } else { dist(&rows[i], q, &s2) };
                 if i < drafts.len() {
@@ -796,6 +808,12 @@ impl Spec<'_> {
         Ok((toks, rows_lp))
     }
 }
+/// T102: `WM_SPEC_DUMP=<file>`; CONF: the drafter's top probability behind each draft of the next window.
+static CONF: std::sync::Mutex<Vec<f32>> = std::sync::Mutex::new(vec![]);
+fn spec_dump() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static F: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    F.get_or_init(|| std::env::var("WM_SPEC_DUMP").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(std::sync::Mutex::new)).as_ref()
+}
 /// The next window's drafts; for a sampled request also the distribution each was drawn from.
 #[derive(Default)]
 struct Drafts {
@@ -820,6 +838,9 @@ impl Drafts {
                 en.mtp_drafts_by(st, win, keep, cur, depth, min_p, Some((q.top_k.clamp(1, 64), &mut f)))?
             }
         };
+        if spec_dump().is_some() {
+            *CONF.lock().unwrap() = self.toks.iter().map(|x| x.1).collect();
+        }
         Ok(())
     }
 }
