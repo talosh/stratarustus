@@ -239,7 +239,8 @@ module (`seamless.py`, copied to `terminal/serve/`), its memory prompt and the s
   drops from older replies) is sent as the record plus its own messages from k on. Exact, never by similarity; a
   client that changes old messages (its own compaction) simply misses the record and is served as sent.
 - **When**: after a request whose compacted prompt has `STRATA_SEAMLESS_START` tokens (40960), at most every
-  `..._MIN_GAP_S` (90 s). The job starts when the engine is idle (or after `..._IDLE_WAIT_S`, 20 s): replies are not
+  `..._MIN_GAP_S` (90 s). With `..._GROW` (0: off) a conversation that was compacted starts the next one that many tokens after
+  the last compaction's result, never before `..._START` and at `..._START_MAX` (`START` + 16384) at the latest (UR5K-7). The job starts when the engine is idle (or after `..._IDLE_WAIT_S`, 20 s): replies are not
   slowed by the memory job in normal use.
 - **Steps**: `JOB gen` (the memory, thinking off, at most 1.5 x `..._MEMORY` tokens; the five section headings are
   checked) -> `JOB prefill` of the stable prefix of the compacted view, rendered by the server's own `encode_prompt`
@@ -252,7 +253,9 @@ module (`seamless.py`, copied to `terminal/serve/`), its memory prompt and the s
   - a cut no longer needs a user message: without one in the recent part it falls before the assistant message
     whose tool calls it would split, and the user's last message stays verbatim after the memory;
   - a job whose conversation the client rewrote is cancelled (`JSTOP`); one silent for 300 s yields the slot;
-  - the background share follows the fill (`JSHARE` 0.5 from 60 % of the context, 0.75 from 75 %);
+  - the background share follows the fill (`JSHARE` 0.5 from 60 % of the context, 0.75 from 75 %); with `..._PACE=1` it is
+    instead the share that finishes the job at `..._PACE_AT` (0.7) of the way to the urgent mark, from the tokens still to read and write at
+    `..._PF_TPS` and `..._GEN_TPS` (1100 and 70: P5000s; RTX 5000s 1900 and 160) and the job's own rate so far;
   - from 85 % of the context, or when the prompt does not fit, the request waits for the memory (300 s at most,
     SSE comments meanwhile; `/health` says `"seamless_wait": true`, and chatus 0.5.61 then leaves compacting to the server).
   Tests without a GPU: `tools/seamless/server/test_jobs.py`; soak: `seamless_soak.py --task`.

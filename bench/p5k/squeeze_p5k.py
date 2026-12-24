@@ -15,6 +15,7 @@ big = toks("mix-32k.tokens") + toks("src/src-8k.tokens")
 IM, NL = 248045, 198
 LEVELS = [int(x) for x in os.environ.get("LEVELS", "0,400,250,150,80,30").split(",")]
 MAY_FAIL = int(os.environ.get("MAY_FAIL", "0"))
+TAKE = os.environ.get("TAKE") == "1"      # $LEVELS are MiB taken, not left: engines of different size in the same place
 
 cu = ctypes.CDLL("libcuda.so.1")
 def ck(r, what):
@@ -29,7 +30,7 @@ for d in (0, 1):
 held = [[], []]
 
 
-def squeeze(leave):                                                                     # leave MiB free per card (0: give everything back)
+def squeeze(level):                                                                     # leave MiB free per card (0: give everything back)
     free = []
     for d in (0, 1):
         ck(cu.cuCtxSetCurrent(ctx[d]), "current")
@@ -38,6 +39,7 @@ def squeeze(leave):                                                             
         held[d].clear()
         f, t = ctypes.c_size_t(), ctypes.c_size_t()
         ck(cu.cuMemGetInfo_v2(ctypes.byref(f), ctypes.byref(t)), "info")
+        leave = max(4, (f.value >> 20) - level) if TAKE and level else level            # TAKE: level MiB taken away instead
         while leave and f.value > (leave + 2) << 20:
             p = ctypes.c_ulonglong()
             if cu.cuMemAlloc_v2(ctypes.byref(p), ctypes.c_size_t(min(f.value - (leave << 20), 64 << 20) >> 21 << 21)):

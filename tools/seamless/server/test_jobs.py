@@ -105,6 +105,31 @@ class MidTask(Base):
         self.assertEqual(sum(1 for m in view if m == orig[1]), 1)
         self.assertEqual(sum(1 for m in view if str(m["content"]).startswith(sc.MEMORY_INTRO)), 1)
 
+    def test_a_compacted_conversation_starts_the_next_one_later(self):
+        s = self.s
+        orig = task(500)
+        self.request(orig)
+        self.finish()
+        after = s.records[-1]["shadow_tokens"]
+        self.assertEqual(s._start_at(orig), s.start)       # off: as before
+        s.grow, s.start_max = 20480, s.start + 16384
+        self.assertEqual(s._start_at(orig), max(s.start, min(after + 20480, s.start_max)))
+        self.assertEqual(s._start_at(task(3)), s.start)    # another conversation has no compaction yet
+        s.records[-1]["shadow_tokens"] = s.start
+        self.assertEqual(s._start_at(orig), s.start_max)
+        s.last_end = 0.0
+        self.assertIsNone(s.job)
+        view = self.request(orig)
+        self.assertLess(len(encode(view, None, {})), s.start_max)
+        self.assertIsNone(s.job)
+
+    def test_the_time_spent_reading_counts_as_work(self):
+        s = self.s
+        s.gen_tps, s.pf_tps = 160.0, 1900.0
+        self.assertAlmostEqual(s._pace_need((47500, 16), (55100, 6128), 25.1), 67.3, delta=0.5)
+        self.assertAlmostEqual(s._pace_need((0, 0), (1900, 160), 60.0), 2.0)
+        self.assertAlmostEqual(s._pace_need((19, 0), (1900, 160), 60.0), 8.0)
+
     def test_the_newest_thing_the_user_said_is_the_one_kept(self):
         later = {"role": "user", "content": "Actually, leave the lexer alone."}
         orig = task(20) + [later] + [m for n in range(100, 500) for m in step(n)]

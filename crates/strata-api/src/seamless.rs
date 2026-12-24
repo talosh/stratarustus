@@ -149,6 +149,14 @@ impl Seamless {
         records.iter().filter(|r| r.k >= 1 && r.k <= hs.len() && hs[r.k - 1].as_deref() == Some(r.key.as_str())).map(|r| r.k).max().unwrap_or(0)
     }
 
+    /// UR5K-7: the length this history had right after its newest compaction (0: none, or not known).
+    pub(crate) fn compacted_len(&self, h: &History) -> usize {
+        let hs = self.hashes(h);
+        let records = self.records.lock().unwrap();
+        let newest = records.iter().filter(|r| r.k >= 1 && r.k <= hs.len() && hs[r.k - 1].as_deref() == Some(r.key.as_str())).max_by_key(|r| r.k);
+        newest.and_then(|r| r.extra.get("shadow_tokens")).and_then(Value::as_u64).unwrap_or(0) as usize
+    }
+
     /// `Seamless.view` / `_compacted`: what the model is sent for the history (the newest record its original prefix starts with).
     pub fn view(&self, h: &History) -> Result<View, BaseLost> {
         let gone = || BaseLost("the compaction this request builds on is gone: send the whole history".into());

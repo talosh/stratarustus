@@ -333,6 +333,9 @@ fn orig_len(h: &History) -> usize {
 pub struct Config {
     pub mode: String,
     pub start: usize,
+    /// UR5K-7: a conversation that was compacted starts the next one `grow` tokens after that (0: at `start`), at `start_max` at the latest
+    pub grow: usize,
+    pub start_max: usize,
     pub retain: usize,
     pub mem_tokens: usize,
     pub min_gap: f64,
@@ -362,9 +365,12 @@ impl Config {
         let ctx = if ctx == 0 { 131072 } else { ctx };
         let tight = (env_f64("STRATA_SEAMLESS_TIGHT", 0.60), env_f64("STRATA_SEAMLESS_SHARE_TIGHT", 0.50));
         let full = (env_f64("STRATA_SEAMLESS_FULL", 0.75), env_f64("STRATA_SEAMLESS_SHARE_FULL", 0.75));
+        let start = env_usize("STRATA_SEAMLESS_START", 40960);
         Config {
             mode: std::env::var("STRATA_SEAMLESS").unwrap_or_else(|_| "opt-in".into()).trim().to_lowercase(),
-            start: env_usize("STRATA_SEAMLESS_START", 40960),
+            start,
+            grow: env_usize("STRATA_SEAMLESS_GROW", 0),
+            start_max: env_usize("STRATA_SEAMLESS_START_MAX", start + 16384),
             retain: env_usize("STRATA_SEAMLESS_RETAIN", 16384),
             mem_tokens: env_usize("STRATA_SEAMLESS_MEMORY", 4096),
             min_gap: env_usize("STRATA_SEAMLESS_MIN_GAP_S", 90) as f64,
@@ -388,6 +394,23 @@ impl Config {
             prompt,
         }
     }
+}
+
+/// UR5K-7: the prompt length that starts a compaction, for a conversation of `after` tokens after its last one (0: none yet).
+fn start_at(cfg: &Config, after: usize) -> usize {
+    if cfg.grow == 0 || after == 0 {
+        return cfg.start;
+    }
+    (after + cfg.grow).min(cfg.start_max).max(cfg.start)
+}
+
+/// UR5K-6: background engine-seconds a job still needs. `done` and `left` are (tokens read, tokens written); `bg_s` is what the job had
+/// of the engine so far, which gives its real rate against the nominal speeds.
+fn pace_need(cfg: &Config, done: (usize, usize), left: (usize, usize), bg_s: f64) -> f64 {
+    let work = |(read, made): (usize, usize)| read as f64 / cfg.pf_tps + made as f64 / cfg.gen_tps;
+    let did = work(done);
+    let rate = if bg_s > 10.0 && did > 0.0 { did / bg_s } else { 1.0 };
+    work(left) / rate.max(0.25)
 }
 
 /// What the machine needs from the server around it.
@@ -443,6 +466,9 @@ pub struct Job {
     fed: usize,
     total: usize,
     bg_s: f64,
+    /// tokens the job's engine work has read and written so far, over all its parts
+    read: usize,
+    made: usize,
     recs: Vec<String>,
     pos: usize,
     upto: usize,
@@ -635,6 +661,7 @@ impl Seamless {
             return;
         }
         let cfg = &self.machine.cfg;
+        let start = if cfg.grow > 0 && n_tokens >= cfg.start { start_at(cfg, self.compacted_len(orig)) } else { cfg.start };
         let mut g = self.machine.inner.lock().unwrap();
         if let Some(mut j) = g.job.take() {
             let silent = j.seen.elapsed().as_secs_f64();
@@ -655,7 +682,7 @@ impl Seamless {
             let tail = orig_from(&j.latest, j.b_orig);
             if !marks(&orig_from(orig, 0)).is_disjoint(&marks(&tail)) {
                 self.cancel(&mut g, j, "the client rewrote the messages it was summarising");
-            } else if n_tokens >= cfg.start && silent > cfg.orphan_s {
+            } else if n_tokens >= start && silent > cfg.orphan_s {
                 self.cancel(&mut g, j, &format!("nothing from its conversation for {silent:.0} s and another one needs the slot"));
             } else {
                 g.job = Some(j); // another conversation: this one's job goes on
@@ -663,7 +690,7 @@ impl Seamless {
             }
         }
         let recent = g.last_end.is_some_and(|t| t.elapsed().as_secs_f64() < cfg.min_gap);
-        if n_tokens < cfg.start || (recent && n_tokens < cfg.urgent.min(cfg.start + cfg.retain)) {
+        if n_tokens < start || (recent && n_tokens < cfg.urgent.min(cfg.start + cfg.retain)) {
             return;
         }
         // UP5K-4: a compaction landed while this request was being prepared: its view, and its length, are the old ones. A job planned
@@ -718,6 +745,8 @@ impl Seamless {
             fed: 0,
             total: 0,
             bg_s: 0.0,
+            read: 0,
+            made: 0,
             recs: Vec::new(),
             pos: 0,
             upto: 0,
@@ -927,6 +956,7 @@ impl Seamless {
         let cfg = &self.machine.cfg;
         let jid = memory_jid(g.n, j);
         j.jid = Some(jid.clone());
+        (j.fed, j.total) = (0, ids.len());
         j.done = None;
         j.tokens.clear();
         j.extends = 0;
@@ -962,6 +992,7 @@ impl Seamless {
         j.extends += 1;
         let jid = format!("{}c{}", memory_jid(g.n, j), j.extends);
         j.jid = Some(jid.clone());
+        (j.fed, j.total) = (j.asked.len() + j.tokens.len(), j.asked.len() + j.tokens.len());
         j.done = None;
         j.t_pass = Instant::now();
         let seed = g.n + 1000 * j.retries as u64;
@@ -1104,10 +1135,18 @@ impl Seamless {
                 Some("JT") if k.len() > 2 => {
                     if let Ok(t) = k[2].parse() {
                         j.tokens.push(t);
+                        j.made += 1;
                     }
                 }
+                Some("JACK") if k.len() > 4 => {
+                    // a new part: what its session holds already is not read again
+                    j.fed = k[3].parse().unwrap_or(0);
+                    j.total = k[4].parse().unwrap_or(0);
+                }
                 Some("JP") if k.len() > 3 => {
-                    j.fed = k[2].parse().unwrap_or(j.fed);
+                    let fed = k[2].parse().unwrap_or(j.fed);
+                    j.read += fed.saturating_sub(j.fed);
+                    j.fed = fed;
                     j.total = k[3].parse().unwrap_or(j.total);
                 }
                 Some("JDONE") | Some("JERR") => j.done = Some(l.clone()),
@@ -1202,6 +1241,7 @@ impl Seamless {
                 j.done = None;
                 j.tokens.clear();
                 j.jid = Some(format!("sc{}p0", g.n));
+                (j.fed, j.total) = (0, ids.len());
                 j.state = JobState::Rebuilding;
                 j.t_state = Instant::now();
                 let ids_text: Vec<String> = ids.iter().map(u32::to_string).collect();
@@ -1227,6 +1267,7 @@ impl Seamless {
                         // CATCHING_UP: messages arrived meanwhile; extend the session
                         j.catchups += 1;
                         j.src = latest;
+                        (j.fed, j.total) = (j.shadow_n, ids.len()); // the session holds the rest
                         j.shadow_n = ids.len();
                         j.done = None;
                         j.jid = Some(format!("sc{}p{}", g.n, j.catchups));
@@ -1290,12 +1331,14 @@ impl Seamless {
         if g.pace_set.is_some_and(|p| t.duration_since(p).as_secs_f64() < 15.0) && g.share != cfg.share_base {
             return g.share;
         }
-        let mem_est = cfg.mem_tokens.max(j.tokens.len()) as f64;
-        let shadow = if j.total > 0 { j.total } else if g.last_shadow > 0 { g.last_shadow } else { (j.n_view as f64 * 0.8) as usize } as f64;
-        let (c_mem, c_pf) = (mem_est / cfg.gen_tps, shadow / cfg.pf_tps);
-        let done = if j.state == JobState::Compacting { j.tokens.len() as f64 / cfg.gen_tps } else { c_mem + j.fed as f64 / cfg.pf_tps };
-        let rate = if j.bg_s > 10.0 && done > 0.0 { done / j.bg_s } else { 1.0 };
-        let need = (c_mem + c_pf - done).max(0.0) / rate.max(0.05);
+        let left = if j.state == JobState::Compacting {
+            let prompt = if j.total > 0 { j.total - j.fed.min(j.total) } else { j.asked.len() };
+            let after = if g.last_shadow > 0 { g.last_shadow } else { (j.n_view as f64 * 0.8) as usize };
+            (prompt + after, (cfg.mem_tokens * 3 / 2).saturating_sub(j.tokens.len()))
+        } else {
+            (if j.total > 0 { j.total - j.fed.min(j.total) } else { j.shadow_n }, 0)
+        };
+        let need = pace_need(cfg, (j.read, j.made), left, j.bg_s);
         let age = t.duration_since(j.t0).as_secs_f64();
         let growth = if age > 60.0 && j.now > j.n_view { (j.now - j.n_view) as f64 / age } else { g.last_growth };
         j.growth = growth.max(1.0);
@@ -1362,6 +1405,27 @@ mod tests {
         assert_eq!(points_back("as recorded previously [see the previous memory]", "as recorded previously"), "");
         assert_eq!(points_back("fine [recorded previously]", prev), "");
         assert_eq!(points_back("anything", ""), "");
+    }
+
+    #[test]
+    fn a_compacted_conversation_starts_the_next_one_later() {
+        let mut cfg = Config::from_env(147456, String::new());
+        (cfg.start, cfg.start_max, cfg.grow) = (65536, 81920, 0);
+        assert_eq!(start_at(&cfg, 60000), 65536);
+        cfg.grow = 20480;
+        assert_eq!([0, 30000, 50000, 60000, 90000].map(|n| start_at(&cfg, n)), [65536, 65536, 70480, 80480, 81920]);
+    }
+
+    #[test]
+    fn the_time_spent_reading_counts_as_work() {
+        let mut cfg = Config::from_env(147456, String::new());
+        (cfg.gen_tps, cfg.pf_tps) = (160.0, 1900.0);
+        // 47.5K tokens read in 25 engine-seconds, the first tokens of the memory written: on schedule, no jump of the estimate
+        let need = pace_need(&cfg, (47500, 16), (55100, 6128), 25.1);
+        assert!((need - 67.3).abs() < 0.5, "{need}");
+        // nothing done yet: the nominal speeds; far behind: four times them at most
+        assert!((pace_need(&cfg, (0, 0), (1900, 160), 60.0) - 2.0).abs() < 1e-9);
+        assert!((pace_need(&cfg, (19, 0), (1900, 160), 60.0) - 8.0).abs() < 1e-9);
     }
 
     #[test]
