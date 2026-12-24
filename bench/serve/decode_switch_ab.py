@@ -24,4 +24,4 @@ for a in arms:
     print(f'{a:32} {1e3 * made / ms:7.2f} t/s | window: stage {sum(g[3] * g[2] for g in G) / Wn:4.0f} launch {sum(g[4] * g[2] for g in G) / Wn:4.0f} wait {sum(g[5] * g[2] for g in G) / Wn:5.0f} | drafter pass: stage {sum(g[8] * g[7] for g in G) / P:3.0f} launch {sum(g[9] * g[7] for g in G) / P:4.0f} wait {sum(g[10] * g[7] for g in G) / P:4.0f} us')
 b = {(x[0], x[1], i): x[2] for i, x in enumerate(R[arms[0]])}
 for a in arms[1:]:
-    d = [b[(x[0], x[1], i)] / x[2] - 1 for i, x in enumerate(R[a])]; same = all(len(set(map(str, v.values()))) == 1 for v in T.values()); print(f'{a}: {100 * sum(d) / len(d):+.2f}% over {arms[0]} (paired, n={len(d)}); same tokens: {same}')
+    d = [b[(x[0], x[1], i)] / x[2] - 1 for i, x in enumerate(R[a])]; same = all(str(v[a]) == str(v[arms[0]]) for v in T.values()); print(f'{a}: {100 * sum(d) / len(d):+.2f}% over {arms[0]} (paired, n={len(d)}); same tokens: {same}')

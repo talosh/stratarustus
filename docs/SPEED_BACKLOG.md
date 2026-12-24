@@ -6,6 +6,14 @@ Where the time goes (P5000, 8K prompt, split mode, GPU kernels of both cards, `b
 
 Gains below are estimates unless a run is named. Check `EXPERIMENTS.md` for what was already rejected before starting; the last section lists it for this area.
 
+## First: the second machine has two Quadro RTX 5000 since 2026-12-23 (sm_75, 48 SMs, 16 GB, no NVLink bridge)
+
+What part A calls opt-in is on there by itself with the next update: PS-10 to PS-15 are switched by the card's generation (what needs a link stays off: T108, T111, T115, T118, T119).
+Checked for that layout on the RTX 6000s (T127: `WM_NVLINK=0 WM_SMS=48`, that machine's settings, cards held to 15.9 GB): same results, its full-card and squeeze tests pass, replies
+6.6% (empty) to 11.0% (35K) faster than the engine before T102. **Not measured on an RTX 5000:** the speed. There: `bench/p5k/rtx5000.sh same` and `full`, then `bench/serve/decode_switch_ab.py` with the
+installed engine against the new one; a switch that loses is set to 0 in the config's `env` (list: `rtx6000/HANDOVER.md`). Sampled replies get other texts for the same seed (the
+stop rule, T110); the depth stays what `WM_MTP_DEPTH` says.
+
 ## Part A: Pascal (branch `p5k-speed`)
 
 | ID | Idea | Code | Evidence so far | Next step | Pass mark |

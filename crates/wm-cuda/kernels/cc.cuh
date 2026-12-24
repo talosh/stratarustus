@@ -24,7 +24,11 @@ static inline int wm_sms() {
     int d = 0;
     cudaGetDevice(&d);
     d &= 63;
-    if (!n[d]) cudaDeviceGetAttribute(&n[d], cudaDevAttrMultiProcessorCount, d);
+    if (!n[d]) {
+        cudaDeviceGetAttribute(&n[d], cudaDevAttrMultiProcessorCount, d);
+        const char* e = getenv("WM_SMS");   // tests: launches as on a card with fewer SMs (48: Quadro RTX 5000)
+        if (e && atoi(e) > 0 && atoi(e) < n[d]) n[d] = atoi(e);
+    }
     return n[d];
 }
 // a Turing change with a switch: the variable forces it on (not 0) or off (0); unset: on from 7.0

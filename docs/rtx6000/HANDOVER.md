@@ -53,9 +53,9 @@ Bitwise unless the row says otherwise: output ids do not depend on them. "Force"
 | `WM_QSA_V3=0` | on, sm_75+ | `=1` | T104: decode selection chain rebuilt, up to 6 rows (`1s`: with separate projection launches) |
 | `WM_ATTN_V3=0` | on, sm_75+ | `=1` | T106: attention scores and value sums over the selected positions rebuilt; also in the drafter |
 | `WM_MTP_RULE=0` | on, sm_70+ | `=1` | T110: fitted stop rule for drawn drafts, up to 7. Off as soon as `WM_MTP_MIN_S` or a request's `mtp_min` is set; other texts per seed than the plain cut |
-| `WM_MIX_PUT=0` | on, sm_70+ | `=1` | T111: a mixer's output projection fills the exchange slot itself |
+| `WM_MIX_PUT=0` | on, sm_70+ with NVLink | - | T111: a mixer's output projection fills the exchange slot itself |
 | `WM_GDN_LAZY=0` | on, sm_70+ | `=1` | T112: a window applies the kept rows of the one before while it reads the recurrent state |
-| `WM_MOE_JOIN=0` | on, sm_70+ | `=1` | T113: the experts' last kernel adds the shared expert and fills the exchange slot |
+| `WM_MOE_JOIN=0` | on, sm_70+ | `=1` | T113: the experts' last kernel adds the shared expert and, over NVLink, fills the exchange slot |
 | `WM_XSPIN=0` | 2, NVLink | - | T115 / T118: a window's exchanges without events, the reader waits for the values (`1`: not inside the output projection). A wait that runs out (4 s) fails the request, and the process goes back to events |
 | `WM_GR_SPLIT=0` | on, sm_70+ with NVLink | - | T119: each card computes half of a window's GatedResiduals; needs `WM_XSPIN` |
 | `WM_MOE_REG=0` | on, sm_75+ | `=1` | T122: a window's expert kernels keep x in registers and walk through the weight rows, one 512-thread block per SM |
@@ -73,6 +73,7 @@ Bitwise unless the row says otherwise: output ids do not depend on them. "Force"
 | `WM_BG_SPEC=0` | on, sm_70+ | `=1` | T050: background generation drafts and verifies like the foreground's |
 | `WM_NVLINK=0` | on where peer access has native atomics | - | T048: exchanges go straight into the other card's memory over NVLink |
 | `WM_TIGHT=1` / `0` | auto: on for Pascal and for cards of 20 GiB or less, **off on the 24 GB RTX 6000** | `=1` | T068 (SC144-11 from the P5000 line): background jobs may demote the foreground's KV mid-reply (`WM_BG_FG_DEMOTE`), reserve = `WM_BG_MIN_FREE_MB` + 64 MiB kept `WM_BG_RESERVE_HOLD_S` (120) s after a generation job, `WM_PARK_SLOTS` 2 and the conversation a parked one replaces is parked in turn. Each part has its own override |
+| `WM_SMS=48` | the card's | - | tests: every launch laid out as on a card with fewer SMs (48: Quadro RTX 5000), for the results, not the speed |
 
 Kernel scratch is per card and per stream slot (`set_side`). A new grow-on-demand buffer used by a kernel that can run on
 the side stream needs both slots.
@@ -87,7 +88,8 @@ the side stream needs both slots.
 - `WM_PF_TIME=1` prints host time per chunk.
 
 ## Gates before a commit
-1. `WM_GPU_TESTS=1 cargo test --release -p wm-cuda`, `strata-wm window-test`, `tools/check_isa.sh <binary>`.
+1. `WM_GPU_TESTS=1 cargo test --release -p wm-cuda`, `strata-wm window-test`, `tools/check_isa.sh <binary>`. The window test again as on the other machine (2x Quadro
+   RTX 5000 without a bridge): `WM_NVLINK=0 WM_SMS=48`, results and times (T127).
 2. Greedy ids == MTP ids at 8K and 32K, and == the previous commit.
 3. Determinism, for anything that touches streams, events or scratch: `bench/qual/determinism.sh <binary> <8K tokens> 20`.
    All hashes must equal each other and the production binary's (34ecde31 71352af9 on the 8K fixture, 2026-12-23; RC2's was eb830047). Equal ids are not enough (T022).

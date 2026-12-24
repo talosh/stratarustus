@@ -224,14 +224,7 @@ static int mmq_dual_for(int rows, int k, int t, int planes) {
     return v;
 }
 
-static int sm_per_card() {
-    static int n[16] = {};
-    int d = 0;
-    cudaGetDevice(&d);
-    if (d >= 16) return 20;
-    if (!n[d]) cudaDeviceGetAttribute(&n[d], cudaDevAttrMultiProcessorCount, d);
-    return n[d] > 0 ? n[d] : 20;
-}
+static int sm_per_card() { return wm_sms(); }
 constexpr int dual_row_tiles(int kind, int rows) { return kind == DK_COMB ? D / 16 : kind == DK_SWIGLU ? (rows + 31) / 32 : (rows + 63) / 64; }
 // Tokens per thread for t rows, at most `want` (want = 100 + ts forces ts: tests). The CTAs are equal, so a launch lasts as
 // long as the busiest SM's share of them: with few output rows or tokens a wide tile leaves SMs idle (256 x 8192 at t = 1024 on

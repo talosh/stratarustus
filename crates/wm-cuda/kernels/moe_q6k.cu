@@ -1012,10 +1012,9 @@ static int moe_fused_launch(const void* gate, const void* up, const void* down, 
     static int cap[16][3] = {};
     int& c = cap[d][NBD];
     if (!c) {
-        int sms = 0, per = 0;
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d);
+        int per = 0;
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, moe_fused_pt_k<8, NBD>, 256, 0);
-        c = sms * (per > 0 ? per : 1);
+        c = wm_sms() * (per > 0 ? per : 1);
     }
     const int items = t * 8 * (NBD * QK / 8) + t * (2048 / 8);
     int g = items < c ? items : c;

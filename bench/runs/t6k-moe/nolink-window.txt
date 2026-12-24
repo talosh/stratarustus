@@ -1,0 +1,13 @@
+window test, ms by rows of the window; WM_NVLINK=0
+before the fix:
+strata-wm.merged WM_NVLINK=0: T=1: 12.61 ms T=2: 18.22 ms T=3: 25.13 ms T=4: 30.84 ms T=5: 40.34 ms T=6: 50.80 ms T=7: 61.94 ms T=8: 68.17 ms 
+strata-wm.merged WM_SMS=48: T=1: 5.35 ms T=2: 6.23 ms T=3: 7.35 ms T=4: 8.22 ms T=5: 9.69 ms T=6: 10.59 ms T=7: 11.69 ms T=8: 12.85 ms 
+strata-wm WM_NVLINK=0: T=1: 6.38 ms T=2: 7.60 ms T=3: 8.73 ms T=4: 9.81 ms T=5: 11.47 ms T=6: 12.84 ms T=7: 14.35 ms T=8: 15.29 ms 
+WM_XSPIN=0 WM_MIX_PUT=0 WM_GDN_LAZY=0 WM_MOE_JOIN=0 WM_PRE_ROWS=0 WM_QSA_V3=0 WM_ATTN_V3=0 WM_MTP_PEER=0 WM_MOE_REG=0 WM_MOE_CHAIN=0 WM_MTP_FUSE=0: T=1: 6.38 ms T=2: 7.59 ms T=3: 8.74 ms T=4: 9.81 ms T=5: 11.31 ms T=6: 12.59 ms T=7: 14.35 ms T=8: 15.32 ms 
+WM_MIX_PUT=0: T=1: 12.36 ms T=2: 17.43 ms T=3: 23.33 ms T=4: 28.47 ms T=5: 36.84 ms T=6: 46.79 ms T=7: 56.84 ms T=8: 62.97 ms 
+WM_MOE_JOIN=0: T=1: 6.51 ms T=2: 8.09 ms T=3: 10.30 ms T=4: 11.89 ms T=5: 13.96 ms T=6: 15.88 ms T=7: 18.37 ms T=8: 19.95 ms 
+
+after it (WM_MTP_RULE=1: the defaults):
+WM_MTP_RULE=1: T=1: 6.13 ms T=2: 7.18 ms T=3: 8.27 ms T=4: 9.16 ms T=5: 10.65 ms T=6: 11.91 ms T=7: 12.90 ms T=8: 14.36 ms 
+WM_MOE_CHAIN=0: T=1: 6.21 ms T=2: 7.25 ms T=3: 8.37 ms T=4: 9.33 ms T=5: 10.75 ms T=6: 11.89 ms T=7: 13.51 ms T=8: 14.54 ms 
+WM_MOE_JOIN=0: T=1: 6.25 ms T=2: 7.27 ms T=3: 8.36 ms T=4: 9.35 ms T=5: 10.76 ms T=6: 11.89 ms T=7: 13.51 ms T=8: 14.59 ms 

@@ -1,0 +1,11 @@
+  run EXE=strata-wm WM_NVLINK=0 WM_MTP_DEPTH=3 WM_SHORT_ROWS=0 WM_TAIL_WIN=0: 247.0 t/s
+  run EXE=strata-wm.merged2 WM_NVLINK=0 WM_MTP_DEPTH=3 WM_SHORT_ROWS=0 WM_TAIL_WIN=0 WM_SMS=48 WM_MTP_RULE=0: 263.2 t/s
+  run EXE=strata-wm.merged2 WM_NVLINK=0 WM_MTP_DEPTH=3 WM_SHORT_ROWS=0 WM_TAIL_WIN=0 WM_SMS=48: 263.3 t/s
+  run EXE=strata-wm.merged2 WM_NVLINK=0 WM_MTP_DEPTH=3 WM_SHORT_ROWS=0 WM_TAIL_WIN=0 WM_SMS=48: 263.3 t/s
+  run EXE=strata-wm.merged2 WM_NVLINK=0 WM_MTP_DEPTH=3 WM_SHORT_ROWS=0 WM_TAIL_WIN=0 WM_SMS=48 WM_MTP_RULE=0: 263.2 t/s
+  run EXE=strata-wm WM_NVLINK=0 WM_MTP_DEPTH=3 WM_SHORT_ROWS=0 WM_TAIL_WIN=0: 247.2 t/s
+EXE=strata-wm WM_NVLINK=0 WM_MTP_DEPTH=3 WM_SHORT_ROWS=0 WM_TAIL_WIN=0  247.11 t/s | window: stage  180 launch  437 wait  8472 | drafter pass: stage  22 launch  326 wait  146 us
+EXE=strata-wm.merged2 WM_NVLINK=0 WM_MTP_DEPTH=3 WM_SHORT_ROWS=0 WM_TAIL_WIN=0 WM_SMS=48 WM_MTP_RULE=0  263.21 t/s | window: stage  105 launch  409 wait  8091 | drafter pass: stage  21 launch  299 wait  110 us
+EXE=strata-wm.merged2 WM_NVLINK=0 WM_MTP_DEPTH=3 WM_SHORT_ROWS=0 WM_TAIL_WIN=0 WM_SMS=48  263.30 t/s | window: stage  102 launch  415 wait  8229 | drafter pass: stage  21 launch  305 wait  104 us
+EXE=strata-wm.merged2 WM_NVLINK=0 WM_MTP_DEPTH=3 WM_SHORT_ROWS=0 WM_TAIL_WIN=0 WM_SMS=48 WM_MTP_RULE=0: +6.64% over EXE=strata-wm WM_NVLINK=0 WM_MTP_DEPTH=3 WM_SHORT_ROWS=0 WM_TAIL_WIN=0 (paired, n=24); same tokens: False
+EXE=strata-wm.merged2 WM_NVLINK=0 WM_MTP_DEPTH=3 WM_SHORT_ROWS=0 WM_TAIL_WIN=0 WM_SMS=48: +8.75% over EXE=strata-wm WM_NVLINK=0 WM_MTP_DEPTH=3 WM_SHORT_ROWS=0 WM_TAIL_WIN=0 (paired, n=24); same tokens: False

@@ -9,6 +9,7 @@ foreground grows by 2K tokens and replies again. Every request must finish, and 
 import json, os, subprocess, sys, threading, time
 
 FX, MD = os.environ["FX"], os.environ["MD"]
+CARDS = os.environ.get("CUDA_VISIBLE_DEVICES")   # a machine with more cards than the engine's two (with CUDA_DEVICE_ORDER=PCI_BUS_ID)
 toks = lambda f: [int(x) for x in open(f"{FX}/{f}").read().replace("\n", ",").split(",") if x.strip()]
 big = toks("mix-64k.tokens") + toks("mix-32k.tokens")
 fg, more, job = big[:84000], big[84000:86000], big[86000:] + toks("src/src-8k.tokens")
@@ -24,7 +25,7 @@ def run(exe, spec, log):
 
     def watch():
         while not end.is_set():
-            o = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout
+            o = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"] + (["-i", CARDS] if CARDS else []), capture_output=True, text=True).stdout
             used.append((time.monotonic(), [int(x) for x in o.split()]))
             end.wait(0.3)
     threading.Thread(target=watch, daemon=True).start()

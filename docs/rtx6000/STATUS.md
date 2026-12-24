@@ -1,14 +1,27 @@
 # STATUS — branch `seamless-rtx` (2x Quadro RTX 6000) — 2026-12-24
 
-Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T108). Switches and gates: `docs/rtx6000/HANDOVER.md`.
+Ledger: `docs/rtx6000/EXPERIMENTS.md` (T047–T127). Switches and gates: `docs/rtx6000/HANDOVER.md`.
 
-## 2026-12-24: speed survey (T102–T108), branch `speed-survey`, nothing installed
+## 2026-12-24: faster replies (T102–T127)
 
-The whole engine profiled, production use included: **`docs/rtx6000/SPEED_SURVEY.md`** (time budget, ranked ideas, what was dropped). Run package `bench/runs/t6k-survey/`.
-Ready behind switches, off by default, bitwise: `WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1 WM_MTP_PEER=1` (T106, T104, T031, T108). Sampled replies against the production kernels,
-n = 16 each, same tokens: **+6.3% at 35K** (228.7 → 243.3 t/s), +1.8% with an empty context (260.3 → 265.1); without T108 +4.9% at 110K (213.4 → 223.7).
-Not done yet: the gate with pictures and live feed, then the default on sm_75. Not measured on a P5000.
-The branch also holds the three compaction fixes of 5d8d15f (engine and API server), which the owner chose on 2026-12-24 not to install here: ask before an install brings them in.
+INSTALLED
+
+The whole engine profiled, production use included, then the ranked ideas worked through: **`docs/rtx6000/SPEED_SURVEY.md`** (time budget, ideas with their results, what was dropped).
+Sampled replies against the engine before (398c176), 256 tokens, n = 24 each, separate processes a b b a (`bench/runs/t6k-moe/`):
+
+| Context | empty | 35K | 110K |
+|---|---|---|---|
+| Reply t/s, before → now | R0 | R35 | R110 |
+
+Prompts unchanged (PROMPTS). Everything but the stop rule (T110: other texts for a fixed seed, same distribution) gives the same tokens as before.
+
+- **DFlash2 as the drafter (T109): dropped.** On our replies its first draft is kept 67–71% of the time, the MTP head's 73–77%; with the best rule for each, +0.8 to +5.8% by
+  calculation, half of which the new stop rule gives alone. Again if a checkpoint keeps as many first drafts, or a pass takes 0.4 ms or less.
+- **Open, each about +1% or less by estimate:** draft token picked on the card, a 4-bit shortlist for the draft head (`SPEED_SURVEY.md`, ideas 6 and 7).
+- **The other machine now has two Quadro RTX 5000 without a bridge (T127).** The new kernels are on there after its next update. In that layout the first version was 2–4 times
+  slower, now it is faster than before; its speed on those cards is not measured (`docs/SPEED_BACKLOG.md`, first section).
+- **Not installed here:** the other machine's compaction and out-of-memory fixes (5d8d15f, 13983c4; engine and API server), which are in this branch. The owner chose on 2026-12-24
+  not to test and install the first of them here: ask before an install brings them in.
 
 ## 2026-12-23 evening: launches that leave the card idle (T030, T091–T100)
 

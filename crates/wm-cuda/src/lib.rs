@@ -1063,6 +1063,10 @@ impl Allreduce2 {
     pub fn is_mapped(&self) -> bool {
         self.mapped
     }
+    /// The slots are in the other card's memory (NVLink), not in host memory.
+    pub fn linked(&self) -> bool {
+        self.peer.is_some()
+    }
     pub fn next_slot(&self, c: usize, n: usize) -> *mut f32 {
         assert!(self.mapped && n <= self.cap);
         let off = (self.n_calls % 2) * self.cap;
@@ -1752,6 +1756,9 @@ impl QsaScratch {
         let (mut sms, mut dev) = (0, 0);
         ck(unsafe { sys::cudaGetDevice(&mut dev) })?;
         ck(unsafe { sys::cudaDeviceGetAttribute(&mut sms, 16, dev) })?; // cudaDevAttrMultiProcessorCount
+        if let Some(n) = std::env::var("WM_SMS").ok().and_then(|v| v.parse().ok()).filter(|n| (1..sms).contains(n)) {
+            sms = n; // as `wm_sms()`
+        }
         Ok(QsaScratch {
             rows,
             qbuf: DeviceBuffer::new(rows * 4 * QSA_HD)?,

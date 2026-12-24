@@ -509,7 +509,9 @@ impl<'a> TpEngine<'a> {
             let w = st.win.as_mut().unwrap();
             // T040, T111: the expert block and the mixer write their partials into the exchange slot
             let put = cu::ar_put() && xinj() && rowk() && w.ar.is_mapped();
-            let mput = put && cu::mix_put();
+            // without a link the slot is host memory: the kernels of T111 and T113 store values one by one, each a transfer of its own over PCIe (T127)
+            let mput = put && cu::mix_put() && w.ar.linked();
+            let eput = put && (w.ar.linked() || !cu::moe_join());
             // T115: no events; who injects waits for the other card's values themselves. T118: a mixer that has done it says so
             let spin = mput && w.ar.spins();
             let split = w.ar.gr_splits();
@@ -571,7 +573,7 @@ impl<'a> TpEngine<'a> {
                 gr_rows(&l.ffn_hc, sc, t, split.then(|| w.ar.gr_slot(c, 2 * li + 1, 1)))?;
                 let slot = if spin {
                     w.ar.spin_slot(c).put
-                } else if put {
+                } else if eput {
                     w.ar.next_slot(c, t * D)
                 } else {
                     std::ptr::null_mut()
@@ -584,7 +586,7 @@ impl<'a> TpEngine<'a> {
                 let (a, b) = w.sc.split_at_mut(1);
                 if xinj() {
                     let (sa, sb) = (&mut a[0], &mut b[0]);
-                    w.ar.run_inject_rows(&mut sa.y, &mut sb.y, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t, put).map_err(e)?;
+                    w.ar.run_inject_rows(&mut sa.y, &mut sb.y, &mut sa.h, &mut sb.h, &sa.hc.inj, &sb.hc.inj, t, eput).map_err(e)?;
                 } else {
                     w.ar.run(&mut a[0].y, &mut b[0].y, t * D).map_err(e)?;
                 }

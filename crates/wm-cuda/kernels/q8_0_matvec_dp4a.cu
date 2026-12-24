@@ -762,16 +762,7 @@ int q8t_smem_on() {
     }
     return on;
 }
-int sm_count() {
-    static int n = 0;
-    if (n == 0) {
-        int dev = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-        if (n <= 0) n = 20;
-    }
-    return n;
-}
+int sm_count() { return wm_sms(); }
 }  // namespace
 
 // how many extra planes / whether an f32 copy a Qx buffer needs in the current mode (the caller allocates them)
