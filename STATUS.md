@@ -1,7 +1,12 @@
-# STATUS — 2026-12-23 (rc2-144k: unified engine + Rust server, seamless at 147,456, exact MTP depth 3, thinking T 1.0)
+# STATUS — 2026-12-24 (rc2-144k: unified engine + Rust server, seamless at 147,456, exact MTP depth 3, thinking T 1.0)
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
+- **2026-12-24 13:03 (owner-directed): production = `45435a5`** (engine e0c3602c, server 9cb0b01a): origin/seamless-rtx's reply kernels (UR5K-6: +6.8% empty, +9.5% behind 32K, same
+  tokens; its draft stop rule is off, `WM_MTP_RULE=0`, no gain here) and later compactions (UR5K-7: the next one 20,480 tokens after the last, 65,536 to 81,920; urgent mark 117,964).
+  Off 11:53-13:03. Undo: production off, `bench/p5k/update.sh undo later`, `sudo llama-ctl use rc2-144k`.
+  **Next log review**, against 24 Dec 00:23-11:33: active time with a compaction running (47%), tokens freed (median 14.7K; 21 of 88 under 5K), urgent switches (4 of 88), failed background
+  jobs (2), lowest free memory (81 MiB), replies with / without a job (95 / 171 t/s). The gain of the later start is a replay's (`bench/p5k/pace_replay.py`: about -5% reply time).
 - **2026-12-24 00:23 (owner-directed): production = `13983c4`** (engine 1e1002eb, server 86e7cb0a), with origin/seamless-rtx's prompt kernels (UR5K-5: +1 to +5% here).
   The engine had stopped on 2026-12-23 23:38 because a prompt read ran out of card memory; that no longer ends it (UR5K-3). Compaction memories had grown to their
   limit and lost their last sections; the server now takes old background entries out (UR5K-4). Off 23:43-00:23. Undo: `bench/p5k/update.sh undo oomfix`.
