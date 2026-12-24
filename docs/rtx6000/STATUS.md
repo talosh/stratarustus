@@ -8,6 +8,7 @@ The whole engine profiled, production use included: **`docs/rtx6000/SPEED_SURVEY
 Ready behind switches, off by default, bitwise: `WM_ATTN_V3=1 WM_QSA_V3=1 WM_PRE_ROWS=1 WM_MTP_PEER=1` (T106, T104, T031, T108). Sampled replies against the production kernels,
 n = 16 each, same tokens: **+6.3% at 35K** (228.7 → 243.3 t/s), +1.8% with an empty context (260.3 → 265.1); without T108 +4.9% at 110K (213.4 → 223.7).
 Not done yet: the gate with pictures and live feed, then the default on sm_75. Not measured on a P5000.
+The branch also holds the three compaction fixes of 5d8d15f (engine and API server), which the owner chose on 2026-12-24 not to install here: ask before an install brings them in.
 
 ## 2026-12-23 evening: launches that leave the card idle (T030, T091–T100)
 

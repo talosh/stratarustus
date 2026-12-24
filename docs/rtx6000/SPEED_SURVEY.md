@@ -1,6 +1,6 @@
 # Where the time goes, and what is left to gain (2x Quadro RTX 6000, 2026-12-24)
 
-Branch `speed-survey` (from 398c176, the production engine), Q6_K_XL, both cards, sampled replies (T 1, top-k 20, top-p 0.95), exact verification.
+Branch `speed-survey` (the production engine 398c176 plus the compaction fixes of 5d8d15f), Q6_K_XL, both cards, sampled replies (T 1, top-k 20, top-p 0.95), exact verification.
 Data and scripts: `bench/runs/t6k-survey/`. Ledger: T031, T102-T108. Tools: `bench/m5/decode_trace.py`, `decode_rank.py`, `bench/serve/decode_switch_ab.py`.
 
 ## The engine in one page
