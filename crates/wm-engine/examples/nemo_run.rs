@@ -1,7 +1,7 @@
 //! NemoChonk on two cards: checks each block against the CPU reference (`--check N`: the first N tokens of the first prompt), then answers every prompt greedily,
 //! once per card size (`--cards 24576,16384`, MiB; the model is loaded once), and prints speed, share of experts in VRAM and the reply's tokens.
 //! nemo_run [--devs 0,1] [--check N] [--gen N] [--ctx N] [--cards MIB,..] [--rounds N] [--drafts N,..] [--uses FILE] --ids 1,2,3 [--ids ..] SHARD.gguf... [DRAFTER.gguf]
-//! `--tier HL:GAIN:SPARE` (repeatable): the same with each of these settings of the expert tier.
+//! `--tier HL:GAIN:SPARE[:GATE]` (repeatable): the same with each of these settings of the expert tier.
 //! `--trace FILE`: the routing of every window of the replies, as lines "kept rows expert ..".
 //! `--check` feeds windows with wrong tokens behind the right ones and drops those. `--drafts`: answers once with each number of drafted tokens a window.
 //! `--uses`: expert use of earlier runs, read at the start (which experts go into VRAM) and written at the end.
@@ -80,6 +80,7 @@ fn main() -> Result<(), String> {
             for (p, ids) in prompts.iter().enumerate() {
                 let mut st = en.new_state(ctx)?;
                 st.follow &= d > 0;
+                if let Some(g) = set.and_then(|v| v.get(3)) { st.gate = *g as f32 }
                 let (mut next, t) = (0, Instant::now());
                 for w in ids.chunks(WIN) {
                     let got = en.window(&mut st, w, Ask { best: true, ..Ask::default() })?;
@@ -99,7 +100,7 @@ fn main() -> Result<(), String> {
                     out.push(next);
                     st.keep(a + 1);
                     windows += 1;
-                    drafted += w.tokens.len() - 1;
+                    drafted += w.rows - 1;
                 }
                 let (s, n) = (t.elapsed().as_secs_f64(), out.len() - 1);
                 (tok, sec) = (tok + n, sec + s);

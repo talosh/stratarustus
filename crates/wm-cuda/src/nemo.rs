@@ -20,7 +20,7 @@ mod sys {
         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, u: *const f32, first: c_int, t: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_attn(
             q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, nh: c_int, pos: *const i32, bound: c_int, t: c_int,
@@ -39,15 +39,7 @@ mod sys {
             s: *mut c_void,
         ) -> c_int;
         pub fn nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, u: *const f32, keep: *const f32, wr: *const f32, t: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_w2_rows(cols: *const u8, rows: *mut u8, ff: c_int, s: *mut c_void) -> c_int;
     }
-}
-
-/// `ff` columns of W2 in the host's column layout (`chonk_cpu::cols`) to the row layout of a slot's second half, on stream `s`.
-/// # Safety
-/// Both pointers are device memory of the current card, `slot_bytes(ff) / 2` bytes each, alive until `s` has run it.
-pub unsafe fn w2_rows_on(s: *mut c_void, cols: *const u8, rows: *mut u8, ff: usize) -> Result<()> {
-    ck(sys::nemo_w2_rows(cols, rows, ff as c_int, s))
 }
 
 /// A matrix on a card, 12 bits a weight (layout: kernels/nemo.cu, `mv_k`).
@@ -130,7 +122,18 @@ pub fn pack_expert(w1: &[u8], w2: &[u8], r0: usize, ff: usize, out: &mut [u8]) {
     };
     let row1 = LATENT / 32 * 17;
     split(&mut w1[r0 * row1..(r0 + ff) * row1].chunks_exact(17), o1);
-    split(&mut w2.chunks_exact(INTER / 32 * 17).flat_map(|r| r[r0 / 32 * 17..(r0 + ff) / 32 * 17].chunks_exact(17)), o2);
+    // W2 by columns
+    let (codes, exps) = o2.split_at_mut(ff * LATENT / 2);
+    codes.fill(0);
+    for (r, row) in w2.chunks_exact(INTER / 32 * 17).enumerate() {
+        for (g, b) in row[r0 / 32 * 17..(r0 + ff) / 32 * 17].chunks_exact(17).enumerate() {
+            exps[g * LATENT + r] = b[0];
+            for j in 0..32 {
+                let v = b[1 + j % 16] >> (4 * (j / 16)) & 15;
+                codes[(g * 32 + j) * (LATENT / 2) + r / 32 * 16 + r % 16] |= v << (4 * (r % 32 / 16));
+            }
+        }
+    }
 }
 
 macro_rules! wrap {
@@ -165,8 +168,9 @@ wrap! {
     embed = nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int);
     /// The drafter's residual: r (0 when `first`) + both cards' addends (+ `u` unless null).
     xadd = nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, u: *const f32, first: c_int, t: c_int);
-    /// Each row's best token over the first `n` of both cards' `half` logits (tokens: see the kernel), to `tok` and to `out` (host memory), either may be null.
-    best = nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, t: c_int);
+    /// Each row's best token over the first `n` of both cards' `half` logits (tokens: see the kernel), to `tok` and, with its probability, to `out` and
+    /// `prob` (host memory); either may be null.
+    best = nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int);
     select = nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int);
     attn = nemo_attn(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int);
     route = nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int);
@@ -176,6 +180,6 @@ wrap! {
     gather = nemo_gather(ye: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, slot: *const i32, step: *const i32, ready: *const i32, miss: *const f32, norm: *const f32, y: *mut f32, t: c_int, eps: f32);
     /// The two cards' addends, summed, rounded and (plus `u` unless null) added to the streams.
     xwrite = nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, u: *const f32, keep: *const f32, wr: *const f32, t: c_int);
-    /// Ten experts a row from the slot pool, weighted and summed; slot < 0: left out (its share is zero).
+    /// Ten experts a row (at most 4 rows) from the slot pool, weighted and summed (`part`: [t][10][8][768]); slot < 0: left out (its share is zero).
     experts = nemo_experts(pool: *const u8, slot_bytes: usize, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int);
 }

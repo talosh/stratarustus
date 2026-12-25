@@ -430,75 +430,139 @@ __global__ void __launch_bounds__(32) route_k(const float* __restrict__ lg, cons
     if (l == 0)
         for (int r = 0; r < TOP; ++r) w[t * TOP + r] = ws[r] * (3.16f / sum);
 }
-// Half an expert in one slot: codes of W1 [ff][768] (4 bits), its exponents [ff][24], codes of W2 [768][ff], its exponents [768][ff / 32].
-// A block of 32 weights is 16 bytes as ggml has them: byte j holds weight j (low) and weight 16 + j (high).
+// Half an expert in one slot: codes of W1 [ff][768] (4 bits), its exponents [ff][24]; then W2 by columns as the host keeps it (chonk-cpu/src/cols.rs): codes
+// [ff][24 tiles][16], a tile = 32 rows, exponents [ff / 32][768]. 32 codes are 16 bytes as ggml has them: byte j holds code j (low) and code 16 + j (high).
 __device__ __forceinline__ float code(uint32_t n) {   // twice the weight, exact
     const float m = (float) ((0xC8643210u >> ((n & 7u) << 2)) & 15u);
     return n & 8u ? -m : m;
 }
-__device__ __forceinline__ float dot32(const uint4 w, const uint16_t* x) {
-    const uint32_t v[4] = {w.x, w.y, w.z, w.w};
-    float s = 0.f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint2 a = *(const uint2*) &x[4 * i], b = *(const uint2*) &x[16 + 4 * i];
-        const uint32_t c = v[i];
-        s += code(c) * lo(a.x) + code(c >> 8) * up(a.x) + code(c >> 16) * lo(a.y) + code(c >> 24) * up(a.y);
-        s += code(c >> 4) * lo(b.x) + code(c >> 12) * up(b.x) + code(c >> 20) * lo(b.y) + code(c >> 28) * up(b.y);
-    }
-    return s;
-}
-// blockIdx.y: job j = expert j % 10 of row j / 10; slot[j] < 0: not on this card (its output is zero, the host adds it)
-__global__ void __launch_bounds__(256) w1_k(const uint8_t* __restrict__ pool, size_t slot_bytes, const int* __restrict__ slot, const float* __restrict__ x, float* __restrict__ a, int ff) {
-    __shared__ __align__(16) uint16_t xs[LAT];
-    const int j = blockIdx.y, r = blockIdx.x * 32 + (threadIdx.x >> 3), l = threadIdx.x & 7;
-    if (slot[j] < 0) return;
-    for (int i = threadIdx.x; i < LAT; i += 256) xs[i] = (uint16_t) hi16(x[(size_t) (j / TOP) * LAT + i]);
-    __syncthreads();
-    const uint8_t* e = pool + slot_bytes * slot[j];
+// blockIdx.y: job j = expert j % 10 of row j / 10; slot[j] < 0: not on this card (its output is zero, the host adds it). An expert that several rows use is read once,
+// by the first of its jobs. a [jobs][ff]
+template <int N>
+__device__ __forceinline__ void w1_rows(const uint8_t* e, const uint16_t (*xs)[LAT], const int* to, float* a, int ff) {
+    const int r = blockIdx.x * 32 + (threadIdx.x >> 3), l = threadIdx.x & 7;
     const uint4* w = (const uint4*) (e + (size_t) r * (LAT / 2));
     const uint8_t* sc = e + (size_t) ff * (LAT / 2) + (size_t) r * (LAT / 32);
-    float s = 0.f;
+    const uint4 v3[3] = {w[l], w[l + 8], w[l + 16]};
+    float s[N] = {};
 #pragma unroll
-    for (int i = l; i < LAT / 32; i += 8) s += dot32(w[i], xs + 32 * i) * (0.5f * __uint_as_float((uint32_t) sc[i] << 23));
+    for (int j = 0; j < 3; ++j) {
+        const int i = l + 8 * j;
+        const uint32_t v[4] = {v3[j].x, v3[j].y, v3[j].z, v3[j].w};
+        const float d = 0.5f * __uint_as_float((uint32_t) sc[i] << 23);
+        float g[N] = {};
 #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-    if (l == 0) a[(size_t) j * ff + r] = relu2(s, true);
-}
-__global__ void __launch_bounds__(256) w2_k(const uint8_t* __restrict__ pool, size_t slot_bytes, const int* __restrict__ slot, const float* __restrict__ a, float* __restrict__ part, int ff) {
-    __shared__ __align__(16) uint16_t xs[4096];
-    const int j = blockIdx.y, r = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
-    if (slot[j] < 0) {
-        if (l == 0) part[(size_t) j * LAT + r] = 0.f;
-        return;
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t c = v[q];
+            const float c0 = code(c), c1 = code(c >> 8), c2 = code(c >> 16), c3 = code(c >> 24), c4 = code(c >> 4), c5 = code(c >> 12), c6 = code(c >> 20), c7 = code(c >> 28);
+#pragma unroll
+            for (int m = 0; m < N; ++m) {
+                const uint2 x = *(const uint2*) &xs[m][32 * i + 4 * q], y = *(const uint2*) &xs[m][32 * i + 16 + 4 * q];
+                g[m] += c0 * lo(x.x) + c1 * up(x.x) + c2 * lo(x.y) + c3 * up(x.y);
+                g[m] += c4 * lo(y.x) + c5 * up(y.x) + c6 * lo(y.y) + c7 * up(y.y);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < N; ++m) s[m] += g[m] * d;
     }
-    for (int i = threadIdx.x; i < ff; i += 256) xs[i] = (uint16_t) hi16(a[(size_t) j * ff + i]);
+#pragma unroll
+    for (int m = 0; m < N; ++m) {
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) s[m] += __shfl_xor_sync(0xffffffffu, s[m], o);
+        if (l == 0) a[(size_t) to[m] * ff + r] = relu2(s[m], true);
+    }
+}
+__global__ void __launch_bounds__(256) w1_k(const uint8_t* __restrict__ pool, size_t slot_bytes, const int* __restrict__ slot, const float* __restrict__ x, float* __restrict__ a, int ff, int jobs) {
+    __shared__ __align__(16) uint16_t xs[4][LAT];
+    __shared__ int same[4 * TOP];
+    const int j = blockIdx.y, id = slot[j];
+    if (id < 0) return;
+    if ((int) threadIdx.x < jobs) same[threadIdx.x] = slot[threadIdx.x] == id;
+    __syncthreads();
+    int to[4], n = 0;
+    for (int i = 0; i < jobs; ++i)
+        if (same[i]) {
+            if (n == 0 && i < j) return;   // an earlier job reads it
+            to[n++] = i;
+        }
+    for (int m = 0; m < n; ++m)
+        for (int i = threadIdx.x; i < LAT; i += 256) xs[m][i] = (uint16_t) hi16(x[(size_t) (to[m] / TOP) * LAT + i]);
+    __syncthreads();
+    const uint8_t* e = pool + slot_bytes * id;
+    if (n == 1) w1_rows<1>(e, xs, to, a, ff);
+    else if (n == 2) w1_rows<2>(e, xs, to, a, ff);
+    else if (n == 3) w1_rows<3>(e, xs, to, a, ff);
+    else w1_rows<4>(e, xs, to, a, ff);
+}
+// part [jobs][W2P][768] = one of W2P runs of columns times the inner values. Four in five of those are zero, their columns are not read. A thread has 8 rows, a word a column.
+constexpr int W2P = 8;
+__global__ void __launch_bounds__(96) w2_k(const uint8_t* __restrict__ pool, size_t slot_bytes, const int* __restrict__ slot, const float* __restrict__ a, float* __restrict__ part, int ff) {
+    __shared__ float as[4096 / W2P];
+    __shared__ uint32_t mask[4096 / W2P / 32];
+    const int j = blockIdx.y, l = threadIdx.x, run = ff / W2P, c0 = blockIdx.x * run;
+    if (slot[j] < 0) return;
+    for (int g = l >> 5; g < run / 32; g += 3) {
+        const int i = g * 32 + (l & 31);
+        const float v = a[(size_t) j * ff + c0 + i];
+        as[i] = v;
+        const uint32_t m = __ballot_sync(0xffffffffu, v != 0.f);
+        if ((l & 31) == 0) mask[g] = m;
+    }
     __syncthreads();
     const uint8_t* e = pool + slot_bytes * slot[j] + (size_t) ff * (LAT / 2 + LAT / 32);
-    const uint4* w = (const uint4*) (e + (size_t) r * (ff / 2));
-    const uint8_t* sc = e + (size_t) LAT * (ff / 2) + (size_t) r * (ff / 32);
-    float s = 0.f;
-    for (int i = l; i < ff / 32; i += 32) s += dot32(w[i], xs + 32 * i) * (0.5f * __uint_as_float((uint32_t) sc[i] << 23));
-    s = wsum(s);
-    if (l == 0) part[(size_t) j * LAT + r] = s;
+    const uint32_t* w = (const uint32_t*) (e + (size_t) c0 * (LAT / 2)) + l;
+    const uint8_t* sc = e + (size_t) ff * (LAT / 2) + (size_t) (c0 / 32) * LAT;
+    const int r0 = l / 4 * 32 + l % 4 * 4;   // rows r0 .. r0 + 3 in the low nibbles, r0 + 16 .. in the high ones
+    float s[8] = {};
+    for (int g = 0; g < run / 32; ++g) {
+        uint32_t m = mask[g];
+        if (!m) continue;
+        const uint32_t e0 = *(const uint32_t*) (sc + (size_t) g * LAT + r0), e1 = *(const uint32_t*) (sc + (size_t) g * LAT + r0 + 16);
+        float f[8] = {};
+        while (m) {
+            // four columns are asked for before the first is used
+            int c[4], n = 0;
+            uint32_t v[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                c[q] = -1, v[q] = 0;
+                if (m) c[q] = g * 32 + __ffs(m) - 1, m &= m - 1, v[q] = w[(size_t) c[q] * (LAT / 8)], ++n;
+            }
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                if (q >= n) break;
+                const float x = as[c[q]];
+#pragma unroll
+                for (int b = 0; b < 4; ++b) f[b] = fmaf(code(v[q] >> (8 * b)), x, f[b]), f[4 + b] = fmaf(code(v[q] >> (8 * b + 4)), x, f[4 + b]);
+            }
+        }
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            s[b] = fmaf(f[b], 0.5f * __uint_as_float(((e0 >> (8 * b)) & 255u) << 23), s[b]);
+            s[4 + b] = fmaf(f[4 + b], 0.5f * __uint_as_float(((e1 >> (8 * b)) & 255u) << 23), s[4 + b]);
+        }
+    }
+    float* o = part + ((size_t) j * W2P + blockIdx.x) * LAT + r0;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) o[b] = s[b], o[16 + b] = s[4 + b];
 }
 // y[t] = sum over the row's experts, in router order, of w part
-__global__ void __launch_bounds__(256) wsum_k(const float* __restrict__ part, const float* __restrict__ w, float* __restrict__ y, int t) {
+__global__ void __launch_bounds__(256) wsum_k(const float* __restrict__ part, const int* __restrict__ slot, const float* __restrict__ w, float* __restrict__ y, int t) {
     const int i = blockIdx.x * 256 + threadIdx.x, r = i / LAT;
     if (r >= t) return;
     float s = 0.f;
 #pragma unroll
-    for (int j = 0; j < TOP; ++j) s = fmaf(part[(size_t) (r * TOP + j) * LAT + i % LAT], w[r * TOP + j], s);
-    y[i] = s;
-}
-// W2's columns as the host keeps them (chonk-cpu/src/cols.rs: codes [ff][24 tiles][16], a tile = 32 rows, exponents [ff / 32][768]) to a slot's rows
-__global__ void __launch_bounds__(256) w2_rows_k(const uint8_t* __restrict__ in, uint8_t* __restrict__ out, int ff) {
-    const int r = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x;   // byte j of row r: columns c and c + 16
-    if (j < ff / 2) {
-        const int c = j / 16 * 32 + j % 16, at = r / 32 * 16 + r % 16, sh = r % 32 < 16 ? 0 : 4;
-        out[(size_t) r * (ff / 2) + j] = (uint8_t) (((in[(size_t) c * (LAT / 2) + at] >> sh) & 15) | (((in[(size_t) (c + 16) * (LAT / 2) + at] >> sh) & 15) << 4));
+    for (int j = 0; j < TOP; ++j) {
+        if (slot[r * TOP + j] < 0) continue;
+        const float* p = part + (size_t) (r * TOP + j) * W2P * LAT + i % LAT;
+        float v[W2P], q = 0.f;
+#pragma unroll
+        for (int c = 0; c < W2P; ++c) v[c] = p[(size_t) c * LAT];
+#pragma unroll
+        for (int c = 0; c < W2P; ++c) q += v[c];
+        s = fmaf(q, w[r * TOP + j], s);
     }
-    if (j < ff / 32) out[(size_t) LAT * (ff / 2) + (size_t) r * (ff / 32) + j] = in[(size_t) ff * (LAT / 2) + (size_t) j * LAT + r];
+    y[i] = s;
 }
 // ---- what lets a whole token run as one graph per card: the cards meet inside kernels (xspin.cuh), the CPU follows through flags in host memory.
 // The slots of the routed experts, from the host's table (it changes only between tokens). `tell`: the host gets the routing, and the experts' input when one of
@@ -605,10 +669,10 @@ __global__ void __launch_bounds__(256) xadd_k(float* __restrict__ r, const float
         r[i + j] = first ? d[j] : bf(r[i + j] + d[j]);
     }
 }
-// The best of each row's n values in runs of n / BP: part [t][BP] = value, index
+// The best of each row's n values in runs of n / BP: part [t][BP] = value, index, sum of exp(v - value) over the run
 constexpr int BP = 64;
 __device__ __forceinline__ bool better(float v, int i, float w, int j) { return v > w || (v == w && i < j); }
-__global__ void __launch_bounds__(256) best_k(const float* __restrict__ y, int n, float2* __restrict__ part) {
+__global__ void __launch_bounds__(256) best_k(const float* __restrict__ y, int n, float4* __restrict__ part) {
     __shared__ float sv[8];
     __shared__ int si[8];
     const int run = n / BP, l = threadIdx.x;
@@ -625,28 +689,34 @@ __global__ void __launch_bounds__(256) best_k(const float* __restrict__ y, int n
     }
     if ((l & 31) == 0) sv[l >> 5] = v, si[l >> 5] = at;
     __syncthreads();
-    if (l) return;
+    v = sv[0], at = si[0];
     for (int i = 1; i < 8; ++i)
         if (better(sv[i], si[i], v, at)) v = sv[i], at = si[i];
-    part[blockIdx.y * BP + blockIdx.x] = make_float2(v, __int_as_float(blockIdx.x * run + at));
+    __syncthreads();
+    float z = 0.f;
+    for (int i = l; i < run; i += 256) z += __expf(p[i] - v);
+    z = bsum(z, sv);
+    if (l == 0) part[blockIdx.y * BP + blockIdx.x] = make_float4(v, __int_as_float(blockIdx.x * run + at), z, 0.f);
 }
-// ... then of both cards' halves of the vocabulary: tok[row] (unless null) and out[row] in host memory (unless null)
-__global__ void __launch_bounds__(BP) best_merge_k(const float2* __restrict__ part, int card, int common, int half, float* tx, float* rx, int* late, int* tok, int* out) {
-    __shared__ float2 sh[BP];
+// ... then of both cards' halves of the vocabulary: tok[row] (unless null); out[row] and its probability among these n x 2 tokens, prob[row], in host memory (unless null)
+__global__ void __launch_bounds__(BP) best_merge_k(const float4* __restrict__ part, int card, int common, int half, float* tx, float* rx, int* late, int* tok, int* out, float* prob) {
+    __shared__ float4 sh[BP];
     const int r = blockIdx.x;
     sh[threadIdx.x] = part[r * BP + threadIdx.x];
     __syncthreads();
     if (threadIdx.x) return;
-    float v = sh[0].x;
+    float v = sh[0].x, z = 0.f;
     int at = __float_as_int(sh[0].y);
     for (int i = 1; i < BP; ++i)
         if (better(sh[i].x, __float_as_int(sh[i].y), v, at)) v = sh[i].x, at = __float_as_int(sh[i].y);
+    for (int i = 0; i < BP; ++i) z += sh[i].z * __expf(sh[i].x - v);
     at += at < common ? card * common : common + card * (half - common);
-    xstore4(tx + 4 * r, make_float4(v, __int_as_float(at), 0.f, 0.f));
+    xstore4(tx + 4 * r, make_float4(v, __int_as_float(at), z, 0.f));
     const float4 o = xrecv4(rx + 4 * r, late);
+    const float top = fmaxf(v, o.x), p = 1.f / (z * __expf(v - top) + o.z * __expf(o.x - top));
     if (better(o.x, __float_as_int(o.y), v, at)) at = __float_as_int(o.y);
     if (tok) tok[r] = at;
-    if (out) out[r] = at;
+    if (out) out[r] = at, prob[r] = p;
 }
 inline int blocks(int n, int b) { return (n + b - 1) / b; }
 }  // namespace
@@ -724,15 +794,12 @@ int nemo_route(const float* logits, const float* bias, int* ids, float* w, int t
     route_k<<<t, 32, 0, AT(s)>>>(logits, bias, ids, w);
     return (int) cudaGetLastError();
 }
+// part [t][10][8][768]
 int nemo_experts(const uint8_t* pool, size_t slot_bytes, const int* slot, const float* w, const float* x, float* a, float* part, float* y, int ff, int t, void* s) {
-    if (ff % 1024 || ff > 4096) return (int) cudaErrorInvalidValue;
-    w1_k<<<dim3(ff / 32, TOP * t), 256, 0, AT(s)>>>(pool, slot_bytes, slot, x, a, ff);
-    w2_k<<<dim3(LAT / 8, TOP * t), 256, 0, AT(s)>>>(pool, slot_bytes, slot, a, part, ff);
-    wsum_k<<<blocks(t * LAT, 256), 256, 0, AT(s)>>>(part, w, y, t);
-    return (int) cudaGetLastError();
-}
-int nemo_w2_rows(const uint8_t* in, uint8_t* out, int ff, void* s) {
-    w2_rows_k<<<dim3(blocks(ff / 2, 256), LAT), 256, 0, AT(s)>>>(in, out, ff);
+    if (ff % 1024 || ff > 4096 || t > 4) return (int) cudaErrorInvalidValue;
+    w1_k<<<dim3(ff / 32, TOP * t), 256, 0, AT(s)>>>(pool, slot_bytes, slot, x, a, ff, TOP * t);
+    w2_k<<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, slot_bytes, slot, a, part, ff);
+    wsum_k<<<blocks(t * LAT, 256), 256, 0, AT(s)>>>(part, slot, w, y, t);
     return (int) cudaGetLastError();
 }
 int nemo_lookup(const int* ids, const float* w, const float* lat, const int* step, const int* table, int* slot, int t, int tell, int* ids_h, float* w_h, float* lat_h, int* flag, void* s) {
@@ -756,11 +823,11 @@ int nemo_xadd(float* r, const float* part, float* tx, float* rx, int* late, cons
     return (int) cudaGetLastError();
 }
 // y [t][n], the first n of a card's `half` rows of the head: tokens card * common .. for the first `common` of them, then 2 common + card * (half - common) .. ;
-// part [t][64][2]
-int nemo_best(const float* y, int n, int card, int common, int half, float* part, float* tx, float* rx, int* late, int* tok, int* out, int t, void* s) {
+// part [t][64][4]
+int nemo_best(const float* y, int n, int card, int common, int half, float* part, float* tx, float* rx, int* late, int* tok, int* out, float* prob, int t, void* s) {
     if (n % (BP * 256)) return (int) cudaErrorInvalidValue;
-    best_k<<<dim3(BP, t), 256, 0, AT(s)>>>(y, n, (float2*) part);
-    best_merge_k<<<t, BP, 0, AT(s)>>>((const float2*) part, card, common, half, tx, rx, late, tok, out);
+    best_k<<<dim3(BP, t), 256, 0, AT(s)>>>(y, n, (float4*) part);
+    best_merge_k<<<t, BP, 0, AT(s)>>>((const float4*) part, card, common, half, tx, rx, late, tok, out, prob);
     return (int) cudaGetLastError();
 }
 }

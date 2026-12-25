@@ -458,6 +458,8 @@ pub struct Ask {
 pub struct Window {
     /// the given tokens, then the drafts
     pub tokens: Vec<u32>,
+    /// rows that hold results: the given ones and the drafts that seemed likely enough
+    pub rows: usize,
     pub best: Vec<u32>,
     /// [rows][vocabulary]
     pub logits: Vec<f32>,
@@ -465,7 +467,7 @@ pub struct Window {
 impl Window {
     /// Of the drafts behind `given` tokens, those the model would have chosen itself.
     pub fn accepted(&self, given: usize) -> usize {
-        (given..self.tokens.len()).take_while(|&i| self.tokens[i] == self.best[i - 1]).count()
+        (given..self.rows).take_while(|&i| self.tokens[i] == self.best[i - 1]).count()
     }
 }
 pub struct State {
@@ -482,13 +484,20 @@ pub struct State {
     ready: PinnedHost<i32>,
     late: PinnedHost<i32>,
     best_h: PinnedHost<i32>,
+    sure_h: PinnedHost<f32>,
     draft_h: PinnedHost<i32>,
+    /// how sure the drafter was of each draft
+    prob_h: PinnedHost<f32>,
     cap: usize,
     pub pos: usize,
     seq: i32,
     /// rows of the last window; how many of them count (`None`: not said yet)
     last: Vec<u32>,
     kept: Option<usize>,
+    /// rows of the last window the CPU did its part for: the others hold nonsense
+    alive: usize,
+    /// A draft counts only while the drafter gives it and all before it together at least this probability; for the others no missing expert is computed.
+    pub gate: f32,
     /// let the drafter follow the conversation
     pub follow: bool,
     /// experts used / of those computed on the CPU
@@ -503,7 +512,7 @@ pub struct State {
 impl State {
     /// The first `n` rows of the last window count, the rest never happened.
     pub fn keep(&mut self, n: usize) {
-        assert!(self.kept.is_none() && n >= 1 && n <= self.last.len(), "keep {n} of {} rows", self.last.len());
+        assert!(self.kept.is_none() && n >= 1 && n <= self.alive, "keep {n} of {} rows", self.alive);
         self.kept = Some(n);
         self.pos += n;
         if let Some(w) = self.trace.as_mut().and_then(|t| t.last_mut()) {
@@ -597,7 +606,7 @@ impl<'a> Nemo<'a> {
                 lat: zeros(WIN * LATENT)?,
                 slot: dev(&[-1i32; WIN * TOP])?,
                 ea: zeros(WIN * TOP * FF)?,
-                ep: zeros(WIN * TOP * LATENT)?,
+                ep: zeros(WIN * TOP * 8 * LATENT)?,
                 ye: zeros(WIN * LATENT)?,
                 yn: zeros(WIN * LATENT)?,
                 r: zeros(WIN * DIM)?,
@@ -608,7 +617,7 @@ impl<'a> Nemo<'a> {
                 aw: zeros(WIN * NA * DSA_TOPK)?,
                 ap: zeros(WIN * NA * PARTS * (AD + 2))?,
                 head: zeros(WIN * VOCAB / 2)?,
-                best: zeros(WIN * 2 * 64)?,
+                best: zeros(WIN * 4 * 64)?,
                 fin: zeros(WIN * DIM)?,
                 dr: zeros(WIN * DIM)?,
                 dh: zeros(DIM)?,
@@ -636,7 +645,11 @@ impl<'a> Nemo<'a> {
             ready: flags(m)?,
             late: flags(1)?,
             best_h: flags(WIN)?,
+            sure_h: host(WIN)?,
             draft_h: flags(WIN)?,
+            prob_h: host(WIN)?,
+            alive: 0,
+            gate: std::env::var("WM_NEMO_GATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3),
             cap,
             pos: 0,
             seq: 0,
@@ -707,10 +720,24 @@ impl<'a> Nemo<'a> {
                 }
             }
             let t1 = Instant::now();
+            // the drafts known by now: pass p of the drafter reads draft p - 1, the model's layers read them all
+            let (passes, given) = (key.passes(), key.rows - key.drafts);
+            let known = if i < passes { i } else { key.drafts };
+            let mut p = 1.0;
+            let likely = st.prob_h.as_slice()[..known].iter().take_while(|&&q| { p *= q; p >= st.gate }).count();
+            let live = if i == 0 && passes > 0 { rows } else if i < passes { (likely == i) as usize } else { given + likely };
+            if i >= passes {
+                st.alive = live;
+            }
             ex.clear();
             let from = cold.len();
+            let mut waits = false;
             for j in 0..rows * TOP {
                 let x = m * EXPERTS + st.ids_h.as_slice()[i * WIN * TOP + j] as usize;
+                if j >= live * TOP {
+                    waits |= tier.slot(x) < 0;
+                    continue;
+                }
                 if let Some(w) = &mut trace {
                     w.push(x as u16);
                 }
@@ -719,13 +746,17 @@ impl<'a> Nemo<'a> {
                     cold.push(x);
                 }
             }
-            if !ex.is_empty() {
+            if !ex.is_empty() || waits {
                 let at = i * WIN * LATENT;
-                unsafe { tier.cpu.experts(&mut ex, &st.lat_h.as_slice()[at..][..rows * LATENT], &mut st.miss_h.as_mut_slice()[at..][..rows * LATENT]) };
+                let miss = &mut st.miss_h.as_mut_slice()[at..][..rows * LATENT];
+                miss.fill(0.0);
+                if !ex.is_empty() {
+                    unsafe { tier.cpu.experts(&mut ex, &st.lat_h.as_slice()[at..][..live * LATENT], &mut miss[..live * LATENT]) };
+                }
                 atom(&st.ready, i).store(st.seq, Release);
                 cold[from..].iter().for_each(|&x| tier.promote(x));
             }
-            st.used[0] += rows * TOP;
+            st.used[0] += live * TOP;
             st.time[1] += (t1 - t0).as_secs_f64();
             st.time[2] += t1.elapsed().as_secs_f64();
         }
@@ -815,6 +846,7 @@ impl<'a> Nemo<'a> {
         let (half, side) = (VOCAB / 2, &st.side);
         Ok(Window {
             tokens,
+            rows: st.alive,
             best: if key.head { st.best_h.as_slice()[..rows].iter().map(|&t| t as u32).collect() } else { vec![] },
             logits: if key.logits { {
                 // each card's share: common tokens, then the rest
@@ -911,7 +943,7 @@ impl<'a> Pass<'a> {
         k::matvec(&down, s.u.as_ptr(), s.part.as_mut_ptr(), DIM, t, false)
     }
     /// One run of the drafter over `t` pairs (hidden states `h`, tokens `tok`); with `next`, its choice after the last one goes there and to the host.
-    unsafe fn draft(&mut self, st: &mut State, step: *const i32, tok: *const i32, h: *const f32, t: i32, next: Option<(*mut i32, *mut i32)>) -> cu::Result<()> {
+    unsafe fn draft(&mut self, st: &mut State, step: *const i32, tok: *const i32, h: *const f32, t: i32, next: Option<(*mut i32, (*mut i32, *mut f32))>) -> cu::Result<()> {
         let en = self.en;
         let d = en.cards[self.c].draft.as_ref().unwrap();
         let (to, from) = self.place();
@@ -941,7 +973,7 @@ impl<'a> Pass<'a> {
             k::rms(dr.add((t as usize - 1) * DIM), d.out.as_ptr(), s.dh.as_mut_ptr(), D, 1, EPS)?;
             k::matvec(&en.cards[self.c].head, s.dh.as_ptr(), s.head.as_mut_ptr(), COMMON, 1, false)?;
             let (to, from) = self.place();
-            k::best(s.head.as_ptr(), COMMON as i32, self.c as i32, COMMON as i32, (VOCAB / 2) as i32, s.best.as_mut_ptr(), to, from, self.late, dev, if self.c == 0 { host } else { null_mut() }, 1)?;
+            k::best(s.head.as_ptr(), COMMON as i32, self.c as i32, COMMON as i32, (VOCAB / 2) as i32, s.best.as_mut_ptr(), to, from, self.late, dev, if self.c == 0 { host.0 } else { null_mut() }, if self.c == 0 { host.1 } else { null_mut() }, 1)?;
         }
         Ok(())
     }
@@ -952,7 +984,7 @@ impl<'a> Pass<'a> {
         let ints = st.side[c].step.as_mut_ptr();
         let given = key.rows - key.drafts;
         for p in 0..key.passes() {
-            let next = (p < key.drafts).then(|| (ints.add(TOKENS + given + p), mp(&st.draft_h, p)));
+            let next = (p < key.drafts).then(|| (ints.add(TOKENS + given + p), (mp(&st.draft_h, p), mp(&st.prob_h, p))));
             let (tok, h, n) = if p == 0 { (ints.add(PAIRS), st.side[c].fin.as_ptr(), key.pairs) } else { (ints.add(TOKENS + given + p - 1), st.side[c].dh.as_ptr(), 1) };
             self.draft(st, ints.add(3 * (p + 1)), tok, h, n as i32, next).map_err(e)?;
         }
@@ -992,7 +1024,7 @@ impl<'a> Pass<'a> {
             let half = (VOCAB / 2) as i32;
             k::matvec(&cd.head, s.fin.as_ptr(), s.head.as_mut_ptr(), VOCAB / 2, t, false).map_err(e)?;
             let (to, from) = self.place();
-            k::best(s.head.as_ptr(), half, c as i32, COMMON as i32, half, s.best.as_mut_ptr(), to, from, self.late, null_mut(), if c == 0 { mp(&st.best_h, 0) } else { null_mut() }, t).map_err(e)?;
+            k::best(s.head.as_ptr(), half, c as i32, COMMON as i32, half, s.best.as_mut_ptr(), to, from, self.late, null_mut(), if c == 0 { mp(&st.best_h, 0) } else { null_mut() }, if c == 0 { mp(&st.sure_h, 0) } else { null_mut() }, t).map_err(e)?;
             if key.logits {
                 cu::copy_d2h_async(&s.head_h, 0, &s.head, key.rows * VOCAB / 2).map_err(e)?;
             }

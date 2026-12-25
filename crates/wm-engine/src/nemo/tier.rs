@@ -22,8 +22,6 @@ struct Mover {
     devs: [i32; 2],
     ram: LockedRam,
     vram: [usize; 2],
-    /// W2's columns on their way to rows, per card; a card's copies follow each other on one stream
-    stage: [DeviceBuffer<u8>; 2],
     streams: [*mut c_void; 2],
     /// per copy under way: its end on each card, valid once `sent`
     done: Vec<[Event; 2]>,
@@ -111,7 +109,6 @@ impl Tier {
             Ok([on(0)?, on(1)?])
         };
         let vram = two(&|_| DeviceBuffer::new(slots * SLOT).map_err(e))?;
-        let stage = two(&|_| DeviceBuffer::new(SLOT / 2).map_err(e))?;
         let ev = || -> R<[Event; 2]> {
             let on = |c: usize| { cu::set_device(devs[c]).map_err(e)?; Event::new().map_err(e) };
             Ok([on(0)?, on(1)?])
@@ -119,7 +116,7 @@ impl Tier {
         let st = |c: usize| { cu::set_device(devs[c]).map_err(e)?; cu::stream_new().map_err(e) };
         let streams = [st(0)?, st(1)?];
         let mv = Arc::new(Mover {
-            devs, ram, vram: [vram[0].as_ptr() as usize, vram[1].as_ptr() as usize], stage, streams,
+            devs, ram, vram: [vram[0].as_ptr() as usize, vram[1].as_ptr() as usize], streams,
             done: (0..FLIGHT).map(|_| ev()).collect::<R<_>>()?, sent: (0..FLIGHT).map(|_| AtomicBool::new(false)).collect(), failed: AtomicBool::new(false),
         });
         let (jobs, todo) = mpsc::channel::<Copy>();
@@ -223,6 +220,9 @@ impl Tier {
         }
         Ok(())
     }
+    pub fn slot(&self, x: usize) -> i32 {
+        self.slot.as_slice()[x]
+    }
     /// One use of expert `x`; its slot or -1.
     pub fn used(&mut self, x: usize) -> i32 {
         self.heat[x] += self.unit;
@@ -267,15 +267,14 @@ impl Mover {
             cu::set_device(self.devs[c]).map_err(e)?;
             let st = self.streams[c];
             let (row, ex, col, grp) = (LATENT / 2, LATENT / 32, LATENT / 2, FF / 32 * LATENT);
-            let (slot, stage) = ((self.vram[c] + f.slot * SLOT) as *mut u8, self.stage[c].as_ptr() as *mut u8);
-            // SAFETY: the slot and the stage belong to this copy until `done` (the stage: in stream order), the engine keeps both allocated
+            let slot = (self.vram[c] + f.slot * SLOT) as *mut u8;
+            // SAFETY: the slot belongs to this copy until `done`, the engine keeps the pool allocated
             unsafe {
-                let put = |to: *mut u8, from: usize, n: usize| self.ram.copy_to(st, to, at + from, n).map_err(e);
-                put(slot, c * FF * row, FF * row)?;
-                put(slot.add(FF * row), 4096 * row + c * FF * ex, FF * ex)?;
-                put(stage, W1 + c * FF * col, FF * col)?;
-                put(stage.add(FF * col), W1 + CODES + c * grp, grp)?;
-                k::w2_rows_on(st, stage, slot.add(SLOT / 2), FF).map_err(e)?;
+                let put = |to: usize, from: usize, n: usize| self.ram.copy_to(st, slot.add(to), at + from, n).map_err(e);
+                put(0, c * FF * row, FF * row)?;
+                put(FF * row, 4096 * row + c * FF * ex, FF * ex)?;
+                put(SLOT / 2, W1 + c * FF * col, FF * col)?;
+                put(SLOT / 2 + FF * col, W1 + CODES + c * grp, grp)?;
             }
             self.done[f.id][c].record_on(st).map_err(e)?;
         }
