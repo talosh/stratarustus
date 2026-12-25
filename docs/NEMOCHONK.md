@@ -64,6 +64,21 @@ On 16 GB a window of three rows takes ~16 ms: ~6.2 waiting for routings, 6-9 on 
 
 Qwen4 must stay bitwise the same after every step that touches shared code.
 
+## Next steps for 2x 16 GB without NVLink (2026-12-25)
+
+Now: replies 113 t/s in ~18 ms steps (NM24); prompts in windows of 4 tokens, 100-180 t/s. Measured on RTX 6000s with `WM_NVLINK=0`; two RTX 5000s have two thirds of their units and memory speed. Gains are estimates.
+
+| # | Step | Expected | Quality |
+|---|---|---|---|
+| 1 | Chunked prompt reading through page-locked RAM. Exchange the last matrix's BF16 inputs instead of f32 partial sums (~324 KB a token instead of 1.1 MB); each card then computes both halves and adds them as now, so the result should be bitwise that of the NVLink path. The other card's halves (~565 MB) stay in RAM and are unpacked once a chunk; data comes in through a pulling kernel, never DMA behind expert copies | prompts 7-10x | same |
+| 2 | Output layer in two steps: a 2-bit copy (~100 MB a card) picks candidates, their exact rows are computed; the exact rows can live in RAM (~300 more expert slots). Also lets the drafter choose from the whole vocabulary | -1.5 ms, +4 % drafts taken | exact pick with a measured margin; the tail's probabilities when sampling with plain top-p are approximate |
+| 3 | Launch the next step while the current one ends (its first kernel waits for a flag); merge small kernels (router + latent-down, reads into products); send partial sums as they are computed | -1.5 ms | same |
+| 4 | W1 of less-used experts in VRAM, W2 on the CPU (NM26) | -1 ms | same |
+| 5 | Drafts copied from the text itself when it repeats | up to ~1.7x on code, JSON and quotes, nothing on prose | same |
+| 6 | 8-bit trunk, int8 with a scale per 32, tensor-core kernel | ~+15 %, 640 more slots | lossy (NM28), owner's decision |
+
+Not worth it: whole experts over PCIe in replies (280 us against ~130 on the CPU), direct PCIe access between the cards (HARDWARE.md: 2000x slower on this chipset), tighter packing of the experts (NM18), fetching by predicted routing (NM27).
+
 ## Compaction rules (state 2026-12-25)
 
 This branch starts at `origin/seamless` b2391e7 and holds UR5K-3 to UR5K-9. **The UR5K-8/9 rules are off unless set**; `bench/p5k/update.sh` sets them on the RTX 5000 machine:
