@@ -1,0 +1,535 @@
+Subject: nemochonk: SSSE3 + SSE4.1 CPU expert kernels for x86 CPUs without AVX
+
+Upstream's NemoChonk runtimes compute experts that are not in VRAM on the CPU with AVX2 / AVX-512 / AVX1
+kernels and fall back to scalar code on the Xeon X5680 / X5690 (SSE4.2 only). This adds SSE4.1 kernels:
+MXFP4 in strata-nemochonk (GGUF), MXFP4 + S3_K + S2_E8P + activation + FWHT128 in ncx (.strata packs).
+Weights are decoded to exact float32; activations stay float32. 3x (MXFP4) to 19x (S2_E8P) faster, see NC6.
+CPUs with AVX are unaffected. Off: NCX_CPU_ISA=scalar (ncx), STRATA_NC_CPU_ISA=scalar (strata-nemochonk).
+Base: upstream 64056e7d7 (after v0.2.42), not the pin in UPSTREAM.lock: tools/upstream.sh does not apply it.
+
+diff --git a/engine/src/nemochonk/CMakeLists.txt b/engine/src/nemochonk/CMakeLists.txt
+index 4c2a3f537..0cb80b9a2 100644
+--- a/engine/src/nemochonk/CMakeLists.txt
++++ b/engine/src/nemochonk/CMakeLists.txt
+@@ -105,6 +105,7 @@ if(_nc_is_x86)
+   # Isolate AVX2+FMA+F16C strictly to runtime-dispatched x86 TUs (never compile baseline TUs or sk_codecs.cpp unconditionally with AVX2)
+   list(APPEND _nc_core_srcs
+     nc_cpu_mxfp4_avx2.cpp
++    nc_cpu_mxfp4_sse41.cpp
+     nc_sk_dispatch.cpp
+     ${_engine_root}/src/quant/sk_codecs_base.cpp
+     ${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp
+@@ -141,12 +142,13 @@ endif()
+ 
+ # Per-TU SIMD flags: baseline ISA on nc_cpu_mxfp4.cpp, nc_sk_dispatch.cpp, sk_codecs_base.cpp; AVX2+FMA+F16C isolated in AVX2 TUs only
+ if(_nc_is_x86)
+-  target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1 STRATA_SK_X86_TIERS=1)
++  target_compile_definitions(nemochonk_core PRIVATE NC_HAVE_AVX2_TU=1 NC_HAVE_SSE41_TU=1 STRATA_SK_X86_TIERS=1)
+   if(MSVC)
+     set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+     set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+   else()
+     set_source_files_properties(nc_cpu_mxfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c")
++    set_source_files_properties(nc_cpu_mxfp4_sse41.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mssse3;-msse4.1")
+     set_source_files_properties(${_engine_root}/src/quant/sk_codecs_base.cpp PROPERTIES
+                                 COMPILE_OPTIONS "-O3;-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
+     set_source_files_properties(${_engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES
+@@ -257,10 +259,10 @@ endif()
+ set(_ncx_cpuexp_srcs ncx/ncx_cpu_expert.cpp)
+ if(_nc_is_x86)
+   list(APPEND _ncx_cpuexp_srcs ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_avx512.cpp
+-       ncx/ncx_cpu_expert_avx512vnni.cpp ncx/ncx_cpu_expert_iq_avx2.cpp ncx/ncx_cpu_expert_iq_avx512.cpp)
++       ncx/ncx_cpu_expert_sse41.cpp ncx/ncx_cpu_expert_avx512vnni.cpp ncx/ncx_cpu_expert_iq_avx2.cpp ncx/ncx_cpu_expert_iq_avx512.cpp)
+ endif()
+ add_library(ncx_cpuexp STATIC ${_ncx_cpuexp_srcs})
+-target_include_directories(ncx_cpuexp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/include)
++target_include_directories(ncx_cpuexp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/ncx ${_engine_root}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+ target_compile_features(ncx_cpuexp PUBLIC cxx_std_20)
+ target_link_libraries(ncx_cpuexp PUBLIC Threads::Threads)
+ if(_nc_is_x86)
+@@ -272,6 +274,7 @@ if(_nc_is_x86)
+     set_source_files_properties(ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES
+                                 COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx2;-mfma;-mf16c;-mbmi2")
+     target_compile_options(ncx_cpuexp PRIVATE -O3)
++    set_source_files_properties(ncx/ncx_cpu_expert_sse41.cpp PROPERTIES COMPILE_OPTIONS "-mssse3;-msse4.1")
+     set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+     set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp ncx/ncx_cpu_expert_iq_avx512.cpp PROPERTIES
+                                 COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx2;-mfma;-mf16c;-mbmi2")
+diff --git a/engine/src/nemochonk/nc_cpu_mxfp4.cpp b/engine/src/nemochonk/nc_cpu_mxfp4.cpp
+index 608d761ec..fcf1ff404 100644
+--- a/engine/src/nemochonk/nc_cpu_mxfp4.cpp
++++ b/engine/src/nemochonk/nc_cpu_mxfp4.cpp
+@@ -4,6 +4,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ 
+ #if defined(__linux__)
+@@ -62,8 +63,34 @@ bool nc_cpu_has_avx2() noexcept {
+ #endif
+ }
+ 
++#if defined(NC_HAVE_SSE41_TU)
++// nc_cpu_mxfp4_sse41.cpp
++float nc_mxfp4_dot_f32_sse41_impl(const uint8_t* packed_row, const uint8_t* scale_row, const float* x, int K) noexcept;
++void nc_mxfp4_row_multi_tok_sse41_impl(const uint8_t* packed_row, const uint8_t* scale_row, const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
++void nc_f32_to_bf16_sse41_impl(const float* src, uint16_t* dst, size_t n) noexcept;
++
++// SSSE3 + SSE4.1 path for x86 CPUs without AVX2; STRATA_NC_CPU_ISA=scalar turns it off
++static bool nc_cpu_has_sse41() noexcept {
++    static const bool ok = [] {
++        const char* e = std::getenv("STRATA_NC_CPU_ISA");
++        if (e && !std::strcmp(e, "scalar")) return false;
++#if defined(_MSC_VER) && !defined(__clang__)
++        int r[4] = {0, 0, 0, 0};
++        __cpuid(r, 1);
++        return ((r[2] >> 19) & 1) && ((r[2] >> 9) & 1);
++#else
++        return __builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("ssse3");
++#endif
++    }();
++    return ok;
++}
++#endif
++
+ const char* active_mxfp4_cpu_isa() noexcept {
+     if (nc_cpu_has_avx2()) return "avx2-fma";
++#if defined(NC_HAVE_SSE41_TU)
++    if (nc_cpu_has_sse41()) return "sse4.1";
++#endif
+ #if defined(__aarch64__) || defined(_M_ARM64)
+     return "neon";
+ #else
+@@ -171,6 +198,9 @@ float mxfp4_dot_f32_avx2(const uint8_t* packed_row, const uint8_t* scale_row,
+         return nc_mxfp4_dot_f32_avx2_impl(packed_row, scale_row, x, K);
+     }
+ #endif
++#if defined(NC_HAVE_SSE41_TU)
++    if (nc_cpu_has_sse41()) return nc_mxfp4_dot_f32_sse41_impl(packed_row, scale_row, x, K);
++#endif
+ #if defined(__aarch64__) || defined(_M_ARM64)
+     return mxfp4_dot_f32_neon(packed_row, scale_row, x, K);
+ #else
+@@ -208,6 +238,12 @@ static inline void mxfp4_row_multi_tok(
+     }
+ #else
+     (void)use_avx2;
++#endif
++#if defined(NC_HAVE_SSE41_TU)
++    if (nc_cpu_has_sse41()) {
++        nc_mxfp4_row_multi_tok_sse41_impl(packed_row, scale_row, x_ptrs, cnt, K, out_m);
++        return;
++    }
+ #endif
+     for (int m = 0; m < cnt; ++m) {
+         out_m[m] = mxfp4_dot_f32_avx2(packed_row, scale_row, x_ptrs[m], K);
+@@ -514,6 +550,12 @@ void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept {
+         nc_f32_to_bf16_avx2_impl(src, dst, n);
+         return;
+     }
++#endif
++#if defined(NC_HAVE_SSE41_TU)
++    if (nc_cpu_has_sse41()) {
++        nc_f32_to_bf16_sse41_impl(src, dst, n);
++        return;
++    }
+ #endif
+     for (size_t i = 0; i < n; ++i) {
+         uint32_t u = 0;
+diff --git a/engine/src/nemochonk/nc_cpu_mxfp4_sse41.cpp b/engine/src/nemochonk/nc_cpu_mxfp4_sse41.cpp
+new file mode 100644
+index 000000000..2257cf064
+--- /dev/null
++++ b/engine/src/nemochonk/nc_cpu_mxfp4_sse41.cpp
+@@ -0,0 +1,66 @@
++// engine/src/nemochonk/nc_cpu_mxfp4_sse41.cpp - Isolated SSSE3 + SSE4.1 translation unit for the MXFP4 CPU experts (x86 CPUs without AVX2).
++// Compiled with -mssse3 -msse4.1 only, called strictly behind nc_cpu_has_sse41(). Same weights and activations as the scalar path (float32), another
++// summation order. K-quant and S_K experts keep their scalar / SSE2 paths.
++#include "nc_cpu_mxfp4.hpp"
++#include "nc_sse41_decode.hpp"
++
++#include <cstring>
++
++namespace strata::nemochonk {
++using namespace sse41;
++
++namespace {
++inline float e8m0(uint8_t e) noexcept {
++    const uint32_t bits = static_cast<uint32_t>(e) << 23;
++    float f;
++    std::memcpy(&f, &bits, sizeof f);
++    return f;
++}
++}  // namespace
++
++float nc_mxfp4_dot_f32_sse41_impl(const uint8_t* packed_row, const uint8_t* scale_row, const float* x, int K) noexcept {
++    const Lut16 t = lut_e2m1();
++    __m128 acc = _mm_setzero_ps();
++    for (int b = 0; b < (K >> 5); ++b) {
++        if (scale_row[b] == 0) continue;
++        __m128 w[8];
++        nib32_to_ps(packed_row + (b << 4), t, w);
++        acc = _mm_add_ps(acc, _mm_mul_ps(dot_block<8>(w, x + (b << 5)), _mm_set1_ps(e8m0(scale_row[b]))));
++    }
++    return hsum4(acc);
++}
++
++void nc_mxfp4_row_multi_tok_sse41_impl(const uint8_t* packed_row, const uint8_t* scale_row, const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept {
++    const Lut16 t = lut_e2m1();
++    __m128 acc[8];
++    for (int m = 0; m < cnt; ++m) acc[m] = _mm_setzero_ps();
++    for (int b = 0; b < (K >> 5); ++b) {
++        if (scale_row[b] == 0) continue;
++        __m128 w[8];
++        nib32_to_ps(packed_row + (b << 4), t, w);
++        const __m128 s = _mm_set1_ps(e8m0(scale_row[b]));
++        for (int m = 0; m < cnt; ++m) acc[m] = _mm_add_ps(acc[m], _mm_mul_ps(dot_block<8>(w, x_ptrs[m] + (b << 5)), s));
++    }
++    for (int m = 0; m < cnt; ++m) out_m[m] = hsum4(acc[m]);
++}
++
++void nc_f32_to_bf16_sse41_impl(const float* src, uint16_t* dst, size_t n) noexcept {
++    const __m128i abs_m = _mm_set1_epi32(0x7FFFFFFF), inf = _mm_set1_epi32(0x7F800000), rnd = _mm_set1_epi32(0x7FFF);
++    const __m128i one = _mm_set1_epi32(1), qnan = _mm_set1_epi32(0x0040);
++    auto cv = [&](const float* p) {
++        const __m128i v = _mm_loadu_si128((const __m128i*)p), h = _mm_srli_epi32(v, 16);
++        const __m128i r = _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(v, rnd), _mm_and_si128(h, one)), 16);
++        return _mm_blendv_epi8(r, _mm_or_si128(h, qnan), _mm_cmpgt_epi32(_mm_and_si128(v, abs_m), inf));
++    };
++    size_t i = 0;
++    for (; i + 8 <= n; i += 8) _mm_storeu_si128((__m128i*)(dst + i), _mm_packus_epi32(cv(src + i), cv(src + i + 4)));
++    if (i < n) {
++        float in[8] = {};
++        uint16_t out[8];
++        std::memcpy(in, src + i, (n - i) * 4);
++        _mm_storeu_si128((__m128i*)out, _mm_packus_epi32(cv(in), cv(in + 4)));
++        std::memcpy(dst + i, out, (n - i) * 2);
++    }
++}
++
++}  // namespace strata::nemochonk
+diff --git a/engine/src/nemochonk/nc_sse41_decode.hpp b/engine/src/nemochonk/nc_sse41_decode.hpp
+new file mode 100644
+index 000000000..4c6e79148
+--- /dev/null
++++ b/engine/src/nemochonk/nc_sse41_decode.hpp
+@@ -0,0 +1,61 @@
++// nc_sse41_decode.hpp - 4-bit index -> float32 weight decode for x86 CPUs without AVX (Nehalem / Westmere and later, SSSE3 + SSE4.1).
++// Included only by TUs compiled with -msse4.1. Every weight value of MXFP4 (E2M1), S3_K and S2_E8P has at most 8 significant bits, so the upper 16 bits of
++// its float32 hold it exactly: two pshufb tables give those bits and an unpack against zero gives the float. No cvtdq2ps, which shares port 1 with addps there.
++#pragma once
++#include <smmintrin.h>
++#include <tmmintrin.h>
++
++#include <cstdint>
++
++namespace strata::nemochonk::sse41 {
++
++struct Lut16 { __m128i lo, hi; };  // low / high byte of the bf16 pattern of the 16 values
++
++inline Lut16 lut_e2m1() {  // 0 .5 1 1.5 2 3 4 6, then the negatives
++    return {_mm_setr_epi8(0, 0, (char)0x80, (char)0xC0, 0, 0x40, (char)0x80, (char)0xC0, 0, 0, (char)0x80, (char)0xC0, 0, 0x40, (char)0x80, (char)0xC0),
++            _mm_setr_epi8(0, 0x3F, 0x3F, 0x3F, 0x40, 0x40, 0x40, 0x40, (char)0x80, (char)0xBF, (char)0xBF, (char)0xBF, (char)0xC0, (char)0xC0, (char)0xC0, (char)0xC0)};
++}
++inline Lut16 lut_s3() {  // q - 3.5, q = 0..7 (index bit 3 is never set)
++    return {_mm_setr_epi8(0x60, 0x20, (char)0xC0, 0, 0, (char)0xC0, 0x20, 0x60, 0, 0, 0, 0, 0, 0, 0, 0),
++            _mm_setr_epi8((char)0xC0, (char)0xC0, (char)0xBF, (char)0xBF, 0x3F, 0x3F, 0x40, 0x40, 0, 0, 0, 0, 0, 0, 0, 0)};
++}
++
++// 8 bf16 patterns -> 8 floats
++inline void bf16_to_ps(__m128i h, __m128* w) {
++    const __m128i z = _mm_setzero_si128();
++    w[0] = _mm_castsi128_ps(_mm_unpacklo_epi16(z, h));
++    w[1] = _mm_castsi128_ps(_mm_unpackhi_epi16(z, h));
++}
++// 16 indices (one per byte, 0..15) -> 16 floats in the same order
++inline void idx16_to_ps(__m128i q, const Lut16& t, __m128* w) {
++    const __m128i lo = _mm_shuffle_epi8(t.lo, q), hi = _mm_shuffle_epi8(t.hi, q);
++    bf16_to_ps(_mm_unpacklo_epi8(lo, hi), w);
++    bf16_to_ps(_mm_unpackhi_epi8(lo, hi), w + 2);
++}
++// 32 packed nibbles (low nibble first) -> 32 floats
++inline void nib32_to_ps(const uint8_t* p, const Lut16& t, __m128* w) {
++    const __m128i m = _mm_set1_epi8(0x0F), raw = _mm_loadu_si128((const __m128i*)p);
++    const __m128i lo = _mm_and_si128(raw, m), hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m);
++    idx16_to_ps(_mm_unpacklo_epi8(lo, hi), t, w);
++    idx16_to_ps(_mm_unpackhi_epi8(lo, hi), t, w + 4);
++}
++
++inline float hsum4(__m128 v) {
++    v = _mm_add_ps(v, _mm_movehl_ps(v, v));
++    return _mm_cvtss_f32(_mm_add_ss(v, _mm_shuffle_ps(v, v, 1)));
++}
++// sum over V vectors of w[i] * x[4i..], V a multiple of 4 (four chains: addps has a latency of 3)
++template <int V>
++inline __m128 dot_block(const __m128* w, const float* x) {
++    __m128 a = _mm_mul_ps(w[0], _mm_loadu_ps(x)), b = _mm_mul_ps(w[1], _mm_loadu_ps(x + 4));
++    __m128 c = _mm_mul_ps(w[2], _mm_loadu_ps(x + 8)), d = _mm_mul_ps(w[3], _mm_loadu_ps(x + 12));
++    for (int i = 4; i < V; i += 4) {
++        a = _mm_add_ps(a, _mm_mul_ps(w[i], _mm_loadu_ps(x + 4 * i)));
++        b = _mm_add_ps(b, _mm_mul_ps(w[i + 1], _mm_loadu_ps(x + 4 * i + 4)));
++        c = _mm_add_ps(c, _mm_mul_ps(w[i + 2], _mm_loadu_ps(x + 4 * i + 8)));
++        d = _mm_add_ps(d, _mm_mul_ps(w[i + 3], _mm_loadu_ps(x + 4 * i + 12)));
++    }
++    return _mm_add_ps(_mm_add_ps(a, b), _mm_add_ps(c, d));
++}
++
++}  // namespace strata::nemochonk::sse41
+diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp b/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
+index dd050d509..7c7630925 100644
+--- a/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
++++ b/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
+@@ -53,6 +53,10 @@ void Tables::build(const uint8_t* e8p) {
+             e8p_mag[i][k] = (float)e8p[i * 8 + k];
+             sign8[i][k] = ((i >> k) & 1) ? 0x80000000u : 0u;
+             s3_hi[i][k] = ((i >> k) & 1) ? 4.0f : 0.0f;
++            uint32_t mag_bits;
++            std::memcpy(&mag_bits, &e8p_mag[i][k], 4);
++            e8p_bf16[i][k] = (uint16_t)(mag_bits >> 16);
++            sign16[i][k] = (uint16_t)(sign8[i][k] >> 16);
+         }
+         for (int k = 0; k < 4; ++k) s3_lo[i][k] = (float)((i >> (2 * k)) & 3) - 3.5f;
+         mx_one[i] = i == 255 ? 0.0f : std::ldexp(1.0f, i - 127);
+@@ -168,6 +172,7 @@ bool cpu_has(const char* what) {
+     int r1[4], r7[4];
+     __cpuid(r1, 1);
+     __cpuidex(r7, 7, 0);
++    if (!std::strcmp(what, "sse41")) return ((r1[2] >> 19) & 1) && ((r1[2] >> 9) & 1);  // needs no OS support
+     const bool osxsave = (r1[2] >> 27) & 1;
+     if (!osxsave) return false;
+     const unsigned long long xcr0 = _xgetbv(0);
+@@ -182,6 +187,7 @@ bool cpu_has(const char* what) {
+     return false;
+ #elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+     __builtin_cpu_init();
++    if (!std::strcmp(what, "sse41")) return __builtin_cpu_supports("sse4.1") && __builtin_cpu_supports("ssse3");
+     if (!std::strcmp(what, "avx1"))
+         return __builtin_cpu_supports("avx") && __builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("ssse3");
+     if (!std::strcmp(what, "avx2")) return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+@@ -389,7 +395,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
+     if (const char* s = std::getenv("NCX_CPU_ITEMS")) I.items_per_thread = std::max(1, std::atoi(s));
+     const char* force = std::getenv("NCX_CPU_ISA");
+     if (!(force && force_isa(force))) {
+-        if (!force_isa("avx512") && !force_isa("avx2") && !force_isa("avx1")) force_isa("scalar");
++        if (!force_isa("avx512") && !force_isa("avx2") && !force_isa("avx1") && !force_isa("sse41")) force_isa("scalar");
+     }
+     if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
+     if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
+@@ -421,6 +427,9 @@ bool NcxCpuExpertPool::force_isa(const char* name) {
+     if ((!std::strcmp(name, "avx1") || !std::strcmp(name, "avx")) && cpu_has("avx1")) {
+         I.dot = rows_dot_avx1; I.dotm = rows_dot_m_avx1; I.post = post128_avx1; I.isa_name = "avx1"; I.use_q = false; return true;
+     }
++    if (!std::strcmp(name, "sse41") && cpu_has("sse41")) {
++        I.dot = rows_dot_sse41; I.dotm = rows_dot_m_sse41; I.post = post128_sse41; I.isa_name = "sse41"; I.use_q = false; return true;
++    }
+ #endif
+     return false;
+ }
+diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp b/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp
+index c4373d2c2..4d7c33bae 100644
+--- a/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp
++++ b/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp
+@@ -46,6 +46,8 @@ struct Tables {
+     alignas(64) float s3_hi[256][8];       // 4.0 where bit k of the byte is set
+     alignas(64) float mx_half[256];        // 0.5 * 2^(e-127): pairs with the 2x E2M1 int8 LUT
+     alignas(64) float mx_one[256];         // 2^(e-127)
++    alignas(16) uint16_t e8p_bf16[256][8]; // upper 16 bits of e8p_mag (integers up to 255: exact), for the SSE4.1 kernels
++    alignas(16) uint16_t sign16[256][8];   // upper 16 bits of sign8
+     uint8_t e8p_raw[256 * 8];
+     void build(const uint8_t* e8p);
+ };
+@@ -64,6 +66,7 @@ void post128_scalar(float* h, int mode);
+ void post128_avx2(float* h, int mode);
+ void post128_avx512(float* h, int mode);
+ void post128_avx1(float* h, int mode);
++void post128_sse41(float* h, int mode);
+ #endif
+ 
+ // multi-RHS: outs[m][i] = dot(row r0+i, xs[m]) for m < M (M tokens routed to the same expert; weights decoded once)
+@@ -78,6 +81,8 @@ void rows_dot_m_avx2(const Tables& T, int code, const uint8_t* base, int rows, i
+                      const float* const* xs, int M, float* const* outs);
+ void rows_dot_m_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                        const float* const* xs, int M, float* const* outs);
++void rows_dot_m_sse41(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
++                      const float* const* xs, int M, float* const* outs);
+ void rows_dot_m_avx1(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                      const float* const* xs, int M, float* const* outs);
+ #endif
+@@ -129,6 +134,8 @@ void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int
+                    float* out);
+ void rows_dot_avx512(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
+                      float* out);
++void rows_dot_sse41(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
++                    float* out);
+ void rows_dot_avx1(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
+                    float* out);
+ void rows_dot_iq_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
+diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_sse41.cpp b/engine/src/nemochonk/ncx/ncx_cpu_expert_sse41.cpp
+new file mode 100644
+index 000000000..be7b41056
+--- /dev/null
++++ b/engine/src/nemochonk/ncx/ncx_cpu_expert_sse41.cpp
+@@ -0,0 +1,148 @@
++// ncx_cpu_expert_sse41.cpp - SSSE3 + SSE4.1 row kernels for the CPU expert path (x86 CPUs without AVX: Nehalem, Westmere, early Atom / Pentium).
++// Compiled with -mssse3 -msse4.1 only, chosen at runtime (NCX_CPU_ISA=sse41). Float activations, the codecs of the AVX kernels: S2_E8P, S3_K, MXFP4.
++#include "ncx_cpu_expert_impl.hpp"
++#include "nc_sse41_decode.hpp"
++
++namespace ncx::cpux {
++using namespace strata::nemochonk::sse41;
++
++namespace {
++
++// Row cursors: decode(b, w) writes block b of the row (W weights, W / 4 vectors, unscaled) and returns its scale
++struct RowMX {
++    static constexpr int W = 32;
++    const Tables& T; const uint8_t *w4, *sc; Lut16 t = lut_e2m1();
++    RowMX(const Tables& T_, const uint8_t* base, int rows, int K, int r)
++        : T(T_), w4(base + (size_t)r * (size_t)(K >> 1)), sc(base + (size_t)rows * (size_t)(K >> 1) + (size_t)r * (size_t)(K >> 5)) {}
++    float decode(int b, __m128* w) const { nib32_to_ps(w4 + 16 * b, t, w); return sc[b] ? T.mx_one[sc[b]] : 0.f; }  // 2^-127 is a denormal: 0
++};
++inline float sb_scale(const uint8_t* sb, int j) { return ld_half_le(sb) * ((float)sb[2 + j] * (1.0f / 255.0f)); }
++struct RowS3 {
++    static constexpr int W = 64;
++    const uint8_t* p; Lut16 t = lut_s3();
++    RowS3(const Tables&, const uint8_t* base, int, int K, int r) : p(base + (size_t)r * (size_t)(K >> 8) * 102) {}
++    float decode(int b, __m128* w) const {
++        const uint8_t* sb = p + (size_t)(b >> 2) * 102;
++        const int j = b & 3;
++        // element 4i + k: bits 2k..2k+1 of lo[i] and bit k of nibble i of hi
++        const __m128i lo = _mm_loadu_si128((const __m128i*)(sb + 6 + 16 * j)), h8 = _mm_loadl_epi64((const __m128i*)(sb + 70 + 8 * j));
++        const __m128i nm = _mm_set1_epi8(0x0F), m3 = _mm_set1_epi8(3), m4 = _mm_set1_epi8(4);
++        const __m128i h = _mm_unpacklo_epi8(_mm_and_si128(h8, nm), _mm_and_si128(_mm_srli_epi16(h8, 4), nm));
++        const __m128i i0 = _mm_or_si128(_mm_and_si128(lo, m3), _mm_and_si128(_mm_slli_epi16(h, 2), m4));
++        const __m128i i1 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(lo, 2), m3), _mm_and_si128(_mm_slli_epi16(h, 1), m4));
++        const __m128i i2 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(lo, 4), m3), _mm_and_si128(h, m4));
++        const __m128i i3 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(lo, 6), m3), _mm_and_si128(_mm_srli_epi16(h, 1), m4));
++        const __m128i al = _mm_unpacklo_epi8(i0, i1), ah = _mm_unpackhi_epi8(i0, i1), bl = _mm_unpacklo_epi8(i2, i3), bh = _mm_unpackhi_epi8(i2, i3);
++        idx16_to_ps(_mm_unpacklo_epi16(al, bl), t, w);
++        idx16_to_ps(_mm_unpackhi_epi16(al, bl), t, w + 4);
++        idx16_to_ps(_mm_unpacklo_epi16(ah, bh), t, w + 8);
++        idx16_to_ps(_mm_unpackhi_epi16(ah, bh), t, w + 12);
++        return sb_scale(sb, j);
++    }
++};
++struct RowE8 {
++    static constexpr int W = 64;
++    const Tables& T; const uint8_t* p;
++    RowE8(const Tables& T_, const uint8_t* base, int, int K, int r) : T(T_), p(base + (size_t)r * (size_t)(K >> 8) * 70) {}
++    float decode(int b, __m128* w) const {
++        const uint8_t* sb = p + (size_t)(b >> 2) * 70;
++        const uint8_t* q = sb + 6 + 16 * (b & 3);
++        for (int g = 0; g < 8; ++g)
++            bf16_to_ps(_mm_xor_si128(_mm_load_si128((const __m128i*)T.e8p_bf16[q[2 * g]]), _mm_load_si128((const __m128i*)T.sign16[q[2 * g + 1]])), w + 2 * g);
++        return sb_scale(sb, b & 3);
++    }
++};
++
++// M right-hand sides, weights decoded once. The columns are cut so that the M input pieces stay in L1; the sum of a row is carried in outs.
++template <class R, int M>
++void rows_m(const Tables& T, const uint8_t* base, int rows, int K, int r0, int nrows, const float* const* xs, float* const* outs) {
++    constexpr int W = R::W, V = W / 4;
++    const int nb = K / W;
++    const int cb = M == 1 ? nb : (6144 / M) / 256 * 256 / W;
++    for (int rr = 0; rr < nrows; rr += 16) {
++        const int re = nrows - rr < 16 ? nrows : rr + 16;
++        for (int b0 = 0; b0 < nb; b0 += cb) {
++            const int b1 = b0 + cb < nb ? b0 + cb : nb;
++            for (int i = rr; i < re; ++i) {
++                const R row(T, base, rows, K, r0 + i);
++                __m128 acc[M];
++                for (int m = 0; m < M; ++m) acc[m] = _mm_setzero_ps();
++                for (int b = b0; b < b1; ++b) {
++                    __m128 w[V];
++                    const __m128 s = _mm_set1_ps(row.decode(b, w));
++                    for (int m = 0; m < M; ++m) acc[m] = _mm_add_ps(acc[m], _mm_mul_ps(dot_block<V>(w, xs[m] + W * b), s));
++                }
++                for (int m = 0; m < M; ++m) outs[m][i] = (b0 ? outs[m][i] : 0.f) + hsum4(acc[m]);
++            }
++        }
++    }
++}
++template <class R>
++void rows_any(const Tables& T, const uint8_t* base, int rows, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs) {
++    for (; M >= 4; M -= 4, xs += 4, outs += 4) rows_m<R, 4>(T, base, rows, K, r0, nrows, xs, outs);
++    if (M == 3) rows_m<R, 3>(T, base, rows, K, r0, nrows, xs, outs);
++    else if (M == 2) rows_m<R, 2>(T, base, rows, K, r0, nrows, xs, outs);
++    else if (M == 1) rows_m<R, 1>(T, base, rows, K, r0, nrows, xs, outs);
++}
++
++// the rational tanh of the AVX kernels, 4 wide
++inline __m128 tanh4(__m128 x) {
++    auto ma = [](__m128 a, __m128 b, float c) { return _mm_add_ps(_mm_mul_ps(a, b), _mm_set1_ps(c)); };
++    x = _mm_max_ps(_mm_min_ps(x, _mm_set1_ps(7.90531110763549805f)), _mm_set1_ps(-7.90531110763549805f));
++    const __m128 x2 = _mm_mul_ps(x, x);
++    __m128 p = ma(x2, _mm_set1_ps(-2.76076847742355e-16f), 2.00018790482477e-13f);
++    p = ma(p, x2, -8.60467152213735e-11f);
++    p = ma(p, x2, 5.12229709037114e-08f);
++    p = ma(p, x2, 1.48572235717979e-05f);
++    p = ma(p, x2, 6.37261928875436e-04f);
++    p = ma(p, x2, 4.89352455891786e-03f);
++    p = _mm_mul_ps(p, x);
++    __m128 q = ma(x2, _mm_set1_ps(1.19825839466702e-06f), 1.18534705686654e-04f);
++    q = ma(q, x2, 2.26843463243900e-03f);
++    q = ma(q, x2, 4.89352518554385e-03f);
++    const __m128 tiny = _mm_cmplt_ps(_mm_andnot_ps(_mm_set1_ps(-0.0f), x), _mm_set1_ps(0.0004f));
++    return _mm_blendv_ps(_mm_div_ps(p, q), x, tiny);
++}
++
++}  // namespace
++
++void rows_dot_m_sse41(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs) {
++    if (code == DC_MX && (K & 31) == 0) rows_any<RowMX>(T, base, rows, K, r0, nrows, xs, M, outs);
++    else if (code == DC_S3 && (K & 255) == 0) rows_any<RowS3>(T, base, rows, K, r0, nrows, xs, M, outs);
++    else if (code == DC_E8P && (K & 255) == 0) rows_any<RowE8>(T, base, rows, K, r0, nrows, xs, M, outs);
++    else rows_dot_m_scalar(T, code, base, rows, K, r0, nrows, xs, M, outs);
++}
++void rows_dot_sse41(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x, float* out) {
++    rows_dot_m_sse41(T, code, base, rows, K, r0, nrows, &x, 1, &out);
++}
++
++void post128_sse41(float* h, int mode) {
++    if (mode & 1) {
++        const __m128 inv = _mm_set1_ps(1.0f / 16.0f), c = _mm_set1_ps(16.0f), z = _mm_setzero_ps();
++        for (int i = 0; i < 128; i += 4) {
++            const __m128 r = _mm_max_ps(_mm_mul_ps(c, tanh4(_mm_mul_ps(_mm_loadu_ps(h + i), inv))), z);
++            _mm_storeu_ps(h + i, _mm_mul_ps(r, r));
++        }
++    }
++    if (mode & 2) {  // same butterflies as the scalar transform, so the same floats
++        const __m128 n1 = _mm_castsi128_ps(_mm_setr_epi32(0, (int)0x80000000, 0, (int)0x80000000));
++        const __m128 n2 = _mm_castsi128_ps(_mm_setr_epi32(0, 0, (int)0x80000000, (int)0x80000000));
++        for (int i = 0; i < 128; i += 4) {
++            __m128 v = _mm_loadu_ps(h + i);
++            v = _mm_add_ps(_mm_moveldup_ps(v), _mm_xor_ps(_mm_movehdup_ps(v), n1));
++            v = _mm_add_ps(_mm_movelh_ps(v, v), _mm_xor_ps(_mm_movehl_ps(v, v), n2));
++            _mm_storeu_ps(h + i, v);
++        }
++        for (int len = 4; len < 128; len <<= 1)
++            for (int i = 0; i < 128; i += 2 * len)
++                for (int j = i; j < i + len; j += 4) {
++                    const __m128 a = _mm_loadu_ps(h + j), b = _mm_loadu_ps(h + j + len);
++                    _mm_storeu_ps(h + j, _mm_add_ps(a, b));
++                    _mm_storeu_ps(h + j + len, _mm_sub_ps(a, b));
++                }
++        const __m128 s = _mm_set1_ps(0.08838834764831845f);
++        for (int i = 0; i < 128; i += 4) _mm_storeu_ps(h + i, _mm_mul_ps(_mm_loadu_ps(h + i), s));
++    }
++}
++
++}  // namespace ncx::cpux
+diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_test.cpp b/engine/src/nemochonk/ncx/ncx_cpu_expert_test.cpp
+index 2f8d14b9b..c84608774 100644
+--- a/engine/src/nemochonk/ncx/ncx_cpu_expert_test.cpp
++++ b/engine/src/nemochonk/ncx/ncx_cpu_expert_test.cpp
+@@ -278,7 +278,7 @@ int main(int argc, char** argv) {
+ 
+     // ---- accuracy per ISA ----
+     int fails = 0;
+-    const char* isas[] = {"scalar", "avx1", "avx2", "avx512", "avx2q", "avx512q"};
++    const char* isas[] = {"scalar", "sse41", "avx1", "avx2", "avx512", "avx2q", "avx512q"};
+     std::vector<float> ycpu((size_t)NA * L);
+     std::vector<float> ybest;
+     std::string best_isa;
