@@ -2,6 +2,10 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
+- **2026-12-25 12:11, first look at UR5K-9 in production (log and journal only, nothing changed):** new conversation, 14 compactions 10:57-12:10, 0 failed, 0 emergencies, all 8 sections in every
+  memory. **But memories do not level off:** 2,543 tokens at #1, 6,117 at #7, 8,920-10,206 from #9 on (cap 10,240); #10 and #13 came out cut (3 and 6 entries put back from the memory before). `## Tool calls`
+  grows without a limit (11 entries / 107 words at #1, 62 / 1,492 at #14, 46% of the memory) while the trimming takes background sections first: from #9 to #14 Facts went 703 -> 204 words, Decisions
+  1,146 -> 366. Compactions take 276 s on average (187 s before), run 88% of the time and free 12.9K tokens each. **Open:** limit `## Tool calls` and trim it before Facts and Decisions (not built).
 - **2026-12-25 10:40 (owner-directed): production = `30c7a2c`** (engine e0c3602c as before, server 6469a40b): UR5K-9. Compaction had failed from 02:43 on (41 failures, context full at 03:57, agent stopped)
   because memories grew into the length limit. The newest record got 45 cut entries back (`records.json.bak-before-repair` is the old file). Undo: production off, `bench/p5k/update.sh undo memory3`,
   `sudo llama-ctl use rc2-144k`. **Next log review:** `EMERGENCY`, `kept from the one before`, `is kept`, `tidied`; journal `carried`, `emergency`; memory tokens against 6,144 and the cap of 10,240.
