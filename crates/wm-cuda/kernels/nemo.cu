@@ -182,7 +182,7 @@ __global__ void __launch_bounds__(256) conv_k(float* __restrict__ u, int ld, con
 // The recurrence. A block holds 8 of a head's 64 state rows, a thread one of the 128 columns. u [T][c]: q [nh][128], k [3][nh][128], v [3][nh][64] after conv_k;
 // alpha [nh] and beta [3][nh] lie in the same rows of ld values. bank [rows][nh][64][128]: the state after each row, used as conv_k's.
 __global__ void __launch_bounds__(128) gdp_k(const float* __restrict__ u, int ld, const float* __restrict__ al, const float* __restrict__ be, const float* __restrict__ aw, const float* __restrict__ dt,
-                                             float* __restrict__ bank, const int* __restrict__ step, float* __restrict__ o, int nh, int t, int all) {
+                                             float* __restrict__ bank, const int* __restrict__ step, float* __restrict__ o, int nh, int t) {
     __shared__ float sh[8][4], nr[4], vs[8];
     const int h = blockIdx.x, g = blockIdx.y * 8, d = threadIdx.x, lane = d & 31, wid = d >> 5;
     const size_t at0 = (size_t) h * DV * DK + g * DK + d, size = (size_t) nh * DV * DK;
@@ -227,11 +227,110 @@ __global__ void __launch_bounds__(128) gdp_k(const float* __restrict__ u, int ld
         dots(unit(q[h * DK + d]) * 0.08838834764831845f);
         if (d < 8) o[(size_t) i * nh * DV + h * DV + g + d] = bf(sh[d][0] + sh[d][1] + sh[d][2] + sh[d][3]);
         __syncthreads();
-        if (!all && i + 1 < t) continue;
-        float* p = bank + (all ? i * size : 0) + at0;
+        float* p = bank + i * size + at0;
 #pragma unroll
         for (int r = 0; r < 8; ++r) p[r * DK] = m[r];
     }
+}
+__global__ void pull_k(int* __restrict__ dst, const int* __restrict__ host, int n) {
+    for (int i = blockIdx.x * 1024 + threadIdx.x, e = min(n, (int) (blockIdx.x + 1) * 1024); i < e; i += 256) dst[i] = host[i];
+}
+// ---- the recurrence over a chunk. With unit keys x0, x1, x2 and unit query x3, a token does M = keep M, then M += (v_j - M x_j) b_j x_j' three times, then answers M x3.
+// All of it follows from D = M (x0 x1 x2 x3) before the token and the products x_i . x_j, so a token needs one round of sums over the columns instead of four.
+constexpr int AUX = 10;   // keep, b0 b1 b2, x0.x1, x0.x2, x1.x2, x0.x3, x1.x3, x2.x3
+__global__ void __launch_bounds__(128) gdp_prep_k(float* __restrict__ u, int ld, const float* __restrict__ al, const float* __restrict__ be, const float* __restrict__ aw, const float* __restrict__ dt,
+                                                  float* __restrict__ aux, int nh) {
+    __shared__ float sh[4][10];
+    const int h = blockIdx.x, i = blockIdx.y, d = threadIdx.x, lane = d & 31, wid = d >> 5;
+    float* q = u + (size_t) i * ld;
+    float *p[4] = {q + (nh + h) * DK + d, q + (2 * nh + h) * DK + d, q + (3 * nh + h) * DK + d, q + h * DK + d}, x[4], s[6];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        x[j] = *p[j];
+        const float v = wsum(x[j] * x[j]);
+        if (lane == 0) sh[wid][j] = v;
+    }
+    s[0] = wsum(x[0] * x[1]), s[1] = wsum(x[0] * x[2]), s[2] = wsum(x[1] * x[2]), s[3] = wsum(x[0] * x[3]), s[4] = wsum(x[1] * x[3]), s[5] = wsum(x[2] * x[3]);
+    if (lane == 0)
+#pragma unroll
+        for (int j = 0; j < 6; ++j) sh[wid][4 + j] = s[j];
+    __syncthreads();
+    float n[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        n[j] = rsqrtf(sh[0][j] + sh[1][j] + sh[2][j] + sh[3][j] + 1e-6f);
+        *p[j] = x[j] * n[j];
+    }
+    if (d) return;
+    float* o = aux + ((size_t) i * nh + h) * AUX;
+    const float a = al[(size_t) i * ld + h] + dt[h];
+    const float sp1 = a > 0.f ? a + log1pf(__expf(-a)) : log1pf(__expf(a));
+    o[0] = expf(aw[h] * sp1);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) o[1 + j] = sigm(be[(size_t) i * ld + j * nh + h]);
+    const float nn[6] = {n[0] * n[1], n[0] * n[2], n[1] * n[2], n[0] * n[3], n[1] * n[3], n[2] * n[3]};
+#pragma unroll
+    for (int j = 0; j < 6; ++j) o[4 + j] = (sh[0][4 + j] + sh[1][4 + j] + sh[2][4 + j] + sh[3][4 + j]) * nn[j];
+}
+// A block holds 8 of a head's 64 rows of M, a thread a column. Of the bank only row 0 is written: the state after the last row.
+__global__ void __launch_bounds__(128) gdp_seq_k(const float* __restrict__ u, int ld, const float* __restrict__ aux, float* __restrict__ bank, const int* __restrict__ step, float* __restrict__ o, int nh, int t) {
+    __shared__ float sh[4][32], cs[3][8];
+    const int h = blockIdx.x, g = blockIdx.y * 8, d = threadIdx.x, lane = d & 31, wid = d >> 5;
+    const size_t at0 = (size_t) h * DV * DK + g * DK + d, size = (size_t) nh * DV * DK;
+    const float* sp = bank + step[2] * size + at0;
+    float m[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) m[r] = sp[r * DK];
+    const float* q = u + h * DK + d;
+    const float* v = u + 4 * nh * DK + h * DV + g;
+    float x[4] = {q[nh * DK], q[2 * nh * DK], q[3 * nh * DK], q[0]};
+    for (int i = 0; i < t; ++i) {
+        // 32 sums (row r, vector j) over 32 lanes, all at once: lane 4 r + j ends up with its own
+        float s[32];
+#pragma unroll
+        for (int r = 0; r < 8; ++r)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) s[4 * r + j] = m[r] * x[j];
+#pragma unroll
+        for (int w = 16; w > 0; w >>= 1) {
+            const bool up = lane & w;
+#pragma unroll
+            for (int j = 0; j < w; ++j) {
+                const float keep = up ? s[j + w] : s[j], give = up ? s[j] : s[j + w];
+                s[j] = keep + __shfl_xor_sync(0xffffffffu, give, w);
+            }
+        }
+        sh[wid][lane] = s[0];
+        const float* a = aux + ((size_t) i * nh + h) * AUX;
+        const float keep = a[0];
+        __syncthreads();
+        if (d < 8) {
+            const float k = keep;
+            float e[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) e[j] = (sh[0][4 * d + j] + sh[1][4 * d + j] + sh[2][4 * d + j] + sh[3][4 * d + j]) * k;
+            const float* p = v + (size_t) i * ld + d;
+            const float c0 = (p[0] - e[0]) * a[1];
+            const float c1 = (p[nh * DV] - fmaf(c0, a[4], e[1])) * a[2];
+            const float c2 = (p[2 * nh * DV] - fmaf(c0, a[5], fmaf(c1, a[6], e[2]))) * a[3];
+            cs[0][d] = c0, cs[1][d] = c1, cs[2][d] = c2;
+            o[(size_t) i * nh * DV + h * DV + g + d] = bf(fmaf(c0, a[7], fmaf(c1, a[8], fmaf(c2, a[9], e[3]))) * 0.08838834764831845f);
+        }
+        float y[4] = {};
+        if (i + 1 < t) {
+            const float* n = q + (size_t) (i + 1) * ld;
+            y[0] = n[nh * DK], y[1] = n[2 * nh * DK], y[2] = n[3 * nh * DK], y[3] = n[0];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < 8; ++r) m[r] = fmaf(cs[0][r], x[0], fmaf(cs[1][r], x[1], fmaf(cs[2][r], x[2], m[r] * keep)));
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 4; ++j) x[j] = y[j];
+    }
+    float* p = bank + at0;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) p[r * DK] = m[r];
 }
 // o = o silu(gate), normalised per head
 __global__ void __launch_bounds__(64) gdp_norm_k(float* __restrict__ o, const float* __restrict__ z, int ld, const float* __restrict__ w, int nh, float eps) {
@@ -768,11 +867,26 @@ int nemo_matvec(const uint32_t* w, const uint8_t* sc, const float* x, float* y, 
     return (int) cudaGetLastError();
 }
 int nemo_gdp(float* u, int ld, const float* conv, float* cbank, const float* alpha, const float* beta, const float* a, const float* dt, float* sbank, const int* step, const float* gate,
-             const float* norm, float* o, int nh, int t, int all, float eps, void* s) {
+             const float* norm, float* o, int nh, int t, float eps, void* s) {
     const int c = nh * (DK + HH * DK + HH * DV);
-    conv_k<<<blocks(c, 256), 256, 0, AT(s)>>>(u, ld, conv, cbank, step, c, t, all);
-    gdp_k<<<dim3(nh, DV / 8), DK, 0, AT(s)>>>(u, ld, alpha, beta, a, dt, sbank, step, o, nh, t, all);
+    conv_k<<<blocks(c, 256), 256, 0, AT(s)>>>(u, ld, conv, cbank, step, c, t, 1);
+    gdp_k<<<dim3(nh, DV / 8), DK, 0, AT(s)>>>(u, ld, alpha, beta, a, dt, sbank, step, o, nh, t);
     gdp_norm_k<<<nh * t, DV, 0, AT(s)>>>(o, gate, ld, norm, nh, eps);
+    return (int) cudaGetLastError();
+}
+// the same over a chunk; aux [t][nh][10]; the banks' row 0 gets the state after the last row
+int nemo_gdp_chunk(float* u, int ld, const float* conv, float* cbank, const float* alpha, const float* beta, const float* a, const float* dt, float* sbank, const int* step, const float* gate,
+                   const float* norm, float* aux, float* o, int nh, int t, float eps, void* s) {
+    const int c = nh * (DK + HH * DK + HH * DV);
+    conv_k<<<blocks(c, 256), 256, 0, AT(s)>>>(u, ld, conv, cbank, step, c, t, 0);
+    gdp_prep_k<<<dim3(nh, t), DK, 0, AT(s)>>>(u, ld, alpha, beta, a, dt, aux, nh);
+    gdp_seq_k<<<dim3(nh, DV / 8), DK, 0, AT(s)>>>(u, ld, aux, sbank, step, o, nh, t);
+    gdp_norm_k<<<nh * t, DV, 0, AT(s)>>>(o, gate, ld, norm, nh, eps);
+    return (int) cudaGetLastError();
+}
+// `n` words from page-locked host memory, read by the shader: a DMA copy would queue behind every expert copy already issued
+int nemo_pull(int* dst, const int* host, int n, void* s) {
+    pull_k<<<blocks(n, 1024), 256, 0, AT(s)>>>(dst, host, n);
     return (int) cudaGetLastError();
 }
 int nemo_put(const float* x, int ld, uint16_t* cache, const int* pos, int width, int t, void* s) {

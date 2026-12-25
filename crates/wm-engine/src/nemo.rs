@@ -914,7 +914,7 @@ impl<'a> Pass<'a> {
                 let ld = (CH + NH * (DV + 1 + HH)) as i32;
                 k::matvec(&inp, x, u, ld as usize, t, true)?;
                 let (gate, alpha) = (u.add(CH), u.add(CH + NH * DV));
-                k::gdp(u, ld, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step, gate, norm.as_ptr(), o, NH as i32, t, 1, EPS)?;
+                k::gdp(u, ld, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step, gate, norm.as_ptr(), o, NH as i32, t, EPS)?;
                 k::matvec(&out, o, part, DIM, t, false)
             }
             Mix::Dsa { q, kv, out, iq, iw, kn, qn } => {

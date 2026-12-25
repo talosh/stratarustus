@@ -6,13 +6,15 @@
 //!
 //! The drafter only needs its cache for these positions: keys and values depend on the hidden states and tokens alone, its experts are not run.
 use super::*;
+use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering::{Acquire, Release}}, mpsc::{channel, Sender}, Arc};
+use std::thread::JoinHandle;
 use wm_cuda::{nemo::{Dense, Item}, Event};
 
 /// Rows that share the big scratch buffers; rows of attention at a time; uses of experts whose inner values are held at a time; staging batches and their size.
 const SUB: usize = 256;
 const ROWS: usize = 32;
 const ACT: usize = 4096;
-const BATCHES: usize = 4;
+const BATCHES: usize = 12;
 const BATCH: usize = 16;
 const LD: usize = CH + NH * (DV + 1 + HH);
 const SLOT: usize = k::slot_bytes(FF);
@@ -119,10 +121,71 @@ struct Marks {
     free: [Event; 2],
     sent_y: Event,
     free_y: Event,
-    /// a staging batch has arrived / been used
-    here: [Event; BATCHES],
-    used: [Event; BATCHES],
     routed: Event,
+}
+/// The staging ring. A thread per card issues its copies, because the driver blocks a caller whose stream holds too many: the launching thread must not be that one.
+struct Ring {
+    /// by card and part of the ring: its batch has arrived / been used
+    here: [Vec<Event>; 2],
+    used: [Vec<Event>; 2],
+    /// batches whose copies and `here` have been issued
+    issued: [AtomicUsize; 2],
+    failed: AtomicBool,
+}
+// SAFETY: events may be used from any thread; who records and who waits is ordered by the channel and by `issued`
+unsafe impl Send for Ring {}
+unsafe impl Sync for Ring {}
+type Batch = (usize, Vec<(usize, usize)>);
+struct Stager {
+    ring: Arc<Ring>,
+    jobs: Vec<Sender<Batch>>,
+    threads: Vec<JoinHandle<()>>,
+}
+impl Stager {
+    fn new(en: &Nemo, tier: &tier::Tier) -> R<Stager> {
+        let evs = |c: usize| -> R<Vec<Event>> {
+            en.on(c)?;
+            (0..BATCHES).map(|_| Event::new().map_err(e)).collect()
+        };
+        let ring = Arc::new(Ring { here: [evs(0)?, evs(1)?], used: [evs(0)?, evs(1)?], issued: Default::default(), failed: AtomicBool::new(false) });
+        let (mut jobs, mut threads) = (vec![], vec![]);
+        for c in 0..2 {
+            let (tx, rx) = channel::<Batch>();
+            let (ring, mv) = (ring.clone(), tier.mover());
+            jobs.push(tx);
+            threads.push(std::thread::spawn(move || {
+                for (b, list) in rx {
+                    if let Err(m) = mv.batch(c, &list, &ring.used[c][b % BATCHES], &ring.here[c][b % BATCHES]) {
+                        eprintln!("[nemo] staging experts: {m}");
+                        ring.failed.store(true, Release);
+                    }
+                    ring.issued[c].store(b + 1, Release);
+                }
+            }));
+        }
+        Ok(Stager { ring, jobs, threads })
+    }
+    /// Copies batch `b` as soon as the cards are done with what was in its place: all uses of batch `b - BATCHES` have been launched. Batches come in order.
+    fn send(&self, b: usize, list: &[(usize, usize)]) {
+        // the threads end only after `jobs` is dropped
+        self.jobs.iter().for_each(|j| j.send((b, list.to_vec())).unwrap());
+    }
+    /// The current stream, card `c`'s, waits for batch `b`.
+    fn wait(&self, c: usize, b: usize) -> R<()> {
+        while self.ring.issued[c].load(Acquire) <= b {
+            std::hint::spin_loop();
+        }
+        if self.ring.failed.load(Acquire) {
+            return Err("copying an expert into VRAM failed".into());
+        }
+        self.ring.here[c][b % BATCHES].wait().map_err(e)
+    }
+}
+impl Drop for Stager {
+    fn drop(&mut self) {
+        self.jobs.clear();
+        self.threads.drain(..).for_each(|t| drop(t.join()));
+    }
 }
 /// Seconds spent on: waiting for routings, sorting them and launching the experts; experts used by chunk and layer, of those copied.
 #[derive(Default, Debug, Clone, Copy)]
@@ -131,16 +194,26 @@ pub struct Read {
     pub plan: f64,
     pub experts: usize,
     pub copied: usize,
+    /// copied before the routing was known, and of those not needed
+    pub ahead: usize,
+    pub wasted: usize,
+    /// experts copied for 1, 2, 3-4, 5-8, 9-16, 17-32 and more rows
+    pub rows: [usize; 7],
 }
 struct Reader<'a> {
     en: &'a Nemo<'a>,
     desk: [Desk; 2],
     marks: [Marks; 2],
+    copies: Stager,
     host: Host,
     /// first staging slot
     stage: usize,
     place: usize,
+    /// staging batches begun so far; batch b uses part b % BATCHES of the ring
     batch: usize,
+    /// experts of the next MoE layer that are on their way already, and their slots
+    ahead: Vec<(usize, usize, usize)>,
+    guess: bool,
     stat: Read,
 }
 unsafe fn copy<T>(dst: *mut T, src: *const T, n: usize) -> R<()> {
@@ -170,14 +243,14 @@ impl<'a> Nemo<'a> {
             let marks = |c: usize| -> R<Marks> {
                 self.on(c)?;
                 let ev = || Event::new().map_err(e);
-                Ok(Marks { sent: [ev()?, ev()?], free: [ev()?, ev()?], sent_y: ev()?, free_y: ev()?, here: [ev()?, ev()?, ev()?, ev()?], used: [ev()?, ev()?, ev()?, ev()?], routed: ev()? })
+                Ok(Marks { sent: [ev()?, ev()?], free: [ev()?, ev()?], sent_y: ev()?, free_y: ev()?, routed: ev()? })
             };
             fn host<T: Copy>(n: usize) -> R<PinnedHost<T>> {
                 PinnedHost::new(n).map_err(e)
             }
             let layers = self.layers();
             let host = Host { ids: host(n * TOP)?, uses: host(layers * n * TOP)?, items: host(layers * (n * TOP / 32 + EXPERTS))?, ints: host(3 * steps(n) + n + WIN)? };
-            let mut rd = Reader { en: self, desk, marks: [marks(0)?, marks(1)?], host, stage: first, place: 0, batch: 0, stat: Read::default() };
+            let mut rd = Reader { en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), stat: Read::default() };
             for t in toks.chunks(n) {
                 // SAFETY: the buffers lie in the lent slots and in `st`, both held until the streams are drained below
                 let r = unsafe { rd.chunk(st, &mut tier, t, n) };
@@ -250,6 +323,7 @@ impl Reader<'_> {
             copy(d.tok, mp(&self.host.ints, at), n + WIN)?;
             k::embed(d.tok, en.emb.as_slice().as_ptr(), d.h, STREAMS as i32, len as i32).map_err(e)?;
         }
+        self.prefetch(tier, 0, len)?;
         let row = |d: &Desk, s: usize| d.h.add(s * STREAMS * DIM);
         let mut layer = 0;
         for b in 0..BLOCKS {
@@ -281,8 +355,11 @@ impl Reader<'_> {
             let f = [f0, f1];
             if moe[0].is_some() {
                 self.experts(tier, layer, len, n)?;
-                self.sums(moe, len)?;
                 layer += 1;
+                if layer < en.layers() {
+                    self.prefetch(tier, layer, len)?;
+                }
+                self.sums(moe, len)?;
             }
             let mut m = vec![];
             for c in 0..2 {
@@ -334,7 +411,7 @@ impl Reader<'_> {
                 self.mm(c, m[c].0, d.x, DIM, d.u, LD, t, true)?;
                 let (cst, state) = st.side[c].gdp[b].as_mut().unwrap();
                 let (gate, alpha) = (d.u.add(CH), d.u.add(CH + NH * DV));
-                k::gdp(d.u, LD as i32, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), d.step.add(3 * (by_sub + i)), gate, norm.as_ptr(), d.o, NH as i32, t as i32, 0, EPS).map_err(e)?;
+                k::gdp_chunk(d.u, LD as i32, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), d.step.add(3 * (by_sub + i)), gate, norm.as_ptr(), d.kv, d.o, NH as i32, t as i32, EPS).map_err(e)?;
                 self.mm(c, m[c].1, d.o, NH * DV, d.part, DIM, t, false)?;
             }
             self.mixed(bl, s, t)?;
@@ -407,6 +484,22 @@ impl Reader<'_> {
         }
         Ok(())
     }
+    /// Starts copying what layer `layer` will probably miss: at most a ring full, so nothing waits for a routing that is not known yet.
+    unsafe fn prefetch(&mut self, tier: &tier::Tier, layer: usize, len: usize) -> R<()> {
+        self.ahead.clear();
+        if !self.guess {
+            return Ok(());
+        }
+        let list = tier.likely(layer, len, BATCHES * BATCH);
+        for (i, l) in list.chunks(BATCH).enumerate() {
+            let b = self.batch + i;
+            let l: Vec<(usize, usize)> = l.iter().enumerate().map(|(j, &x)| (layer * EXPERTS + x, self.stage + b % BATCHES * BATCH + j)).collect();
+            self.copies.send(b, &l);
+            self.ahead.extend(l.iter().map(|&(x, s)| (x - layer * EXPERTS, s, b)));
+        }
+        self.stat.ahead += list.len();
+        Ok(())
+    }
     /// The experts of MoE layer `layer` for the whole chunk, each use's output in `out`.
     unsafe fn experts(&mut self, tier: &mut tier::Tier, layer: usize, len: usize, n: usize) -> R<()> {
         let t0 = Instant::now();
@@ -417,13 +510,31 @@ impl Reader<'_> {
         // uses by expert: those in VRAM first
         let mut count = [0usize; EXPERTS + 1];
         ids.iter().for_each(|&x| count[x as usize] += 1);
-        let mut order: Vec<(i32, usize)> = (0..EXPERTS).filter(|&x| count[x] > 0).map(|x| (tier.slot(layer * EXPERTS + x), x)).collect();
-        let cold = order.iter().filter(|o| o.0 < 0).count();
-        order.sort_by_key(|o| o.0 < 0);
+        // (expert, slot, staging batch): those in VRAM, those on their way, then the others in new batches
+        let mut order: Vec<(usize, usize, Option<usize>)> = vec![];
+        let mut miss = vec![];
+        let mut early = [None; EXPERTS];
+        self.ahead.iter().for_each(|&(x, s, b)| early[x] = Some((s, b)));
+        let next = self.ahead.last().map_or(self.batch, |a| a.2 + 1);
+        for x in (0..EXPERTS).filter(|&x| count[x] > 0) {
+            match (tier.slot(layer * EXPERTS + x), early[x]) {
+                (s, _) if s >= 0 => order.push((x, s as usize, None)),
+                (_, None) => miss.push(x),
+                _ => {}
+            }
+        }
+        let staged = self.ahead.iter().filter(|a| count[a.0] > 0).count();
+        order.extend(self.ahead.iter().filter(|a| count[a.0] > 0).map(|&(x, s, b)| (x, s, Some(b))));
+        order.extend(miss.iter().enumerate().map(|(j, &x)| (x, self.stage + (next + j / BATCH) % BATCHES * BATCH + j % BATCH, Some(next + j / BATCH))));
+        let copies: Vec<Vec<(usize, usize)>> = order[order.len() - miss.len()..].chunks(BATCH).map(|l| l.iter().map(|o| (layer * EXPERTS + o.0, o.1)).collect()).collect();
         self.stat.experts += order.len();
-        self.stat.copied += cold;
+        self.stat.copied += miss.len() + staged;
+        self.stat.wasted += self.ahead.len() - staged;
+        for o in order.iter().filter(|o| o.2.is_some()) {
+            self.stat.rows[(count[o.0].next_power_of_two().trailing_zeros() as usize).min(6)] += 1;
+        }
         let (mut first, mut sum) = ([0usize; EXPERTS], 0);
-        for &(_, x) in &order {
+        for &(x, ..) in &order {
             first[x] = sum;
             sum += count[x];
         }
@@ -438,20 +549,8 @@ impl Reader<'_> {
         struct Call { items: std::ops::Range<usize>, base: usize, batch: Option<usize> }
         let (mut calls, mut ni): (Vec<Call>, usize) = (vec![], 0);
         let items = &mut self.host.items.as_mut_slice()[layer * cap_i..][..cap_i];
-        let mut copies: Vec<Vec<(usize, usize)>> = vec![];
         let mut held = 0;
-        for (i, &(slot, x)) in order.iter().enumerate() {
-            let miss = (i + cold).checked_sub(order.len());
-            let (slot, batch) = match miss {
-                None => (slot as usize, None),
-                Some(j) => {
-                    let batch = (self.batch + j / BATCH) % BATCHES;
-                    let slot = self.stage + batch * BATCH + j % BATCH;
-                    if j % BATCH == 0 { copies.push(vec![]) }
-                    copies.last_mut().unwrap().push((layer * EXPERTS + x, slot));
-                    (slot, Some(j / BATCH))
-                }
-            };
+        for &(x, slot, batch) in &order {
             if calls.last().is_none_or(|c| c.batch != batch || held + count[x] > ACT.max(n)) {
                 calls.push(Call { items: ni..ni, base: first[x], batch });
                 held = 0;
@@ -466,39 +565,29 @@ impl Reader<'_> {
         for c in 0..2 {
             self.en.on(c)?;
             let d = &self.desk[c];
-            copy(d.uses, mp(&self.host.uses, layer * cap_u), len * TOP)?;
-            copy(d.items, mp(&self.host.items, layer * cap_i), ni)?;
+            k::pull(d.uses, mp(&self.host.uses, layer * cap_u), (len * TOP) as i32).map_err(e)?;
+            k::pull(d.items.cast(), mp(&self.host.items, layer * cap_i).cast(), (ni * std::mem::size_of::<Item>() / 4) as i32).map_err(e)?;
         }
         let mut sent = 0;
         for (i, call) in calls.iter().enumerate() {
-            let ring = |b: usize| (self.batch + b) % BATCHES;
-            // copies run ahead of the cards by the length of the ring
-            while sent < copies.len() && call.batch.map_or(0, |b| b) + BATCHES > sent {
-                let r = ring(sent);
-                for c in 0..2 {
-                    self.en.on(c)?;
-                    self.marks[c].used[r].wait_on(tier.stream(c)).map_err(e)?;
-                }
-                tier.stage(&copies[sent])?;
-                for c in 0..2 {
-                    self.en.on(c)?;
-                    self.marks[c].here[r].record_on(tier.stream(c)).map_err(e)?;
-                }
+            // a batch may take the place of one whose calls are all launched
+            while sent < copies.len() && next + sent < call.batch.unwrap_or(self.batch) + BATCHES {
+                self.copies.send(next + sent, &copies[sent]);
                 sent += 1;
             }
             for c in 0..2 {
                 self.en.on(c)?;
                 let d = &self.desk[c];
                 if let Some(b) = call.batch {
-                    self.marks[c].here[ring(b)].wait().map_err(e)?;
+                    self.copies.wait(c, b)?;
                 }
                 k::chunk_experts(self.en.pool[c] as *const u8, d.items.add(call.items.start), d.uses, call.base as i32, d.lat_h, d.lat_ex, d.inner, d.out, FF as i32, call.items.len() as i32).map_err(e)?;
                 if let Some(b) = call.batch.filter(|_| calls.get(i + 1).is_none_or(|n| n.batch != call.batch)) {
-                    self.marks[c].used[ring(b)].record().map_err(e)?;
+                    self.copies.ring.used[c][b % BATCHES].record().map_err(e)?;
                 }
             }
         }
-        self.batch = (self.batch + copies.len()) % BATCHES;
+        self.batch = next + copies.len();
         self.stat.wait += (t1 - t0).as_secs_f64();
         self.stat.plan += t1.elapsed().as_secs_f64();
         Ok(())

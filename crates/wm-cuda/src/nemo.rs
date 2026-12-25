@@ -24,7 +24,12 @@ mod sys {
         pub fn nemo_mix(out: *const f32, w: *const f32, y: *mut f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_gdp(
             u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
-            norm: *const f32, o: *mut f32, nh: c_int, t: c_int, all: c_int, eps: f32, s: *mut c_void,
+            norm: *const f32, o: *mut f32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
+        ) -> c_int;
+        pub fn nemo_pull(dst: *mut i32, host: *const i32, n: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_gdp_chunk(
+            u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
+            norm: *const f32, aux: *mut f32, o: *mut f32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
@@ -222,9 +227,14 @@ wrap! {
     /// Each row's experts, weighted and summed.
     mix = nemo_mix(out: *const f32, w: *const f32, y: *mut f32, t: c_int);
     /// Convolution, recurrence and output norm for the card's `nh` heads. u, alpha, beta and gate are parts of the same rows of `ld` values. The banks hold the states
-    /// after each row of the last window; this one starts from row `step[2]`'s. `all` = 0: only the state after the last row is kept, as row 0's.
+    /// after each row of the last window; this one starts from row `step[2]`'s.
     gdp = nemo_gdp(u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32,
-                   gate: *const f32, norm: *const f32, o: *mut f32, nh: c_int, t: c_int, all: c_int, eps: f32);
+                   gate: *const f32, norm: *const f32, o: *mut f32, nh: c_int, t: c_int, eps: f32);
+    /// `n` words from page-locked host memory without the copy engine, whose queue may be full of experts.
+    pull = nemo_pull(dst: *mut i32, host: *const i32, n: c_int);
+    /// `gdp` for many rows: only the state after the last one is kept, as row 0 of the banks. aux [t][nh][10] is scratch, `u` is overwritten.
+    gdp_chunk = nemo_gdp_chunk(u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32,
+                   gate: *const f32, norm: *const f32, aux: *mut f32, o: *mut f32, nh: c_int, t: c_int, eps: f32);
     /// `t` rows of `width` values, `ld` apart, to `cache[*pos]..`
     put = nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int);
     /// Embeddings of `tok` from the host's BF16 table, each `copies` times.

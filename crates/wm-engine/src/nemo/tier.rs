@@ -18,7 +18,7 @@ const CODES: usize = 4096 * (LATENT / 2);
 const FLIGHT: usize = 128;
 
 /// What the copying thread works with.
-struct Mover {
+pub struct Mover {
     devs: [i32; 2],
     ram: LockedRam,
     vram: [usize; 2],
@@ -269,16 +269,17 @@ impl Tier {
         self.heat.iter_mut().for_each(|h| *h /= unit);
         self.unit = 1.0;
     }
-    pub fn stream(&self, c: usize) -> *mut c_void {
-        self.mv.streams[c]
+    /// Experts of MoE layer `layer` without a slot that `rows` tokens will more likely use than not, by all uses so far; the likeliest first, at most `n`.
+    pub fn likely(&self, layer: usize, rows: usize, n: usize) -> Vec<usize> {
+        let at = layer * EXPERTS;
+        let least = 0.7 * self.tokens.max(1.0) / rows as f32;
+        let mut v: Vec<usize> = (0..EXPERTS).filter(|&x| self.slot.as_slice()[at + x] < 0 && self.uses[at + x] >= least).collect();
+        v.sort_by(|&a, &b| self.uses[at + b].total_cmp(&self.uses[at + a]).then(a.cmp(&b)));
+        v.truncate(n);
+        v
     }
-    /// Copies experts into lent slots, on `stream`.
-    pub fn stage(&self, list: &[(usize, usize)]) -> R<()> {
-        for c in 0..2 {
-            cu::set_device(self.mv.devs[c]).map_err(e)?;
-            list.iter().try_for_each(|&(x, s)| self.mv.put(c, x, s))?;
-        }
-        Ok(())
+    pub fn mover(&self) -> Arc<Mover> {
+        self.mv.clone()
     }
     /// A window of `rows` tokens starts: copies that have arrived count from now on.
     pub fn tick(&mut self, rows: usize) -> R<()> {
@@ -368,6 +369,13 @@ impl Mover {
             self.done[f.id][c].record_on(self.streams[c]).map_err(e)?;
         }
         Ok(())
+    }
+    /// Card `c`'s halves of some experts into lent slots, once `free` has passed; `here`: they have arrived.
+    pub fn batch(&self, c: usize, list: &[(usize, usize)], free: &Event, here: &Event) -> R<()> {
+        cu::set_device(self.devs[c]).map_err(e)?;
+        free.wait_on(self.streams[c]).map_err(e)?;
+        list.iter().try_for_each(|&(x, s)| self.put(c, x, s))?;
+        here.record_on(self.streams[c]).map_err(e)
     }
     /// Card `c`'s half of an expert into a slot, on the card's copy stream; the card is the current one.
     fn put(&self, c: usize, expert: usize, slot: usize) -> R<()> {
