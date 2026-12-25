@@ -54,7 +54,7 @@ fn softplus(x: f32) -> f32 {
     if x > 0.0 { x + (-x).exp().ln_1p() } else { x.exp().ln_1p() }
 }
 /// Squared ReLU with a soft ceiling: (16 tanh(x / 16))^2 for x > 0. `inner`: round before squaring too (the experts).
-fn relu2(x: f32, inner: bool) -> f32 {
+pub fn relu2(x: f32, inner: bool) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
@@ -157,12 +157,12 @@ impl Mat<'_> {
         Mat { data: &self.data[i * n..(i + 1) * n], rows, ..*self }
     }
 }
-fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+pub fn rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     let ms = x.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / x.len() as f64;
     let inv = (1.0 / (ms + eps as f64).sqrt()) as f32;
     x.iter().zip(w).map(|(v, w)| bf(v * inv * w)).collect()
 }
-fn layer_norm(x: &[f32], w: &[f32], b: &[f32]) -> Vec<f32> {
+pub fn layer_norm(x: &[f32], w: &[f32], b: &[f32]) -> Vec<f32> {
     let n = x.len() as f64;
     let mean = x.iter().map(|&v| v as f64).sum::<f64>() / n;
     let var = x.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
@@ -293,7 +293,7 @@ impl<'a> Src<'a> {
 }
 
 /// The streams' weighted sum (rounded), normalised.
-fn read(streams: &[f32], w: &[f32], norm: &[f32]) -> Vec<f32> {
+pub fn read(streams: &[f32], w: &[f32], norm: &[f32]) -> Vec<f32> {
     let x: Vec<f32> = (0..DIM).map(|i| bf(streams[i].mul_add(w[0], streams[DIM + i].mul_add(w[1], streams[2 * DIM + i] * w[2])))).collect();
     rms_norm(&x, norm, EPS)
 }
@@ -311,6 +311,10 @@ impl<'a> Nemo<'a> {
         let s = Src(files);
         if files.iter().find_map(|f| f.meta_str("general.architecture")) != Some("nemochonk") {
             return Err("not a nemochonk GGUF".into());
+        }
+        // upstream limits the recurrence's log decay from below when the file says so; this model's file does not, so it is not implemented
+        if files.iter().any(|f| f.metadata.contains_key("nemochonk.ssm.decay_lower_bound")) {
+            return Err("nemochonk.ssm.decay_lower_bound is not supported".into());
         }
         let mut blocks = vec![];
         for b in 0..40 {
@@ -428,23 +432,34 @@ impl Gdp<'_> {
         let mut u = self.q.mul_bf(x);
         u.extend(self.k.mul_bf(x));
         u.extend(self.v.mul_bf(x));
+        let (gate, alpha, beta) = (self.gate.mul_bf(x), self.alpha.mul_bf(x), self.beta.mul_bf(x));
+        self.out.mul_bf(&gdp_core(&GdpConst { conv: &self.conv, a: &self.a, dt: &self.dt, norm: &self.norm }, u, &gate, &alpha, &beta, conv, s))
+    }
+}
+/// The recurrence's constants: convolution [channel][4], per head the (negative) decay rate and its offset, output norm [head][64].
+pub struct GdpConst<'a> {
+    pub conv: &'a [f32],
+    pub a: &'a [f32],
+    pub dt: &'a [f32],
+    pub norm: &'a [f32],
+}
+/// The GDP mixer between its projections. u: q [24][128], k [3][24][128], v [3][24][64]; conv: per channel the last three inputs, oldest first; s [24][64][128].
+pub fn gdp_core(c: &GdpConst, mut u: Vec<f32>, gate: &[f32], alpha: &[f32], beta: &[f32], conv: &mut [f32], s: &mut [f32]) -> Vec<f32> {
         for (i, u) in u.iter_mut().enumerate() {
-            let (w, p) = (&self.conv[4 * i..4 * i + 4], &mut conv[3 * i..3 * i + 3]);
+            let (w, p) = (&c.conv[4 * i..4 * i + 4], &mut conv[3 * i..3 * i + 3]);
             let y = p[0].mul_add(w[0], p[1].mul_add(w[1], p[2].mul_add(w[2], *u * w[3])));
             (p[0], p[1], p[2]) = (p[1], p[2], *u);
             *u = bf(silu(y));
         }
         let (q, kv) = u.split_at(HEADS * DK);
         let (k, v) = kv.split_at(HEADS * HH * DK);
-        let (gate, alpha, beta) = (self.gate.mul_bf(x), self.alpha.mul_bf(x), self.beta.mul_bf(x));
         let mut o = vec![0f32; HEADS * DV];
         let unit = |v: &[f32]| 1.0 / (dot(v, v) + 1e-6).sqrt();
         thread::scope(|sc| {
             for (h, (s, o)) in s.chunks_mut(DV * DK).zip(o.chunks_mut(DV)).enumerate() {
-                let (alpha, beta) = (&alpha, &beta);
                 sc.spawn(move || {
                     // decay, then three updates that move the state's answer to key k towards v, then the answer to q
-                    let keep = (self.a[h] * softplus(alpha[h] + self.dt[h])).exp();
+                    let keep = (c.a[h] * softplus(alpha[h] + c.dt[h])).exp();
                     s.iter_mut().for_each(|v| *v *= keep);
                     for j in 0..HH {
                         let at = j * HEADS + h;
@@ -464,14 +479,12 @@ impl Gdp<'_> {
                 });
             }
         });
-        let y: Vec<f32> = (0..HEADS)
+        (0..HEADS)
             .flat_map(|h| {
                 let g: Vec<f32> = (0..DV).map(|i| o[h * DV + i] * silu(gate[h * DV + i])).collect();
-                rms_norm(&g, &self.norm[h * DV..][..DV], EPS)
+                rms_norm(&g, &c.norm[h * DV..][..DV], EPS)
             })
-            .collect();
-        self.out.mul_bf(&y)
-    }
+            .collect()
 }
 
 impl Dsa<'_> {
@@ -480,24 +493,30 @@ impl Dsa<'_> {
         kc.extend(self.k.mul_bf(x));
         vc.extend(self.v.mul_bf(x));
         ikc.extend(layer_norm(&self.ik.mul_bf(x), &self.kn[0], &self.kn[1]));
-        let n = kc.len() / AD;
-        let mut seen: Vec<usize> = (0..n).collect();
-        if n > DSA_TOPK {
-            let iq = self.iq.mul_bf(&layer_norm(x, &self.qn[0], &self.qn[1]));
-            let w: Vec<f32> = self.iw.mul_bf(x).iter().map(|v| v / ((ID * IHEADS) as f32).sqrt()).collect();
+        let seen = if kc.len() / AD > DSA_TOPK { select(&self.iq.mul_bf(&layer_norm(x, &self.qn[0], &self.qn[1])), &self.iw.mul_bf(x), ikc) } else { (0..kc.len() / AD).collect() };
+        self.out.mul_bf(&attend(&q, kc, vc, &seen))
+    }
+}
+/// The indexer: the `DSA_TOPK` positions with the largest sum_h w[h] max(0, q[h] . key), ascending; ties go to the earlier one.
+pub fn select(iq: &[f32], iw: &[f32], ikc: &[f32]) -> Vec<usize> {
+    let n = ikc.len() / ID;
+    let w: Vec<f32> = iw.iter().map(|v| v / ((ID * IHEADS) as f32).sqrt()).collect();
             let mut score = vec![0f32; n];
             par(&mut score, |p0, c| {
                 for (i, o) in c.iter_mut().enumerate() {
                     let key = &ikc[(p0 + i) * ID..][..ID];
-                    *o = (0..IHEADS).map(|h| w[h] * dot(&iq[h * ID..][..ID], key).max(0.0)).sum();
+                    *o = (0..IHEADS).fold(0.0, |s, h| s + w[h] * dot(&iq[h * ID..][..ID], key).max(0.0));
                 }
             });
+            let mut seen: Vec<usize> = (0..n).collect();
             seen.sort_by(|&a, &b| score[b].total_cmp(&score[a]).then(a.cmp(&b)));
             seen.truncate(DSA_TOPK);
             seen.sort_unstable();
-        }
+    seen
+}
+/// Softmax attention of the 16 query heads over the positions `seen` of the one key / value head.
+pub fn attend(q: &[f32], kc: &[f32], vc: &[f32], seen: &[usize]) -> Vec<f32> {
         let mut o = vec![0f32; AHEADS * AD];
-        let (kc, vc, seen) = (&*kc, &*vc, &seen);
         thread::scope(|sc| {
             for (q, o) in q.chunks(AD).zip(o.chunks_mut(AD)) {
                 sc.spawn(move || {
@@ -514,31 +533,45 @@ impl Dsa<'_> {
                 });
             }
         });
-        self.out.mul_bf(&o)
-    }
+        o
 }
 
 impl Moe<'_> {
     fn forward(&self, streams: &[f32], taps: Option<&mut Taps>) -> Vec<f32> {
         let x = read(streams, &self.read, &self.pre);
-        let p: Vec<f32> = self.gate.mul(&x).into_iter().map(sigmoid).collect();
-        let mut order: Vec<usize> = (0..EXPERTS).collect();
-        order.sort_by(|&a, &b| (p[b] + self.bias[b]).total_cmp(&(p[a] + self.bias[a])).then(a.cmp(&b)));
-        order.truncate(TOP);
-        let sum: f32 = order.iter().map(|&e| p[e]).sum();
+        let picks = route(&self.gate.mul(&x), &self.bias);
         let lat = self.down.mul_bf(&x);
         let mut y = vec![0f32; LATENT];
-        for &e in &order {
+        for &(e, w) in &picks {
             let mut h = self.w1.sub(e, INTER).mul(&lat);
             h.iter_mut().for_each(|v| *v = relu2(*v, true));
-            let w = p[e] * (ROUTED_SCALE / sum);
             y.iter_mut().zip(self.w2.sub(e, LATENT).mul(&h)).for_each(|(y, v)| *y += v * w);
         }
         if let Some(t) = taps {
-            t.routed.push(order.iter().map(|&e| (e, p[e] * (ROUTED_SCALE / sum))).collect());
+            t.routed.push(picks);
         }
         self.up.mul_bf(&rms_norm(&y, &self.norm, EPS))
     }
+}
+
+/// The ten experts with the largest sigmoid(logit) + bias (ties: the lower id) and their weights: sigmoid, scaled to a sum of 3.16.
+pub fn route(logits: &[f32], bias: &[f32]) -> Vec<(usize, f32)> {
+    let p: Vec<f32> = logits.iter().map(|&v| sigmoid(v)).collect();
+    let mut order: Vec<usize> = (0..EXPERTS).collect();
+    order.sort_by(|&a, &b| (p[b] + bias[b]).total_cmp(&(p[a] + bias[a])).then(a.cmp(&b)));
+    order.truncate(TOP);
+    let sum: f32 = order.iter().map(|&e| p[e]).sum();
+    order.into_iter().map(|e| (e, p[e] * (ROUTED_SCALE / sum))).collect()
+}
+/// One expert (ggml MXFP4 rows): W2 relu2(W1 x), not yet weighted.
+pub fn expert(w1: &[u8], w2: &[u8], x: &[f32]) -> Vec<f32> {
+    let mut h = Mat { data: w1, ty: MXFP4, k: LATENT, rows: INTER }.mul(x);
+    h.iter_mut().for_each(|v| *v = relu2(*v, true));
+    Mat { data: w2, ty: MXFP4, k: INTER, rows: LATENT }.mul(&h)
+}
+/// w x for a BF16 matrix, not rounded.
+pub fn matvec_bf16(w: &[u8], x: &[f32], rows: usize) -> Vec<f32> {
+    Mat { data: w, ty: BF16, k: x.len(), rows }.mul(x)
 }
 
 #[cfg(test)]

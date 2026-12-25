@@ -42,6 +42,11 @@ fn main() -> Result<(), String> {
             let Some(up) = floats(&format!("{d}/block_{b:02}_streams.bin")) else { continue };
             let ours: Vec<f32> = rows.iter().flat_map(|r| r.streams[b].iter().copied()).collect();
             let last = (ids.len() - 1) * DIM * STREAMS;
+            if b <= 1 || b == 39 {
+                // per row, for each stream: relative L2
+                let e: Vec<String> = ours.chunks(DIM).zip(up.chunks(DIM)).map(|(a, b)| format!("{:.0e}", cmp(a, b).0)).collect();
+                e.chunks(STREAMS).enumerate().for_each(|(i, e)| println!("  block {b} token {i:2}: {}", e.join(" ")));
+            }
             println!("block {b:2}: relative L2 {:.2e} cosine {:.8}; last row {:.2e}", cmp(&ours, &up).0, cmp(&ours, &up).1, cmp(&ours[last..], &up[last..]).0);
         }
         if let Some(up) = floats(&format!("{d}/final_norm.bin")) {

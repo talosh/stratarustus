@@ -4,6 +4,8 @@
 //! quantised to int16 with one scale per block (32 or 64 values, abs-max / 32767), so a block's dot product is exact integer arithmetic (`pmaddwd`, 8 weights
 //! per instruction instead of the 4 of `mulps`). The rounding of the activations is about 2^-16 of the block's largest value; the model's own BF16 activations
 //! carry 2^-9 of each value. The activations are stored in the order in which each format's decoder produces its weights, which saves the interleaving shuffles.
+pub mod cols;
+
 use std::arch::x86_64::*;
 
 /// Weight format codes of the pack runtime (`ncx_cpu_expert_impl.hpp`).

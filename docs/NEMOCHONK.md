@@ -32,13 +32,24 @@ Experts that fit: 24 GB cards 81% (BF16 trunk) / 89% (Q8_0); 16 GB cards 45% / 5
 5. **Server.** Tekken tokenizer, Mistral template (`[INST]`, `[THINK]`, `[TOOL_CALLS]`), its tool-call parser. Compaction, memories and pacing are model-independent and stay as they are.
 6. **Drafter.** After plain decoding is exact and fast: the GGUF's MTP block, then upstream's DMTP5 if it is better.
 
+## Expert tier for 16 GB cards (N4; measured 2026-12-25, NM2-NM5)
+
+The machine reads 22-25 GB/s from RAM whoever asks, CPU or PCIe, so a miss costs its bytes. In order of gain:
+
+1. **Placement that follows the text.** Which experts a reply needs moves fast: 34 % were used by the layer's previous token, 72 % within its last 16. Heat = decayed uses (half-life 64-256 tokens, the prompt's routing counts too); a miss is copied into VRAM when its expected uses save more bytes than the copy costs. Simulated (`tier_sim.cpp`, 7,882 slots, W2 by rows): 94 % of a reply's experts in VRAM; upstream has 80-86 % on the same trace.
+2. **W2 by column** (`chonk-cpu/src/cols.rs`): 16 % of the inner values are non-zero on real inputs (p90 28 %), the CPU reads only those columns. Exact zeros, no quality loss.
+3. **Halves as cache units**: W1 in VRAM, W2's active columns on the CPU. Another -0.4 ms a token in the simulation, but one more round trip per layer. After 1 and 2, only if it still pays.
+4. Cold experts go into 2 MiB pages of the fast kind (25 GB/s; the evenly interleaved ones read 16 GB/s, NM3): classed by latency at load.
+
+Simulated RAM traffic a reply token: whole experts, rows 56 MB; columns 48 MB; halves 39 MB. The simulation ignores latency, so these are lower bounds.
+
 ## Steps
 
 | Step | Done when | State |
 |---|---|---|
-| N0 baseline | upstream's speed on this machine, interleaved, 24 and 16 GB (NC1-NC5) | running |
-| N1 CPU reference | layers and logits agree with upstream's `--dump-taps`, greedy tokens equal | code written, waits for the GGUF |
-| N2 GPU decode, one token | every block against N1; greedy tokens equal | |
+| N0 baseline | upstream's speed on this machine, interleaved, 24 and 16 GB (NC1-NC5) | Ultra done: 104 / 61.5 t/s with the drafter, 61 / 45 without; Unsloth open (NC4) |
+| N1 CPU reference | layers and logits agree with upstream's `--dump-taps`, greedy tokens equal | done at upstream's run-to-run noise (NM1); one check open |
+| N2 GPU decode, one token | every block against N1; greedy tokens equal | kernels written and tested one by one (NM6) |
 | N3 prompt chunks | same state and tokens as N2; faster than upstream | |
 | N4 expert tier | 24 and 16 GB; tokens equal to all-resident | |
 | N5 serve | windows, checkpoints, paged KV, parking, background sessions; the Qwen4 serve tests pass on both models | |

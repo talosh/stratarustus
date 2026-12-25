@@ -497,6 +497,7 @@ unsafe impl<T: Copy> Sync for DeviceBuffer<T> {}
 
 /// A device allocation of `len` elements of T (plain-old-data only).
 pub mod mem;
+pub mod nemo;
 
 pub struct DeviceBuffer<T: Copy> {
     ptr: *mut c_void,

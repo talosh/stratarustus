@@ -170,3 +170,13 @@ LDS.128 ×1 : 16 DP4A falls to 53% at 8 warps/SM, 68% at 16, and 75% at 32.
 
 The P5000 finding above (never enable peer access) stands for the P5000s: the engine enables it only after Pascal, and only
 where native atomics are reported.
+
+## RTX 6000 host, memory layout (2026-12-25; NM3, `bench/hw/line_home.c`, `bench/hw/home_bw.cpp`)
+
+| Fact | Value |
+|---|---|
+| DIMMs | 6 x 16 GB DDR3-1333: slots 1, 2 (CPU A), 5, 6, 7, 8 (CPU B); 3 and 4 empty (`dmidecode -t memory`) |
+| Socket interleave | per 64-byte line: owner = list[address bits {8,7,6} xor {18,17,16}]; list 01010101 in ~10 % of the 2 MiB pages sampled, 01110111 in the others |
+| Read, 12 threads, contiguous slices | 16 GB/s in the even pages, 25-26 GB/s in the 3-of-4 pages |
+| Read, one socket, only its own lines | socket 0 11 GB/s, socket 1 15-17 GB/s |
+| CPU reads + copies to both cards | 22-24 GB/s in total (NM2) |

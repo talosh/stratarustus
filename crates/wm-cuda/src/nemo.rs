@@ -1,0 +1,86 @@
+//! NemoChonk kernels (kernels/nemo.cu, docs/NEMOCHONK.md): thin wrappers over device pointers. Layouts and meaning are described at each kernel.
+use super::{ck, cur_stream, Result};
+use std::ffi::c_void;
+use std::os::raw::c_int;
+
+mod sys {
+    use super::*;
+    extern "C" {
+        pub fn nemo_read(h: *const f32, w: *const f32, norm: *const f32, y: *mut f32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
+        pub fn nemo_write(h: *mut f32, u: *const f32, v: *const f32, keep: *const f32, wr: *const f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_sum(a: *const f32, b: *const f32, y: *mut f32, n: c_int, round: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_rms(x: *const f32, w: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
+        pub fn nemo_layer_norm(x: *const f32, w: *const f32, b: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
+        pub fn nemo_relu2(x: *mut f32, n: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_matvec(w: *const u16, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, round: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_gdp(
+            u: *mut f32, conv: *const f32, cst: *mut f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, st: *mut f32, sbank: *mut f32,
+            gate: *const f32, norm: *const f32, o: *mut f32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
+        ) -> c_int;
+        pub fn nemo_put(x: *const f32, cache: *mut u16, n: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: c_int, t: c_int, k: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_attn(
+            q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, nh: c_int, pos: c_int, t: c_int,
+            k: c_int, s: *mut c_void,
+        ) -> c_int;
+        pub fn nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_experts(
+            pool: *const u8, slot_bytes: usize, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int, s: *mut c_void,
+        ) -> c_int;
+    }
+}
+
+pub const LATENT: usize = 768;
+pub const INTER: usize = 4096;
+/// Bytes of a slot that holds `ff` of an expert's 4096 inner rows: 4-bit codes and one exponent per 32 weights, for both matrices.
+pub const fn slot_bytes(ff: usize) -> usize {
+    2 * (ff * (LATENT / 2 + LATENT / 32))
+}
+/// The part of an expert with inner rows `r0 .. r0 + ff`, from ggml's MXFP4 rows (17-byte blocks: exponent, 16 code bytes) to the slot layout of `nemo_experts`.
+pub fn pack_expert(w1: &[u8], w2: &[u8], r0: usize, ff: usize, out: &mut [u8]) {
+    assert!(w1.len() == INTER * LATENT / 32 * 17 && w2.len() == w1.len() && out.len() == slot_bytes(ff) && r0 % 32 == 0 && ff % 32 == 0);
+    let (o1, o2) = out.split_at_mut(slot_bytes(ff) / 2);
+    let split = |src: &mut dyn Iterator<Item = &[u8]>, o: &mut [u8]| {
+        let (codes, exps) = o.split_at_mut(o.len() / 17 * 16);
+        for ((b, c), e) in src.zip(codes.chunks_exact_mut(16)).zip(exps) {
+            *e = b[0];
+            c.copy_from_slice(&b[1..]);
+        }
+    };
+    let row1 = LATENT / 32 * 17;
+    split(&mut w1[r0 * row1..(r0 + ff) * row1].chunks_exact(17), o1);
+    split(&mut w2.chunks_exact(INTER / 32 * 17).flat_map(|r| r[r0 / 32 * 17..(r0 + ff) / 32 * 17].chunks_exact(17)), o2);
+}
+
+macro_rules! wrap {
+    ($($(#[$m:meta])* $name:ident = $sys:ident($($a:ident: $t:ty),*);)*) => {$(
+        $(#[$m])*
+        /// # Safety
+        /// Every pointer is device memory of the current card, large enough for the kernel's layout, and alive until the stream has run it.
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn $name($($a: $t),*) -> Result<()> {
+            ck(sys::$sys($($a,)* cur_stream()))
+        }
+    )*};
+}
+wrap! {
+    /// Weighted sum of the streams, normalised.
+    read = nemo_read(h: *const f32, w: *const f32, norm: *const f32, y: *mut f32, t: c_int, eps: f32);
+    /// Adds `u` (and `v` unless null) to the streams.
+    write = nemo_write(h: *mut f32, u: *const f32, v: *const f32, keep: *const f32, wr: *const f32, t: c_int);
+    /// y = a + b, rounded to BF16 when `round`.
+    sum = nemo_sum(a: *const f32, b: *const f32, y: *mut f32, n: c_int, round: c_int);
+    rms = nemo_rms(x: *const f32, w: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32);
+    layer_norm = nemo_layer_norm(x: *const f32, w: *const f32, b: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32);
+    relu2 = nemo_relu2(x: *mut f32, n: c_int);
+    matvec = nemo_matvec(w: *const u16, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, round: c_int);
+    /// Convolution, recurrence and output norm for the card's `nh` heads; null banks: the state itself advances.
+    gdp = nemo_gdp(u: *mut f32, conv: *const f32, cst: *mut f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, st: *mut f32, sbank: *mut f32,
+                   gate: *const f32, norm: *const f32, o: *mut f32, nh: c_int, t: c_int, eps: f32);
+    put = nemo_put(x: *const f32, cache: *mut u16, n: c_int);
+    select = nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: c_int, t: c_int, k: c_int);
+    attn = nemo_attn(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, nh: c_int, pos: c_int, t: c_int, k: c_int);
+    route = nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int);
+    /// Ten experts a row from the slot pool, weighted and summed; slot < 0: left out (its share is zero).
+    experts = nemo_experts(pool: *const u8, slot_bytes: usize, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int);
+}

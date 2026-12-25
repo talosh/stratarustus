@@ -28,11 +28,17 @@ PROMPTS = {
 }
 ap = argparse.ArgumentParser()
 ap.add_argument("arm", choices=ARMS); ap.add_argument("--card-mib", type=int); ap.add_argument("--ctx", type=int, default=32768)
-ap.add_argument("--gen", type=int, default=128); ap.add_argument("--pp", default="4096,16384"); ap.add_argument("--label")
+ap.add_argument("--more", action="store_true", help="four more prompts (for routing traces)"); ap.add_argument("--gen", type=int, default=128); ap.add_argument("--pp", default="4096,16384"); ap.add_argument("--label")
 ap.add_argument("--out", type=Path, default=ROOT / "runs"); ap.add_argument("--ready-s", type=int, default=900)
 argv = sys.argv[1:]; extra = []
 if "--" in argv: k = argv.index("--"); argv, extra = argv[:k], argv[k + 1:]
 a = ap.parse_args(argv)
+if a.more: PROMPTS |= {
+    "rust": "Write a Rust function that merges overlapping intervals, with unit tests, and explain its complexity.",
+    "ukr": "Поясни українською, чому небо блакитне, а захід сонця червоний.",
+    "tool": "Given a Linux server that slowly runs out of file descriptors, list the commands you would run, in order, and what each result would tell you.",
+    "math": "Prove that there are infinitely many primes congruent to 3 modulo 4.",
+}
 label = a.label or a.arm + (f"-{a.card_mib}" if a.card_mib else "")
 env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES="1,2",
            LD_LIBRARY_PATH="/usr/local/cuda-12.9/lib64:" + os.environ.get("LD_LIBRARY_PATH", ""))

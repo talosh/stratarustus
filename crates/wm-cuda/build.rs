@@ -17,36 +17,31 @@ fn main() {
             .collect()
     };
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let mut objs = vec![];
-    let mut srcs: Vec<_> = std::fs::read_dir("kernels")
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
+    let mut srcs: Vec<_> = std::fs::read_dir("kernels").unwrap().map(|e| e.unwrap().path()).collect();
     srcs.sort();
-    for src in srcs {
-        println!("cargo:rerun-if-changed={}", src.display());
-        if src.extension().map(|e| e != "cu").unwrap_or(true) {
-            continue;
+    srcs.iter().for_each(|s| println!("cargo:rerun-if-changed={}", s.display()));
+    srcs.retain(|s| s.extension().is_some_and(|e| e == "cu"));
+    let objs: Vec<PathBuf> = srcs.iter().map(|s| out.join(s.file_stem().unwrap()).with_extension("o")).collect();
+    // cargo's job count, at most 12: one nvcc takes up to ~1 GB
+    let jobs = std::env::var("NUM_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(1usize).clamp(1, 12);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..jobs {
+            sc.spawn(|| {
+                while let Some(i) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|&i| i < srcs.len()) {
+                    let st = Command::new(format!("{cuda}/bin/nvcc"))
+                        .args(["-O3", "-std=c++17", "-Xcompiler", "-fPIC,-mno-avx", "-c", "-lineinfo"])
+                        .args(&arch_args)
+                        .arg(&srcs[i])
+                        .arg("-o")
+                        .arg(&objs[i])
+                        .status()
+                        .expect("nvcc not found (set CUDA_HOME)");
+                    assert!(st.success(), "nvcc failed on {}", srcs[i].display());
+                }
+            });
         }
-        let obj = out.join(src.file_stem().unwrap()).with_extension("o");
-        let st = Command::new(format!("{cuda}/bin/nvcc"))
-            .args([
-                "-O3",
-                "-std=c++17",
-                "-Xcompiler",
-                "-fPIC,-mno-avx",
-                "-c",
-                "-lineinfo",
-            ])
-            .args(&arch_args)
-            .arg(&src)
-            .arg("-o")
-            .arg(&obj)
-            .status()
-            .expect("nvcc not found (set CUDA_HOME)");
-        assert!(st.success(), "nvcc failed on {}", src.display());
-        objs.push(obj);
-    }
+    });
     let lib = out.join("libwmcuda.a");
     let _ = std::fs::remove_file(&lib);
     let st = Command::new("ar")
