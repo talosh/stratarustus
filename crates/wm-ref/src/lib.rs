@@ -13,6 +13,7 @@ use wm_core::gguf::{GgufFile, Value};
 use wm_cpu::dequant::{dequant_row, row_bytes};
 
 pub mod mtp;
+pub mod nemo;
 
 pub const D: usize = 2048;
 pub const HC: usize = 4;
