@@ -18,7 +18,7 @@ use std::time::Instant;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicI32, Ordering::*};
 use wm_core::gguf::{GgufFile, TensorInfo};
-use wm_cuda::{self as cu, nemo as k, DeviceBuffer, Graph, PinnedHost};
+use wm_cuda::{self as cu, nemo::{self as k, Mat}, DeviceBuffer, Graph, PinnedHost};
 use wm_ref::nemo::{self as rf, AD, AHEADS, DIM, DK, DSA_TOPK, DV, EXPERTS, HEADS, HH, ID, IHEADS, INTER, LATENT, STREAMS, TOP, VOCAB};
 
 const BLOCKS: usize = 40;
@@ -46,7 +46,10 @@ fn reserve(cap: usize) -> usize {
 }
 
 type Fb = DeviceBuffer<f32>;
-type Wb = DeviceBuffer<u16>;
+type Cache = DeviceBuffer<u16>;
+/// Tokens per card at the head of its share of the output matrix: the vocabulary's first 2 x COMMON, all the drafter chooses from (93 % of what replies use, and a
+/// quarter of the matrix to read).
+const COMMON: usize = 32768;
 
 struct Conn {
     read: Fb,
@@ -55,25 +58,25 @@ struct Conn {
 }
 enum Mix {
     /// `inp`: rows u (q, k, v), gate, alpha, beta of the card's heads, one matrix; `out` [3072][768]
-    Gdp { inp: Wb, out: Wb, conv: Fb, a: Fb, dt: Fb, norm: Fb },
+    Gdp { inp: Mat, out: Mat, conv: Fb, a: Fb, dt: Fb, norm: Fb },
     /// `kv`: key rows, value rows, indexer key rows; `iq`: indexer query rows; `iw`: head weights
-    Dsa { q: Wb, kv: Wb, out: Wb, iq: Wb, iw: Wb, kn: [Fb; 2], qn: [Fb; 2] },
+    Dsa { q: Mat, kv: Mat, out: Mat, iq: Mat, iw: Mat, kn: [Fb; 2], qn: [Fb; 2] },
 }
 struct Moe {
     read: Fb,
     pre: Fb,
-    gate: Wb,
+    gate: Mat,
     bias: Fb,
-    down: Wb,
+    down: Mat,
     norm: Fb,
-    up: Wb,
+    up: Mat,
 }
 struct Ffn {
     conn: Conn,
     norm: Fb,
     inter: usize,
-    up: Wb,
-    down: Wb,
+    up: Mat,
+    down: Mat,
     moe: Option<Moe>,
 }
 struct Block {
@@ -86,12 +89,12 @@ struct Block {
 struct Draft {
     enorm: Fb,
     hnorm: Fb,
-    eh: Wb,
+    eh: Mat,
     norm: Fb,
     mix: Mix,
     ffn_norm: Fb,
-    up: Wb,
-    down: Wb,
+    up: Mat,
+    down: Mat,
     moe: Moe,
     out: Fb,
 }
@@ -100,7 +103,7 @@ struct Card {
     blocks: Vec<Block>,
     head_read: Fb,
     head_norm: Fb,
-    head: Wb,
+    head: Mat,
 }
 pub struct Nemo<'a> {
     _files: &'a [GgufFile],
@@ -113,11 +116,58 @@ pub struct Nemo<'a> {
     /// block of each MoE layer
     moe: Vec<usize>,
     tier: Mutex<tier::Tier>,
+    second: Launcher,
     /// the slot pools on the cards
     pool: [usize; 2],
     pub slots: usize,
 }
 
+/// Launches the second card's graphs from a thread of its own.
+struct Launcher {
+    /// the graph to launch / 0 when it is launched, -1 when that failed
+    job: std::sync::Arc<std::sync::atomic::AtomicIsize>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Launcher {
+    fn new(dev: i32) -> Self {
+        let job = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        let j = job.clone();
+        let thread = std::thread::spawn(move || {
+            let ok = cu::set_device(dev).is_ok();
+            loop {
+                match j.load(Acquire) {
+                    0 | -1 => std::thread::park(),
+                    1 => return,
+                    // SAFETY: `go` was given a graph that lives until `done` has seen the end of this
+                    g => j.store(if ok && unsafe { &*(g as *const Graph) }.launch().is_ok() { 0 } else { -1 }, Release),
+                }
+            }
+        });
+        Launcher { job, thread: Some(thread) }
+    }
+    fn go(&self, g: &Graph) -> R<()> {
+        self.job.store(g as *const Graph as isize, Release);
+        self.thread.as_ref().unwrap().thread().unpark();
+        Ok(())
+    }
+    fn done(&self) -> R<()> {
+        loop {
+            match self.job.load(Acquire) {
+                0 => return Ok(()),
+                -1 => return Err("launching the second card's graph failed".into()),
+                _ => std::hint::spin_loop(),
+            }
+        }
+    }
+}
+impl Drop for Launcher {
+    fn drop(&mut self) {
+        self.job.store(1, Release);
+        let t = self.thread.take().unwrap();
+        t.thread().unpark();
+        drop(t.join());
+    }
+}
 struct Src<'a>(&'a [GgufFile]);
 impl<'a> Src<'a> {
     fn find(&self, n: &str) -> Option<(&'a GgufFile, &'a TensorInfo)> {
@@ -179,6 +229,9 @@ fn f16(h: u16) -> f32 {
 fn dev<T: Copy>(v: &[T]) -> R<DeviceBuffer<T>> {
     DeviceBuffer::from_slice(v).map_err(e)
 }
+fn mat(w: &[u16], k: usize) -> R<Mat> {
+    Mat::new(w, k).map_err(e)
+}
 fn zeros(n: usize) -> R<Fb> {
     dev(&vec![0f32; n])
 }
@@ -186,6 +239,11 @@ fn bfs(v: Vec<f32>) -> Vec<f32> {
     v.into_iter().map(rf::bf).collect()
 }
 
+/// The vocabulary's rows on card `c`, in the order of its share of the head.
+fn head_rows(c: usize) -> [(usize, usize); 2] {
+    let rest = VOCAB / 2 - COMMON;
+    [(c * COMMON, (c + 1) * COMMON), (2 * COMMON + c * rest, 2 * COMMON + (c + 1) * rest)]
+}
 impl Card {
     /// Card `c`'s share of block `b`'s attention.
     fn attention(s: &Src, c: usize, b: usize) -> R<Mix> {
@@ -199,11 +257,11 @@ impl Card {
         kv.extend(rows("indexer.attn_k", DIM, ID, &[(0, ID)])?);
         let pair = |t: &str, len| -> R<[Fb; 2]> { Ok([dev(&bfs(s.vec(&w(t), len)?))?, dev(&bfs(s.vec(&n(&format!("{t}.bias")), len)?))?]) };
         Ok(Mix::Dsa {
-            q: dev(&rows("attn_q", DIM, AHEADS * AD, &[half(AHEADS * AD)])?)?,
-            kv: dev(&kv)?,
-            out: dev(&cols("attn_output", AHEADS * AD)?)?,
-            iq: dev(&rows("indexer.attn_q_b", DIM, IHEADS * ID, &[(0, IHEADS * ID)])?)?,
-            iw: dev(&rows("indexer.proj", DIM, IHEADS, &[(0, IHEADS)])?)?,
+            q: mat(&rows("attn_q", DIM, AHEADS * AD, &[half(AHEADS * AD)])?, DIM)?,
+            kv: mat(&kv, DIM)?,
+            out: mat(&cols("attn_output", AHEADS * AD)?, NA * AD)?,
+            iq: mat(&rows("indexer.attn_q_b", DIM, IHEADS * ID, &[(0, IHEADS * ID)])?, DIM)?,
+            iw: mat(&rows("indexer.proj", DIM, IHEADS, &[(0, IHEADS)])?, DIM)?,
             kn: pair("indexer.k_norm", ID)?,
             qn: pair("indexer.q_norm", DIM)?,
         })
@@ -216,11 +274,11 @@ impl Card {
         Ok(Moe {
             read,
             pre: dev(&bfs(s.vec(&w("ffn_pre_exp_norm"), DIM)?))?,
-            gate: dev(&rows("ffn_gate_inp", DIM, EXPERTS, &[(0, EXPERTS)])?)?,
+            gate: mat(&rows("ffn_gate_inp", DIM, EXPERTS, &[(0, EXPERTS)])?, DIM)?,
             bias: dev(&s.vec(&n("exp_probs_b.bias"), EXPERTS)?)?,
-            down: dev(&rows("ffn_latent_down", DIM, LATENT, &[(0, LATENT)])?)?,
+            down: mat(&rows("ffn_latent_down", DIM, LATENT, &[(0, LATENT)])?, DIM)?,
             norm: dev(&bfs(s.vec(&w("ffn_routed_norm"), LATENT)?))?,
-            up: dev(&rows("ffn_latent_up", LATENT, DIM, &[(0, DIM)])?)?,
+            up: mat(&rows("ffn_latent_up", LATENT, DIM, &[(0, DIM)])?, LATENT)?,
         })
     }
     /// Card `c`'s share of the drafter, if the files have one.
@@ -234,12 +292,12 @@ impl Card {
         Ok(Some(Draft {
             enorm: norm("nextn.enorm")?,
             hnorm: norm("nextn.hnorm")?,
-            eh: dev(&s.mat(&w("nextn.eh_proj"), 2 * DIM, DIM, &[(0, DIM)], c * DIM, (c + 1) * DIM)?)?,
+            eh: mat(&s.mat(&w("nextn.eh_proj"), 2 * DIM, DIM, &[(0, DIM)], c * DIM, (c + 1) * DIM)?, DIM)?,
             norm: norm("attn_norm")?,
             mix: Card::attention(s, c, DRAFTER)?,
             ffn_norm: norm("ffn_norm")?,
-            up: dev(&s.mat(&w("ffn_up_shexp"), DIM, INTER, &[half], 0, DIM)?)?,
-            down: dev(&s.mat(&w("ffn_down_shexp"), INTER, DIM, &[(0, DIM)], half.0, half.1)?)?,
+            up: mat(&s.mat(&w("ffn_up_shexp"), DIM, INTER, &[half], 0, DIM)?, DIM)?,
+            down: mat(&s.mat(&w("ffn_down_shexp"), INTER, DIM, &[(0, DIM)], half.0, half.1)?, FF)?,
             moe: Card::router(s, DRAFTER, zeros(STREAMS)?)?,
             out: norm("nextn.shared_head_norm")?,
         }))
@@ -274,8 +332,8 @@ impl Card {
                 let cut: Vec<f32> = [(0, heads(1, DK)), (kq, heads(HH, DK)), (kq + kk, heads(HH, DV))].iter().flat_map(|(o, r)| r.iter().flat_map(|r| conv[4 * (o + r.0)..4 * (o + r.1)].to_vec()).collect::<Vec<_>>()).collect();
                 let h = half(HEADS);
                 Mix::Gdp {
-                    inp: dev(&inp)?,
-                    out: dev(&cols("attn_output", HEADS * DV)?)?,
+                    inp: mat(&inp, DIM)?,
+                    out: mat(&cols("attn_output", HEADS * DV)?, NH * DV)?,
                     conv: dev(&cut)?,
                     a: dev(&s.vec(&w("ssm_a"), HEADS)?[h.0..h.1])?,
                     dt: dev(&s.vec(&n("ssm_dt.bias"), HEADS)?[h.0..h.1])?,
@@ -291,8 +349,8 @@ impl Card {
                     conn: conn("ffn")?,
                     norm: dev(&bfs(s.vec(&w("ffn_norm"), DIM)?))?,
                     inter: inter / 2,
-                    up: dev(&rows(up, DIM, inter, &[half(inter)])?)?,
-                    down: dev(&cols(down, inter)?)?,
+                    up: mat(&rows(up, DIM, inter, &[half(inter)])?, DIM)?,
+                    down: mat(&cols(down, inter)?, inter / 2)?,
                     moe: if moe {
                         Some(Card::router(s, b, dev(&s.vec(&w("hc_moe_read"), STREAMS)?)?)?)
                     } else {
@@ -309,7 +367,7 @@ impl Card {
             blocks,
             head_read: dev(&s.vec("hc_head_read.weight", STREAMS)?)?,
             head_norm: dev(&bfs(s.vec("output_norm.weight", DIM)?))?,
-            head: dev(&s.mat("output.weight", DIM, VOCAB, &[half(VOCAB)], 0, DIM)?)?,
+            head: mat(&s.mat("output.weight", DIM, VOCAB, &head_rows(c), 0, DIM)?, DIM)?,
         })
     }
 }
@@ -331,7 +389,7 @@ impl Rx {
 struct Side {
     gdp: Vec<Option<(Fb, Fb)>>,
     /// the blocks', then the drafter's
-    dsa: Vec<Option<(Wb, Wb, Wb)>>,
+    dsa: Vec<Option<(Cache, Cache, Cache)>>,
     /// see `INTS`
     step: DeviceBuffer<i32>,
     h: Fb,
@@ -437,6 +495,8 @@ pub struct State {
     pub used: [usize; 2],
     /// seconds spent launching, waiting for routings, computing experts, waiting for the end of windows, on the tier, capturing graphs
     pub time: [f64; 6],
+    /// when asked for, per window: rows, then every MoE call's experts (layer * 512 + expert), ten a row; `keep` puts the rows kept in front
+    pub trace: Option<Vec<Vec<u16>>>,
     /// the three streams of every row after each block (both cards'), when asked for
     pub taps: Option<Vec<[Vec<f32>; 2]>>,
 }
@@ -446,6 +506,9 @@ impl State {
         assert!(self.kept.is_none() && n >= 1 && n <= self.last.len(), "keep {n} of {} rows", self.last.len());
         self.kept = Some(n);
         self.pos += n;
+        if let Some(w) = self.trace.as_mut().and_then(|t| t.last_mut()) {
+            w.insert(0, n as u16);
+        }
     }
 }
 fn atom(p: &PinnedHost<i32>, i: usize) -> &AtomicI32 {
@@ -499,7 +562,7 @@ impl<'a> Nemo<'a> {
         }
         let mut emb = PinnedHost::new(VOCAB * DIM).map_err(e)?;
         emb.as_mut_slice().iter_mut().zip(raw.chunks_exact(2)).for_each(|(o, b)| *o = u16::from_le_bytes([b[0], b[1]]));
-        Ok(Nemo { _files: files, emb, devs, cap, peer, cards, moe, tier: Mutex::new(tier), pool, slots })
+        Ok(Nemo { _files: files, emb, devs, cap, peer, cards, moe, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, slots })
     }
     pub fn describe(&self) -> String {
         format!("NemoChonk on cards {:?}, {}; {} of {} experts in VRAM", self.devs, if self.peer { "NVLink" } else { "exchange through the host" }, self.slots, self.moe.len() * EXPERTS)
@@ -510,7 +573,7 @@ impl<'a> Nemo<'a> {
             cu::set_device(self.devs[c]).map_err(e)?;
             let u16z = |n: usize| dev(&vec![0u16; n]);
             let gdp = |b: &Block| matches!(b.mix, Mix::Gdp { .. });
-            let cache = || -> R<Option<(Wb, Wb, Wb)>> { Ok(Some((u16z(cap * AD)?, u16z(cap * AD)?, u16z(cap * ID)?))) };
+            let cache = || -> R<Option<(Cache, Cache, Cache)>> { Ok(Some((u16z(cap * AD)?, u16z(cap * AD)?, u16z(cap * ID)?))) };
             let cd = &self.cards[c];
             Ok(Side {
                 gdp: cd.blocks.iter().map(|b| if gdp(b) { Ok(Some((zeros(WIN * 3 * CH)?, zeros(WIN * NH * DV * DK)?))) } else { Ok(None) }).collect::<R<_>>()?,
@@ -582,6 +645,7 @@ impl<'a> Nemo<'a> {
             follow: self.cards[0].draft.is_some(),
             used: [0; 2],
             time: [0.0; 6],
+            trace: None,
             taps: None,
         })
     }
@@ -591,6 +655,9 @@ impl<'a> Nemo<'a> {
     }
     pub fn uses(&self) -> Vec<f32> {
         self.tier.lock().unwrap().uses()
+    }
+    pub fn tune(&self, hl: f64, gain: f64, spare: usize) {
+        self.tier.lock().unwrap().tune(hl, gain, spare)
     }
     /// From now on at most `n` experts in VRAM.
     pub fn limit(&mut self, n: usize) -> R<()> {
@@ -628,6 +695,7 @@ impl<'a> Nemo<'a> {
     /// The host's part of a running window: follow the routings, compute what has no slot. Returns the experts it computed.
     fn serve(&self, st: &mut State, tier: &mut tier::Tier, key: Key) -> R<Vec<usize>> {
         let (mut cold, mut ex) = (vec![], vec![]);
+        let mut trace = st.trace.is_some().then(|| vec![key.rows as u16]);
         for (i, (m, rows)) in key.calls(self.layers()).enumerate() {
             let t0 = Instant::now();
             let mut n = 0u32;
@@ -643,6 +711,9 @@ impl<'a> Nemo<'a> {
             let from = cold.len();
             for j in 0..rows * TOP {
                 let x = m * EXPERTS + st.ids_h.as_slice()[i * WIN * TOP + j] as usize;
+                if let Some(w) = &mut trace {
+                    w.push(x as u16);
+                }
                 if tier.used(x) < 0 {
                     ex.push((tier.ram(x), st.w_h.as_slice()[i * WIN * TOP + j], j / TOP));
                     cold.push(x);
@@ -659,6 +730,9 @@ impl<'a> Nemo<'a> {
             st.time[2] += t1.elapsed().as_secs_f64();
         }
         st.used[1] += cold.len();
+        if let Some(t) = &mut st.trace {
+            t.extend(trace);
+        }
         Ok(cold)
     }
     /// Feed one token; its logits when `head` (else empty).
@@ -706,10 +780,12 @@ impl<'a> Nemo<'a> {
         }
         let t2 = Instant::now();
         let g = &st.graphs.iter().find(|g| g.0 == key).unwrap().1;
-        for (c, g) in g.iter().enumerate() {
-            self.on(c)?;
-            g.launch().map_err(e)?;
-        }
+        // each launch takes about half a millisecond, and the cards wait for each other from the start
+        self.second.go(&g[1])?;
+        self.on(0)?;
+        let first = g[0].launch().map_err(e);
+        self.second.done()?;
+        first?;
         st.time[0] += t2.elapsed().as_secs_f64();
         st.time[5] += (t2 - t1).as_secs_f64();
         let cold = self.serve(st, &mut tier, key);
@@ -740,7 +816,11 @@ impl<'a> Nemo<'a> {
         Ok(Window {
             tokens,
             best: if key.head { st.best_h.as_slice()[..rows].iter().map(|&t| t as u32).collect() } else { vec![] },
-            logits: if key.logits { (0..rows).flat_map(|r| side.iter().flat_map(move |s| &s.head_h.as_slice()[r * half..][..half])).copied().collect() } else { vec![] },
+            logits: if key.logits { {
+                // each card's share: common tokens, then the rest
+                let part = |r: usize, c: usize, from: usize, n: usize| &side[c].head_h.as_slice()[r * half + from..][..n];
+                (0..rows).flat_map(|r| [part(r, 0, 0, COMMON), part(r, 1, 0, COMMON), part(r, 0, COMMON, half - COMMON), part(r, 1, COMMON, half - COMMON)]).flatten().copied().collect()
+            } } else { vec![] },
         })
     }
 }
@@ -775,8 +855,8 @@ impl<'a> Pass<'a> {
     /// Router and experts on the normalised rows in `x`.
     unsafe fn experts(&self, st: &mut State, q: &Moe, layer: usize, step: *const i32, t: i32) -> cu::Result<()> {
         let (s, i, half) = (&mut st.side[self.c], self.call, k::slot_bytes(FF));
-        k::matvec(q.gate.as_ptr(), s.x.as_ptr(), s.logit.as_mut_ptr(), EXPERTS as i32, D, t, 0)?;
-        k::matvec(q.down.as_ptr(), s.x.as_ptr(), s.lat.as_mut_ptr(), LATENT as i32, D, t, 1)?;
+        k::matvec(&q.gate, s.x.as_ptr(), s.logit.as_mut_ptr(), EXPERTS, t, false)?;
+        k::matvec(&q.down, s.x.as_ptr(), s.lat.as_mut_ptr(), LATENT, t, true)?;
         k::route(s.logit.as_ptr(), q.bias.as_ptr(), s.ids.as_mut_ptr(), s.w.as_mut_ptr(), t)?;
         k::lookup(s.ids.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), step, self.table.add(layer * EXPERTS), s.slot.as_mut_ptr(), t, (self.c == 0) as i32, mp(&st.ids_h, i * WIN * TOP), mp(&st.w_h, i * WIN * TOP), mp(&st.lat_h, i * WIN * LATENT), mp(&st.told, i))?;
         k::experts(self.en.pool[self.c] as *const u8, half, s.slot.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), s.ye.as_mut_ptr(), FF as i32, t)
@@ -787,7 +867,7 @@ impl<'a> Pass<'a> {
         self.call += 1;
         let s = &mut st.side[self.c];
         k::gather(s.ye.as_ptr(), to, from, self.late, s.slot.as_ptr(), step, mp(&st.ready, i), mp(&st.miss_h, i * WIN * LATENT), q.norm.as_ptr(), s.yn.as_mut_ptr(), t, EPS)?;
-        k::matvec(q.up.as_ptr(), s.yn.as_ptr(), s.r.as_mut_ptr(), D, LATENT as i32, t, 1)
+        k::matvec(&q.up, s.yn.as_ptr(), s.r.as_mut_ptr(), DIM, t, true)
     }
     /// Block `b`'s mixer on `x`; the card's addend in `part`.
     unsafe fn mixer(&self, st: &mut State, mix: &Mix, b: usize, step: *const i32, t: i32) -> cu::Result<()> {
@@ -798,15 +878,15 @@ impl<'a> Pass<'a> {
             Mix::Gdp { inp, out, conv, a, dt, norm } => {
                 let (cst, state) = s.gdp[b].as_mut().unwrap();
                 let ld = (CH + NH * (DV + 1 + HH)) as i32;
-                k::matvec(inp.as_ptr(), x, u, ld, D, t, 1)?;
+                k::matvec(&inp, x, u, ld as usize, t, true)?;
                 let (gate, alpha) = (u.add(CH), u.add(CH + NH * DV));
                 k::gdp(u, ld, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step, gate, norm.as_ptr(), o, NH as i32, t, EPS)?;
-                k::matvec(out.as_ptr(), o, part, D, (NH * DV) as i32, t, 0)
+                k::matvec(&out, o, part, DIM, t, false)
             }
             Mix::Dsa { q, kv, out, iq, iw, kn, qn } => {
                 let (keys, vals, ik) = s.dsa[b].as_mut().unwrap();
                 let (iqb, top, ld) = (s.iq.as_mut_ptr(), DSA_TOPK as i32, (2 * AD + ID) as i32);
-                k::matvec(kv.as_ptr(), x, iqb, ld, D, t, 1)?;
+                k::matvec(&kv, x, iqb, ld as usize, t, true)?;
                 k::put(iqb, ld, keys.as_mut_ptr(), step, AD as i32, t)?;
                 k::put(iqb.add(AD), ld, vals.as_mut_ptr(), step, AD as i32, t)?;
                 k::layer_norm(iqb.add(2 * AD), ld, kn[0].as_ptr(), kn[1].as_ptr(), o, ID as i32, t, LN_EPS)?;
@@ -814,21 +894,21 @@ impl<'a> Pass<'a> {
                 let sparse = self.bound > top;
                 if sparse {
                     k::layer_norm(x, D, qn[0].as_ptr(), qn[1].as_ptr(), iqb, D, t, LN_EPS)?;
-                    k::matvec(iq.as_ptr(), iqb, u, (IHEADS * ID) as i32, D, t, 1)?;
-                    k::matvec(iw.as_ptr(), x, s.iw.as_mut_ptr(), IHEADS as i32, D, t, 1)?;
+                    k::matvec(&iq, iqb, u, IHEADS * ID, t, true)?;
+                    k::matvec(&iw, x, s.iw.as_mut_ptr(), IHEADS, t, true)?;
                     k::select(u, s.iw.as_ptr(), ik.as_ptr(), s.score.as_mut_ptr(), stride, s.sel.as_mut_ptr(), step, self.bound, t, top)?;
                 }
-                k::matvec(q.as_ptr(), x, u, (NA * AD) as i32, D, t, 1)?;
+                k::matvec(&q, x, u, NA * AD, t, true)?;
                 k::attn(u, keys.as_ptr(), vals.as_ptr(), if sparse { s.sel.as_ptr() } else { null() }, s.aw.as_mut_ptr(), top, s.ap.as_mut_ptr(), PARTS as i32, o, NA as i32, step, self.bound, t, top)?;
-                k::matvec(out.as_ptr(), o, part, D, (NA * AD) as i32, t, 0)
+                k::matvec(&out, o, part, DIM, t, false)
             }
         }
     }
     /// The feed-forward matrices on `x`; the card's addend in `part`.
-    unsafe fn ffn(&self, s: &mut Side, up: &Wb, down: &Wb, n: i32, t: i32) -> cu::Result<()> {
-        k::matvec(up.as_ptr(), s.x.as_ptr(), s.u.as_mut_ptr(), n, D, t, 1)?;
+    unsafe fn ffn(&self, s: &mut Side, up: &Mat, down: &Mat, n: i32, t: i32) -> cu::Result<()> {
+        k::matvec(&up, s.x.as_ptr(), s.u.as_mut_ptr(), n as usize, t, true)?;
         k::relu2(s.u.as_mut_ptr(), n * t)?;
-        k::matvec(down.as_ptr(), s.u.as_ptr(), s.part.as_mut_ptr(), D, n, t, 0)
+        k::matvec(&down, s.u.as_ptr(), s.part.as_mut_ptr(), DIM, t, false)
     }
     /// One run of the drafter over `t` pairs (hidden states `h`, tokens `tok`); with `next`, its choice after the last one goes there and to the host.
     unsafe fn draft(&mut self, st: &mut State, step: *const i32, tok: *const i32, h: *const f32, t: i32, next: Option<(*mut i32, *mut i32)>) -> cu::Result<()> {
@@ -843,7 +923,7 @@ impl<'a> Pass<'a> {
         } else {
             k::rms(h, d.hnorm.as_ptr(), x, D, t, EPS)?;
         }
-        k::matvec(d.eh.as_ptr(), x, part, D, D, t, 0)?;
+        k::matvec(&d.eh, x, part, DIM, t, false)?;
         k::xadd(dr, part, to, from, self.late, null(), 1, t)?;
         k::rms(dr, d.moe.pre.as_ptr(), x, D, t, EPS)?;
         self.experts(st, &d.moe, en.layers(), step, t)?;
@@ -859,10 +939,9 @@ impl<'a> Pass<'a> {
         k::xadd(dr, part, to, from, self.late, s.r.as_ptr(), 0, t)?;
         if let Some((dev, host)) = next {
             k::rms(dr.add((t as usize - 1) * DIM), d.out.as_ptr(), s.dh.as_mut_ptr(), D, 1, EPS)?;
-            let half = (VOCAB / 2) as i32;
-            k::matvec(en.cards[self.c].head.as_ptr(), s.dh.as_ptr(), s.head.as_mut_ptr(), half, D, 1, 0)?;
+            k::matvec(&en.cards[self.c].head, s.dh.as_ptr(), s.head.as_mut_ptr(), COMMON, 1, false)?;
             let (to, from) = self.place();
-            k::best(s.head.as_ptr(), half, self.c as i32 * half, s.best.as_mut_ptr(), to, from, self.late, dev, if self.c == 0 { host } else { null_mut() }, 1)?;
+            k::best(s.head.as_ptr(), COMMON as i32, self.c as i32, COMMON as i32, (VOCAB / 2) as i32, s.best.as_mut_ptr(), to, from, self.late, dev, if self.c == 0 { host } else { null_mut() }, 1)?;
         }
         Ok(())
     }
@@ -911,9 +990,9 @@ impl<'a> Pass<'a> {
         k::read(h, cd.head_read.as_ptr(), cd.head_norm.as_ptr(), s.fin.as_mut_ptr(), t, EPS).map_err(e)?;
         if key.head {
             let half = (VOCAB / 2) as i32;
-            k::matvec(cd.head.as_ptr(), s.fin.as_ptr(), s.head.as_mut_ptr(), half, D, t, 0).map_err(e)?;
+            k::matvec(&cd.head, s.fin.as_ptr(), s.head.as_mut_ptr(), VOCAB / 2, t, false).map_err(e)?;
             let (to, from) = self.place();
-            k::best(s.head.as_ptr(), half, c as i32 * half, s.best.as_mut_ptr(), to, from, self.late, null_mut(), if c == 0 { mp(&st.best_h, 0) } else { null_mut() }, t).map_err(e)?;
+            k::best(s.head.as_ptr(), half, c as i32, COMMON as i32, half, s.best.as_mut_ptr(), to, from, self.late, null_mut(), if c == 0 { mp(&st.best_h, 0) } else { null_mut() }, t).map_err(e)?;
             if key.logits {
                 cu::copy_d2h_async(&s.head_h, 0, &s.head, key.rows * VOCAB / 2).map_err(e)?;
             }

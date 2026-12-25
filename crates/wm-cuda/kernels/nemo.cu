@@ -106,27 +106,53 @@ __global__ void __launch_bounds__(256) relu2_k(float* x, int n) {
     if (i < n) x[i] = relu2(x[i], false);
 }
 
-// y[t] = W x[t], W BF16 [rows][k], k a multiple of 256 (or below 256: 8), x rounded values staged as BF16. One warp per row, 16 rows per block.
+// Matrices take 12 bits a weight: BF16 with the exponent as 4 bits above a base per group of 32 (15 = the group's largest; what is more than 15 below it becomes the
+// smallest value there is: `pack` in src/nemo.rs, relative error of a matrix ~1e-8). A group is 12 words and belongs to one lane; word i holds field 2i as BF16 has it
+// (sign 31, code 26..23, mantissa 22..16) and field 2i + 1 shifted right by 16; what is left, bits 30..27 and 14..11, holds the last eight fields in nibbles. The sum over
+// a group is taken with exponents 112 + code and scaled by the group's base. A group's 32 weights are 8 runs of 4 columns, spread so that the lanes of a warp read
+// neighbouring values of x at a time: 32 lanes that read the same bank of the shared memory would wait for each other.
+__device__ __forceinline__ float w12(uint32_t w, uint32_t one) { return __uint_as_float((w & 0x87ff0000u) | one); }
+__device__ __forceinline__ float w12(uint32_t a, uint32_t b, uint32_t c, uint32_t one) {   // code; sign and mantissa 6..4; mantissa 3..0
+    return __uint_as_float(((a >> 4) & 0x07800000u) | ((c >> 11) & 0x000f0000u) | ((b & 0x40000000u) << 1) | ((b >> 7) & 0x00700000u) | one);
+}
+// y[t] = W x[t], W [rows][k], k a multiple of 32, x rounded values staged as BF16. One warp per row, 16 rows per block.
 constexpr int MW = 16;
 template <int T, int K>
-__global__ void __launch_bounds__(MW * 32) mv_k(const uint16_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int k, int round) {
+__global__ void __launch_bounds__(MW * 32) mv_k(const uint4* __restrict__ w, const uint8_t* __restrict__ sc, const float* __restrict__ x, float* __restrict__ y, int rows, int k, int round) {
     __shared__ __align__(16) uint16_t xs[K * T];
     for (int i = threadIdx.x; i < k * T; i += MW * 32) xs[i] = (uint16_t) hi16(x[i]);
     __syncthreads();
     const int r = blockIdx.x * MW + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (r >= rows) return;
-    const uint4* p = (const uint4*) (w + (size_t) r * k);
+    const uint4* p = w + (size_t) r * (k / 32) * 3;
+    const uint8_t* b = sc + (size_t) r * (k / 32);
     float a[T] = {};
-    for (int i = lane; i < k / 8; i += 32) {
-        const uint4 v = p[i];
+    uint32_t one = 112u << 23;
+    __asm__ volatile("" : "+r"(one));   // kept in a register: one instruction a field
+    for (int g = lane; g < k / 32; g += 32) {
+        const uint4 v0 = p[3 * g], v1 = p[3 * g + 1], v2 = p[3 * g + 2];
+        const uint32_t q[12] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w, v2.x, v2.y, v2.z, v2.w};
+        const float d = __uint_as_float((uint32_t) b[g] << 23);
+        const int g0 = g - lane, n = min(32, k / 32 - g0);
+        float f[T] = {};
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const uint4 u = *(const uint4*) &xs[t * k + 8 * i];
-            a[t] = fmaf(lo(v.x), lo(u.x), fmaf(up(v.x), up(u.x), a[t]));
-            a[t] = fmaf(lo(v.y), lo(u.y), fmaf(up(v.y), up(u.y), a[t]));
-            a[t] = fmaf(lo(v.z), lo(u.z), fmaf(up(v.z), up(u.z), a[t]));
-            a[t] = fmaf(lo(v.w), lo(u.w), fmaf(up(v.w), up(u.w), a[t]));
+        for (int j = 0; j < 8; ++j) {
+            float c[4];
+            if (j < 6) {
+                c[0] = w12(q[2 * j], one), c[1] = w12(q[2 * j] << 16, one), c[2] = w12(q[2 * j + 1], one), c[3] = w12(q[2 * j + 1] << 16, one);
+            } else {
+                const uint32_t* h = q + 6 * (j - 6);
+                c[0] = w12(h[0], h[1], h[2], one), c[1] = w12(h[0] << 16, h[1] << 16, h[2] << 16, one);
+                c[2] = w12(h[3], h[4], h[5], one), c[3] = w12(h[3] << 16, h[4] << 16, h[5] << 16, one);
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const uint2 u = *(const uint2*) &xs[t * k + 32 * g0 + 4 * (j * n + lane)];
+                f[t] = fmaf(c[0], lo(u.x), fmaf(c[1], up(u.x), fmaf(c[2], lo(u.y), fmaf(c[3], up(u.y), f[t]))));
+            }
         }
+#pragma unroll
+        for (int t = 0; t < T; ++t) a[t] = fmaf(f[t], d, a[t]);
     }
 #pragma unroll
     for (int t = 0; t < T; ++t) {
@@ -605,7 +631,7 @@ __global__ void __launch_bounds__(256) best_k(const float* __restrict__ y, int n
     part[blockIdx.y * BP + blockIdx.x] = make_float2(v, __int_as_float(blockIdx.x * run + at));
 }
 // ... then of both cards' halves of the vocabulary: tok[row] (unless null) and out[row] in host memory (unless null)
-__global__ void __launch_bounds__(BP) best_merge_k(const float2* __restrict__ part, int first, float* tx, float* rx, int* late, int* tok, int* out) {
+__global__ void __launch_bounds__(BP) best_merge_k(const float2* __restrict__ part, int card, int common, int half, float* tx, float* rx, int* late, int* tok, int* out) {
     __shared__ float2 sh[BP];
     const int r = blockIdx.x;
     sh[threadIdx.x] = part[r * BP + threadIdx.x];
@@ -615,7 +641,7 @@ __global__ void __launch_bounds__(BP) best_merge_k(const float2* __restrict__ pa
     int at = __float_as_int(sh[0].y);
     for (int i = 1; i < BP; ++i)
         if (better(sh[i].x, __float_as_int(sh[i].y), v, at)) v = sh[i].x, at = __float_as_int(sh[i].y);
-    at += first;
+    at += at < common ? card * common : common + card * (half - common);
     xstore4(tx + 4 * r, make_float4(v, __int_as_float(at), 0.f, 0.f));
     const float4 o = xrecv4(rx + 4 * r, late);
     if (better(o.x, __float_as_int(o.y), v, at)) at = __float_as_int(o.y);
@@ -650,17 +676,16 @@ int nemo_relu2(float* x, int n, void* s) {
     relu2_k<<<blocks(n, 256), 256, 0, AT(s)>>>(x, n);
     return (int) cudaGetLastError();
 }
-int nemo_matvec(const uint16_t* w, const float* x, float* y, int rows, int k, int t, int round, void* s) {
-    if (k % 8 || k > 12288) return (int) cudaErrorInvalidValue;
-    const int most = k > 6144 ? 1 : 4, g = blocks(rows, MW);
+int nemo_matvec(const uint32_t* w, const uint8_t* sc, const float* x, float* y, int rows, int k, int t, int round, void* s) {
+    if (k % 32 || k > 6144) return (int) cudaErrorInvalidValue;
+    const int g = blocks(rows, MW);
     for (int r = 0; r < t;) {
-        const int n = min(most, t - r);
+        const int n = min(4, t - r);
         const float* xr = x + (size_t) r * k;
         float* yr = y + (size_t) r * rows;
-#define MV(T, K) mv_k<T, K><<<g, MW * 32, 0, AT(s)>>>(w, xr, yr, rows, k, round)
-        if (n == 1) MV(1, 12288);
-        else if (k > 4096) n == 2 ? MV(2, 6144) : n == 3 ? MV(3, 6144) : MV(4, 6144);
-        else n == 2 ? MV(2, 4096) : n == 3 ? MV(3, 4096) : MV(4, 4096);
+#define MV(T, K) mv_k<T, K><<<g, MW * 32, 0, AT(s)>>>((const uint4*) w, sc, xr, yr, rows, k, round)
+        if (k > 4096) n == 1 ? MV(1, 6144) : n == 2 ? MV(2, 6144) : n == 3 ? MV(3, 6144) : MV(4, 6144);
+        else n == 1 ? MV(1, 4096) : n == 2 ? MV(2, 4096) : n == 3 ? MV(3, 4096) : MV(4, 4096);
 #undef MV
         r += n;
     }
@@ -730,11 +755,12 @@ int nemo_xadd(float* r, const float* part, float* tx, float* rx, int* late, cons
     xadd_k<<<t * H / 1024, 256, 0, AT(s)>>>(r, part, tx, rx, late, u, first);
     return (int) cudaGetLastError();
 }
-// y [t][n], a card's part of the logits, tokens first .. first + n; part [t][64][2]
-int nemo_best(const float* y, int n, int first, float* part, float* tx, float* rx, int* late, int* tok, int* out, int t, void* s) {
+// y [t][n], the first n of a card's `half` rows of the head: tokens card * common .. for the first `common` of them, then 2 common + card * (half - common) .. ;
+// part [t][64][2]
+int nemo_best(const float* y, int n, int card, int common, int half, float* part, float* tx, float* rx, int* late, int* tok, int* out, int t, void* s) {
     if (n % (BP * 256)) return (int) cudaErrorInvalidValue;
     best_k<<<dim3(BP, t), 256, 0, AT(s)>>>(y, n, (float2*) part);
-    best_merge_k<<<t, BP, 0, AT(s)>>>((const float2*) part, first, tx, rx, late, tok, out);
+    best_merge_k<<<t, BP, 0, AT(s)>>>((const float2*) part, card, common, half, tx, rx, late, tok, out);
     return (int) cudaGetLastError();
 }
 }

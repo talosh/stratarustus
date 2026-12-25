@@ -1,6 +1,8 @@
 //! NemoChonk on two cards: checks each block against the CPU reference (`--check N`: the first N tokens of the first prompt), then answers every prompt greedily,
 //! once per card size (`--cards 24576,16384`, MiB; the model is loaded once), and prints speed, share of experts in VRAM and the reply's tokens.
 //! nemo_run [--devs 0,1] [--check N] [--gen N] [--ctx N] [--cards MIB,..] [--rounds N] [--drafts N,..] [--uses FILE] --ids 1,2,3 [--ids ..] SHARD.gguf... [DRAFTER.gguf]
+//! `--tier HL:GAIN:SPARE` (repeatable): the same with each of these settings of the expert tier.
+//! `--trace FILE`: the routing of every window of the replies, as lines "kept rows expert ..".
 //! `--check` feeds windows with wrong tokens behind the right ones and drops those. `--drafts`: answers once with each number of drafted tokens a window.
 //! `--uses`: expert use of earlier runs, read at the start (which experts go into VRAM) and written at the end.
 use std::time::Instant;
@@ -14,6 +16,7 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
 }
 fn main() -> Result<(), String> {
     let (mut prompts, mut devs, mut check, mut gen, mut ctx, mut files) = (vec![], [0, 1], 0usize, 32usize, 32768usize, vec![]);
+    let (mut tiers, mut trace, mut traced): (Vec<Vec<f64>>, _, _) = (vec![], None, String::new());
     let (mut cards, mut rounds, mut uses, mut drafts) = (vec![], 1, None, vec![0]);
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
@@ -24,6 +27,8 @@ fn main() -> Result<(), String> {
             "--devs" => { let v = list(a.next())?; devs = [v[0] as i32, v[1] as i32] }
             "--cards" => cards = list(a.next())?,
             "--drafts" => drafts = list(a.next())?,
+            "--tier" => tiers.push(a.next().ok_or("--tier")?.split(':').map(|v| v.parse().map_err(|e| format!("--tier: {e}"))).collect::<Result<_, _>>()?),
+            "--trace" => trace = a.next(),
             "--uses" => uses = a.next(),
             _ => files.push(GgufFile::open(&x).map_err(|e| e.to_string())?),
         }
@@ -68,7 +73,9 @@ fn main() -> Result<(), String> {
             en.limit(n)?;
             println!("=== cards of {mib} MiB: {n} experts in VRAM");
         }
-        for (r, &d) in (0..rounds).flat_map(|r| drafts.iter().map(move |d| (r, d))) {
+        let sets = if tiers.is_empty() { vec![None] } else { tiers.iter().map(Some).collect() };
+        for (r, &d, set) in (0..rounds).flat_map(|r| drafts.iter().map(move |d| (r, d))).flat_map(|(r, d)| sets.iter().map(move |s| (r, d, *s))) {
+            if let Some(v) = set { en.tune(v[0], v[1], v[2] as usize) }
             let (mut tok, mut sec) = (0, 0.0);
             for (p, ids) in prompts.iter().enumerate() {
                 let mut st = en.new_state(ctx)?;
@@ -81,6 +88,7 @@ fn main() -> Result<(), String> {
                 }
                 let first = t.elapsed().as_secs_f64();
                 (st.used, st.time) = ([0; 2], [0.0; 6]);
+                st.trace = trace.is_some().then(Vec::new);
                 let (copies, mut out, t) = (en.copies(), vec![next], Instant::now());
                 let (mut windows, mut drafted) = (0, 0);
                 while out.len() < gen {
@@ -99,10 +107,17 @@ fn main() -> Result<(), String> {
                 println!("round {r} drafts {d} prompt {p}: {} tokens read at {:.1} ms; reply {:.1} t/s, {windows} windows of {:.2} ms with {:.2} tokens, {:.0} % of drafts taken; {:.1} % of experts in VRAM, {:.1} computed and {:.1} copied a window; launch {:.2}, routings {:.2}, experts {:.2}, end {:.2}, tier {:.2}, capture {:.2} ms",
                     ids.len(), first * 1e3 / ids.len() as f64, n as f64 / s, s * 1e3 / windows as f64, n as f64 / windows as f64, 100.0 * (n - windows) as f64 / drafted.max(1) as f64,
                     100.0 * (1.0 - st.used[1] as f64 / st.used[0].max(1) as f64), st.used[1] as f64 / windows as f64, (en.copies() - copies) as f64 / windows as f64, ms[0], ms[1], ms[2], ms[3], ms[4], ms[5]);
+                for w in st.trace.iter().flatten() {
+                    traced += &w.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
+                    traced.push('\n');
+                }
                 println!("ids {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
             }
-            println!("round {r} drafts {d}: replies {:.1} t/s", tok as f64 / sec);
+            println!("round {r} drafts {d} tier {set:?}: replies {:.1} t/s", tok as f64 / sec);
         }
+    }
+    if let Some(p) = trace {
+        std::fs::write(&p, traced).map_err(|e| format!("{p}: {e}"))?;
     }
     if let Some(p) = uses {
         std::fs::write(&p, en.uses().iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{p}: {e}"))?;

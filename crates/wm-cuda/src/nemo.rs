@@ -12,7 +12,7 @@ mod sys {
         pub fn nemo_rms(x: *const f32, w: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_layer_norm(x: *const f32, ldx: c_int, w: *const f32, b: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_relu2(x: *mut f32, n: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_matvec(w: *const u16, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, round: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_matvec(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_gdp(
             u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
             norm: *const f32, o: *mut f32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
@@ -20,7 +20,7 @@ mod sys {
         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, u: *const f32, first: c_int, t: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_best(y: *const f32, n: c_int, first: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_attn(
             q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, nh: c_int, pos: *const i32, bound: c_int, t: c_int,
@@ -48,6 +48,67 @@ mod sys {
 /// Both pointers are device memory of the current card, `slot_bytes(ff) / 2` bytes each, alive until `s` has run it.
 pub unsafe fn w2_rows_on(s: *mut c_void, cols: *const u8, rows: *mut u8, ff: usize) -> Result<()> {
     ck(sys::nemo_w2_rows(cols, rows, ff as c_int, s))
+}
+
+/// A matrix on a card, 12 bits a weight (layout: kernels/nemo.cu, `mv_k`).
+pub struct Mat {
+    w: super::DeviceBuffer<u32>,
+    sc: super::DeviceBuffer<u8>,
+    pub rows: usize,
+    pub k: usize,
+}
+impl Mat {
+    /// [rows][k] BF16 bits to the current card.
+    pub fn new(w: &[u16], k: usize) -> Result<Mat> {
+        let (a, sc) = pack(w, k);
+        Ok(Mat { w: super::DeviceBuffer::from_slice(&a)?, sc: super::DeviceBuffer::from_slice(&sc)?, rows: w.len() / k, k })
+    }
+}
+/// BF16 rows of `k` to groups of 32: twelve words each, and the biased exponent of the group's scale.
+pub fn pack(w: &[u16], k: usize) -> (Vec<u32>, Vec<u8>) {
+    assert!(k % 32 == 0 && w.len() % k == 0);
+    let groups = w.len() / 32;
+    let (mut a, mut sc) = (vec![0u32; groups * 12], vec![0u8; groups]);
+    let n = std::thread::available_parallelism().map_or(8, |v| v.get() / 2).max(1);
+    let rows = (w.len() / k).div_ceil(n).max(1);
+    std::thread::scope(|t| {
+        for ((w, a), sc) in w.chunks(rows * k).zip(a.chunks_mut(rows * k / 32 * 12)).zip(sc.chunks_mut(rows * k / 32)) {
+            t.spawn(move || {
+                for (i, (o, sc)) in a.chunks_exact_mut(12).zip(sc).enumerate() {
+                    let (row, g) = (&w[i / (k / 32) * k..][..k], i % (k / 32));
+                    let (g0, lane) = (g / 32 * 32, g % 32);
+                    let n = (k / 32 - g0).min(32);
+                    let h: [u32; 32] = std::array::from_fn(|j| row[32 * g0 + 4 * (j / 4 * n + lane) + j % 4] as u32);
+                    // the largest exponent gets code 15; scales below 2^-126 do not exist, such a group is as good as zero
+                    let base = h.iter().map(|h| h >> 7 & 255).max().unwrap() as i32 - 15;
+                    let scale = (base - 112 + 127).max(0);
+                    *sc = scale as u8;
+                    let f = h.map(|h| {
+                        let e = (h >> 7 & 255) as i32 - base;
+                        (h & 0x8000) << 16 | if e < 0 { 0 } else { (e as u32) << 23 | (h & 127) << 16 }
+                    });
+                    for (i, o) in o.iter_mut().enumerate() {
+                        *o = f[2 * i] | f[2 * i + 1] >> 16;
+                    }
+                    for j in 0..8 {
+                        let (f, sh, o) = (f[24 + j], 16 * (j % 2), &mut o[j / 2 * 3..][..3]);
+                        let (e, m, s) = (f >> 23 & 15, f >> 16 & 127, f >> 31);
+                        o[0] |= e << 27 >> sh;
+                        o[1] |= (s << 3 | m >> 4) << 27 >> sh;
+                        o[2] |= (m & 15) << 27 >> sh;
+                    }
+                }
+            });
+        }
+    });
+    (a, sc)
+}
+/// `t` rows of `x` through the first `rows` rows of `m`: y [t][rows], rounded to BF16 when `round`.
+/// # Safety
+/// `x` and `y` are device memory of the matrix's card, large enough, and like the matrix alive until the stream has run it.
+pub unsafe fn matvec(m: &Mat, x: *const f32, y: *mut f32, rows: usize, t: c_int, round: bool) -> Result<()> {
+    assert!(rows <= m.rows);
+    ck(sys::nemo_matvec(m.w.as_ptr(), m.sc.as_ptr(), x, y, rows as c_int, m.k as c_int, t, round as c_int, cur_stream()))
 }
 
 pub const LATENT: usize = 768;
@@ -94,7 +155,6 @@ wrap! {
     /// Rows of `x` lie `ldx` apart.
     layer_norm = nemo_layer_norm(x: *const f32, ldx: c_int, w: *const f32, b: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32);
     relu2 = nemo_relu2(x: *mut f32, n: c_int);
-    matvec = nemo_matvec(w: *const u16, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, round: c_int);
     /// Convolution, recurrence and output norm for the card's `nh` heads. u, alpha, beta and gate are parts of the same rows of `ld` values. The banks hold the states
     /// after each row of the last window; this one starts from row `step[2]`'s.
     gdp = nemo_gdp(u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32,
@@ -105,8 +165,8 @@ wrap! {
     embed = nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int);
     /// The drafter's residual: r (0 when `first`) + both cards' addends (+ `u` unless null).
     xadd = nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, u: *const f32, first: c_int, t: c_int);
-    /// Each row's best token over both cards' logits, to `tok` and to `out` (host memory), either may be null.
-    best = nemo_best(y: *const f32, n: c_int, first: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, t: c_int);
+    /// Each row's best token over the first `n` of both cards' `half` logits (tokens: see the kernel), to `tok` and to `out` (host memory), either may be null.
+    best = nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, t: c_int);
     select = nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int);
     attn = nemo_attn(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int);
     route = nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int);

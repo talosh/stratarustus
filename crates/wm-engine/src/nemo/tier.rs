@@ -165,6 +165,11 @@ impl Tier {
     pub fn uses(&self) -> Vec<f32> {
         [&[self.tokens][..], &self.uses].concat()
     }
+    /// Half-life in tokens, gain in uses, slots kept empty (to compare settings without loading again).
+    pub fn tune(&mut self, hl: f64, gain: f64, spare: usize) {
+        self.heat.iter_mut().for_each(|h| *h *= hl / self.hl);
+        (self.hl, self.gain, self.spare) = (hl, gain, spare);
+    }
     /// Gives up the slots from `n` on (to measure a smaller card without loading again). Between tokens.
     pub fn limit(&mut self, n: usize) -> R<()> {
         while !self.flying.is_empty() {
