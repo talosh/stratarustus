@@ -232,12 +232,11 @@ fn f16(h: u16) -> f32 {
 fn dev<T: Copy>(v: &[T]) -> R<DeviceBuffer<T>> {
     DeviceBuffer::from_slice(v).map_err(e)
 }
-/// OPT-IN, LOSSY (NM29): `WM_NEMO_INT8=all` or some of head, mixer, ffn, moe (router and latent projections), draft (the drafter's own matrices, which cannot change a
-/// reply) keeps these matrices in 8 bits a weight instead of 12, on cards with tensor cores.
-fn mat(part: &str, w: &[u16], k: usize) -> R<Mat> {
-    let set = std::env::var("WM_NEMO_INT8").unwrap_or_default();
-    let eight = set.split(',').any(|p| p == part || p == "all") && k % 256 == 0 && w.len() / k >= 64 && wm_cuda::nemo::has_tc();
-    if eight { Mat::new8(w, k) } else { Mat::new(w, k) }.map_err(e)
+/// A main matrix on the current card: 8 bits a weight on cards with tensor cores (the owner's default of 2026-12-25; lossy, NM29: KL 2e-3 with a noise of 1.1e-3), or as the
+/// files have it in 12 bits: `WM_NEMO_BITS=12`, and always without tensor cores and for matrices of a few rows.
+fn mat(w: &[u16], k: usize) -> R<Mat> {
+    let twelve = std::env::var("WM_NEMO_BITS").is_ok_and(|b| b == "12");
+    if twelve || k % 256 != 0 || w.len() / k < 64 || !wm_cuda::nemo::has_tc() { Mat::new(w, k) } else { Mat::new8(w, k) }.map_err(e)
 }
 fn zeros(n: usize) -> R<Fb> {
     dev(&vec![0f32; n])
@@ -254,7 +253,6 @@ fn head_rows(c: usize) -> [(usize, usize); 2] {
 impl Card {
     /// Card `c`'s share of block `b`'s attention.
     fn attention(s: &Src, c: usize, b: usize) -> R<Mix> {
-        let part = if b == DRAFTER { "draft" } else { "mixer" };
         let half = |n: usize| (c * n / 2, (c + 1) * n / 2);
         let n = |t: &str| format!("blk.{b}.{t}");
         let w = |t: &str| format!("blk.{b}.{t}.weight");
@@ -265,29 +263,28 @@ impl Card {
         kv.extend(rows("indexer.attn_k", DIM, ID, &[(0, ID)])?);
         let pair = |t: &str, len| -> R<[Fb; 2]> { Ok([dev(&bfs(s.vec(&w(t), len)?))?, dev(&bfs(s.vec(&n(&format!("{t}.bias")), len)?))?]) };
         Ok(Mix::Dsa {
-            q: mat(part, &rows("attn_q", DIM, AHEADS * AD, &[half(AHEADS * AD)])?, DIM)?,
-            kv: mat(part, &kv, DIM)?,
-            out: mat(part, &cols("attn_output", AHEADS * AD)?, NA * AD)?,
-            iq: mat(part, &rows("indexer.attn_q_b", DIM, IHEADS * ID, &[(0, IHEADS * ID)])?, DIM)?,
-            iw: mat(part, &rows("indexer.proj", DIM, IHEADS, &[(0, IHEADS)])?, DIM)?,
+            q: mat(&rows("attn_q", DIM, AHEADS * AD, &[half(AHEADS * AD)])?, DIM)?,
+            kv: mat(&kv, DIM)?,
+            out: mat(&cols("attn_output", AHEADS * AD)?, NA * AD)?,
+            iq: mat(&rows("indexer.attn_q_b", DIM, IHEADS * ID, &[(0, IHEADS * ID)])?, DIM)?,
+            iw: mat(&rows("indexer.proj", DIM, IHEADS, &[(0, IHEADS)])?, DIM)?,
             kn: pair("indexer.k_norm", ID)?,
             qn: pair("indexer.q_norm", DIM)?,
         })
     }
     /// Router and latent projections of block `b`; `read`: the streams' weights.
     fn router(s: &Src, b: usize, read: Fb) -> R<Moe> {
-        let part = if b == DRAFTER { "draft" } else { "moe" };
         let n = |t: &str| format!("blk.{b}.{t}");
         let w = |t: &str| format!("blk.{b}.{t}.weight");
         let rows = |t: &str, k: usize, rows: usize, rs: &[(usize, usize)]| s.mat(&w(t), k, rows, rs, 0, k);
         Ok(Moe {
             read,
             pre: dev(&bfs(s.vec(&w("ffn_pre_exp_norm"), DIM)?))?,
-            gate: mat(part, &rows("ffn_gate_inp", DIM, EXPERTS, &[(0, EXPERTS)])?, DIM)?,
+            gate: mat(&rows("ffn_gate_inp", DIM, EXPERTS, &[(0, EXPERTS)])?, DIM)?,
             bias: dev(&s.vec(&n("exp_probs_b.bias"), EXPERTS)?)?,
-            down: mat(part, &rows("ffn_latent_down", DIM, LATENT, &[(0, LATENT)])?, DIM)?,
+            down: mat(&rows("ffn_latent_down", DIM, LATENT, &[(0, LATENT)])?, DIM)?,
             norm: dev(&bfs(s.vec(&w("ffn_routed_norm"), LATENT)?))?,
-            up: mat(part, &rows("ffn_latent_up", LATENT, DIM, &[(0, DIM)])?, LATENT)?,
+            up: mat(&rows("ffn_latent_up", LATENT, DIM, &[(0, DIM)])?, LATENT)?,
         })
     }
     /// Card `c`'s share of the drafter, if the files have one.
@@ -301,12 +298,12 @@ impl Card {
         Ok(Some(Draft {
             enorm: norm("nextn.enorm")?,
             hnorm: norm("nextn.hnorm")?,
-            eh: mat("draft", &s.mat(&w("nextn.eh_proj"), 2 * DIM, DIM, &[(0, DIM)], c * DIM, (c + 1) * DIM)?, DIM)?,
+            eh: mat(&s.mat(&w("nextn.eh_proj"), 2 * DIM, DIM, &[(0, DIM)], c * DIM, (c + 1) * DIM)?, DIM)?,
             norm: norm("attn_norm")?,
             mix: Card::attention(s, c, DRAFTER)?,
             ffn_norm: norm("ffn_norm")?,
-            up: mat("draft", &s.mat(&w("ffn_up_shexp"), DIM, INTER, &[half], 0, DIM)?, DIM)?,
-            down: mat("draft", &s.mat(&w("ffn_down_shexp"), INTER, DIM, &[(0, DIM)], half.0, half.1)?, FF)?,
+            up: mat(&s.mat(&w("ffn_up_shexp"), DIM, INTER, &[half], 0, DIM)?, DIM)?,
+            down: mat(&s.mat(&w("ffn_down_shexp"), INTER, DIM, &[(0, DIM)], half.0, half.1)?, FF)?,
             moe: Card::router(s, DRAFTER, zeros(STREAMS)?)?,
             out: norm("nextn.shared_head_norm")?,
         }))
@@ -352,8 +349,8 @@ impl Card {
                 let cut: Vec<f32> = [(0, heads(1, DK)), (kq, heads(HH, DK)), (kq + kk, heads(HH, DV))].iter().flat_map(|(o, r)| r.iter().flat_map(|r| conv[4 * (o + r.0)..4 * (o + r.1)].to_vec()).collect::<Vec<_>>()).collect();
                 let h = half(HEADS);
                 Mix::Gdp {
-                    inp: mat("mixer", &inp, DIM)?,
-                    out: mat("mixer", &cols("attn_output", HEADS * DV)?, NH * DV)?,
+                    inp: mat(&inp, DIM)?,
+                    out: mat(&cols("attn_output", HEADS * DV)?, NH * DV)?,
                     conv: dev(&cut)?,
                     a: dev(&s.vec(&w("ssm_a"), HEADS)?[h.0..h.1])?,
                     dt: dev(&s.vec(&n("ssm_dt.bias"), HEADS)?[h.0..h.1])?,
@@ -369,8 +366,8 @@ impl Card {
                     conn: conn("ffn")?,
                     norm: dev(&bfs(s.vec(&w("ffn_norm"), DIM)?))?,
                     inter: inter / 2,
-                    up: mat("ffn", &rows(up, DIM, inter, &[half(inter)])?, DIM)?,
-                    down: mat("ffn", &cols(down, inter)?, inter / 2)?,
+                    up: mat(&rows(up, DIM, inter, &[half(inter)])?, DIM)?,
+                    down: mat(&cols(down, inter)?, inter / 2)?,
                     moe: if moe {
                         Some(Card::router(s, b, dev(&s.vec(&w("hc_moe_read"), STREAMS)?)?)?)
                     } else {
@@ -387,7 +384,7 @@ impl Card {
             blocks,
             head_read: dev(&s.vec("hc_head_read.weight", STREAMS)?)?,
             head_norm: dev(&bfs(s.vec("output_norm.weight", DIM)?))?,
-            head: mat("head", &s.mat("output.weight", DIM, VOCAB, &head_rows(c), 0, DIM)?, DIM)?,
+            head: mat(&s.mat("output.weight", DIM, VOCAB, &head_rows(c), 0, DIM)?, DIM)?,
         })
     }
 }

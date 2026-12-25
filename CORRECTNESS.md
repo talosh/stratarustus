@@ -3,7 +3,7 @@
 The default mode must never lower quality. There are three modes:
 - `reference`: scalar or upstream kernels, used as the oracle;
 - `validated`: optimised, passes every check below;
-- `lossy`: opt-in, with its own extra checks. Never the default.
+- `lossy`: opt-in, with its own extra checks. Never the default. One exception, by the owner's decision of 2026-12-25: NemoChonk's main matrices in 8 bits (NM29).
 
 ## Reference (amended 2026-12-10, owner decision)
 

@@ -232,7 +232,9 @@ fn eight_bits() {
     }
     for (rows, kk, t) in [(24usize, 3072usize, 1usize), (9264, 3072, 3), (3072, 768, 4), (3072, 2048, 2), (3000, 6144, 4), (512, 3072, 7)] {
         let w: Vec<f32> = (0..rows).flat_map(|_| { let a = 0.02 * g.f(6.0).exp2(); g.b(kk, a) }).collect();
-        let x: Vec<f32> = (0..t).flat_map(|_| { let a = g.f(9.0).exp2(); g.b(kk, a) }).collect();
+        // rows of very different size, and every other one with groups of very different size and a zero one
+        let mut x: Vec<f32> = (0..t).flat_map(|i| { let a = g.f(9.0).exp2(); (0..kk / 32).flat_map(|_| { let b = if i % 2 == 0 { g.f(5.0).exp2() } else { 1.0 }; g.b(32, a * b) }).collect::<Vec<_>>() }).collect();
+        x[..32].fill(0.0);
         let (a, sc, base) = k::pack8(&u16s(&w), kk);
         let kept = k::unpack8(&a, &sc, base, rows, kk);
         near(&format!("{rows} x {kk}: weights kept in 8 bits"), &kept, &w, 5e-3);
