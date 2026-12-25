@@ -15,6 +15,7 @@ mod sys {
         pub fn nemo_matvec(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_has_tc() -> c_int;
         pub fn nemo_matvec8(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, base: u32, round: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_head(w: *const u32, lo: usize, sc: *const u8, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, rows: c_int, t: c_int, base: u32, all: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_unpack8(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, base: u32, wex: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_unpack(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, top: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_rows(x: *const f32, ld: c_int, xh: *mut u32, ex: *mut i32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
@@ -85,6 +86,35 @@ impl Mat {
     pub fn new8(w: &[u16], k: usize) -> Result<Mat> {
         let (a, sc, base) = pack8(w, k);
         Ok(Mat { w: super::DeviceBuffer::from_slice(&a)?, sc: super::DeviceBuffer::from_slice(&sc)?, rows: w.len() / k, k, form: Form::Eight(base) })
+    }
+}
+/// The output layer: rows of 3072, read in two passes where the card has tensor cores (kernels/nemo_chunk.cu, `mv4_k`).
+pub enum Head {
+    Plain(Mat),
+    /// upper plane, then lower plane; the scales; their base
+    Planes(super::DeviceBuffer<u32>, super::DeviceBuffer<u8>, u32),
+}
+impl Head {
+    pub fn planes(w: &[u16]) -> Result<Head> {
+        let (a, sc, base) = pack8(w, 3072);
+        let mut p = vec![0u32; a.len()];
+        let (hi, lo) = p.split_at_mut(a.len() / 2);
+        for ((a, h), l) in a.chunks_exact(2).zip(hi).zip(lo) {
+            *h = a[0] & 0xf0f0_f0f0 | a[1] >> 4 & 0x0f0f_0f0f;
+            *l = (a[0] & 0x0f0f_0f0f) << 4 | a[1] & 0x0f0f_0f0f;
+        }
+        Ok(Head::Planes(super::DeviceBuffer::from_slice(&p)?, super::DeviceBuffer::from_slice(&sc)?, base))
+    }
+    /// The first `rows` logits of `t` rows of `x`. All exact with `all`; else those that are or come near the largest of their row, the others to about 0.2.
+    ///
+    /// # Safety
+    /// As for `matvec`; `wide` as large as `y`, `most` for four values.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run(&self, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, rows: usize, t: c_int, all: bool) -> Result<()> {
+        match self {
+            Head::Plain(m) => matvec(m, x, y, rows, t, false),
+            Head::Planes(w, sc, base) => ck(sys::nemo_head(w.as_ptr(), w.len() / 2, sc.as_ptr(), x, y, wide, most, rows as c_int, t, *base, all as c_int, cur_stream())),
+        }
     }
 }
 /// BF16 rows of `k` to groups of 32: twelve words each, and the biased exponent of the group's scale.

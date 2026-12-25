@@ -106,7 +106,7 @@ struct Card {
     blocks: Vec<Block>,
     head_read: Fb,
     head_norm: Fb,
-    head: Mat,
+    head: k::Head,
 }
 pub struct Nemo<'a> {
     _files: &'a [GgufFile],
@@ -234,6 +234,11 @@ fn dev<T: Copy>(v: &[T]) -> R<DeviceBuffer<T>> {
 }
 /// A main matrix on the current card: 8 bits a weight on cards with tensor cores (the owner's default of 2026-12-25; lossy, NM29: KL 2e-3 with a noise of 1.1e-3), or as the
 /// files have it in 12 bits: `WM_NEMO_BITS=12`, and always without tensor cores and for matrices of a few rows.
+/// The output matrix: in two planes (NM36), unless `WM_NEMO_HEAD=1` asks for one pass or the format or the card has none.
+fn head(w: &[u16]) -> R<k::Head> {
+    let one = std::env::var("WM_NEMO_HEAD").is_ok_and(|v| v == "1") || std::env::var("WM_NEMO_BITS").is_ok_and(|b| b == "12");
+    if one || !k::has_tc() { mat(w, DIM).map(k::Head::Plain) } else { k::Head::planes(w).map_err(e) }
+}
 fn mat(w: &[u16], k: usize) -> R<Mat> {
     let twelve = std::env::var("WM_NEMO_BITS").is_ok_and(|b| b == "12");
     if twelve || k % 256 != 0 || w.len() / k < 64 || !wm_cuda::nemo::has_tc() { Mat::new(w, k) } else { Mat::new8(w, k) }.map_err(e)
@@ -384,7 +389,7 @@ impl Card {
             blocks,
             head_read: dev(&s.vec("hc_head_read.weight", STREAMS)?)?,
             head_norm: dev(&bfs(s.vec("output_norm.weight", DIM)?))?,
-            head: mat(&s.mat("output.weight", DIM, VOCAB, &head_rows(c), 0, DIM)?, DIM)?,
+            head: head(&s.mat("output.weight", DIM, VOCAB, &head_rows(c), 0, DIM)?)?,
         })
     }
 }
@@ -432,6 +437,8 @@ struct Side {
     aw: Fb,
     ap: Fb,
     head: Fb,
+    wide: Fb,
+    most: DeviceBuffer<i32>,
     best: Fb,
     /// the window's last hidden states, as the head and the drafter read them; the drafter's residual and its last hidden state
     fin: Fb,
@@ -635,6 +642,8 @@ impl<'a> Nemo<'a> {
                 aw: zeros(WIN * NA * DSA_TOPK)?,
                 ap: zeros(WIN * NA * PARTS * (AD + 2))?,
                 head: zeros(WIN * VOCAB / 2)?,
+                wide: zeros(WIN * VOCAB / 2)?,
+                most: dev(&[0i32; WIN])?,
                 best: zeros(WIN * 4 * 64)?,
                 fin: zeros(WIN * DIM)?,
                 dr: zeros(WIN * DIM)?,
@@ -1005,7 +1014,7 @@ impl<'a> Pass<'a> {
         k::xadd(dr, part, to, from, self.late, s.r.as_ptr(), 0, t)?;
         if let Some((dev, host)) = next {
             k::rms(dr.add((t as usize - 1) * DIM), d.out.as_ptr(), s.dh.as_mut_ptr(), D, 1, EPS)?;
-            k::matvec(&en.cards[self.c].head, s.dh.as_ptr(), s.head.as_mut_ptr(), COMMON, 1, false)?;
+            en.cards[self.c].head.run(s.dh.as_ptr(), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), COMMON, 1, false)?;
             let (to, from) = self.place();
             k::best(s.head.as_ptr(), COMMON as i32, self.c as i32, COMMON as i32, (VOCAB / 2) as i32, s.best.as_mut_ptr(), to, from, self.late, dev, if self.c == 0 { host.0 } else { null_mut() }, if self.c == 0 { host.1 } else { null_mut() }, 1)?;
         }
@@ -1056,7 +1065,7 @@ impl<'a> Pass<'a> {
         k::read(h, cd.head_read.as_ptr(), cd.head_norm.as_ptr(), s.fin.as_mut_ptr(), t, EPS).map_err(e)?;
         if key.head {
             let half = (VOCAB / 2) as i32;
-            k::matvec(&cd.head, s.fin.as_ptr(), s.head.as_mut_ptr(), VOCAB / 2, t, false).map_err(e)?;
+            cd.head.run(s.fin.as_ptr(), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), VOCAB / 2, t, key.logits).map_err(e)?;
             let (to, from) = self.place();
             k::best(s.head.as_ptr(), half, c as i32, COMMON as i32, half, s.best.as_mut_ptr(), to, from, self.late, null_mut(), if c == 0 { mp(&st.best_h, 0) } else { null_mut() }, if c == 0 { mp(&st.sure_h, 0) } else { null_mut() }, t).map_err(e)?;
             if key.logits {

@@ -71,8 +71,8 @@ Now: replies 113 t/s in ~18 ms steps (NM24); prompts in windows of 4 tokens, 100
 | # | Step | Expected | Quality |
 |---|---|---|---|
 | 1 | Chunked prompt reading through page-locked RAM. Exchange the last matrix's BF16 inputs instead of f32 partial sums (~324 KB a token instead of 1.1 MB); each card then computes both halves and adds them as now, so the result should be bitwise that of the NVLink path. The other card's halves (~565 MB) stay in RAM and are unpacked once a chunk; data comes in through a pulling kernel, never DMA behind expert copies | prompts 7-10x | same |
-| 2 | Output layer in two steps: a 2-bit copy (~100 MB a card) picks candidates, their exact rows are computed; the exact rows can live in RAM (~300 more expert slots). Also lets the drafter choose from the whole vocabulary | -1.5 ms, +4 % drafts taken | exact pick with a measured margin; the tail's probabilities when sampling with plain top-p are approximate |
-| 3 | Launch the next step while the current one ends (its first kernel waits for a flag); merge small kernels (router + latent-down, reads into products); send partial sums as they are computed | -1.5 ms | same |
+| 2 | Output layer in two passes | **built** (NM36), +4.5 %: the upper four bits of the 8-bit matrix for all tokens, the rest for those that can still win. Sampling (N5) needs its candidates exact too | same token |
+| 3 | Merge small kernels (router + latent-down, reads into products); send partial sums as they are computed. Launching earlier brings nothing (NM37) | ~-0.2 ms | same |
 | 4 | W1 of less-used experts in VRAM, W2 on the CPU (NM26) | -1 ms | same |
 | 5 | Drafts copied from the text itself when it repeats | up to ~1.7x on code, JSON and quotes, nothing on prose | same |
 | 6 | 8-bit trunk, int8 with a scale per 32, tensor-core kernel | **built, the default** (owner, 2026-12-25), +12 % (NM29, NM32) | lossy: KL 2.0e-3, noise 1.1e-3; `WM_NEMO_BITS=12` for the file's weights |

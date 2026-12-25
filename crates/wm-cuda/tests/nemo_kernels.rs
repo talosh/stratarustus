@@ -242,6 +242,42 @@ fn experts_split_over_two_cards() {
 
 /// 8 bits a weight: the packing loses what int8 must lose, and window kernel and unpacked matrix both compute with exactly the weights it kept.
 #[test]
+fn output_layer_in_two_passes() {
+    let Some(mut g) = start(17) else { return };
+    if !k::has_tc() {
+        return;
+    }
+    const K: usize = 3072;
+    for (rows, some, t) in [(8192usize, 8192usize, 3usize), (4000, 4000, 4), (4096, 1000, 1), (2048, 2048, 2)] {
+        let w: Vec<f32> = (0..rows).flat_map(|_| { let a = 0.02 * g.f(2.0).exp2(); g.b(K, a) }).collect();
+        // row 0 points at one row of the matrix, the others at nothing: many come near the largest
+        let mut x: Vec<f32> = (0..t).flat_map(|_| (0..K / 32).flat_map(|_| { let b = g.f(3.0).exp2(); g.b(32, b) }).collect::<Vec<_>>()).collect();
+        x[..K].iter_mut().zip(&w[77 * K..]).for_each(|(x, w)| *x = r::bf(*x + 20.0 * w));
+        x[32..64].fill(0.0);
+        let (a, sc, base) = k::pack8(&u16s(&w), K);
+        let kept = k::unpack8(&a, &sc, base, rows, K);
+        let h = k::Head::planes(&u16s(&w)).unwrap();
+        let (dx, mut most) = (dev(&x), dev(&[0i32; 4]));
+        for all in [false, true] {
+            let (mut y, mut wide) = (zeros(t * some), zeros(t * some));
+            unsafe { h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), some, t as i32, all).unwrap() };
+            let (y, wide) = (y.to_vec().unwrap(), wide.to_vec().unwrap());
+            for i in 0..t {
+                let want: Vec<f32> = kept.chunks_exact(K).take(some).map(|w| w.iter().zip(&x[i * K..]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() as f32).collect();
+                let (y, wide) = (&y[i * some..][..some], &wide[i * some..][..some]);
+                let top = |v: &[f32]| (0..some).max_by(|&a, &b| v[a].total_cmp(&v[b])).unwrap();
+                let (size, best) = (want.iter().fold(0f32, |m, v| m.max(v.abs())), top(&want));
+                assert_eq!(top(y), best, "{rows} rows, row {i}: the largest");
+                assert!((y[best] - want[best]).abs() < 3e-5 * size, "row {i}: {} for {}", y[best], want[best]);
+                let far = (0..some).filter(|&r| (y[r] - want[r]).abs() > 3e-5 * size).count();
+                println!("{rows} rows, all {all}, row {i}: {far} of {some} not exact");
+                assert!(if all { far == 0 } else { i > 0 || far > some / 2 });
+                assert!((0..some).all(|r| (y[r] - want[r]).abs() <= wide[r]), "outside the bound");
+            }
+        }
+    }
+}
+#[test]
 fn eight_bits() {
     let Some(mut g) = start(16) else { return };
     if !k::has_tc() {

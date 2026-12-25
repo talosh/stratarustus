@@ -319,6 +319,8 @@ __device__ __forceinline__ void mma1(float (&c)[4], uint32_t a0, uint32_t a1, ui
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b));
 }
 #endif
+// the upper four bits of each byte with 8 below them: 1152 + v + 0.5 in the f16 trick above, so the accumulator starts at -1152.5 times the activations
+__device__ __forceinline__ uint32_t hi4(uint32_t w) { return (w & 0xf0f0f0f0u) | 0x08080808u; }
 // y [T][rows] = W x [T][k] for a window: two bands a block, S warps a band. Every 32 activations have their own exponent, which goes into the group's scale.
 template <int T, int S, int KM>
 __global__ void __launch_bounds__(2 * S * 32) mv8_k(const uint4* __restrict__ w, const uint16_t* __restrict__ s, const float* __restrict__ x, float* __restrict__ y, int rows, int k, uint32_t base, int round) {
@@ -406,6 +408,164 @@ __global__ void __launch_bounds__(2 * S * 32) mv8_k(const uint4* __restrict__ w,
     }
 #endif
 }
+// The output layer in two passes (NM36): the 8-bit matrix lies there as two planes, the upper four bits of every byte and the lower four. This kernel is `mv8_k` on the upper
+// plane alone, half the bytes: v = 16 hi + lo - 128 counts as 16 hi + 7.5 - 128. What is missing, sum (lo - 7.5) x scale, behaves like noise with the deviation
+// sqrt(16^2 / 12 sum over groups of scale^2 |x|^2) (measured on the model: at most 5.7 of those in 67 million values); wide = SIGMAS of them. most[t] = the largest
+// y - wide of the row, as a sortable integer: only values with y + wide >= most can be the largest, and `refine_k` computes those exactly.
+// Planes: [band][group][lane] 8 bytes; a byte of the first word holds word 0's nibble (high) and word 1's (low) of `mv8_k`'s layout, of the second words 2 and 3.
+constexpr float SIGMAS = 10.f;
+__device__ __forceinline__ int sortable(float v) { const int b = __float_as_int(v); return b < 0 ? b ^ 0x7fffffff : b; }
+template <int T>
+__global__ void __launch_bounds__(256) mv4_k(const uint2* __restrict__ w, const uint16_t* __restrict__ s, const float* __restrict__ x, float* __restrict__ y, float* __restrict__ wide, int* most, int rows, uint32_t base) {
+#if TC
+    constexpr int S = 4, KM = 3072, k = KM;
+    __shared__ __align__(16) uint32_t xs[T * KM / 2];
+    __shared__ float xe[KM / 32][T], xg[KM / 32][T], en[KM / 32][T], red[2 * (S - 1)][32][8];
+    const int id = threadIdx.x, lane = id & 31, wid = id >> 5, G = k / 32, q = lane & 3;
+#pragma unroll
+    for (int t = 0; t < T; ++t)
+        // four lanes a group with eight values each; k is a multiple of 256, so a warp's eight groups all exist or none does
+        for (int g = wid * 8 + (lane >> 2); g < G; g += 2 * S * 8) {
+            const float2* p = (const float2*) x + (size_t) t * (k / 2) + g * 16 + q;
+            float2 u[4];
+            uint32_t m = 0, h[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                u[j] = p[4 * j];
+                m = max(m, max(__float_as_uint(u[j].x) & 0x7fffffffu, __float_as_uint(u[j].y) & 0x7fffffffu));
+            }
+            m = max(m, __shfl_xor_sync(0xffffffffu, m, 1));
+            m = max(m, __shfl_xor_sync(0xffffffffu, m, 2));
+            const uint32_t up = min(268u - (m >> 23), 254u);   // the largest to 2^14 .. 2^15
+            const float d = __uint_as_float(up << 23);
+            float v = 0.f, n2 = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) n2 = fmaf(u[j].x, u[j].x, fmaf(u[j].y, u[j].y, n2));
+            n2 += __shfl_xor_sync(0xffffffffu, n2, 1);
+            n2 += __shfl_xor_sync(0xffffffffu, n2, 2);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                h[j] = two(u[j].x * d, u[j].y * d);
+                v += __half2float(__ushort_as_half((unsigned short) h[j])) + __half2float(__ushort_as_half((unsigned short) (h[j] >> 16)));
+            }
+            *(uint4*) &xs[t * (k / 2) + g * 16 + q * 4] = make_uint4(h[0], h[1], h[2], h[3]);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            if (q == 0) xe[g][t] = pow2(127 - (int) up), xg[g][t] = -1152.5f * v, en[g][t] = n2;
+        }
+    __syncthreads();
+    const int band = blockIdx.x * 2 + wid / S, part = wid % S, g = lane >> 2;
+    float o[8] = {};   // four sums, four variances
+    if (band * 16 < rows) {
+        const int from = part * (G / S), to = from + G / S, t0 = min(2 * q, T - 1), t1 = min(2 * q + 1, T - 1);
+        const uint2* wp = w + (size_t) band * G * 32 + lane;
+        const uint16_t* sp = s + (size_t) band * 8 * G + g * G;
+        const uint32_t* xp = xs + (g < T ? g : 0) * (k / 2) + q * 4;
+        uint2 wn[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) wn[i] = wp[(size_t) (from + i) * 32];
+        uint2 sn = *(const uint2*) (sp + from);
+        for (int c = from; c < to; c += 4) {
+            uint2 wc[4];
+            const uint2 sc = sn;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) wc[i] = wn[i];
+            if (c + 4 < to) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) wn[i] = wp[(size_t) (c + 4 + i) * 32];
+                sn = *(const uint2*) (sp + c + 4);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint4 b = make_uint4(0, 0, 0, 0);
+                if (g < T) b = *(const uint4*) (xp + (c + i) * 16);
+                const uint32_t v[4] = {hi4(wc[i].x), hi4(wc[i].x << 4), hi4(wc[i].y), hi4(wc[i].y << 4)}, bb[4] = {b.x, b.y, b.z, b.w};
+                float a[4];
+                a[0] = a[2] = xg[c + i][t0], a[1] = a[3] = xg[c + i][t1];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) mma1(a, (v[j] & 0x00ff00ffu) | 0x64006400u, ((v[j] >> 8) & 0x00ff00ffu) | 0x64006400u, bb[j]);
+                const uint32_t h = (i < 2 ? sc.x : sc.y) >> (16 * (i & 1));
+                const float s0 = scale8(h, base), s1 = scale8(h >> 8, base), f0 = xe[c + i][t0], f1 = xe[c + i][t1];
+                o[0] = fmaf(a[0] * s0, f0, o[0]), o[1] = fmaf(a[1] * s0, f1, o[1]), o[2] = fmaf(a[2] * s1, f0, o[2]), o[3] = fmaf(a[3] * s1, f1, o[3]);
+                const float e0 = en[c + i][t0], e1 = en[c + i][t1], q0 = s0 * s0, q1 = s1 * s1;
+                o[4] = fmaf(q0, e0, o[4]), o[5] = fmaf(q0, e1, o[5]), o[6] = fmaf(q1, e0, o[6]), o[7] = fmaf(q1, e1, o[7]);
+            }
+        }
+    }
+    if (part)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) red[wid / S * (S - 1) + part - 1][lane][i] = o[i];
+    __syncthreads();
+    if (part) return;
+#pragma unroll
+    for (int p = 0; p < S - 1; ++p)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) o[i] += red[wid / S * (S - 1) + p][lane][i];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int t = 2 * q + (i & 1), r = band * 16 + g + (i >> 1) * 8;
+        if (t >= T || r >= rows) o[i] = -INFINITY;
+        else {
+            const float d = SIGMAS * 4.6188f * sqrtf(o[4 + i]);
+            y[(size_t) t * rows + r] = o[i], wide[(size_t) t * rows + r] = d;
+            o[i] -= d;
+        }
+    }
+    // lanes q hold rows t = 2 q and 2 q + 1
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        float m = fmaxf(o[i], o[i + 2]);
+#pragma unroll
+        for (int f = 4; f < 32; f <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, f));
+        if (g == 0 && 2 * q + i < T) atomicMax(most + 2 * q + i, sortable(m));
+    }
+#endif
+}
+// The values that can still be the largest (or, with `all`, every one), exactly as the whole 8 bits have them. A block looks after 128 rows of the matrix.
+__global__ void __launch_bounds__(256) refine_k(const uint2* __restrict__ lo, const uint16_t* __restrict__ s, const float* __restrict__ x, float* __restrict__ y, const float* __restrict__ wide,
+                                                const int* __restrict__ most, int rows, int T, uint32_t base, int all) {
+    constexpr int k = 3072, G = k / 32;
+    __shared__ int list[512], n;
+    __shared__ float part[8];
+    const int id = threadIdx.x;
+    if (id == 0) n = 0;
+    __syncthreads();
+    for (int i = id; i < 128 * T; i += 256) {
+        const int t = i >> 7, r = blockIdx.x * 128 + (i & 127);
+        if (r >= rows) continue;
+        const size_t at = (size_t) t * rows + r;
+        if (all || sortable(y[at] + wide[at]) >= most[t]) list[atomicAdd(&n, 1)] = i;
+    }
+    __syncthreads();
+    const int todo = n;
+    __syncthreads();
+    for (int a = 0; a < todo; ++a) {
+        const int t = list[a] >> 7, r = blockIdx.x * 128 + (list[a] & 127), band = r / 16, g = r % 8, up = r % 16 / 8;
+        float v = 0.f;
+        for (int i = id; i < G * 4; i += 256) {
+            const int c = i >> 2, q = i & 3;
+            const uint2 u = lo[((size_t) band * G + c) * 32 + 4 * g + q];
+            const uint32_t w[4] = {u.x >> 4, u.x, u.y >> 4, u.y};
+            float d = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 p = *(const float2*) (x + (size_t) t * k + c * 32 + 8 * j + 2 * q);
+                const uint32_t b = w[j] >> (8 * up);
+                d = fmaf((float) (int) (b & 15u) - 7.5f, p.x, fmaf((float) (int) (b >> 16 & 15u) - 7.5f, p.y, d));
+            }
+            v = fmaf(d, scale8(s[(size_t) band * 8 * G + g * G + c] >> (8 * up), base), v);
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if ((id & 31) == 0) part[id >> 5] = v;
+        __syncthreads();
+        if (id == 0) {
+            for (int i = 1; i < 8; ++i) v += part[i];
+            y[(size_t) t * rows + r] += v;
+        }
+        __syncthreads();
+    }
+}
 // 8 bits to the dense order, times 2^-wex. Exact: seven bits of value times four of scale fit f16's eleven. A block a band.
 __global__ void __launch_bounds__(256) unpack8_k(const uint4* __restrict__ w, const uint16_t* __restrict__ s, uint32_t* __restrict__ o, int k, uint32_t base, int wex) {
     const int band = blockIdx.x, lane = threadIdx.x & 31, G = k / 32;
@@ -445,6 +605,18 @@ int nemo_matvec8(const uint32_t* w, const uint8_t* sc, const float* x, float* y,
 #undef MV8S
         r += n;
     }
+    return (int) cudaGetLastError();
+}
+// `mv8_k`'s product in two passes, t <= 4 rows of 3072; `lo` words behind w: the lower plane. y: the largest value of each row and all that came near it are exact.
+int nemo_head(const uint32_t* w, size_t lo, const uint8_t* sc, const float* x, float* y, float* wide, int* most, int rows, int t, uint32_t base, int all, void* s) {
+    if ((size_t) x % 8 || t > 4) return (int) cudaErrorInvalidValue;
+    const uint2* hi = (const uint2*) w;
+    const uint16_t* q = (const uint16_t*) sc;
+    cudaMemsetAsync(most, 0x80, 4 * sizeof(int), AT(s));
+#define MV4(T) mv4_k<T><<<blocks(rows, 32), 256, 0, AT(s)>>>(hi, q, x, y, wide, most, rows, base)
+    t == 1 ? MV4(1) : t == 2 ? MV4(2) : t == 3 ? MV4(3) : MV4(4);
+#undef MV4
+    refine_k<<<blocks(rows, 128), 256, 0, AT(s)>>>((const uint2*) (w + lo), q, x, y, wide, most, rows, t, base, all);
     return (int) cudaGetLastError();
 }
 int nemo_unpack8(const uint32_t* w, const uint8_t* sc, uint32_t* o, int rows, int k, uint32_t base, int wex, void* s) {
