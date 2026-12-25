@@ -1,35 +1,56 @@
 //! Which experts are in VRAM (docs/NEMOCHONK.md, "Expert tier"). Every expert has its copy in page-locked RAM; a slot holds one expert on both cards, half each.
 //!
-//! Heat = uses, halved every `hl` tokens. An expert that is missing when it is needed is computed by the CPU for that token; if it is hotter than the coldest
-//! resident by more than `gain` uses, it is also copied into that one's slot, beside the next tokens, and used once the copy has arrived. The table of slots
-//! changes only between tokens: the cards read it while a token runs.
+//! Heat = uses, halved every `hl` tokens. An expert that is missing when it is needed is computed by the CPU for that window; if it is hotter than the coldest
+//! resident by more than `gain` uses, a thread of its own also copies it into an empty slot while the window goes on, and it is used from the next window on that
+//! starts after the copy has arrived. A few slots are kept empty for that by giving up the coldest residents. The table of slots changes only between windows: the
+//! cards read it while one runs.
 use super::pool::{pack, Pool, EXPERT, W1};
-use super::{e, Src, EXPERTS, FF, LATENT, R};
+use super::{e, Src, EXPERTS, FF, LATENT, R, TOP};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::{mpsc, Arc};
 use wm_cuda::{self as cu, nemo as k, DeviceBuffer, Event, LockedRam, PinnedHost};
 
 const SLOT: usize = k::slot_bytes(FF);
 /// W2 codes come first in their part of an expert: 4096 columns of 384 bytes
 const CODES: usize = 4096 * (LATENT / 2);
 /// Copies under way at a time.
-const FLIGHT: usize = 16;
+const FLIGHT: usize = 128;
 
+/// What the copying thread works with.
+struct Mover {
+    devs: [i32; 2],
+    ram: LockedRam,
+    vram: [usize; 2],
+    /// W2's columns on their way to rows, per card; a card's copies follow each other on one stream
+    stage: [DeviceBuffer<u8>; 2],
+    streams: [*mut c_void; 2],
+    /// per copy under way: its end on each card, valid once `sent`
+    done: Vec<[Event; 2]>,
+    sent: Vec<AtomicBool>,
+    failed: AtomicBool,
+}
+// SAFETY: the stream handles, events and buffers are process-wide CUDA objects; `done[i]` is recorded by the copying thread before `sent[i]` and read after it.
+unsafe impl Send for Mover {}
+unsafe impl Sync for Mover {}
 struct Copy {
     expert: usize,
     slot: usize,
-    /// W2's columns on their way to rows, per card
-    stage: [DeviceBuffer<u8>; 2],
-    done: [Event; 2],
+    id: usize,
 }
 pub struct Tier {
-    devs: [i32; 2],
-    ram: LockedRam,
+    mv: Arc<Mover>,
+    jobs: Option<mpsc::Sender<Copy>>,
+    thread: Option<std::thread::JoinHandle<()>>,
     pub cpu: Pool,
     pub vram: [DeviceBuffer<u8>; 2],
     /// slot of an expert, -1: none; read by the cards
     slot: PinnedHost<i32>,
-    /// expert in a slot; usize::MAX while a copy is under way
+    /// expert in a slot; usize::MAX: empty, or a copy is under way
     owner: Vec<usize>,
+    empty: Vec<usize>,
+    /// how many slots to keep empty
+    spare: usize,
     heat: Vec<f64>,
     /// all uses and tokens so far, for the next start
     uses: Vec<f32>,
@@ -37,16 +58,13 @@ pub struct Tier {
     unit: f64,
     hl: f64,
     gain: f64,
-    streams: [*mut c_void; 2],
-    flying: Vec<Copy>,
-    free: Vec<Copy>,
-    /// the coldest residents, coldest last; made anew each token that needs it
-    cold: Vec<usize>,
+    /// what the coldest resident had when the window started
+    floor: f64,
+    /// (expert, slot, id) under way; free ids
+    flying: Vec<(usize, usize, usize)>,
+    ids: Vec<usize>,
     pub copies: usize,
 }
-// SAFETY: the raw stream handles are process-wide CUDA objects.
-unsafe impl Send for Tier {}
-
 fn var(n: &str, d: f64) -> f64 {
     std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
 }
@@ -66,7 +84,9 @@ impl Tier {
             .collect::<R<_>>()?;
         let t0 = std::time::Instant::now();
         let mut t1 = t0;
-        let ram = LockedRam::new(n * EXPERT, |ram| {
+        // WM_NEMO_KEEP: a file in /dev/shm that keeps the packed experts between runs of one model
+        let keep = std::env::var("WM_NEMO_KEEP").ok();
+        let ram = LockedRam::new(n * EXPERT, keep.as_deref(), |ram| {
             let next = std::sync::Mutex::new(ram.chunks_mut(EXPERT).enumerate());
             std::thread::scope(|t| {
                 for _ in 0..24 {
@@ -74,7 +94,11 @@ impl Tier {
                         let Some((i, o)) = next.lock().unwrap().next() else { return };
                         let (w1, w2) = src[i / EXPERTS];
                         let (b, x) = (w1.len() / EXPERTS, i % EXPERTS);
-                        pack(&w1[x * b..][..b], &w2[x * b..][..b], o);
+                        let (w1, w2) = (&w1[x * b..][..b], &w2[x * b..][..b]);
+                        pack(w1, w2, o);
+                        // this copy and the file's pages together do not fit in RAM: without this, pages not yet read are thrown out
+                        s.forget(w1);
+                        s.forget(w2);
                     });
                 }
             });
@@ -87,32 +111,41 @@ impl Tier {
             Ok([on(0)?, on(1)?])
         };
         let vram = two(&|_| DeviceBuffer::new(slots * SLOT).map_err(e))?;
+        let stage = two(&|_| DeviceBuffer::new(SLOT / 2).map_err(e))?;
         let ev = || -> R<[Event; 2]> {
             let on = |c: usize| { cu::set_device(devs[c]).map_err(e)?; Event::new().map_err(e) };
             Ok([on(0)?, on(1)?])
         };
-        let free = (0..FLIGHT).map(|_| Ok(Copy { expert: 0, slot: 0, stage: two(&|_| DeviceBuffer::new(SLOT / 2).map_err(e))?, done: ev()? })).collect::<R<Vec<_>>>()?;
         let st = |c: usize| { cu::set_device(devs[c]).map_err(e)?; cu::stream_new().map_err(e) };
         let streams = [st(0)?, st(1)?];
+        let mv = Arc::new(Mover {
+            devs, ram, vram: [vram[0].as_ptr() as usize, vram[1].as_ptr() as usize], stage, streams,
+            done: (0..FLIGHT).map(|_| ev()).collect::<R<_>>()?, sent: (0..FLIGHT).map(|_| AtomicBool::new(false)).collect(), failed: AtomicBool::new(false),
+        });
+        let (jobs, todo) = mpsc::channel::<Copy>();
+        let m = mv.clone();
+        let thread = std::thread::spawn(move || todo.iter().for_each(|c| m.copy(c)));
         let cores = std::thread::available_parallelism().map_or(12, |v| v.get() / 2).max(1);
         let hl = var("WM_NEMO_HL", 64.0);
-        let known = uses.len() == n + 1 && uses[0] > 0.0;
-        let (tokens, uses) = if known { (uses[0], uses[1..].to_vec()) } else { (0.0, vec![0.0; n]) };
+        // a file from before the drafter's layer was added knows nothing of that one
+        let known = uses.len() > 1 && uses.len() <= n + 1 && (n + 1 - uses.len()) % EXPERTS == 0 && uses[0] > 0.0;
+        let (tokens, uses) = if known { (uses[0], uses[1..].iter().copied().chain(std::iter::repeat(uses[0] * TOP as f32 / EXPERTS as f32)).take(n).collect()) } else { (0.0, vec![0.0; n]) };
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&a, &b| uses[b].total_cmp(&uses[a]).then((a % EXPERTS, a).cmp(&(b % EXPERTS, b))));
         let mut slot = PinnedHost::new(n).map_err(e)?;
         slot.as_mut_slice().fill(-1);
         let mut t = Tier {
-            devs, ram, cpu: Pool::new(var("WM_NEMO_THREADS", cores as f64) as usize), vram, slot, owner: vec![usize::MAX; slots],
+            mv, jobs: Some(jobs), thread: Some(thread), cpu: Pool::new(var("WM_NEMO_THREADS", cores as f64) as usize), vram, slot, owner: vec![usize::MAX; slots],
+            empty: vec![], spare: var("WM_NEMO_SPARE", 48.0) as usize, floor: 0.0,
             // what steady use at the known rate would have left
             heat: uses.iter().map(|u| (u / tokens.max(1.0)) as f64 * hl / std::f64::consts::LN_2).collect(), uses, tokens, unit: 1.0,
-            hl, gain: var("WM_NEMO_GAIN", 1.65), streams, flying: vec![], free, cold: vec![], copies: 0,
+            hl, gain: var("WM_NEMO_GAIN", 1.65), flying: vec![], ids: (0..FLIGHT).collect(), copies: 0,
         };
         for (s, &x) in order[..slots].iter().enumerate() {
-            while t.free.is_empty() {
+            while t.ids.is_empty() {
                 t.arrivals()?;
             }
-            t.send(x, s)?;
+            t.send(x, s);
         }
         while !t.flying.is_empty() {
             t.arrivals()?;
@@ -122,7 +155,7 @@ impl Tier {
         Ok(t)
     }
     pub fn ram(&self, x: usize) -> *const u8 {
-        self.ram.as_slice()[x * EXPERT..].as_ptr()
+        self.mv.ram.as_slice()[x * EXPERT..].as_ptr()
     }
     /// The table the cards read.
     pub fn table(&self) -> *const i32 {
@@ -138,29 +171,49 @@ impl Tier {
             self.arrivals()?;
         }
         for x in self.owner.drain(n.min(self.owner.len())..) {
-            self.slot.as_mut_slice()[x] = -1;
+            if x != usize::MAX {
+                self.slot.as_mut_slice()[x] = -1;
+            }
         }
+        self.empty.retain(|&s| s < n);
         Ok(())
     }
-    /// A token starts: copies that have arrived count from now on.
-    pub fn tick(&mut self) -> R<()> {
-        self.unit *= 2f64.powf(1.0 / self.hl);
+    /// A window of `rows` tokens starts: copies that have arrived count from now on.
+    pub fn tick(&mut self, rows: usize) -> R<()> {
+        self.unit *= 2f64.powf(rows as f64 / self.hl);
         if self.unit > 1e12 {
             self.heat.iter_mut().for_each(|h| *h /= self.unit);
             self.unit = 1.0;
         }
-        self.tokens += 1.0;
-        self.cold.clear();
-        self.arrivals()
+        self.tokens += rows as f32;
+        self.arrivals()?;
+        // the coldest residents make room for what this window will copy
+        let mut v: Vec<(f64, usize)> = self.owner.iter().filter(|&&o| o != usize::MAX).map(|&o| (self.heat[o], o)).collect();
+        let n = self.spare.saturating_sub(self.empty.len() + self.flying.len()).min(v.len().saturating_sub(1));
+        if v.is_empty() {
+            return Ok(());
+        }
+        v.select_nth_unstable_by(n, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        self.floor = v[n].0;
+        for &(_, x) in &v[..n] {
+            let s = std::mem::replace(&mut self.slot.as_mut_slice()[x], -1) as usize;
+            self.owner[s] = usize::MAX;
+            self.empty.push(s);
+        }
+        Ok(())
     }
     fn arrivals(&mut self) -> R<()> {
+        if self.mv.failed.load(Acquire) {
+            return Err("copying an expert into VRAM failed".into());
+        }
         for i in (0..self.flying.len()).rev() {
-            let f = &self.flying[i];
-            if f.done[0].reached().map_err(e)? && f.done[1].reached().map_err(e)? {
-                let f = self.flying.swap_remove(i);
-                self.slot.as_mut_slice()[f.expert] = f.slot as i32;
-                self.owner[f.slot] = f.expert;
-                self.free.push(f);
+            let (x, s, id) = self.flying[i];
+            let d = &self.mv.done[id];
+            if self.mv.sent[id].load(Acquire) && d[0].reached().map_err(e)? && d[1].reached().map_err(e)? {
+                self.flying.swap_remove(i);
+                self.slot.as_mut_slice()[x] = s as i32;
+                self.owner[s] = x;
+                self.ids.push(id);
             }
         }
         Ok(())
@@ -171,52 +224,56 @@ impl Tier {
         self.uses[x] += 1.0;
         self.slot.as_slice()[x]
     }
-    /// After a token in which the CPU computed `x`: a slot for it, if it deserves one.
-    pub fn promote(&mut self, x: usize) -> R<()> {
-        if self.free.is_empty() || self.flying.iter().any(|f| f.expert == x) {
-            return Ok(());
+    /// The CPU has just computed `x`: into VRAM with it, if it deserves a slot. While a window runs: no card looks at an empty slot.
+    pub fn promote(&mut self, x: usize) {
+        if self.empty.is_empty() || self.ids.is_empty() || self.heat[x] - self.floor <= self.gain * self.unit || self.flying.iter().any(|f| f.0 == x) {
+            return;
         }
-        if self.cold.is_empty() {
-            let mut v: Vec<(f64, usize)> = self.owner.iter().filter(|&&o| o != usize::MAX).map(|&o| (self.heat[o], o)).collect();
-            let n = 32.min(v.len());
-            if n == 0 {
-                return Ok(());
-            }
-            v.select_nth_unstable_by(n - 1, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            v.truncate(n);
-            v.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
-            self.cold = v.into_iter().map(|v| v.1).collect();
-        }
-        let old = *self.cold.last().unwrap();
-        if self.heat[x] - self.heat[old] <= self.gain * self.unit {
-            return Ok(());
-        }
-        self.cold.pop();
-        let s = self.slot.as_slice()[old] as usize;
-        self.slot.as_mut_slice()[old] = -1;
-        self.owner[s] = usize::MAX;
-        self.send(x, s)
+        let s = self.empty.pop().unwrap();
+        self.send(x, s);
     }
-    /// Copies expert `x` into slot `s` on each card's copy stream. No token is running, and none reads the slot before the table names it again.
-    fn send(&mut self, x: usize, s: usize) -> R<()> {
-        let mut f = self.free.pop().unwrap();
-        (f.expert, f.slot) = (x, s);
-        let at = x * EXPERT;
+    fn send(&mut self, x: usize, s: usize) {
+        let id = self.ids.pop().unwrap();
+        self.mv.sent[id].store(false, Release);
+        self.copies += 1;
+        self.flying.push((x, s, id));
+        // the thread ends only after `jobs` is dropped
+        self.jobs.as_ref().unwrap().send(Copy { expert: x, slot: s, id }).unwrap();
+    }
+}
+impl Drop for Tier {
+    fn drop(&mut self) {
+        self.jobs = None;
+        self.thread.take().map(|t| t.join());
+    }
+}
+impl Mover {
+    fn copy(&self, f: Copy) {
+        if let Err(m) = self.try_copy(&f) {
+            eprintln!("[nemo] copy of expert {}: {m}", f.expert);
+            self.failed.store(true, Release);
+        }
+        self.sent[f.id].store(true, Release);
+    }
+    /// Copies an expert into a slot on each card's copy stream. No window reads the slot before the table names it again.
+    fn try_copy(&self, f: &Copy) -> R<()> {
+        let at = f.expert * EXPERT;
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
             let st = self.streams[c];
             let (row, ex, col, grp) = (LATENT / 2, LATENT / 32, LATENT / 2, FF / 32 * LATENT);
-            let put = |d: &mut DeviceBuffer<u8>, to: usize, from: usize, n: usize| self.ram.copy_on(st, &mut d.slice_mut(to, n), at + from, n).map_err(e);
-            let v = &mut self.vram[c];
-            put(v, s * SLOT, c * FF * row, FF * row)?;
-            put(v, s * SLOT + FF * row, 4096 * row + c * FF * ex, FF * ex)?;
-            put(&mut f.stage[c], 0, W1 + c * FF * col, FF * col)?;
-            put(&mut f.stage[c], FF * col, W1 + CODES + c * grp, grp)?;
-            unsafe { k::w2_rows_on(st, f.stage[c].as_ptr(), v.as_mut_ptr().add(s * SLOT + SLOT / 2), FF) }.map_err(e)?;
-            f.done[c].record_on(st).map_err(e)?;
+            let (slot, stage) = ((self.vram[c] + f.slot * SLOT) as *mut u8, self.stage[c].as_ptr() as *mut u8);
+            // SAFETY: the slot and the stage belong to this copy until `done` (the stage: in stream order), the engine keeps both allocated
+            unsafe {
+                let put = |to: *mut u8, from: usize, n: usize| self.ram.copy_to(st, to, at + from, n).map_err(e);
+                put(slot, c * FF * row, FF * row)?;
+                put(slot.add(FF * row), 4096 * row + c * FF * ex, FF * ex)?;
+                put(stage, W1 + c * FF * col, FF * col)?;
+                put(stage.add(FF * col), W1 + CODES + c * grp, grp)?;
+                k::w2_rows_on(st, stage, slot.add(SLOT / 2), FF).map_err(e)?;
+            }
+            self.done[f.id][c].record_on(st).map_err(e)?;
         }
-        self.copies += 1;
-        self.flying.push(f);
         Ok(())
     }
 }

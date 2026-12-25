@@ -91,9 +91,9 @@ __global__ void __launch_bounds__(256) rms_k(const float* __restrict__ x, const 
     const float inv = rsqrtf(bsum(q, sh) / n + eps);
     for (int i = threadIdx.x; i < n; i += 256) y[i] = bf(x[i] * inv * w[i]);
 }
-__global__ void __launch_bounds__(256) layer_norm_k(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, float* __restrict__ y, int n, float eps) {
+__global__ void __launch_bounds__(256) layer_norm_k(const float* __restrict__ x, int ldx, const float* __restrict__ w, const float* __restrict__ b, float* __restrict__ y, int n, float eps) {
     __shared__ float sh[8];
-    x += (size_t) blockIdx.x * n, y += (size_t) blockIdx.x * n;
+    x += (size_t) blockIdx.x * ldx, y += (size_t) blockIdx.x * n;
     float m = 0.f, v = 0.f;
     for (int i = threadIdx.x; i < n; i += 256) m += x[i];
     m = bsum(m, sh) / n;
@@ -108,9 +108,9 @@ __global__ void __launch_bounds__(256) relu2_k(float* x, int n) {
 
 // y[t] = W x[t], W BF16 [rows][k], k a multiple of 256 (or below 256: 8), x rounded values staged as BF16. One warp per row, 16 rows per block.
 constexpr int MW = 16;
-template <int T>
+template <int T, int K>
 __global__ void __launch_bounds__(MW * 32) mv_k(const uint16_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int rows, int k, int round) {
-    __shared__ __align__(16) uint16_t xs[(T == 1 ? 12288 : 4096) * T];
+    __shared__ __align__(16) uint16_t xs[K * T];
     for (int i = threadIdx.x; i < k * T; i += MW * 32) xs[i] = (uint16_t) hi16(x[i]);
     __syncthreads();
     const int r = blockIdx.x * MW + (threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -135,32 +135,31 @@ __global__ void __launch_bounds__(MW * 32) mv_k(const uint16_t* __restrict__ w, 
     }
 }
 
-// The 4-tap convolution in front of the recurrence and its SiLU, in place. st [3][c]: the three past inputs, oldest first. bank (or null) [T][3][c]: st after each row.
-__global__ void __launch_bounds__(256) conv_k(float* __restrict__ u, const float* __restrict__ w, float* __restrict__ st, float* __restrict__ bank, int c, int t) {
+// The 4-tap convolution in front of the recurrence and its SiLU, in place; u [T][ld]. bank [rows][3][c]: the three past inputs, oldest first, after each row of a window. The
+// window starts from what row step[2] of the last one left, and overwrites the bank: a thread has read its own channel by then.
+__global__ void __launch_bounds__(256) conv_k(float* __restrict__ u, int ld, const float* __restrict__ w, float* __restrict__ bank, const int* __restrict__ step, int c, int t) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= c) return;
     const float4 k = ((const float4*) w)[i];
+    const float* st = bank + (size_t) step[2] * 3 * c;
     float a = st[i], b = st[c + i], d = st[2 * c + i];
     for (int r = 0; r < t; ++r) {
-        const float x = u[(size_t) r * c + i];
+        const float x = u[(size_t) r * ld + i];
         const float y = fmaf(a, k.x, fmaf(b, k.y, fmaf(d, k.z, x * k.w)));
-        u[(size_t) r * c + i] = bf(y * sigm(y));
+        u[(size_t) r * ld + i] = bf(y * sigm(y));
         a = b, b = d, d = x;
-        if (bank) {
-            float* o = bank + (size_t) r * 3 * c;
-            o[i] = a, o[c + i] = b, o[2 * c + i] = d;
-        }
+        float* o = bank + (size_t) r * 3 * c;
+        o[i] = a, o[c + i] = b, o[2 * c + i] = d;
     }
-    if (!bank) st[i] = a, st[c + i] = b, st[2 * c + i] = d;
 }
 // The recurrence. A block holds 8 of a head's 64 state rows, a thread one of the 128 columns. u [T][c]: q [nh][128], k [3][nh][128], v [3][nh][64] after conv_k;
-// ab [T][4][nh]: alpha, then beta [3]. s [nh][64][128]; with a bank [T][nh][64][128] s stays as it is.
-__global__ void __launch_bounds__(128) gdp_k(const float* __restrict__ u, const float* __restrict__ al, const float* __restrict__ be, const float* __restrict__ aw, const float* __restrict__ dt,
-                                             float* __restrict__ s, float* __restrict__ bank, float* __restrict__ o, int nh, int t) {
+// alpha [nh] and beta [3][nh] lie in the same rows of ld values. bank [rows][nh][64][128]: the state after each row, used as conv_k's.
+__global__ void __launch_bounds__(128) gdp_k(const float* __restrict__ u, int ld, const float* __restrict__ al, const float* __restrict__ be, const float* __restrict__ aw, const float* __restrict__ dt,
+                                             float* __restrict__ bank, const int* __restrict__ step, float* __restrict__ o, int nh, int t) {
     __shared__ float sh[8][4], nr[4], vs[8];
     const int h = blockIdx.x, g = blockIdx.y * 8, d = threadIdx.x, lane = d & 31, wid = d >> 5;
-    const int c = nh * (DK + HH * DK + HH * DV);
-    float* sp = s + (size_t) h * DV * DK + g * DK + d;
+    const size_t at0 = (size_t) h * DV * DK + g * DK + d, size = (size_t) nh * DV * DK;
+    const float* sp = bank + step[2] * size + at0;
     float m[8];
 #pragma unroll
     for (int r = 0; r < 8; ++r) m[r] = sp[r * DK];
@@ -181,9 +180,9 @@ __global__ void __launch_bounds__(128) gdp_k(const float* __restrict__ u, const 
         __syncthreads();
     };
     for (int i = 0; i < t; ++i) {
-        const float* q = u + (size_t) i * c;
+        const float* q = u + (size_t) i * ld;
         const float *k = q + nh * DK, *v = k + HH * nh * DK;
-        const float a = al[i * nh + h] + dt[h];
+        const float a = al[(size_t) i * ld + h] + dt[h];
         const float sp1 = a > 0.f ? a + log1pf(__expf(-a)) : log1pf(__expf(a));
         const float keep = expf(aw[h] * sp1);
 #pragma unroll
@@ -193,7 +192,7 @@ __global__ void __launch_bounds__(128) gdp_k(const float* __restrict__ u, const 
             if (d < 8) vs[d] = v[at * DV + g + d];
             const float x = unit(k[at * DK + d]);
             dots(x);
-            const float b = sigm(be[i * HH * nh + at]);
+            const float b = sigm(be[(size_t) i * ld + at]);
 #pragma unroll
             for (int r = 0; r < 8; ++r) m[r] = fmaf((vs[r] - (sh[r][0] + sh[r][1] + sh[r][2] + sh[r][3])) * b, x, m[r]);
             __syncthreads();
@@ -201,30 +200,25 @@ __global__ void __launch_bounds__(128) gdp_k(const float* __restrict__ u, const 
         dots(unit(q[h * DK + d]) * 0.08838834764831845f);
         if (d < 8) o[(size_t) i * nh * DV + h * DV + g + d] = bf(sh[d][0] + sh[d][1] + sh[d][2] + sh[d][3]);
         __syncthreads();
-        if (bank) {
-            float* p = bank + (size_t) i * nh * DV * DK + (size_t) h * DV * DK + g * DK + d;
+        float* p = bank + i * size + at0;
 #pragma unroll
-            for (int r = 0; r < 8; ++r) p[r * DK] = m[r];
-        }
+        for (int r = 0; r < 8; ++r) p[r * DK] = m[r];
     }
-    if (!bank)
-#pragma unroll
-        for (int r = 0; r < 8; ++r) sp[r * DK] = m[r];
 }
 // o = o silu(gate), normalised per head
-__global__ void __launch_bounds__(64) gdp_norm_k(float* __restrict__ o, const float* __restrict__ z, const float* __restrict__ w, int nh, float eps) {
+__global__ void __launch_bounds__(64) gdp_norm_k(float* __restrict__ o, const float* __restrict__ z, int ld, const float* __restrict__ w, int nh, float eps) {
     __shared__ float sh[8];
     const int i = blockIdx.x * DV + threadIdx.x;
-    const float g = o[i] * (z[i] * sigm(z[i]));
+    const float v = z[(size_t) (blockIdx.x / nh) * ld + (blockIdx.x % nh) * DV + threadIdx.x], g = o[i] * (v * sigm(v));
     const float inv = rsqrtf(bsum(g * g, sh) / DV + eps);
     o[i] = bf(g * inv * w[(blockIdx.x % nh) * DV + threadIdx.x]);
 }
 
 // ---- sparse attention. Caches are BF16: keys, values [n][256], indexer keys [n][128]. Row t sees positions 0 .. pos + t; pos is read from the device, so that a captured graph
 // serves a run of positions: its launches cover `bound` positions, blocks past the row's own do nothing.
-__global__ void __launch_bounds__(256) put_k(const float* __restrict__ x, uint16_t* __restrict__ c, const int* __restrict__ at, int width, int n) {
+__global__ void __launch_bounds__(256) put_k(const float* __restrict__ x, int ld, uint16_t* __restrict__ c, const int* __restrict__ at, int width, int n) {
     const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) c[(size_t) *at * width + i] = (uint16_t) hi16(x[i]);
+    if (i < n) c[(size_t) *at * width + i] = (uint16_t) hi16(x[(size_t) (i / width) * ld + i % width]);
 }
 // score [t][n] = sum_h w[h] / sqrt(512) max(0, q[h] . key)
 __global__ void __launch_bounds__(256) iscore_k(const float* __restrict__ q, const float* __restrict__ w, const uint16_t* __restrict__ keys, float* __restrict__ score, int stride, const int* __restrict__ at) {
@@ -267,6 +261,10 @@ __global__ void __launch_bounds__(1024) select_k(const float* __restrict__ score
     __shared__ int cnt[1024];
     const int t = blockIdx.x, n = pos + t + 1, id = threadIdx.x;
     const float* s = score + (size_t) t * stride;
+    if (n <= k) {
+        for (int i = id; i < n; i += 1024) sel[(size_t) t * k + i] = i;
+        return;
+    }
     if (id == 0) pre = 0, rem = k;
     __syncthreads();
     for (int sh = 24; sh >= 0; sh -= 8) {
@@ -317,7 +315,7 @@ __global__ void __launch_bounds__(1024) select_k(const float* __restrict__ score
 // a [t][nh][i] = q . key / 16 for the i-th position seen; 32 positions a block, a warp for 4 of them
 __global__ void __launch_bounds__(256) ascore_k(const float* __restrict__ q, const uint16_t* __restrict__ keys, const int* __restrict__ sel, float* __restrict__ a, int nh, int stride, const int* __restrict__ at, int k) {
     const int pos = *at;
-    const int t = blockIdx.y, i = blockIdx.x * 32 + (threadIdx.x >> 3), l = threadIdx.x & 7, n = sel ? k : pos + t + 1;
+    const int t = blockIdx.y, i = blockIdx.x * 32 + (threadIdx.x >> 3), l = threadIdx.x & 7, n = sel ? min(k, pos + t + 1) : pos + t + 1;
     if (i >= n) return;
     const int p = sel ? sel[(size_t) t * k + i] : i;
     uint4 v[4];
@@ -340,7 +338,7 @@ __global__ void __launch_bounds__(256) ascore_k(const float* __restrict__ q, con
 __global__ void __launch_bounds__(256) avalue_k(const float* __restrict__ a, const uint16_t* __restrict__ vals, const int* __restrict__ sel, float* __restrict__ part, int nh, int stride, const int* __restrict__ at, int k, int parts) {
     const int pos = *at;
     __shared__ float sh[8];
-    const int c = blockIdx.x, h = blockIdx.y, t = h / nh, d = threadIdx.x, n = sel ? k : pos + t + 1;
+    const int c = blockIdx.x, h = blockIdx.y, t = h / nh, d = threadIdx.x, n = sel ? min(k, pos + t + 1) : pos + t + 1;
     const int run = (n + parts - 1) / parts, i0 = min(n, c * run), i1 = min(n, i0 + run);
     a += (size_t) h * stride;
     float m = -INFINITY;
@@ -556,6 +554,74 @@ __global__ void __launch_bounds__(256) xwrite_k(float* __restrict__ h, const flo
         *(float4*) (p + r * H) = make_float4(fmaf(v.x, keep[r], wr[r] * d.x), fmaf(v.y, keep[r], wr[r] * d.y), fmaf(v.z, keep[r], wr[r] * d.z), fmaf(v.w, keep[r], wr[r] * d.w));
     }
 }
+// The tokens' embeddings out of the host's table (BF16 [vocab][3072]), each `copies` times: y [t][copies][3072]
+__global__ void __launch_bounds__(256) embed_k(const int* __restrict__ tok, const uint16_t* table, float* __restrict__ y, int copies) {
+    const uint4* p = (const uint4*) (table + (size_t) tok[blockIdx.x] * H);
+    y += (size_t) blockIdx.x * copies * H;
+    for (int i = threadIdx.x; i < H / 8; i += 256) {
+        const uint4 v = p[i];
+        for (int c = 0; c < copies; ++c) {
+            float4* o = (float4*) (y + (size_t) c * H + 8 * i);
+            o[0] = make_float4(lo(v.x), up(v.x), lo(v.y), up(v.y)), o[1] = make_float4(lo(v.z), up(v.z), lo(v.w), up(v.w));
+        }
+    }
+}
+// The drafter's one stream: r = bf((first ? 0 : r) + bf(u + bf(both cards' addends))), u may be null
+__global__ void __launch_bounds__(256) xadd_k(float* __restrict__ r, const float* __restrict__ part, float* tx, float* rx, int* late, const float* __restrict__ u, int first) {
+    const int i = (blockIdx.x * 256 + threadIdx.x) * 4;
+    const float4 a = *(const float4*) (part + i);
+    xstore4(tx + i, a);
+    const float4 b = xrecv4(rx + i, late);
+    float d[4] = {bf(a.x + b.x), bf(a.y + b.y), bf(a.z + b.z), bf(a.w + b.w)};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (u) d[j] = bf(u[i + j] + d[j]);
+        r[i + j] = first ? d[j] : bf(r[i + j] + d[j]);
+    }
+}
+// The best of each row's n values in runs of n / BP: part [t][BP] = value, index
+constexpr int BP = 64;
+__device__ __forceinline__ bool better(float v, int i, float w, int j) { return v > w || (v == w && i < j); }
+__global__ void __launch_bounds__(256) best_k(const float* __restrict__ y, int n, float2* __restrict__ part) {
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    const int run = n / BP, l = threadIdx.x;
+    const float* p = y + (size_t) blockIdx.y * n + (size_t) blockIdx.x * run;
+    float v = -INFINITY;
+    int at = 0x7fffffff;
+    for (int i = l; i < run; i += 256)
+        if (better(p[i], i, v, at)) v = p[i], at = i;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float w = __shfl_xor_sync(0xffffffffu, v, o);
+        const int j = __shfl_xor_sync(0xffffffffu, at, o);
+        if (better(w, j, v, at)) v = w, at = j;
+    }
+    if ((l & 31) == 0) sv[l >> 5] = v, si[l >> 5] = at;
+    __syncthreads();
+    if (l) return;
+    for (int i = 1; i < 8; ++i)
+        if (better(sv[i], si[i], v, at)) v = sv[i], at = si[i];
+    part[blockIdx.y * BP + blockIdx.x] = make_float2(v, __int_as_float(blockIdx.x * run + at));
+}
+// ... then of both cards' halves of the vocabulary: tok[row] (unless null) and out[row] in host memory (unless null)
+__global__ void __launch_bounds__(BP) best_merge_k(const float2* __restrict__ part, int first, float* tx, float* rx, int* late, int* tok, int* out) {
+    __shared__ float2 sh[BP];
+    const int r = blockIdx.x;
+    sh[threadIdx.x] = part[r * BP + threadIdx.x];
+    __syncthreads();
+    if (threadIdx.x) return;
+    float v = sh[0].x;
+    int at = __float_as_int(sh[0].y);
+    for (int i = 1; i < BP; ++i)
+        if (better(sh[i].x, __float_as_int(sh[i].y), v, at)) v = sh[i].x, at = __float_as_int(sh[i].y);
+    at += first;
+    xstore4(tx + 4 * r, make_float4(v, __int_as_float(at), 0.f, 0.f));
+    const float4 o = xrecv4(rx + 4 * r, late);
+    if (better(o.x, __float_as_int(o.y), v, at)) at = __float_as_int(o.y);
+    if (tok) tok[r] = at;
+    if (out) out[r] = at;
+}
 inline int blocks(int n, int b) { return (n + b - 1) / b; }
 }  // namespace
 
@@ -576,8 +642,8 @@ int nemo_rms(const float* x, const float* w, float* y, int n, int t, float eps, 
     rms_k<<<t, 256, 0, AT(s)>>>(x, w, y, n, eps);
     return (int) cudaGetLastError();
 }
-int nemo_layer_norm(const float* x, const float* w, const float* b, float* y, int n, int t, float eps, void* s) {
-    layer_norm_k<<<t, 256, 0, AT(s)>>>(x, w, b, y, n, eps);
+int nemo_layer_norm(const float* x, int ldx, const float* w, const float* b, float* y, int n, int t, float eps, void* s) {
+    layer_norm_k<<<t, 256, 0, AT(s)>>>(x, ldx, w, b, y, n, eps);
     return (int) cudaGetLastError();
 }
 int nemo_relu2(float* x, int n, void* s) {
@@ -586,32 +652,33 @@ int nemo_relu2(float* x, int n, void* s) {
 }
 int nemo_matvec(const uint16_t* w, const float* x, float* y, int rows, int k, int t, int round, void* s) {
     if (k % 8 || k > 12288) return (int) cudaErrorInvalidValue;
-    const int most = k > 4096 ? 1 : 4;
+    const int most = k > 6144 ? 1 : 4, g = blocks(rows, MW);
     for (int r = 0; r < t;) {
-        const int n = min(most, t - r), g = blocks(rows, MW);
+        const int n = min(most, t - r);
         const float* xr = x + (size_t) r * k;
         float* yr = y + (size_t) r * rows;
-        if (n == 1) mv_k<1><<<g, MW * 32, 0, AT(s)>>>(w, xr, yr, rows, k, round);
-        else if (n == 2) mv_k<2><<<g, MW * 32, 0, AT(s)>>>(w, xr, yr, rows, k, round);
-        else if (n == 3) mv_k<3><<<g, MW * 32, 0, AT(s)>>>(w, xr, yr, rows, k, round);
-        else mv_k<4><<<g, MW * 32, 0, AT(s)>>>(w, xr, yr, rows, k, round);
+#define MV(T, K) mv_k<T, K><<<g, MW * 32, 0, AT(s)>>>(w, xr, yr, rows, k, round)
+        if (n == 1) MV(1, 12288);
+        else if (k > 4096) n == 2 ? MV(2, 6144) : n == 3 ? MV(3, 6144) : MV(4, 6144);
+        else n == 2 ? MV(2, 4096) : n == 3 ? MV(3, 4096) : MV(4, 4096);
+#undef MV
         r += n;
     }
     return (int) cudaGetLastError();
 }
-int nemo_gdp(float* u, const float* conv, float* cst, float* cbank, const float* alpha, const float* beta, const float* a, const float* dt, float* st, float* sbank, const float* gate,
+int nemo_gdp(float* u, int ld, const float* conv, float* cbank, const float* alpha, const float* beta, const float* a, const float* dt, float* sbank, const int* step, const float* gate,
              const float* norm, float* o, int nh, int t, float eps, void* s) {
     const int c = nh * (DK + HH * DK + HH * DV);
-    conv_k<<<blocks(c, 256), 256, 0, AT(s)>>>(u, conv, cst, cbank, c, t);
-    gdp_k<<<dim3(nh, DV / 8), DK, 0, AT(s)>>>(u, alpha, beta, a, dt, st, sbank, o, nh, t);
-    gdp_norm_k<<<nh * t, DV, 0, AT(s)>>>(o, gate, norm, nh, eps);
+    conv_k<<<blocks(c, 256), 256, 0, AT(s)>>>(u, ld, conv, cbank, step, c, t);
+    gdp_k<<<dim3(nh, DV / 8), DK, 0, AT(s)>>>(u, ld, alpha, beta, a, dt, sbank, step, o, nh, t);
+    gdp_norm_k<<<nh * t, DV, 0, AT(s)>>>(o, gate, ld, norm, nh, eps);
     return (int) cudaGetLastError();
 }
-int nemo_put(const float* x, uint16_t* cache, const int* pos, int width, int n, void* s) {
-    put_k<<<blocks(n, 256), 256, 0, AT(s)>>>(x, cache, pos, width, n);
+int nemo_put(const float* x, int ld, uint16_t* cache, const int* pos, int width, int t, void* s) {
+    put_k<<<blocks(width * t, 256), 256, 0, AT(s)>>>(x, ld, cache, pos, width, width * t);
     return (int) cudaGetLastError();
 }
-// positions seen by rows pos .. pos + t - 1 when even the first has k or more; pos + t <= bound; score [t][stride], sel [t][k]
+// positions seen by rows pos .. pos + t - 1 (all of them while there are at most k); pos + t <= bound; score [t][stride], sel [t][k]
 int nemo_select(const float* q, const float* w, const uint16_t* keys, float* score, int stride, int* sel, const int* pos, int bound, int t, int k, void* s) {
     if (bound < k || stride < bound) return (int) cudaErrorInvalidValue;
     iscore_k<<<dim3(blocks(bound, 32), t), 256, 0, AT(s)>>>(q, w, keys, score, stride, pos);
@@ -653,6 +720,21 @@ int nemo_gather(const float* ye, float* tx, float* rx, int* late, const int* slo
 }
 int nemo_xwrite(float* h, const float* part, float* tx, float* rx, int* late, const float* u, const float* keep, const float* wr, int t, void* s) {
     xwrite_k<<<t * H / 1024, 256, 0, AT(s)>>>(h, part, tx, rx, late, u, keep, wr);
+    return (int) cudaGetLastError();
+}
+int nemo_embed(const int* tok, const uint16_t* table, float* y, int copies, int t, void* s) {
+    embed_k<<<t, 256, 0, AT(s)>>>(tok, table, y, copies);
+    return (int) cudaGetLastError();
+}
+int nemo_xadd(float* r, const float* part, float* tx, float* rx, int* late, const float* u, int first, int t, void* s) {
+    xadd_k<<<t * H / 1024, 256, 0, AT(s)>>>(r, part, tx, rx, late, u, first);
+    return (int) cudaGetLastError();
+}
+// y [t][n], a card's part of the logits, tokens first .. first + n; part [t][64][2]
+int nemo_best(const float* y, int n, int first, float* part, float* tx, float* rx, int* late, int* tok, int* out, int t, void* s) {
+    if (n % (BP * 256)) return (int) cudaErrorInvalidValue;
+    best_k<<<dim3(BP, t), 256, 0, AT(s)>>>(y, n, (float2*) part);
+    best_merge_k<<<t, BP, 0, AT(s)>>>((const float2*) part, first, tx, rx, late, tok, out);
     return (int) cudaGetLastError();
 }
 }

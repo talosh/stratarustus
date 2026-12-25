@@ -1,5 +1,5 @@
 //! L0: every NemoChonk kernel against `wm_ref::nemo`, on random data in the model's ranges. `WM_GPU_TESTS=1 WM_GPU=n`.
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 use wm_cuda::{gpu_tests_enabled, nemo as k, set_device, synchronize, DeviceBuffer};
 use wm_ref::nemo as r;
 
@@ -66,7 +66,7 @@ fn streams_and_norms() {
     let (dx, dw, db, mut y) = (dev(&x), dev(&norm[..768]), dev(&b), zeros(t * 768));
     unsafe { k::rms(dx.as_ptr(), dw.as_ptr(), y.as_mut_ptr(), 768, t as i32, 1e-5).unwrap() };
     near("rms", &y.to_vec().unwrap(), &x.chunks(768).flat_map(|x| r::rms_norm(x, &norm[..768], 1e-5)).collect::<Vec<_>>(), ROUNDED);
-    unsafe { k::layer_norm(dx.as_ptr(), dw.as_ptr(), db.as_ptr(), y.as_mut_ptr(), 768, t as i32, 1e-6).unwrap() };
+    unsafe { k::layer_norm(dx.as_ptr(), 768, dw.as_ptr(), db.as_ptr(), y.as_mut_ptr(), 768, t as i32, 1e-6).unwrap() };
     near("layer norm", &y.to_vec().unwrap(), &x.chunks(768).flat_map(|x| r::layer_norm(x, &norm[..768], &b)).collect::<Vec<_>>(), ROUNDED);
     let x = g.b(5000, 40.0);
     let mut dx = dev(&x);
@@ -77,7 +77,7 @@ fn streams_and_norms() {
 #[test]
 fn matvec() {
     let Some(mut g) = start(2) else { return };
-    for (rows, kk, t) in [(24, 3072, 1), (1536, 3072, 3), (3072, 1536, 4), (3000, 768, 7), (512, 12288, 2), (4, 3072, 1), (1000, 4096, 5)] {
+    for (rows, kk, t) in [(24, 3072, 1), (1536, 3072, 3), (3072, 1536, 4), (3000, 768, 7), (512, 12288, 2), (4, 3072, 1), (1000, 4096, 5), (500, 6144, 3), (500, 6144, 4)] {
         let (w, x) = (g.b(rows * kk, 0.1), g.b(t * kk, 2.0));
         let bytes: Vec<u8> = u16s(&w).iter().flat_map(|v| v.to_le_bytes()).collect();
         let (dw, dx, mut y) = (dev(&u16s(&w)), dev(&x), zeros(rows * t));
@@ -106,29 +106,27 @@ fn recurrence_split_over_two_cards() {
         [cut(q, h0, 1, 128 * e), cut(kk, h0, 3, 128 * e), cut(vv, h0, 3, 64 * e)].concat()
     };
     let half: Vec<_> = [0, 12].iter().map(|&h| (dev(&cut_u(&conv, h, 4)), dev(&a[h..h + 12]), dev(&dt[h..h + 12]), dev(&norm[h * 64..(h + 12) * 64]))).collect();
-    let mut st: Vec<_> = (0..2).map(|_| (zeros(3 * ch / 2), zeros(12 * 64 * 128))).collect();
-    for step in 0..3 {
+    let (cs, ss) = (3 * ch / 2, 12 * 64 * 128);
+    let mut st: Vec<_> = (0..2).map(|_| (zeros(t * cs), zeros(t * ss))).collect();
+    // windows of 4 rows of which `keep` count: the next one starts from the bank of the last row kept
+    let mut from = 0;
+    for keep in [4usize, 2, 1, 3] {
         let rows: Vec<_> = (0..t).map(|_| (g.b(ch, 1.5), g.b(NH * 64, 2.0), g.b(NH, 2.0), g.b(NH * 3, 2.0))).collect();
-        let want: Vec<Vec<f32>> = rows.iter().map(|(u, z, al, be)| r::gdp_core(&c, u.clone(), z, al, be, &mut rc, &mut rs)).collect();
+        let want: Vec<Vec<f32>> = rows[..keep].iter().map(|(u, z, al, be)| r::gdp_core(&c, u.clone(), z, al, be, &mut rc, &mut rs)).collect();
         for (i, h) in [0usize, 12].into_iter().enumerate() {
-            let all = |f: &dyn Fn(&(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)) -> Vec<f32>| dev(&rows.iter().flat_map(|x| f(x)).collect::<Vec<f32>>());
-            let (mut u, z, al, be) = (all(&|x| cut_u(&x.0, h, 1)), all(&|x| cut(&x.1, h, 1, 64)), all(&|x| x.2[h..h + 12].to_vec()), all(&|x| cut(&x.3, h, 3, 1)));
-            let (w, s, mut o) = (&half[i], &mut st[i], zeros(t * 12 * 64));
-            // step 1 writes banks (a verify window) and keeps the last row's
-            let (mut cb, mut sb) = (zeros(t * 3 * ch / 2), zeros(t * 12 * 64 * 128));
-            let bank = step == 1;
+            let ld = ch / 2 + 12 * (64 + 1 + 3);
+            let mut u = dev(&rows.iter().flat_map(|x| [cut_u(&x.0, h, 1), cut(&x.1, h, 1, 64), x.2[h..h + 12].to_vec(), cut(&x.3, h, 3, 1)].concat()).collect::<Vec<f32>>());
+            let (w, s, mut o, step) = (&half[i], &mut st[i], zeros(t * 12 * 64), dev(&[0i32, 0, from]));
             unsafe {
-                k::gdp(u.as_mut_ptr(), w.0.as_ptr(), s.0.as_mut_ptr(), if bank { cb.as_mut_ptr() } else { null_mut() }, al.as_ptr(), be.as_ptr(), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(),
-                       if bank { sb.as_mut_ptr() } else { null_mut() }, z.as_ptr(), w.3.as_ptr(), o.as_mut_ptr(), 12, t as i32, 1e-5).unwrap();
+                let p = u.as_mut_ptr();
+                let (z, al) = (p.add(ch / 2), p.add(ch / 2 + 12 * 64));
+                k::gdp(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), o.as_mut_ptr(), 12, t as i32, 1e-5).unwrap();
             }
             synchronize().unwrap();
-            if bank {
-                s.0 = dev(&cb.to_vec().unwrap()[(t - 1) * 3 * ch / 2..]);
-                s.1 = dev(&sb.to_vec().unwrap()[(t - 1) * 12 * 64 * 128..]);
-            }
-            near(&format!("gdp step {step} heads {h}.."), &o.to_vec().unwrap(), &want.iter().flat_map(|o| o[h * 64..(h + 12) * 64].to_vec()).collect::<Vec<_>>(), 1e-3);
-            near("  state", &s.1.to_vec().unwrap(), &rs[h * 64 * 128..(h + 12) * 64 * 128], 1e-5);
+            near(&format!("gdp keep {keep} heads {h}.."), &o.to_vec().unwrap()[..keep * 12 * 64], &want.iter().flat_map(|o| o[h * 64..(h + 12) * 64].to_vec()).collect::<Vec<_>>(), 1e-3);
+            near("  state", &s.1.to_vec().unwrap()[(keep - 1) * ss..keep * ss], &rs[h * 64 * 128..(h + 12) * 64 * 128], 1e-5);
         }
+        from = keep as i32 - 1;
     }
 }
 

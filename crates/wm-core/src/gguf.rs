@@ -303,6 +303,30 @@ impl GgufFile {
         &self.mmap[s..s + t.size as usize]
     }
 
+    /// Drop `part` of this file's mapping from RAM (the page cache too): for a loader that has made its own copy and needs the memory. False: not this file's.
+    /// The data stays valid; touching it reads the disk again.
+    pub fn forget(&self, part: &[u8]) -> bool {
+        let (base, at) = (self.mmap.as_ptr() as usize, part.as_ptr() as usize);
+        if at < base || at + part.len() > base + self.mmap.len() {
+            return false;
+        }
+        // whole pages only
+        let (a, b) = ((at - base).next_multiple_of(4096), (at - base + part.len()) / 4096 * 4096);
+        #[cfg(target_os = "linux")]
+        if let (true, Ok(f)) = (a < b, File::open(&self.path)) {
+            use std::os::fd::AsRawFd;
+            extern "C" {
+                fn madvise(p: *mut std::ffi::c_void, n: usize, advice: i32) -> i32;
+                fn posix_fadvise(fd: i32, off: i64, n: i64, advice: i32) -> i32;
+            }
+            // SAFETY: whole pages inside a read-only file mapping; MADV_DONTNEED (4) only unmaps them. POSIX_FADV_DONTNEED = 4.
+            unsafe {
+                madvise((base + a) as *mut _, b - a, 4);
+                posix_fadvise(f.as_raw_fd(), a as i64, (b - a) as i64, 4);
+            }
+        }
+        true
+    }
     pub fn meta_str(&self, k: &str) -> Option<&str> {
         self.metadata.get(k).and_then(|v| v.as_str())
     }

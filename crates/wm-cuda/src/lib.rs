@@ -736,6 +736,7 @@ impl<T: Copy> Drop for PinnedHost<T> {
 pub struct LockedRam {
     ptr: *mut u8,
     len: usize,
+    locked: bool,
 }
 // SAFETY: plain memory, written only through `&mut` while it is being filled.
 unsafe impl Send for LockedRam {}
@@ -743,43 +744,61 @@ unsafe impl Sync for LockedRam {}
 extern "C" {
     fn cudaHostRegister(p: *mut c_void, bytes: usize, flags: std::os::raw::c_uint) -> c_int;
     fn cudaHostUnregister(p: *mut c_void) -> c_int;
+    fn mmap(at: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    fn madvise(p: *mut c_void, len: usize, advice: c_int) -> c_int;
+    fn munmap(p: *mut c_void, len: usize) -> c_int;
 }
 impl LockedRam {
-    fn layout(len: usize) -> std::alloc::Layout {
-        std::alloc::Layout::from_size_align(len.max(1).next_multiple_of(4096), 4096).unwrap()
-    }
-    /// `fill` gets the zeroed memory; its threads touch the pages first.
-    pub fn new(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<Self> {
-        // SAFETY: the layout has a size; the allocator returns null when it cannot serve it
-        let ptr = unsafe { std::alloc::alloc_zeroed(Self::layout(len)) };
-        assert!(!ptr.is_null(), "no {len} bytes of RAM");
-        let mut r = LockedRam { ptr, len: 0 };
-        fill(unsafe { std::slice::from_raw_parts_mut(ptr, len) });
-        // portable
-        let rc = unsafe { cudaHostRegister(ptr.cast(), Self::layout(len).size(), 1) };
-        if rc != 0 {
-            unsafe { std::alloc::dealloc(ptr, Self::layout(len)) };
-            std::mem::forget(r);
-            ck(rc)?;
-            unreachable!();
+    /// `fill` gets zero pages nobody has touched yet (its threads do so first). With `keep`, the name of a file in a RAM file system, the bytes stay there for the
+    /// next process, which then fills nothing; the caller names a file only for one content and length.
+    pub fn new(len: usize, keep: Option<&str>, fill: impl FnOnce(&mut [u8])) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        let size = len.max(1).next_multiple_of(4096);
+        let ready = keep.is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == size as u64));
+        let part = keep.map(|p| format!("{p}.part"));
+        let file = keep.map(|p| {
+            let open = |p: &str, new: bool| std::fs::OpenOptions::new().read(true).write(true).create(new).truncate(new).open(p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            if ready { return open(p, false) }
+            let f = open(part.as_ref().unwrap(), true);
+            f.set_len(size as u64).unwrap_or_else(|e| panic!("{p}: {e}"));
+            f
+        });
+        // PROT_READ | PROT_WRITE; MAP_SHARED on the file, or MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+        let ptr = unsafe { mmap(std::ptr::null_mut(), size, 3, if file.is_some() { 1 } else { 0x4022 }, file.as_ref().map_or(-1, |f| f.as_raw_fd()), 0) };
+        assert!(ptr as isize != -1, "no {len} bytes of RAM: {}", std::io::Error::last_os_error());
+        let mut r = LockedRam { ptr: ptr.cast(), len, locked: false };
+        if file.is_none() {
+            unsafe { madvise(ptr, size, 14) };   // MADV_HUGEPAGE
         }
-        r.len = len;
+        if !ready {
+            fill(unsafe { std::slice::from_raw_parts_mut(r.ptr, len) });
+            if let (Some(a), Some(b)) = (&part, keep) {
+                std::fs::rename(a, b).unwrap_or_else(|e| panic!("{b}: {e}"));
+            }
+        }
+        // portable
+        ck(unsafe { cudaHostRegister(ptr, size, 1) })?;
+        r.locked = true;
         Ok(r)
     }
     pub fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
-    /// Async copy of `n` bytes from `off` to `dst` on stream `s`.
-    pub fn copy_on(&self, s: *mut c_void, dst: &mut DeviceBuffer<u8>, off: usize, n: usize) -> Result<()> {
-        assert!(off + n <= self.len && n <= dst.len);
-        ck(unsafe { sys::cudaMemcpyAsync(dst.ptr, self.ptr.add(off) as *const c_void, n, 1, s) })
+    /// Async copy of `n` bytes from `off` to device memory `dst` on stream `s`.
+    /// # Safety
+    /// `dst` has room for them and stays allocated until the stream has run the copy; so does this memory.
+    pub unsafe fn copy_to(&self, s: *mut c_void, dst: *mut u8, off: usize, n: usize) -> Result<()> {
+        assert!(off + n <= self.len);
+        ck(sys::cudaMemcpyAsync(dst.cast(), self.ptr.add(off) as *const c_void, n, 1, s))
     }
 }
 impl Drop for LockedRam {
     fn drop(&mut self) {
         unsafe {
-            cudaHostUnregister(self.ptr.cast());
-            std::alloc::dealloc(self.ptr, Self::layout(self.len));
+            if self.locked {
+                cudaHostUnregister(self.ptr.cast());
+            }
+            munmap(self.ptr.cast(), self.len.max(1).next_multiple_of(4096));
         }
     }
 }
