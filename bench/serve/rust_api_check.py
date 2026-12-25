@@ -60,7 +60,7 @@ def blank(v, key=None):
     if key == "timings" and isinstance(v, dict):
         return {k: (x if k in ("cache_n", "prompt_n", "predicted_n", "draft_n", "draft_n_accepted") else "<speed>") for k, x in v.items()}
     if isinstance(v, dict):
-        return {k: blank(x, k) for k, x in v.items()}
+        return {k: blank(x, k) for k, x in v.items() if k not in ("reasoning_efforts", "thinking_off")}  # the Rust server's own (dialect.rs)
     if isinstance(v, list):
         return [blank(x) for x in v]
     if isinstance(v, str) and (v == "invalid request body" or re.search(r"line \d+ column \d+ \(char \d+\)$", v) and not v.startswith("model did")):

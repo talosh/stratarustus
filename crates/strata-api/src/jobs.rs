@@ -902,7 +902,7 @@ impl Seamless {
     fn summary_prompt(&self, j: &Job, recs: &[String]) -> Result<Vec<u32>, String> {
         let cfg = &self.machine.cfg;
         let body = memory::merge_body(&cfg.prompt, &j.prev, self.budget(&j.prev), &cfg.memory, recs);
-        self.encode_prompt(&[json!({"role": "user", "content": body})], &[], "off")
+        self.encode_prompt(&[json!({"role": "user", "content": body})], &[], crate::dialect::current().lowest())
     }
 
     /// `_summary_ids`: the prompt of the job's next pass: every record not yet in the memory if they fit the context together, else an even
@@ -1031,7 +1031,7 @@ impl Seamless {
     fn curate_send(&self, g: &mut Inner, j: &mut Job, why: &'static str) -> Result<(), String> {
         let cfg = &self.machine.cfg;
         let body = memory::curate_body(&cfg.memory.curate_prompt, &j.memory, self.budget(&j.memory));
-        let ids = self.encode_prompt(&[json!({"role": "user", "content": body})], &[], "off")?;
+        let ids = self.encode_prompt(&[json!({"role": "user", "content": body})], &[], crate::dialect::current().lowest())?;
         let jid = format!("sc{}t", g.n);
         j.jid = Some(jid.clone());
         (j.fed, j.total) = (0, 0);

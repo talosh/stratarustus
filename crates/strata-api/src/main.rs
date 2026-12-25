@@ -1,4 +1,5 @@
 mod chat;
+mod dialect;
 mod engine;
 mod hardware;
 mod monitor;
@@ -164,6 +165,7 @@ impl Api {
             "models_autoload": true,
             "is_sleeping": !self.loaded(),
         });
+        dialect::current().describe(&mut props);
         if let Some(version) = self.metrics.version() {
             props["build_info"] = json!(format!("Strata {version}"));
         }
@@ -198,14 +200,16 @@ impl Api {
 
     fn model(&self) -> Value {
         let (context, cap) = (self.reported_context(), self.output_cap());
-        json!({
+        let mut model = json!({
             "id": self.model.as_ref(), "object": "model", "created": self.started, "owned_by": "strata",
             "status": { "value": "loaded" },
             "max_model_len": context, "context_length": context, "max_context_length": context,
             "limit": {"context": context, "output": cap},
             "meta": {"n_ctx": context, "llamaswap": {"max_output_tokens": cap}},
             "architecture": {"input_modalities": if self.vision.is_some() { json!(["text", "image"]) } else { json!(["text"]) }, "output_modalities": ["text"]}
-        })
+        });
+        dialect::current().describe(&mut model);
+        model
     }
 }
 
@@ -941,6 +945,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    dialect::check().map_err(io::Error::other)?;
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--prepare")) {
         return prepare_mode().await;
     }

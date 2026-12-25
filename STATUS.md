@@ -2,6 +2,9 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
+- **2026-12-25, thinking levels by model family (built, not deployed):** the server reports `reasoning_efforts` and `thinking_off` and maps every effort word to a level the model has
+  (docs/RUST_SERVER.md), ready for the Mistral model from chatus's side. Qwen4 unchanged: 109 requests give the same prompts as production's build, API parity 584 comparisons with the same 12
+  known differences, compaction parity 105 of 105. The Mistral template, parser and engine wait for the model.
 - **2026-12-25 12:11, first look at UR5K-9 in production (log and journal only, nothing changed):** new conversation, 14 compactions 10:57-12:10, 0 failed, 0 emergencies, all 8 sections in every
   memory. **But memories do not level off:** 2,543 tokens at #1, 6,117 at #7, 8,920-10,206 from #9 on (cap 10,240); #10 and #13 came out cut (3 and 6 entries put back from the memory before). `## Tool calls`
   grows without a limit (11 entries / 107 words at #1, 62 / 1,492 at #14, 46% of the memory) while the trimming takes background sections first: from #9 to #14 Facts went 703 -> 204 words, Decisions

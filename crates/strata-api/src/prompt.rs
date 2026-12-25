@@ -1,5 +1,6 @@
 // Text rendering adapted from Strata terminal/serve/frontend.py and qwen4_dialect.py
 // at commit 3f72fa282604d2405e00a73c928c5076bc0c0df0 (MIT), using the Qwen4 pack template.
+use crate::dialect::Dialect;
 use crate::tokenizer::Tokenizer;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,8 +20,9 @@ enum Kwarg {
     Level(&'static str),
 }
 
-/// `qwen4_dialect.effort_kwargs`: a client's word -> the template's kwargs (`None` = `{}`). A word it does not know is a 400.
-fn effort_kwargs(value: Option<&Value>, repr: &dyn Fn(&Value) -> String) -> Result<Option<Kwarg>, String> {
+/// `qwen4_dialect.effort_kwargs`: a client's word -> the template's kwargs (`None` = `{}`), for any family: a level the model lacks becomes the next
+/// one up, else the next one down (`Dialect::nearest`). A word that is no effort word is a 400.
+fn effort_kwargs(dialect: &Dialect, value: Option<&Value>, repr: &dyn Fn(&Value) -> String) -> Result<Option<Kwarg>, String> {
     let value = match value {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(s)) if s.is_empty() => return Ok(None),
@@ -33,18 +35,22 @@ fn effort_kwargs(value: Option<&Value>, repr: &dyn Fn(&Value) -> String) -> Resu
     };
     Ok(Some(match key.as_str() {
         "none" | "off" | "minimal" | "disabled" | "false" => Kwarg::Off,
-        "low" => Kwarg::Level("low"),
-        "medium" | "high" => Kwarg::Level("high"),
-        "xhigh" | "max" | "maximum" => Kwarg::Level("xhigh"),
-        _ => return Err(format!("unknown reasoning effort {}: use off, low, high or xhigh", repr(value))),
+        word @ ("low" | "medium" | "high" | "xhigh") => Kwarg::Level(dialect.nearest(word)),
+        "max" | "maximum" => Kwarg::Level(dialect.nearest("xhigh")),
+        _ => {
+            let (last, others) = dialect.levels.split_last().expect("a model has levels");
+            return Err(format!("unknown reasoning effort {}: use {} or {last}", repr(value), others.join(", ")));
+        }
     }))
 }
 
-/// The effort word the template renders ("off", "low", "high", "xhigh"): the Python server's `frontend.openai_to_messages` kwargs rules.
+/// The effort word the template renders (one of the dialect's levels): the Python server's `frontend.openai_to_messages` kwargs rules.
 /// The top-level `reasoning_effort` (or `reasoning.effort`) first; then `chat_template_kwargs` key by key, in the order the client wrote
 /// them: a falsy `enable_thinking` (false, null, 0, "") turns thinking off, a truthy one changes nothing, and `reasoning_effort` /
-/// `thinking_mode` are read while thinking is not off yet (an unknown word there is a 400 only if it is read).
+/// `thinking_mode` are read while thinking is not off yet (an unknown word there is a 400 only if it is read). A model that always thinks gets its
+/// lowest level where the client wants thinking off.
 pub fn template_effort(
+    dialect: &Dialect,
     reasoning_effort: Option<&Value>,
     reasoning: Option<&Value>,
     template_kwargs: Option<&Value>,
@@ -58,7 +64,7 @@ pub fn template_effort(
         Some(Kwarg::Level(l)) => *level = Some(l),
         None => {}
     };
-    apply(effort_kwargs(given.or(from_reasoning), repr)?, &mut off, &mut level);
+    apply(effort_kwargs(dialect, given.or(from_reasoning), repr)?, &mut off, &mut level);
     let empty = serde_json::Map::new();
     let truthy = |v: &Value| match v {
         Value::Null => false,
@@ -79,10 +85,10 @@ pub fn template_effort(
             off = true;
             level = None;
         } else if (key == "reasoning_effort" || key == "thinking_mode") && !off {
-            apply(effort_kwargs(Some(value), repr)?, &mut off, &mut level);
+            apply(effort_kwargs(dialect, Some(value), repr)?, &mut off, &mut level);
         }
     }
-    Ok(if off { "off" } else { level.unwrap_or("high") })
+    Ok(if off { dialect.nearest("off") } else { level.unwrap_or(dialect.default) })
 }
 
 #[derive(Deserialize)]
@@ -405,4 +411,44 @@ pub fn valid_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn level(family: &str, effort: Value, kwargs: Value) -> Result<&'static str, String> {
+        template_effort(Dialect::named(family).unwrap(), Some(&effort), None, Some(&kwargs), &|v| v.to_string())
+    }
+
+    #[test]
+    fn every_effort_word_gets_the_nearest_level() {
+        let words = [
+            ("none", "off", "low"), ("off", "off", "low"), ("minimal", "off", "low"), ("disabled", "off", "low"), ("false", "off", "low"),
+            ("low", "low", "low"), ("medium", "high", "medium"), ("high", "high", "high"),
+            ("xhigh", "xhigh", "high"), ("max", "xhigh", "high"), ("maximum", "xhigh", "high"), (" High ", "high", "high"),
+        ];
+        for (word, qwen4, mistral) in words {
+            for (family, want) in [("qwen4", qwen4), ("mistral", mistral)] {
+                assert_eq!(level(family, json!(word), Value::Null), Ok(want), "{family} {word}");
+                assert_eq!(level(family, Value::Null, json!({"reasoning_effort": word})), Ok(want), "{family} kwargs {word}");
+                let reasoning = json!({"effort": word});
+                assert_eq!(template_effort(Dialect::named(family).unwrap(), None, Some(&reasoning), None, &|v| v.to_string()), Ok(want), "{family} reasoning {word}");
+            }
+        }
+        for (family, off) in [("qwen4", "off"), ("mistral", "low")] {
+            assert_eq!(level(family, json!(false), Value::Null), Ok(off));
+            assert_eq!(level(family, Value::Null, json!({"enable_thinking": false})), Ok(off));
+            assert_eq!(level(family, json!("high"), json!({"enable_thinking": false})), Ok(off));
+            assert_eq!(level(family, Value::Null, json!({"enable_thinking": true})), Ok("high")); // the default
+            assert_eq!(level(family, Value::Null, Value::Null), Ok(Dialect::named(family).unwrap().default));
+        }
+    }
+
+    #[test]
+    fn a_word_that_is_no_effort_word_is_an_error() {
+        assert_eq!(level("qwen4", json!("turbo"), Value::Null).unwrap_err(), "unknown reasoning effort \"turbo\": use off, low, high or xhigh");
+        assert_eq!(level("mistral", json!("turbo"), Value::Null).unwrap_err(), "unknown reasoning effort \"turbo\": use low, medium or high");
+        assert!(level("mistral", json!(3), Value::Null).is_err());
+    }
 }

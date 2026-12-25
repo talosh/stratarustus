@@ -197,3 +197,20 @@ Checked by `bench/serve/rust_api_check.py`: whole bodies, response headers, stre
 - opt-in extras nobody here has on: per-key limits (`api_keys`), `reasoning_loop_recovery`, `reasoning_close_retry`, `codex_*`.
 
 `json_schema` is checked as "one JSON object", not against the schema: so does the Python server here, whose venv has no `jsonschema`.
+
+## Thinking levels by model family
+
+`crates/strata-api/src/dialect.rs` has one entry a model family: its levels (lowest first), its default, the run config's `arch` values. The family comes from `arch`
+(`STRATA_API_DIALECT` in the plain form; Qwen4 without it).
+
+| Family | `reasoning_efforts` | `thinking_off` | Default |
+|---|---|---|---|
+| qwen4 | off, low, high, xhigh | true | high |
+| mistral | low, medium, high | false | high (*a guess until the model's card is here*) |
+
+- `/v1/models` and `/props` report `reasoning_efforts` and `thinking_off`; chatus (0.5.77 on) builds its thinking menu from them. The Python server does not have them.
+- Every effort word gets the model's level: the same one, else the next one up, else the next one down. `none`, `off`, `minimal`, `disabled`, `false` and `enable_thinking: false` count as
+  off, which is `low` for a model that always thinks. A word that is no effort word is a 400 that names the model's levels.
+- The server's own compaction requests use the lowest level.
+- **Not built, so `mistral` is refused at the start:** its prompt template, reading `[THINK]` and `[TOOL_CALLS]`, room for the thinking in a compaction's token limit, the sampling defaults,
+  `STRATA_SEAMLESS_*` sizes for its context and tokenizer. With those: `ready: true` and the engine's `arch` in its entry.
