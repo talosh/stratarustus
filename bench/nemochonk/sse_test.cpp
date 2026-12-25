@@ -1,11 +1,12 @@
 // SSE4.1 vs scalar CPU expert kernels of both NemoChonk runtimes, on random slabs (no pack, no GPU).
 //   sse_test check            accuracy of every codec, M = 1..8, odd row ranges, post128 and bf16 rounding
-//   sse_test ncx ISA THREADS  speed of the pack runtime's pool (ISA: scalar | sse41)
-//   sse_test nc THREADS       speed of the GGUF runtime's pool (STRATA_NC_CPU_ISA=scalar for the old path)
+//   sse_test ncx ISA THREADS  speed of the pack runtime's pool (ISA: scalar | sse41 | sse41i)
+//   sse_test nc THREADS       speed of the GGUF runtime's pool (STRATA_NC_CPU_ISA=scalar | sse41i for the other paths)
 // Speed runs walk 1 GiB of slabs, so the weights come from RAM as they do in the engine.
 #include "nc_cpu_mxfp4.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_cpu_expert_impl.hpp"
+#include "nc_chonk_abi.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -35,15 +36,17 @@ int main(int argc, char** argv) {
         for (int code : codes) for (int K : {768, 4096}) {
             const int rows = 48; std::vector<uint8_t> b(mbytes(code, rows, K) + 8); fill(code, b.data(), rows, K);
             std::vector<std::vector<float>> x(8, std::vector<float>(K)); for (auto& v : x) for (auto& f : v) f = nd(rng);
-            double worst = 0;
+            double worst = 0, wi = 0;
             for (int M = 1; M <= 8; ++M) for (int r0 : {0, 5}) {
                 const int nr = r0 ? 37 : rows; float ref[8][48], got[8][48]; const float* xs[8]; float* o[8];
                 for (int m = 0; m < M; ++m) { xs[m] = x[m].data(); o[m] = got[m]; rows_dot_scalar(*T, code, b.data(), rows, K, r0, nr, xs[m], ref[m]); }
                 rows_dot_m_sse41(*T, code, b.data(), rows, K, r0, nr, xs, M, o);
                 for (int m = 0; m < M; ++m) { double n = 0, d = 0; for (int i = 0; i < nr; ++i) { const double e = got[m][i] - ref[m][i]; n += e * e; d += (double)ref[m][i] * ref[m][i]; } worst = std::max(worst, d > 0 && std::isfinite(n) ? std::sqrt(n / d) : 1.0); }
+                if (!chonk_rows(code, T->e8p_raw, b.data(), rows, K, r0, nr, xs, M, o)) wi = 1;
+                for (int m = 0; m < M; ++m) { double n = 0, d = 0; for (int i = 0; i < nr; ++i) { const double e = got[m][i] - ref[m][i]; n += e * e; d += (double)ref[m][i] * ref[m][i]; } wi = std::max(wi, d > 0 && std::isfinite(n) ? std::sqrt(n / d) : 1.0); }
             }
-            const bool ok = worst < 2e-6; bad += !ok;
-            std::printf("%-7s K=%4d M=1..8  worst relative L2 vs scalar %.2e  %s\n", nm(code), K, worst, ok ? "PASS" : "FAIL");
+            const bool ok = worst < 2e-6 && wi < 1e-4; bad += !ok;
+            std::printf("%-7s K=%4d M=1..8  worst relative L2 vs scalar: float %.2e, int16 %.2e  %s\n", nm(code), K, worst, wi, ok ? "PASS" : "FAIL");
         }
         double wp = 0; int wf = 0;
         for (int t = 0; t < 2000; ++t) {
@@ -57,11 +60,11 @@ int main(int argc, char** argv) {
     }
     const int L = 768, I = 4096, nt = std::atoi(argv[argc - 1]);
     auto bench = [&](const char* what, size_t bytes, int n, auto&& run) {  // 10 experts per call (one token of one layer), best and mean of the calls
-        run(); double t0 = now(); int calls = 0; do { run(); ++calls; } while (now() - t0 < 1.5);
+        run(); double t0 = now(); int calls = 0; do { run(); ++calls; } while (now() - t0 < 1.0);
         const double s = (now() - t0) / calls / n; std::printf("%-28s %2d threads  %7.1f us per expert  %5.1f GB/s of weights\n", what, nt, s * 1e6, bytes / s / 1e9); };
     if (mode == "ncx") {
         ncx::NcxCpuExpertPool pool(nt, e8p.data()); if (!pool.force_isa(argv[2])) return 2;
-        for (int c : codes) {
+        for (int c : codes) { if (const char* o = std::getenv("ONLY")) if (std::atoi(o) != c) continue;
             const size_t w2 = (mbytes(c, I, L) + 63) & ~63ull, sz = (w2 + mbytes(c, L, I) + 63) & ~63ull; const int N = (1u << 30) / sz / 10 * 10;
             uint8_t* buf = (uint8_t*)std::aligned_alloc(64, sz * N); fill(c, buf, I, L); fill(c, buf + w2, L, I); for (int i = 1; i < N; ++i) std::memcpy(buf + i * sz, buf, sz);
             std::vector<float> z(L), y(10 * L); for (auto& v : z) v = nd(rng); int at = 0; const uint16_t fl = c == DC_MX ? 0 : 3;

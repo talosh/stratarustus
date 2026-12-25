@@ -1,0 +1,205 @@
+Subject: nemochonk: optional chonk-cpu expert kernels (SSE4.1, int16 activations)
+
+Links the Rust crate crates/chonk-cpu when configured with -DNEMOCHONK_CHONK_LIB=/path/libchonk_cpu.a and lets both
+runtimes choose it with NCX_CPU_ISA=sse41i (ncx) / STRATA_NC_CPU_ISA=sse41i (strata-nemochonk). Weights are exact, activations are
+rounded to int16 per block: relative error 2.4e-5 on Ultra's experts (float path 2.2e-7). Off by default. See NC7.
+Applies on top of 0001.
+
+diff --git a/engine/src/nemochonk/CMakeLists.txt b/engine/src/nemochonk/CMakeLists.txt
+index 0cb80b9a2..b28c0f751 100644
+--- a/engine/src/nemochonk/CMakeLists.txt
++++ b/engine/src/nemochonk/CMakeLists.txt
+@@ -292,3 +292,11 @@ target_compile_options(ncx_cpu_expert_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O
+ if(_nc_target_cuda_archs)
+   set_target_properties(ncx_cpu_expert_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
+ endif()
++
++# ---- chonk-cpu (Rust, stratarustus): SSE4.1 expert kernels with int16 activations, chosen with NCX_CPU_ISA / STRATA_NC_CPU_ISA = sse41i ----
++set(NEMOCHONK_CHONK_LIB "" CACHE FILEPATH "libchonk_cpu.a (empty: build without it)")
++if(NEMOCHONK_CHONK_LIB AND _nc_is_x86)
++  set_source_files_properties(nc_cpu_mxfp4.cpp ncx/ncx_cpu_expert.cpp PROPERTIES COMPILE_DEFINITIONS "NC_HAVE_CHONK=1")
++  target_link_libraries(nemochonk_core PUBLIC ${NEMOCHONK_CHONK_LIB} ${CMAKE_DL_LIBS})
++  target_link_libraries(ncx_cpuexp PUBLIC ${NEMOCHONK_CHONK_LIB} ${CMAKE_DL_LIBS})
++endif()
+diff --git a/engine/src/nemochonk/nc_chonk_abi.hpp b/engine/src/nemochonk/nc_chonk_abi.hpp
+new file mode 100644
+index 000000000..556406525
+--- /dev/null
++++ b/engine/src/nemochonk/nc_chonk_abi.hpp
+@@ -0,0 +1,7 @@
++// nc_chonk_abi.hpp - C ABI of the Rust crate chonk-cpu (stratarustus): SSE4.1 expert rows with int16 activations. Used when built with -DNEMOCHONK_CHONK_LIB=FILE.
++#pragma once
++#include <cstdint>
++extern "C" {
++int chonk_rows(int code, const uint8_t* mags, const uint8_t* base, int rows, int k, int r0, int n, const float* const* xs, int m, float* const* outs);
++int chonk_mx_rows(const uint8_t* w, const uint8_t* sc, int k, int n, const float* const* xs, int m, float* const* outs);
++}
+diff --git a/engine/src/nemochonk/nc_cpu_mxfp4.cpp b/engine/src/nemochonk/nc_cpu_mxfp4.cpp
+index fcf1ff404..5b198f192 100644
+--- a/engine/src/nemochonk/nc_cpu_mxfp4.cpp
++++ b/engine/src/nemochonk/nc_cpu_mxfp4.cpp
+@@ -1,5 +1,8 @@
+ // engine/src/nemochonk/nc_cpu_mxfp4.cpp - Baseline-ISA CPU expert coordinator with runtime AVX2 / ARM64 NEON / scalar dispatch + Strata S_K gemm_sk_q8_1.
+ #include "nc_cpu_mxfp4.hpp"
++#if defined(NC_HAVE_CHONK)
++#include "nc_chonk_abi.hpp"
++#endif
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -86,8 +89,22 @@ static bool nc_cpu_has_sse41() noexcept {
+ }
+ #endif
+ 
++// int16 activations through chonk-cpu: STRATA_NC_CPU_ISA=sse41i
++static bool nc_use_chonk() noexcept {
++#if defined(NC_HAVE_CHONK)
++    static const bool ok = [] {
++        const char* e = std::getenv("STRATA_NC_CPU_ISA");
++        return e && !std::strcmp(e, "sse41i") && !nc_cpu_has_avx2() && nc_cpu_has_sse41();
++    }();
++    return ok;
++#else
++    return false;
++#endif
++}
++
+ const char* active_mxfp4_cpu_isa() noexcept {
+     if (nc_cpu_has_avx2()) return "avx2-fma";
++    if (nc_use_chonk()) return "sse4.1 int16";
+ #if defined(NC_HAVE_SSE41_TU)
+     if (nc_cpu_has_sse41()) return "sse4.1";
+ #endif
+@@ -828,6 +845,21 @@ void CpuMxfp4Pool::run_single_range(int tid) {
+             const int ioff = grp_inter_off_[g_i];
+ 
+             if (grp.fmt == ExpertFmt::MXFP4) {
++#if defined(NC_HAVE_CHONK)
++                if (nc_use_chonk()) {
++                    const float* xs[8];
++                    float* outs[8];
++                    for (int m = 0; m < cnt; ++m) {
++                        xs[m] = cur_latent_all_ + static_cast<size_t>(grp.token_idx[m]) * H;
++                        outs[m] = inter_buf_.data() + static_cast<size_t>(ioff + m) * I + r0;
++                    }
++                    if (chonk_mx_rows(grp.w1_packed + static_cast<size_t>(r0) * w1_pstride, grp.w1_scale + static_cast<size_t>(r0) * w1_sstride, H, r1 - r0, xs, cnt, outs)) {
++                        for (int m = 0; m < cnt; ++m)
++                            for (int j = 0; j < r1 - r0; ++j) outs[m][j] = clamped_relu2_scalar(outs[m][j], cur_clamp_);
++                        continue;
++                    }
++                }
++#endif
+                 if (cnt == 1) {
+                     const float* x = cur_latent_all_ + static_cast<size_t>(grp.token_idx[0]) * H;
+                     float* dst = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+@@ -934,7 +966,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
+             }
+         }
+     } else {
+-        constexpr int TILE = 32;
++        const int TILE = nc_use_chonk() ? 96 : 32;   // the int16 path quantises the input once per tile
+         const int tiles_per_grp = (H + TILE - 1) / TILE;
+         const int total_work = n_groups * tiles_per_grp;
+         float* my_out = tls_out_.data() + static_cast<size_t>(tid) * static_cast<size_t>(cur_n_tokens_) * static_cast<size_t>(H);
+@@ -956,6 +988,23 @@ void CpuMxfp4Pool::run_single_range(int tid) {
+             const int ioff = grp_inter_off_[g_i];
+ 
+             if (grp.fmt == ExpertFmt::MXFP4) {
++#if defined(NC_HAVE_CHONK)
++                if (nc_use_chonk()) {
++                    const float* xs[8];
++                    float om[8][96], *outs[8];
++                    for (int m = 0; m < cnt; ++m) {
++                        xs[m] = inter_buf_.data() + static_cast<size_t>(ioff + m) * I;
++                        outs[m] = om[m];
++                    }
++                    if (chonk_mx_rows(grp.w2_packed + static_cast<size_t>(r0) * w2_pstride, grp.w2_scale + static_cast<size_t>(r0) * w2_sstride, I, r1 - r0, xs, cnt, outs)) {
++                        for (int m = 0; m < cnt; ++m) {
++                            float* dst = my_out + static_cast<size_t>(grp.token_idx[m]) * H + r0;
++                            for (int j = 0; j < r1 - r0; ++j) dst[j] += om[m][j] * grp.weight[m];
++                        }
++                        continue;
++                    }
++                }
++#endif
+                 if (cnt == 1) {
+                     const float* x = inter_buf_.data() + static_cast<size_t>(ioff) * I;
+                     float* dst = my_out + static_cast<size_t>(grp.token_idx[0]) * H;
+diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp b/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
+index 7c7630925..07d9f6183 100644
+--- a/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
++++ b/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
+@@ -5,6 +5,9 @@
+ 
+ #include "ncx_cpu_expert_impl.hpp"
+ #include "ncx_iq_codec.cuh"
++#if defined(NC_HAVE_CHONK)
++#include "nc_chonk_abi.hpp"
++#endif
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -48,6 +51,8 @@ namespace ncx::cpux {
+ 
+ void Tables::build(const uint8_t* e8p) {
+     std::memcpy(e8p_raw, e8p, sizeof(e8p_raw));
++    e8p_small = true;
++    for (uint8_t v : e8p_raw) e8p_small = e8p_small && v <= 15;
+     for (int i = 0; i < 256; ++i) {
+         for (int k = 0; k < 8; ++k) {
+             e8p_mag[i][k] = (float)e8p[i * 8 + k];
+@@ -143,6 +148,17 @@ static inline void fwht128(float* s) {
+     for (int i = 0; i < 128; ++i) s[i] *= 0.08838834764831845f;
+ }
+ 
++#if defined(NC_HAVE_CHONK)
++// int16 activations (chonk-cpu); a call it does not take goes to the float kernels
++static void rows_dot_m_sse41i(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs) {
++    if (!(code == DC_E8P && !T.e8p_small) && chonk_rows(code, T.e8p_raw, base, rows, K, r0, nrows, xs, M, outs)) return;
++    rows_dot_m_sse41(T, code, base, rows, K, r0, nrows, xs, M, outs);
++}
++static void rows_dot_sse41i(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x, float* out) {
++    rows_dot_m_sse41i(T, code, base, rows, K, r0, nrows, &x, 1, &out);
++}
++#endif
++
+ void post128_scalar(float* h, int mode) {
+     if (mode & 1)
+         for (int i = 0; i < 128; ++i) {
+@@ -427,6 +443,11 @@ bool NcxCpuExpertPool::force_isa(const char* name) {
+     if ((!std::strcmp(name, "avx1") || !std::strcmp(name, "avx")) && cpu_has("avx1")) {
+         I.dot = rows_dot_avx1; I.dotm = rows_dot_m_avx1; I.post = post128_avx1; I.isa_name = "avx1"; I.use_q = false; return true;
+     }
++#if defined(NC_HAVE_CHONK)
++    if (!std::strcmp(name, "sse41i") && cpu_has("sse41")) {
++        I.dot = rows_dot_sse41i; I.dotm = rows_dot_m_sse41i; I.post = post128_sse41; I.isa_name = "sse41 int16"; I.use_q = false; return true;
++    }
++#endif
+     if (!std::strcmp(name, "sse41") && cpu_has("sse41")) {
+         I.dot = rows_dot_sse41; I.dotm = rows_dot_m_sse41; I.post = post128_sse41; I.isa_name = "sse41"; I.use_q = false; return true;
+     }
+diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp b/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp
+index 4d7c33bae..8c6cb4077 100644
+--- a/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp
++++ b/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp
+@@ -49,6 +49,7 @@ struct Tables {
+     alignas(16) uint16_t e8p_bf16[256][8]; // upper 16 bits of e8p_mag (integers up to 255: exact), for the SSE4.1 kernels
+     alignas(16) uint16_t sign16[256][8];   // upper 16 bits of sign8
+     uint8_t e8p_raw[256 * 8];
++    bool e8p_small = false;                // every magnitude <= 15: the int16 kernels cannot overflow
+     void build(const uint8_t* e8p);
+ };
+ 
+diff --git a/engine/src/nemochonk/ncx/ncx_cpu_expert_test.cpp b/engine/src/nemochonk/ncx/ncx_cpu_expert_test.cpp
+index c84608774..53d4275ee 100644
+--- a/engine/src/nemochonk/ncx/ncx_cpu_expert_test.cpp
++++ b/engine/src/nemochonk/ncx/ncx_cpu_expert_test.cpp
+@@ -278,7 +278,7 @@ int main(int argc, char** argv) {
+ 
+     // ---- accuracy per ISA ----
+     int fails = 0;
+-    const char* isas[] = {"scalar", "sse41", "avx1", "avx2", "avx512", "avx2q", "avx512q"};
++    const char* isas[] = {"scalar", "sse41", "sse41i", "avx1", "avx2", "avx512", "avx2q", "avx512q"};
+     std::vector<float> ycpu((size_t)NA * L);
+     std::vector<float> ybest;
+     std::string best_isa;
