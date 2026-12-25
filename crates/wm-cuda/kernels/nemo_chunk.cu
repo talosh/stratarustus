@@ -308,12 +308,156 @@ __global__ void place_k(float* __restrict__ out, const int* __restrict__ uses, c
     float* o = out + (size_t) uses[blockIdx.x] * LAT;
     for (int i = threadIdx.x; i < LAT; i += 256) o[i] = v ? v[(size_t) blockIdx.x * LAT + i] : 0.f;
 }
+// Eight bits a weight: int8 with a scale per 32 weights of a row, for the tensor cores. The byte u = v + 128 is put into the mantissa of an f16: bits 0x6400 | u are
+// 1152 + v exactly, and the accumulator starts at -1152 times the sum of the group's activations.
+// w: [band of 16 rows][group of 32 columns][lane] 16 bytes. Lane 4 g + q, word j: rows g, g + 8 at column 8 j + 2 q, then both at the next column.
+// s: [band][g][group] two bytes, for rows g and g + 8: a float with 5 bits of exponent and 3 of mantissa, (code << 20) + base as f32 bits.
+__device__ __forceinline__ float scale8(uint32_t c, uint32_t base) { return __uint_as_float(((c & 255u) << 20) + base); }
+#if TC
+__device__ __forceinline__ void mma1(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t b) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b));
+}
+#endif
+// y [T][rows] = W x [T][k] for a window: four bands a block, two warps a band
+template <int T, int KM> __global__ void __launch_bounds__(256) mv8_k(const uint4* __restrict__ w, const uint16_t* __restrict__ s, const float* __restrict__ x, float* __restrict__ y, int rows, int k, uint32_t base, int round) {
+#if TC
+    constexpr int B = 4, D = 4, N = 256;
+    __shared__ __align__(16) uint32_t xs[T * KM / 2];
+    __shared__ float xg[KM / 32][T], red[B][32][4];
+    __shared__ uint32_t sh[8][T];
+    const int id = threadIdx.x, lane = id & 31, wid = id >> 5, G = k / 32, q = lane & 3;
+    uint32_t m[T] = {};
+    int ex[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        for (int i = id; i < k / 4; i += N) {
+            const uint4 v = ((const uint4*) x)[t * (k / 4) + i];
+            m[t] = max(max(m[t], max(v.x & 0x7fffffffu, v.y & 0x7fffffffu)), max(v.z & 0x7fffffffu, v.w & 0x7fffffffu));
+        }
+#pragma unroll
+        for (int i = 16; i > 0; i >>= 1) m[t] = max(m[t], __shfl_xor_sync(0xffffffffu, m[t], i));
+        if (lane == 0) sh[wid][t] = m[t];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) m[t] = max(m[t], sh[i][t]);
+        ex[t] = m[t] ? (int) (m[t] >> 23) - 127 - 14 : 0;
+        const float d = pow2(-ex[t]);
+        // four lanes a group with eight values each; k is a multiple of 256, so a warp's eight groups all exist or none does
+        for (int g = wid * 8 + (lane >> 2); g < G; g += 64) {
+            const float2* p = (const float2*) x + (size_t) t * (k / 2) + g * 16 + q;
+            uint32_t h[4];
+            float v = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 u = p[4 * j];
+                h[j] = two(u.x * d, u.y * d);
+                v += __half2float(__ushort_as_half((unsigned short) h[j])) + __half2float(__ushort_as_half((unsigned short) (h[j] >> 16)));
+            }
+            *(uint4*) &xs[t * (k / 2) + g * 16 + q * 4] = make_uint4(h[0], h[1], h[2], h[3]);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            if (q == 0) xg[g][t] = -1152.f * v;
+        }
+    }
+    __syncthreads();
+    const int band = blockIdx.x * B + wid / 2, part = wid & 1, g = lane >> 2;
+    float o[4] = {};
+    if (band * 16 < rows) {
+        const int from = part * (G / 2), to = from + G / 2;
+        const uint4* wp = w + (size_t) band * G * 32 + lane;
+        const uint16_t* sp = s + (size_t) band * 8 * G + g * G;
+        const uint32_t* xp = xs + (g < T ? g : 0) * (k / 2) + q * 4;
+        uint4 wn[D];
+#pragma unroll
+        for (int i = 0; i < D; ++i) wn[i] = wp[(size_t) (from + i) * 32];
+        uint2 sn = make_uint2(*(const uint32_t*) (sp + from), *(const uint32_t*) (sp + from + 2));
+        for (int c = from; c < to; c += D) {
+            uint4 wc[D];
+            const uint2 sc = sn;
+#pragma unroll
+            for (int i = 0; i < D; ++i) wc[i] = wn[i];
+            if (c + D < to) {
+#pragma unroll
+                for (int i = 0; i < D; ++i) wn[i] = wp[(size_t) (c + D + i) * 32];
+                sn = make_uint2(*(const uint32_t*) (sp + c + D), *(const uint32_t*) (sp + c + D + 2));
+            }
+#pragma unroll
+            for (int i = 0; i < D; ++i) {
+                uint4 b = make_uint4(0, 0, 0, 0);
+                if (g < T) b = *(const uint4*) (xp + (c + i) * 16);
+                const uint32_t v[4] = {wc[i].x, wc[i].y, wc[i].z, wc[i].w}, bb[4] = {b.x, b.y, b.z, b.w};
+                float a[4];
+                a[0] = a[2] = 2 * q < T ? xg[c + i][min(2 * q, T - 1)] : 0.f;
+                a[1] = a[3] = 2 * q + 1 < T ? xg[c + i][min(2 * q + 1, T - 1)] : 0.f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) mma1(a, (v[j] & 0x00ff00ffu) | 0x64006400u, ((v[j] >> 8) & 0x00ff00ffu) | 0x64006400u, bb[j]);
+                const uint32_t h = (i < 2 ? sc.x : sc.y) >> (16 * (i & 1));
+                const float s0 = scale8(h, base), s1 = scale8(h >> 8, base);
+                o[0] = fmaf(a[0], s0, o[0]), o[1] = fmaf(a[1], s0, o[1]), o[2] = fmaf(a[2], s1, o[2]), o[3] = fmaf(a[3], s1, o[3]);
+            }
+        }
+    }
+    if (part)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) red[wid / 2][lane][i] = o[i];
+    __syncthreads();
+    if (part) return;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int t = 2 * q + (i & 1), r = band * 16 + g + (i >> 1) * 8;
+        if (t >= T || r >= rows) continue;
+        const float v = (o[i] + red[wid / 2][lane][i]) * pow2(ex[t]);
+        y[(size_t) t * rows + r] = round ? bf(v) : v;
+    }
+#endif
+}
+// 8 bits to the dense order, times 2^-wex. Exact: seven bits of value times four of scale fit f16's eleven. A block a band.
+__global__ void __launch_bounds__(256) unpack8_k(const uint4* __restrict__ w, const uint16_t* __restrict__ s, uint32_t* __restrict__ o, int k, uint32_t base, int wex) {
+    const int band = blockIdx.x, lane = threadIdx.x & 31, G = k / 32;
+    const float d = pow2(-wex);
+    for (int c = threadIdx.x >> 5; c < G; c += 8) {
+        const uint4 u = w[((size_t) band * G + c) * 32 + lane];
+        const uint32_t v[4] = {u.x, u.y, u.z, u.w}, h = s[(size_t) band * 8 * G + (lane >> 2) * G + c];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int hi = 0; hi < 2; ++hi) {
+                const float f = scale8(h >> (8 * hi), base) * d;
+                const uint32_t b = v[j] >> (8 * hi);
+                o[(((size_t) band * 2 * G + 2 * c + j / 2) * 32 + lane) * 4 + j % 2 * 2 + hi] = two((float) ((int) (b & 255u) - 128) * f, (float) ((int) (b >> 16 & 255u) - 128) * f);
+            }
+    }
+}
 inline int blocks(int n, int b) { return (n + b - 1) / b; }
 }  // namespace
 
 extern "C" {
 int nemo_matvec(const uint32_t* w, const uint8_t* sc, const float* x, float* y, int rows, int k, int t, int round, void* s);
 int nemo_has_tc() { return wm_cc() >= 75; }
+// x at 16 bytes, k a multiple of 256
+int nemo_matvec8(const uint32_t* w, const uint8_t* sc, const float* x, float* y, int rows, int k, int t, uint32_t base, int round, void* s) {
+    if (k % 256 || k > 6144 || (size_t) x % 16) return (int) cudaErrorInvalidValue;
+    const int most = k > 3072 ? 3 : 4;   // shared memory
+    for (int r = 0; r < t;) {
+        const int n = min(most, t - r);
+        const float* xr = x + (size_t) r * k;
+        float* yr = y + (size_t) r * rows;
+#define MV8(T, K) mv8_k<T, K><<<blocks(rows, 64), 256, 0, AT(s)>>>((const uint4*) w, (const uint16_t*) sc, xr, yr, rows, k, base, round)
+        if (k > 3072) n == 1 ? MV8(1, 6144) : n == 2 ? MV8(2, 6144) : MV8(3, 6144);
+        else n == 1 ? MV8(1, 3072) : n == 2 ? MV8(2, 3072) : n == 3 ? MV8(3, 3072) : MV8(4, 3072);
+#undef MV8
+        r += n;
+    }
+    return (int) cudaGetLastError();
+}
+int nemo_unpack8(const uint32_t* w, const uint8_t* sc, uint32_t* o, int rows, int k, uint32_t base, int wex, void* s) {
+    unpack8_k<<<blocks(rows, 16), 256, 0, AT(s)>>>((const uint4*) w, (const uint16_t*) sc, o, k, base, wex);
+    return (int) cudaGetLastError();
+}
 // words a dense matrix takes: rows rounded up to 16
 int nemo_unpack(const uint32_t* w, const uint8_t* sc, uint32_t* o, int rows, int k, int top, void* s) {
     unpack_k<<<blocks(rows, 16), 512, 0, AT(s)>>>((const uint4*) w, sc, o, rows, k, top);

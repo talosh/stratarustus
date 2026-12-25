@@ -20,6 +20,7 @@ template <int FMT, int T, int B, int S, int MAXP> __global__ void tv_k(const uin
     constexpr int D = 4, N = B * S * 32;
     __shared__ __align__(16) uint32_t xs[T * KM / 2];
     __shared__ float xg[KM / 32][8];
+    __shared__ float red2[FMT == 8 ? KM / 32 : 1][4][T];
     __shared__ uint32_t sh[B * S][T];
     __shared__ float red[S > 1 ? B * S : 1][32][4];
     const int id = threadIdx.x, lane = id & 31, wid = id >> 5, G = k / 32;
@@ -46,26 +47,29 @@ template <int FMT, int T, int B, int S, int MAXP> __global__ void tv_k(const uin
     } else
 #pragma unroll
         for (int t = 0; t < T; ++t) ex[t] = 4;
-    // 16 pairs a group, two groups a warp
+    // four lanes a group, eight values each: eight groups a warp
 #pragma unroll
-    for (int t = 0; t < 8; ++t) {
-        const float d = t < T ? __uint_as_float((uint32_t) (127 - ex[t < T ? t : 0]) << 23) : 0.f;
-        for (int g = wid * 2 + (lane >> 4); g < G; g += B * S * 2) {
-            float v = 0.f;
-            if (t < T) {
-                const float2 p = ((const float2*) x)[(size_t) t * (k / 2) + g * 16 + (lane & 15)];
-                const float a = p.x * d, b = p.y * d;
-                const uint32_t h = f2(a, b);
-                xs[t * (k / 2) + g * 16 + (lane & 3) * 4 + ((lane & 15) >> 2)] = h;
-                if (FMT == 8) v = __half2float(__ushort_as_half((unsigned short) h)) + __half2float(__ushort_as_half((unsigned short) (h >> 16)));
-            }
-            if (FMT == 8) {
+    for (int t = 0; t < T; ++t) {
+        const float d = __uint_as_float((uint32_t) (127 - ex[t]) << 23);
+        const int q = lane & 3;
+        for (int g = wid * 8 + (lane >> 2); g < G; g += B * S * 8) {
+            // columns 8 j + 2 q, 8 j + 2 q + 1 go to word 4 q + j: lane q makes the four words of its q
+            const float2* p = (const float2*) x + (size_t) t * (k / 2) + g * 16 + q;
+            uint32_t h[4]; float v = 0.f;
 #pragma unroll
-                for (int i = 8; i > 0; i >>= 1) v += __shfl_xor_sync(0xffffffffu, v, i);
-                if ((lane & 15) == 0) xg[g][t] = -1152.f * v;
+            for (int j = 0; j < 4; ++j) {
+                const float2 u = p[4 * j];
+                h[j] = f2(u.x * d, u.y * d);
+                if (FMT == 8) v += __half2float(__ushort_as_half((unsigned short) h[j])) + __half2float(__ushort_as_half((unsigned short) (h[j] >> 16)));
             }
+            *(uint4*) &xs[t * (k / 2) + g * 16 + q * 4] = make_uint4(h[0], h[1], h[2], h[3]);
+            if (FMT == 8) red2[g][q][t] = v;
         }
-        // (a warp whose second half has no group left still takes part: G is even)
+    }
+    if (FMT == 8) {
+        __syncthreads();
+        for (int i = id; i < G * T; i += N) { const int g = i / T, t = i % T; xg[g][t] = -1152.f * (red2[g][0][t] + red2[g][1][t] + red2[g][2][t] + red2[g][3][t]); }
+        if (T < 8) for (int i = id; i < G * (8 - T); i += N) xg[i / (8 - T)][T + i % (8 - T)] = 0.f;
     }
     __syncthreads();
     const int band = blockIdx.x * B + wid / S, part = wid % S, g = lane >> 2, q = lane & 3;
@@ -79,7 +83,7 @@ template <int FMT, int T, int B, int S, int MAXP> __global__ void tv_k(const uin
     const uint32_t* xp = xs + (g < T ? g : 0) * (k / 2) + q * 4;
 #pragma unroll
     for (int i = 0; i < D; ++i) if (from + i < to) { wn[i] = wp[(size_t) (from + i) * 32]; if (FMT == 12) en[i] = ep[(size_t) (from + i) * 32]; }
-    sn = *(const uint2*) (sp + from);
+    sn = make_uint2(*(const uint32_t*) (sp + from), *(const uint32_t*) (sp + from + 2));   // 4-byte steps: a part may start at any even group
     for (int c = from; c < to; c += D) {
         uint4 wc[D]; uint2 ec[D]; const uint2 sc = sn;
 #pragma unroll
@@ -87,7 +91,7 @@ template <int FMT, int T, int B, int S, int MAXP> __global__ void tv_k(const uin
         if (c + D < to) {
 #pragma unroll
             for (int i = 0; i < D; ++i) if (c + D + i < to) { wn[i] = wp[(size_t) (c + D + i) * 32]; if (FMT == 12) en[i] = ep[(size_t) (c + D + i) * 32]; }
-            sn = *(const uint2*) (sp + c + D);
+            sn = make_uint2(*(const uint32_t*) (sp + c + D), *(const uint32_t*) (sp + c + D + 2));
         }
 #pragma unroll
         for (int i = 0; i < D; ++i) {

@@ -223,6 +223,41 @@ fn experts_split_over_two_cards() {
     near("experts, both halves", &sum, &want_y, 1e-3);
 }
 
+/// 8 bits a weight: the packing loses what int8 must lose, and window kernel and unpacked matrix both compute with exactly the weights it kept.
+#[test]
+fn eight_bits() {
+    let Some(mut g) = start(16) else { return };
+    if !k::has_tc() {
+        return;
+    }
+    for (rows, kk, t) in [(24usize, 3072usize, 1usize), (9264, 3072, 3), (3072, 768, 4), (3072, 2048, 2), (3000, 6144, 4), (512, 3072, 7)] {
+        let w: Vec<f32> = (0..rows).flat_map(|_| { let a = 0.02 * g.f(6.0).exp2(); g.b(kk, a) }).collect();
+        let x: Vec<f32> = (0..t).flat_map(|_| { let a = g.f(9.0).exp2(); g.b(kk, a) }).collect();
+        let (a, sc, base) = k::pack8(&u16s(&w), kk);
+        let kept = k::unpack8(&a, &sc, base, rows, kk);
+        near(&format!("{rows} x {kk}: weights kept in 8 bits"), &kept, &w, 5e-3);
+        let m = k::Mat::new8(&u16s(&w), kk).unwrap();
+        let (dx, mut y, mut dn, mut xh, mut ex, mut z) = (dev(&x), zeros(t * rows), dev(&vec![0u32; m.dense_words()]), dev(&vec![0u32; t.next_multiple_of(8) * kk / 2]), dev(&vec![0i32; t.next_multiple_of(8)]), zeros(t * rows));
+        unsafe {
+            k::matvec(&m, dx.as_ptr(), y.as_mut_ptr(), rows, t as i32, false).unwrap();
+            let d = m.unpack(dn.as_mut_ptr()).unwrap();
+            k::mm(d, dx.as_ptr(), kk, xh.as_mut_ptr(), ex.as_mut_ptr(), z.as_mut_ptr(), rows, t, false).unwrap();
+        }
+        let (y, z) = (y.to_vec().unwrap(), z.to_vec().unwrap());
+        for i in 0..t {
+            let want: Vec<f32> = kept.chunks_exact(kk).map(|w| w.iter().zip(&x[i * kk..]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() as f32).collect();
+            near(&format!("  window, row {i}"), &y[i * rows..][..rows], &want, 2e-5);
+            near(&format!("  chunk, row {i}"), &z[i * rows..][..rows], &want, 1e-5);
+        }
+        // the first rows only, as the drafter reads the head
+        if rows > 100 {
+            let mut p = zeros(70);
+            unsafe { k::matvec(&m, dx.as_ptr(), p.as_mut_ptr(), 70, 1, false).unwrap() };
+            assert_eq!(p.to_vec().unwrap(), y[..70], "part of the rows");
+        }
+    }
+}
+
 #[test]
 fn chunk_products() {
     let Some(mut g) = start(6) else { return };

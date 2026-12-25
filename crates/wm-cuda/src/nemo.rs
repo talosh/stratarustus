@@ -14,6 +14,8 @@ mod sys {
         pub fn nemo_relu2(x: *mut f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_matvec(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_has_tc() -> c_int;
+        pub fn nemo_matvec8(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, base: u32, round: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_unpack8(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, base: u32, wex: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_unpack(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, top: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_rows(x: *const f32, ld: c_int, xh: *mut u32, ex: *mut i32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_mm(w: *const u32, xh: *const u32, ex: *const i32, y: *mut f32, ldy: c_int, rows: c_int, k: c_int, t: c_int, wex: c_int, round: c_int, s: *mut c_void) -> c_int;
@@ -57,20 +59,31 @@ mod sys {
     }
 }
 
-/// A matrix on a card, 12 bits a weight (layout: kernels/nemo.cu, `mv_k`).
+#[derive(Clone, Copy)]
+enum Form {
+    /// 12 bits a weight (kernels/nemo.cu, `mv_k`), with the largest group scale
+    Twelve(u8),
+    /// 8 bits a weight, lossy (kernels/nemo_chunk.cu, `mv8_k`), with the scales' base
+    Eight(u32),
+}
+/// A matrix on a card.
 pub struct Mat {
     w: super::DeviceBuffer<u32>,
     sc: super::DeviceBuffer<u8>,
     pub rows: usize,
     pub k: usize,
-    /// the largest group scale
-    top: u8,
+    form: Form,
 }
 impl Mat {
     /// [rows][k] BF16 bits to the current card.
     pub fn new(w: &[u16], k: usize) -> Result<Mat> {
         let (a, sc) = pack(w, k);
-        Ok(Mat { w: super::DeviceBuffer::from_slice(&a)?, sc: super::DeviceBuffer::from_slice(&sc)?, rows: w.len() / k, k, top: sc.iter().copied().max().unwrap_or(0) })
+        Ok(Mat { w: super::DeviceBuffer::from_slice(&a)?, sc: super::DeviceBuffer::from_slice(&sc)?, rows: w.len() / k, k, form: Form::Twelve(sc.iter().copied().max().unwrap_or(0)) })
+    }
+    /// The same in 8 bits a weight, which is lossy and needs tensor cores; `k` a multiple of 256.
+    pub fn new8(w: &[u16], k: usize) -> Result<Mat> {
+        let (a, sc, base) = pack8(w, k);
+        Ok(Mat { w: super::DeviceBuffer::from_slice(&a)?, sc: super::DeviceBuffer::from_slice(&sc)?, rows: w.len() / k, k, form: Form::Eight(base) })
     }
 }
 /// BF16 rows of `k` to groups of 32: twelve words each, and the biased exponent of the group's scale.
@@ -112,12 +125,69 @@ pub fn pack(w: &[u16], k: usize) -> (Vec<u32>, Vec<u8>) {
     });
     (a, sc)
 }
+/// BF16 rows of `k` to int8 with a scale per 32 (layout: kernels/nemo_chunk.cu, `mv8_k`): words, scale codes, their base. Of the scale that just holds the largest
+/// weight and the three steps below it, which clip, a group gets the one with the smallest squared error.
+pub fn pack8(w: &[u16], k: usize) -> (Vec<u32>, Vec<u8>, u32) {
+    assert!(k % 256 == 0 && w.len() % k == 0);
+    let (gs, bands) = (k / 32, (w.len() / k).div_ceil(16));
+    let top = w.iter().map(|h| h & 0x7fff).max().unwrap_or(0);
+    let base = ((f32::from_bits((top as u32) << 16) / 127.0).to_bits() >> 23).saturating_sub(30).max(1) << 23;
+    let (mut a, mut sc) = (vec![0x8080_8080u32; bands * gs * 128], vec![0u8; bands * gs * 16]);
+    let n = std::thread::available_parallelism().map_or(8, |v| v.get() / 2).max(1);
+    let part = bands.div_ceil(n).max(1);
+    std::thread::scope(|t| {
+        for ((w, a), sc) in w.chunks(part * 16 * k).zip(a.chunks_mut(part * gs * 128)).zip(sc.chunks_mut(part * gs * 16)) {
+            t.spawn(move || {
+                for (i, x) in w.chunks_exact(32).enumerate() {
+                    let (row, g) = (i / gs, i % gs);
+                    let (band, r) = (row / 16, row % 16);
+                    let x: [f32; 32] = std::array::from_fn(|i| f32::from_bits((x[i] as u32) << 16));
+                    let top = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    if top == 0.0 {
+                        continue;
+                    }
+                    let most = ((top / 127.0).to_bits().saturating_sub(base) + 0xfffff >> 20).min(255);
+                    let mut best = (f32::INFINITY, 0, [0i32; 32]);
+                    for code in most.saturating_sub(3)..=most {
+                        let s = f32::from_bits((code << 20) + base);
+                        // adding and taking away 1.5 x 2^23 rounds to the nearest integer, ties to even
+                        let q = x.map(|v| ((v / s).clamp(-127.0, 127.0) + 12582912.0) - 12582912.0);
+                        let d = x.iter().zip(&q).map(|(x, q)| (x - q * s) * (x - q * s)).sum::<f32>();
+                        if d < best.0 {
+                            best = (d, code, q.map(|q| q as i32));
+                        }
+                    }
+                    sc[((band * 8 + r % 8) * gs + g) * 2 + r / 8] = best.1 as u8;
+                    for (i, q) in best.2.iter().enumerate() {
+                        let (o, sh) = (&mut a[((band * gs + g) * 32 + r % 8 * 4 + i % 8 / 2) * 4 + i / 8], 8 * (i % 2 * 2 + r / 8));
+                        *o = *o & !(255 << sh) | ((q + 128) as u32) << sh;
+                    }
+                }
+            });
+        }
+    });
+    (a, sc, base)
+}
+/// The weights that `pack8` kept.
+pub fn unpack8(a: &[u32], sc: &[u8], base: u32, rows: usize, k: usize) -> Vec<f32> {
+    let gs = k / 32;
+    let at = |r: usize, c: usize| {
+        let (band, g, i) = (r / 16, c / 32, c % 32);
+        let s = f32::from_bits(((sc[((band * 8 + r % 8) * gs + g) * 2 + r % 16 / 8] as u32) << 20) + base);
+        let b = a[((band * gs + g) * 32 + r % 8 * 4 + i % 8 / 2) * 4 + i / 8] >> (8 * (i % 2 * 2 + r % 16 / 8)) & 255;
+        (b as i32 - 128) as f32 * s
+    };
+    (0..rows * k).map(|i| at(i / k, i % k)).collect()
+}
 /// `t` rows of `x` through the first `rows` rows of `m`: y [t][rows], rounded to BF16 when `round`.
 /// # Safety
 /// `x` and `y` are device memory of the matrix's card, large enough, and like the matrix alive until the stream has run it.
 pub unsafe fn matvec(m: &Mat, x: *const f32, y: *mut f32, rows: usize, t: c_int, round: bool) -> Result<()> {
     assert!(rows <= m.rows);
-    ck(sys::nemo_matvec(m.w.as_ptr(), m.sc.as_ptr(), x, y, rows as c_int, m.k as c_int, t, round as c_int, cur_stream()))
+    ck(match m.form {
+        Form::Twelve(_) => sys::nemo_matvec(m.w.as_ptr(), m.sc.as_ptr(), x, y, rows as c_int, m.k as c_int, t, round as c_int, cur_stream()),
+        Form::Eight(base) => sys::nemo_matvec8(m.w.as_ptr(), m.sc.as_ptr(), x, y, rows as c_int, m.k as c_int, t, base, round as c_int, cur_stream()),
+    })
 }
 
 /// An expert with up to 32 of the rows that chose it: its place in the pool in bytes, its part of the list of uses.
@@ -147,8 +217,20 @@ impl Mat {
     /// # Safety
     /// `to`: `dense_words()` words of this card, left alone while the result is in use.
     pub unsafe fn unpack(&self, to: *mut u32) -> Result<Dense> {
-        ck(sys::nemo_unpack(self.w.as_ptr(), self.sc.as_ptr(), to, self.rows as c_int, self.k as c_int, self.top as c_int, cur_stream()))?;
-        Ok(Dense { w: to, rows: self.rows, k: self.k, wex: self.top as i32 - 127 - 14 })
+        let (w, sc, rows, k) = (self.w.as_ptr(), self.sc.as_ptr(), self.rows as c_int, self.k as c_int);
+        let wex = match self.form {
+            Form::Twelve(top) => {
+                ck(sys::nemo_unpack(w, sc, to, rows, k, top as c_int, cur_stream()))?;
+                top as i32 - 127 - 14
+            }
+            Form::Eight(base) => {
+                // the scales end at 2^(e + 1), 127 of the largest at 2^(e + 8), which becomes 2^15
+                let wex = (base >> 23) as i32 + 31 - 127 - 7;
+                ck(sys::nemo_unpack8(w, sc, to, rows, k, base, wex, cur_stream()))?;
+                wex
+            }
+        };
+        Ok(Dense { w: to, rows: self.rows, k: self.k, wex })
     }
 }
 /// `t` rows of `x`, `ld` apart, through a dense matrix: y [t][ldy]. `xh`: t (to the next 8) x k / 2 words, `ex`: as many ints of scratch.
