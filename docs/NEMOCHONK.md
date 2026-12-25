@@ -43,6 +43,12 @@ The machine reads 22-25 GB/s from RAM whoever asks, CPU or PCIe, so a miss costs
 
 Simulated RAM traffic a reply token: whole experts, rows 56 MB; columns 48 MB; halves 39 MB. The simulation ignores latency, so these are lower bounds.
 
+## A window (as built)
+
+`Nemo::window` runs up to 4 rows (given tokens, then drafts) through one captured graph per card: drafter passes, the 40 blocks, head, argmax. The cards meet inside kernels (`xspin.cuh`); routings reach the CPU through flags,
+its sums for missing experts come back the same way. Recurrence banks are kept per row, so dropping rejected rows (`State::keep`) copies nothing. Trunk matrices have 12 bits a weight; experts lie in a slot as in RAM (W1 by rows, W2 by columns).
+On 16 GB a window of three rows takes ~16 ms: ~6.2 waiting for routings, 6-9 on the CPU for 47-72 missing experts, 1.7 after the last, 0.6 launch.
+
 ## Steps
 
 | Step | Done when | State |
@@ -51,10 +57,10 @@ Simulated RAM traffic a reply token: whole experts, rows 56 MB; columns 48 MB; h
 | N1 CPU reference | layers and logits agree with upstream's `--dump-taps`, greedy tokens equal | done at upstream's run-to-run noise (NM1); one check open |
 | N2 GPU decode, one token | every block against N1; greedy tokens equal | done (NM7): `wm-engine/src/nemo.rs`, `examples/nemo_run.rs`; one captured graph per card and token |
 | N3 prompt chunks | same state and tokens as N2; faster than upstream | |
-| N4 expert tier | 24 and 16 GB; tokens equal to all-resident | works (NM8, NM9): 70 t/s at 24 GB, 59 at 16 GB without a drafter; tuning and a same-file baseline open |
+| N4 expert tier | 24 and 16 GB; tokens equal to all-resident | works (NM8, NM9): 70 t/s at 24 GB, 59 at 16 GB without a drafter; now 94-97 t/s without a drafter on true 16 GB (NM10-NM14) |
 | N5 serve | windows, checkpoints, paged KV, parking, background sessions; the Qwen4 serve tests pass on both models | |
 | N6 server | tokenizer = upstream's on a corpus, template = `mistral_common`, tool calls, compaction soak | |
-| N7 drafter, tuning | faster than upstream's best on the same prompts | |
+| N7 drafter, tuning | faster than upstream's best on the same prompts | works: 124-128 t/s with two drafts on true 16 GB (NM10-NM14); same-file baseline NC4 |
 
 Qwen4 must stay bitwise the same after every step that touches shared code.
 

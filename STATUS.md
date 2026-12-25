@@ -1,5 +1,10 @@
 # STATUS — 2026-12-24 (rc2-144k: unified engine + Rust server, seamless at 147,456, exact MTP depth 3, thinking T 1.0)
 
+## NemoChonk (branch `nemo-engine`, 2026-12-25; not in production)
+
+Nemo 95B (Unsloth UD-Q8_K_XL) replies on two RTX 6000s held to 16 GB each at 124-128 t/s with two drafts, 94-97 without (NM14; greedy, four short prompts). Missing: fast prompt reading (windows of 4 now),
+sampling, serving, tokenizer and template, compaction. Next: the same-file baseline (NC4), then N3. RTX 5000 / P5000 not run. Owner decision open: the newer engine and server in the RTX 6000 machine's production.
+
 ## In production (since 2026-12-20 06:00, owner-directed)
 
 - **2026-12-25 12:11, first look at UR5K-9 in production (log and journal only, nothing changed):** new conversation, 14 compactions 10:57-12:10, 0 failed, 0 emergencies, all 8 sections in every

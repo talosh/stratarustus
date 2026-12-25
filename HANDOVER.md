@@ -237,6 +237,13 @@ Upstream's preparation step (`setup.sh`) builds the trunk views (`trunk40-*.gguf
 
 See docs/VISION.md: reader build, the run config's `vision` section, the projector's source and hash, tests. The webcam's MJPG frames need the standard Huffman tables inserted before the reader sees them (ikuri `/frame` does it).
 
+## NemoChonk (docs/NEMOCHONK.md)
+
+- Build: `CARGO_TARGET_DIR=/nvme/strata-nemochonk/target WM_CUDA_ARCH=sm_75 cargo build --release --offline -p wm-engine --example nemo_run`. Kernel tests: `WM_GPU_TESTS=1 WM_GPU=0`, `--test nemo_kernels`.
+- Runs need production off. `bench/nemochonk/run.sh ARGS` = `nemo_run` with chonk.py's four prompts and the drafter; `bench/nemochonk/stub16.sh LOG ARGS` = the same on true 16 GB cards.
+- `WM_NEMO_KEEP=/dev/shm/FILE` keeps the packed experts between runs (load 22 s instead of 98 s) and **holds 46 GiB of RAM: delete the file before production or upstream's engine starts.**
+- `--uses FILE` is read at the start and overwritten at the end: copy a frozen file first when runs are to be compared.
+
 ## Gotchas
 
 - `train-driver.service` keeps an old in-memory copy of `trainctl` until restarted. That copy once revived a removed LLM unit (2026-12-09). Since the RC2 cutover it does not know the rc2 profiles until the owner restarts it (training jobs then wait instead of evicting RC2).
