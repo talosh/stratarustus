@@ -1,9 +1,11 @@
-//! Which experts are in VRAM (docs/NEMOCHONK.md, "Expert tier"). Every expert has its copy in page-locked RAM; a slot holds one expert on both cards, half each.
+//! Which experts are in VRAM (docs/NEMOCHONK.md, "Expert tier"). Every expert has its copy in page-locked RAM. In VRAM its two matrices, W1 and W2, have places of
+//! their own; a place holds one of them on both cards, half each. (`slots` counts whole experts, two places.)
 //!
-//! Heat = uses, halved every `hl` tokens. An expert that is missing when it is needed is computed by the CPU for that window; if it is hotter than the coldest
-//! resident by more than `gain` uses, a thread of its own also copies it into an empty slot while the window goes on, and it is used from the next window on that
-//! starts after the copy has arrived. A few slots are kept empty for that by giving up the coldest residents. The table of slots changes only between windows: the
-//! cards read it while one runs.
+//! Heat = uses, halved every `hl` tokens. W1 counts `first` times as much as W2: without it the CPU reads all of W1 and W2's active columns, without W2 only those
+//! (one in seven, NM34), from the inner values that the cards send it. So W1 comes first and goes last. What is missing when it is needed is computed by the CPU for that window;
+//! if it is worth more than the least valuable resident by more than `gain`, a thread of its own also copies it into an empty place while the window goes on, and it is used
+//! from the next window on that starts after the copy has arrived. A few places are kept empty for that by giving up the least valuable residents. The table
+//! changes only between windows: the cards read it while one runs.
 use super::pool::{pack, Pool, EXPERT, W1};
 use super::{e, Src, EXPERTS, FF, LATENT, R, TOP};
 use std::ffi::c_void;
@@ -11,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{mpsc, Arc};
 use wm_cuda::{self as cu, nemo as k, DeviceBuffer, Event, LockedRam, PinnedHost};
 
-const SLOT: usize = k::slot_bytes(FF);
+const HALF: usize = k::slot_bytes(FF) / 2;
 /// W2 codes come first in their part of an expert: 4096 columns of 384 bytes
 const CODES: usize = 4096 * (LATENT / 2);
 /// Copies under way at a time.
@@ -32,8 +34,8 @@ pub struct Mover {
 unsafe impl Send for Mover {}
 unsafe impl Sync for Mover {}
 struct Copy {
-    expert: usize,
-    slot: usize,
+    half: usize,
+    place: usize,
     id: usize,
 }
 pub struct Tier {
@@ -42,13 +44,21 @@ pub struct Tier {
     thread: Option<std::thread::JoinHandle<()>>,
     pub cpu: Pool,
     pub vram: [DeviceBuffer<u8>; 2],
-    /// slot of an expert, -1: none; read by the cards
+    /// `k::both` of an expert's places; read by the cards
     slot: PinnedHost<i32>,
-    /// expert in a slot; usize::MAX: empty, or a copy is under way
+    /// experts; a half is W1 of expert `h` or W2 of `h - n`
+    n: usize,
+    /// place of a half, -1: none
+    place: Vec<i32>,
+    /// half in a place; usize::MAX: empty, or a copy is under way
     owner: Vec<usize>,
     empty: Vec<usize>,
-    /// how many slots to keep empty
+    /// how many places to keep empty
     spare: usize,
+    /// what W1 is worth, in W2s
+    first: f64,
+    /// the least valuable residents, ascending, from `rank`; empty: not known
+    cold: Vec<(f32, u32)>,
     heat: Vec<f64>,
     /// all uses and tokens so far, for the next start
     uses: Vec<f32>,
@@ -56,9 +66,9 @@ pub struct Tier {
     unit: f64,
     hl: f64,
     gain: f64,
-    /// what the coldest resident had when the window started
+    /// what the least valuable resident had when the window started
     floor: f64,
-    /// (expert, slot, id) under way; free ids
+    /// (half, place, id) under way; free ids
     flying: Vec<(usize, usize, usize)>,
     ids: Vec<usize>,
     pub copies: usize,
@@ -108,7 +118,7 @@ impl Tier {
             let on = |c: usize| { cu::set_device(devs[c]).map_err(e)?; f(c) };
             Ok([on(0)?, on(1)?])
         };
-        let vram = two(&|_| DeviceBuffer::new(slots * SLOT).map_err(e))?;
+        let vram = two(&|_| DeviceBuffer::new(2 * slots * HALF).map_err(e))?;
         let ev = || -> R<[Event; 2]> {
             let on = |c: usize| { cu::set_device(devs[c]).map_err(e)?; Event::new().map_err(e) };
             Ok([on(0)?, on(1)?])
@@ -123,22 +133,25 @@ impl Tier {
         let m = mv.clone();
         let thread = std::thread::spawn(move || todo.iter().for_each(|c| m.copy(c)));
         let cores = std::thread::available_parallelism().map_or(12, |v| v.get() / 2).max(1);
-        let hl = var("WM_NEMO_HL", 64.0);
+        let (hl, first) = (var("WM_NEMO_HL", 256.0), var("WM_NEMO_FIRST", 6.0));
         // a file from before the drafter's layer was added knows nothing of that one
         let known = uses.len() > 1 && uses.len() <= n + 1 && (n + 1 - uses.len()) % EXPERTS == 0 && uses[0] > 0.0;
         let (tokens, uses) = if known { (uses[0], uses[1..].iter().copied().chain(std::iter::repeat(uses[0] * TOP as f32 / EXPERTS as f32)).take(n).collect()) } else { (0.0, vec![0.0; n]) };
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| uses[b].total_cmp(&uses[a]).then((a % EXPERTS, a).cmp(&(b % EXPERTS, b))));
+        // unknown: whole experts, the first ones of every layer
+        let worth = |h: usize| if h < n { uses[h] * first as f32 } else { uses[h - n] };
+        let mut order: Vec<usize> = (0..2 * n).collect();
+        order.sort_by(|&a, &b| worth(b).total_cmp(&worth(a)).then((a % n % EXPERTS, a % n, a).cmp(&(b % n % EXPERTS, b % n, b))));
         let mut slot = PinnedHost::new(n).map_err(e)?;
         slot.as_mut_slice().fill(-1);
         let mut t = Tier {
-            mv, jobs: Some(jobs), thread: Some(thread), cpu: Pool::new(var("WM_NEMO_THREADS", cores as f64) as usize), vram, slot, owner: vec![usize::MAX; slots],
+            mv, jobs: Some(jobs), thread: Some(thread), cpu: Pool::new(var("WM_NEMO_THREADS", cores as f64) as usize), vram, slot, n, place: vec![-1; 2 * n], first, cold: vec![],
+            owner: vec![usize::MAX; 2 * slots],
             empty: vec![], spare: var("WM_NEMO_SPARE", 48.0) as usize, floor: 0.0,
             // what steady use at the known rate would have left
             heat: uses.iter().map(|u| (u / tokens.max(1.0)) as f64 * hl / std::f64::consts::LN_2).collect(), uses, tokens, unit: 1.0,
-            hl, gain: var("WM_NEMO_GAIN", 1.65), flying: vec![], ids: (0..FLIGHT).collect(), copies: 0,
+            hl, gain: var("WM_NEMO_GAIN", 3.0), flying: vec![], ids: (0..FLIGHT).collect(), copies: 0,
         };
-        for (s, &x) in order[..slots].iter().enumerate() {
+        for (s, &x) in order[..2 * slots].iter().enumerate() {
             while t.ids.is_empty() {
                 t.arrivals()?;
             }
@@ -162,56 +175,69 @@ impl Tier {
     pub fn uses(&self) -> Vec<f32> {
         [&[self.tokens][..], &self.uses].concat()
     }
-    /// Half-life in tokens, gain in uses, slots kept empty (to compare settings without loading again).
+    /// Half-life in tokens, gain in uses, places kept empty (to compare settings without loading again).
     pub fn tune(&mut self, hl: f64, gain: f64, spare: usize) {
         self.heat.iter_mut().for_each(|h| *h *= hl / self.hl);
         (self.hl, self.gain, self.spare) = (hl, gain, spare);
+        self.cold.clear();
     }
     /// Gives up the slots from `n` on (to measure a smaller card without loading again). Between tokens.
     pub fn limit(&mut self, n: usize) -> R<()> {
+        self.cold.clear();
         while !self.flying.is_empty() {
             self.arrivals()?;
         }
-        for x in self.owner.drain(n.min(self.owner.len())..) {
-            if x != usize::MAX {
-                self.slot.as_mut_slice()[x] = -1;
+        for h in self.owner.split_off((2 * n).min(self.owner.len())) {
+            if h != usize::MAX {
+                self.put_at(h, -1);
             }
         }
-        self.empty.retain(|&s| s < n);
+        self.empty.retain(|&s| s < 2 * n);
         Ok(())
     }
-    /// Lends the last `n` slots, on both cards; the experts in them that are hotter than the coldest elsewhere move there. Returns the first one. Between windows;
+    fn put_at(&mut self, h: usize, place: i32) {
+        self.place[h] = place;
+        let x = h % self.n;
+        self.slot.as_mut_slice()[x] = k::both(self.place[x], self.place[self.n + x]);
+    }
+    /// What a half is worth in VRAM. W2 alone: nothing.
+    fn worth(&self, h: usize) -> f64 {
+        if h < self.n { self.heat[h] * self.first } else if self.place[h - self.n] < 0 { 0.0 } else { self.heat[h - self.n] }
+    }
+    /// Lends the last `n` slots, on both cards; what is in them and worth more than what is elsewhere moves there. Returns the first place. Between windows;
     /// `give_back` must follow before the next.
     pub fn lend(&mut self, n: usize) -> R<usize> {
+        self.cold.clear();
         while !self.flying.is_empty() {
             self.arrivals()?;
         }
-        let first = self.owner.len().checked_sub(n).filter(|&f| f > 0).ok_or(format!("{n} slots wanted for reading a prompt, there are {}", self.owner.len()))?;
+        let first = self.owner.len().checked_sub(2 * n).filter(|&f| f > 0).ok_or(format!("{n} slots wanted for reading a prompt, there are {}", self.owner.len() / 2))?;
         self.empty.retain(|&s| s < first);
         let hot = |t: &Tier, r: std::ops::Range<usize>| -> Vec<(f64, usize)> {
-            let mut v: Vec<_> = r.filter(|&s| t.owner[s] != usize::MAX).map(|s| (t.heat[t.owner[s]], s)).collect();
+            let mut v: Vec<_> = r.filter(|&s| t.owner[s] != usize::MAX).map(|s| (t.worth(t.owner[s]), s)).collect();
             v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             v
         };
         let (mut rest, moving) = (hot(self, 0..first), hot(self, first..self.owner.len()));
         for (h, s) in moving {
             let x = std::mem::replace(&mut self.owner[s], usize::MAX);
-            self.slot.as_mut_slice()[x] = -1;
+            self.put_at(x, -1);
             let to = match self.empty.pop() {
                 Some(t) => t,
                 None if rest.last().is_some_and(|r| r.0 < h) => {
                     let t = rest.pop().unwrap().1;
-                    self.slot.as_mut_slice()[self.owner[t]] = -1;
+                    self.put_at(self.owner[t], -1);
                     t
                 }
                 None => continue,
             };
             for c in 0..2 {
                 cu::set_device(self.mv.devs[c]).map_err(e)?;
-                // SAFETY: two slots of the pool, no window runs
-                unsafe { cu::copy_raw((self.mv.vram[c] + to * SLOT) as *mut c_void, (self.mv.vram[c] + s * SLOT) as *const c_void, SLOT).map_err(e)? };
+                // SAFETY: two places of the pool, no window runs
+                unsafe { cu::copy_raw((self.mv.vram[c] + to * HALF) as *mut c_void, (self.mv.vram[c] + s * HALF) as *const c_void, HALF).map_err(e)? };
             }
-            (self.owner[to], self.slot.as_mut_slice()[x]) = (x, to as i32);
+            self.owner[to] = x;
+            self.put_at(x, to as i32);
         }
         for c in 0..2 {
             cu::set_device(self.mv.devs[c]).map_err(e)?;
@@ -219,25 +245,27 @@ impl Tier {
         }
         Ok(first)
     }
-    /// The lent slots are free again: the hottest experts go there, and into the places of residents that are colder by more than `gain` uses.
+    /// The lent slots are free again: what is worth most goes there, and into the places of residents that are worth less by more than `gain`.
     pub fn give_back(&mut self, n: usize) -> R<()> {
+        self.cold.clear();
         for c in 0..2 {
             cu::set_device(self.mv.devs[c]).map_err(e)?;
             // staging copies
             Event::new().and_then(|v| v.record_on(self.mv.streams[c]).and_then(|_| v.synchronize())).map_err(e)?;
         }
         let all = self.owner.len();
-        self.empty.extend(all - n..all);
-        let mut cold: Vec<(f64, usize)> = self.owner.iter().enumerate().filter(|o| *o.1 != usize::MAX).map(|(s, &x)| (self.heat[x], s)).collect();
+        self.empty.extend(all - 2 * n..all);
+        let mut cold: Vec<(f64, usize)> = self.owner.iter().enumerate().filter(|o| *o.1 != usize::MAX).map(|(s, &x)| (self.worth(x), s)).collect();
         cold.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        let mut hot: Vec<(f64, usize)> = self.slot.as_slice().iter().enumerate().filter(|s| *s.1 < 0).map(|(x, _)| (self.heat[x], x)).collect();
+        // W2 counts here as if its W1 were in VRAM: that one is worth more and comes before it
+        let mut hot: Vec<(f64, usize)> = (0..2 * self.n).filter(|&h| self.place[h] < 0).map(|h| (if h < self.n { self.worth(h) } else { self.heat[h - self.n] }, h)).collect();
         hot.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         for (h, x) in hot {
             let s = if self.empty.len() > self.spare {
                 self.empty.pop().unwrap()
             } else if cold.last().is_some_and(|c| h - c.0 > self.gain * self.unit) {
                 let s = cold.pop().unwrap().1;
-                self.slot.as_mut_slice()[self.owner[s]] = -1;
+                self.put_at(self.owner[s], -1);
                 self.owner[s] = usize::MAX;
                 s
             } else {
@@ -264,12 +292,13 @@ impl Tier {
     }
     /// `rows` tokens have been read.
     pub fn pass(&mut self, rows: usize) {
+        self.cold.clear();
         self.tokens += rows as f32;
         let unit = self.unit * 2f64.powf(rows as f64 / self.hl);
         self.heat.iter_mut().for_each(|h| *h /= unit);
         self.unit = 1.0;
     }
-    /// Experts of MoE layer `layer` without a slot that `rows` tokens will use at least `least` times, by all uses so far; the likeliest first, at most `n`.
+    /// Experts of MoE layer `layer` not wholly in VRAM that `rows` tokens will use at least `least` times, by all uses so far; the likeliest first, at most `n`.
     pub fn likely(&self, layer: usize, rows: usize, least: f32, n: usize) -> Vec<usize> {
         let at = layer * EXPERTS;
         let least = least * self.tokens.max(1.0) / rows as f32;
@@ -286,24 +315,40 @@ impl Tier {
         self.unit *= 2f64.powf(rows as f64 / self.hl);
         if self.unit > 1e12 {
             self.heat.iter_mut().for_each(|h| *h /= self.unit);
+            self.cold.clear();
             self.unit = 1.0;
         }
         self.tokens += rows as f32;
         self.arrivals()?;
-        // the coldest residents make room for what this window will copy
-        let mut v: Vec<(f64, usize)> = self.owner.iter().filter(|&&o| o != usize::MAX).map(|&o| (self.heat[o], o)).collect();
-        let n = self.spare.saturating_sub(self.empty.len() + self.flying.len()).min(v.len().saturating_sub(1));
-        if v.is_empty() {
-            return Ok(());
+        // the least valuable residents make room for what this window will copy
+        let n = self.spare.saturating_sub(self.empty.len() + self.flying.len());
+        if self.cold.len() <= n {
+            self.rank();
         }
-        v.select_nth_unstable_by(n, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        self.floor = v[n].0;
-        for &(_, x) in &v[..n] {
-            let s = std::mem::replace(&mut self.slot.as_mut_slice()[x], -1) as usize;
+        let v = std::mem::take(&mut self.cold);
+        let n = n.min(v.len().saturating_sub(1));
+        for &(_, h) in v.iter().take(n) {
+            let s = self.place[h as usize] as usize;
+            self.put_at(h as usize, -1);
             self.owner[s] = usize::MAX;
             self.empty.push(s);
         }
+        self.floor = v.get(n).map_or(self.floor, |v| v.0 as f64);
         Ok(())
+    }
+    /// Finds the least valuable residents for the next `tick`: 0.2 ms that the CPU has while the cards finish a window. Its uses must be counted.
+    pub fn rank(&mut self) {
+        let mut v = std::mem::take(&mut self.cold);
+        v.clear();
+        v.extend(self.owner.iter().filter(|&&h| h != usize::MAX).map(|&h| (self.worth(h) as f32, h as u32)));
+        let by = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        let n = self.spare + 1;
+        if v.len() > n {
+            v.select_nth_unstable_by(n, by);
+            v.truncate(n);
+        }
+        v.sort_unstable_by(by);
+        self.cold = v;
     }
     fn arrivals(&mut self) -> R<()> {
         if self.mv.failed.load(Acquire) {
@@ -314,29 +359,46 @@ impl Tier {
             let d = &self.mv.done[id];
             if self.mv.sent[id].load(Acquire) && d[0].reached().map_err(e)? && d[1].reached().map_err(e)? {
                 self.flying.swap_remove(i);
-                self.slot.as_mut_slice()[x] = s as i32;
+                self.put_at(x, s as i32);
                 self.owner[s] = x;
                 self.ids.push(id);
             }
         }
         Ok(())
     }
+    /// Negative: the CPU has something to do for `x`; -1: all of it.
     pub fn slot(&self, x: usize) -> i32 {
         self.slot.as_slice()[x]
     }
-    /// One use of expert `x`; its slot or -1.
+    /// One use of expert `x`; as `slot`.
     pub fn used(&mut self, x: usize) -> i32 {
         self.heat[x] += self.unit;
         self.uses[x] += 1.0;
         self.slot.as_slice()[x]
     }
-    /// The CPU has just computed `x`: into VRAM with it, if it deserves a slot. While a window runs: no card looks at an empty slot.
+    /// The CPU has just worked for `x`: into VRAM with what was missing, if it is worth a place. While a window runs: no card looks at an empty place.
     pub fn promote(&mut self, x: usize) {
-        if self.empty.is_empty() || self.ids.is_empty() || self.heat[x] - self.floor <= self.gain * self.unit || self.flying.iter().any(|f| f.0 == x) {
-            return;
+        for (h, worth) in [(x, self.heat[x] * self.first), (self.n + x, self.heat[x])] {
+            if self.place[h] >= 0 || self.flying.iter().any(|f| f.0 == h) {
+                continue;
+            }
+            if self.empty.is_empty() || self.ids.is_empty() || worth - self.floor <= self.gain * self.unit {
+                return;
+            }
+            let s = self.empty.pop().unwrap();
+            self.send(h, s);
         }
-        let s = self.empty.pop().unwrap();
-        self.send(x, s);
+    }
+    /// Where a chunk finds expert `x` with what is missing of it in slot `s` of the lent ones that start at place `stage`; what has to be copied there.
+    pub fn staged(&self, x: usize, stage: usize, s: usize) -> ((i32, i32), Vec<(usize, usize)>) {
+        let (mut at, mut todo) = ([self.place[x], self.place[self.n + x]], vec![]);
+        for i in 0..2 {
+            if at[i] < 0 {
+                at[i] = (stage + 2 * s + i) as i32;
+                todo.push((i * self.n + x, stage + 2 * s + i));
+            }
+        }
+        ((at[0], at[1]), todo)
     }
     fn send(&mut self, x: usize, s: usize) {
         let id = self.ids.pop().unwrap();
@@ -344,7 +406,7 @@ impl Tier {
         self.copies += 1;
         self.flying.push((x, s, id));
         // the thread ends only after `jobs` is dropped
-        self.jobs.as_ref().unwrap().send(Copy { expert: x, slot: s, id }).unwrap();
+        self.jobs.as_ref().unwrap().send(Copy { half: x, place: s, id }).unwrap();
     }
 }
 impl Drop for Tier {
@@ -356,39 +418,43 @@ impl Drop for Tier {
 impl Mover {
     fn copy(&self, f: Copy) {
         if let Err(m) = self.try_copy(&f) {
-            eprintln!("[nemo] copy of expert {}: {m}", f.expert);
+            eprintln!("[nemo] copy of half {}: {m}", f.half);
             self.failed.store(true, Release);
         }
         self.sent[f.id].store(true, Release);
     }
-    /// Copies an expert into a slot on each card's copy stream. No window reads the slot before the table names it again.
+    /// Copies a half into a place on each card's copy stream. No window reads the place before the table names it again.
     fn try_copy(&self, f: &Copy) -> R<()> {
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
-            self.put(c, f.expert, f.slot)?;
+            self.put(c, f.half, f.place)?;
             self.done[f.id][c].record_on(self.streams[c]).map_err(e)?;
         }
         Ok(())
     }
-    /// Card `c`'s halves of some experts into lent slots, once `free` has passed; `here`: they have arrived.
+    /// Card `c`'s part of some halves into lent places, once `free` has passed; `here`: they have arrived.
     pub fn batch(&self, c: usize, list: &[(usize, usize)], free: &Event, here: &Event) -> R<()> {
         cu::set_device(self.devs[c]).map_err(e)?;
         free.wait_on(self.streams[c]).map_err(e)?;
         list.iter().try_for_each(|&(x, s)| self.put(c, x, s))?;
         here.record_on(self.streams[c]).map_err(e)
     }
-    /// Card `c`'s half of an expert into a slot, on the card's copy stream; the card is the current one.
-    fn put(&self, c: usize, expert: usize, slot: usize) -> R<()> {
-        let at = expert * EXPERT;
+    /// Card `c`'s part of a half into a place, on the card's copy stream; the card is the current one.
+    fn put(&self, c: usize, half: usize, place: usize) -> R<()> {
+        let n = self.ram.as_slice().len() / EXPERT;
+        let at = half % n * EXPERT;
         let (row, ex, col, grp) = (LATENT / 2, LATENT / 32, LATENT / 2, FF / 32 * LATENT);
-        let slot = (self.vram[c] + slot * SLOT) as *mut u8;
-        // SAFETY: the slot belongs to this copy until its end is seen, the engine keeps the pool allocated
+        let to_ = (self.vram[c] + place * HALF) as *mut u8;
+        // SAFETY: the place belongs to this copy until its end is seen, the engine keeps the pool allocated
         unsafe {
-            let put = |to: usize, from: usize, n: usize| self.ram.copy_to(self.streams[c], slot.add(to), at + from, n).map_err(e);
-            put(0, c * FF * row, FF * row)?;
-            put(FF * row, 4096 * row + c * FF * ex, FF * ex)?;
-            put(SLOT / 2, W1 + c * FF * col, FF * col)?;
-            put(SLOT / 2 + FF * col, W1 + CODES + c * grp, grp)
+            let put = |to: usize, from: usize, n: usize| self.ram.copy_to(self.streams[c], to_.add(to), at + from, n).map_err(e);
+            if half < n {
+                put(0, c * FF * row, FF * row)?;
+                put(FF * row, 4096 * row + c * FF * ex, FF * ex)
+            } else {
+                put(0, W1 + c * FF * col, FF * col)?;
+                put(FF * col, W1 + CODES + c * grp, grp)
+            }
         }
     }
 }

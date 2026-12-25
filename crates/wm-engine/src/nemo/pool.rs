@@ -4,10 +4,12 @@
 //! adds those in thread order, so the result does not depend on timing. Threads spin between calls (a token brings a call every few hundred microseconds) and
 //! park after `IDLE` without one.
 use chonk_cpu::{cols, mx_rows};
+use std::arch::x86_64::{_mm_loadu_si128, _mm_prefetch, _mm_store_si128, _MM_HINT_T0};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use wm_cuda::nemo::{inner, RECORD};
 use wm_ref::nemo::{relu2, INTER, LATENT, TOP};
 
 /// An expert in RAM: W1 codes [4096][384], exponents [4096][24], then W2 as `cols` has it.
@@ -24,6 +26,11 @@ struct Job {
     rows: usize,
     /// expert's bytes, weight, row; the rows that use one expert stand together
     ex: [(*const u8, f32, usize); JOBS],
+    /// the records of `ex`'s inner values, which come from the cards under `tag`; null: from W1 and `x`
+    inner: [*mut u32; JOBS],
+    tag: u16,
+    /// some have to go through W1
+    whole: bool,
 }
 #[repr(C, align(64))]
 struct Out([[f32; LATENT]; ROWS]);
@@ -37,6 +44,8 @@ struct Shared {
     done: AtomicUsize,
     asleep: AtomicUsize,
     stop: AtomicBool,
+    /// inner values did not come
+    late: AtomicBool,
     job: UnsafeCell<Job>,
     x: UnsafeCell<[[f32; LATENT]; ROWS]>,
     a: Vec<UnsafeCell<Inner>>,
@@ -47,6 +56,8 @@ struct Shared {
 unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
+/// expert, weight, row, records of its inner values or null
+pub type Use = (*const u8, f32, usize, *mut u32);
 pub struct Pool {
     sh: Arc<Shared>,
     threads: Vec<std::thread::JoinHandle<()>>,
@@ -61,6 +72,10 @@ impl Shared {
         let mut i = 0;
         for users in jobs.chunk_by(|a, b| a.0 == b.0) {
             let w = users[0].0;
+            if !job.inner[i].is_null() {
+                i += users.len();
+                continue;
+            }
             for p in (r0..r1).step_by(64) {
                 let n = 64.min(r1 - p);
                 for (j, u) in users.iter().enumerate() {
@@ -72,7 +87,7 @@ impl Shared {
             i += users.len();
         }
         self.mid.fetch_add(1, AcqRel);
-        while self.mid.load(Acquire) < call * self.t {
+        while job.whole && self.mid.load(Acquire) < call * self.t {
             std::hint::spin_loop();
         }
         let y = &mut (*self.y[t].get()).0;
@@ -80,10 +95,21 @@ impl Shared {
         let (g0, g1) = (cols::GROUPS * t / self.t, cols::GROUPS * (t + 1) / self.t);
         let mut i = 0;
         for users in jobs.chunk_by(|a, b| a.0 == b.0) {
+            for (j, &rec) in job.inner[i..][..users.len()].iter().enumerate().filter(|r| !r.1.is_null()) {
+                let a = std::slice::from_raw_parts_mut(self.a[i + j].get().cast::<f32>().add(g0 * 32), (g1 - g0) * 32);
+                (0..(g1 - g0) * RECORD / 16 + 1).for_each(|l| _mm_prefetch::<_MM_HINT_T0>(rec.add(g0 * RECORD + 16 * l).cast()));
+                for (g, a) in (g0..g1).zip(a.chunks_exact_mut(32)) {
+                    if self.late.load(Relaxed) || inner(rec.add(g * RECORD), job.tag, a).is_none() {
+                        self.late.store(true, Relaxed);
+                    }
+                }
+            }
             let mut one = [[0f32; LATENT]; ROWS];
-            for g in (g0..g1).step_by(2) {
+            // one user: in one go, so that reading ahead does not start anew; several: in pieces that stay in the cache
+            let step = if users.len() == 1 { (g1 - g0).max(1) } else { 2 };
+            for g in (g0..g1).step_by(step) {
                 for j in 0..users.len() {
-                    cols::add_groups(users[0].0.add(W1), &(*self.a[i + j].get()).0, g, g1.min(g + 2), &mut one[j]);
+                    cols::add_groups(users[0].0.add(W1), &*self.a[i + j].get().cast(), g, g1.min(g + step), &mut one[j]);
                 }
             }
             for (u, one) in users.iter().zip(&one) {
@@ -127,7 +153,8 @@ impl Pool {
             done: AtomicUsize::new(0),
             asleep: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
-            job: UnsafeCell::new(Job { n: 0, rows: 0, ex: [(std::ptr::null(), 0.0, 0); JOBS] }),
+            late: AtomicBool::new(false),
+            job: UnsafeCell::new(Job { n: 0, rows: 0, ex: [(std::ptr::null(), 0.0, 0); JOBS], inner: [std::ptr::null_mut(); JOBS], tag: 0, whole: false }),
             x: UnsafeCell::new([[0.0; LATENT]; ROWS]),
             a: (0..JOBS).map(|_| UnsafeCell::new(Inner([0.0; INTER]))).collect(),
             y: (0..t).map(|_| UnsafeCell::new(Out([[0.0; LATENT]; ROWS]))).collect(),
@@ -140,11 +167,22 @@ impl Pool {
     /// # Safety
     /// Every pointer holds an expert ([`EXPERT`] bytes, 16-byte aligned).
     pub unsafe fn experts(&mut self, ex: &mut [(*const u8, f32, usize)], x: &[f32], y: &mut [f32]) {
+        let mut v: Vec<Use> = ex.iter().map(|e| (e.0, e.1, e.2, std::ptr::null_mut())).collect();
+        self.mixed(&mut v, 0, x, y);
+    }
+    /// As `experts`; for those with a fourth part the cards do W1 and send the inner values there under `tag` (`wm_cuda::nemo::inner`), maybe later than this call starts.
+    /// False: they did not come.
+    ///
+    /// # Safety
+    /// As for `experts`; the fourth part is null or an expert's records.
+    pub unsafe fn mixed(&mut self, ex: &mut [Use], tag: u16, x: &[f32], y: &mut [f32]) -> bool {
         let s = &*self.sh;
         ex.sort_unstable_by_key(|e| (e.0, e.2));
         let job = &mut *s.job.get();
-        (job.n, job.rows) = (ex.len(), x.len() / LATENT);
-        job.ex[..ex.len()].copy_from_slice(ex);
+        (job.n, job.rows, job.tag, job.whole) = (ex.len(), x.len() / LATENT, tag, ex.iter().any(|e| e.3.is_null()));
+        for (i, e) in ex.iter().enumerate() {
+            (job.ex[i], job.inner[i]) = ((e.0, e.1, e.2), e.3);
+        }
         (*s.x.get()).iter_mut().zip(x.chunks_exact(LATENT)).for_each(|(o, x)| o.copy_from_slice(x));
         let call = s.go.load(Relaxed) + 1;
         self.wake(call);
@@ -156,6 +194,7 @@ impl Pool {
         for t in 0..s.t {
             y.iter_mut().zip((*s.y[t].get()).0.as_flattened()).for_each(|(y, v)| *y += v);
         }
+        !s.late.load(Relaxed)
     }
     fn wake(&self, call: usize) {
         self.sh.go.store(call, SeqCst);
@@ -172,6 +211,25 @@ impl Drop for Pool {
     }
 }
 
+/// Inner values as the cards write them (kernels/nemo.cu, w1_k), `o` 16-byte aligned; for tests and benches.
+pub fn records(a: &[f32], tag: u16, o: &mut [u32]) -> *mut u32 {
+    for (a, o) in a.chunks_exact(32).zip(o.chunks_exact_mut(RECORD)) {
+        let mut v = [0u16; 40];
+        let (mut mask, mut c) = (0u32, 0);
+        for i in (0..32).filter(|&i| a[i] != 0.0) {
+            mask |= 1 << i;
+            v[if c < 5 { 3 + c } else { 9 + (c - 5) / 7 * 8 + (c - 5) % 7 }] = (a[i].to_bits() >> 16) as u16;
+            c += 1;
+        }
+        (v[0], v[1], v[2]) = (mask as u16, (mask >> 16) as u16, tag);
+        (1..5).for_each(|p| v[8 * p] = tag);
+        // packet by packet, each at once
+        for (o, v) in o.chunks_exact_mut(4).zip(v.chunks_exact(8)) {
+            unsafe { _mm_store_si128(o.as_mut_ptr().cast(), _mm_loadu_si128(v.as_ptr().cast())) };
+        }
+    }
+    o.as_mut_ptr()
+}
 /// One expert from ggml's MXFP4 rows (17-byte blocks) to the RAM layout.
 pub fn pack(w1: &[u8], w2: &[u8], out: &mut [u8]) {
     assert!(w1.len() == INTER * LATENT / 32 * 17 && w2.len() == w1.len() && out.len() == EXPERT);
@@ -242,6 +300,56 @@ mod tests {
             if i == 0 { println!("relative L2 {:.1e}", (d / n).sqrt()); first = y.clone() }
             assert_eq!(y, first);
             if i % 20 == 0 { std::thread::sleep(Duration::from_millis(8)) }
+        }
+    }
+    /// Experts whose W1 the cards did, alone and beside whole ones, some of their values only on their way when the call starts: the same bits as from W1 on the CPU.
+    #[test]
+    fn halves_match_whole_experts() {
+        #[repr(C, align(64))]
+        struct Rec([u32; wm_cuda::nemo::RECORDS * RECORD]);
+        let mut s = 5;
+        let ex: Vec<_> = (0..3).map(|_| expert(&mut s)).collect();
+        let ram: Vec<Box<Al>> = ex.iter().map(|(a, b)| { let mut o = Box::new(Al([0; EXPERT])); pack(a, b, &mut o.0); o }).collect();
+        let x: Vec<f32> = (0..2 * LATENT).map(|i| wm_ref::nemo::bf(((i * 41 % 103) as f32 - 51.0) * 0.02)).collect();
+        let use_ = [(0usize, 0.4f32, 0usize), (1, 0.3, 0), (1, 0.7, 1), (2, 0.1, 1)];
+        let mut p = Pool::new(6);
+        for half in [0b1111u32, 0b0110, 0b1000, 0b0001] {
+            let mut want = vec![0f32; 2 * LATENT];
+            let mut jobs: Vec<(*const u8, f32, usize)> = use_.iter().map(|&(i, w, r)| (ram[i].0.as_ptr(), w, r)).collect();
+            unsafe { p.experts(&mut jobs, &x, &mut want) };
+            let mut recs: Vec<Box<Rec>> = (0..4).map(|_| Box::new(Rec([!0; wm_cuda::nemo::RECORDS * RECORD]))).collect();
+            let mut jobs: Vec<Use> = vec![];
+            let mut late = vec![];
+            for (j, &(i, w, r)) in use_.iter().enumerate() {
+                let to = if half >> j & 1 == 1 {
+                    let mut a = vec![0f32; INTER];
+                    unsafe { mx_rows(ram[i].0.as_ptr(), ram[i].0.as_ptr().add(INTER * LATENT / 2), &x[r * LATENT..][..LATENT], &mut a) };
+                    a.iter_mut().for_each(|v| *v = relu2(*v, true));
+                    late.push((a, recs[j].0.as_mut_ptr() as usize));
+                    recs[j].0.as_mut_ptr()
+                } else { std::ptr::null_mut() };
+                jobs.push((ram[i].0.as_ptr(), w, r, to));
+            }
+            let mut y = vec![0f32; 2 * LATENT];
+            std::thread::scope(|t| {
+                t.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(2));
+                    // word by word, the tag's word first: a packet may come in pieces
+                    for (a, to) in &late {
+                        let mut r = Box::new(Rec([!0; wm_cuda::nemo::RECORDS * RECORD]));
+                        records(a, 9, &mut r.0);
+                        for w in [1, 0, 3, 2] {
+                            for p in (w..r.0.len()).step_by(4) {
+                                // the reader may have emptied nothing yet that is still to come
+                                unsafe { (*to as *mut u32).add(p).write_volatile(r.0[p]) };
+                            }
+                            std::thread::sleep(Duration::from_micros(300));
+                        }
+                    }
+                });
+                assert!(unsafe { p.mixed(&mut jobs, 9, &x, &mut y) });
+            });
+            assert_eq!(y, want, "{half:b}");
         }
     }
     /// The fast transposition equals `chonk_cpu::cols::pack`.

@@ -140,7 +140,7 @@ __global__ void __launch_bounds__(512) mm_k(const uint4* __restrict__ w, const u
 // ---- experts of a chunk. An item is one expert with up to 32 of the rows that chose it. uses [..]: row * 10 + place in the row's routing.
 constexpr int LAT = 768, TOP = 10, NT = 32, MR = 128;
 struct Item {
-    size_t at;       // of the expert's half in the pool
+    int up, down;    // places of W1 and W2 in the pool (nemo.cu)
     int first, n;    // its part of `uses`
 };
 // a slot's codes (kernels/nemo.cu): the code whose lowest bit is AT, times d
@@ -178,7 +178,7 @@ __global__ void __launch_bounds__(256) expert_k(const uint8_t* __restrict__ pool
     __shared__ int top[MR], tw[8][MR / 4], us[NT];
     const Item it = items[blockIdx.y];
     const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3, r0 = blockIdx.x * MR, k = UP ? LAT : ff;
-    const uint8_t* e = pool + it.at + (UP ? 0 : (size_t) ff * (LAT / 2 + LAT / 32));
+    const uint8_t* e = pool + (size_t) ff * (LAT / 2 + LAT / 32) * (UP ? it.up : it.down);
     const uint8_t* sc = e + (size_t) ff * (LAT / 2);
     // the largest scale of each row becomes 2 (more would not fit d below): f16 then holds the codes exactly down to 2^-24 of it
     if (id < NT) us[id] = id < it.n ? uses[it.first + id] : -1;

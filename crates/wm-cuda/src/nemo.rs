@@ -45,7 +45,8 @@ mod sys {
         ) -> c_int;
         pub fn nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_experts(
-            pool: *const u8, slot_bytes: usize, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int, s: *mut c_void,
+            pool: *const u8, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int,
+            call: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_lookup(
             ids: *const i32, w: *const f32, lat: *const f32, step: *const i32, table: *const i32, slot: *mut i32, t: c_int, tell: c_int, ids_h: *mut i32, w_h: *mut f32, lat_h: *mut f32,
@@ -190,11 +191,12 @@ pub unsafe fn matvec(m: &Mat, x: *const f32, y: *mut f32, rows: usize, t: c_int,
     })
 }
 
-/// An expert with up to 32 of the rows that chose it: its place in the pool in bytes, its part of the list of uses.
+/// An expert with up to 32 of the rows that chose it: the places of its W1 and W2 in the pool, its part of the list of uses.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Item {
-    pub at: usize,
+    pub up: i32,
+    pub down: i32,
     pub first: i32,
     pub n: i32,
 }
@@ -253,6 +255,59 @@ pub const INTER: usize = 4096;
 /// Bytes of a slot that holds `ff` of an expert's 4096 inner rows: 4-bit codes and one exponent per 32 weights, for both matrices.
 pub const fn slot_bytes(ff: usize) -> usize {
     2 * (ff * (LATENT / 2 + LATENT / 32))
+}
+/// Words of a record of 32 inner values; records of an expert.
+pub const RECORD: usize = 20;
+pub const RECORDS: usize = INTER / 32;
+/// The tag of call `call` (< 32) in window `seq`.
+pub const fn tag(seq: i32, call: usize) -> u16 {
+    (seq as u32).wrapping_mul(32).wrapping_add(call as u32) as u16
+}
+/// The 32 inner values of a record that `experts` writes under `tag`, once they are there; what was read is emptied. None: they did not come within seconds.
+/// Records that are not read must be emptied (all words !0) before the cards write there again.
+///
+/// # Safety
+/// `rec` holds [`RECORD`] words, 16-byte aligned; nothing else reads or, after its packets, writes them meanwhile.
+pub unsafe fn inner(rec: *mut u32, tag: u16, out: &mut [f32]) -> Option<()> {
+    use std::arch::x86_64::*;
+    let packet = |p: usize| -> Option<[u16; 8]> {
+        let at = rec.add(4 * p).cast::<__m128i>();
+        let none = _mm_set1_epi32(-1);
+        let mut n = 0u32;
+        loop {
+            let q = _mm_load_si128(std::hint::black_box(at));
+            let v: [u16; 8] = std::mem::transmute(q);
+            let empty = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(q, none)));
+            // all 32 values active: the mask looks empty and stays so
+            if v[if p == 0 { 2 } else { 0 }] == tag && (empty == 0 || p == 0 && empty == 1 && n > 100_000) {
+                _mm_store_si128(at, none);
+                return Some(v);
+            }
+            std::hint::spin_loop();
+            n += 1;
+            if n > 1 << 28 {
+                return None;
+            }
+        }
+    };
+    out[..32].fill(0.0);
+    let mut v = packet(0)?;
+    let mut mask = v[0] as u32 | (v[1] as u32) << 16;
+    let (mut p, mut i) = (0, 3);
+    while mask != 0 {
+        if i == 8 {
+            p += 1;
+            (v, i) = (packet(p)?, 1);
+        }
+        out[mask.trailing_zeros() as usize] = f32::from_bits((v[i] as u32) << 16);
+        mask &= mask - 1;
+        i += 1;
+    }
+    Some(())
+}
+/// What the cards read of an expert whose W1 and W2 are in these places of the pool (in units of half a slot; -1: not in VRAM).
+pub const fn both(up: i32, down: i32) -> i32 {
+    if up < 0 { -1 } else if down < 0 { up | !0xffff } else { up | down << 16 }
 }
 /// The part of an expert with inner rows `r0 .. r0 + ff`, from ggml's MXFP4 rows (17-byte blocks: exponent, 16 code bytes) to the slot layout of `nemo_experts`.
 pub fn pack_expert(w1: &[u8], w2: &[u8], r0: usize, ff: usize, out: &mut [u8]) {
@@ -338,6 +393,7 @@ wrap! {
     gather = nemo_gather(ye: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, slot: *const i32, step: *const i32, ready: *const i32, miss: *const f32, norm: *const f32, y: *mut f32, t: c_int, eps: f32);
     /// The two cards' addends, summed, rounded and (plus `u` unless null) added to the streams.
     xwrite = nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, u: *const f32, keep: *const f32, wr: *const f32, t: c_int);
-    /// Ten experts a row (at most 4 rows) from the slot pool, weighted and summed (`part`: [t][10][8][768]); slot < 0: left out (its share is zero).
-    experts = nemo_experts(pool: *const u8, slot_bytes: usize, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int);
+    /// Ten experts a row (at most 4 rows) from the pool, weighted and summed (`part`: [t][10][8][768]). `slot`: see `both`; negative: left out (its share is zero), and if
+    /// its W1 is there the inner values go to `host` ([jobs][`RECORDS`][`RECORD`] page-locked words, see [`inner`]). Null: nothing of that.
+    experts = nemo_experts(pool: *const u8, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int, call: c_int);
 }

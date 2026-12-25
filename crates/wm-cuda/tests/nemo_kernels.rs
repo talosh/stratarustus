@@ -205,17 +205,34 @@ fn experts_split_over_two_cards() {
     let x = g.b(t * 768, 1.0);
     let sb = k::slot_bytes(2048);
     let slot: Vec<i32> = (0..n as i32).map(|j| if j == 13 { -1 } else { (j * 7) % n as i32 }).collect(); // job 13: not on the card
+    // jobs 5 and 16: only W1
+    let both: Vec<i32> = slot.iter().enumerate().map(|(j, &s)| if s < 0 { -1 } else { k::both(2 * s, if j == 5 || j == 16 { -1 } else { 2 * s + 1 }) }).collect();
+    let mut inner = wm_cuda::PinnedHost::<u32>::new(n * k::RECORDS * k::RECORD).unwrap();
+    inner.as_mut_slice().fill(u32::MAX);
     let mut sum = vec![0f32; t * 768];
     for half in 0..2 {
         let mut pool = vec![0u8; n * sb];
         (0..n).filter(|&j| slot[j] >= 0).for_each(|j| k::pack_expert(&ex[j].0, &ex[j].1, half * 2048, 2048, &mut pool[slot[j] as usize * sb..][..sb]));
         let (mut a, mut part, mut y) = (zeros(n * 2048), zeros(n * 8 * 768), zeros(t * 768));
-        unsafe { k::experts(dev(&pool).as_ptr(), sb, dev(&slot).as_ptr(), w.as_ptr(), dev(&x).as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), y.as_mut_ptr(), 2048, t as i32).unwrap() };
+        let (pool, both, x, step) = (dev(&pool), dev(&both), dev(&x), dev(&[0i32, 41 + half as i32]));
+        let host = inner.as_mut_slice().as_mut_ptr();
+        unsafe { k::experts(pool.as_ptr(), both.as_ptr(), w.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), y.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
         synchronize().unwrap();
+        let a = a.to_vec().unwrap();
+        for j in 0..n {
+            let at = (j * 2 + half) * 64;
+            if j == 5 || j == 16 {
+                let mut got = vec![0f32; 2048];
+                (0..64).for_each(|b| unsafe { k::inner(host.add((at + b) * k::RECORD), k::tag(41 + half as i32, 7), &mut got[b * 32..]).unwrap() });
+                assert_eq!(&got, &a[j * 2048..][..2048], "inner values of job {j}");
+            } else {
+                assert!(inner.as_slice()[at * k::RECORD..][..64 * k::RECORD].iter().all(|&v| v == u32::MAX), "job {j}");
+            }
+        }
         sum.iter_mut().zip(y.to_vec().unwrap()).for_each(|(s, y)| *s += y);
     }
     let mut want_y = vec![0f32; t * 768];
-    for j in (0..n).filter(|&j| j != 13) {
+    for j in (0..n).filter(|&j| both[j] >= 0) {
         let row = j / 10;
         let e = r::expert(&ex[j].0, &ex[j].1, &x[row * 768..][..768]);
         want_y[row * 768..][..768].iter_mut().zip(e).for_each(|(y, e)| *y += e * want[j].1);
@@ -315,7 +332,7 @@ fn chunk_experts() {
     for e in 0..n {
         let u: Vec<i32> = (0..t * 10).filter(|&u| ids[u] == e).map(|u| u as i32).collect();
         for u in u.chunks(32) {
-            items.push(k::Item { at: e * k::slot_bytes(ff), first: uses.len() as i32, n: u.len() as i32 });
+            items.push(k::Item { up: 2 * e as i32, down: 2 * e as i32 + 1, first: uses.len() as i32, n: u.len() as i32 });
             uses.extend(u);
         }
     }

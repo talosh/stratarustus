@@ -149,7 +149,7 @@ fn main() -> Result<(), String> {
                     st.keep(w.len());
                 }
                 let first = t.elapsed().as_secs_f64();
-                (st.used, st.time) = ([0; 2], [0.0; 6]);
+                (st.used, st.time) = ([0; 3], [0.0; 6]);
                 st.trace = trace.is_some().then(Vec::new);
                 let (copies, mut out, t) = (en.copies(), vec![next], Instant::now());
                 let (mut windows, mut drafted) = (0, 0);
@@ -166,9 +166,9 @@ fn main() -> Result<(), String> {
                 let (s, n) = (t.elapsed().as_secs_f64(), out.len() - 1);
                 (tok, sec) = (tok + n, sec + s);
                 let ms = st.time.map(|v| v * 1e3 / windows as f64);
-                println!("round {r} drafts {d} prompt {p}: {} tokens read at {:.1} ms; reply {:.1} t/s, {windows} windows of {:.2} ms with {:.2} tokens, {:.0} % of drafts taken; {:.1} % of experts in VRAM, {:.1} computed and {:.1} copied a window; launch {:.2}, routings {:.2}, experts {:.2}, end {:.2}, tier {:.2}, capture {:.2} ms",
+                println!("round {r} drafts {d} prompt {p}: {} tokens read at {:.1} ms; reply {:.1} t/s, {windows} windows of {:.2} ms with {:.2} tokens, {:.0} % of drafts taken; {:.1} % of experts in VRAM, {:.1} and {:.1} halves computed and {:.1} halves copied a window; launch {:.2}, routings {:.2}, experts {:.2}, end {:.2}, tier {:.2}, capture {:.2} ms",
                     ids.len(), first * 1e3 / ids.len() as f64, n as f64 / s, s * 1e3 / windows as f64, n as f64 / windows as f64, 100.0 * (n - windows) as f64 / drafted.max(1) as f64,
-                    100.0 * (1.0 - st.used[1] as f64 / st.used[0].max(1) as f64), st.used[1] as f64 / windows as f64, (en.copies() - copies) as f64 / windows as f64, ms[0], ms[1], ms[2], ms[3], ms[4], ms[5]);
+                    100.0 * (1.0 - (st.used[1] + st.used[2]) as f64 / st.used[0].max(1) as f64), st.used[1] as f64 / windows as f64, st.used[2] as f64 / windows as f64, (en.copies() - copies) as f64 / windows as f64, ms[0], ms[1], ms[2], ms[3], ms[4], ms[5]);
                 for w in st.trace.iter().flatten() {
                     traced += &w.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ");
                     traced.push('\n');

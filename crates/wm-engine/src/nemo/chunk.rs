@@ -218,7 +218,7 @@ struct Reader<'a> {
     /// before `host`: its threads end before their buffers
     cpu: bulk::Bulk,
     host: Host,
-    /// first staging slot
+    /// first staging place (two a slot)
     stage: usize,
     place: usize,
     /// staging batches begun so far; batch b uses part b % BATCHES of the ring
@@ -242,7 +242,7 @@ unsafe fn copy<T>(dst: *mut T, src: *const T, n: usize) -> R<()> {
 impl<'a> Nemo<'a> {
     /// Whether `read` can run here.
     pub fn reads_chunks(&self) -> bool {
-        self.peer && self.on(0).is_ok() && k::has_tc()
+        self.on(0).is_ok() && k::has_tc()
     }
     /// Reads `toks` as the next tokens of the conversation, `chunk` at a time; at least one more token must follow in a window, which gives the first logits.
     pub fn read(&self, st: &mut State, toks: &[u32], chunk: usize) -> R<Read> {
@@ -258,7 +258,7 @@ impl<'a> Nemo<'a> {
         let slots = bytes.div_ceil(SLOT) + BATCHES * BATCH;
         let first = tier.lend(slots)?;
         let r = (|| {
-            let desk = [0, 1].map(|c| Desk::new(self.pool[c] + (first + BATCHES * BATCH) * SLOT, n, st.cap).0);
+            let desk = [0, 1].map(|c| Desk::new(self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2), n, st.cap).0);
             let marks = |c: usize| -> R<Marks> {
                 self.on(c)?;
                 let ev = || Event::new().map_err(e);
@@ -522,9 +522,9 @@ impl Reader<'_> {
         let list = tier.likely(layer, len, self.least, BATCHES * BATCH);
         for (i, l) in list.chunks(BATCH).enumerate() {
             let b = self.batch + i;
-            let l: Vec<(usize, usize)> = l.iter().enumerate().map(|(j, &x)| (layer * EXPERTS + x, self.stage + b % BATCHES * BATCH + j)).collect();
-            self.copies.send(b, &l);
-            self.ahead.extend(l.iter().map(|&(x, s)| (x - layer * EXPERTS, s, b)));
+            let slot = |j: usize| b % BATCHES * BATCH + j;
+            self.copies.send(b, &l.iter().enumerate().flat_map(|(j, &x)| tier.staged(layer * EXPERTS + x, self.stage, slot(j)).1).collect::<Vec<_>>());
+            self.ahead.extend(l.iter().enumerate().map(|(j, &x)| (x, slot(j), b)));
         }
         self.stat.ahead += list.len();
         Ok(())
@@ -539,7 +539,7 @@ impl Reader<'_> {
         // uses by expert: those in VRAM first
         let mut count = [0usize; EXPERTS + 1];
         ids.iter().for_each(|&x| count[x as usize] += 1);
-        // (expert, slot, staging batch): those in VRAM, those on their way, then the others in new batches
+        // (expert, staging slot, staging batch): those in VRAM, those on their way, then the others in new batches
         let mut order: Vec<(usize, usize, Option<usize>)> = vec![];
         let mut miss = vec![];
         let mut early = [None; EXPERTS];
@@ -547,7 +547,7 @@ impl Reader<'_> {
         let next = self.ahead.last().map_or(self.batch, |a| a.2 + 1);
         for x in (0..EXPERTS).filter(|&x| count[x] > 0) {
             match (tier.slot(layer * EXPERTS + x), early[x]) {
-                (s, _) if s >= 0 => order.push((x, s as usize, None)),
+                (s, _) if s >= 0 => order.push((x, 0, None)),
                 (_, None) => miss.push(x),
                 _ => {}
             }
@@ -563,8 +563,8 @@ impl Reader<'_> {
         }
         let staged = self.ahead.iter().filter(|a| count[a.0] > 0).count();
         order.extend(self.ahead.iter().filter(|a| count[a.0] > 0).map(|&(x, s, b)| (x, s, Some(b))));
-        order.extend(miss.iter().enumerate().map(|(j, &x)| (x, self.stage + (next + j / BATCH) % BATCHES * BATCH + j % BATCH, Some(next + j / BATCH))));
-        let copies: Vec<Vec<(usize, usize)>> = order[order.len() - miss.len()..].chunks(BATCH).map(|l| l.iter().map(|o| (layer * EXPERTS + o.0, o.1)).collect()).collect();
+        order.extend(miss.iter().enumerate().map(|(j, &x)| (x, (next + j / BATCH) % BATCHES * BATCH + j % BATCH, Some(next + j / BATCH))));
+        let copies: Vec<Vec<(usize, usize)>> = order[order.len() - miss.len()..].chunks(BATCH).map(|l| l.iter().flat_map(|o| tier.staged(layer * EXPERTS + o.0, self.stage, o.1).1).collect()).collect();
         self.stat.experts += order.len();
         self.stat.copied += miss.len() + staged;
         self.stat.wasted += self.ahead.len() - staged;
@@ -612,8 +612,9 @@ impl Reader<'_> {
                 held = 0;
             }
             held += count[x];
+            let (up, down) = tier.staged(layer * EXPERTS + x, self.stage, slot).0;
             for u in (0..count[x]).step_by(32) {
-                items[ni] = Item { at: slot * SLOT, first: (first[x] + u) as i32, n: 32.min(count[x] - u) as i32 };
+                items[ni] = Item { up, down, first: (first[x] + u) as i32, n: 32.min(count[x] - u) as i32 };
                 ni += 1;
             }
             calls.last_mut().unwrap().items.end = ni;

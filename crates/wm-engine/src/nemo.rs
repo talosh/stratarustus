@@ -498,6 +498,10 @@ pub struct State {
     lat_h: PinnedHost<f32>,
     miss_h: PinnedHost<f32>,
     told: PinnedHost<i32>,
+    /// inner values of the experts with only W1 in VRAM, of the call that runs (`k::inner`)
+    inner_h: PinnedHost<u32>,
+    /// jobs whose records nobody read in this window: to be emptied after it
+    unread: u64,
     ready: PinnedHost<i32>,
     late: PinnedHost<i32>,
     best_h: PinnedHost<i32>,
@@ -518,7 +522,7 @@ pub struct State {
     /// let the drafter follow the conversation
     pub follow: bool,
     /// experts used / of those computed on the CPU
-    pub used: [usize; 2],
+    pub used: [usize; 3],
     /// seconds spent launching, waiting for routings, computing experts, waiting for the end of windows, on the tier, capturing graphs
     pub time: [f64; 6],
     /// when asked for, per window: rows, then every MoE call's experts (layer * 512 + expert), ten a row; `keep` puts the rows kept in front
@@ -656,6 +660,12 @@ impl<'a> Nemo<'a> {
             lat_h: host(m * WIN * LATENT)?,
             miss_h: host(m * WIN * LATENT)?,
             told: flags(m)?,
+            inner_h: {
+                let mut h = PinnedHost::new(WIN * TOP * k::RECORDS * k::RECORD).map_err(e)?;
+                h.as_mut_slice().fill(!0);
+                h
+            },
+            unread: 0,
             ready: flags(m)?,
             late: flags(1)?,
             best_h: flags(WIN)?,
@@ -670,7 +680,7 @@ impl<'a> Nemo<'a> {
             last: vec![],
             kept: Some(0),
             follow: self.cards[0].draft.is_some(),
-            used: [0; 2],
+            used: [0; 3],
             time: [0.0; 6],
             trace: None,
             taps: None,
@@ -721,7 +731,7 @@ impl<'a> Nemo<'a> {
     }
     /// The host's part of a running window: follow the routings, compute what has no slot. Returns the experts it computed.
     fn serve(&self, st: &mut State, tier: &mut tier::Tier, key: Key) -> R<Vec<usize>> {
-        let (mut cold, mut ex) = (vec![], vec![]);
+        let (mut cold, mut ex): (_, Vec<pool::Use>) = (vec![], vec![]);
         let mut trace = st.trace.is_some().then(|| vec![key.rows as u16]);
         for (i, (m, rows)) in key.calls(self.layers()).enumerate() {
             let t0 = Instant::now();
@@ -749,14 +759,19 @@ impl<'a> Nemo<'a> {
             for j in 0..rows * TOP {
                 let x = m * EXPERTS + st.ids_h.as_slice()[i * WIN * TOP + j] as usize;
                 if j >= live * TOP {
-                    waits |= tier.slot(x) < 0;
+                    let s = tier.slot(x);
+                    waits |= s < 0;
+                    st.unread |= ((s < 0 && s != -1) as u64) << j;
                     continue;
                 }
                 if let Some(w) = &mut trace {
                     w.push(x as u16);
                 }
-                if tier.used(x) < 0 {
-                    ex.push((tier.ram(x), st.w_h.as_slice()[i * WIN * TOP + j], j / TOP));
+                let (s, w) = (tier.used(x), st.w_h.as_slice()[i * WIN * TOP + j]);
+                if s < 0 {
+                    let half = s != -1;
+                    st.used[1 + half as usize] += 1;
+                    ex.push((tier.ram(x), w, j / TOP, if half { mp(&st.inner_h, j * k::RECORDS * k::RECORD) } else { null_mut() }));
                     cold.push(x);
                 }
             }
@@ -764,8 +779,8 @@ impl<'a> Nemo<'a> {
                 let at = i * WIN * LATENT;
                 let miss = &mut st.miss_h.as_mut_slice()[at..][..rows * LATENT];
                 miss.fill(0.0);
-                if !ex.is_empty() {
-                    unsafe { tier.cpu.experts(&mut ex, &st.lat_h.as_slice()[at..][..live * LATENT], &mut miss[..live * LATENT]) };
+                if !ex.is_empty() && !unsafe { tier.cpu.mixed(&mut ex, k::tag(st.seq, i), &st.lat_h.as_slice()[at..][..live * LATENT], &mut miss[..live * LATENT]) } {
+                    return Err(format!("no inner values from MoE call {i}"));
                 }
                 atom(&st.ready, i).store(st.seq, Release);
                 cold[from..].iter().for_each(|&x| tier.promote(x));
@@ -774,7 +789,6 @@ impl<'a> Nemo<'a> {
             st.time[1] += (t1 - t0).as_secs_f64();
             st.time[2] += t1.elapsed().as_secs_f64();
         }
-        st.used[1] += cold.len();
         if let Some(t) = &mut st.trace {
             t.extend(trace);
         }
@@ -839,9 +853,15 @@ impl<'a> Nemo<'a> {
             // let the cards run to their end
             (0..self.moe.len() + DRAFTS).for_each(|m| atom(&st.ready, m).store(st.seq, Release));
         }
+        tier.rank();
         for c in 0..2 {
             self.on(c)?;
             cu::stream_synchronize().map_err(e)?;
+        }
+        while st.unread != 0 {
+            let j = st.unread.trailing_zeros() as usize;
+            st.inner_h.as_mut_slice()[j * k::RECORDS * k::RECORD..][..k::RECORDS * k::RECORD].fill(!0);
+            st.unread &= st.unread - 1;
         }
         let cold = cold?;
         if atom(&st.late, 0).load(Acquire) != 0 {
@@ -900,12 +920,12 @@ impl<'a> Pass<'a> {
     }
     /// Router and experts on the normalised rows in `x`.
     unsafe fn experts(&self, st: &mut State, q: &Moe, layer: usize, step: *const i32, t: i32) -> cu::Result<()> {
-        let (s, i, half) = (&mut st.side[self.c], self.call, k::slot_bytes(FF));
+        let (s, i) = (&mut st.side[self.c], self.call);
         k::matvec(&q.gate, s.x.as_ptr(), s.logit.as_mut_ptr(), EXPERTS, t, false)?;
         k::matvec(&q.down, s.x.as_ptr(), s.lat.as_mut_ptr(), LATENT, t, true)?;
         k::route(s.logit.as_ptr(), q.bias.as_ptr(), s.ids.as_mut_ptr(), s.w.as_mut_ptr(), t)?;
         k::lookup(s.ids.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), step, self.table.add(layer * EXPERTS), s.slot.as_mut_ptr(), t, (self.c == 0) as i32, mp(&st.ids_h, i * WIN * TOP), mp(&st.w_h, i * WIN * TOP), mp(&st.lat_h, i * WIN * LATENT), mp(&st.told, i))?;
-        k::experts(self.en.pool[self.c] as *const u8, half, s.slot.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), s.ye.as_mut_ptr(), FF as i32, t)
+        k::experts(self.en.pool[self.c] as *const u8, s.slot.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), s.ye.as_mut_ptr(), FF as i32, t, step, mp(&st.inner_h, 0), self.c as i32, i as i32)
     }
     /// The experts' sum, back at full width, in `r`.
     unsafe fn gather(&mut self, st: &mut State, q: &Moe, step: *const i32, t: i32) -> cu::Result<()> {

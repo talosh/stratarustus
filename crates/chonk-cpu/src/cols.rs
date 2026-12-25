@@ -39,7 +39,10 @@ struct Al<T>(T);
 /// # Safety
 /// `w` holds [`BYTES`] bytes and is 16-byte aligned.
 pub unsafe fn add_groups(w: *const u8, a: &[f32; COLS], g0: usize, g1: usize, y: &mut [f32; ROWS]) -> usize {
-    let mut idx = [[0u8; 34]; GROUPS];
+    debug_assert!(g0 <= g1 && g1 <= GROUPS);
+    // not cleared: 20 KB a call, and calls may be for two groups
+    let mut idx = std::mem::MaybeUninit::<[[u8; 34]; GROUPS]>::uninit();
+    let idx = &mut *idx.as_mut_ptr();
     let mut cnt = [0u8; GROUPS];
     let exps = w.add(COLS * COL);
     for g in g0..g1 {
@@ -57,7 +60,8 @@ pub unsafe fn add_groups(w: *const u8, a: &[f32; COLS], g0: usize, g1: usize, y:
     }
     // the columns are scattered, so the hardware prefetcher does not find them: ask for the ones AHEAD columns away
     const AHEAD: usize = 10;
-    let mut line = [0u32; COLS + AHEAD + 2];
+    let mut line = std::mem::MaybeUninit::<[u32; COLS + AHEAD + 2]>::uninit();
+    let line = &mut *line.as_mut_ptr();
     let mut total = 0;
     for g in g0..g1 {
         for i in 0..cnt[g] as usize {
@@ -70,6 +74,13 @@ pub unsafe fn add_groups(w: *const u8, a: &[f32; COLS], g0: usize, g1: usize, y:
             _mm_prefetch::<_MM_HINT_NTA>(w.add(c * COL + 64 * l).cast());
         }
     };
+    // a group's exponents, 12 lines, are asked for one group ahead
+    let scales = |g: usize| {
+        for l in 0..ROWS / 64 {
+            _mm_prefetch::<_MM_HINT_NTA>(exps.add(g * ROWS + 64 * l).cast());
+        }
+    };
+    scales(g0);
     for &c in &line[..AHEAD.min(total)] {
         fetch(c as usize);
     }
@@ -78,6 +89,9 @@ pub unsafe fn add_groups(w: *const u8, a: &[f32; COLS], g0: usize, g1: usize, y:
     let mut at = 0;
     for g in g0..g1 {
         let n = cnt[g] as usize;
+        if g + 1 < g1 && cnt[g + 1] > 0 {
+            scales(g + 1);
+        }
         if n == 0 {
             continue;
         }
