@@ -221,51 +221,8 @@ impl<'a> Src<'a> {
                 }
             }
         }
-        fake(n, &mut v);
         Ok(v)
     }
-}
-/// EXPERIMENT NM29: `WM_NEMO_FAKE=int8|e4m3[:part,..]` rounds the main matrices as a narrower format would and keeps them in the usual 12 bits.
-/// Parts: head, mixer, ffn, moe (router and latent projections); none named: all. The drafter's are 8 bits wide in the file already.
-fn fake(n: &str, v: &mut [u16]) {
-    let set = std::env::var("WM_NEMO_FAKE").unwrap_or_default();
-    let (how, parts) = set.split_once(':').unwrap_or((&set, ""));
-    let part = match n {
-        "output.weight" => "head",
-        _ if n.contains(".attn_") || n.contains(".ssm_") || n.contains(".indexer.") => "mixer",
-        _ if n.contains("latent") || n.contains("gate_inp") => "moe",
-        _ => "ffn",
-    };
-    if how.is_empty() || n.starts_with("blk.40.") || !parts.is_empty() && !parts.split(',').any(|p| p == part) {
-        return;
-    }
-    let int8 = how == "int8";
-    let chunk = v.len().div_ceil(8 * 32).max(1) * 32;
-    std::thread::scope(|t| {
-        for v in v.chunks_mut(chunk) {
-            t.spawn(move || {
-                for g in v.chunks_mut(32) {
-                    let f: Vec<f32> = g.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
-                    let top = f.iter().fold(0f32, |m, v| m.max(v.abs()));
-                    if top == 0.0 {
-                        continue;
-                    }
-                    for (o, x) in g.iter_mut().zip(f) {
-                        let y = if int8 {
-                            (x * 127.0 / top).round_ties_even() * (top / 127.0)
-                        } else {
-                            // the smallest power of two that brings the largest value to at most 448
-                            let sc = 2f32.powi((top / 448.0).log2().ceil() as i32);
-                            let x = x / sc;
-                            let step = 2f32.powi((x.abs().max(1e-30).log2().floor() as i32).max(-6) - 3);
-                            ((x / step).round_ties_even() * step).clamp(-448.0, 448.0) * sc
-                        };
-                        *o = (rf::bf(y).to_bits() >> 16) as u16;
-                    }
-                }
-            });
-        }
-    });
 }
 fn f16(h: u16) -> f32 {
     let (sign, exp, man) = (((h >> 15) as u32) << 31, (h >> 10) as i32 & 31, (h & 1023) as f32);

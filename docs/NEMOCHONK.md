@@ -75,7 +75,7 @@ Now: replies 113 t/s in ~18 ms steps (NM24); prompts in windows of 4 tokens, 100
 | 3 | Launch the next step while the current one ends (its first kernel waits for a flag); merge small kernels (router + latent-down, reads into products); send partial sums as they are computed | -1.5 ms | same |
 | 4 | W1 of less-used experts in VRAM, W2 on the CPU (NM26) | -1 ms | same |
 | 5 | Drafts copied from the text itself when it repeats | up to ~1.7x on code, JSON and quotes, nothing on prose | same |
-| 6 | 8-bit trunk, int8 with a scale per 32, tensor-core kernel | ~+15 %, 640 more slots | lossy (NM28), owner's decision |
+| 6 | 8-bit trunk, int8 with a scale per 32, tensor-core kernel | **built:** `WM_NEMO_INT8=all`, +12 % (NM29) | lossy: KL 2.0e-3, noise 1.1e-3; off by default, owner's decision |
 
 Not worth it: whole experts over PCIe in replies (280 us against ~130 on the CPU), direct PCIe access between the cards (HARDWARE.md: 2000x slower on this chipset), tighter packing of the experts (NM18), fetching by predicted routing (NM27).
 
