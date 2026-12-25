@@ -37,6 +37,11 @@ const TRIM_KEEP: usize = 5;
 /// from 4,000 to the 10,240-token limit in a day and then lost their last sections; asked to shorten them, it dropped unfinished work too.
 /// Returns the memory and how many entries went.
 pub fn trim_memory(memory: &str, budget: usize) -> (String, usize) {
+    trim_sections(memory, budget, &TRIMMED, TRIM_KEEP)
+}
+
+/// `trim_memory` for any sections, each of which keeps `keep` entries.
+pub(crate) fn trim_sections(memory: &str, budget: usize, sections: &[&str], keep: usize) -> (String, usize) {
     let words = |t: &str| t.split_whitespace().count();
     let mut total = words(memory);
     if total <= budget {
@@ -47,7 +52,7 @@ pub fn trim_memory(memory: &str, budget: usize) -> (String, usize) {
     let mut section = usize::MAX;
     for line in memory.split('\n') {
         if line.starts_with("## ") {
-            section = TRIMMED.iter().position(|t| line.starts_with(t)).unwrap_or(usize::MAX);
+            section = sections.iter().position(|t| line.starts_with(t)).unwrap_or(usize::MAX);
             blocks.push((section, false, line.into()));
         } else if line.starts_with('-') {
             blocks.push((section, true, line.into()));
@@ -61,10 +66,10 @@ pub fn trim_memory(memory: &str, budget: usize) -> (String, usize) {
     let mut gone = 0;
     while total > budget {
         let mut best: Option<(usize, Vec<usize>)> = None;
-        for t in 0..TRIMMED.len() {
+        for t in 0..sections.len() {
             let at: Vec<usize> = (0..blocks.len()).filter(|&i| blocks[i].1 && blocks[i].0 == t).collect();
             let size: usize = at.iter().map(|&i| words(&blocks[i].2)).sum();
-            if at.len() > TRIM_KEEP && best.as_ref().is_none_or(|b| size > b.0) {
+            if at.len() > keep && best.as_ref().is_none_or(|b| size > b.0) {
                 best = Some((size, at));
             }
         }
@@ -470,6 +475,8 @@ pub struct Job {
     curated: Option<&'static str>,
     restored: Vec<String>,
     masked: usize,
+    /// entries a cut or incomplete memory got back from the one before
+    carried: usize,
 }
 
 #[derive(Default)]
@@ -477,6 +484,9 @@ pub struct Stats {
     pub compactions: u64,
     pub failed: u64,
     pub cancelled: u64,
+    /// compactions done without the model (UR5K-9), and failures in a row
+    pub emergencies: u64,
+    pub in_a_row: u32,
 }
 
 pub struct Inner {
@@ -747,6 +757,7 @@ impl Seamless {
             curated: None,
             restored: Vec::new(),
             masked: 0,
+            carried: 0,
         });
         log(&format!(
             "#{n} planned: prompt {n_tokens} tokens, {total} messages, summarise view[{first}:{b}] (originals [..{b_orig}]), keep {} messages",
@@ -882,10 +893,15 @@ impl Seamless {
         }
     }
 
+    /// The words a memory may have, from the tokens that the words of `like` (the memory there is) take.
+    fn budget(&self, like: &str) -> usize {
+        let cfg = &self.machine.cfg;
+        memory::budget(&cfg.memory, cfg.mem_tokens, memory::words(like), if cfg.memory.on() { self.encode_plain(like) } else { 0 })
+    }
+
     fn summary_prompt(&self, j: &Job, recs: &[String]) -> Result<Vec<u32>, String> {
         let cfg = &self.machine.cfg;
-        let budget = (cfg.mem_tokens as f64 * 0.6) as usize;
-        let body = memory::merge_body(&cfg.prompt, &j.prev, budget, cfg.memory.trim_at(budget), recs);
+        let body = memory::merge_body(&cfg.prompt, &j.prev, self.budget(&j.prev), &cfg.memory, recs);
         self.encode_prompt(&[json!({"role": "user", "content": body})], &[], "off")
     }
 
@@ -953,7 +969,7 @@ impl Seamless {
             format!(" (part {}: messages {}-{} of {})", j.passes + 1, j.pos + 1, j.upto, j.recs.len())
         };
         log(&format!("#{} COMPACTING: memory from {} prompt tokens{part}", g.n, ids.len()));
-        let gone = trim_memory(&j.prev, cfg.memory.trim_at((cfg.mem_tokens as f64 * 0.6) as usize)).1;
+        let gone = memory::fit(&cfg.memory, &j.prev, self.budget(&j.prev)).1;
         if j.masked > 0 && j.passes == 0 && j.retries == 0 {
             log(&format!("#{} {} long tool results left out of the summary prompt", g.n, j.masked));
         }
@@ -1014,7 +1030,7 @@ impl Seamless {
     /// UR5K-8: the memory alone goes through the tidying prompt.
     fn curate_send(&self, g: &mut Inner, j: &mut Job, why: &'static str) -> Result<(), String> {
         let cfg = &self.machine.cfg;
-        let body = memory::curate_body(&cfg.memory.curate_prompt, &j.memory, (cfg.mem_tokens as f64 * 0.6) as usize);
+        let body = memory::curate_body(&cfg.memory.curate_prompt, &j.memory, self.budget(&j.memory));
         let ids = self.encode_prompt(&[json!({"role": "user", "content": body})], &[], "off")?;
         let jid = format!("sc{}t", g.n);
         j.jid = Some(jid.clone());
@@ -1098,7 +1114,36 @@ impl Seamless {
         }
     }
 
-    fn fail(&self, g: &mut Inner, j: Job, why: &str) {
+    /// A job that failed. With the memory rules of UR5K-8 on, a conversation that is nearly out of room, or that failed the time before as well, is compacted
+    /// all the same, without the model: in production 38 failures in a row filled the context until every request was refused.
+    fn fail(&self, g: &mut Inner, mut j: Job, why: &str) {
+        let cfg = &self.machine.cfg;
+        g.stats.in_a_row += 1;
+        if cfg.memory.on() && (j.now >= cfg.urgent || g.stats.in_a_row >= 2) {
+            if let Some(jid) = j.jid.take().filter(|_| matches!(j.state, JobState::Compacting | JobState::Curating | JobState::Rebuilding)) {
+                self.send(g, format!("JSTOP {jid}"));
+            }
+            if j.memory.is_empty() {
+                if j.recs.is_empty() {
+                    self.summary_start(&mut j);
+                }
+                let pos = j.pos.min(j.recs.len());
+                j.memory = memory::emergency(&cfg.memory, &j.prev, &j.recs[pos..], self.budget(&j.prev));
+            }
+            if !j.memory.is_empty() {
+                j.repl = Some(self.replacement(&j));
+                j.strip_to = strip_point(&orig_from(&j.latest, 0), j.keep);
+                j.shadow_n = 0;
+                g.stats.emergencies += 1;
+                self.journal("emergency", &j, g.n, json!({"why": why}));
+                log(&format!("#{} EMERGENCY compaction in {} ({why}): a memory of {} words made without the model", g.n, j.state.name(), memory::words(&j.memory)));
+                return self.commit(g, j, false, true);
+            }
+        }
+        self.fail_plain(g, j, why)
+    }
+
+    fn fail_plain(&self, g: &mut Inner, j: Job, why: &str) {
         if let Some(jid) = &j.jid {
             if matches!(j.state, JobState::Compacting | JobState::Curating | JobState::Rebuilding) {
                 self.send(g, format!("JSTOP {jid}"));
@@ -1140,16 +1185,21 @@ impl Seamless {
         if cfg.curate_every > 0 {
             extra.insert("since_curated".into(), json!(if j.curated.is_some() { 0 } else { j.since + 1 }));
         }
+        if cfg.on() {
+            extra.insert("anchor".into(), json!(crate::seamless::anchors(&j.src, j.b_orig)));
+        }
         let rec = Record { key: key.clone(), k: j.b_orig, strip_to: j.strip_to, replacement: j.repl.clone().unwrap_or_default(), extra };
         self.replace_record(rec);
         g.last_end = Some(Instant::now());
         g.stats.compactions += 1;
+        g.stats.in_a_row = 0;
         let mut told = json!({"memory": j.memory, "shadow": shadow_ok, "shadow_tokens": j.shadow_n, "catchups": j.catchups, "partial": partial});
         if cfg.mask > 0 {
             told["masked"] = json!(j.masked);
         }
         if cfg.pin {
             told["restored"] = json!(j.restored);
+            told["carried"] = json!(j.carried);
         }
         if cfg.curate_every > 0 {
             told["curated"] = json!(j.curated);
@@ -1230,7 +1280,16 @@ impl Seamless {
                     g.job = Some(j);
                     return;
                 }
-                let mem = clean_summary(&self.decode(&j.tokens));
+                let mut mem = clean_summary(&self.decode(&j.tokens));
+                let was_cut = last == "length";
+                if cfg.memory.on() && mem.chars().count() >= 40 {
+                    let (whole, kept) = memory::complete(&mem, &j.prev, was_cut);
+                    if kept > 0 {
+                        log(&format!("#{} the memory came out {}: {kept} entries kept from the one before", g.n, if was_cut { "cut off" } else { "without all its sections" }));
+                        j.carried += kept;
+                    }
+                    mem = whole;
+                }
                 let heads = HEADINGS.iter().filter(|h| mem.contains(**h)).count();
                 if mem.chars().count() < 40 || heads < 3 {
                     return self.fail(g, j, &format!("the memory lacks its sections ({heads} of 5, {} chars)", mem.chars().count()));
@@ -1269,7 +1328,7 @@ impl Seamless {
                 }
                 j.memory = mem;
                 // not while the conversation is nearly out of room (or a request waits, which sets `now`): the memory there is will do
-                let due = memory::curate_due(&cfg.memory, &j.memory, (cfg.mem_tokens as f64 * 0.6) as usize, j.since).filter(|_| j.now < cfg.urgent);
+                let due = memory::curate_due(&cfg.memory, &j.memory, self.budget(&j.memory), if was_cut { j.since.max(1) } else { j.since }).filter(|_| j.now < cfg.urgent);
                 if let Some(why) = due {
                     match self.curate_send(g, &mut j, why) {
                         Ok(()) => return g.job = Some(j),
@@ -1410,9 +1469,13 @@ impl Seamless {
             json!({"n": g.n, "state": j.state.name(), "s": (j.t0.elapsed().as_secs_f64() * 10.0).round() / 10.0,
                    "view_tokens": j.n_view, "memory_tokens_so_far": j.tokens.len()})
         });
-        json!({"mode": cfg.mode, "start": cfg.start, "urgent": cfg.urgent, "retain": cfg.retain, "share": g.share, "records": self.record_count(),
+        let mut v = json!({"mode": cfg.mode, "start": cfg.start, "urgent": cfg.urgent, "retain": cfg.retain, "share": g.share, "records": self.record_count(),
                "compactions": g.stats.compactions, "failed": g.stats.failed, "cancelled": g.stats.cancelled, "rewritten": self.machine.rewritten.load(Ordering::Relaxed),
-               "job": job})
+               "job": job});
+        if cfg.memory.on() {
+            v["emergencies"] = json!(g.stats.emergencies);
+        }
+        v
     }
 }
 

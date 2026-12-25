@@ -24,7 +24,7 @@ Never write "now", "current" or "latest" without a time. Deadlines are written a
 
 Write the memory in exactly these sections, as short bullet points ("- none" when empty):
 
-## Objectives
+## Objectives (the goals that hold, at most 8 bullets; no progress, events or results here)
 ## Standing instructions (from the user or the system prompt: copied word for word, never shortened or merged)
 ## Pending actions and open questions (what is being done right now, the next step, what is armed or waiting)
 ## Tool calls (what ran and its outcome, what is unfinished, so that nothing is done twice)
@@ -44,7 +44,9 @@ The history may stop in the middle of a task. Then "Pending actions" says what i
 next step is, and "Tool calls" says what has already been done.
 
 Be complete about exact values, identifiers and standing instructions: those cannot be recovered later. Be brief
-about everything else. Keep the whole memory under about {budget} words, the most important first in each section.
+about everything else. Keep the whole memory under {budget} words, the most important first in each section. Every section
+must be there: a memory that grows too long is cut off and loses the last ones. When the previous memory is longer than
+that, merge bullets on the same subject and fold finished work into one line each until it fits.
 {previous}
 <history>
 {history}

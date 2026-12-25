@@ -19,7 +19,7 @@ Do not do this:
 
 Write the memory in exactly these sections, as short bullet points ("- none" when empty), the most important first:
 
-## Objectives
+## Objectives (the goals that hold, at most 8 bullets; no progress, events or results here)
 ## Standing instructions (from the user or the system prompt: copied word for word, never shortened or merged)
 ## Pending actions and open questions
 ## Tool calls (what ran and its outcome, what is unfinished, so that nothing is done twice)
@@ -28,7 +28,8 @@ Write the memory in exactly these sections, as short bullet points ("- none" whe
 ## Decisions and lessons (with the reason)
 ## Hypotheses (active) and rejected ideas (with why)
 
-Keep the whole memory under about {budget} words. If it is over, shorten Facts, Decisions and Hypotheses first.
+Keep the whole memory under {budget} words; that is a limit, not a wish. When it is over, take from the longest section
+first, whichever it is but for the standing instructions: the oldest finished work, then details nothing pending needs.
 
 <memory>
 {memory}

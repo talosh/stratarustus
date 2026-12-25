@@ -50,6 +50,17 @@ impl Drop for History {
     }
 }
 
+/// What a message says, as a short hash; None for tool results, which are what clients shorten.
+fn said(m: &Value) -> Option<String> {
+    let spoken = matches!(m.get("role").and_then(Value::as_str), Some("user" | "assistant"));
+    spoken.then(|| crate::normalize::chain(std::slice::from_ref(m), b"")[0][..16].to_string())
+}
+
+/// UR5K-9: the last things said and called before a cut, as [[index, hash], ..]: they name a conversation even when its older tool results were edited.
+pub(crate) fn anchors(h: &History, k: usize) -> Vec<(usize, String)> {
+    (h.stubs..k.min(h.stubs + h.messages.len())).rev().filter_map(|i| said(&h.messages[i - h.stubs]).map(|s| (i, s))).take(8).collect()
+}
+
 pub struct View {
     pub messages: Vec<Value>,
     pub replaced: usize,
@@ -157,9 +168,51 @@ impl Seamless {
         newest.and_then(|r| r.extra.get(key)).and_then(Value::as_u64).unwrap_or(0) as usize
     }
 
+    /// UR5K-9: a client that is told its request does not fit may shorten old tool results in its own copy. Then no record's hash matches any more, and the whole
+    /// history (9.65 million tokens in production) comes back. When a history that cannot fit the context has no record, the newest one that was made from the
+    /// same conversation is taken: the same things said and called at the same places before its cut; for records from before the anchors, the same system prompt and the
+    /// user's message it carries (or stands before).
+    fn reanchor(&self, h: &History) {
+        let cfg = &self.machine.cfg;
+        if !cfg.memory.on() || h.stubs > 0 || self.record_count() == 0 || self.replaced_now(h) > 0 {
+            return;
+        }
+        let mut size = 0;
+        let long = h.messages.iter().any(|m| {
+            size += m.get("content").and_then(Value::as_str).map_or(0, str::len);
+            size > 5 * cfg.ctx
+        });
+        if !long {
+            return;
+        }
+        let role = |m: &Value| m.get("role").and_then(Value::as_str).unwrap_or("").to_string();
+        let same = |r: &Record| match r.extra.get("anchor").and_then(|a| serde_json::from_value::<Vec<(usize, String)>>(a.clone()).ok()).filter(|a| !a.is_empty()) {
+            Some(a) => a.len() >= 3 && a.iter().all(|(i, x)| h.messages.get(*i).and_then(said).as_ref() == Some(x)),
+            None => {
+                let n = r.replacement.iter().take_while(|m| matches!(role(m).as_str(), "system" | "developer")).count();
+                let asked = r.replacement.get(n + 1).filter(|m| role(m) == "user").and_then(|m| m.get("content"));
+                n > 0 && r.k >= 100
+                    && r.replacement[..n].iter().zip(h.messages.iter()).all(|(a, b)| a.get("content") == b.get("content"))
+                    && match asked {
+                        Some(c) => h.messages[n..r.k].iter().any(|m| role(m) == "user" && m.get("content") == Some(c)),
+                        // cut at a message of the user's: nothing was carried, and no other conversation is this long
+                        None => r.k >= 1000 && role(&h.messages[r.k]) == "user",
+                    }
+            }
+        };
+        let found = self.records.lock().unwrap().iter().filter(|r| r.k >= 1 && r.k < h.messages.len() && same(r)).max_by_key(|r| r.k).cloned();
+        let Some(mut rec) = found else { return };
+        let Some(key) = self.hashes(h).get(rec.k - 1).cloned().flatten() else { return };
+        crate::jobs::log(&format!("the client changed messages before a compaction: its memory of {} messages is kept (the same replies stand before the cut)", rec.k));
+        rec.key = key;
+        rec.extra.insert("reanchored".into(), serde_json::json!(true));
+        self.replace_record(rec);
+    }
+
     /// `Seamless.view` / `_compacted`: what the model is sent for the history (the newest record its original prefix starts with).
     pub fn view(&self, h: &History) -> Result<View, BaseLost> {
         let gone = || BaseLost("the compaction this request builds on is gone: send the whole history".into());
+        self.reanchor(h);
         let mut records = self.records.lock().unwrap();
         if records.is_empty() {
             return if h.stubs > 0 { Err(gone()) } else { Ok(View { messages: (*h.messages).clone(), replaced: 0, base_key: String::new() }) };

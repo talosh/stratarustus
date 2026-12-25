@@ -2,6 +2,9 @@
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 
+- **2026-12-25 10:30: compaction failed in production from 02:43 on** (41 failures, context full at 03:57, agent stopped): memories grew into the length limit (UR5K-9 in the ledger). The fix is built and
+  checked with the simulated engine, **not installed**: `bench/p5k/update.sh install memory3` with production off, then once `bench/p5k/repair_memory.py <home/seamless> <strata-api> --write`. chatus must not
+  shorten old tool results on a seamless server (its `make_room`).
 - **2026-12-24 19:40 (owner-directed): production = `0ed98a3`** (engine e0c3602c as before, server 4281bd94): new compaction memories (UR5K-8): prompt v2 updates instead of rewriting, tool results over
   1,500 characters masked, standing instructions put back in code, a tidying pass every 5th compaction or over budget. Start and pacing are the marks of 21 Dec again: the later start of
   13:03 (UR5K-7) had a compaction running 89% of active time against 47%. Undo: production off, `bench/p5k/update.sh undo memory2`, `sudo llama-ctl use rc2-144k`.

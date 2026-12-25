@@ -250,6 +250,10 @@ module (`seamless.py`, copied to `terminal/serve/`), its memory prompt and the s
   rewriting it; `..._MASK` (characters): longer tool results become one line in the summary prompt, but for errors and those of the newest `..._MASK_KEEP` (3) rounds; `..._PIN=1`: standing
   instructions a memory lost or reworded come back (one that cites a newer record counts as changed, `- WITHDRAWN` as cancelled); `..._CURATE_EVERY=N`: every Nth compaction, and over the budget
   (not twice in a row), the memory is tidied by a prompt of its own (`seamless_curate.md`, state `CURATING`); one that comes out incomplete is not used. Evaluation: `bench/serve/memory_chain.py`.
+- **When a memory goes wrong (UR5K-9; on with `..._PIN` or `..._CURATE_EVERY`)**: the word budget follows the tokens a word really takes (1.5 x `STRATA_SEAMLESS_MEMORY` tokens); a previous memory a quarter over it is
+  trimmed in every section but the standing instructions; a memory cut at the limit, or without a section, gets the missing entries from the one before (journal `carried`). A job that fails with the prompt over the
+  urgent mark or a request waiting, or for the second time in a row, still compacts: the previous memory plus the newest removed records, shortened (journal `emergency`, `/v1/seamless` `emergencies`). A history far
+  too long for the context that matches no record is matched by the last eight replies before a record's cut, so a client that shortened old tool results keeps its memory (record `reanchored`).
 - **Failure**: any failed, stale (engine restart) or slow (`..._MAX_S`, 900 s) job is dropped; the conversation goes
   on uncompacted, and the client still holds every original. A memory without its sections is refused.
 - **Long tasks** (in production on the 2x RTX 6000 box since 2026-12-16; not yet run on the P5000s):

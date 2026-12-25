@@ -2,7 +2,7 @@
 //! them for `bench/serve/memory_chain.py`). Everything here is off unless its setting is given, and the prompts and memories are then today's:
 //! `STRATA_SEAMLESS_MASK` (characters) leaves long old tool results out of the summary prompt, `STRATA_SEAMLESS_PIN=1` puts standing instructions a memory
 //! lost or reworded back, `STRATA_SEAMLESS_CURATE_EVERY=N` tidies the memory by itself every Nth compaction, and when it is over its budget.
-use crate::jobs::{env_flag, env_usize, role, text_of, trim_memory};
+use crate::jobs::{env_flag, env_usize, role, text_of, trim_memory, trim_sections};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -32,10 +32,125 @@ impl Opts {
         }
     }
 
-    /// The length up to which the previous memory goes into the prompt whole: with a tidying pass of its own, `trim_memory` is only the last resort.
-    pub fn trim_at(&self, budget: usize) -> usize {
-        if self.curate_every > 0 { budget * 3 / 2 } else { budget }
+    pub fn on(&self) -> bool {
+        self.pin || self.curate_every > 0
     }
+}
+
+/// The words a memory may have. A text full of ids and numbers takes 3 tokens a word, not the 1.7 of plain text: production's memories, held to 2,457 words,
+/// met the limit of 10,240 tokens instead, lost their last sections and then failed one after another (UR5K-9). So the words are those of 1.5 x `mem_tokens`
+/// (what one pass writes before it has to be continued) at the density of the memory there is.
+pub fn budget(o: &Opts, mem_tokens: usize, words: usize, tokens: usize) -> usize {
+    let plain = (mem_tokens as f64 * 0.6) as usize;
+    if o.on() && words >= 100 && tokens > 0 { plain.min(mem_tokens * 3 / 2 * words / tokens) } else { plain }
+}
+
+/// The other sections, for `fit`. Not the standing instructions: they are never shortened.
+const REST: [&str; 4] = ["## Objectives", "## Tool calls", "## Pending", "## Identifiers"];
+
+/// The previous memory as it goes into the prompt. With a tidying pass, trimming is the last resort, a quarter over the budget; it then takes from
+/// the background sections first and, where that is not enough, from all but the standing instructions, so that the next memory can always be written whole.
+pub fn fit(o: &Opts, memory: &str, budget: usize) -> (String, usize) {
+    if !o.on() {
+        return trim_memory(memory, budget);
+    }
+    let at = budget * 5 / 4;
+    let (m, c) = trim_sections(memory, at, &[LEFT_OVER], 8);
+    let (m, a) = trim_memory(&m, at);
+    let (m, b) = trim_sections(&m, at, &REST, 8);
+    (m, a + b + c)
+}
+
+/// The section of an `emergency` memory that holds shortened records. The next compaction folds it into the others: `complete` does not carry it on.
+const LEFT_OVER: &str = "## Not summarised";
+
+/// The memory of last resort, made without the model when a compaction failed and the conversation is out of room: the previous memory, and the newest of the
+/// records that leave the view, shortened, with what the user said first. Much is lost, but the conversation goes on.
+pub fn emergency(o: &Opts, previous: &str, recs: &[String], budget: usize) -> String {
+    let short = |r: &String| {
+        let user = r.split_once("] ").is_some_and(|(_, t)| t.starts_with("user:"));
+        let limit = if user { 120 } else { 45 };
+        let w: Vec<&str> = r.split_whitespace().collect();
+        let mut t = w[..w.len().min(limit)].join(" ");
+        if t.chars().count() > limit * 12 {
+            t = t.chars().take(limit * 12).collect();
+        }
+        (user, if w.len() > limit { t + " ..." } else { t })
+    };
+    let (mut left, mut take) = (budget / 2, vec![None; recs.len()]);
+    for (only_user, floor) in [(true, budget / 3), (false, 0)] {
+        for i in (0..recs.len()).rev() {
+            if left <= floor {
+                break;
+            }
+            let (user, text) = short(&recs[i]);
+            if take[i].is_none() && (user || !only_user) {
+                left = left.saturating_sub(words(&text));
+                take[i] = Some(text);
+            }
+        }
+    }
+    let kept: Vec<String> = take.into_iter().flatten().map(|t| format!("- {t}")).collect();
+    let mut out = fit(o, previous, budget).0;
+    if !kept.is_empty() {
+        out = format!("{}\n{LEFT_OVER} (no summary could be written here: {} of the {} records that left the view, shortened)\n{}", out.trim_end(), kept.len(), recs.len(), kept.join("\n"));
+    }
+    out.trim_start().to_string()
+}
+
+/// The first word of a "## " line: what a section is called in every version of the prompt.
+fn section(line: &str) -> Option<&str> {
+    line.strip_prefix("## ").and_then(|l| l.split_whitespace().next())
+}
+
+/// A memory that met the length limit (`was_cut`) without its last, broken entry; and, from the one before, the sections it lacks and what the cut section
+/// had not reached. Returns how many entries were kept that way. The standing instructions are `pin`'s.
+pub fn complete(memory: &str, previous: &str, was_cut: bool) -> (String, usize) {
+    let mut now = entries(memory, &STANDING);
+    if was_cut {
+        now.pop();
+    }
+    let last = now.iter().rev().find_map(|e| section(&e.2).map(String::from));
+    let have: HashSet<String> = now.iter().filter_map(|e| section(&e.2).map(String::from)).collect();
+    let texts: HashSet<String> = now.iter().filter(|e| e.1).map(|e| bare(&e.2).0).collect();
+    let ids: HashSet<String> = now.iter().filter(|e| e.1).flat_map(|e| named(&e.2)).collect();
+    let mut at = String::new();
+    let mut have_not: Vec<String> = vec![];
+    let (mut kept, mut end, mut tail) = (0, vec![], vec![]);
+    for (standing, is_entry, text) in entries(previous, &STANDING) {
+        if let Some(s) = section(&text) {
+            at = if text.starts_with(LEFT_OVER) { last.clone().unwrap_or_default() + "-" } else { s.to_string() };
+            if text.starts_with(LEFT_OVER) {
+                have_not.push(at.clone());
+            } else if !standing && !have.contains(&at) {
+                tail.push(text);
+            }
+        } else if have_not.contains(&at) {
+            continue;
+        } else if is_entry && !standing && !have.contains(&at) {
+            kept += 1;
+            tail.push(text);
+        } else if is_entry && !standing && was_cut && last.as_deref() == Some(at.as_str()) {
+            // the cut section: not what it already says again, in the same words or about the same named things
+            let n = named(&text);
+            if !texts.contains(&bare(&text).0) && (n.is_empty() || !n.iter().all(|x| ids.contains(x))) {
+                kept += 1;
+                end.push(text);
+            }
+        }
+    }
+    let mut out: Vec<String> = now.into_iter().map(|e| e.2).collect();
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    out.extend(end);
+    out.extend(tail);
+    (out.join("\n"), kept)
+}
+
+/// The words of an entry that name something: with a digit and at least four characters, citations aside.
+fn named(entry: &str) -> HashSet<String> {
+    bare(entry).0.split(|c: char| c.is_whitespace() || "(),;`*\"".contains(c)).map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).filter(|w| w.len() >= 4 && w.chars().any(|c| c.is_ascii_digit())).map(String::from).collect()
 }
 
 pub fn words(t: &str) -> usize {
@@ -91,11 +206,11 @@ pub fn records(messages: &[Value], first: usize, o: &Opts) -> (Vec<String>, usiz
     (out, gone)
 }
 
-pub fn merge_body(prompt: &str, previous: &str, budget: usize, trim_at: usize, recs: &[String]) -> String {
+pub fn merge_body(prompt: &str, previous: &str, budget: usize, o: &Opts, recs: &[String]) -> String {
     let prev = if previous.is_empty() {
         String::new()
     } else {
-        format!("\nThe previous working memory (update it; keep what still holds):\n<previous>\n{}\n</previous>\n", trim_memory(previous, trim_at).0)
+        format!("\nThe previous working memory (update it; keep what still holds):\n<previous>\n{}\n</previous>\n", fit(o, previous, budget).0)
     };
     prompt.replace("{previous}", &prev).replace("{budget}", &budget.to_string()).replace("{history}", &recs.join("\n\n"))
 }
@@ -230,13 +345,14 @@ pub fn step(line: &str) -> Result<Value, String> {
     Ok(match s("op") {
         "merge" => {
             let (recs, masked) = records(v["messages"].as_array().ok_or("messages")?, n("first"), &o);
-            let at = o.trim_at(n("budget"));
-            json!({"body": merge_body(&crate::seamless::memory_prompt(), s("previous"), n("budget"), at, &recs), "masked": masked, "trimmed": trim_memory(s("previous"), at).1})
+            json!({"body": merge_body(&crate::seamless::memory_prompt(), s("previous"), n("budget"), &o, &recs), "masked": masked, "trimmed": fit(&o, s("previous"), n("budget")).1})
         }
         "merged" => {
             let mem = crate::jobs::clean_summary(s("memory"));
+            let was_cut = v["cut"] == true;
+            let (mem, carried) = if o.on() { complete(&mem, s("previous"), was_cut) } else { (mem, 0) };
             let (mem, back) = if o.pin { pin(&mem, s("previous"), &STANDING) } else { (mem, vec![]) };
-            json!({"due": curate_due(&o, &mem, n("budget"), n("since")), "points_back": crate::jobs::points_back(&mem, s("previous")), "memory": mem, "restored": back})
+            json!({"due": curate_due(&o, &mem, n("budget"), if was_cut { n("since").max(1) } else { n("since") }), "points_back": crate::jobs::points_back(&mem, s("previous")), "memory": mem, "restored": back, "carried": carried})
         }
         "curate" => json!({"body": curate_body(&o.curate_prompt, s("memory"), n("budget"))}),
         "curated" => match curated(s("memory"), &crate::jobs::clean_summary(s("tidy"))) {
@@ -300,12 +416,56 @@ mod tests {
         assert_eq!(curate_due(&Opts::default(), &long, 100, 99), None);
         assert_eq!([0, 1, 3, 4].map(|s| curate_due(&o, "few words", 100, s)), [None, None, None, Some("every")]);
         assert_eq!([0, 1].map(|s| curate_due(&o, &long, 100, s)), [None, Some("over budget")]);
-        assert_eq!((Opts::default().trim_at(100), o.trim_at(100)), (100, 150));
         let mem = "## Objectives\n- a\n## Standing instructions\n- Be brief\n## Pending actions\n- b\n## Facts\n- one\n- one again\n## Identifiers\n- order 4711\n## Decisions\n- c";
         let tidy = "## Objectives\n- a\n## Standing instructions\n- none\n## Pending actions\n- b\n## Facts\n- one\n## Identifiers\n- none\n## Decisions\n- c";
         let (out, back) = curated(mem, tidy).unwrap();
         assert!(out.contains("- Be brief") && out.contains("- order 4711") && !out.contains("again") && back.len() == 2);
         assert!(curated(mem, "## Objectives\n- a").is_err() && curated(&format!("{mem}\n{long}"), tidy).is_err());
+    }
+
+    #[test]
+    fn a_memory_never_outgrows_what_one_pass_can_write() {
+        let o = Opts { curate_every: 5, pin: true, ..Opts::default() };
+        assert_eq!((budget(&o, 4096, 3300, 10240), budget(&o, 4096, 3000, 4000), budget(&o, 4096, 0, 0)), (1980, 2457, 2457));
+        assert_eq!(budget(&Opts::default(), 4096, 3300, 10240), 2457);
+        // UR5K-9: production's memory of 25 December: goals that became a log, no background sections left to trim
+        let many = |n: usize, w: &str| (0..n).map(|i| format!("- {w} {i} {}", "x ".repeat(30))).collect::<Vec<_>>().join("\n");
+        let mem = format!("## Objectives\n{}\n## Standing instructions\n{}\n## Pending actions\n{}\n## Tool calls\n- a", many(51, "goal"), many(13, "rule"), many(37, "todo"));
+        assert_eq!(trim_memory(&mem, 1980).1, 0);
+        let (m, gone) = fit(&o, &mem, 1980);
+        assert!(gone > 0 && words(&m) <= 1980 * 5 / 4 && m.matches("- rule").count() == 13 && m.contains("- goal 0 ") && m.contains("- goal 50 ") && m.contains("- todo 36 "));
+        assert_eq!(fit(&Opts::default(), &mem, 1980), trim_memory(&mem, 1980));
+    }
+
+    #[test]
+    fn the_last_resort_needs_no_model() {
+        let o = Opts { curate_every: 5, pin: true, ..Opts::default() };
+        let prev = "## Objectives\n- a\n## Standing instructions\n- Be brief\n## Facts\n- order 4711 is open";
+        let mut recs = vec!["[m2] user: never open door 7 again".to_string()];
+        recs.extend((3..400).map(|i| format!("[m{i}] {}: step {i} {}", if i % 2 == 0 { "tool" } else { "assistant" }, "word ".repeat(300))));
+        let m = emergency(&o, prev, &recs, 1000);
+        assert!(m.starts_with(prev) && m.contains("- [m2] user: never open door 7 again") && m.contains("- [m399] assistant: step 399") && !m.contains("- [m9] "));
+        assert!(words(&m) < 700, "{}", words(&m));
+        // the first memory of a conversation, and one after it: the shortened records are for the next pass to fold in, not to carry on
+        assert!(emergency(&o, "", &recs, 1000).starts_with(LEFT_OVER));
+        let next = "## Objectives\n- a\n## Standing instructions\n- Be brief\n## Facts\n- door 7 stays shut";
+        assert_eq!(complete(next, &m, false), (next.to_string(), 0));
+        assert!(!complete("## Objectives\n- a\n- cut he", &m, true).0.contains("[m399]"));
+    }
+
+    #[test]
+    fn a_cut_memory_keeps_what_it_did_not_reach() {
+        let prev = "## Objectives\n- a\n## Standing instructions\n- Be brief\n## Pending actions\n- b\n## Facts and numbers (exact values, units)\n- cell A7-36 is at -20.10 [m1]\n- cell B2-11 is at -18.00 [m2]\n- the door is new\n## Identifiers\n- order 4711\n## Decisions\n- c, because d";
+        let cut = "## Objectives\n- a\n## Pending actions\n- b2\n## Facts and numbers\n- cell A7-36 is at -20.10 [m9]\n- cell B2";
+        let (m, kept) = complete(cut, prev, true);
+        assert_eq!(m, "## Objectives\n- a\n## Pending actions\n- b2\n## Facts and numbers\n- cell A7-36 is at -20.10 [m9]\n- cell B2-11 is at -18.00 [m2]\n- the door is new\n## Identifiers\n- order 4711\n## Decisions\n- c, because d");
+        assert_eq!(kept, 4);
+        assert!(HEADINGS.iter().all(|h| m.contains(h)));
+        // whole: nothing is added; finished without a section: only that section comes back
+        assert_eq!(complete(prev, prev, false), (prev.to_string(), 0));
+        let (m, kept) = complete("## Objectives\n- a\n## Pending actions\n- none\n## Facts\n- x\n## Decisions\n- e", prev, false);
+        assert!(kept == 1 && m.ends_with("- e\n## Identifiers\n- order 4711"));
+        assert_eq!(complete("## Objectives\n- a\n- b", "", true), ("## Objectives\n- a".to_string(), 0));
     }
 
     #[test]
