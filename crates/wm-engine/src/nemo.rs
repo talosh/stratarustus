@@ -591,6 +591,17 @@ impl<'a> Nemo<'a> {
         }
         let mut emb = PinnedHost::new(VOCAB * DIM).map_err(e)?;
         emb.as_mut_slice().iter_mut().zip(raw.chunks_exact(2)).for_each(|(o, b)| *o = u16::from_le_bytes([b[0], b[1]]));
+        if !peer && wm_cuda::nemo::has_tc() {
+            // prompt chunks: each card multiplies both halves of what follows heads and inner rows (NM41)
+            for (c, card) in cards.iter().enumerate() {
+                cu::set_device(devs[c]).map_err(e)?;
+                for b in &card.blocks {
+                    let (Mix::Gdp { out, .. } | Mix::Dsa { out, .. }) = &b.mix;
+                    out.share().map_err(e)?;
+                    b.ffn.as_ref().map_or(Ok(()), |f| f.down.share()).map_err(e)?;
+                }
+            }
+        }
         Ok(Nemo { _files: files, emb, devs, cap, peer, cards, moe, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, slots })
     }
     /// Loads everything but the experts again, after a setting that changes the matrices. Needs room for a second copy; conversations from before must be gone.

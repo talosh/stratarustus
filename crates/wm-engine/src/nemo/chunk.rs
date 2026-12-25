@@ -13,6 +13,9 @@ use wm_cuda::{nemo::{Dense, Item}, Event};
 /// Rows that share the big scratch buffers; rows of attention at a time; uses of experts whose inner values are held at a time; staging batches and their size.
 const SUB: usize = 256;
 const ROWS: usize = 32;
+/// Places for addends on their way between the cards; runs of `SUB` rows that may be on their way while the next is computed.
+const PLACES: usize = 4;
+const LAG: usize = 2;
 const ACT: usize = 4096;
 const BATCHES: usize = 12;
 const BATCH: usize = 16;
@@ -29,9 +32,13 @@ struct Desk {
     ex: *mut i32,
     u: *mut f32,
     o: *mut f32,
-    part: *mut f32,
-    /// the other card's addends, two places in turn; its experts' sums
-    far: [*mut f32; 2],
+    /// this card's addends and the other card's, `PLACES` in turn; its experts' sums
+    part: [*mut f32; PLACES],
+    far: [*mut f32; PLACES],
+    /// the last matrix's inputs, this card's and the other card's (NM41): rows for `k::mul`, their exponents right behind them; the other card's half of that matrix
+    own_in: [*mut u32; PLACES],
+    far_in: [*mut u32; PLACES],
+    other: *mut u32,
     far_y: *mut f32,
     logit: *mut f32,
     ids: *mut i32,
@@ -78,8 +85,11 @@ impl Desk {
             ex: a.take(SUB),
             u: a.take(SUB * LD),
             o: a.take(SUB * (NA * AD)),
-            part: a.take(SUB * DIM),
-            far: [a.take(SUB * DIM), a.take(SUB * DIM)],
+            part: std::array::from_fn(|_| a.take(SUB * DIM)),
+            far: std::array::from_fn(|_| a.take(SUB * DIM)),
+            own_in: std::array::from_fn(|_| a.take(SUB * (DIM + 1))),
+            far_in: std::array::from_fn(|_| a.take(SUB * (DIM + 1))),
+            other: a.take(6144 * DIM / 2),
             far_y: a.take(n * LATENT),
             logit: a.take(SUB * EXPERTS),
             ids: a.take(n * TOP),
@@ -119,11 +129,21 @@ struct Host {
     /// the CPU's inputs, every row's, and its outputs, a row a use
     lat: PinnedHost<f32>,
     out: PinnedHost<f32>,
+    /// without a direct link: addends on their way, [card that sent them][place][SUB][DIM + 1], or inputs, and the experts' sums [card][rows][LATENT]
+    part: Option<PinnedHost<f32>>,
+    y: Option<PinnedHost<f32>>,
 }
 struct Marks {
-    /// addends of a place have been sent / read; the same for the experts' sums
-    sent: [Event; 2],
-    free: [Event; 2],
+    /// addends of a place are computed / sent / read; the same for the experts' sums
+    made: [Event; PLACES],
+    sent: [Event; PLACES],
+    free: [Event; PLACES],
+    made_y: Event,
+    /// without a direct link: the other card's addends are in `far` / may be overwritten there
+    got: [Event; PLACES],
+    summed: [Event; PLACES],
+    got_y: Event,
+    summed_y: Event,
     sent_y: Event,
     free_y: Event,
     routed: Event,
@@ -221,6 +241,12 @@ struct Reader<'a> {
     /// first staging place (two a slot)
     stage: usize,
     place: usize,
+    /// (place, first row, rows) of what is on its way between the cards, and the streams that carry it
+    fly: std::collections::VecDeque<(usize, usize, usize)>,
+    /// what runs on their way consist of: addends (none), or inputs for the other card's half of the last matrix, unpacked on each card
+    other: Option<[Dense; 2]>,
+    side: [*mut std::ffi::c_void; 2],
+    side_in: [*mut std::ffi::c_void; 2],
     /// staging batches begun so far; batch b uses part b % BATCHES of the ring
     batch: usize,
     /// experts of the next MoE layer that are on their way already, and their slots
@@ -262,17 +288,23 @@ impl<'a> Nemo<'a> {
             let marks = |c: usize| -> R<Marks> {
                 self.on(c)?;
                 let ev = || Event::new().map_err(e);
-                Ok(Marks { sent: [ev()?, ev()?], free: [ev()?, ev()?], sent_y: ev()?, free_y: ev()?, routed: ev()?, lat: ev()? })
+                let evs = || -> R<[Event; PLACES]> { Ok([ev()?, ev()?, ev()?, ev()?]) };
+                Ok(Marks { made: evs()?, sent: evs()?, free: evs()?, got: evs()?, summed: evs()?, got_y: ev()?, summed_y: ev()?, made_y: ev()?, sent_y: ev()?, free_y: ev()?, routed: ev()?, lat: ev()? })
             };
             fn host<T: Copy>(n: usize) -> R<PinnedHost<T>> {
                 PinnedHost::new(n).map_err(e)
             }
             let layers = self.layers();
-            let host = Host { ids: host(n * TOP)?, uses: host(layers * n * TOP)?, items: host(layers * (n * TOP / 32 + EXPERTS))?, ints: host(3 * steps(n) + n + WIN)?, lat: host(n * LATENT)?, out: host(CPU * LATENT)? };
+            let host = Host { ids: host(n * TOP)?, uses: host(layers * n * TOP)?, items: host(layers * (n * TOP / 32 + EXPERTS))?, ints: host(3 * steps(n) + n + WIN)?, lat: host(n * LATENT)?, out: host(CPU * LATENT)?,
+                part: (!self.peer).then(|| host(2 * PLACES * SUB * (DIM + 1))).transpose()?, y: (!self.peer).then(|| host(2 * n * LATENT)).transpose()? };
             let var = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
             self.on(0)?;
             let down = cu::aux_stream(1).map_err(e)?;
-            let mut rd = Reader { en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
+            let side = |c: usize, k: usize| -> R<_> {
+                self.on(c)?;
+                cu::aux_stream(k).map_err(e)
+            };
+            let mut rd = Reader { fly: Default::default(), other: None, side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
             for t in toks.chunks(n) {
                 // SAFETY: the buffers lie in the lent slots and in `st`, both held until the streams are drained below
                 let r = unsafe { rd.chunk(st, &mut tier, t, n) };
@@ -298,24 +330,93 @@ impl Reader<'_> {
         let d = &self.desk[c];
         k::mm(m, x, ld, d.xh, d.ex, y, ldy, t, round).map_err(e)
     }
-    /// part = bf(both cards' part), `t` rows.
-    unsafe fn exchange(&mut self, t: usize) -> R<()> {
-        let p = self.place;
-        self.place ^= 1;
-        for c in 0..2 {
-            self.en.on(c)?;
-            self.marks[1 - c].free[p].wait().map_err(e)?;
-            copy(self.desk[1 - c].far[p], self.desk[c].part, t * DIM)?;
-            self.marks[c].sent[p].record().map_err(e)?;
+    /// Where card `c`'s addends go: into the other card, or, without a link, to page-locked memory. From there a kernel of the other card fetches them: a copy would
+    /// stand in line behind the experts' (NM38).
+    fn far(&self, c: usize, p: usize) -> *mut f32 {
+        self.host.part.as_ref().map_or(self.desk[1 - c].far[p], |h| mp(h, (PLACES * c + p) * SUB * (DIM + 1)))
+    }
+    fn far_y(&self, c: usize) -> *mut f32 {
+        self.host.y.as_ref().map_or(self.desk[1 - c].far_y, |h| mp(h, c * h.as_slice().len() / 2))
+    }
+    /// Where card `c` puts its addends for the next exchange.
+    fn part(&self, c: usize) -> *mut f32 {
+        self.desk[c].part[self.place]
+    }
+    /// The last matrix on card `c`: its addends in their place, and what `send` takes when inputs travel.
+    unsafe fn last(&self, c: usize, m: Dense, x: *const f32, t: usize) -> R<()> {
+        if self.other.is_none() {
+            return self.mm(c, m, x, m.k, self.part(c), DIM, t, false);
         }
-        for c in 0..2 {
-            self.en.on(c)?;
-            self.marks[1 - c].sent[p].wait().map_err(e)?;
-            let d = &self.desk[c];
-            k::sum(d.part, d.far[p], d.part, (t * DIM) as i32, 1).map_err(e)?;
-            self.marks[c].free[p].record().map_err(e)?;
+        let xh = self.desk[c].own_in[self.place];
+        let ex = xh.add(t.next_multiple_of(8) * m.k / 2).cast();
+        k::rows(x, m.k, xh, ex, m.k, t).map_err(e)?;
+        k::mul(m, xh, ex, self.part(c), DIM, t, false).map_err(e)
+    }
+    /// Both cards unpack the other one's half of a last matrix; from now on inputs travel. Nothing may be on its way.
+    unsafe fn halves(&mut self, m: [&Mat; 2]) -> R<()> {
+        if self.host.part.is_some() {
+            let mut o = vec![];
+            for c in 0..2 {
+                self.en.on(c)?;
+                o.push(m[1 - c].unpack_shared(self.desk[c].other).map_err(e)?);
+            }
+            self.other = Some([o[0], o[1]]);
         }
         Ok(())
+    }
+    /// Sends the addends of rows `s .. s + t` to the other card beside the computing: a run's exchange takes 1.3 ms through the host, in which the cards can do the next
+    /// run (NM39).
+    unsafe fn send(&mut self, s: usize, t: usize) -> R<()> {
+        let inputs = self.other;
+        // 32-bit words from card c
+        let words = |c: usize| inputs.map_or(t * DIM, |o: [Dense; 2]| t.next_multiple_of(8) * (o[1 - c].k / 2 + 1));
+        let p = self.place;
+        self.place = (p + 1) % PLACES;
+        for c in 0..2 {
+            self.en.on(c)?;
+            let side = self.side[c];
+            self.marks[c].made[p].record().map_err(e)?;
+            self.marks[c].made[p].wait_on(side).map_err(e)?;
+            self.marks[1 - c].free[p].wait_on(side).map_err(e)?;
+            let from = if inputs.is_some() { self.desk[c].own_in[p].cast() } else { self.desk[c].part[p] };
+            cu::copy_on(side, self.far(c, p).cast(), from.cast(), words(c) * 4).map_err(e)?;
+            self.marks[c].sent[p].record_on(side).map_err(e)?;
+        }
+        for c in (0..2).filter(|_| self.host.part.is_some()) {
+            self.en.on(c)?;
+            let (side, own) = (self.side_in[c], &self.marks[c]);
+            self.marks[1 - c].sent[p].wait_on(side).map_err(e)?;
+            own.summed[p].wait_on(side).map_err(e)?;
+            let to = if inputs.is_some() { self.desk[c].far_in[p].cast() } else { self.desk[c].far[p] };
+            k::fetch(to, self.far(1 - c, p), words(1 - c), side).map_err(e)?;
+            own.free[p].record_on(side).map_err(e)?;
+            own.got[p].record_on(side).map_err(e)?;
+        }
+        self.fly.push_back((p, s, t));
+        Ok(())
+    }
+    /// The oldest run on its way, when more than `LAG` are or, with `all`, any: (its place, first row, rows). `desk.part[place]` = bf(both cards' part) then.
+    unsafe fn due(&mut self, all: bool) -> R<Option<(usize, usize, usize)>> {
+        if self.fly.len() <= if all { 0 } else { LAG } {
+            return Ok(None);
+        }
+        let (p, s, t) = self.fly.pop_front().unwrap();
+        for c in 0..2 {
+            self.en.on(c)?;
+            // its own copy must have been made too before the sum takes its place
+            self.marks[c].sent[p].wait().map_err(e)?;
+            let own = &self.marks[c];
+            let (here, done) = if self.host.part.is_some() { (&own.got[p], &own.summed[p]) } else { (&self.marks[1 - c].sent[p], &own.free[p]) };
+            here.wait().map_err(e)?;
+            let part = self.desk[c].part[p];
+            if let Some(o) = self.other {
+                let x = self.desk[c].far_in[p];
+                k::mul(o[c], x, x.add(t.next_multiple_of(8) * o[c].k / 2).cast(), self.desk[c].far[p], DIM, t, false).map_err(e)?;
+            }
+            k::sum(part, self.desk[c].far[p], part, (t * DIM) as i32, 1).map_err(e)?;
+            done.record().map_err(e)?;
+        }
+        Ok(Some((p, s, t)))
     }
     /// `toks` through the model; `n`: rows the working memory is laid out for.
     unsafe fn chunk(&mut self, st: &mut State, tier: &mut tier::Tier, toks: &[u32], n: usize) -> R<()> {
@@ -388,7 +489,7 @@ impl Reader<'_> {
                     self.prefetch(tier, layer, len)?;
                 }
                 self.few(len)?;
-                self.sums(moe, len)?;
+                self.send_sums(len)?;
             }
             let mut m = vec![];
             for c in 0..2 {
@@ -400,6 +501,7 @@ impl Reader<'_> {
                 };
                 m.push((f[c].up.unpack(d.dense[0]).map_err(e)?, f[c].down.unpack(d.dense[1]).map_err(e)?, back));
             }
+            self.halves([&f[0].down, &f[1].down])?;
             for &(s, t) in &subs {
                 for c in 0..2 {
                     en.on(c)?;
@@ -408,21 +510,32 @@ impl Reader<'_> {
                     k::read(row(d, s), f[c].conn.read.as_ptr(), f[c].norm.as_ptr(), d.x, t as i32, EPS).map_err(e)?;
                     self.mm(c, m[c].0, d.x, DIM, d.u, w, t, true)?;
                     k::relu2(d.u, (w * t) as i32).map_err(e)?;
-                    self.mm(c, m[c].1, d.u, w, d.part, DIM, t, false)?;
+                    self.last(c, m[c].1, d.u, t)?;
                 }
-                self.exchange(t)?;
-                for c in 0..2 {
-                    en.on(c)?;
-                    let d = &self.desk[c];
-                    if let Some(up) = m[c].2 {
-                        self.mm(c, up, d.y.add(s * LATENT), LATENT, d.r, DIM, t, true)?;
+                self.send(s, t)?;
+                while let Some(run) = self.due(s + t == len)? {
+                    if run.1 == 0 && moe[0].is_some() {
+                        self.sums(moe, len)?;
                     }
-                    let r = if m[c].2.is_some() { d.r as *const f32 } else { null() };
-                    k::write(row(d, s), d.part, r, f[c].conn.keep.as_ptr(), f[c].conn.write.as_ptr(), t as i32).map_err(e)?;
+                    self.fed(&f, &m, run)?;
                 }
             }
         }
         self.finish(st, &subs, len, pairs, n, by_sub, old)
+    }
+    /// The feed-forward layer's output, and the experts', into the streams.
+    #[allow(clippy::type_complexity)]
+    unsafe fn fed(&mut self, f: &[&Ffn; 2], m: &[(Dense, Dense, Option<Dense>)], (p, s, t): (usize, usize, usize)) -> R<()> {
+        for c in 0..2 {
+            self.en.on(c)?;
+            let d = &self.desk[c];
+            if let Some(up) = m[c].2 {
+                self.mm(c, up, d.y.add(s * LATENT), LATENT, d.r, DIM, t, true)?;
+            }
+            let r = if m[c].2.is_some() { d.r as *const f32 } else { null() };
+            k::write(d.h.add(s * STREAMS * DIM), d.part[p], r, f[c].conn.keep.as_ptr(), f[c].conn.write.as_ptr(), t as i32).map_err(e)?;
+        }
+        Ok(())
     }
     unsafe fn recurrence(&mut self, st: &mut State, b: usize, bl: [&Block; 2], subs: &[(usize, usize)], by_sub: usize) -> R<()> {
         let mut m = vec![];
@@ -431,6 +544,8 @@ impl Reader<'_> {
             let Mix::Gdp { inp, out, .. } = &bl[c].mix else { unreachable!() };
             m.push((inp.unpack(self.desk[c].dense[0]).map_err(e)?, out.unpack(self.desk[c].dense[1]).map_err(e)?));
         }
+        let outs = [0, 1].map(|c| match &bl[c].mix { Mix::Gdp { out, .. } | Mix::Dsa { out, .. } => out });
+        self.halves(outs)?;
         for (i, &(s, t)) in subs.iter().enumerate() {
             for c in 0..2 {
                 self.en.on(c)?;
@@ -441,19 +556,21 @@ impl Reader<'_> {
                 let (cst, state) = st.side[c].gdp[b].as_mut().unwrap();
                 let (gate, alpha) = (d.u.add(CH), d.u.add(CH + NH * DV));
                 k::gdp_chunk(d.u, LD as i32, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), d.step.add(3 * (by_sub + i)), gate, norm.as_ptr(), d.kv, d.o, NH as i32, t as i32, EPS).map_err(e)?;
-                self.mm(c, m[c].1, d.o, NH * DV, d.part, DIM, t, false)?;
+                self.last(c, m[c].1, d.o, t)?;
             }
-            self.mixed(bl, s, t)?;
+            self.send(s, t)?;
+            self.mixed(bl, i + 1 == subs.len())?;
         }
         Ok(())
     }
-    /// The mixer's output into the streams.
-    unsafe fn mixed(&mut self, bl: [&Block; 2], s: usize, t: usize) -> R<()> {
-        self.exchange(t)?;
-        for c in 0..2 {
-            self.en.on(c)?;
-            let d = &self.desk[c];
-            k::write(d.h.add(s * STREAMS * DIM), d.part, null(), bl[c].conn.keep.as_ptr(), bl[c].conn.write.as_ptr(), t as i32).map_err(e)?;
+    /// The mixer's output into the streams, of the runs that are due.
+    unsafe fn mixed(&mut self, bl: [&Block; 2], last: bool) -> R<()> {
+        while let Some((p, s, t)) = self.due(last)? {
+            for c in 0..2 {
+                self.en.on(c)?;
+                let d = &self.desk[c];
+                k::write(d.h.add(s * STREAMS * DIM), d.part[p], null(), bl[c].conn.keep.as_ptr(), bl[c].conn.write.as_ptr(), t as i32).map_err(e)?;
+            }
         }
         Ok(())
     }
@@ -482,6 +599,8 @@ impl Reader<'_> {
             };
             m.push([un(q)?, un(kv)?, un(out)?, un(iq)?, un(iw)?]);
         }
+        let outs = [0, 1].map(|c| match &bl[c].mix { Mix::Gdp { out, .. } | Mix::Dsa { out, .. } => out });
+        self.halves(outs)?;
         let top = DSA_TOPK;
         for (i, &(s, t)) in subs.iter().enumerate() {
             for c in 0..2 {
@@ -507,9 +626,10 @@ impl Reader<'_> {
                     }
                     k::attn(d.u.add(a * NA * AD), keys.as_ptr(), vals.as_ptr(), if sparse { d.sel } else { null() }, d.aw, top as i32, d.ap, PARTS as i32, d.o.add(a * NA * AD), NA as i32, step, bound as i32, n as i32, top as i32).map_err(e)?;
                 }
-                self.mm(c, out, d.o, NA * AD, d.part, DIM, t, false)?;
+                self.last(c, out, d.o, t)?;
             }
-            self.mixed(bl, s, t)?;
+            self.send(s, t)?;
+            self.mixed(bl, i + 1 == subs.len())?;
         }
         Ok(())
     }
@@ -667,21 +787,40 @@ impl Reader<'_> {
         Ok(())
     }
     /// Both cards' weighted sums of the experts, normalised, in `y`.
-    unsafe fn sums(&mut self, moe: [Option<&Moe>; 2], len: usize) -> R<()> {
+    unsafe fn send_sums(&mut self, len: usize) -> R<()> {
         for c in 0..2 {
             self.en.on(c)?;
             let d = &self.desk[c];
             k::mix(d.out, d.w, d.y, len as i32).map_err(e)?;
-            self.marks[1 - c].free_y.wait().map_err(e)?;
-            copy(self.desk[1 - c].far_y, d.y, len * LATENT)?;
-            self.marks[c].sent_y.record().map_err(e)?;
+            let side = self.side[c];
+            self.marks[c].made_y.record().map_err(e)?;
+            self.marks[c].made_y.wait_on(side).map_err(e)?;
+            self.marks[1 - c].free_y.wait_on(side).map_err(e)?;
+            cu::copy_on(side, self.far_y(c).cast(), d.y.cast(), len * LATENT * 4).map_err(e)?;
+            self.marks[c].sent_y.record_on(side).map_err(e)?;
         }
+        for c in (0..2).filter(|_| self.host.y.is_some()) {
+            self.en.on(c)?;
+            let (side, own) = (self.side_in[c], &self.marks[c]);
+            self.marks[1 - c].sent_y.wait_on(side).map_err(e)?;
+            own.summed_y.wait_on(side).map_err(e)?;
+            k::fetch(self.desk[c].far_y, self.far_y(1 - c), len * LATENT, side).map_err(e)?;
+            own.free_y.record_on(side).map_err(e)?;
+            own.got_y.record_on(side).map_err(e)?;
+        }
+        Ok(())
+    }
+    /// Both cards' experts in `y`, normalised.
+    unsafe fn sums(&mut self, moe: [Option<&Moe>; 2], len: usize) -> R<()> {
         for c in 0..2 {
             self.en.on(c)?;
             let d = &self.desk[c];
-            self.marks[1 - c].sent_y.wait().map_err(e)?;
+            self.marks[c].sent_y.wait().map_err(e)?;
+            let own = &self.marks[c];
+            let (here, done) = if self.host.y.is_some() { (&own.got_y, &own.summed_y) } else { (&self.marks[1 - c].sent_y, &own.free_y) };
+            here.wait().map_err(e)?;
             k::sum(d.y, d.far_y, d.y, (len * LATENT) as i32, 0).map_err(e)?;
-            self.marks[c].free_y.record().map_err(e)?;
+            done.record().map_err(e)?;
             k::rms(d.y, moe[c].unwrap().norm.as_ptr(), d.y, LATENT as i32, len as i32, EPS).map_err(e)?;
         }
         Ok(())
@@ -690,6 +829,7 @@ impl Reader<'_> {
     #[allow(clippy::too_many_arguments)]
     unsafe fn finish(&mut self, st: &mut State, subs: &[(usize, usize)], len: usize, pairs: usize, n: usize, by_sub: usize, old: usize) -> R<()> {
         let en = self.en;
+        self.other = None;
         let draft = [en.cards[0].draft.as_ref(), en.cards[1].draft.as_ref()];
         let mut m = vec![];
         for c in 0..2 {
@@ -718,17 +858,18 @@ impl Reader<'_> {
                 } else {
                     k::rms(x, dr.hnorm.as_ptr(), d.r, D, t as i32, EPS).map_err(e)?;
                 }
-                self.mm(c, m[c].0, d.r, DIM, d.part, DIM, t, false)?;
+                self.mm(c, m[c].0, d.r, DIM, self.part(c), DIM, t, false)?;
             }
             if draft[0].is_none() || !st.follow || t == 0 {
                 continue;
             }
-            self.exchange(t)?;
+            self.send(0, t)?;
+            let p = self.due(true)?.unwrap().0;
             for c in 0..2 {
                 en.on(c)?;
                 let (d, dr) = (&self.desk[c], draft[c].unwrap());
                 let Mix::Dsa { kn, .. } = &dr.mix else { unreachable!() };
-                k::rms(d.part, dr.norm.as_ptr(), d.r, D, t as i32, EPS).map_err(e)?;
+                k::rms(d.part[p], dr.norm.as_ptr(), d.r, D, t as i32, EPS).map_err(e)?;
                 self.caches(st, c, BLOCKS, m[c].1, kn, d.r, d.step.add(3 * step), t)?;
             }
         }

@@ -103,6 +103,12 @@ fn main() -> Result<(), String> {
         for how in [a2, run(chunk.max(256), 12)?, run(chunk.max(256) / 2 + 32, 12)?] {
             let e: Vec<String> = a.0.iter().zip(&how.0).zip(a.1.iter().zip(&how.1)).take_while(|(_, _)| true).map(|((x, y), (p, q))| format!("{:.1e}{}", rel(y, x), if p == q { "" } else { "*" })).collect();
             println!("against the first windows: logits {} (*: another token); tokens {:?} / {:?}; drafts {:?} / {:?}", e.join(" "), a.1, how.1, a.2, how.2);
+            // up to the first other token both have read the same text: how far apart are the two tokens there, against how far all logits moved?
+            if let Some(i) = (0..a.1.len()).find(|&i| a.1[i] != how.1[i]) {
+                let (x, y, p, q) = (&a.0[i], &how.0[i], a.1[i] as usize, how.1[i] as usize);
+                let moved = (x.iter().zip(y).map(|(x, y)| ((x - y) as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt();
+                println!("  first other token at {i}: {p} ahead of {q} by {:.3} there, by {:.3} here; logits moved by {moved:.3} (rms)", x[p] - x[q], y[p] - y[q]);
+            }
         }
     }
     if !read.is_empty() {

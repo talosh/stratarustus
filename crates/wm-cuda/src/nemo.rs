@@ -15,6 +15,7 @@ mod sys {
         pub fn nemo_matvec(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_has_tc() -> c_int;
         pub fn nemo_matvec8(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, base: u32, round: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_fetch(dst: *mut f32, host: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_head(w: *const u32, lo: usize, sc: *const u8, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, rows: c_int, t: c_int, base: u32, all: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_unpack8(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, base: u32, wex: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_unpack(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, top: c_int, s: *mut c_void) -> c_int;
@@ -75,17 +76,19 @@ pub struct Mat {
     pub rows: usize,
     pub k: usize,
     form: Form,
+    /// the same bytes in page-locked memory, for the other card
+    host: std::sync::OnceLock<(super::PinnedHost<u32>, super::PinnedHost<u8>)>,
 }
 impl Mat {
     /// [rows][k] BF16 bits to the current card.
     pub fn new(w: &[u16], k: usize) -> Result<Mat> {
         let (a, sc) = pack(w, k);
-        Ok(Mat { w: super::DeviceBuffer::from_slice(&a)?, sc: super::DeviceBuffer::from_slice(&sc)?, rows: w.len() / k, k, form: Form::Twelve(sc.iter().copied().max().unwrap_or(0)) })
+        Ok(Mat { w: super::DeviceBuffer::from_slice(&a)?, sc: super::DeviceBuffer::from_slice(&sc)?, rows: w.len() / k, k, form: Form::Twelve(sc.iter().copied().max().unwrap_or(0)), host: Default::default() })
     }
     /// The same in 8 bits a weight, which is lossy and needs tensor cores; `k` a multiple of 256.
     pub fn new8(w: &[u16], k: usize) -> Result<Mat> {
         let (a, sc, base) = pack8(w, k);
-        Ok(Mat { w: super::DeviceBuffer::from_slice(&a)?, sc: super::DeviceBuffer::from_slice(&sc)?, rows: w.len() / k, k, form: Form::Eight(base) })
+        Ok(Mat { w: super::DeviceBuffer::from_slice(&a)?, sc: super::DeviceBuffer::from_slice(&sc)?, rows: w.len() / k, k, form: Form::Eight(base), host: Default::default() })
     }
 }
 /// The output layer: rows of 3072, read in two passes where the card has tensor cores (kernels/nemo_chunk.cu, `mv4_k`).
@@ -239,7 +242,7 @@ pub fn has_tc() -> bool {
 pub struct Dense {
     w: *const u32,
     rows: usize,
-    k: usize,
+    pub k: usize,
     wex: i32,
 }
 impl Mat {
@@ -249,7 +252,29 @@ impl Mat {
     /// # Safety
     /// `to`: `dense_words()` words of this card, left alone while the result is in use.
     pub unsafe fn unpack(&self, to: *mut u32) -> Result<Dense> {
-        let (w, sc, rows, k) = (self.w.as_ptr(), self.sc.as_ptr(), self.rows as c_int, self.k as c_int);
+        self.unpack_from(self.w.as_ptr(), self.sc.as_ptr(), to)
+    }
+    /// Keeps a copy in page-locked memory, from where the other card can unpack it too. The matrix's card is the current one.
+    pub fn share(&self) -> Result<()> {
+        if self.host.get().is_none() {
+            let h = (super::PinnedHost::new(self.w.len())?, super::PinnedHost::new(self.sc.len())?);
+            super::copy_d2h_async(&h.0, 0, &self.w, self.w.len())?;
+            super::copy_d2h_async(&h.1, 0, &self.sc, self.sc.len())?;
+            super::stream_synchronize()?;
+            let _ = self.host.set(h);
+        }
+        Ok(())
+    }
+    /// `unpack` on the other card, after `share`.
+    ///
+    /// # Safety
+    /// As for `unpack`.
+    pub unsafe fn unpack_shared(&self, to: *mut u32) -> Result<Dense> {
+        let (w, sc) = self.host.get().expect("a shared matrix");
+        self.unpack_from(w.as_slice().as_ptr(), sc.as_slice().as_ptr(), to)
+    }
+    unsafe fn unpack_from(&self, w: *const u32, sc: *const u8, to: *mut u32) -> Result<Dense> {
+        let (rows, k) = (self.rows as c_int, self.k as c_int);
         let wex = match self.form {
             Form::Twelve(top) => {
                 ck(sys::nemo_unpack(w, sc, to, rows, k, top as c_int, cur_stream()))?;
@@ -272,6 +297,18 @@ impl Mat {
 pub unsafe fn mm(m: Dense, x: *const f32, ld: usize, xh: *mut u32, ex: *mut i32, y: *mut f32, ldy: usize, t: usize, round: bool) -> Result<()> {
     ck(sys::nemo_rows(x, ld as c_int, xh, ex, m.k as c_int, t as c_int, cur_stream()))?;
     mul(m, xh, ex, y, ldy, t, round)
+}
+/// `n` values (a multiple of 4) from page-locked host memory on stream `s`, beside what the card computes meanwhile.
+/// # Safety
+/// As for `matvec`; the events around it keep both places alive and unshared.
+pub unsafe fn fetch(dst: *mut f32, host: *const f32, n: usize, s: *mut c_void) -> Result<()> {
+    ck(sys::nemo_fetch(dst, host, n as c_int, s))
+}
+/// Rows for `mul`: xh [t to a multiple of 8][k / 2], ex as many.
+/// # Safety
+/// As for `matvec`.
+pub unsafe fn rows(x: *const f32, ld: usize, xh: *mut u32, ex: *mut i32, k: usize, t: usize) -> Result<()> {
+    ck(sys::nemo_rows(x, ld as c_int, xh, ex, k as c_int, t as c_int, cur_stream()))
 }
 /// `mm` for rows that are in `xh` already.
 /// # Safety

@@ -232,6 +232,10 @@ __global__ void __launch_bounds__(128) gdp_k(const float* __restrict__ u, int ld
         for (int r = 0; r < 8; ++r) p[r * DK] = m[r];
     }
 }
+// The same for much data on a stream beside the computing: few blocks, so that most of the card stays free for the kernels that run meanwhile. n: 16-byte words.
+__global__ void fetch_k(uint4* __restrict__ dst, const uint4* __restrict__ host, int n) {
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) dst[i] = host[i];
+}
 __global__ void pull_k(int* __restrict__ dst, const int* __restrict__ host, int n) {
     for (int i = blockIdx.x * 1024 + threadIdx.x, e = min(n, (int) (blockIdx.x + 1) * 1024); i < e; i += 256) dst[i] = host[i];
 }
@@ -917,6 +921,11 @@ int nemo_gdp_chunk(float* u, int ld, const float* conv, float* cbank, const floa
 // `n` words from page-locked host memory, read by the shader: a DMA copy would queue behind every expert copy already issued
 int nemo_pull(int* dst, const int* host, int n, void* s) {
     pull_k<<<blocks(n, 1024), 256, 0, AT(s)>>>(dst, host, n);
+    return (int) cudaGetLastError();
+}
+int nemo_fetch(float* dst, const float* host, int n, void* s) {
+    if (n % 4) return (int) cudaErrorInvalidValue;
+    fetch_k<<<min(64, blocks(n / 4, 256)), 256, 0, AT(s)>>>((uint4*) dst, (const uint4*) host, n / 4);
     return (int) cudaGetLastError();
 }
 int nemo_put(const float* x, int ld, uint16_t* cache, const int* pos, int width, int t, void* s) {

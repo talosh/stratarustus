@@ -494,6 +494,9 @@ pub fn synchronize() -> Result<()> {
 // &/&mut rules still govern which thread may enqueue work that writes it.
 unsafe impl<T: Copy> Send for DeviceBuffer<T> {}
 unsafe impl<T: Copy> Sync for DeviceBuffer<T> {}
+// SAFETY: page-locked memory is ordinary memory of the process, freed once; what the cards write there is ordered by events, as before
+unsafe impl<T: Copy + Send> Send for PinnedHost<T> {}
+unsafe impl<T: Copy + Sync> Sync for PinnedHost<T> {}
 
 /// A device allocation of `len` elements of T (plain-old-data only).
 pub mod mem;

@@ -56,7 +56,7 @@ On 16 GB a window of three rows takes ~16 ms: ~6.2 waiting for routings, 6-9 on 
 | N0 baseline | upstream's speed on this machine, interleaved, 24 and 16 GB (NC1-NC5) | Ultra done: 104 / 61.5 t/s with the drafter, 61 / 45 without; Unsloth open (NC4) |
 | N1 CPU reference | layers and logits agree with upstream's `--dump-taps`, greedy tokens equal | done at upstream's run-to-run noise (NM1); one check open |
 | N2 GPU decode, one token | every block against N1; greedy tokens equal | done (NM7): `wm-engine/src/nemo.rs`, `examples/nemo_run.rs`; one captured graph per card and token |
-| N3 prompt chunks | same state and tokens as N2; faster than upstream | works (NM17-NM23, `nemo/chunk.rs`, `nemo/bulk.rs`): 4K at 1,612-1,855 t/s for a new text, 16K at 1,766-1,883; without NVLink ~900 t/s so far (NM35); cards without tensor cores still read in windows |
+| N3 prompt chunks | same state and tokens as N2; faster than upstream | works (NM17-NM23, `nemo/chunk.rs`, `nemo/bulk.rs`): 4K at 1,612-1,855 t/s for a new text, 16K at 1,766-1,883; without NVLink 1,313-1,480, 16K at 1,500-1,600 (NM41); cards without tensor cores still read in windows |
 | N4 expert tier | 24 and 16 GB; tokens equal to all-resident | works (NM8, NM9): 70 t/s at 24 GB, 59 at 16 GB without a drafter; now 94-97 t/s without a drafter on true 16 GB (NM10-NM14) |
 | N5 serve | windows, checkpoints, paged KV, parking, background sessions; the Qwen4 serve tests pass on both models | |
 | N6 server | tokenizer = upstream's on a corpus, template = `mistral_common`, tool calls, compaction soak | |
@@ -70,7 +70,7 @@ Now: replies 113 t/s in ~18 ms steps (NM24); prompts in windows of 4 tokens, 100
 
 | # | Step | Expected | Quality |
 |---|---|---|---|
-| 1 | Chunked prompt reading through page-locked RAM. Exchange the last matrix's BF16 inputs instead of f32 partial sums (~324 KB a token instead of 1.1 MB); each card then computes both halves and adds them as now, so the result should be bitwise that of the NVLink path. The other card's halves (~565 MB) stay in RAM and are unpacked once a chunk; data comes in through a pulling kernel, never DMA behind expert copies | prompts 7-10x | same |
+| 1 | Chunked prompt reading through page-locked RAM | **built** (NM35, NM38-NM41): 256 -> 1,313-1,480 t/s at 4K. The last matrix's inputs travel as 16-bit rows beside the computing of the next 256 rows; a small kernel fetches them; each card multiplies both halves, the other one's unpacked from RAM (1.1 GB) | same |
 | 2 | Output layer in two passes | **built** (NM36), +4.5 %: the upper four bits of the 8-bit matrix for all tokens, the rest for those that can still win. Sampling (N5) needs its candidates exact too | same token |
 | 3 | Merge small kernels (router + latent-down, reads into products); send partial sums as they are computed. Launching earlier brings nothing (NM37) | ~-0.2 ms | same |
 | 4 | W1 of less-used experts in VRAM, W2 on the CPU (NM26) | -1 ms | same |
