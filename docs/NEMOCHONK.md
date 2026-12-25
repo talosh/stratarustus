@@ -49,7 +49,7 @@ Simulated RAM traffic a reply token: whole experts, rows 56 MB; columns 48 MB; h
 |---|---|---|
 | N0 baseline | upstream's speed on this machine, interleaved, 24 and 16 GB (NC1-NC5) | Ultra done: 104 / 61.5 t/s with the drafter, 61 / 45 without; Unsloth open (NC4) |
 | N1 CPU reference | layers and logits agree with upstream's `--dump-taps`, greedy tokens equal | done at upstream's run-to-run noise (NM1); one check open |
-| N2 GPU decode, one token | every block against N1; greedy tokens equal | kernels written and tested one by one (NM6) |
+| N2 GPU decode, one token | every block against N1; greedy tokens equal | done (NM7): `wm-engine/src/nemo.rs`, `examples/nemo_run.rs`; cold experts still on the slow exact CPU path |
 | N3 prompt chunks | same state and tokens as N2; faster than upstream | |
 | N4 expert tier | 24 and 16 GB; tokens equal to all-resident | |
 | N5 serve | windows, checkpoints, paged KV, parking, background sessions; the Qwen4 serve tests pass on both models | |
