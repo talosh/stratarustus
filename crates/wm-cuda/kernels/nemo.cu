@@ -432,38 +432,42 @@ __global__ void __launch_bounds__(32) route_k(const float* __restrict__ lg, cons
 }
 // Half an expert in one slot: codes of W1 [ff][768] (4 bits), its exponents [ff][24]; then W2 by columns as the host keeps it (chonk-cpu/src/cols.rs): codes
 // [ff][24 tiles][16], a tile = 32 rows, exponents [ff / 32][768]. 32 codes are 16 bytes as ggml has them: byte j holds code j (low) and code 16 + j (high).
-__device__ __forceinline__ float code(uint32_t n) {   // twice the weight, exact
-    const float m = (float) ((0xC8643210u >> ((n & 7u) << 2)) & 15u);
-    return n & 8u ? -m : m;
+// A code (sign, two exponent bits, one mantissa bit) is the top of a float: with the exponent field 0 .. 3 that float is the code's value times 2^-126, denormals
+// included, and no conversion is needed. The other factor carries 2^96 (exact: only its exponent grows), the group's scale the remaining 2^30.
+constexpr float UP96 = 0x1p96f;
+constexpr uint32_t EM = 0x01c00000u, SG = 0x80000000u;
+template <int AT>   // position of the code's lowest bit
+__device__ __forceinline__ float code(uint32_t c) {
+    const uint32_t a = AT <= 22 ? c << (AT <= 22 ? 22 - AT : 0) : c >> (AT > 22 ? AT - 22 : 0);
+    return __uint_as_float((a & EM) | ((c << (28 - AT)) & SG));
 }
+__device__ __forceinline__ float scale30(uint32_t e) { return __uint_as_float((e + 30u) << 23); }
 // blockIdx.y: job j = expert j % 10 of row j / 10; slot[j] < 0: not on this card (its output is zero, the host adds it). An expert that several rows use is read once,
 // by the first of its jobs. a [jobs][ff]
 template <int N>
 __device__ __forceinline__ void w1_rows(const uint8_t* e, const uint16_t (*xs)[LAT], const int* to, float* a, int ff) {
     const int r = blockIdx.x * 32 + (threadIdx.x >> 3), l = threadIdx.x & 7;
-    const uint4* w = (const uint4*) (e + (size_t) r * (LAT / 2));
-    const uint8_t* sc = e + (size_t) ff * (LAT / 2) + (size_t) r * (LAT / 32);
-    const uint4 v3[3] = {w[l], w[l + 8], w[l + 16]};
+    // a thread takes a word of each pair of blocks: the 8 threads of a row read 32 bytes side by side, and different banks of xs
+    const uint32_t* w = (const uint32_t*) (e + (size_t) r * (LAT / 2)) + l;
+    const uint8_t* sc = e + (size_t) ff * (LAT / 2) + (size_t) r * (LAT / 32) + (l >> 2);
     float s[N] = {};
+#pragma unroll 1
+    for (int p = 0; p < LAT / 64; p += 6) {
+        uint32_t v[6], d[6];
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int i = l + 8 * j;
-        const uint32_t v[4] = {v3[j].x, v3[j].y, v3[j].z, v3[j].w};
-        const float d = 0.5f * __uint_as_float((uint32_t) sc[i] << 23);
-        float g[N] = {};
+        for (int i = 0; i < 6; ++i) v[i] = w[(p + i) * 8], d[i] = sc[(p + i) * 2];
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const uint32_t c = v[q];
-            const float c0 = code(c), c1 = code(c >> 8), c2 = code(c >> 16), c3 = code(c >> 24), c4 = code(c >> 4), c5 = code(c >> 12), c6 = code(c >> 20), c7 = code(c >> 28);
+        for (int i = 0; i < 6; ++i) {
+            const uint32_t c = v[i];
+            const int at = (p + i) * 64 + (l >> 2) * 32 + (l & 3) * 4;
+            const float c0 = code<0>(c), c1 = code<8>(c), c2 = code<16>(c), c3 = code<24>(c), c4 = code<4>(c), c5 = code<12>(c), c6 = code<20>(c), c7 = code<28>(c);
 #pragma unroll
             for (int m = 0; m < N; ++m) {
-                const uint2 x = *(const uint2*) &xs[m][32 * i + 4 * q], y = *(const uint2*) &xs[m][32 * i + 16 + 4 * q];
-                g[m] += c0 * lo(x.x) + c1 * up(x.x) + c2 * lo(x.y) + c3 * up(x.y);
-                g[m] += c4 * lo(y.x) + c5 * up(y.x) + c6 * lo(y.y) + c7 * up(y.y);
+                const uint2 x = *(const uint2*) &xs[m][at], y = *(const uint2*) &xs[m][at + 16];
+                const float g = c0 * lo(x.x) + c1 * up(x.x) + c2 * lo(x.y) + c3 * up(x.y) + (c4 * lo(y.x) + c5 * up(y.x) + c6 * lo(y.y) + c7 * up(y.y));
+                s[m] = fmaf(g, scale30(d[i]), s[m]);
             }
         }
-#pragma unroll
-        for (int m = 0; m < N; ++m) s[m] += g[m] * d;
     }
 #pragma unroll
     for (int m = 0; m < N; ++m) {
@@ -486,7 +490,7 @@ __global__ void __launch_bounds__(256) w1_k(const uint8_t* __restrict__ pool, si
             to[n++] = i;
         }
     for (int m = 0; m < n; ++m)
-        for (int i = threadIdx.x; i < LAT; i += 256) xs[m][i] = (uint16_t) hi16(x[(size_t) (to[m] / TOP) * LAT + i]);
+        for (int i = threadIdx.x; i < LAT; i += 256) xs[m][i] = (uint16_t) hi16(x[(size_t) (to[m] / TOP) * LAT + i] * UP96);
     __syncthreads();
     const uint8_t* e = pool + slot_bytes * id;
     if (n == 1) w1_rows<1>(e, xs, to, a, ff);
@@ -531,15 +535,15 @@ __global__ void __launch_bounds__(96) w2_k(const uint8_t* __restrict__ pool, siz
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 if (q >= n) break;
-                const float x = as[c[q]];
-#pragma unroll
-                for (int b = 0; b < 4; ++b) f[b] = fmaf(code(v[q] >> (8 * b)), x, f[b]), f[4 + b] = fmaf(code(v[q] >> (8 * b + 4)), x, f[4 + b]);
+                const float x = as[c[q]] * UP96;
+                f[0] = fmaf(code<0>(v[q]), x, f[0]), f[1] = fmaf(code<8>(v[q]), x, f[1]), f[2] = fmaf(code<16>(v[q]), x, f[2]), f[3] = fmaf(code<24>(v[q]), x, f[3]);
+                f[4] = fmaf(code<4>(v[q]), x, f[4]), f[5] = fmaf(code<12>(v[q]), x, f[5]), f[6] = fmaf(code<20>(v[q]), x, f[6]), f[7] = fmaf(code<28>(v[q]), x, f[7]);
             }
         }
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
-            s[b] = fmaf(f[b], 0.5f * __uint_as_float(((e0 >> (8 * b)) & 255u) << 23), s[b]);
-            s[4 + b] = fmaf(f[4 + b], 0.5f * __uint_as_float(((e1 >> (8 * b)) & 255u) << 23), s[4 + b]);
+            s[b] = fmaf(f[b], scale30((e0 >> (8 * b)) & 255u), s[b]);
+            s[4 + b] = fmaf(f[4 + b], scale30((e1 >> (8 * b)) & 255u), s[4 + b]);
         }
     }
     float* o = part + ((size_t) j * W2P + blockIdx.x) * LAT + r0;

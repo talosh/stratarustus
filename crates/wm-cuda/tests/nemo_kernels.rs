@@ -189,7 +189,7 @@ fn experts_split_over_two_cards() {
     for half in 0..2 {
         let mut pool = vec![0u8; n * sb];
         (0..n).filter(|&j| slot[j] >= 0).for_each(|j| k::pack_expert(&ex[j].0, &ex[j].1, half * 2048, 2048, &mut pool[slot[j] as usize * sb..][..sb]));
-        let (mut a, mut part, mut y) = (zeros(n * 2048), zeros(n * 768), zeros(t * 768));
+        let (mut a, mut part, mut y) = (zeros(n * 2048), zeros(n * 8 * 768), zeros(t * 768));
         unsafe { k::experts(dev(&pool).as_ptr(), sb, dev(&slot).as_ptr(), w.as_ptr(), dev(&x).as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), y.as_mut_ptr(), 2048, t as i32).unwrap() };
         synchronize().unwrap();
         sum.iter_mut().zip(y.to_vec().unwrap()).for_each(|(s, y)| *s += y);
