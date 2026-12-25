@@ -59,19 +59,20 @@ unsafe fn madd_hi<const M: usize>(w: __m128i, x: &[*const i16; M], at: usize, su
     }
 }
 
+/// `GGML`: the file's own order (low nibbles hold weights 0-15 of a block, high nibbles 16-31); otherwise upstream's repacked one (low even, high odd).
 #[derive(Clone, Copy)]
-struct FMx {
+struct FMx<const GGML: bool> {
     w: *const u8,
     ws: usize,
     sc: *const u8,
     ss: usize,
 }
-impl Fmt for FMx {
+impl<const GGML: bool> Fmt for FMx<GGML> {
     const W: usize = 32;
     const UNIT: f32 = 0.5 / 256.0;
     #[inline(always)]
     fn perm(p: usize) -> usize {
-        2 * (p % 16) + p / 16 // low nibbles hold the even elements
+        if GGML { p } else { 2 * (p % 16) + p / 16 }
     }
     #[inline(always)]
     unsafe fn addr(self, row: usize, b: usize) -> *const u8 {
@@ -281,7 +282,7 @@ pub unsafe extern "C" fn chonk_rows(code: i32, mags: *const Mags, base: *const u
     }
     let (xs, outs) = (std::slice::from_raw_parts(xs, m), std::slice::from_raw_parts(outs, m));
     match code {
-        MX => rows(FMx { w: base, ws: k / 2, sc: base.add(rows_ as usize * (k / 2)), ss: k / 32 }, k, r0, n, xs, outs),
+        MX => rows(FMx::<false> { w: base, ws: k / 2, sc: base.add(rows_ as usize * (k / 2)), ss: k / 32 }, k, r0, n, xs, outs),
         S3 => rows(FS3 { w: base, ws: k / 256 * 102 }, k, r0, n, xs, outs),
         E8P => {
             // Read from the pool's shared copy, 12 threads were 7x slower (NC7): each lookup missed the core's own caches.
@@ -303,6 +304,15 @@ pub unsafe extern "C" fn chonk_mx_rows(w: *const u8, sc: *const u8, k: i32, n: i
     if m == 0 || m > MAX_M || k > MAX_K || k % 256 != 0 {
         return 0;
     }
-    rows(FMx { w, ws: k / 2, sc, ss: k / 32 }, k, 0, n, std::slice::from_raw_parts(xs, m), std::slice::from_raw_parts(outs, m));
+    rows(FMx::<false> { w, ws: k / 2, sc, ss: k / 32 }, k, 0, n, std::slice::from_raw_parts(xs, m), std::slice::from_raw_parts(outs, m));
     1
+}
+/// [`chonk_mx_rows`] for weights in ggml's order, one right-hand side: `out[i] = row i . x`.
+///
+/// # Safety
+/// `w` holds `out.len()` rows of `x.len() / 2` bytes, `sc` as many of `x.len() / 32`.
+pub unsafe fn mx_rows(w: *const u8, sc: *const u8, x: &[f32], out: &mut [f32]) {
+    let k = x.len();
+    assert!(k <= MAX_K && k % 256 == 0);
+    rows(FMx::<true> { w, ws: k / 2, sc, ss: k / 32 }, k, 0, out.len(), &[x.as_ptr()], &[out.as_mut_ptr()]);
 }

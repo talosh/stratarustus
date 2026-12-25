@@ -757,6 +757,17 @@ impl Event {
     pub fn synchronize(&self) -> Result<()> {
         ck(unsafe { sys::cudaEventSynchronize(self.0) })
     }
+    /// Whether the last record has been reached (never blocks).
+    pub fn reached(&self) -> Result<bool> {
+        extern "C" {
+            fn cudaEventQuery(e: *mut c_void) -> c_int;
+        }
+        // 600: cudaErrorNotReady
+        match unsafe { cudaEventQuery(self.0) } {
+            600 => Ok(false),
+            rc => ck(rc).map(|_| true),
+        }
+    }
     /// Record on stream `s` (C2: the KV copy stream).
     pub fn record_on(&self, s: *mut c_void) -> Result<()> {
         ck(unsafe { sys::cudaEventRecord(self.0, s) })

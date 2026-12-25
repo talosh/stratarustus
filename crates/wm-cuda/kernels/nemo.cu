@@ -461,6 +461,15 @@ __global__ void __launch_bounds__(256) wsum_k(const float* __restrict__ part, co
     for (int j = 0; j < TOP; ++j) s = fmaf(part[(size_t) (r * TOP + j) * LAT + i % LAT], w[r * TOP + j], s);
     y[i] = s;
 }
+// W2's columns as the host keeps them (chonk-cpu/src/cols.rs: codes [ff][24 tiles][16], a tile = 32 rows, exponents [ff / 32][768]) to a slot's rows
+__global__ void __launch_bounds__(256) w2_rows_k(const uint8_t* __restrict__ in, uint8_t* __restrict__ out, int ff) {
+    const int r = blockIdx.y, j = blockIdx.x * 256 + threadIdx.x;   // byte j of row r: columns c and c + 16
+    if (j < ff / 2) {
+        const int c = j / 16 * 32 + j % 16, at = r / 32 * 16 + r % 16, sh = r % 32 < 16 ? 0 : 4;
+        out[(size_t) r * (ff / 2) + j] = (uint8_t) (((in[(size_t) c * (LAT / 2) + at] >> sh) & 15) | (((in[(size_t) (c + 16) * (LAT / 2) + at] >> sh) & 15) << 4));
+    }
+    if (j < ff / 32) out[(size_t) LAT * (ff / 2) + (size_t) r * (ff / 32) + j] = in[(size_t) ff * (LAT / 2) + (size_t) j * LAT + r];
+}
 inline int blocks(int n, int b) { return (n + b - 1) / b; }
 }  // namespace
 
@@ -541,6 +550,10 @@ int nemo_experts(const uint8_t* pool, size_t slot_bytes, const int* slot, const 
     w1_k<<<dim3(ff / 32, TOP * t), 256, 0, AT(s)>>>(pool, slot_bytes, slot, x, a, ff);
     w2_k<<<dim3(LAT / 8, TOP * t), 256, 0, AT(s)>>>(pool, slot_bytes, slot, a, part, ff);
     wsum_k<<<blocks(t * LAT, 256), 256, 0, AT(s)>>>(part, w, y, t);
+    return (int) cudaGetLastError();
+}
+int nemo_w2_rows(const uint8_t* in, uint8_t* out, int ff, void* s) {
+    w2_rows_k<<<dim3(blocks(ff / 2, 256), LAT), 256, 0, AT(s)>>>(in, out, ff);
     return (int) cudaGetLastError();
 }
 }

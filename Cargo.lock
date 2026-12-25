@@ -441,6 +441,7 @@ dependencies = [
 name = "wm-engine"
 version = "0.1.0"
 dependencies = [
+ "chonk-cpu",
  "wm-core",
  "wm-cpu",
  "wm-cuda",

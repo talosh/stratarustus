@@ -27,7 +27,15 @@ mod sys {
         pub fn nemo_experts(
             pool: *const u8, slot_bytes: usize, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int, s: *mut c_void,
         ) -> c_int;
+        pub fn nemo_w2_rows(cols: *const u8, rows: *mut u8, ff: c_int, s: *mut c_void) -> c_int;
     }
+}
+
+/// `ff` columns of W2 in the host's column layout (`chonk_cpu::cols`) to the row layout of a slot's second half, on stream `s`.
+/// # Safety
+/// Both pointers are device memory of the current card, `slot_bytes(ff) / 2` bytes each, alive until `s` has run it.
+pub unsafe fn w2_rows_on(s: *mut c_void, cols: *const u8, rows: *mut u8, ff: usize) -> Result<()> {
+    ck(sys::nemo_w2_rows(cols, rows, ff as c_int, s))
 }
 
 pub const LATENT: usize = 768;

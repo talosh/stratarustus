@@ -54,7 +54,8 @@ fn main() -> Result<(), String> {
         logits = en.forward(&mut st, id, i + 1 == ids.len())?;
     }
     println!("prompt: {} tokens one by one, {:.1} ms each", ids.len() - n, t.elapsed().as_secs_f64() * 1e3 / (ids.len() - n).max(1) as f64);
-    st.used = [0; 2];
+    (st.used, st.time) = ([0; 2], [0.0; 3]);
+    let copies = en.copies();
     let (mut out, t) = (vec![], Instant::now());
     for i in 0..gen {
         let id = argmax(&logits) as u32;
@@ -65,6 +66,8 @@ fn main() -> Result<(), String> {
     }
     let s = t.elapsed().as_secs_f64() / (gen.max(2) - 1) as f64;
     println!("reply: {:.2} ms a token, {:.1} t/s; {:.1} % of its experts in VRAM", s * 1e3, 1.0 / s, 100.0 * (1.0 - st.used[1] as f64 / st.used[0].max(1) as f64));
+    let ms = |i: usize| st.time[i] * 1e3 / (gen.max(2) - 1) as f64;
+    println!("a token: {:.2} ms waiting for routings, {:.2} ms computing experts, {:.2} ms at the end; {:.1} experts copied", ms(0), ms(1), ms(2), (en.copies() - copies) as f64 / (gen.max(2) - 1) as f64);
     println!("ids {}", out.join(","));
     Ok(())
 }

@@ -203,3 +203,30 @@ fn experts_split_over_two_cards() {
     }
     near("experts, both halves", &sum, &want_y, 1e-3);
 }
+
+#[test]
+fn columns_become_rows() {
+    let Some(mut g) = start(6) else { return };
+    let mut mx = || -> Vec<u8> { (0..4096 * 768 / 32 * 17).map(|_| g.u() as u8).collect() };
+    let (w1, w2) = (mx(), mx());
+    // the host's layout, from the definition in chonk-cpu/src/cols.rs
+    let mut cols = vec![0u8; 4096 * 384 + 128 * 768];
+    for r in 0..768 {
+        for c in 0..4096 {
+            let b = &w2[r * 128 * 17 + c / 32 * 17..][..17];
+            let n = (b[1 + c % 16] >> if c % 32 < 16 { 0 } else { 4 }) & 15;
+            cols[c * 384 + r / 32 * 16 + r % 16] |= if r % 32 < 16 { n } else { n << 4 };
+            cols[4096 * 384 + c / 32 * 768 + r] = b[0];
+        }
+    }
+    let n = k::slot_bytes(2048);
+    for half in 0..2 {
+        let mut slot = vec![0u8; n];
+        k::pack_expert(&w1, &w2, half * 2048, 2048, &mut slot);
+        let part = [&cols[half * 2048 * 384..][..2048 * 384], &cols[4096 * 384 + half * 64 * 768..][..64 * 768]].concat();
+        let (d, mut o) = (dev(&part), dev(&vec![0u8; n / 2]));
+        unsafe { k::w2_rows_on(wm_cuda::cur_stream(), d.as_ptr(), o.as_mut_ptr(), 2048).unwrap() };
+        synchronize().unwrap();
+        assert!(o.to_vec().unwrap() == slot[n / 2..], "half {half}");
+    }
+}

@@ -6,7 +6,11 @@
 //!
 //! Router and experts read the streams before the block's mixer: the routing goes to the host first, the mixer is enqueued, and the host fills in the slots (and
 //! computes experts that are not in VRAM) meanwhile.
+pub mod pool;
+mod tier;
 use super::{e, R};
+use std::sync::Mutex;
+use std::time::Instant;
 use std::ptr::{null, null_mut};
 use wm_core::gguf::{GgufFile, TensorInfo};
 use wm_cuda::{self as cu, nemo as k, DeviceBuffer, Event, PinnedHost};
@@ -67,7 +71,6 @@ struct Card {
     head_read: Fb,
     head_norm: Fb,
     head: Wb,
-    pool: DeviceBuffer<u8>,
 }
 pub struct Nemo<'a> {
     files: &'a [GgufFile],
@@ -76,8 +79,7 @@ pub struct Nemo<'a> {
     cards: [Card; 2],
     /// block of each MoE layer
     moe: Vec<usize>,
-    /// slot of (MoE layer, expert) on both cards, -1: not in VRAM
-    slot: Vec<i32>,
+    tier: Mutex<tier::Tier>,
     pub slots: usize,
 }
 
@@ -215,7 +217,6 @@ impl Card {
             head_read: dev(&s.vec("hc_head_read.weight", STREAMS)?)?,
             head_norm: dev(&bfs(s.vec("output_norm.weight", DIM)?))?,
             head: dev(&s.mat("output.weight", DIM, VOCAB, &[half(VOCAB)], 0, DIM)?)?,
-            pool: DeviceBuffer::new(0).map_err(e)?,
         })
     }
 }
@@ -267,6 +268,8 @@ pub struct State {
     pub pos: usize,
     /// experts used / of those computed on the CPU
     pub used: [usize; 2],
+    /// seconds spent waiting for routings, computing experts, waiting for the end of tokens
+    pub time: [f64; 3],
     /// the three streams after each block (both cards'), when asked for
     pub taps: Option<Vec<[Vec<f32>; 2]>>,
 }
@@ -297,29 +300,25 @@ impl<'a> Nemo<'a> {
             let h = t.spawn(|| load(1));
             (load(0), h.join().unwrap())
         });
-        let mut cards = [c0?, c1?];
+        let cards = [c0?, c1?];
         let moe: Vec<usize> = (0..BLOCKS).filter(|&b| cards[0].blocks[b].ffn.as_ref().is_some_and(|f| f.moe.is_some())).collect();
         let sb = k::slot_bytes(FF);
         let mut slots = moe.len() * EXPERTS;
+        // WM_NEMO_CARD_MIB: as if the cards had this much memory
+        let card = std::env::var("WM_NEMO_CARD_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v << 20);
         for d in devs {
             cu::set_device(d).map_err(e)?;
-            slots = slots.min(cu::mem_info().0.saturating_sub(RESERVE) / sb);
+            let (free, total) = cu::mem_info();
+            slots = slots.min(free.saturating_sub(card.map_or(0, |c| total.saturating_sub(c)) + RESERVE) / sb);
         }
         if let Some(n) = std::env::var("WM_NEMO_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) {
             slots = slots.min(n);
         }
-        // expert 0 of every layer, then expert 1, ...
-        let mut slot = vec![-1i32; moe.len() * EXPERTS];
-        (0..slots).for_each(|i| slot[i % moe.len() * EXPERTS + i / moe.len()] = i as i32);
-        let (sr, mr) = (&s, &moe);
-        std::thread::scope(|t| {
-            let hs: Vec<_> = cards.iter_mut().enumerate().map(|(c, card)| t.spawn(move || fill(sr, mr, card, devs[c], c, slots))).collect();
-            hs.into_iter().try_for_each(|h| h.join().unwrap())
-        })?;
-        Ok(Nemo { files, devs, peer, cards, moe, slot, slots })
+        let tier = Mutex::new(tier::Tier::load(&s, &moe, devs, slots)?);
+        Ok(Nemo { files, devs, peer, cards, moe, tier, slots })
     }
     pub fn describe(&self) -> String {
-        format!("NemoChonk on cards {:?}, {}; {} of {} experts in VRAM", self.devs, if self.peer { "NVLink" } else { "exchange through the host" }, self.slots, self.slot.len())
+        format!("NemoChonk on cards {:?}, {}; {} of {} experts in VRAM", self.devs, if self.peer { "NVLink" } else { "exchange through the host" }, self.slots, self.moe.len() * EXPERTS)
     }
     /// An empty conversation of up to `cap` tokens.
     pub fn new_state(&self, cap: usize) -> R<State> {
@@ -374,8 +373,13 @@ impl<'a> Nemo<'a> {
             cap,
             pos: 0,
             used: [0; 2],
+            time: [0.0; 3],
             taps: None,
         })
+    }
+    /// Experts copied into VRAM since loading.
+    pub fn copies(&self) -> usize {
+        self.tier.lock().unwrap().copies
     }
     fn on(&self, c: usize) -> R<()> {
         cu::set_device(self.devs[c]).map_err(e)
@@ -478,13 +482,15 @@ impl<'a> Nemo<'a> {
         Ok(())
     }
     /// The routed experts of MoE layer `m`: each card's halves of those in VRAM, the rest on the CPU; their sum, normalised and projected, in `r`.
-    fn experts(&self, st: &mut State, m: usize) -> R<()> {
+    fn experts(&self, st: &mut State, tier: &mut tier::Tier, m: usize) -> R<()> {
         let b = self.moe[m];
+        let t0 = Instant::now();
         st.routed.synchronize().map_err(e)?;
+        st.time[0] += t0.elapsed().as_secs_f64();
         let mut cold = vec![];
         for j in 0..TOP {
-            let x = st.ids_h.as_slice()[j] as usize;
-            let s = self.slot[m * EXPERTS + x];
+            let x = m * EXPERTS + st.ids_h.as_slice()[j] as usize;
+            let s = tier.used(x);
             st.slot_h.as_mut_slice()[m * TOP + j] = s;
             if s < 0 {
                 cold.push((x, st.w_h.as_slice()[j]));
@@ -496,18 +502,14 @@ impl<'a> Nemo<'a> {
             self.on(c)?;
             let s = &mut st.side[c];
             cu::copy_h2d_async(&mut s.slot, &st.slot_h, m * TOP, TOP).map_err(e)?;
-            unsafe { k::experts(self.cards[c].pool.as_ptr(), k::slot_bytes(FF), s.slot.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), s.ye.as_mut_ptr(), FF as i32, 1) }.map_err(e)?;
+            unsafe { k::experts(tier.vram[c].as_ptr(), k::slot_bytes(FF), s.slot.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), s.ye.as_mut_ptr(), FF as i32, 1) }.map_err(e)?;
         }
         self.exchange(st, Sum::Experts)?;
         if !cold.is_empty() {
-            let src = Src(self.files);
-            let (w1, w2) = (src.raw(&format!("blk.{b}.ffn_up_exps.weight"))?.0, src.raw(&format!("blk.{b}.ffn_down_exps.weight"))?.0);
-            let n = w1.len() / EXPERTS;
-            let y = &mut st.miss_h.as_mut_slice()[m * LATENT..][..LATENT];
-            y.fill(0.0);
-            for (x, w) in cold.iter().copied() {
-                y.iter_mut().zip(rf::expert(&w1[x * n..][..n], &w2[x * n..][..n], st.lat_h.as_slice())).for_each(|(y, v)| *y += v * w);
-            }
+            let t0 = Instant::now();
+            let ex: Vec<(*const u8, f32)> = cold.iter().map(|&(x, w)| (tier.ram(x), w)).collect();
+            unsafe { tier.cpu.experts(&ex, st.lat_h.as_slice(), &mut st.miss_h.as_mut_slice()[m * LATENT..][..LATENT]) };
+            st.time[1] += t0.elapsed().as_secs_f64();
         }
         for c in 0..2 {
             self.on(c)?;
@@ -521,7 +523,7 @@ impl<'a> Nemo<'a> {
                 k::matvec(moe.up.as_ptr(), s.miss.as_ptr(), s.r.as_mut_ptr(), DIM as i32, LATENT as i32, 1, 1).map_err(e)?;
             }
         }
-        Ok(())
+        cold.iter().try_for_each(|c| tier.promote(c.0))
     }
     fn ffn(&self, st: &mut State, b: usize) -> R<()> {
         let f = |c: usize| self.cards[c].blocks[b].ffn.as_ref().unwrap();
@@ -566,6 +568,8 @@ impl<'a> Nemo<'a> {
         if let Some(t) = &mut st.taps {
             t.clear();
         }
+        let mut tier = self.tier.lock().unwrap();
+        tier.tick()?;
         let mut m = 0;
         for b in 0..BLOCKS {
             let ffn = self.cards[0].blocks[b].ffn.as_ref();
@@ -575,7 +579,7 @@ impl<'a> Nemo<'a> {
             }
             self.mixer(st, b)?;
             if moe {
-                self.experts(st, m)?;
+                self.experts(st, &mut tier, m)?;
                 m += 1;
             }
             if ffn.is_some() {
@@ -603,49 +607,13 @@ impl<'a> Nemo<'a> {
             }
         }
         // the next token reuses the pinned buffers
+        let t0 = Instant::now();
         for c in 0..2 {
             self.on(c)?;
             cu::stream_synchronize().map_err(e)?;
         }
+        st.time[2] += t0.elapsed().as_secs_f64();
         st.pos += 1;
         Ok(if head { [st.side[0].head_h.as_slice(), st.side[1].head_h.as_slice()].concat() } else { vec![] })
     }
-}
-
-/// Allocates the slot pool and copies card `c`'s halves of the first `slots` experts (in slot order) into it, 6 threads packing ahead of the copies.
-fn fill(s: &Src, moe: &[usize], card: &mut Card, d: i32, c: usize, slots: usize) -> R<()> {
-    cu::set_device(d).map_err(e)?;
-    let sb = k::slot_bytes(FF);
-    card.pool = DeviceBuffer::new(slots * sb).map_err(e)?;
-    let src: Vec<(&[u8], &[u8])> = moe
-        .iter()
-        .map(|b| {
-            let g = |t: &str| -> R<&[u8]> {
-                let (d, ty, n) = s.raw(&format!("blk.{b}.{t}.weight"))?;
-                if ty != 39 || n != INTER * LATENT * EXPERTS { Err(format!("blk.{b}.{t}: {n} values of type {ty}, expected MXFP4")) } else { Ok(d) }
-            };
-            Ok((g("ffn_up_exps")?, g("ffn_down_exps")?))
-        })
-        .collect::<R<_>>()?;
-    const BATCH: usize = 48;
-    let mut buf = PinnedHost::<u8>::new(BATCH * sb).map_err(e)?;
-    for s0 in (0..slots).step_by(BATCH) {
-        let n = BATCH.min(slots - s0);
-        std::thread::scope(|t| {
-            for (i, o) in buf.as_mut_slice()[..n * sb].chunks_mut(n.div_ceil(6) * sb).enumerate() {
-                let src = &src;
-                t.spawn(move || {
-                    for (j, o) in o.chunks_mut(sb).enumerate() {
-                        let at = s0 + i * n.div_ceil(6) + j;
-                        let ((w1, w2), x) = (src[at % src.len()], at / src.len());
-                        let b = w1.len() / EXPERTS;
-                        k::pack_expert(&w1[x * b..][..b], &w2[x * b..][..b], c * FF, FF, o);
-                    }
-                });
-            }
-        });
-        cu::copy_h2d_async(&mut card.pool.slice_mut(s0 * sb, n * sb), &buf, 0, n * sb).map_err(e)?;
-        cu::stream_synchronize().map_err(e)?;
-    }
-    Ok(())
 }
