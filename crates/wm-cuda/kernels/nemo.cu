@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 #include "cc.cuh"
+#include "xspin.cuh"
 
 namespace {
 constexpr int H = 3072, S = 3, DK = 128, DV = 64, HH = 3, LAT = 768, NE = 512, TOP = 10, AD = 256, ID = 128, IH = 4, PART = AD + 2;
@@ -219,13 +220,15 @@ __global__ void __launch_bounds__(64) gdp_norm_k(float* __restrict__ o, const fl
     o[i] = bf(g * inv * w[(blockIdx.x % nh) * DV + threadIdx.x]);
 }
 
-// ---- sparse attention. Caches are BF16: keys, values [n][256], indexer keys [n][128]. Row t sees positions 0 .. pos + t.
-__global__ void __launch_bounds__(256) put_k(const float* __restrict__ x, uint16_t* __restrict__ c, int n) {
+// ---- sparse attention. Caches are BF16: keys, values [n][256], indexer keys [n][128]. Row t sees positions 0 .. pos + t; pos is read from the device, so that a captured graph
+// serves a run of positions: its launches cover `bound` positions, blocks past the row's own do nothing.
+__global__ void __launch_bounds__(256) put_k(const float* __restrict__ x, uint16_t* __restrict__ c, const int* __restrict__ at, int width, int n) {
     const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) c[i] = (uint16_t) hi16(x[i]);
+    if (i < n) c[(size_t) *at * width + i] = (uint16_t) hi16(x[i]);
 }
 // score [t][n] = sum_h w[h] / sqrt(512) max(0, q[h] . key)
-__global__ void __launch_bounds__(256) iscore_k(const float* __restrict__ q, const float* __restrict__ w, const uint16_t* __restrict__ keys, float* __restrict__ score, int stride, int pos) {
+__global__ void __launch_bounds__(256) iscore_k(const float* __restrict__ q, const float* __restrict__ w, const uint16_t* __restrict__ keys, float* __restrict__ score, int stride, const int* __restrict__ at) {
+    const int pos = *at;
     __shared__ __align__(16) float qs[IH * ID];
     const int t = blockIdx.y, p = blockIdx.x * 32 + (threadIdx.x >> 3), l = threadIdx.x & 7;   // 32 keys a block, 8 threads a key
     for (int i = threadIdx.x; i < IH * ID; i += 256) qs[i] = q[(size_t) t * IH * ID + i];
@@ -258,7 +261,8 @@ __device__ __forceinline__ uint32_t okey(float x) {
     return b ^ ((uint32_t) ((int32_t) b >> 31) | 0x80000000u);
 }
 // the k best of row t's pos + t + 1 scores, ties to the lowest position; ascending positions
-__global__ void __launch_bounds__(1024) select_k(const float* __restrict__ score, int stride, int* __restrict__ sel, int pos, int k) {
+__global__ void __launch_bounds__(1024) select_k(const float* __restrict__ score, int stride, int* __restrict__ sel, const int* __restrict__ at, int k) {
+    const int pos = *at;
     __shared__ uint32_t hist[256], pre, rem;
     __shared__ int cnt[1024];
     const int t = blockIdx.x, n = pos + t + 1, id = threadIdx.x;
@@ -311,7 +315,8 @@ __global__ void __launch_bounds__(1024) select_k(const float* __restrict__ score
     }
 }
 // a [t][nh][i] = q . key / 16 for the i-th position seen; 32 positions a block, a warp for 4 of them
-__global__ void __launch_bounds__(256) ascore_k(const float* __restrict__ q, const uint16_t* __restrict__ keys, const int* __restrict__ sel, float* __restrict__ a, int nh, int stride, int pos, int k) {
+__global__ void __launch_bounds__(256) ascore_k(const float* __restrict__ q, const uint16_t* __restrict__ keys, const int* __restrict__ sel, float* __restrict__ a, int nh, int stride, const int* __restrict__ at, int k) {
+    const int pos = *at;
     const int t = blockIdx.y, i = blockIdx.x * 32 + (threadIdx.x >> 3), l = threadIdx.x & 7, n = sel ? k : pos + t + 1;
     if (i >= n) return;
     const int p = sel ? sel[(size_t) t * k + i] : i;
@@ -332,7 +337,8 @@ __global__ void __launch_bounds__(256) ascore_k(const float* __restrict__ q, con
     }
 }
 // one of `parts` runs of positions: its largest score, the sum of exp(score - largest) and the values weighted by it
-__global__ void __launch_bounds__(256) avalue_k(const float* __restrict__ a, const uint16_t* __restrict__ vals, const int* __restrict__ sel, float* __restrict__ part, int nh, int stride, int pos, int k, int parts) {
+__global__ void __launch_bounds__(256) avalue_k(const float* __restrict__ a, const uint16_t* __restrict__ vals, const int* __restrict__ sel, float* __restrict__ part, int nh, int stride, const int* __restrict__ at, int k, int parts) {
+    const int pos = *at;
     __shared__ float sh[8];
     const int c = blockIdx.x, h = blockIdx.y, t = h / nh, d = threadIdx.x, n = sel ? k : pos + t + 1;
     const int run = (n + parts - 1) / parts, i0 = min(n, c * run), i1 = min(n, i0 + run);
@@ -470,6 +476,86 @@ __global__ void __launch_bounds__(256) w2_rows_k(const uint8_t* __restrict__ in,
     }
     if (j < ff / 32) out[(size_t) LAT * (ff / 2) + (size_t) r * (ff / 32) + j] = in[(size_t) ff * (LAT / 2) + (size_t) j * LAT + r];
 }
+// ---- what lets a whole token run as one graph per card: the cards meet inside kernels (xspin.cuh), the CPU follows through flags in host memory.
+// The slots of the routed experts, from the host's table (it changes only between tokens). `tell`: the host gets the routing, and the experts' input when one of
+// them has no slot; then *flag = step[1], the token's number.
+__global__ void __launch_bounds__(256) lookup_k(const int* __restrict__ ids, const float* __restrict__ w, const float* __restrict__ lat, const int* __restrict__ step, const int* table,
+                                                int* __restrict__ slot, int t, int tell, int* ids_h, float* w_h, float* lat_h, volatile int* flag) {
+    __shared__ int cold;
+    const int i = threadIdx.x;
+    if (i == 0) cold = 0;
+    __syncthreads();
+    if (i < t * TOP) {
+        const int v = *(const volatile int*) (table + ids[i]);
+        slot[i] = v;
+        if (v < 0) atomicOr(&cold, 1);
+        if (tell) ids_h[i] = ids[i], w_h[i] = w[i];
+    }
+    __syncthreads();
+    if (!tell) return;
+    if (cold)
+        for (int j = i; j < t * LAT; j += 256) lat_h[j] = lat[j];
+    __threadfence_system();
+    __syncthreads();
+    if (i == 0) *flag = step[1];
+}
+// The routed experts' sum of both cards and of the CPU (when a slot is missing: once *ready is the token's number), normalised. One block a row.
+__global__ void __launch_bounds__(256) gather_k(const float* __restrict__ ye, float* tx, float* rx, int* late, const int* __restrict__ slot, const int* __restrict__ step, const volatile int* ready,
+                                                const float* miss, const float* __restrict__ norm, float* __restrict__ y, float eps) {
+    __shared__ float sh[8];
+    __shared__ int cold;
+    const int row = blockIdx.x, l = threadIdx.x;
+    const size_t at = (size_t) row * LAT + 4 * l;
+    if (l < LAT / 4) xstore4(tx + at, *(const float4*) (ye + at));
+    if (l == 0) {
+        int c = 0;
+        for (int j = 0; j < TOP; ++j) c |= slot[row * TOP + j] < 0;
+        if (c) {
+            const int want = step[1];
+            for (int n = 1; *ready != want; ++n)
+                if ((n & 4095) == 0 && (n >= XTRIES || *(volatile int*) late)) {
+                    *late = 1;
+                    break;
+                }
+            __threadfence_system();
+        }
+        cold = c;
+    }
+    __syncthreads();
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (l < LAT / 4) {
+        const float4 a = *(const float4*) (ye + at), b = xrecv4(rx + at, late);
+        v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        if (cold) {
+            const int4 m = xload4(miss + at);
+            v.x += __int_as_float(m.x), v.y += __int_as_float(m.y), v.z += __int_as_float(m.z), v.w += __int_as_float(m.w);
+        }
+    }
+    const float inv = rsqrtf(bsum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w, sh) / LAT + eps);
+    if (l < LAT / 4) {
+        const float4 n = ((const float4*) norm)[l];
+        *(float4*) (y + at) = make_float4(bf(v.x * inv * n.x), bf(v.y * inv * n.y), bf(v.z * inv * n.z), bf(v.w * inv * n.w));
+    }
+}
+// v = bf(own addend + the other card's); streams[r] = streams[r] keep[r] + write[r] (u + v), u may be null
+__global__ void __launch_bounds__(256) xwrite_k(float* __restrict__ h, const float* __restrict__ part, float* tx, float* rx, int* late, const float* __restrict__ u, const float* __restrict__ keep,
+                                                const float* __restrict__ wr) {
+    const int i = (blockIdx.x * 256 + threadIdx.x) * 4;   // 3 blocks a row
+    const float4 a = *(const float4*) (part + i);
+    xstore4(tx + i, a);
+    const float4 b = xrecv4(rx + i, late);
+    float4 d = make_float4(bf(a.x + b.x), bf(a.y + b.y), bf(a.z + b.z), bf(a.w + b.w));
+    if (u) {
+        const float4 r = *(const float4*) (u + i);
+        d.x = r.x + d.x, d.y = r.y + d.y, d.z = r.z + d.z, d.w = r.w + d.w;
+    }
+    float* p = h + (size_t) (i / H) * S * H + i % H;
+#pragma unroll
+    for (int r = 0; r < S; ++r) {
+        const float4 v = *(const float4*) (p + r * H);
+        *(float4*) (p + r * H) = make_float4(fmaf(v.x, keep[r], wr[r] * d.x), fmaf(v.y, keep[r], wr[r] * d.y), fmaf(v.z, keep[r], wr[r] * d.z), fmaf(v.w, keep[r], wr[r] * d.w));
+    }
+}
 inline int blocks(int n, int b) { return (n + b - 1) / b; }
 }  // namespace
 
@@ -521,20 +607,21 @@ int nemo_gdp(float* u, const float* conv, float* cst, float* cbank, const float*
     gdp_norm_k<<<nh * t, DV, 0, AT(s)>>>(o, gate, norm, nh, eps);
     return (int) cudaGetLastError();
 }
-int nemo_put(const float* x, uint16_t* cache, int n, void* s) {
-    put_k<<<blocks(n, 256), 256, 0, AT(s)>>>(x, cache, n);
+int nemo_put(const float* x, uint16_t* cache, const int* pos, int width, int n, void* s) {
+    put_k<<<blocks(n, 256), 256, 0, AT(s)>>>(x, cache, pos, width, n);
     return (int) cudaGetLastError();
 }
-// positions seen by rows pos .. pos + t - 1 when even the first has more than k; score [t][stride], sel [t][k]
-int nemo_select(const float* q, const float* w, const uint16_t* keys, float* score, int stride, int* sel, int pos, int t, int k, void* s) {
-    if (pos + 1 < k || stride < pos + t) return (int) cudaErrorInvalidValue;
-    iscore_k<<<dim3(blocks(pos + t, 32), t), 256, 0, AT(s)>>>(q, w, keys, score, stride, pos);
+// positions seen by rows pos .. pos + t - 1 when even the first has k or more; pos + t <= bound; score [t][stride], sel [t][k]
+int nemo_select(const float* q, const float* w, const uint16_t* keys, float* score, int stride, int* sel, const int* pos, int bound, int t, int k, void* s) {
+    if (bound < k || stride < bound) return (int) cudaErrorInvalidValue;
+    iscore_k<<<dim3(blocks(bound, 32), t), 256, 0, AT(s)>>>(q, w, keys, score, stride, pos);
     select_k<<<t, 1024, 0, AT(s)>>>(score, stride, sel, pos, k);
     return (int) cudaGetLastError();
 }
 // sel null: every position up to the row's own. a [t][nh][stride], part [t nh][parts][258]
-int nemo_attn(const float* q, const uint16_t* keys, const uint16_t* vals, const int* sel, float* a, int stride, float* part, int parts, float* o, int nh, int pos, int t, int k, void* s) {
-    const int n = sel ? k : pos + t;
+int nemo_attn(const float* q, const uint16_t* keys, const uint16_t* vals, const int* sel, float* a, int stride, float* part, int parts, float* o, int nh, const int* pos, int bound, int t, int k,
+              void* s) {
+    const int n = sel ? k : bound;
     if (stride < n) return (int) cudaErrorInvalidValue;
     ascore_k<<<dim3(blocks(n, 32), t), 256, 0, AT(s)>>>(q, keys, sel, a, nh, stride, pos, k);
     avalue_k<<<dim3(parts, nh * t), 256, 0, AT(s)>>>(a, vals, sel, part, nh, stride, pos, k, parts);
@@ -554,6 +641,18 @@ int nemo_experts(const uint8_t* pool, size_t slot_bytes, const int* slot, const 
 }
 int nemo_w2_rows(const uint8_t* in, uint8_t* out, int ff, void* s) {
     w2_rows_k<<<dim3(blocks(ff / 2, 256), LAT), 256, 0, AT(s)>>>(in, out, ff);
+    return (int) cudaGetLastError();
+}
+int nemo_lookup(const int* ids, const float* w, const float* lat, const int* step, const int* table, int* slot, int t, int tell, int* ids_h, float* w_h, float* lat_h, int* flag, void* s) {
+    lookup_k<<<1, 256, 0, AT(s)>>>(ids, w, lat, step, table, slot, t, tell, ids_h, w_h, lat_h, flag);
+    return (int) cudaGetLastError();
+}
+int nemo_gather(const float* ye, float* tx, float* rx, int* late, const int* slot, const int* step, const int* ready, const float* miss, const float* norm, float* y, int t, float eps, void* s) {
+    gather_k<<<t, 256, 0, AT(s)>>>(ye, tx, rx, late, slot, step, ready, miss, norm, y, eps);
+    return (int) cudaGetLastError();
+}
+int nemo_xwrite(float* h, const float* part, float* tx, float* rx, int* late, const float* u, const float* keep, const float* wr, int t, void* s) {
+    xwrite_k<<<t * H / 1024, 256, 0, AT(s)>>>(h, part, tx, rx, late, u, keep, wr);
     return (int) cudaGetLastError();
 }
 }

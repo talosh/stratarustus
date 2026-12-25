@@ -732,6 +732,58 @@ impl<T: Copy> Drop for PinnedHost<T> {
     }
 }
 
+/// Ordinary memory that is filled first and page-locked afterwards: for tens of GiB much faster than `PinnedHost`, whose pages one thread zeroes.
+pub struct LockedRam {
+    ptr: *mut u8,
+    len: usize,
+}
+// SAFETY: plain memory, written only through `&mut` while it is being filled.
+unsafe impl Send for LockedRam {}
+unsafe impl Sync for LockedRam {}
+extern "C" {
+    fn cudaHostRegister(p: *mut c_void, bytes: usize, flags: std::os::raw::c_uint) -> c_int;
+    fn cudaHostUnregister(p: *mut c_void) -> c_int;
+}
+impl LockedRam {
+    fn layout(len: usize) -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align(len.max(1).next_multiple_of(4096), 4096).unwrap()
+    }
+    /// `fill` gets the zeroed memory; its threads touch the pages first.
+    pub fn new(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<Self> {
+        // SAFETY: the layout has a size; the allocator returns null when it cannot serve it
+        let ptr = unsafe { std::alloc::alloc_zeroed(Self::layout(len)) };
+        assert!(!ptr.is_null(), "no {len} bytes of RAM");
+        let mut r = LockedRam { ptr, len: 0 };
+        fill(unsafe { std::slice::from_raw_parts_mut(ptr, len) });
+        // portable
+        let rc = unsafe { cudaHostRegister(ptr.cast(), Self::layout(len).size(), 1) };
+        if rc != 0 {
+            unsafe { std::alloc::dealloc(ptr, Self::layout(len)) };
+            std::mem::forget(r);
+            ck(rc)?;
+            unreachable!();
+        }
+        r.len = len;
+        Ok(r)
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+    /// Async copy of `n` bytes from `off` to `dst` on stream `s`.
+    pub fn copy_on(&self, s: *mut c_void, dst: &mut DeviceBuffer<u8>, off: usize, n: usize) -> Result<()> {
+        assert!(off + n <= self.len && n <= dst.len);
+        ck(unsafe { sys::cudaMemcpyAsync(dst.ptr, self.ptr.add(off) as *const c_void, n, 1, s) })
+    }
+}
+impl Drop for LockedRam {
+    fn drop(&mut self) {
+        unsafe {
+            cudaHostUnregister(self.ptr.cast());
+            std::alloc::dealloc(self.ptr, Self::layout(self.len));
+        }
+    }
+}
+
 /// A CUDA event without timing (for ordering, possibly across devices).
 pub struct Event(*mut c_void);
 impl Event {

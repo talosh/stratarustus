@@ -4,16 +4,18 @@
 //! values, and the two are exchanged and summed (a + b is the same number on both cards, so their streams stay bitwise equal). An expert is split along its 4096
 //! inner rows the same way. What has no useful split (router, latent projections, attention's one key / value head) runs on both cards.
 //!
-//! Router and experts read the streams before the block's mixer: the routing goes to the host first, the mixer is enqueued, and the host fills in the slots (and
-//! computes experts that are not in VRAM) meanwhile.
+//! A token is one captured graph per card, launched together: the cards wait for each other's addends inside kernels, and the host only follows the routings through
+//! flags in its memory. Router and experts read the streams before the block's mixer, and their sum is needed after the shared expert: an expert that is not in
+//! VRAM has that long to come from the CPU (`pool.rs`, `tier.rs`).
 pub mod pool;
 mod tier;
 use super::{e, R};
 use std::sync::Mutex;
 use std::time::Instant;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicI32, Ordering::*};
 use wm_core::gguf::{GgufFile, TensorInfo};
-use wm_cuda::{self as cu, nemo as k, DeviceBuffer, Event, PinnedHost};
+use wm_cuda::{self as cu, nemo as k, DeviceBuffer, Graph, PinnedHost};
 use wm_ref::nemo::{self as rf, AD, AHEADS, DIM, DK, DSA_TOPK, DV, EXPERTS, HEADS, HH, ID, IHEADS, INTER, LATENT, STREAMS, TOP, VOCAB};
 
 const BLOCKS: usize = 40;
@@ -80,6 +82,8 @@ pub struct Nemo<'a> {
     /// block of each MoE layer
     moe: Vec<usize>,
     tier: Mutex<tier::Tier>,
+    /// the slot pools on the cards
+    pool: [usize; 2],
     pub slots: usize,
 }
 
@@ -221,18 +225,31 @@ impl Card {
     }
 }
 
+/// Where the other card's addends arrive: this card's memory over NVLink, else the host's.
+enum Rx {
+    Card(DeviceBuffer<i32>),
+    Host(PinnedHost<i32>),
+}
+impl Rx {
+    fn ptr(&mut self) -> *mut f32 {
+        match self {
+            Rx::Card(b) => b.as_mut_ptr().cast(),
+            Rx::Host(b) => b.as_mut_slice().as_mut_ptr().cast(),
+        }
+    }
+}
 /// One card's part of a conversation: recurrence states and attention caches, and the buffers a token passes through.
 struct Side {
     gdp: Vec<Option<(Fb, Fb)>>,
     dsa: Vec<Option<(Wb, Wb, Wb)>>,
+    /// position and number of the token
+    step: DeviceBuffer<i32>,
     h: Fb,
     x: Fb,
     u: Fb,
     o: Fb,
-    /// this card's addend, the other card's (two in turn: the other card writes the next one while this one is still being summed)
     part: Fb,
-    other: [Fb; 2],
-    y: Fb,
+    rx: Rx,
     logit: Fb,
     ids: DeviceBuffer<i32>,
     w: Fb,
@@ -241,7 +258,7 @@ struct Side {
     ea: Fb,
     ep: Fb,
     ye: Fb,
-    miss: Fb,
+    yn: Fb,
     r: Fb,
     iq: Fb,
     iw: Fb,
@@ -250,39 +267,47 @@ struct Side {
     aw: Fb,
     ap: Fb,
     head: Fb,
-    sent: [Event; 2],
-    stage: [PinnedHost<f32>; 2],
     head_h: PinnedHost<f32>,
+    taps_h: PinnedHost<f32>,
+}
+/// What a captured graph is good for: positions below `bound` (all of them on the same side of `DSA_TOPK`), with the head, with taps.
+#[derive(Clone, Copy, PartialEq)]
+struct Key {
+    bound: usize,
+    head: bool,
+    taps: bool,
 }
 pub struct State {
+    /// dropped before the buffers they use
+    graphs: Vec<(Key, [Graph; 2])>,
     side: [Side; 2],
-    turn: usize,
     emb: PinnedHost<f32>,
+    step_h: PinnedHost<i32>,
+    /// per MoE layer: the routing, the experts' input, the CPU's share; `told` / `ready`: the number of the token they belong to
     ids_h: PinnedHost<i32>,
     w_h: PinnedHost<f32>,
     lat_h: PinnedHost<f32>,
-    routed: Event,
-    slot_h: PinnedHost<i32>,
     miss_h: PinnedHost<f32>,
+    told: PinnedHost<i32>,
+    ready: PinnedHost<i32>,
+    late: PinnedHost<i32>,
     cap: usize,
     pub pos: usize,
     /// experts used / of those computed on the CPU
     pub used: [usize; 2],
-    /// seconds spent waiting for routings, computing experts, waiting for the end of tokens
-    pub time: [f64; 3],
+    /// seconds spent launching, waiting for routings, computing experts, waiting for the end of tokens, on the tier
+    pub time: [f64; 5],
     /// the three streams after each block (both cards'), when asked for
     pub taps: Option<Vec<[Vec<f32>; 2]>>,
 }
-
-/// What to exchange: which addend, into which buffer.
-#[derive(Clone, Copy)]
-enum Sum {
-    Mixer,
-    Experts,
+fn atom(p: &PinnedHost<i32>, i: usize) -> &AtomicI32 {
+    // SAFETY: i is checked by the slice; the cards access the word with plain 32-bit loads and stores
+    unsafe { AtomicI32::from_ptr(p.as_slice()[i..].as_ptr() as *mut i32) }
 }
 
 impl<'a> Nemo<'a> {
-    pub fn load(files: &'a [GgufFile], devs: [i32; 2]) -> R<Self> {
+    /// `uses`: what `uses()` returned in an earlier run, to start with the right experts in VRAM (may be empty).
+    pub fn load(files: &'a [GgufFile], devs: [i32; 2], uses: &[f32]) -> R<Self> {
         let s = Src(files);
         if files.iter().find_map(|f| f.meta_str("general.architecture")) != Some("nemochonk") {
             return Err("not a nemochonk GGUF".into());
@@ -314,8 +339,9 @@ impl<'a> Nemo<'a> {
         if let Some(n) = std::env::var("WM_NEMO_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) {
             slots = slots.min(n);
         }
-        let tier = Mutex::new(tier::Tier::load(&s, &moe, devs, slots)?);
-        Ok(Nemo { files, devs, peer, cards, moe, tier, slots })
+        let tier = tier::Tier::load(&s, &moe, devs, slots, uses)?;
+        let pool = [tier.vram[0].as_ptr() as usize, tier.vram[1].as_ptr() as usize];
+        Ok(Nemo { files, devs, peer, cards, moe, tier: Mutex::new(tier), pool, slots })
     }
     pub fn describe(&self) -> String {
         format!("NemoChonk on cards {:?}, {}; {} of {} experts in VRAM", self.devs, if self.peer { "NVLink" } else { "exchange through the host" }, self.slots, self.moe.len() * EXPERTS)
@@ -329,13 +355,19 @@ impl<'a> Nemo<'a> {
             Ok(Side {
                 gdp: self.cards[c].blocks.iter().map(|b| if gdp(b) { Ok(Some((zeros(3 * CH)?, zeros(NH * DV * DK)?))) } else { Ok(None) }).collect::<R<_>>()?,
                 dsa: self.cards[c].blocks.iter().map(|b| if gdp(b) { Ok(None) } else { Ok(Some((u16z(cap * AD)?, u16z(cap * AD)?, u16z(cap * ID)?))) }).collect::<R<_>>()?,
+                step: dev(&[0i32; 2])?,
                 h: zeros(STREAMS * DIM)?,
                 x: zeros(DIM)?,
                 u: zeros((CH + NH * (DV + 1 + HH)).max(NA * AD).max(12288 / 2))?,
                 o: zeros((NH * DV).max(NA * AD))?,
                 part: zeros(DIM)?,
-                other: [zeros(DIM)?, zeros(DIM)?],
-                y: zeros(DIM)?,
+                rx: if self.peer {
+                    Rx::Card(dev(&vec![-1i32; 2 * DIM])?)
+                } else {
+                    let mut h = PinnedHost::new(2 * DIM).map_err(e)?;
+                    h.as_mut_slice().fill(-1);
+                    Rx::Host(h)
+                },
                 logit: zeros(EXPERTS)?,
                 ids: dev(&[0i32; TOP])?,
                 w: zeros(TOP)?,
@@ -344,7 +376,7 @@ impl<'a> Nemo<'a> {
                 ea: zeros(TOP * FF)?,
                 ep: zeros(TOP * LATENT)?,
                 ye: zeros(LATENT)?,
-                miss: zeros(LATENT)?,
+                yn: zeros(LATENT)?,
                 r: zeros(DIM)?,
                 iq: zeros(DIM.max(2 * AD + ID))?,
                 iw: zeros(IHEADS)?,
@@ -353,27 +385,33 @@ impl<'a> Nemo<'a> {
                 aw: zeros(NA * DSA_TOPK)?,
                 ap: zeros(NA * PARTS * (AD + 2))?,
                 head: zeros(VOCAB / 2)?,
-                sent: [Event::new().map_err(e)?, Event::new().map_err(e)?],
-                stage: [PinnedHost::new(DIM).map_err(e)?, PinnedHost::new(DIM).map_err(e)?],
                 head_h: PinnedHost::new(VOCAB / 2).map_err(e)?,
+                taps_h: PinnedHost::new(BLOCKS * STREAMS * DIM).map_err(e)?,
             })
         };
         let side = [side(0)?, side(1)?];
-        cu::set_device(self.devs[0]).map_err(e)?;
+        let flags = |n: usize| -> R<PinnedHost<i32>> {
+            let mut h = PinnedHost::new(n).map_err(e)?;
+            h.as_mut_slice().fill(0);
+            Ok(h)
+        };
+        let m = self.moe.len();
         Ok(State {
+            graphs: vec![],
             side,
-            turn: 0,
             emb: PinnedHost::new(STREAMS * DIM).map_err(e)?,
-            ids_h: PinnedHost::new(TOP).map_err(e)?,
-            w_h: PinnedHost::new(TOP).map_err(e)?,
-            lat_h: PinnedHost::new(LATENT).map_err(e)?,
-            routed: Event::new().map_err(e)?,
-            slot_h: PinnedHost::new(self.moe.len() * TOP).map_err(e)?,
-            miss_h: PinnedHost::new(self.moe.len() * LATENT).map_err(e)?,
+            step_h: flags(2)?,
+            ids_h: flags(m * TOP)?,
+            w_h: PinnedHost::new(m * TOP).map_err(e)?,
+            lat_h: PinnedHost::new(m * LATENT).map_err(e)?,
+            miss_h: PinnedHost::new(m * LATENT).map_err(e)?,
+            told: flags(m)?,
+            ready: flags(m)?,
+            late: flags(1)?,
             cap,
             pos: 0,
             used: [0; 2],
-            time: [0.0; 3],
+            time: [0.0; 5],
             taps: None,
         })
     }
@@ -381,172 +419,160 @@ impl<'a> Nemo<'a> {
     pub fn copies(&self) -> usize {
         self.tier.lock().unwrap().copies
     }
+    pub fn uses(&self) -> Vec<f32> {
+        self.tier.lock().unwrap().uses()
+    }
+    /// From now on at most `n` experts in VRAM.
+    pub fn limit(&mut self, n: usize) -> R<()> {
+        self.slots = self.slots.min(n);
+        self.tier.lock().unwrap().limit(n)
+    }
+    /// Experts that would fit on cards of `mib` MiB.
+    pub fn slots_for(&self, mib: usize) -> R<usize> {
+        let mut n = self.slots;
+        for c in 0..2 {
+            self.on(c)?;
+            let (free, total) = cu::mem_info();
+            // free now + this pool = free before it was made
+            n = n.min((free + self.slots * k::slot_bytes(FF)).saturating_sub(total.saturating_sub(mib << 20) + RESERVE) / k::slot_bytes(FF));
+        }
+        Ok(n)
+    }
     fn on(&self, c: usize) -> R<()> {
         cu::set_device(self.devs[c]).map_err(e)
     }
-    /// Both cards' addends to the other card, then the sum on each: `part` -> `y` (rounded) or `ye` -> `ye` (not rounded).
-    fn exchange(&self, st: &mut State, what: Sum) -> R<()> {
-        let t = st.turn;
-        st.turn ^= 1;
-        let n = if let Sum::Mixer = what { DIM } else { LATENT };
-        for c in 0..2 {
-            self.on(c)?;
-            let (a, b) = st.side.split_at_mut(1);
-            let (own, peer) = if c == 0 { (&mut a[0], &mut b[0]) } else { (&mut b[0], &mut a[0]) };
-            let src = if let Sum::Mixer = what { own.part.slice(0, n) } else { own.ye.slice(0, n) };
-            if self.peer {
-                cu::copy_d2d_async(&mut peer.other[t].slice_mut(0, n), &src).map_err(e)?;
-            } else {
-                cu::copy_d2h_async(&own.stage[t], 0, &src, n).map_err(e)?;
-            }
-            own.sent[t].record().map_err(e)?;
-        }
-        for c in 0..2 {
-            self.on(c)?;
-            let (a, b) = st.side.split_at_mut(1);
-            let (own, peer) = if c == 0 { (&mut a[0], &b[0]) } else { (&mut b[0], &a[0]) };
-            peer.sent[t].wait().map_err(e)?;
-            if !self.peer {
-                cu::copy_h2d_async(&mut own.other[t], &peer.stage[t], 0, n).map_err(e)?;
-            }
-            let (src, dst, round) = if let Sum::Mixer = what { (own.part.as_ptr(), own.y.as_mut_ptr(), 1) } else { (own.ye.as_ptr(), own.ye.as_mut_ptr(), 0) };
-            unsafe { k::sum(src, own.other[t].as_ptr(), dst, n as i32, round) }.map_err(e)?;
-        }
-        Ok(())
+    /// The graph of card `c`: every kernel of one token.
+    fn capture(&self, st: &mut State, c: usize, key: Key, table: *const i32) -> R<Graph> {
+        self.on(c)?;
+        cu::capture_begin().map_err(e)?;
+        let r = self.body(st, c, key, table);
+        let g = cu::capture_end().map_err(e);
+        r?;
+        g
     }
-    /// Routing and the experts' input, sent to the host from card 0.
-    fn route(&self, st: &mut State, b: usize) -> R<()> {
-        for c in 0..2 {
-            self.on(c)?;
-            let (m, s) = (self.cards[c].blocks[b].ffn.as_ref().unwrap().moe.as_ref().unwrap(), &mut st.side[c]);
+    fn body(&self, st: &mut State, c: usize, key: Key, table: *const i32) -> R<()> {
+        let (cd, d, t) = (&self.cards[c], DIM as i32, 1);
+        let (a, b) = st.side.split_at_mut(1);
+        let (s, other) = if c == 0 { (&mut a[0], &mut b[0]) } else { (&mut b[0], &mut a[0]) };
+        let (rx, tx, late) = (s.rx.ptr(), other.rx.ptr(), st.late.as_slice().as_ptr() as *mut i32);
+        // exchanges take the two places in turn; a token has an even number of them
+        let mut turn = 0;
+        let mut place = || {
+            turn ^= 1;
+            unsafe { (tx.add(turn * DIM), rx.add(turn * DIM)) }
+        };
+        cu::copy_h2d_async(&mut s.h, &st.emb, 0, STREAMS * DIM).map_err(e)?;
+        cu::copy_h2d_async(&mut s.step, &st.step_h, 0, 2).map_err(e)?;
+        let (step, h, x, u, o, part) = (s.step.as_ptr(), s.h.as_mut_ptr(), s.x.as_mut_ptr(), s.u.as_mut_ptr(), s.o.as_mut_ptr(), s.part.as_mut_ptr());
+        let mut m = 0;
+        for b in 0..BLOCKS {
+            let bl = &cd.blocks[b];
+            let moe = bl.ffn.as_ref().and_then(|f| f.moe.as_ref());
+            // SAFETY: all buffers belong to the engine or the state, which keep them as long as the graph; the sizes are the kernels'
             unsafe {
-                k::read(s.h.as_ptr(), m.read.as_ptr(), m.pre.as_ptr(), s.x.as_mut_ptr(), 1, EPS).map_err(e)?;
-                k::matvec(m.gate.as_ptr(), s.x.as_ptr(), s.logit.as_mut_ptr(), EXPERTS as i32, DIM as i32, 1, 0).map_err(e)?;
-                k::matvec(m.down.as_ptr(), s.x.as_ptr(), s.lat.as_mut_ptr(), LATENT as i32, DIM as i32, 1, 1).map_err(e)?;
-                k::route(s.logit.as_ptr(), m.bias.as_ptr(), s.ids.as_mut_ptr(), s.w.as_mut_ptr(), 1).map_err(e)?;
-            }
-            if c == 0 {
-                cu::copy_d2h_async(&st.ids_h, 0, &s.ids, TOP).map_err(e)?;
-                cu::copy_d2h_async(&st.w_h, 0, &s.w, TOP).map_err(e)?;
-                cu::copy_d2h_async(&st.lat_h, 0, &s.lat, LATENT).map_err(e)?;
-                st.routed.record().map_err(e)?;
-            }
-        }
-        Ok(())
-    }
-    fn mixer(&self, st: &mut State, b: usize) -> R<()> {
-        let pos = st.pos;
-        for c in 0..2 {
-            self.on(c)?;
-            let (bl, s) = (&self.cards[c].blocks[b], &mut st.side[c]);
-            let d = DIM as i32;
-            unsafe {
-                k::read(s.h.as_ptr(), bl.conn.read.as_ptr(), bl.norm.as_ptr(), s.x.as_mut_ptr(), 1, EPS).map_err(e)?;
-                let x = s.x.as_ptr();
+                if let Some(q) = moe {
+                    let host = |p: &PinnedHost<f32>, n: usize| (p.as_slice().as_ptr() as *mut f32).add(m * n);
+                    k::read(h, q.read.as_ptr(), q.pre.as_ptr(), x, t, EPS).map_err(e)?;
+                    k::matvec(q.gate.as_ptr(), x, s.logit.as_mut_ptr(), EXPERTS as i32, d, t, 0).map_err(e)?;
+                    k::matvec(q.down.as_ptr(), x, s.lat.as_mut_ptr(), LATENT as i32, d, t, 1).map_err(e)?;
+                    k::route(s.logit.as_ptr(), q.bias.as_ptr(), s.ids.as_mut_ptr(), s.w.as_mut_ptr(), t).map_err(e)?;
+                    let (ids_h, told) = ((st.ids_h.as_slice().as_ptr() as *mut i32).add(m * TOP), (st.told.as_slice().as_ptr() as *mut i32).add(m));
+                    k::lookup(s.ids.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), step, table.add(m * EXPERTS), s.slot.as_mut_ptr(), t, (c == 0) as i32, ids_h, host(&st.w_h, TOP), host(&st.lat_h, LATENT), told).map_err(e)?;
+                    k::experts(self.pool[c] as *const u8, k::slot_bytes(FF), s.slot.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), s.ye.as_mut_ptr(), FF as i32, t).map_err(e)?;
+                }
+                k::read(h, bl.conn.read.as_ptr(), bl.norm.as_ptr(), x, t, EPS).map_err(e)?;
                 match &bl.mix {
                     Mix::Gdp { inp, out, conv, a, dt, norm } => {
                         let (cst, state) = s.gdp[b].as_mut().unwrap();
-                        let u = s.u.as_mut_ptr();
-                        k::matvec(inp.as_ptr(), x, u, (CH + NH * (DV + 1 + HH)) as i32, d, 1, 1).map_err(e)?;
+                        k::matvec(inp.as_ptr(), x, u, (CH + NH * (DV + 1 + HH)) as i32, d, t, 1).map_err(e)?;
                         let (gate, alpha) = (u.add(CH), u.add(CH + NH * DV));
-                        k::gdp(u, conv.as_ptr(), cst.as_mut_ptr(), null_mut(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), null_mut(), gate, norm.as_ptr(), s.o.as_mut_ptr(), NH as i32, 1, EPS).map_err(e)?;
-                        k::matvec(out.as_ptr(), s.o.as_ptr(), s.part.as_mut_ptr(), d, (NH * DV) as i32, 1, 0).map_err(e)?;
+                        k::gdp(u, conv.as_ptr(), cst.as_mut_ptr(), null_mut(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), null_mut(), gate, norm.as_ptr(), o, NH as i32, t, EPS).map_err(e)?;
+                        k::matvec(out.as_ptr(), o, part, d, (NH * DV) as i32, t, 0).map_err(e)?;
                     }
                     Mix::Dsa { q, kv, out, iq, iw, kn, qn } => {
                         let (keys, vals, ik) = s.dsa[b].as_mut().unwrap();
-                        k::matvec(kv.as_ptr(), x, s.iq.as_mut_ptr(), (2 * AD + ID) as i32, d, 1, 1).map_err(e)?;
-                        k::put(s.iq.as_ptr(), keys.as_mut_ptr().add(pos * AD), AD as i32).map_err(e)?;
-                        k::put(s.iq.as_ptr().add(AD), vals.as_mut_ptr().add(pos * AD), AD as i32).map_err(e)?;
-                        k::layer_norm(s.iq.as_ptr().add(2 * AD), kn[0].as_ptr(), kn[1].as_ptr(), s.o.as_mut_ptr(), ID as i32, 1, LN_EPS).map_err(e)?;
-                        k::put(s.o.as_ptr(), ik.as_mut_ptr().add(pos * ID), ID as i32).map_err(e)?;
-                        let sparse = pos + 1 > DSA_TOPK;
+                        let (iqb, top, bound) = (s.iq.as_mut_ptr(), DSA_TOPK as i32, key.bound as i32);
+                        k::matvec(kv.as_ptr(), x, iqb, (2 * AD + ID) as i32, d, t, 1).map_err(e)?;
+                        k::put(iqb, keys.as_mut_ptr(), step, AD as i32, AD as i32).map_err(e)?;
+                        k::put(iqb.add(AD), vals.as_mut_ptr(), step, AD as i32, AD as i32).map_err(e)?;
+                        k::layer_norm(iqb.add(2 * AD), kn[0].as_ptr(), kn[1].as_ptr(), o, ID as i32, t, LN_EPS).map_err(e)?;
+                        k::put(o, ik.as_mut_ptr(), step, ID as i32, ID as i32).map_err(e)?;
+                        let sparse = key.bound > DSA_TOPK;
                         if sparse {
-                            k::layer_norm(x, qn[0].as_ptr(), qn[1].as_ptr(), s.iq.as_mut_ptr(), d, 1, LN_EPS).map_err(e)?;
-                            k::matvec(iq.as_ptr(), s.iq.as_ptr(), s.u.as_mut_ptr(), (IHEADS * ID) as i32, d, 1, 1).map_err(e)?;
-                            k::matvec(iw.as_ptr(), x, s.iw.as_mut_ptr(), IHEADS as i32, d, 1, 1).map_err(e)?;
-                            k::select(s.u.as_ptr(), s.iw.as_ptr(), ik.as_ptr(), s.score.as_mut_ptr(), st.cap.max(DSA_TOPK) as i32, s.sel.as_mut_ptr(), pos as i32, 1, DSA_TOPK as i32).map_err(e)?;
+                            k::layer_norm(x, qn[0].as_ptr(), qn[1].as_ptr(), iqb, d, t, LN_EPS).map_err(e)?;
+                            k::matvec(iq.as_ptr(), iqb, u, (IHEADS * ID) as i32, d, t, 1).map_err(e)?;
+                            k::matvec(iw.as_ptr(), x, s.iw.as_mut_ptr(), IHEADS as i32, d, t, 1).map_err(e)?;
+                            k::select(u, s.iw.as_ptr(), ik.as_ptr(), s.score.as_mut_ptr(), st.cap.max(DSA_TOPK) as i32, s.sel.as_mut_ptr(), step, bound, t, top).map_err(e)?;
                         }
-                        k::matvec(q.as_ptr(), x, s.u.as_mut_ptr(), (NA * AD) as i32, d, 1, 1).map_err(e)?;
-                        k::attn(s.u.as_ptr(), keys.as_ptr(), vals.as_ptr(), if sparse { s.sel.as_ptr() } else { null() }, s.aw.as_mut_ptr(), DSA_TOPK as i32, s.ap.as_mut_ptr(), PARTS as i32, s.o.as_mut_ptr(), NA as i32, pos as i32, 1, DSA_TOPK as i32).map_err(e)?;
-                        k::matvec(out.as_ptr(), s.o.as_ptr(), s.part.as_mut_ptr(), d, (NA * AD) as i32, 1, 0).map_err(e)?;
+                        k::matvec(q.as_ptr(), x, u, (NA * AD) as i32, d, t, 1).map_err(e)?;
+                        k::attn(u, keys.as_ptr(), vals.as_ptr(), if sparse { s.sel.as_ptr() } else { null() }, s.aw.as_mut_ptr(), top, s.ap.as_mut_ptr(), PARTS as i32, o, NA as i32, step, bound, t, top).map_err(e)?;
+                        k::matvec(out.as_ptr(), o, part, d, (NA * AD) as i32, t, 0).map_err(e)?;
                     }
                 }
-            }
-        }
-        self.exchange(st, Sum::Mixer)?;
-        for c in 0..2 {
-            self.on(c)?;
-            let (bl, s) = (&self.cards[c].blocks[b], &mut st.side[c]);
-            unsafe { k::write(s.h.as_mut_ptr(), s.y.as_ptr(), null(), bl.conn.keep.as_ptr(), bl.conn.write.as_ptr(), 1) }.map_err(e)?;
-        }
-        Ok(())
-    }
-    /// The routed experts of MoE layer `m`: each card's halves of those in VRAM, the rest on the CPU; their sum, normalised and projected, in `r`.
-    fn experts(&self, st: &mut State, tier: &mut tier::Tier, m: usize) -> R<()> {
-        let b = self.moe[m];
-        let t0 = Instant::now();
-        st.routed.synchronize().map_err(e)?;
-        st.time[0] += t0.elapsed().as_secs_f64();
-        let mut cold = vec![];
-        for j in 0..TOP {
-            let x = m * EXPERTS + st.ids_h.as_slice()[j] as usize;
-            let s = tier.used(x);
-            st.slot_h.as_mut_slice()[m * TOP + j] = s;
-            if s < 0 {
-                cold.push((x, st.w_h.as_slice()[j]));
-            }
-        }
-        st.used[0] += TOP;
-        st.used[1] += cold.len();
-        for c in 0..2 {
-            self.on(c)?;
-            let s = &mut st.side[c];
-            cu::copy_h2d_async(&mut s.slot, &st.slot_h, m * TOP, TOP).map_err(e)?;
-            unsafe { k::experts(tier.vram[c].as_ptr(), k::slot_bytes(FF), s.slot.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), s.ye.as_mut_ptr(), FF as i32, 1) }.map_err(e)?;
-        }
-        self.exchange(st, Sum::Experts)?;
-        if !cold.is_empty() {
-            let t0 = Instant::now();
-            let ex: Vec<(*const u8, f32)> = cold.iter().map(|&(x, w)| (tier.ram(x), w)).collect();
-            unsafe { tier.cpu.experts(&ex, st.lat_h.as_slice(), &mut st.miss_h.as_mut_slice()[m * LATENT..][..LATENT]) };
-            st.time[1] += t0.elapsed().as_secs_f64();
-        }
-        for c in 0..2 {
-            self.on(c)?;
-            let (moe, s) = (self.cards[c].blocks[b].ffn.as_ref().unwrap().moe.as_ref().unwrap(), &mut st.side[c]);
-            unsafe {
-                if !cold.is_empty() {
-                    cu::copy_h2d_async(&mut s.miss, &st.miss_h, m * LATENT, LATENT).map_err(e)?;
-                    k::sum(s.ye.as_ptr(), s.miss.as_ptr(), s.ye.as_mut_ptr(), LATENT as i32, 0).map_err(e)?;
+                let (to, from) = place();
+                k::xwrite(h, part, to, from, late, null(), bl.conn.keep.as_ptr(), bl.conn.write.as_ptr(), t).map_err(e)?;
+                if let Some(f) = &bl.ffn {
+                    let n = f.inter as i32;
+                    k::read(h, f.conn.read.as_ptr(), f.norm.as_ptr(), x, t, EPS).map_err(e)?;
+                    k::matvec(f.up.as_ptr(), x, u, n, d, t, 1).map_err(e)?;
+                    k::relu2(u, n * t).map_err(e)?;
+                    k::matvec(f.down.as_ptr(), u, part, d, n, t, 0).map_err(e)?;
+                    if let Some(q) = moe {
+                        let (to, from) = place();
+                        k::gather(s.ye.as_ptr(), to, from, late, s.slot.as_ptr(), step, st.ready.as_slice().as_ptr().add(m), st.miss_h.as_slice().as_ptr().add(m * LATENT), q.norm.as_ptr(), s.yn.as_mut_ptr(), t, EPS).map_err(e)?;
+                        k::matvec(q.up.as_ptr(), s.yn.as_ptr(), s.r.as_mut_ptr(), d, LATENT as i32, t, 1).map_err(e)?;
+                        m += 1;
+                    }
+                    let (to, from) = place();
+                    k::xwrite(h, part, to, from, late, if moe.is_some() { s.r.as_ptr() } else { null() }, f.conn.keep.as_ptr(), f.conn.write.as_ptr(), t).map_err(e)?;
                 }
-                k::rms(s.ye.as_ptr(), moe.norm.as_ptr(), s.miss.as_mut_ptr(), LATENT as i32, 1, EPS).map_err(e)?;
-                k::matvec(moe.up.as_ptr(), s.miss.as_ptr(), s.r.as_mut_ptr(), DIM as i32, LATENT as i32, 1, 1).map_err(e)?;
+            }
+            if key.taps {
+                cu::copy_d2h_async(&s.taps_h, b * STREAMS * DIM, &s.h, STREAMS * DIM).map_err(e)?;
             }
         }
-        cold.iter().try_for_each(|c| tier.promote(c.0))
-    }
-    fn ffn(&self, st: &mut State, b: usize) -> R<()> {
-        let f = |c: usize| self.cards[c].blocks[b].ffn.as_ref().unwrap();
-        for c in 0..2 {
-            self.on(c)?;
-            let (f, s) = (f(c), &mut st.side[c]);
-            let n = f.inter as i32;
+        if key.head {
             unsafe {
-                k::read(s.h.as_ptr(), f.conn.read.as_ptr(), f.norm.as_ptr(), s.x.as_mut_ptr(), 1, EPS).map_err(e)?;
-                k::matvec(f.up.as_ptr(), s.x.as_ptr(), s.u.as_mut_ptr(), n, DIM as i32, 1, 1).map_err(e)?;
-                k::relu2(s.u.as_mut_ptr(), n).map_err(e)?;
-                k::matvec(f.down.as_ptr(), s.u.as_ptr(), s.part.as_mut_ptr(), DIM as i32, n, 1, 0).map_err(e)?;
+                k::read(h, cd.head_read.as_ptr(), cd.head_norm.as_ptr(), x, t, EPS).map_err(e)?;
+                k::matvec(cd.head.as_ptr(), x, s.head.as_mut_ptr(), (VOCAB / 2) as i32, d, t, 0).map_err(e)?;
             }
+            cu::copy_d2h_async(&s.head_h, 0, &s.head, VOCAB / 2).map_err(e)?;
         }
-        self.exchange(st, Sum::Mixer)?;
-        for c in 0..2 {
-            self.on(c)?;
-            let (f, s) = (f(c), &mut st.side[c]);
-            // the reference adds the shared expert to the routed ones: u = routed, v = shared
-            let (u, v) = if f.moe.is_some() { (s.r.as_ptr(), s.y.as_ptr()) } else { (s.y.as_ptr(), null()) };
-            unsafe { k::write(s.h.as_mut_ptr(), u, v, f.conn.keep.as_ptr(), f.conn.write.as_ptr(), 1) }.map_err(e)?;
-        }
+        assert_eq!(turn, 0, "an odd number of exchanges");
         Ok(())
+    }
+    /// The host's part of a running token: follow the routings, compute what has no slot. Returns the experts it computed.
+    fn serve(&self, st: &mut State, tier: &mut tier::Tier, seq: i32) -> R<Vec<usize>> {
+        let mut cold = vec![];
+        for m in 0..self.moe.len() {
+            let t0 = Instant::now();
+            let mut n = 0u32;
+            while atom(&st.told, m).load(Acquire) != seq {
+                std::hint::spin_loop();
+                n += 1;
+                if n % 65536 == 0 && t0.elapsed().as_secs() >= 5 {
+                    return Err(format!("no routing from MoE layer {m} within 5 s"));
+                }
+            }
+            let t1 = Instant::now();
+            let mut ex = vec![];
+            for j in 0..TOP {
+                let x = m * EXPERTS + st.ids_h.as_slice()[m * TOP + j] as usize;
+                if tier.used(x) < 0 {
+                    ex.push((tier.ram(x), st.w_h.as_slice()[m * TOP + j]));
+                    cold.push(x);
+                }
+            }
+            if !ex.is_empty() {
+                unsafe { tier.cpu.experts(&ex, &st.lat_h.as_slice()[m * LATENT..][..LATENT], &mut st.miss_h.as_mut_slice()[m * LATENT..][..LATENT]) };
+                atom(&st.ready, m).store(seq, Release);
+            }
+            st.time[1] += (t1 - t0).as_secs_f64();
+            st.time[2] += t1.elapsed().as_secs_f64();
+        }
+        st.used[0] += self.moe.len() * TOP;
+        st.used[1] += cold.len();
+        Ok(cold)
     }
     /// Feed one token; its logits when `head` (else empty).
     pub fn forward(&self, st: &mut State, token: u32, head: bool) -> R<Vec<f32>> {
@@ -557,62 +583,51 @@ impl<'a> Nemo<'a> {
         if ty != BF16 {
             return Err("token_embd.weight: not BF16".into());
         }
+        let mut tier = self.tier.lock().unwrap();
+        let t0 = Instant::now();
+        tier.tick()?;
         let row = &emb[token as usize * DIM * 2..][..DIM * 2];
         for s in st.emb.as_mut_slice().chunks_mut(DIM) {
             s.iter_mut().zip(row.chunks_exact(2)).for_each(|(o, b)| *o = f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16));
         }
-        for c in 0..2 {
+        let n = st.pos + 1;
+        let bound = if n <= DSA_TOPK { n.next_multiple_of(256) } else { n.next_multiple_of(4096).min(st.cap) };
+        let key = Key { bound, head, taps: st.taps.is_some() };
+        let seq = st.step_h.as_slice()[1] % i32::MAX + 1;
+        st.step_h.as_mut_slice().copy_from_slice(&[st.pos as i32, seq]);
+        if !st.graphs.iter().any(|g| g.0 == key) {
+            st.graphs.retain(|g| g.0.bound == bound);
+            let g = [self.capture(st, 0, key, tier.table())?, self.capture(st, 1, key, tier.table())?];
+            st.graphs.push((key, g));
+        }
+        let t1 = Instant::now();
+        let g = &st.graphs.iter().find(|g| g.0 == key).unwrap().1;
+        for (c, g) in g.iter().enumerate() {
             self.on(c)?;
-            cu::copy_h2d_async(&mut st.side[c].h, &st.emb, 0, STREAMS * DIM).map_err(e)?;
+            g.launch().map_err(e)?;
         }
-        if let Some(t) = &mut st.taps {
-            t.clear();
+        st.time[0] += t1.elapsed().as_secs_f64();
+        let cold = self.serve(st, &mut tier, seq);
+        let t2 = Instant::now();
+        if cold.is_err() {
+            // let the cards run to their end
+            (0..self.moe.len()).for_each(|m| atom(&st.ready, m).store(seq, Release));
         }
-        let mut tier = self.tier.lock().unwrap();
-        tier.tick()?;
-        let mut m = 0;
-        for b in 0..BLOCKS {
-            let ffn = self.cards[0].blocks[b].ffn.as_ref();
-            let moe = ffn.is_some_and(|f| f.moe.is_some());
-            if moe {
-                self.route(st, b)?;
-            }
-            self.mixer(st, b)?;
-            if moe {
-                self.experts(st, &mut tier, m)?;
-                m += 1;
-            }
-            if ffn.is_some() {
-                self.ffn(st, b)?;
-            }
-            if st.taps.is_some() {
-                let mut v = [vec![], vec![]];
-                for (c, v) in v.iter_mut().enumerate() {
-                    self.on(c)?;
-                    cu::stream_synchronize().map_err(e)?;
-                    *v = st.side[c].h.to_vec().map_err(e)?;
-                }
-                st.taps.as_mut().unwrap().push(v);
-            }
-        }
-        for c in 0..2 {
-            self.on(c)?;
-            let (cd, s) = (&self.cards[c], &mut st.side[c]);
-            if head {
-                unsafe {
-                    k::read(s.h.as_ptr(), cd.head_read.as_ptr(), cd.head_norm.as_ptr(), s.x.as_mut_ptr(), 1, EPS).map_err(e)?;
-                    k::matvec(cd.head.as_ptr(), s.x.as_ptr(), s.head.as_mut_ptr(), (VOCAB / 2) as i32, DIM as i32, 1, 0).map_err(e)?;
-                }
-                cu::copy_d2h_async(&s.head_h, 0, &s.head, VOCAB / 2).map_err(e)?;
-            }
-        }
-        // the next token reuses the pinned buffers
-        let t0 = Instant::now();
         for c in 0..2 {
             self.on(c)?;
             cu::stream_synchronize().map_err(e)?;
         }
-        st.time[2] += t0.elapsed().as_secs_f64();
+        let cold = cold?;
+        if atom(&st.late, 0).load(Acquire) != 0 {
+            return Err("a card waited too long for the other one or for the CPU".into());
+        }
+        let t3 = Instant::now();
+        cold.into_iter().try_for_each(|x| tier.promote(x))?;
+        st.time[3] += (t3 - t2).as_secs_f64();
+        st.time[4] += (t1 - t0).as_secs_f64() + t3.elapsed().as_secs_f64();
+        if let Some(t) = &mut st.taps {
+            *t = (0..BLOCKS).map(|b| [0, 1].map(|c| st.side[c].taps_h.as_slice()[b * STREAMS * DIM..][..STREAMS * DIM].to_vec())).collect();
+        }
         st.pos += 1;
         Ok(if head { [st.side[0].head_h.as_slice(), st.side[1].head_h.as_slice()].concat() } else { vec![] })
     }

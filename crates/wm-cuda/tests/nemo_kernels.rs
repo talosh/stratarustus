@@ -139,17 +139,18 @@ fn sparse_attention() {
         let (keys, vals, ik) = (g.b(n * 256, 1.0), g.b(n * 256, 1.0), g.b(n * 128, 1.0));
         let (q, iq, iw) = (g.b(t * 4096, 1.0), g.b(t * 512, 1.0), g.b(t * 4, 1.0));
         let (pos, stride) = (n - t, n.max(2048));
+        let dp = dev(&[pos as i32]);
         let (dk, dv, di) = (dev(&u16s(&keys)), dev(&u16s(&vals)), dev(&u16s(&ik)));
         let (mut score, mut sel) = (zeros(t * stride), dev(&vec![-1i32; t * 2048]));
         let sparse = n > 2048;
         if sparse {
-            unsafe { k::select(dev(&iq).as_ptr(), dev(&iw).as_ptr(), di.as_ptr(), score.as_mut_ptr(), stride as i32, sel.as_mut_ptr(), pos as i32, t as i32, 2048).unwrap() };
+            unsafe { k::select(dev(&iq).as_ptr(), dev(&iw).as_ptr(), di.as_ptr(), score.as_mut_ptr(), stride as i32, sel.as_mut_ptr(), dp.as_ptr(), n as i32, t as i32, 2048).unwrap() };
             synchronize().unwrap();
         }
         let got = sel.to_vec().unwrap();
         let (dq, mut a, mut part, mut o) = (dev(&q), zeros(t * 16 * stride), zeros(t * 16 * 8 * 258), zeros(t * 4096));
         unsafe {
-            k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, o.as_mut_ptr(), 16, pos as i32, t as i32, 2048).unwrap()
+            k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, o.as_mut_ptr(), 16, dp.as_ptr(), n as i32, t as i32, 2048).unwrap()
         };
         let mut want = vec![];
         for i in 0..t {
