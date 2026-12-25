@@ -16,6 +16,8 @@ const ROWS: usize = 32;
 const ACT: usize = 4096;
 const BATCHES: usize = 12;
 const BATCH: usize = 16;
+/// Uses the CPU computes in a layer at most.
+const CPU: usize = 1024;
 const LD: usize = CH + NH * (DV + 1 + HH);
 const SLOT: usize = k::slot_bytes(FF);
 
@@ -114,6 +116,9 @@ struct Host {
     uses: PinnedHost<i32>,
     items: PinnedHost<Item>,
     ints: PinnedHost<i32>,
+    /// the CPU's inputs, every row's, and its outputs, a row a use
+    lat: PinnedHost<f32>,
+    out: PinnedHost<f32>,
 }
 struct Marks {
     /// addends of a place have been sent / read; the same for the experts' sums
@@ -122,6 +127,7 @@ struct Marks {
     sent_y: Event,
     free_y: Event,
     routed: Event,
+    lat: Event,
 }
 /// The staging ring. A thread per card issues its copies, because the driver blocks a caller whose stream holds too many: the launching thread must not be that one.
 struct Ring {
@@ -197,6 +203,10 @@ pub struct Read {
     /// copied before the routing was known, and of those not needed
     pub ahead: usize,
     pub wasted: usize,
+    /// computed by the CPU, for how many rows in all; seconds spent waiting for that
+    pub cpu: usize,
+    pub cpu_rows: usize,
+    pub cpu_wait: f64,
     /// experts copied for 1, 2, 3-4, 5-8, 9-16, 17-32 and more rows
     pub rows: [usize; 7],
 }
@@ -205,6 +215,8 @@ struct Reader<'a> {
     desk: [Desk; 2],
     marks: [Marks; 2],
     copies: Stager,
+    /// before `host`: its threads end before their buffers
+    cpu: bulk::Bulk,
     host: Host,
     /// first staging slot
     stage: usize,
@@ -214,6 +226,13 @@ struct Reader<'a> {
     /// experts of the next MoE layer that are on their way already, and their slots
     ahead: Vec<(usize, usize, usize)>,
     guess: bool,
+    /// an expert is copied ahead if that many uses are to be expected
+    least: f32,
+    /// missing experts with at most `few` uses are the CPU's
+    few: usize,
+    /// its uses in this layer: where they stand in `uses`, how many
+    mine: (usize, usize),
+    down: *mut std::ffi::c_void,
     stat: Read,
 }
 unsafe fn copy<T>(dst: *mut T, src: *const T, n: usize) -> R<()> {
@@ -243,14 +262,17 @@ impl<'a> Nemo<'a> {
             let marks = |c: usize| -> R<Marks> {
                 self.on(c)?;
                 let ev = || Event::new().map_err(e);
-                Ok(Marks { sent: [ev()?, ev()?], free: [ev()?, ev()?], sent_y: ev()?, free_y: ev()?, routed: ev()? })
+                Ok(Marks { sent: [ev()?, ev()?], free: [ev()?, ev()?], sent_y: ev()?, free_y: ev()?, routed: ev()?, lat: ev()? })
             };
             fn host<T: Copy>(n: usize) -> R<PinnedHost<T>> {
                 PinnedHost::new(n).map_err(e)
             }
             let layers = self.layers();
-            let host = Host { ids: host(n * TOP)?, uses: host(layers * n * TOP)?, items: host(layers * (n * TOP / 32 + EXPERTS))?, ints: host(3 * steps(n) + n + WIN)? };
-            let mut rd = Reader { en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), stat: Read::default() };
+            let host = Host { ids: host(n * TOP)?, uses: host(layers * n * TOP)?, items: host(layers * (n * TOP / 32 + EXPERTS))?, ints: host(3 * steps(n) + n + WIN)?, lat: host(n * LATENT)?, out: host(CPU * LATENT)? };
+            let var = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+            self.on(0)?;
+            let down = cu::aux_stream(1).map_err(e)?;
+            let mut rd = Reader { en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
             for t in toks.chunks(n) {
                 // SAFETY: the buffers lie in the lent slots and in `st`, both held until the streams are drained below
                 let r = unsafe { rd.chunk(st, &mut tier, t, n) };
@@ -345,6 +367,12 @@ impl Reader<'_> {
                 if c == 0 {
                     copy(mp(&self.host.ids, 0), d.ids, len * TOP)?;
                     self.marks[0].routed.record().map_err(e)?;
+                    if self.few > 0 {
+                        // beside the block's mixer
+                        self.marks[0].routed.wait_on(self.down).map_err(e)?;
+                        cu::copy_on(self.down, mp(&self.host.lat, 0).cast(), d.lat.cast(), len * LATENT * 4).map_err(e)?;
+                        self.marks[0].lat.record_on(self.down).map_err(e)?;
+                    }
                 }
             }
             match &bl[0].mix {
@@ -359,6 +387,7 @@ impl Reader<'_> {
                 if layer < en.layers() {
                     self.prefetch(tier, layer, len)?;
                 }
+                self.few(len)?;
                 self.sums(moe, len)?;
             }
             let mut m = vec![];
@@ -490,7 +519,7 @@ impl Reader<'_> {
         if !self.guess {
             return Ok(());
         }
-        let list = tier.likely(layer, len, BATCHES * BATCH);
+        let list = tier.likely(layer, len, self.least, BATCHES * BATCH);
         for (i, l) in list.chunks(BATCH).enumerate() {
             let b = self.batch + i;
             let l: Vec<(usize, usize)> = l.iter().enumerate().map(|(j, &x)| (layer * EXPERTS + x, self.stage + b % BATCHES * BATCH + j)).collect();
@@ -523,6 +552,15 @@ impl Reader<'_> {
                 _ => {}
             }
         }
+        // the CPU's: those with the fewest uses
+        let mut own = vec![];
+        if self.few > 0 {
+            miss.sort_by_key(|&x| (count[x], x));
+            let mut left = CPU;
+            let n = miss.iter().take_while(|&&x| count[x] <= self.few && left.checked_sub(count[x]).map(|l| left = l).is_some()).count();
+            own = miss.drain(..n).collect::<Vec<usize>>();
+            miss.sort_unstable();
+        }
         let staged = self.ahead.iter().filter(|a| count[a.0] > 0).count();
         order.extend(self.ahead.iter().filter(|a| count[a.0] > 0).map(|&(x, s, b)| (x, s, Some(b))));
         order.extend(miss.iter().enumerate().map(|(j, &x)| (x, self.stage + (next + j / BATCH) % BATCHES * BATCH + j % BATCH, Some(next + j / BATCH))));
@@ -538,12 +576,30 @@ impl Reader<'_> {
             first[x] = sum;
             sum += count[x];
         }
+        self.mine = (sum, 0);
+        for &x in &own {
+            first[x] = sum;
+            sum += count[x];
+        }
+        self.mine.1 = sum - self.mine.0;
         let (cap_u, cap_i) = (n * TOP, n * TOP / 32 + EXPERTS);
         let uses = &mut self.host.uses.as_mut_slice()[layer * cap_u..][..len * TOP];
         let mut at = first;
         for (u, &x) in ids.iter().enumerate() {
             uses[at[x as usize]] = u as i32;
             at[x as usize] += 1;
+        }
+        if !own.is_empty() {
+            self.marks[0].lat.synchronize().map_err(e)?;
+            let (x0, y0) = (self.host.lat.as_slice().as_ptr(), self.host.out.as_mut_slice().as_mut_ptr());
+            let job = |&x: &usize| bulk::Job {
+                w: tier.ram(layer * EXPERTS + x),
+                x: uses[first[x]..][..count[x]].iter().map(|&u| x0.add(u as usize / TOP * LATENT)).collect(),
+                y: y0.add((first[x] - self.mine.0) * LATENT),
+            };
+            self.cpu.start(own.iter().rev().map(job).collect());
+            self.stat.cpu += own.len();
+            self.stat.cpu_rows += self.mine.1;
         }
         // calls: runs of items with at most ACT uses; a missing expert has the slot of its batch
         struct Call { items: std::ops::Range<usize>, base: usize, batch: Option<usize> }
@@ -590,6 +646,23 @@ impl Reader<'_> {
         self.batch = next + copies.len();
         self.stat.wait += (t1 - t0).as_secs_f64();
         self.stat.plan += t1.elapsed().as_secs_f64();
+        Ok(())
+    }
+    /// The CPU's outputs, on card 0; card 1's halves of them are zero.
+    unsafe fn few(&mut self, len: usize) -> R<()> {
+        let (at, n) = self.mine;
+        debug_assert!(at + n <= len * TOP);
+        if n == 0 {
+            return Ok(());
+        }
+        let t = Instant::now();
+        self.cpu.finish();
+        self.stat.cpu_wait += t.elapsed().as_secs_f64();
+        for c in 0..2 {
+            self.en.on(c)?;
+            let d = &self.desk[c];
+            k::place(d.out, d.uses.add(at), if c == 0 { self.host.out.as_slice().as_ptr() } else { null() }, n as i32).map_err(e)?;
+        }
         Ok(())
     }
     /// Both cards' weighted sums of the experts, normalised, in `y`.

@@ -922,6 +922,12 @@ pub unsafe fn copy_raw(dst: *mut c_void, src: *const c_void, n: usize) -> Result
     ck(sys::cudaMemcpyAsync(dst, src, n, 4, cur_stream()))
 }
 
+/// `copy_raw` on stream `s`.
+/// # Safety
+/// As for `copy_raw`.
+pub unsafe fn copy_on(s: *mut c_void, dst: *mut c_void, src: *const c_void, n: usize) -> Result<()> {
+    ck(sys::cudaMemcpyAsync(dst, src, n, 4, s))
+}
 /// Two-card exchange synchronised on the devices (E042, kernels/xchg.cu): `put` on card c publishes its partial,
 /// `inject` on card c waits for the other card's partial and applies the hyper-connection write
 /// `h[s] += inj[s] * (own + other)`. No host events: each card may be driven by its own host thread. Bit-identical

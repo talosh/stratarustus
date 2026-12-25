@@ -4,6 +4,7 @@
 //! `--tier HL:GAIN:SPARE[:GATE]` (repeatable): the same with each of these settings of the expert tier.
 //! `--chunk N`: prompts are read N tokens at a time (all but the last token) when they have more than 256, not in windows; `--agree N`: the first N tokens of the first prompt read both ways, and what follows compared.
 //! `--read N,..`: only reads every prompt in chunks of each size, `--rounds` times, prompt after prompt, on cards of `--cards` (first value).
+//! `--sweep 'A=1 B=2,A=3'`: with `--read`, every read once under each of these environments.
 //! `--trace FILE`: the routing of every window of the replies, as lines "kept rows expert ..".
 //! `--check` feeds windows with wrong tokens behind the right ones and drops those. `--drafts`: answers once with each number of drafted tokens a window.
 //! `--uses`: expert use of earlier runs, read at the start (which experts go into VRAM) and written at the end.
@@ -20,6 +21,7 @@ fn main() -> Result<(), String> {
     let (mut prompts, mut devs, mut check, mut gen, mut ctx, mut files) = (vec![], [0, 1], 0usize, 32usize, 32768usize, vec![]);
     let (mut tiers, mut trace, mut traced): (Vec<Vec<f64>>, _, _) = (vec![], None, String::new());
     let (mut chunk, mut agree, mut read) = (0usize, 0usize, vec![]);
+    let mut sweep = vec![String::new()];
     let (mut cards, mut rounds, mut uses, mut drafts) = (vec![], 1, None, vec![0]);
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
@@ -30,6 +32,7 @@ fn main() -> Result<(), String> {
             "--devs" => { let v = list(a.next())?; devs = [v[0] as i32, v[1] as i32] }
             "--cards" => cards = list(a.next())?,
             "--drafts" => drafts = list(a.next())?,
+            "--sweep" => sweep = a.next().ok_or("--sweep SETTINGS")?.split(',').map(String::from).collect(),
             "--read" => read = list(a.next())?,
             "--tier" => tiers.push(a.next().ok_or("--tier")?.split(':').map(|v| v.parse().map_err(|e| format!("--tier: {e}"))).collect::<Result<_, _>>()?),
             "--trace" => trace = a.next(),
@@ -104,11 +107,14 @@ fn main() -> Result<(), String> {
     }
     if !read.is_empty() {
         for (r, &n) in (0..rounds).flat_map(|r| read.iter().map(move |n| (r, n))) {
-            for ids in &prompts {
-                let mut st = en.new_state(ctx)?;
-                let t = Instant::now();
-                let s = en.read(&mut st, &ids[..ids.len() - 1], n as usize)?;
-                println!("round {r} chunks of {n}: {} tokens at {:.0} t/s; {s:.2?}", ids.len() - 1, (ids.len() - 1) as f64 / t.elapsed().as_secs_f64());
+            for (p, ids) in prompts.iter().enumerate() {
+                for set in &sweep {
+                    set.split_whitespace().filter_map(|v| v.split_once('=')).for_each(|(k, v)| std::env::set_var(k, v));
+                    let mut st = en.new_state(ctx)?;
+                    let t = Instant::now();
+                    let s = en.read(&mut st, &ids[..ids.len() - 1], n as usize)?;
+                    println!("round {r} chunks of {n} prompt {p} [{set}]: {} tokens at {:.0} t/s; {s:.2?}", ids.len() - 1, (ids.len() - 1) as f64 / t.elapsed().as_secs_f64());
+                }
             }
         }
         return Ok(());

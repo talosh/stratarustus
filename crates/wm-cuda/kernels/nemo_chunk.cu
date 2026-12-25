@@ -303,6 +303,11 @@ __global__ void __launch_bounds__(256) mix_k(const float* __restrict__ out, cons
     for (int j = 0; j < TOP; ++j) s = fmaf(v[j], w[r * TOP + j], s);
     y[i] = s;
 }
+// out [uses[i]][768] = v [i][768], read from page-locked host memory; without v: zero
+__global__ void place_k(float* __restrict__ out, const int* __restrict__ uses, const float* __restrict__ v) {
+    float* o = out + (size_t) uses[blockIdx.x] * LAT;
+    for (int i = threadIdx.x; i < LAT; i += 256) o[i] = v ? v[(size_t) blockIdx.x * LAT + i] : 0.f;
+}
 inline int blocks(int n, int b) { return (n + b - 1) / b; }
 }  // namespace
 
@@ -334,6 +339,10 @@ int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, 
     if (ff % 128) return (int) cudaErrorInvalidValue;
     expert_k<true><<<dim3(ff / MR, n), 256, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a, out, ff);
     expert_k<false><<<dim3(LAT / MR, n), 256, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a, out, ff);
+    return (int) cudaGetLastError();
+}
+int nemo_place(float* out, const int* uses, const float* v, int n, void* s) {
+    place_k<<<n, 256, 0, AT(s)>>>(out, uses, v);
     return (int) cudaGetLastError();
 }
 int nemo_mix(const float* out, const float* w, float* y, int t, void* s) {

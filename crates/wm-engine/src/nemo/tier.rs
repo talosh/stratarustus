@@ -269,10 +269,10 @@ impl Tier {
         self.heat.iter_mut().for_each(|h| *h /= unit);
         self.unit = 1.0;
     }
-    /// Experts of MoE layer `layer` without a slot that `rows` tokens will more likely use than not, by all uses so far; the likeliest first, at most `n`.
-    pub fn likely(&self, layer: usize, rows: usize, n: usize) -> Vec<usize> {
+    /// Experts of MoE layer `layer` without a slot that `rows` tokens will use at least `least` times, by all uses so far; the likeliest first, at most `n`.
+    pub fn likely(&self, layer: usize, rows: usize, least: f32, n: usize) -> Vec<usize> {
         let at = layer * EXPERTS;
-        let least = 0.7 * self.tokens.max(1.0) / rows as f32;
+        let least = least * self.tokens.max(1.0) / rows as f32;
         let mut v: Vec<usize> = (0..EXPERTS).filter(|&x| self.slot.as_slice()[at + x] < 0 && self.uses[at + x] >= least).collect();
         v.sort_by(|&a, &b| self.uses[at + b].total_cmp(&self.uses[at + a]).then(a.cmp(&b)));
         v.truncate(n);

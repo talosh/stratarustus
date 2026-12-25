@@ -21,6 +21,7 @@ mod sys {
         pub fn nemo_chunk_experts(
             pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, s: *mut c_void,
         ) -> c_int;
+        pub fn nemo_place(out: *mut f32, uses: *const i32, v: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_mix(out: *const f32, w: *const f32, y: *mut f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_gdp(
             u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
@@ -224,6 +225,8 @@ wrap! {
     lat = nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, t: c_int);
     /// `n` items; `uses`: row * 10 + place in its routing; `a`: the items' uses x ff / 2 words, uses[base] has its first row; out [t * 10][768].
     chunk_experts = nemo_chunk_experts(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int);
+    /// Outputs of uses that the host has computed: out [uses[i]][768] = v [i][768], `v` page-locked host memory; null: zero.
+    place = nemo_place(out: *mut f32, uses: *const i32, v: *const f32, n: c_int);
     /// Each row's experts, weighted and summed.
     mix = nemo_mix(out: *const f32, w: *const f32, y: *mut f32, t: c_int);
     /// Convolution, recurrence and output norm for the card's `nh` heads. u, alpha, beta and gate are parts of the same rows of `ld` values. The banks hold the states
@@ -232,7 +235,7 @@ wrap! {
                    gate: *const f32, norm: *const f32, o: *mut f32, nh: c_int, t: c_int, eps: f32);
     /// `n` words from page-locked host memory without the copy engine, whose queue may be full of experts.
     pull = nemo_pull(dst: *mut i32, host: *const i32, n: c_int);
-    /// `gdp` for many rows: only the state after the last one is kept, as row 0 of the banks. aux [t][nh][10] is scratch, `u` is overwritten.
+    /// `gdp` for many rows: only the state after the last one is kept, as row 0 of the banks. aux [t][nh][12] is scratch, rows of `u` start at multiples of 16 bytes, `u` is overwritten.
     gdp_chunk = nemo_gdp_chunk(u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32,
                    gate: *const f32, norm: *const f32, aux: *mut f32, o: *mut f32, nh: c_int, t: c_int, eps: f32);
     /// `t` rows of `width` values, `ld` apart, to `cache[*pos]..`

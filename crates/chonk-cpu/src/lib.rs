@@ -316,3 +316,11 @@ pub unsafe fn mx_rows(w: *const u8, sc: *const u8, x: &[f32], out: &mut [f32]) {
     assert!(k <= MAX_K && k % 256 == 0);
     rows(FMx::<true> { w, ws: k / 2, sc, ss: k / 32 }, k, 0, out.len(), &[x.as_ptr()], &[out.as_mut_ptr()]);
 }
+/// [`mx_rows`] for up to 8 right-hand sides of `k` values, `n` rows each; the weights are read once.
+///
+/// # Safety
+/// `w` and `sc` hold `n` rows, every `xs` `k` values and every `outs` `n`.
+pub unsafe fn mx_rows_many(w: *const u8, sc: *const u8, k: usize, n: usize, xs: &[*const f32], outs: &[*mut f32]) {
+    assert!(k <= MAX_K && k % 256 == 0 && (1..=MAX_M).contains(&xs.len()) && xs.len() == outs.len());
+    rows(FMx::<true> { w, ws: k / 2, sc, ss: k / 32 }, k, 0, n, xs, outs);
+}

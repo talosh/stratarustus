@@ -237,7 +237,7 @@ __global__ void pull_k(int* __restrict__ dst, const int* __restrict__ host, int 
 }
 // ---- the recurrence over a chunk. With unit keys x0, x1, x2 and unit query x3, a token does M = keep M, then M += (v_j - M x_j) b_j x_j' three times, then answers M x3.
 // All of it follows from D = M (x0 x1 x2 x3) before the token and the products x_i . x_j, so a token needs one round of sums over the columns instead of four.
-constexpr int AUX = 10;   // keep, b0 b1 b2, x0.x1, x0.x2, x1.x2, x0.x3, x1.x3, x2.x3
+constexpr int AUX = 12;   // keep, b0 b1 b2, x0.x1, x0.x2, x1.x2, x0.x3, x1.x3, x2.x3, two unused
 __global__ void __launch_bounds__(128) gdp_prep_k(float* __restrict__ u, int ld, const float* __restrict__ al, const float* __restrict__ be, const float* __restrict__ aw, const float* __restrict__ dt,
                                                   float* __restrict__ aux, int nh) {
     __shared__ float sh[4][10];
@@ -272,65 +272,68 @@ __global__ void __launch_bounds__(128) gdp_prep_k(float* __restrict__ u, int ld,
 #pragma unroll
     for (int j = 0; j < 6; ++j) o[4 + j] = (sh[0][4 + j] + sh[1][4 + j] + sh[2][4 + j] + sh[3][4 + j]) * nn[j];
 }
-// A block holds 8 of a head's 64 rows of M, a thread a column. Of the bank only row 0 is written: the state after the last row.
-__global__ void __launch_bounds__(128) gdp_seq_k(const float* __restrict__ u, int ld, const float* __restrict__ aux, float* __restrict__ bank, const int* __restrict__ step, float* __restrict__ o, int nh, int t) {
-    __shared__ float sh[4][32], cs[3][8];
-    const int h = blockIdx.x, g = blockIdx.y * 8, d = threadIdx.x, lane = d & 31, wid = d >> 5;
-    const size_t at0 = (size_t) h * DV * DK + g * DK + d, size = (size_t) nh * DV * DK;
-    const float* sp = bank + step[2] * size + at0;
-    float m[8];
+// A warp holds two of a head's 64 rows of M, a thread 8 neighbouring columns of one: a row's four sums need eight shuffles, and nothing leaves the warp.
+// Of the bank only row 0 is written: the state after the last row.
+__global__ void __launch_bounds__(32) gdp_seq_k(const float* __restrict__ u, int ld, const float* __restrict__ aux, float* __restrict__ bank, const int* __restrict__ step, float* __restrict__ o, int nh, int t) {
+    const int h = blockIdx.x, lane = threadIdx.x, r = blockIdx.y * 2 + (lane >> 4), col = (lane & 15) * 8;
+    const size_t at0 = (size_t) h * DV * DK + r * DK + col, size = (size_t) nh * DV * DK;
+    const float4* sp = (const float4*) (bank + step[2] * size + at0);
+    const float4 m0 = sp[0], m1 = sp[1];
+    float m[8] = {m0.x, m0.y, m0.z, m0.w, m1.x, m1.y, m1.z, m1.w};
+    const float* q = u + h * DK + col;
+    const float* v = u + 4 * nh * DK + h * DV + r;
+    // a token's inputs are loaded two tokens ahead, into registers named by i % 4: no step waits for memory
+    float4 X[4][4][2], A[4][3];
+    float V[4][3];
+    auto load = [&](int k, int i) {
+        if (i >= t) return;
+        const float* n = q + (size_t) i * ld;
 #pragma unroll
-    for (int r = 0; r < 8; ++r) m[r] = sp[r * DK];
-    const float* q = u + h * DK + d;
-    const float* v = u + 4 * nh * DK + h * DV + g;
-    float x[4] = {q[nh * DK], q[2 * nh * DK], q[3 * nh * DK], q[0]};
-    for (int i = 0; i < t; ++i) {
-        // 32 sums (row r, vector j) over 32 lanes, all at once: lane 4 r + j ends up with its own
-        float s[32];
-#pragma unroll
-        for (int r = 0; r < 8; ++r)
-#pragma unroll
-            for (int j = 0; j < 4; ++j) s[4 * r + j] = m[r] * x[j];
-#pragma unroll
-        for (int w = 16; w > 0; w >>= 1) {
-            const bool up = lane & w;
-#pragma unroll
-            for (int j = 0; j < w; ++j) {
-                const float keep = up ? s[j + w] : s[j], give = up ? s[j] : s[j + w];
-                s[j] = keep + __shfl_xor_sync(0xffffffffu, give, w);
-            }
+        for (int j = 0; j < 4; ++j) {
+            const float4* c = (const float4*) (n + (j < 3 ? (j + 1) * nh * DK : 0));
+            X[k][j][0] = c[0], X[k][j][1] = c[1];
         }
-        sh[wid][lane] = s[0];
-        const float* a = aux + ((size_t) i * nh + h) * AUX;
-        const float keep = a[0];
-        __syncthreads();
-        if (d < 8) {
-            const float k = keep;
-            float e[4];
+        const float4* a = (const float4*) (aux + ((size_t) i * nh + h) * AUX);
+        A[k][0] = a[0], A[k][1] = a[1], A[k][2] = a[2];
+        const float* p = v + (size_t) i * ld;
+        V[k][0] = p[0], V[k][1] = p[nh * DV], V[k][2] = p[2 * nh * DV];
+    };
+    auto row = [&](int k, int i) {
+        const float4 *a = A[k];
+        float s[4];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) e[j] = (sh[0][4 * d + j] + sh[1][4 * d + j] + sh[2][4 * d + j] + sh[3][4 * d + j]) * k;
-            const float* p = v + (size_t) i * ld + d;
-            const float c0 = (p[0] - e[0]) * a[1];
-            const float c1 = (p[nh * DV] - fmaf(c0, a[4], e[1])) * a[2];
-            const float c2 = (p[2 * nh * DV] - fmaf(c0, a[5], fmaf(c1, a[6], e[2]))) * a[3];
-            cs[0][d] = c0, cs[1][d] = c1, cs[2][d] = c2;
-            o[(size_t) i * nh * DV + h * DV + g + d] = bf(fmaf(c0, a[7], fmaf(c1, a[8], fmaf(c2, a[9], e[3]))) * 0.08838834764831845f);
+        for (int j = 0; j < 4; ++j) {
+            const float4 x = X[k][j][0], y = X[k][j][1];
+            s[j] = fmaf(m[0], x.x, fmaf(m[1], x.y, fmaf(m[2], x.z, m[3] * x.w))) + fmaf(m[4], y.x, fmaf(m[5], y.y, fmaf(m[6], y.z, m[7] * y.w)));
         }
-        float y[4] = {};
-        if (i + 1 < t) {
-            const float* n = q + (size_t) (i + 1) * ld;
-            y[0] = n[nh * DK], y[1] = n[2 * nh * DK], y[2] = n[3 * nh * DK], y[3] = n[0];
+        // sums over the row's 16 lanes: each lane ends up with one of the four, then they are handed round
+        const bool u2 = lane & 2, u1 = lane & 1;
+        const float k0 = (u2 ? s[2] : s[0]) + __shfl_xor_sync(0xffffffffu, u2 ? s[0] : s[2], 2), k1 = (u2 ? s[3] : s[1]) + __shfl_xor_sync(0xffffffffu, u2 ? s[1] : s[3], 2);
+        float w = (u1 ? k1 : k0) + __shfl_xor_sync(0xffffffffu, u1 ? k0 : k1, 1);
+        w += __shfl_xor_sync(0xffffffffu, w, 4);
+        w += __shfl_xor_sync(0xffffffffu, w, 8);
+        w *= a[0].x;
+        const float w1 = __shfl_xor_sync(0xffffffffu, w, 1), lo = u1 ? w1 : w, hi = u1 ? w : w1;
+        const float lo2 = __shfl_xor_sync(0xffffffffu, lo, 2), hi2 = __shfl_xor_sync(0xffffffffu, hi, 2);
+        const float e0 = u2 ? lo2 : lo, e1 = u2 ? hi2 : hi, e2 = u2 ? lo : lo2, e3 = u2 ? hi : hi2;
+        const float c0 = (V[k][0] - e0) * a[0].y;
+        const float c1 = (V[k][1] - fmaf(c0, a[1].x, e1)) * a[0].z;
+        const float c2 = (V[k][2] - fmaf(c0, a[1].y, fmaf(c1, a[1].z, e2))) * a[0].w;
+        if ((lane & 15) == 0) o[(size_t) i * nh * DV + h * DV + r] = bf(fmaf(c0, a[1].w, fmaf(c1, a[2].x, fmaf(c2, a[2].y, e3))) * 0.08838834764831845f);
+        const float *x0 = (const float*) X[k][0], *x1 = (const float*) X[k][1], *x2 = (const float*) X[k][2];
+#pragma unroll
+        for (int c = 0; c < 8; ++c) m[c] = fmaf(c0, x0[c], fmaf(c1, x1[c], fmaf(c2, x2[c], m[c] * a[0].x)));
+    };
+    load(0, 0), load(1, 1);
+    for (int i = 0; i < t; i += 4) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            load((k + 2) & 3, i + k + 2);
+            if (i + k < t) row(k, i + k);
         }
-        __syncthreads();
-#pragma unroll
-        for (int r = 0; r < 8; ++r) m[r] = fmaf(cs[0][r], x[0], fmaf(cs[1][r], x[1], fmaf(cs[2][r], x[2], m[r] * keep)));
-        __syncthreads();
-#pragma unroll
-        for (int j = 0; j < 4; ++j) x[j] = y[j];
     }
-    float* p = bank + at0;
-#pragma unroll
-    for (int r = 0; r < 8; ++r) p[r * DK] = m[r];
+    float4* p = (float4*) (bank + at0);
+    p[0] = make_float4(m[0], m[1], m[2], m[3]), p[1] = make_float4(m[4], m[5], m[6], m[7]);
 }
 // o = o silu(gate), normalised per head
 __global__ void __launch_bounds__(64) gdp_norm_k(float* __restrict__ o, const float* __restrict__ z, int ld, const float* __restrict__ w, int nh, float eps) {
@@ -874,13 +877,13 @@ int nemo_gdp(float* u, int ld, const float* conv, float* cbank, const float* alp
     gdp_norm_k<<<nh * t, DV, 0, AT(s)>>>(o, gate, ld, norm, nh, eps);
     return (int) cudaGetLastError();
 }
-// the same over a chunk; aux [t][nh][10]; the banks' row 0 gets the state after the last row
+// the same over a chunk; aux [t][nh][12]; the banks' row 0 gets the state after the last row
 int nemo_gdp_chunk(float* u, int ld, const float* conv, float* cbank, const float* alpha, const float* beta, const float* a, const float* dt, float* sbank, const int* step, const float* gate,
                    const float* norm, float* aux, float* o, int nh, int t, float eps, void* s) {
     const int c = nh * (DK + HH * DK + HH * DV);
     conv_k<<<blocks(c, 256), 256, 0, AT(s)>>>(u, ld, conv, cbank, step, c, t, 0);
     gdp_prep_k<<<dim3(nh, t), DK, 0, AT(s)>>>(u, ld, alpha, beta, a, dt, aux, nh);
-    gdp_seq_k<<<dim3(nh, DV / 8), DK, 0, AT(s)>>>(u, ld, aux, sbank, step, o, nh, t);
+    gdp_seq_k<<<dim3(nh, DV / 2), 32, 0, AT(s)>>>(u, ld, aux, sbank, step, o, nh, t);
     gdp_norm_k<<<nh * t, DV, 0, AT(s)>>>(o, gate, ld, norm, nh, eps);
     return (int) cudaGetLastError();
 }

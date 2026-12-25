@@ -135,7 +135,7 @@ fn recurrence_split_over_two_cards() {
     for (i, h) in [0usize, 12].into_iter().enumerate() {
         let ld = ch / 2 + 12 * (64 + 1 + 3);
         let mut u = dev(&rows.iter().flat_map(|x| [cut_u(&x.0, h, 1), cut(&x.1, h, 1, 64), x.2[h..h + 12].to_vec(), cut(&x.3, h, 3, 1)].concat()).collect::<Vec<f32>>());
-        let (w, s, mut o, mut aux, step) = (&half[i], &mut st[i], zeros(n * 12 * 64), zeros(n * 12 * 10), dev(&[0i32, 0, from]));
+        let (w, s, mut o, mut aux, step) = (&half[i], &mut st[i], zeros(n * 12 * 64), zeros(n * 12 * 12), dev(&[0i32, 0, from]));
         synchronize().unwrap();
         let q = std::time::Instant::now();
         unsafe {

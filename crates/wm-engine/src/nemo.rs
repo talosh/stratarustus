@@ -10,6 +10,7 @@
 //!
 //! A window's rows are all computed; `State::keep` says how many count. The recurrences have a bank of states per row and go on from the last kept row's, cache entries
 //! behind the kept rows are written over: nothing is copied back. The drafter (the model's extra block) reads pairs (hidden state of token i, token i + 1).
+mod bulk;
 mod chunk;
 pub mod pool;
 mod tier;
