@@ -13,6 +13,15 @@ mod sys {
         pub fn nemo_layer_norm(x: *const f32, ldx: c_int, w: *const f32, b: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_relu2(x: *mut f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_matvec(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, round: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_has_tc() -> c_int;
+        pub fn nemo_unpack(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, top: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_rows(x: *const f32, ld: c_int, xh: *mut u32, ex: *mut i32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_mm(w: *const u32, xh: *const u32, ex: *const i32, y: *mut f32, ldy: c_int, rows: c_int, k: c_int, t: c_int, wex: c_int, round: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_chunk_experts(
+            pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, s: *mut c_void,
+        ) -> c_int;
+        pub fn nemo_mix(out: *const f32, w: *const f32, y: *mut f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_gdp(
             u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
             norm: *const f32, o: *mut f32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
@@ -48,12 +57,14 @@ pub struct Mat {
     sc: super::DeviceBuffer<u8>,
     pub rows: usize,
     pub k: usize,
+    /// the largest group scale
+    top: u8,
 }
 impl Mat {
     /// [rows][k] BF16 bits to the current card.
     pub fn new(w: &[u16], k: usize) -> Result<Mat> {
         let (a, sc) = pack(w, k);
-        Ok(Mat { w: super::DeviceBuffer::from_slice(&a)?, sc: super::DeviceBuffer::from_slice(&sc)?, rows: w.len() / k, k })
+        Ok(Mat { w: super::DeviceBuffer::from_slice(&a)?, sc: super::DeviceBuffer::from_slice(&sc)?, rows: w.len() / k, k, top: sc.iter().copied().max().unwrap_or(0) })
     }
 }
 /// BF16 rows of `k` to groups of 32: twelve words each, and the biased exponent of the group's scale.
@@ -101,6 +112,46 @@ pub fn pack(w: &[u16], k: usize) -> (Vec<u32>, Vec<u8>) {
 pub unsafe fn matvec(m: &Mat, x: *const f32, y: *mut f32, rows: usize, t: c_int, round: bool) -> Result<()> {
     assert!(rows <= m.rows);
     ck(sys::nemo_matvec(m.w.as_ptr(), m.sc.as_ptr(), x, y, rows as c_int, m.k as c_int, t, round as c_int, cur_stream()))
+}
+
+/// An expert with up to 32 of the rows that chose it: its place in the pool in bytes, its part of the list of uses.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Item {
+    pub at: usize,
+    pub first: i32,
+    pub n: i32,
+}
+/// Whether the current card has the tensor cores `mm` needs.
+pub fn has_tc() -> bool {
+    unsafe { sys::nemo_has_tc() != 0 }
+}
+/// A matrix unpacked for `mm` in borrowed device memory (`Mat::dense_words`).
+#[derive(Clone, Copy)]
+pub struct Dense {
+    w: *const u32,
+    rows: usize,
+    k: usize,
+    wex: i32,
+}
+impl Mat {
+    pub fn dense_words(&self) -> usize {
+        self.rows.next_multiple_of(16) * self.k / 2
+    }
+    /// # Safety
+    /// `to`: `dense_words()` words of this card, left alone while the result is in use.
+    pub unsafe fn unpack(&self, to: *mut u32) -> Result<Dense> {
+        ck(sys::nemo_unpack(self.w.as_ptr(), self.sc.as_ptr(), to, self.rows as c_int, self.k as c_int, self.top as c_int, cur_stream()))?;
+        Ok(Dense { w: to, rows: self.rows, k: self.k, wex: self.top as i32 - 127 - 14 })
+    }
+}
+/// `t` rows of `x`, `ld` apart, through a dense matrix: y [t][ldy]. `xh`: t (to the next 8) x k / 2 words, `ex`: as many ints of scratch.
+/// # Safety
+/// As for `matvec`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn mm(m: Dense, x: *const f32, ld: usize, xh: *mut u32, ex: *mut i32, y: *mut f32, ldy: usize, t: usize, round: bool) -> Result<()> {
+    ck(sys::nemo_rows(x, ld as c_int, xh, ex, m.k as c_int, t as c_int, cur_stream()))?;
+    ck(sys::nemo_mm(m.w, xh, ex, y, ldy as c_int, m.rows as c_int, m.k as c_int, t as c_int, m.wex, round as c_int, cur_stream()))
 }
 
 pub const LATENT: usize = 768;
@@ -158,6 +209,12 @@ wrap! {
     /// Rows of `x` lie `ldx` apart.
     layer_norm = nemo_layer_norm(x: *const f32, ldx: c_int, w: *const f32, b: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32);
     relu2 = nemo_relu2(x: *mut f32, n: c_int);
+    /// The experts' input for `chunk_experts`: h [t][384], ex [t].
+    lat = nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, t: c_int);
+    /// `n` items; `uses`: row * 10 + place in its routing; `a`: the items' uses x ff / 2 words, uses[base] has its first row; out [t * 10][768].
+    chunk_experts = nemo_chunk_experts(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int);
+    /// Each row's experts, weighted and summed.
+    mix = nemo_mix(out: *const f32, w: *const f32, y: *mut f32, t: c_int);
     /// Convolution, recurrence and output norm for the card's `nh` heads. u, alpha, beta and gate are parts of the same rows of `ld` values. The banks hold the states
     /// after each row of the last window; this one starts from row `step[2]`'s.
     gdp = nemo_gdp(u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32,

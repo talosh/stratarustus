@@ -202,3 +202,91 @@ fn experts_split_over_two_cards() {
     }
     near("experts, both halves", &sum, &want_y, 1e-3);
 }
+
+#[test]
+fn chunk_products() {
+    let Some(mut g) = start(6) else { return };
+    if !k::has_tc() {
+        return;
+    }
+    for (rows, kk, t) in [(24usize, 3072usize, 1usize), (9264, 3072, 256), (3072, 768, 130), (3072, 6144, 77), (512, 3072, 1024)] {
+        // rows of weights and of activations of very different size
+        let w: Vec<f32> = (0..rows).flat_map(|_| { let a = 0.02 * g.f(6.0).exp2(); g.b(kk, a) }).collect();
+        let x: Vec<f32> = (0..t).flat_map(|_| { let a = g.f(9.0).exp2(); g.b(kk, a) }).collect();
+        let m = k::Mat::new(&u16s(&w), kk).unwrap();
+        let (dx, mut y, mut dn, mut xh, mut ex) = (dev(&x), zeros(t * rows), dev(&vec![0u32; m.dense_words()]), dev(&vec![0u32; t.next_multiple_of(8) * kk / 2]), dev(&vec![0i32; t.next_multiple_of(8)]));
+        unsafe {
+            let d = m.unpack(dn.as_mut_ptr()).unwrap();
+            for _ in 0..3 { k::mm(d, dx.as_ptr(), kk, xh.as_mut_ptr(), ex.as_mut_ptr(), y.as_mut_ptr(), rows, t, false).unwrap() }
+            synchronize().unwrap();
+            let q = std::time::Instant::now();
+            for _ in 0..10 { k::mm(d, dx.as_ptr(), kk, xh.as_mut_ptr(), ex.as_mut_ptr(), y.as_mut_ptr(), rows, t, false).unwrap() }
+            synchronize().unwrap();
+            let s = q.elapsed().as_secs_f64() / 10.0;
+            println!("{rows} x {kk}, {t} rows: {:.0} us, {:.1} T products/s", s * 1e6, (rows * kk * t) as f64 / s / 1e12);
+        }
+        let got = y.to_vec().unwrap();
+        // some of the rows against the plain sum
+        for i in [0, t / 2, t - 1] {
+            let want: Vec<f32> = w.chunks_exact(kk).map(|w| w.iter().zip(&x[i * kk..]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() as f32).collect();
+            // the tensor cores keep fewer bits of a sum than f32 does; a systematic error would show in the mean
+            let (part, v) = (&got[i * rows..][..rows], &mut zeros(rows));
+            unsafe { k::matvec(&m, dev(&x[i * kk..][..kk]).as_ptr(), v.as_mut_ptr(), rows, 1, false).unwrap() };
+            let v = v.to_vec().unwrap();
+            let bias = |y: &[f32]| y.iter().zip(&want).map(|(y, w)| ((y - w) * w.signum()) as f64).sum::<f64>() / want.iter().map(|w| w.abs() as f64).sum::<f64>();
+            println!("  towards zero by {:.1e}, the f32 kernel by {:.1e}", -bias(part), -bias(&v));
+            near(&format!("f32 kernel, row {i}"), &v, &want, 1e-6);
+            near(&format!("mm row {i}"), part, &want, 1e-5);
+        }
+    }
+}
+
+#[test]
+fn chunk_experts() {
+    let Some(mut g) = start(7) else { return };
+    if !k::has_tc() {
+        return;
+    }
+    let (n, t, ff) = (24usize, 40usize, 2048usize);
+    let mut mx = || -> Vec<u8> { (0..4096 * 768 / 32).flat_map(|_| { let mut b = [0u8; 17]; b.iter_mut().for_each(|b| *b = g.u() as u8); b[0] = 118 + b[0] % 7; b }).collect() };
+    let ex: Vec<(Vec<u8>, Vec<u8>)> = (0..n).map(|_| (mx(), mx())).collect();
+    let x: Vec<f32> = (0..t).flat_map(|_| { let a = g.f(3.0).exp2(); g.b(768, a) }).collect();
+    let w = g.v(t * 10, 0.5);
+    // row t takes experts t .. t + 9; expert 0 is everybody's first
+    let ids: Vec<usize> = (0..t * 10).map(|u| if u % 10 == 0 { 0 } else { 1 + (u / 10 + u % 10) % (n - 1) }).collect();
+    let (mut uses, mut items) = (vec![], vec![]);
+    for e in 0..n {
+        let u: Vec<i32> = (0..t * 10).filter(|&u| ids[u] == e).map(|u| u as i32).collect();
+        for u in u.chunks(32) {
+            items.push(k::Item { at: e * k::slot_bytes(ff), first: uses.len() as i32, n: u.len() as i32 });
+            uses.extend(u);
+        }
+    }
+    let mut sum = vec![0f32; t * 768];
+    for half in 0..2 {
+        let mut pool = vec![0u8; n * k::slot_bytes(ff)];
+        pool.chunks_exact_mut(k::slot_bytes(ff)).zip(&ex).for_each(|(p, e)| k::pack_expert(&e.0, &e.1, half * ff, ff, p));
+        let (dp, dx, du, di, dw) = (dev(&pool), dev(&x), dev(&uses), dev(&items), dev(&w));
+        let (mut lh, mut e, mut a, mut out, mut y) = (dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]), dev(&vec![0u32; t * 10 * ff / 2]), zeros(t * 10 * 768), zeros(t * 768));
+        let ni = items.len() as i32;
+        unsafe {
+            k::lat(dx.as_ptr(), lh.as_mut_ptr(), e.as_mut_ptr(), t as i32).unwrap();
+            for _ in 0..2 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni).unwrap() }
+            synchronize().unwrap();
+            let q = std::time::Instant::now();
+            for _ in 0..10 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni).unwrap() }
+            synchronize().unwrap();
+            println!("{} uses in {ni} items: {:.1} us an item", uses.len(), q.elapsed().as_secs_f64() * 1e5 / ni as f64);
+            k::mix(out.as_ptr(), dw.as_ptr(), y.as_mut_ptr(), t as i32).unwrap();
+            synchronize().unwrap();
+        }
+        sum.iter_mut().zip(y.to_vec().unwrap()).for_each(|(s, y)| *s += y);
+    }
+    let mut want = vec![0f32; t * 768];
+    for (u, &e) in ids.iter().enumerate() {
+        let row = u / 10;
+        let v = r::expert(&ex[e].0, &ex[e].1, &x[row * 768..][..768]);
+        want[row * 768..][..768].iter_mut().zip(v).for_each(|(y, v)| *y += v * w[u]);
+    }
+    near("experts of a chunk, both halves", &sum, &want, 1e-3);
+}
