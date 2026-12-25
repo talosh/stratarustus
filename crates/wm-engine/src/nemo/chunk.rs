@@ -1,0 +1,574 @@
+//! Prompts in chunks (docs/NEMOCHONK.md): up to `chunk` tokens go through a block at once, on both cards, launched by the host.
+//!
+//! The mathematics and the split over the cards are the windows'. Matrices are unpacked once a chunk and multiplied on the tensor cores; the recurrences and caches
+//! take `SUB` rows after `SUB` rows. An expert runs once for all the rows that chose it: first those in VRAM, then the others as they arrive over PCIe in a ring of
+//! staging slots, while the cards work on the block's mixer. Working memory and staging slots are lent by the expert pool for the time of the prompt.
+//!
+//! The drafter only needs its cache for these positions: keys and values depend on the hidden states and tokens alone, its experts are not run.
+use super::*;
+use wm_cuda::{nemo::{Dense, Item}, Event};
+
+/// Rows that share the big scratch buffers; rows of attention at a time; uses of experts whose inner values are held at a time; staging batches and their size.
+const SUB: usize = 256;
+const ROWS: usize = 32;
+const ACT: usize = 4096;
+const BATCHES: usize = 4;
+const BATCH: usize = 16;
+const LD: usize = CH + NH * (DV + 1 + HH);
+const SLOT: usize = k::slot_bytes(FF);
+
+/// A card's working memory, in the lent slots.
+struct Desk {
+    h: *mut f32,
+    x: *mut f32,
+    xh: *mut u32,
+    ex: *mut i32,
+    u: *mut f32,
+    o: *mut f32,
+    part: *mut f32,
+    /// the other card's addends, two places in turn; its experts' sums
+    far: [*mut f32; 2],
+    far_y: *mut f32,
+    logit: *mut f32,
+    ids: *mut i32,
+    w: *mut f32,
+    lat: *mut f32,
+    lat_h: *mut u32,
+    lat_ex: *mut i32,
+    out: *mut f32,
+    inner: *mut u32,
+    y: *mut f32,
+    r: *mut f32,
+    kv: *mut f32,
+    iq: *mut f32,
+    iw: *mut f32,
+    score: *mut f32,
+    sel: *mut i32,
+    aw: *mut f32,
+    ap: *mut f32,
+    dense: [*mut u32; 2],
+    tok: *mut i32,
+    step: *mut i32,
+    uses: *mut i32,
+    items: *mut Item,
+}
+struct Area {
+    base: usize,
+    at: usize,
+}
+impl Area {
+    fn take<T>(&mut self, n: usize) -> *mut T {
+        let p = self.base + self.at;
+        self.at += (n * std::mem::size_of::<T>()).next_multiple_of(256);
+        p as *mut T
+    }
+}
+impl Desk {
+    /// Lays the buffers out from `base` on; the bytes they take.
+    fn new(base: usize, n: usize, cap: usize) -> (Desk, usize) {
+        let a = &mut Area { base, at: 0 };
+        let d = Desk {
+            h: a.take(n * STREAMS * DIM),
+            x: a.take(SUB * DIM),
+            xh: a.take(SUB * 6144 / 2),
+            ex: a.take(SUB),
+            u: a.take(SUB * LD),
+            o: a.take(SUB * (NA * AD)),
+            part: a.take(SUB * DIM),
+            far: [a.take(SUB * DIM), a.take(SUB * DIM)],
+            far_y: a.take(n * LATENT),
+            logit: a.take(SUB * EXPERTS),
+            ids: a.take(n * TOP),
+            w: a.take(n * TOP),
+            lat: a.take(n * LATENT),
+            lat_h: a.take(n * LATENT / 2),
+            lat_ex: a.take(n),
+            out: a.take(n * TOP * LATENT),
+            inner: a.take(ACT.max(n) * FF / 2),
+            y: a.take(n * LATENT),
+            r: a.take(SUB * DIM),
+            kv: a.take(SUB * (2 * AD + ID)),
+            iq: a.take(SUB * IHEADS * ID),
+            iw: a.take(SUB * IHEADS),
+            score: a.take(ROWS * cap.max(DSA_TOPK)),
+            sel: a.take(ROWS * DSA_TOPK),
+            aw: a.take(ROWS * NA * DSA_TOPK),
+            ap: a.take(ROWS * NA * PARTS * (AD + 2)),
+            dense: [a.take(LD.next_multiple_of(16) * DIM / 2), a.take(6144 * DIM / 2)],
+            tok: a.take(n + WIN),
+            step: a.take(3 * steps(n)),
+            uses: a.take(n * TOP),
+            items: a.take(n * TOP / 32 + EXPERTS),
+        };
+        (d, a.at)
+    }
+}
+/// (position, 0, bank) of every `ROWS` rows, of every `SUB` rows, and of what the drafter has to catch up on.
+fn steps(n: usize) -> usize {
+    n.div_ceil(ROWS) + n.div_ceil(SUB) + 1
+}
+struct Host {
+    ids: PinnedHost<i32>,
+    uses: PinnedHost<i32>,
+    items: PinnedHost<Item>,
+    ints: PinnedHost<i32>,
+}
+struct Marks {
+    /// addends of a place have been sent / read; the same for the experts' sums
+    sent: [Event; 2],
+    free: [Event; 2],
+    sent_y: Event,
+    free_y: Event,
+    /// a staging batch has arrived / been used
+    here: [Event; BATCHES],
+    used: [Event; BATCHES],
+    routed: Event,
+}
+/// Seconds spent on: waiting for routings, sorting them and launching the experts; experts used by chunk and layer, of those copied.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct Read {
+    pub wait: f64,
+    pub plan: f64,
+    pub experts: usize,
+    pub copied: usize,
+}
+struct Reader<'a> {
+    en: &'a Nemo<'a>,
+    desk: [Desk; 2],
+    marks: [Marks; 2],
+    host: Host,
+    /// first staging slot
+    stage: usize,
+    place: usize,
+    batch: usize,
+    stat: Read,
+}
+unsafe fn copy<T>(dst: *mut T, src: *const T, n: usize) -> R<()> {
+    cu::copy_raw(dst.cast(), src.cast(), n * std::mem::size_of::<T>()).map_err(e)
+}
+
+impl<'a> Nemo<'a> {
+    /// Whether `read` can run here.
+    pub fn reads_chunks(&self) -> bool {
+        self.peer && self.on(0).is_ok() && k::has_tc()
+    }
+    /// Reads `toks` as the next tokens of the conversation, `chunk` at a time; at least one more token must follow in a window, which gives the first logits.
+    pub fn read(&self, st: &mut State, toks: &[u32], chunk: usize) -> R<Read> {
+        if st.kept.is_none() || st.pos + toks.len() >= st.cap || toks.iter().any(|&t| t as usize >= VOCAB) {
+            return Err(format!("{} tokens at position {} of {}", toks.len(), st.pos, st.cap));
+        }
+        if toks.is_empty() {
+            return Ok(Read::default());
+        }
+        let n = chunk.min(toks.len()).next_multiple_of(ROWS);
+        let mut tier = self.tier.lock().unwrap();
+        let bytes = Desk::new(0, n, st.cap).1;
+        let slots = bytes.div_ceil(SLOT) + BATCHES * BATCH;
+        let first = tier.lend(slots)?;
+        let r = (|| {
+            let desk = [0, 1].map(|c| Desk::new(self.pool[c] + (first + BATCHES * BATCH) * SLOT, n, st.cap).0);
+            let marks = |c: usize| -> R<Marks> {
+                self.on(c)?;
+                let ev = || Event::new().map_err(e);
+                Ok(Marks { sent: [ev()?, ev()?], free: [ev()?, ev()?], sent_y: ev()?, free_y: ev()?, here: [ev()?, ev()?, ev()?, ev()?], used: [ev()?, ev()?, ev()?, ev()?], routed: ev()? })
+            };
+            fn host<T: Copy>(n: usize) -> R<PinnedHost<T>> {
+                PinnedHost::new(n).map_err(e)
+            }
+            let layers = self.layers();
+            let host = Host { ids: host(n * TOP)?, uses: host(layers * n * TOP)?, items: host(layers * (n * TOP / 32 + EXPERTS))?, ints: host(3 * steps(n) + n + WIN)? };
+            let mut rd = Reader { en: self, desk, marks: [marks(0)?, marks(1)?], host, stage: first, place: 0, batch: 0, stat: Read::default() };
+            for t in toks.chunks(n) {
+                // SAFETY: the buffers lie in the lent slots and in `st`, both held until the streams are drained below
+                let r = unsafe { rd.chunk(st, &mut tier, t, n) };
+                for c in 0..2 {
+                    self.on(c)?;
+                    cu::stream_synchronize().map_err(e)?;
+                }
+                r?;
+                tier.pass(t.len());
+                st.pos += t.len();
+                st.last = vec![t[t.len() - 1]];
+                st.kept = Some(1);
+            }
+            Ok(rd.stat)
+        })();
+        tier.give_back(slots)?;
+        r
+    }
+}
+impl Reader<'_> {
+    /// Rows from `x` through dense matrices: y [t][ldy].
+    unsafe fn mm(&self, c: usize, m: Dense, x: *const f32, ld: usize, y: *mut f32, ldy: usize, t: usize, round: bool) -> R<()> {
+        let d = &self.desk[c];
+        k::mm(m, x, ld, d.xh, d.ex, y, ldy, t, round).map_err(e)
+    }
+    /// part = bf(both cards' part), `t` rows.
+    unsafe fn exchange(&mut self, t: usize) -> R<()> {
+        let p = self.place;
+        self.place ^= 1;
+        for c in 0..2 {
+            self.en.on(c)?;
+            self.marks[1 - c].free[p].wait().map_err(e)?;
+            copy(self.desk[1 - c].far[p], self.desk[c].part, t * DIM)?;
+            self.marks[c].sent[p].record().map_err(e)?;
+        }
+        for c in 0..2 {
+            self.en.on(c)?;
+            self.marks[1 - c].sent[p].wait().map_err(e)?;
+            let d = &self.desk[c];
+            k::sum(d.part, d.far[p], d.part, (t * DIM) as i32, 1).map_err(e)?;
+            self.marks[c].free[p].record().map_err(e)?;
+        }
+        Ok(())
+    }
+    /// `toks` through the model; `n`: rows the working memory is laid out for.
+    unsafe fn chunk(&mut self, st: &mut State, tier: &mut tier::Tier, toks: &[u32], n: usize) -> R<()> {
+        let (en, len, pos, kept) = (self.en, toks.len(), st.pos, st.kept.unwrap());
+        let subs: Vec<(usize, usize)> = (0..len).step_by(SUB).map(|s| (s, SUB.min(len - s))).collect();
+        let (by_rows, by_sub) = (0, n.div_ceil(ROWS));
+        let old = by_sub + n.div_ceil(SUB);
+        // the tokens, then what the last window's hidden states are paired with
+        let pairs = if st.follow && en.cards[0].draft.is_some() { kept } else { 0 };
+        let v = self.host.ints.as_mut_slice();
+        for i in 0..n.div_ceil(ROWS) {
+            v[3 * (by_rows + i)..][..3].copy_from_slice(&[(pos + i * ROWS) as i32, 0, 0]);
+        }
+        for i in 0..n.div_ceil(SUB) {
+            v[3 * (by_sub + i)..][..3].copy_from_slice(&[(pos + i * SUB) as i32, 0, if i == 0 { kept.max(1) as i32 - 1 } else { 0 }]);
+        }
+        v[3 * old..][..3].copy_from_slice(&[(pos - pairs) as i32, 0, 0]);
+        let at = 3 * steps(n);
+        v[at..].iter_mut().zip(toks).for_each(|(o, &t)| *o = t as i32);
+        for (r, o) in v[at + n..][..pairs].iter_mut().enumerate() {
+            *o = *st.last.get(r + 1).filter(|_| r + 1 < pairs).unwrap_or(&toks[0]) as i32;
+        }
+        for c in 0..2 {
+            en.on(c)?;
+            let d = &self.desk[c];
+            copy(d.step, mp(&self.host.ints, 0), at)?;
+            copy(d.tok, mp(&self.host.ints, at), n + WIN)?;
+            k::embed(d.tok, en.emb.as_slice().as_ptr(), d.h, STREAMS as i32, len as i32).map_err(e)?;
+        }
+        let row = |d: &Desk, s: usize| d.h.add(s * STREAMS * DIM);
+        let mut layer = 0;
+        for b in 0..BLOCKS {
+            let bl = [&en.cards[0].blocks[b], &en.cards[1].blocks[b]];
+            let ffn = bl.map(|b| b.ffn.as_ref());
+            let moe = ffn.map(|f| f.and_then(|f| f.moe.as_ref()));
+            for c in 0..2 {
+                let Some(q) = moe[c] else { continue };
+                en.on(c)?;
+                let d = &self.desk[c];
+                let (gate, down) = (q.gate.unpack(d.dense[0]).map_err(e)?, q.down.unpack(d.dense[1]).map_err(e)?);
+                for &(s, t) in &subs {
+                    k::read(row(d, s), q.read.as_ptr(), q.pre.as_ptr(), d.x, t as i32, EPS).map_err(e)?;
+                    self.mm(c, gate, d.x, DIM, d.logit, EXPERTS, t, false)?;
+                    k::mul(down, d.xh, d.ex, d.lat.add(s * LATENT), LATENT, t, true).map_err(e)?;
+                    k::route(d.logit, q.bias.as_ptr(), d.ids.add(s * TOP), d.w.add(s * TOP), t as i32).map_err(e)?;
+                }
+                k::lat(d.lat, d.lat_h, d.lat_ex, len as i32).map_err(e)?;
+                if c == 0 {
+                    copy(mp(&self.host.ids, 0), d.ids, len * TOP)?;
+                    self.marks[0].routed.record().map_err(e)?;
+                }
+            }
+            match &bl[0].mix {
+                Mix::Gdp { .. } => self.recurrence(st, b, bl, &subs, by_sub)?,
+                Mix::Dsa { .. } => self.attention(st, b, bl, &subs, pos, by_sub, by_rows)?,
+            }
+            let (Some(f0), Some(f1)) = (ffn[0], ffn[1]) else { continue };
+            let f = [f0, f1];
+            if moe[0].is_some() {
+                self.experts(tier, layer, len, n)?;
+                self.sums(moe, len)?;
+                layer += 1;
+            }
+            let mut m = vec![];
+            for c in 0..2 {
+                en.on(c)?;
+                let d = &self.desk[c];
+                let back = match moe[c] {
+                    Some(q) => Some(q.up.unpack(d.dense[0].add(f[c].up.dense_words())).map_err(e)?),
+                    None => None,
+                };
+                m.push((f[c].up.unpack(d.dense[0]).map_err(e)?, f[c].down.unpack(d.dense[1]).map_err(e)?, back));
+            }
+            for &(s, t) in &subs {
+                for c in 0..2 {
+                    en.on(c)?;
+                    let d = &self.desk[c];
+                    let w = f[c].inter;
+                    k::read(row(d, s), f[c].conn.read.as_ptr(), f[c].norm.as_ptr(), d.x, t as i32, EPS).map_err(e)?;
+                    self.mm(c, m[c].0, d.x, DIM, d.u, w, t, true)?;
+                    k::relu2(d.u, (w * t) as i32).map_err(e)?;
+                    self.mm(c, m[c].1, d.u, w, d.part, DIM, t, false)?;
+                }
+                self.exchange(t)?;
+                for c in 0..2 {
+                    en.on(c)?;
+                    let d = &self.desk[c];
+                    if let Some(up) = m[c].2 {
+                        self.mm(c, up, d.y.add(s * LATENT), LATENT, d.r, DIM, t, true)?;
+                    }
+                    let r = if m[c].2.is_some() { d.r as *const f32 } else { null() };
+                    k::write(row(d, s), d.part, r, f[c].conn.keep.as_ptr(), f[c].conn.write.as_ptr(), t as i32).map_err(e)?;
+                }
+            }
+        }
+        self.finish(st, &subs, len, pairs, n, by_sub, old)
+    }
+    unsafe fn recurrence(&mut self, st: &mut State, b: usize, bl: [&Block; 2], subs: &[(usize, usize)], by_sub: usize) -> R<()> {
+        let mut m = vec![];
+        for c in 0..2 {
+            self.en.on(c)?;
+            let Mix::Gdp { inp, out, .. } = &bl[c].mix else { unreachable!() };
+            m.push((inp.unpack(self.desk[c].dense[0]).map_err(e)?, out.unpack(self.desk[c].dense[1]).map_err(e)?));
+        }
+        for (i, &(s, t)) in subs.iter().enumerate() {
+            for c in 0..2 {
+                self.en.on(c)?;
+                let d = &self.desk[c];
+                let Mix::Gdp { conv, a, dt, norm, .. } = &bl[c].mix else { unreachable!() };
+                k::read(d.h.add(s * STREAMS * DIM), bl[c].conn.read.as_ptr(), bl[c].norm.as_ptr(), d.x, t as i32, EPS).map_err(e)?;
+                self.mm(c, m[c].0, d.x, DIM, d.u, LD, t, true)?;
+                let (cst, state) = st.side[c].gdp[b].as_mut().unwrap();
+                let (gate, alpha) = (d.u.add(CH), d.u.add(CH + NH * DV));
+                k::gdp(d.u, LD as i32, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), d.step.add(3 * (by_sub + i)), gate, norm.as_ptr(), d.o, NH as i32, t as i32, 0, EPS).map_err(e)?;
+                self.mm(c, m[c].1, d.o, NH * DV, d.part, DIM, t, false)?;
+            }
+            self.mixed(bl, s, t)?;
+        }
+        Ok(())
+    }
+    /// The mixer's output into the streams.
+    unsafe fn mixed(&mut self, bl: [&Block; 2], s: usize, t: usize) -> R<()> {
+        self.exchange(t)?;
+        for c in 0..2 {
+            self.en.on(c)?;
+            let d = &self.desk[c];
+            k::write(d.h.add(s * STREAMS * DIM), d.part, null(), bl[c].conn.keep.as_ptr(), bl[c].conn.write.as_ptr(), t as i32).map_err(e)?;
+        }
+        Ok(())
+    }
+    /// Keys, values and indexer keys of the rows in `x` into the caches of block `b`.
+    unsafe fn caches(&self, st: &mut State, c: usize, b: usize, kv: Dense, kn: &[Fb; 2], x: *const f32, step: *const i32, t: usize) -> R<()> {
+        let d = &self.desk[c];
+        let (keys, vals, ik) = st.side[c].dsa[b].as_mut().unwrap();
+        let ld = 2 * AD + ID;
+        self.mm(c, kv, x, DIM, d.kv, ld, t, true)?;
+        k::put(d.kv, ld as i32, keys.as_mut_ptr(), step, AD as i32, t as i32).map_err(e)?;
+        k::put(d.kv.add(AD), ld as i32, vals.as_mut_ptr(), step, AD as i32, t as i32).map_err(e)?;
+        k::layer_norm(d.kv.add(2 * AD), ld as i32, kn[0].as_ptr(), kn[1].as_ptr(), d.o, ID as i32, t as i32, LN_EPS).map_err(e)?;
+        k::put(d.o, ID as i32, ik.as_mut_ptr(), step, ID as i32, t as i32).map_err(e)
+    }
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn attention(&mut self, st: &mut State, b: usize, bl: [&Block; 2], subs: &[(usize, usize)], pos: usize, by_sub: usize, by_rows: usize) -> R<()> {
+        let mut m = vec![];
+        for c in 0..2 {
+            self.en.on(c)?;
+            let Mix::Dsa { q, kv, out, iq, iw, .. } = &bl[c].mix else { unreachable!() };
+            let mut at = self.desk[c].dense[0];
+            let mut un = |m: &Mat| -> R<Dense> {
+                let d = m.unpack(at).map_err(e)?;
+                at = at.add(m.dense_words());
+                Ok(d)
+            };
+            m.push([un(q)?, un(kv)?, un(out)?, un(iq)?, un(iw)?]);
+        }
+        let top = DSA_TOPK;
+        for (i, &(s, t)) in subs.iter().enumerate() {
+            for c in 0..2 {
+                self.en.on(c)?;
+                let [q, kv, out, iq, iw] = m[c];
+                let Mix::Dsa { kn, qn, .. } = &bl[c].mix else { unreachable!() };
+                let d = &self.desk[c];
+                k::read(d.h.add(s * STREAMS * DIM), bl[c].conn.read.as_ptr(), bl[c].norm.as_ptr(), d.x, t as i32, EPS).map_err(e)?;
+                self.caches(st, c, b, kv, kn, d.x, d.step.add(3 * (by_sub + i)), t)?;
+                k::mul(q, d.xh, d.ex, d.u, NA * AD, t, true).map_err(e)?;
+                if pos + s + t > top {
+                    k::layer_norm(d.x, D, qn[0].as_ptr(), qn[1].as_ptr(), d.r, D, t as i32, LN_EPS).map_err(e)?;
+                    self.mm(c, iq, d.r, DIM, d.iq, IHEADS * ID, t, true)?;
+                    self.mm(c, iw, d.x, DIM, d.iw, IHEADS, t, true)?;
+                }
+                let (keys, vals, ik) = st.side[c].dsa[b].as_ref().unwrap();
+                for a in (0..t).step_by(ROWS) {
+                    let (n, step) = (ROWS.min(t - a), d.step.add(3 * (by_rows + (s + a) / ROWS)) as *const i32);
+                    let bound = pos + s + a + n;
+                    let sparse = bound > top;
+                    if sparse {
+                        k::select(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), d.score, bound as i32, d.sel, step, bound as i32, n as i32, top as i32).map_err(e)?;
+                    }
+                    k::attn(d.u.add(a * NA * AD), keys.as_ptr(), vals.as_ptr(), if sparse { d.sel } else { null() }, d.aw, top as i32, d.ap, PARTS as i32, d.o.add(a * NA * AD), NA as i32, step, bound as i32, n as i32, top as i32).map_err(e)?;
+                }
+                self.mm(c, out, d.o, NA * AD, d.part, DIM, t, false)?;
+            }
+            self.mixed(bl, s, t)?;
+        }
+        Ok(())
+    }
+    /// The experts of MoE layer `layer` for the whole chunk, each use's output in `out`.
+    unsafe fn experts(&mut self, tier: &mut tier::Tier, layer: usize, len: usize, n: usize) -> R<()> {
+        let t0 = Instant::now();
+        self.marks[0].routed.synchronize().map_err(e)?;
+        let t1 = Instant::now();
+        let ids = &self.host.ids.as_slice()[..len * TOP];
+        tier.learn(layer, ids);
+        // uses by expert: those in VRAM first
+        let mut count = [0usize; EXPERTS + 1];
+        ids.iter().for_each(|&x| count[x as usize] += 1);
+        let mut order: Vec<(i32, usize)> = (0..EXPERTS).filter(|&x| count[x] > 0).map(|x| (tier.slot(layer * EXPERTS + x), x)).collect();
+        let cold = order.iter().filter(|o| o.0 < 0).count();
+        order.sort_by_key(|o| o.0 < 0);
+        self.stat.experts += order.len();
+        self.stat.copied += cold;
+        let (mut first, mut sum) = ([0usize; EXPERTS], 0);
+        for &(_, x) in &order {
+            first[x] = sum;
+            sum += count[x];
+        }
+        let (cap_u, cap_i) = (n * TOP, n * TOP / 32 + EXPERTS);
+        let uses = &mut self.host.uses.as_mut_slice()[layer * cap_u..][..len * TOP];
+        let mut at = first;
+        for (u, &x) in ids.iter().enumerate() {
+            uses[at[x as usize]] = u as i32;
+            at[x as usize] += 1;
+        }
+        // calls: runs of items with at most ACT uses; a missing expert has the slot of its batch
+        struct Call { items: std::ops::Range<usize>, base: usize, batch: Option<usize> }
+        let (mut calls, mut ni): (Vec<Call>, usize) = (vec![], 0);
+        let items = &mut self.host.items.as_mut_slice()[layer * cap_i..][..cap_i];
+        let mut copies: Vec<Vec<(usize, usize)>> = vec![];
+        let mut held = 0;
+        for (i, &(slot, x)) in order.iter().enumerate() {
+            let miss = (i + cold).checked_sub(order.len());
+            let (slot, batch) = match miss {
+                None => (slot as usize, None),
+                Some(j) => {
+                    let batch = (self.batch + j / BATCH) % BATCHES;
+                    let slot = self.stage + batch * BATCH + j % BATCH;
+                    if j % BATCH == 0 { copies.push(vec![]) }
+                    copies.last_mut().unwrap().push((layer * EXPERTS + x, slot));
+                    (slot, Some(j / BATCH))
+                }
+            };
+            if calls.last().is_none_or(|c| c.batch != batch || held + count[x] > ACT.max(n)) {
+                calls.push(Call { items: ni..ni, base: first[x], batch });
+                held = 0;
+            }
+            held += count[x];
+            for u in (0..count[x]).step_by(32) {
+                items[ni] = Item { at: slot * SLOT, first: (first[x] + u) as i32, n: 32.min(count[x] - u) as i32 };
+                ni += 1;
+            }
+            calls.last_mut().unwrap().items.end = ni;
+        }
+        for c in 0..2 {
+            self.en.on(c)?;
+            let d = &self.desk[c];
+            copy(d.uses, mp(&self.host.uses, layer * cap_u), len * TOP)?;
+            copy(d.items, mp(&self.host.items, layer * cap_i), ni)?;
+        }
+        let mut sent = 0;
+        for (i, call) in calls.iter().enumerate() {
+            let ring = |b: usize| (self.batch + b) % BATCHES;
+            // copies run ahead of the cards by the length of the ring
+            while sent < copies.len() && call.batch.map_or(0, |b| b) + BATCHES > sent {
+                let r = ring(sent);
+                for c in 0..2 {
+                    self.en.on(c)?;
+                    self.marks[c].used[r].wait_on(tier.stream(c)).map_err(e)?;
+                }
+                tier.stage(&copies[sent])?;
+                for c in 0..2 {
+                    self.en.on(c)?;
+                    self.marks[c].here[r].record_on(tier.stream(c)).map_err(e)?;
+                }
+                sent += 1;
+            }
+            for c in 0..2 {
+                self.en.on(c)?;
+                let d = &self.desk[c];
+                if let Some(b) = call.batch {
+                    self.marks[c].here[ring(b)].wait().map_err(e)?;
+                }
+                k::chunk_experts(self.en.pool[c] as *const u8, d.items.add(call.items.start), d.uses, call.base as i32, d.lat_h, d.lat_ex, d.inner, d.out, FF as i32, call.items.len() as i32).map_err(e)?;
+                if let Some(b) = call.batch.filter(|_| calls.get(i + 1).is_none_or(|n| n.batch != call.batch)) {
+                    self.marks[c].used[ring(b)].record().map_err(e)?;
+                }
+            }
+        }
+        self.batch = (self.batch + copies.len()) % BATCHES;
+        self.stat.wait += (t1 - t0).as_secs_f64();
+        self.stat.plan += t1.elapsed().as_secs_f64();
+        Ok(())
+    }
+    /// Both cards' weighted sums of the experts, normalised, in `y`.
+    unsafe fn sums(&mut self, moe: [Option<&Moe>; 2], len: usize) -> R<()> {
+        for c in 0..2 {
+            self.en.on(c)?;
+            let d = &self.desk[c];
+            k::mix(d.out, d.w, d.y, len as i32).map_err(e)?;
+            self.marks[1 - c].free_y.wait().map_err(e)?;
+            copy(self.desk[1 - c].far_y, d.y, len * LATENT)?;
+            self.marks[c].sent_y.record().map_err(e)?;
+        }
+        for c in 0..2 {
+            self.en.on(c)?;
+            let d = &self.desk[c];
+            self.marks[1 - c].sent_y.wait().map_err(e)?;
+            k::sum(d.y, d.far_y, d.y, (len * LATENT) as i32, 0).map_err(e)?;
+            self.marks[c].free_y.record().map_err(e)?;
+            k::rms(d.y, moe[c].unwrap().norm.as_ptr(), d.y, LATENT as i32, len as i32, EPS).map_err(e)?;
+        }
+        Ok(())
+    }
+    /// The drafter's cache for the pairs these tokens complete, and the last hidden state for the window that follows.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn finish(&mut self, st: &mut State, subs: &[(usize, usize)], len: usize, pairs: usize, n: usize, by_sub: usize, old: usize) -> R<()> {
+        let en = self.en;
+        let draft = [en.cards[0].draft.as_ref(), en.cards[1].draft.as_ref()];
+        let mut m = vec![];
+        for c in 0..2 {
+            en.on(c)?;
+            let Some(Draft { eh, mix: Mix::Dsa { kv, .. }, .. }) = draft[c] else { continue };
+            let d = &self.desk[c];
+            m.push((eh.unpack(d.dense[0]).map_err(e)?, kv.unpack(d.dense[1]).map_err(e)?));
+        }
+        // rows of hidden states, where their tokens and steps are; first those the last window left
+        let runs = (pairs > 0).then_some((None, n, old, pairs)).into_iter().chain(subs.iter().enumerate().map(|(i, &(s, t))| (Some((s, t)), s + 1, by_sub + i, t.min(len - 1 - s))));
+        for (rows, tok, step, t) in runs {
+            for c in 0..2 {
+                en.on(c)?;
+                let d = &self.desk[c];
+                if let Some((s, t)) = rows {
+                    k::read(d.h.add(s * STREAMS * DIM), en.cards[c].head_read.as_ptr(), en.cards[c].head_norm.as_ptr(), d.x, t as i32, EPS).map_err(e)?;
+                    if s + t == len {
+                        copy(st.side[c].fin.as_mut_ptr(), d.x.add((t - 1) * DIM), DIM)?;
+                    }
+                }
+                let Some(dr) = draft[c].filter(|_| st.follow && t > 0) else { continue };
+                let x = if rows.is_some() { d.x } else { st.side[c].fin.as_mut_ptr() };
+                if c == 0 {
+                    k::embed(d.tok.add(tok), en.emb.as_slice().as_ptr(), d.u, 1, t as i32).map_err(e)?;
+                    k::rms(d.u, dr.enorm.as_ptr(), d.r, D, t as i32, EPS).map_err(e)?;
+                } else {
+                    k::rms(x, dr.hnorm.as_ptr(), d.r, D, t as i32, EPS).map_err(e)?;
+                }
+                self.mm(c, m[c].0, d.r, DIM, d.part, DIM, t, false)?;
+            }
+            if draft[0].is_none() || !st.follow || t == 0 {
+                continue;
+            }
+            self.exchange(t)?;
+            for c in 0..2 {
+                en.on(c)?;
+                let (d, dr) = (&self.desk[c], draft[c].unwrap());
+                let Mix::Dsa { kn, .. } = &dr.mix else { unreachable!() };
+                k::rms(d.part, dr.norm.as_ptr(), d.r, D, t as i32, EPS).map_err(e)?;
+                self.caches(st, c, BLOCKS, m[c].1, kn, d.r, d.step.add(3 * step), t)?;
+            }
+        }
+        Ok(())
+    }
+}

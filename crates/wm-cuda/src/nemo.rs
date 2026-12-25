@@ -24,7 +24,7 @@ mod sys {
         pub fn nemo_mix(out: *const f32, w: *const f32, y: *mut f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_gdp(
             u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
-            norm: *const f32, o: *mut f32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
+            norm: *const f32, o: *mut f32, nh: c_int, t: c_int, all: c_int, eps: f32, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
@@ -151,6 +151,12 @@ impl Mat {
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn mm(m: Dense, x: *const f32, ld: usize, xh: *mut u32, ex: *mut i32, y: *mut f32, ldy: usize, t: usize, round: bool) -> Result<()> {
     ck(sys::nemo_rows(x, ld as c_int, xh, ex, m.k as c_int, t as c_int, cur_stream()))?;
+    mul(m, xh, ex, y, ldy, t, round)
+}
+/// `mm` for rows that are in `xh` already.
+/// # Safety
+/// As for `matvec`.
+pub unsafe fn mul(m: Dense, xh: *const u32, ex: *const i32, y: *mut f32, ldy: usize, t: usize, round: bool) -> Result<()> {
     ck(sys::nemo_mm(m.w, xh, ex, y, ldy as c_int, m.rows as c_int, m.k as c_int, t as c_int, m.wex, round as c_int, cur_stream()))
 }
 
@@ -216,9 +222,9 @@ wrap! {
     /// Each row's experts, weighted and summed.
     mix = nemo_mix(out: *const f32, w: *const f32, y: *mut f32, t: c_int);
     /// Convolution, recurrence and output norm for the card's `nh` heads. u, alpha, beta and gate are parts of the same rows of `ld` values. The banks hold the states
-    /// after each row of the last window; this one starts from row `step[2]`'s.
+    /// after each row of the last window; this one starts from row `step[2]`'s. `all` = 0: only the state after the last row is kept, as row 0's.
     gdp = nemo_gdp(u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32,
-                   gate: *const f32, norm: *const f32, o: *mut f32, nh: c_int, t: c_int, eps: f32);
+                   gate: *const f32, norm: *const f32, o: *mut f32, nh: c_int, t: c_int, all: c_int, eps: f32);
     /// `t` rows of `width` values, `ld` apart, to `cache[*pos]..`
     put = nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int);
     /// Embeddings of `tok` from the host's BF16 table, each `copies` times.

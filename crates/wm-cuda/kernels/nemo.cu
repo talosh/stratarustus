@@ -162,8 +162,8 @@ __global__ void __launch_bounds__(MW * 32) mv_k(const uint4* __restrict__ w, con
 }
 
 // The 4-tap convolution in front of the recurrence and its SiLU, in place; u [T][ld]. bank [rows][3][c]: the three past inputs, oldest first, after each row of a window. The
-// window starts from what row step[2] of the last one left, and overwrites the bank: a thread has read its own channel by then.
-__global__ void __launch_bounds__(256) conv_k(float* __restrict__ u, int ld, const float* __restrict__ w, float* __restrict__ bank, const int* __restrict__ step, int c, int t) {
+// window starts from what row step[2] of the last one left, and overwrites the bank: a thread has read its own channel by then. Unless `all`, only the last row's is kept, as row 0.
+__global__ void __launch_bounds__(256) conv_k(float* __restrict__ u, int ld, const float* __restrict__ w, float* __restrict__ bank, const int* __restrict__ step, int c, int t, int all) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= c) return;
     const float4 k = ((const float4*) w)[i];
@@ -174,14 +174,15 @@ __global__ void __launch_bounds__(256) conv_k(float* __restrict__ u, int ld, con
         const float y = fmaf(a, k.x, fmaf(b, k.y, fmaf(d, k.z, x * k.w)));
         u[(size_t) r * ld + i] = bf(y * sigm(y));
         a = b, b = d, d = x;
-        float* o = bank + (size_t) r * 3 * c;
+        if (!all && r + 1 < t) continue;
+        float* o = bank + (all ? (size_t) r * 3 * c : 0);
         o[i] = a, o[c + i] = b, o[2 * c + i] = d;
     }
 }
 // The recurrence. A block holds 8 of a head's 64 state rows, a thread one of the 128 columns. u [T][c]: q [nh][128], k [3][nh][128], v [3][nh][64] after conv_k;
 // alpha [nh] and beta [3][nh] lie in the same rows of ld values. bank [rows][nh][64][128]: the state after each row, used as conv_k's.
 __global__ void __launch_bounds__(128) gdp_k(const float* __restrict__ u, int ld, const float* __restrict__ al, const float* __restrict__ be, const float* __restrict__ aw, const float* __restrict__ dt,
-                                             float* __restrict__ bank, const int* __restrict__ step, float* __restrict__ o, int nh, int t) {
+                                             float* __restrict__ bank, const int* __restrict__ step, float* __restrict__ o, int nh, int t, int all) {
     __shared__ float sh[8][4], nr[4], vs[8];
     const int h = blockIdx.x, g = blockIdx.y * 8, d = threadIdx.x, lane = d & 31, wid = d >> 5;
     const size_t at0 = (size_t) h * DV * DK + g * DK + d, size = (size_t) nh * DV * DK;
@@ -226,7 +227,8 @@ __global__ void __launch_bounds__(128) gdp_k(const float* __restrict__ u, int ld
         dots(unit(q[h * DK + d]) * 0.08838834764831845f);
         if (d < 8) o[(size_t) i * nh * DV + h * DV + g + d] = bf(sh[d][0] + sh[d][1] + sh[d][2] + sh[d][3]);
         __syncthreads();
-        float* p = bank + i * size + at0;
+        if (!all && i + 1 < t) continue;
+        float* p = bank + (all ? i * size : 0) + at0;
 #pragma unroll
         for (int r = 0; r < 8; ++r) p[r * DK] = m[r];
     }
@@ -766,10 +768,10 @@ int nemo_matvec(const uint32_t* w, const uint8_t* sc, const float* x, float* y, 
     return (int) cudaGetLastError();
 }
 int nemo_gdp(float* u, int ld, const float* conv, float* cbank, const float* alpha, const float* beta, const float* a, const float* dt, float* sbank, const int* step, const float* gate,
-             const float* norm, float* o, int nh, int t, float eps, void* s) {
+             const float* norm, float* o, int nh, int t, int all, float eps, void* s) {
     const int c = nh * (DK + HH * DK + HH * DV);
-    conv_k<<<blocks(c, 256), 256, 0, AT(s)>>>(u, ld, conv, cbank, step, c, t);
-    gdp_k<<<dim3(nh, DV / 8), DK, 0, AT(s)>>>(u, ld, alpha, beta, a, dt, sbank, step, o, nh, t);
+    conv_k<<<blocks(c, 256), 256, 0, AT(s)>>>(u, ld, conv, cbank, step, c, t, all);
+    gdp_k<<<dim3(nh, DV / 8), DK, 0, AT(s)>>>(u, ld, alpha, beta, a, dt, sbank, step, o, nh, t, all);
     gdp_norm_k<<<nh * t, DV, 0, AT(s)>>>(o, gate, ld, norm, nh, eps);
     return (int) cudaGetLastError();
 }

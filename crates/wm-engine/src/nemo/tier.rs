@@ -180,6 +180,106 @@ impl Tier {
         self.empty.retain(|&s| s < n);
         Ok(())
     }
+    /// Lends the last `n` slots, on both cards; the experts in them that are hotter than the coldest elsewhere move there. Returns the first one. Between windows;
+    /// `give_back` must follow before the next.
+    pub fn lend(&mut self, n: usize) -> R<usize> {
+        while !self.flying.is_empty() {
+            self.arrivals()?;
+        }
+        let first = self.owner.len().checked_sub(n).filter(|&f| f > 0).ok_or(format!("{n} slots wanted for reading a prompt, there are {}", self.owner.len()))?;
+        self.empty.retain(|&s| s < first);
+        let hot = |t: &Tier, r: std::ops::Range<usize>| -> Vec<(f64, usize)> {
+            let mut v: Vec<_> = r.filter(|&s| t.owner[s] != usize::MAX).map(|s| (t.heat[t.owner[s]], s)).collect();
+            v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            v
+        };
+        let (mut rest, moving) = (hot(self, 0..first), hot(self, first..self.owner.len()));
+        for (h, s) in moving {
+            let x = std::mem::replace(&mut self.owner[s], usize::MAX);
+            self.slot.as_mut_slice()[x] = -1;
+            let to = match self.empty.pop() {
+                Some(t) => t,
+                None if rest.last().is_some_and(|r| r.0 < h) => {
+                    let t = rest.pop().unwrap().1;
+                    self.slot.as_mut_slice()[self.owner[t]] = -1;
+                    t
+                }
+                None => continue,
+            };
+            for c in 0..2 {
+                cu::set_device(self.mv.devs[c]).map_err(e)?;
+                // SAFETY: two slots of the pool, no window runs
+                unsafe { cu::copy_raw((self.mv.vram[c] + to * SLOT) as *mut c_void, (self.mv.vram[c] + s * SLOT) as *const c_void, SLOT).map_err(e)? };
+            }
+            (self.owner[to], self.slot.as_mut_slice()[x]) = (x, to as i32);
+        }
+        for c in 0..2 {
+            cu::set_device(self.mv.devs[c]).map_err(e)?;
+            cu::stream_synchronize().map_err(e)?;
+        }
+        Ok(first)
+    }
+    /// The lent slots are free again: the hottest experts go there, and into the places of residents that are colder by more than `gain` uses.
+    pub fn give_back(&mut self, n: usize) -> R<()> {
+        for c in 0..2 {
+            cu::set_device(self.mv.devs[c]).map_err(e)?;
+            // staging copies
+            Event::new().and_then(|v| v.record_on(self.mv.streams[c]).and_then(|_| v.synchronize())).map_err(e)?;
+        }
+        let all = self.owner.len();
+        self.empty.extend(all - n..all);
+        let mut cold: Vec<(f64, usize)> = self.owner.iter().enumerate().filter(|o| *o.1 != usize::MAX).map(|(s, &x)| (self.heat[x], s)).collect();
+        cold.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut hot: Vec<(f64, usize)> = self.slot.as_slice().iter().enumerate().filter(|s| *s.1 < 0).map(|(x, _)| (self.heat[x], x)).collect();
+        hot.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        for (h, x) in hot {
+            let s = if self.empty.len() > self.spare {
+                self.empty.pop().unwrap()
+            } else if cold.last().is_some_and(|c| h - c.0 > self.gain * self.unit) {
+                let s = cold.pop().unwrap().1;
+                self.slot.as_mut_slice()[self.owner[s]] = -1;
+                self.owner[s] = usize::MAX;
+                s
+            } else {
+                break;
+            };
+            while self.ids.is_empty() {
+                self.arrivals()?;
+            }
+            self.send(x, s);
+        }
+        Ok(())
+    }
+    /// Uses of MoE layer `layer` by the rows of a chunk, ten a row; `pass` ends the chunk.
+    pub fn learn(&mut self, layer: usize, ids: &[i32]) {
+        let step = 2f64.powf(1.0 / self.hl);
+        let mut w = self.unit;
+        for row in ids.chunks_exact(TOP) {
+            w *= step;
+            for &x in row {
+                self.heat[layer * EXPERTS + x as usize] += w;
+                self.uses[layer * EXPERTS + x as usize] += 1.0;
+            }
+        }
+    }
+    /// `rows` tokens have been read.
+    pub fn pass(&mut self, rows: usize) {
+        self.tokens += rows as f32;
+        let unit = self.unit * 2f64.powf(rows as f64 / self.hl);
+        self.heat.iter_mut().for_each(|h| *h /= unit);
+        self.unit = 1.0;
+    }
+    pub fn stream(&self, c: usize) -> *mut c_void {
+        self.mv.streams[c]
+    }
+    /// Copies experts into lent slots, on `stream`.
+    pub fn stage(&self, list: &[(usize, usize)]) -> R<()> {
+        for c in 0..2 {
+            cu::set_device(self.mv.devs[c]).map_err(e)?;
+            list.iter().try_for_each(|&(x, s)| self.mv.put(c, x, s))?;
+        }
+        Ok(())
+    }
     /// A window of `rows` tokens starts: copies that have arrived count from now on.
     pub fn tick(&mut self, rows: usize) -> R<()> {
         self.unit *= 2f64.powf(rows as f64 / self.hl);
@@ -262,22 +362,25 @@ impl Mover {
     }
     /// Copies an expert into a slot on each card's copy stream. No window reads the slot before the table names it again.
     fn try_copy(&self, f: &Copy) -> R<()> {
-        let at = f.expert * EXPERT;
         for c in 0..2 {
             cu::set_device(self.devs[c]).map_err(e)?;
-            let st = self.streams[c];
-            let (row, ex, col, grp) = (LATENT / 2, LATENT / 32, LATENT / 2, FF / 32 * LATENT);
-            let slot = (self.vram[c] + f.slot * SLOT) as *mut u8;
-            // SAFETY: the slot belongs to this copy until `done`, the engine keeps the pool allocated
-            unsafe {
-                let put = |to: usize, from: usize, n: usize| self.ram.copy_to(st, slot.add(to), at + from, n).map_err(e);
-                put(0, c * FF * row, FF * row)?;
-                put(FF * row, 4096 * row + c * FF * ex, FF * ex)?;
-                put(SLOT / 2, W1 + c * FF * col, FF * col)?;
-                put(SLOT / 2 + FF * col, W1 + CODES + c * grp, grp)?;
-            }
-            self.done[f.id][c].record_on(st).map_err(e)?;
+            self.put(c, f.expert, f.slot)?;
+            self.done[f.id][c].record_on(self.streams[c]).map_err(e)?;
         }
         Ok(())
+    }
+    /// Card `c`'s half of an expert into a slot, on the card's copy stream; the card is the current one.
+    fn put(&self, c: usize, expert: usize, slot: usize) -> R<()> {
+        let at = expert * EXPERT;
+        let (row, ex, col, grp) = (LATENT / 2, LATENT / 32, LATENT / 2, FF / 32 * LATENT);
+        let slot = (self.vram[c] + slot * SLOT) as *mut u8;
+        // SAFETY: the slot belongs to this copy until its end is seen, the engine keeps the pool allocated
+        unsafe {
+            let put = |to: usize, from: usize, n: usize| self.ram.copy_to(self.streams[c], slot.add(to), at + from, n).map_err(e);
+            put(0, c * FF * row, FF * row)?;
+            put(FF * row, 4096 * row + c * FF * ex, FF * ex)?;
+            put(SLOT / 2, W1 + c * FF * col, FF * col)?;
+            put(SLOT / 2 + FF * col, W1 + CODES + c * grp, grp)
+        }
     }
 }

@@ -120,7 +120,7 @@ fn recurrence_split_over_two_cards() {
             unsafe {
                 let p = u.as_mut_ptr();
                 let (z, al) = (p.add(ch / 2), p.add(ch / 2 + 12 * 64));
-                k::gdp(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), o.as_mut_ptr(), 12, t as i32, 1e-5).unwrap();
+                k::gdp(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), o.as_mut_ptr(), 12, t as i32, 1, 1e-5).unwrap();
             }
             synchronize().unwrap();
             near(&format!("gdp keep {keep} heads {h}.."), &o.to_vec().unwrap()[..keep * 12 * 64], &want.iter().flat_map(|o| o[h * 64..(h + 12) * 64].to_vec()).collect::<Vec<_>>(), 1e-3);

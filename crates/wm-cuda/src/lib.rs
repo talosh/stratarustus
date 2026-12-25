@@ -915,6 +915,13 @@ pub fn copy_d2d_async<T: Copy>(dst: &mut DeviceBuffer<T>, src: &DeviceBuffer<T>)
     ck(unsafe { sys::cudaMemcpyAsync(dst.ptr, src.ptr, src.len * sz, 3, cur_stream()) })
 }
 
+/// Async copy of `n` bytes between any two memories the runtime knows (page-locked host, this card, a peer card), on the current device's stream.
+/// # Safety
+/// Both ends are that large and stay as they are until the stream has run the copy.
+pub unsafe fn copy_raw(dst: *mut c_void, src: *const c_void, n: usize) -> Result<()> {
+    ck(sys::cudaMemcpyAsync(dst, src, n, 4, cur_stream()))
+}
+
 /// Two-card exchange synchronised on the devices (E042, kernels/xchg.cu): `put` on card c publishes its partial,
 /// `inject` on card c waits for the other card's partial and applies the hyper-connection write
 /// `h[s] += inj[s] * (own + other)`. No host events: each card may be driven by its own host thread. Bit-identical

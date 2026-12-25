@@ -2,6 +2,8 @@
 //! once per card size (`--cards 24576,16384`, MiB; the model is loaded once), and prints speed, share of experts in VRAM and the reply's tokens.
 //! nemo_run [--devs 0,1] [--check N] [--gen N] [--ctx N] [--cards MIB,..] [--rounds N] [--drafts N,..] [--uses FILE] --ids 1,2,3 [--ids ..] SHARD.gguf... [DRAFTER.gguf]
 //! `--tier HL:GAIN:SPARE[:GATE]` (repeatable): the same with each of these settings of the expert tier.
+//! `--chunk N`: prompts are read N tokens at a time (all but the last token), not in windows; `--agree N`: the first N tokens of the first prompt read both ways, and what follows compared.
+//! `--read N,..`: only reads every prompt in chunks of each size, `--rounds` times, prompt after prompt, on cards of `--cards` (first value).
 //! `--trace FILE`: the routing of every window of the replies, as lines "kept rows expert ..".
 //! `--check` feeds windows with wrong tokens behind the right ones and drops those. `--drafts`: answers once with each number of drafted tokens a window.
 //! `--uses`: expert use of earlier runs, read at the start (which experts go into VRAM) and written at the end.
@@ -17,16 +19,18 @@ fn rel(a: &[f32], b: &[f32]) -> f64 {
 fn main() -> Result<(), String> {
     let (mut prompts, mut devs, mut check, mut gen, mut ctx, mut files) = (vec![], [0, 1], 0usize, 32usize, 32768usize, vec![]);
     let (mut tiers, mut trace, mut traced): (Vec<Vec<f64>>, _, _) = (vec![], None, String::new());
+    let (mut chunk, mut agree, mut read) = (0usize, 0usize, vec![]);
     let (mut cards, mut rounds, mut uses, mut drafts) = (vec![], 1, None, vec![0]);
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         let list = |v: Option<String>| -> Result<Vec<u32>, String> { v.ok_or(x.clone())?.split(',').map(|v| v.trim().parse::<u32>().map_err(|e| format!("{x}: {e}"))).collect() };
         match x.as_str() {
-            "--check" | "--gen" | "--ctx" | "--rounds" => *(match x.as_str() { "--check" => &mut check, "--gen" => &mut gen, "--ctx" => &mut ctx, _ => &mut rounds }) = list(a.next())?[0] as usize,
+            "--check" | "--gen" | "--ctx" | "--rounds" | "--chunk" | "--agree" => *(match x.as_str() { "--check" => &mut check, "--gen" => &mut gen, "--ctx" => &mut ctx, "--chunk" => &mut chunk, "--agree" => &mut agree, _ => &mut rounds }) = list(a.next())?[0] as usize,
             "--ids" => prompts.push(list(a.next())?),
             "--devs" => { let v = list(a.next())?; devs = [v[0] as i32, v[1] as i32] }
             "--cards" => cards = list(a.next())?,
             "--drafts" => drafts = list(a.next())?,
+            "--read" => read = list(a.next())?,
             "--tier" => tiers.push(a.next().ok_or("--tier")?.split(':').map(|v| v.parse().map_err(|e| format!("--tier: {e}"))).collect::<Result<_, _>>()?),
             "--trace" => trace = a.next(),
             "--uses" => uses = a.next(),
@@ -65,6 +69,50 @@ fn main() -> Result<(), String> {
         }
         println!("worst per block: {}", worst.iter().map(|v| format!("{v:.1e}")).collect::<Vec<_>>().join(" "));
     }
+    if agree > 0 {
+        let ids = &prompts[0][..agree.min(prompts[0].len())];
+        let (body, last) = ids.split_at(ids.len() - 1);
+        let run = |how: usize, gen: usize| -> Result<(Vec<Vec<f32>>, Vec<u32>, Vec<u32>), String> {
+            let mut st = en.new_state(ctx)?;
+            let t = Instant::now();
+            if how == 0 {
+                for w in body.chunks(WIN) {
+                    en.window(&mut st, w, Ask::default())?;
+                    st.keep(w.len());
+                }
+            } else {
+                en.read(&mut st, body, how)?;
+            }
+            println!("{} tokens {}: {:.2} s", body.len(), if how == 0 { "in windows".into() } else { format!("in chunks of {how}") }, t.elapsed().as_secs_f64());
+            let (mut next, mut out, mut logits, mut drafts) = (last[0], vec![], vec![], vec![]);
+            for _ in 0..gen {
+                // the drafts show the state of the drafter's cache
+                let w = en.window(&mut st, &[next], Ask { drafts: 1, best: true, logits: true })?;
+                logits.push(w.logits[..rf::VOCAB].to_vec());
+                drafts.push(w.tokens[1]);
+                next = w.best[0];
+                out.push(next);
+                st.keep(1);
+            }
+            Ok((logits, out, drafts))
+        };
+        let (a, a2) = (run(0, 12)?, run(0, 12)?);
+        for how in [a2, run(chunk.max(256), 12)?, run(chunk.max(256) / 2 + 32, 12)?] {
+            let e: Vec<String> = a.0.iter().zip(&how.0).zip(a.1.iter().zip(&how.1)).take_while(|(_, _)| true).map(|((x, y), (p, q))| format!("{:.1e}{}", rel(y, x), if p == q { "" } else { "*" })).collect();
+            println!("against the first windows: logits {} (*: another token); tokens {:?} / {:?}; drafts {:?} / {:?}", e.join(" "), a.1, how.1, a.2, how.2);
+        }
+    }
+    if !read.is_empty() {
+        for (r, &n) in (0..rounds).flat_map(|r| read.iter().map(move |n| (r, n))) {
+            for ids in &prompts {
+                let mut st = en.new_state(ctx)?;
+                let t = Instant::now();
+                let s = en.read(&mut st, &ids[..ids.len() - 1], n as usize)?;
+                println!("round {r} chunks of {n}: {} tokens at {:.0} t/s; {s:.2?}", ids.len() - 1, (ids.len() - 1) as f64 / t.elapsed().as_secs_f64());
+            }
+        }
+        return Ok(());
+    }
     // largest first: slots are only ever given up
     cards.sort_unstable_by(|a, b| b.cmp(a));
     for mib in if cards.is_empty() { vec![0] } else { cards } {
@@ -82,6 +130,12 @@ fn main() -> Result<(), String> {
                 st.follow &= d > 0;
                 if let Some(g) = set.and_then(|v| v.get(3)) { st.gate = *g as f32 }
                 let (mut next, t) = (0, Instant::now());
+                let mut ids = &ids[..];
+                if chunk > 0 && ids.len() > 1 {
+                    let r = en.read(&mut st, &ids[..ids.len() - 1], chunk)?;
+                    println!("  {} tokens in chunks of {chunk}: {:.1} t/s; {r:.2?}", ids.len() - 1, (ids.len() - 1) as f64 / t.elapsed().as_secs_f64());
+                    ids = &ids[ids.len() - 1..];
+                }
                 for w in ids.chunks(WIN) {
                     let got = en.window(&mut st, w, Ask { best: true, ..Ask::default() })?;
                     next = got.best[w.len() - 1];
