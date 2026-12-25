@@ -4,8 +4,8 @@
 set -euo pipefail
 R=$(cd "$(dirname "$0")/../.." && pwd); P=${STRATA_PROD:-/home/agent/stratarustus-q6-rc2}; T=${2:?a tag}; CFG=$P/serve/strata-rc2-144k.json
 E=$R/target/rtx/release/strata-wm; A=$R/crates/strata-api/target/release/strata-api; cd "$R"
-FILES="bin/strata-wm bin/strata-api VERSION terminal/serve/seamless.py terminal/serve/seamless_memory.md run-rc2.sh serve/strata-rc2-144k.json"
-V2=terminal/serve/seamless_memory_v2.md   # new here: nothing to keep a copy of
+FILES="bin/strata-wm bin/strata-api VERSION terminal/serve/seamless.py terminal/serve/seamless_memory.md run-rc2.sh serve/strata-rc2-144k.json terminal/serve/seamless_memory_v2.md"
+V2=terminal/serve/seamless_memory_v2.md
 # compaction settings at 144k: SC144-10's marks (UR5K-7's later start did not hold), UR5K-8's memories
 SET="STRATA_SEAMLESS_START=65536 STRATA_SEAMLESS_RETAIN=12288 STRATA_SEAMLESS_PROMPT_FILE=$P/$V2 STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=5"
 pgrep -f "^$P/bin/strata-(wm|api)" > /dev/null && { echo "production is running: llama-ctl use off first"; exit 1; }
