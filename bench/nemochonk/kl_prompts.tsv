@@ -1,0 +1,16 @@
+prose-watch	Describe how a mechanical watch keeps time, for a curious reader, in a few paragraphs.
+prose-story	Write the opening scene of a short story set in a lighthouse during a storm. Use concrete details and some dialogue.
+prose-history	What changed in European trade after the Suez Canal opened, and who lost out?
+prose-advice	My colleague keeps taking credit for my work in meetings. How should I handle it without making things worse?
+code-lru	Write a Python class implementing an LRU cache with get and put in O(1), then explain the invariants it keeps.
+code-rust	Write a Rust function that merges overlapping intervals, with unit tests, and explain its complexity.
+code-sql	Given tables orders(id, customer_id, total, created_at) and customers(id, name, country), write a SQL query for the top 3 customers per country by revenue in 2024, and explain it.
+code-bug	Why does this C code sometimes crash? char *name(int id) { char buf[32]; sprintf(buf, "user-%d", id); return buf; } Show two ways to fix it.
+math-train	A train leaves at 14:10 at 80 km/h; another leaves the same station at 14:40 at 110 km/h on the same track. When and where does it catch up?
+math-prob	I roll three fair dice. What is the probability that the largest number is exactly 5? Show the steps.
+math-physics	Estimate how much energy it takes to heat the air in a 60 m2 flat from 10 to 20 degrees Celsius, and compare it with a kettle of water.
+json-staff	Return a JSON array of 12 fictional employees with id, name, role, city and salary fields. Only output the JSON.
+json-extract	Extract date, amount, currency and vendor as JSON from: "On 3 March 2025 we paid Halvorsen Marine AS 14 250,50 NOK for hull inspection; a second invoice of 980 EUR from Lindt Logistics GmbH is due on 1 April."
+lang-french	Explique en français, simplement, pourquoi le ciel est bleu et les couchers de soleil sont rouges.
+lang-russian	Напиши короткое письмо соседям с просьбой не шуметь после одиннадцати вечера, вежливо и с юмором.
+lang-german	Erkläre auf Deutsch den Unterschied zwischen einer GmbH und einer AG für jemanden, der ein Unternehmen gründen will.

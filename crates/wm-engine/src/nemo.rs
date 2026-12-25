@@ -221,8 +221,51 @@ impl<'a> Src<'a> {
                 }
             }
         }
+        fake(n, &mut v);
         Ok(v)
     }
+}
+/// EXPERIMENT NM29: `WM_NEMO_FAKE=int8|e4m3[:part,..]` rounds the main matrices as a narrower format would and keeps them in the usual 12 bits.
+/// Parts: head, mixer, ffn, moe (router and latent projections); none named: all. The drafter's are 8 bits wide in the file already.
+fn fake(n: &str, v: &mut [u16]) {
+    let set = std::env::var("WM_NEMO_FAKE").unwrap_or_default();
+    let (how, parts) = set.split_once(':').unwrap_or((&set, ""));
+    let part = match n {
+        "output.weight" => "head",
+        _ if n.contains(".attn_") || n.contains(".ssm_") || n.contains(".indexer.") => "mixer",
+        _ if n.contains("latent") || n.contains("gate_inp") => "moe",
+        _ => "ffn",
+    };
+    if how.is_empty() || n.starts_with("blk.40.") || !parts.is_empty() && !parts.split(',').any(|p| p == part) {
+        return;
+    }
+    let int8 = how == "int8";
+    let chunk = v.len().div_ceil(8 * 32).max(1) * 32;
+    std::thread::scope(|t| {
+        for v in v.chunks_mut(chunk) {
+            t.spawn(move || {
+                for g in v.chunks_mut(32) {
+                    let f: Vec<f32> = g.iter().map(|&h| f32::from_bits((h as u32) << 16)).collect();
+                    let top = f.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    if top == 0.0 {
+                        continue;
+                    }
+                    for (o, x) in g.iter_mut().zip(f) {
+                        let y = if int8 {
+                            (x * 127.0 / top).round_ties_even() * (top / 127.0)
+                        } else {
+                            // the smallest power of two that brings the largest value to at most 448
+                            let sc = 2f32.powi((top / 448.0).log2().ceil() as i32);
+                            let x = x / sc;
+                            let step = 2f32.powi((x.abs().max(1e-30).log2().floor() as i32).max(-6) - 3);
+                            ((x / step).round_ties_even() * step).clamp(-448.0, 448.0) * sc
+                        };
+                        *o = (rf::bf(y).to_bits() >> 16) as u16;
+                    }
+                }
+            });
+        }
+    });
 }
 fn f16(h: u16) -> f32 {
     let (sign, exp, man) = (((h >> 15) as u32) << 31, (h >> 10) as i32 & 31, (h & 1023) as f32);
@@ -304,6 +347,17 @@ impl Card {
             moe: Card::router(s, DRAFTER, zeros(STREAMS)?)?,
             out: norm("nextn.shared_head_norm")?,
         }))
+    }
+    fn both(s: &Src, devs: [i32; 2]) -> R<[Card; 2]> {
+        let load = |c: usize| -> R<Card> {
+            cu::set_device(devs[c]).map_err(e)?;
+            Card::load(s, c)
+        };
+        let (c0, c1) = std::thread::scope(|t| {
+            let h = t.spawn(|| load(1));
+            (load(0), h.join().unwrap())
+        });
+        Ok([c0?, c1?])
     }
     /// Card `c`'s share of everything but the experts (on the current device).
     fn load(s: &Src, c: usize) -> R<Card> {
@@ -540,15 +594,7 @@ impl<'a> Nemo<'a> {
         }
         cu::set_device(devs[0]).map_err(e)?;
         let peer = cu::peer_link(devs).map_err(e)?;
-        let load = |c: usize| -> R<Card> {
-            cu::set_device(devs[c]).map_err(e)?;
-            Card::load(&s, c)
-        };
-        let (c0, c1) = std::thread::scope(|t| {
-            let h = t.spawn(|| load(1));
-            (load(0), h.join().unwrap())
-        });
-        let cards = [c0?, c1?];
+        let cards = Card::both(&s, devs)?;
         let mut moe: Vec<usize> = (0..BLOCKS).filter(|&b| cards[0].blocks[b].ffn.as_ref().is_some_and(|f| f.moe.is_some())).collect();
         // the drafter's experts live in the same pool, behind the model's layers
         if cards[0].draft.is_some() {
@@ -575,6 +621,11 @@ impl<'a> Nemo<'a> {
         let mut emb = PinnedHost::new(VOCAB * DIM).map_err(e)?;
         emb.as_mut_slice().iter_mut().zip(raw.chunks_exact(2)).for_each(|(o, b)| *o = u16::from_le_bytes([b[0], b[1]]));
         Ok(Nemo { _files: files, emb, devs, cap, peer, cards, moe, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, slots })
+    }
+    /// Loads everything but the experts again, after a setting that changes the matrices. Needs room for a second copy; conversations from before must be gone.
+    pub fn reload(&mut self) -> R<()> {
+        self.cards = Card::both(&Src(self._files), self.devs)?;
+        Ok(())
     }
     pub fn describe(&self) -> String {
         format!("NemoChonk on cards {:?}, {}; {} of {} experts in VRAM", self.devs, if self.peer { "NVLink" } else { "exchange through the host" }, self.slots, self.moe.len() * EXPERTS)
