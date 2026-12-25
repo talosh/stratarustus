@@ -2,8 +2,8 @@
 
 ## NemoChonk (branch `nemo-engine`, 2026-12-25; not in production)
 
-Nemo 95B (Unsloth UD-Q8_K_XL) replies on two RTX 6000s held to 16 GB each at 124-128 t/s with two drafts, 94-97 without (NM14; greedy, four short prompts). Missing: fast prompt reading (windows of 4 now),
-sampling, serving, tokenizer and template, compaction. Next: the same-file baseline (NC4), then N3. RTX 5000 / P5000 not run. Owner decision open: the newer engine and server in the RTX 6000 machine's production.
+Nemo 95B (Unsloth UD-Q8_K_XL) replies on two RTX 6000s held to 16 GB each at 124-128 t/s with two drafts, 94-97 without (NM14; greedy, four short prompts). Prompts: 4K at 1,333-1,361 t/s, 16K at ~1,200 (NM17).
+Upstream on the same file and cards: 29-35 t/s, prompts 88-119 (NC4). Missing: sampling, serving, tokenizer and template, compaction. Next: faster chunks, then N5. RTX 5000 / P5000 not run. Owner decision open: the newer engine and server in the RTX 6000 machine's production.
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 

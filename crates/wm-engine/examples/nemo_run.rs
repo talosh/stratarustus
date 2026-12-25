@@ -2,7 +2,7 @@
 //! once per card size (`--cards 24576,16384`, MiB; the model is loaded once), and prints speed, share of experts in VRAM and the reply's tokens.
 //! nemo_run [--devs 0,1] [--check N] [--gen N] [--ctx N] [--cards MIB,..] [--rounds N] [--drafts N,..] [--uses FILE] --ids 1,2,3 [--ids ..] SHARD.gguf... [DRAFTER.gguf]
 //! `--tier HL:GAIN:SPARE[:GATE]` (repeatable): the same with each of these settings of the expert tier.
-//! `--chunk N`: prompts are read N tokens at a time (all but the last token), not in windows; `--agree N`: the first N tokens of the first prompt read both ways, and what follows compared.
+//! `--chunk N`: prompts are read N tokens at a time (all but the last token) when they have more than 256, not in windows; `--agree N`: the first N tokens of the first prompt read both ways, and what follows compared.
 //! `--read N,..`: only reads every prompt in chunks of each size, `--rounds` times, prompt after prompt, on cards of `--cards` (first value).
 //! `--trace FILE`: the routing of every window of the replies, as lines "kept rows expert ..".
 //! `--check` feeds windows with wrong tokens behind the right ones and drops those. `--drafts`: answers once with each number of drafted tokens a window.
@@ -131,7 +131,8 @@ fn main() -> Result<(), String> {
                 if let Some(g) = set.and_then(|v| v.get(3)) { st.gate = *g as f32 }
                 let (mut next, t) = (0, Instant::now());
                 let mut ids = &ids[..];
-                if chunk > 0 && ids.len() > 1 {
+                // for a few tokens the slots lent and refilled cost the reply more than the chunk saves
+                if chunk > 0 && ids.len() > 256 {
                     let r = en.read(&mut st, &ids[..ids.len() - 1], chunk)?;
                     println!("  {} tokens in chunks of {chunk}: {:.1} t/s; {r:.2?}", ids.len() - 1, (ids.len() - 1) as f64 / t.elapsed().as_secs_f64());
                     ids = &ids[ids.len() - 1..];

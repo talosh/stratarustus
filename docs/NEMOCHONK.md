@@ -56,11 +56,11 @@ On 16 GB a window of three rows takes ~16 ms: ~6.2 waiting for routings, 6-9 on 
 | N0 baseline | upstream's speed on this machine, interleaved, 24 and 16 GB (NC1-NC5) | Ultra done: 104 / 61.5 t/s with the drafter, 61 / 45 without; Unsloth open (NC4) |
 | N1 CPU reference | layers and logits agree with upstream's `--dump-taps`, greedy tokens equal | done at upstream's run-to-run noise (NM1); one check open |
 | N2 GPU decode, one token | every block against N1; greedy tokens equal | done (NM7): `wm-engine/src/nemo.rs`, `examples/nemo_run.rs`; one captured graph per card and token |
-| N3 prompt chunks | same state and tokens as N2; faster than upstream | |
+| N3 prompt chunks | same state and tokens as N2; faster than upstream | works (NM17, `nemo/chunk.rs`): 4K at 1,333-1,361 t/s on true 16 GB; NVLink and tensor cores only, other cards still read in windows |
 | N4 expert tier | 24 and 16 GB; tokens equal to all-resident | works (NM8, NM9): 70 t/s at 24 GB, 59 at 16 GB without a drafter; now 94-97 t/s without a drafter on true 16 GB (NM10-NM14) |
 | N5 serve | windows, checkpoints, paged KV, parking, background sessions; the Qwen4 serve tests pass on both models | |
 | N6 server | tokenizer = upstream's on a corpus, template = `mistral_common`, tool calls, compaction soak | |
-| N7 drafter, tuning | faster than upstream's best on the same prompts | works: 124-128 t/s with two drafts on true 16 GB (NM10-NM14); same-file baseline NC4 |
+| N7 drafter, tuning | faster than upstream's best on the same prompts | works: 124-128 t/s with two drafts on true 16 GB (NM10-NM14); upstream on the same file 29-35 (NC4) |
 
 Qwen4 must stay bitwise the same after every step that touches shared code.
 
