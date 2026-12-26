@@ -9,14 +9,16 @@ mod sys {
         pub fn nemo_read(h: *const f32, w: *const f32, norm: *const f32, y: *mut f32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_write(h: *mut f32, u: *const f32, v: *const f32, keep: *const f32, wr: *const f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_sum(a: *const f32, b: *const f32, y: *mut f32, n: c_int, round: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_rms_row(x: *const f32, at: *const i32, w: *const f32, y: *mut f32, n: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_rms(x: *const f32, w: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_layer_norm(x: *const f32, ldx: c_int, w: *const f32, b: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_relu2(x: *mut f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_matvec(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_has_tc() -> c_int;
+        pub fn nemo_matvec8w(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, base: u32, round: c_int, tmp: *mut u32, s: *mut c_void) -> c_int;
         pub fn nemo_matvec8(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, base: u32, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_fetch(dst: *mut f32, host: *const f32, n: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_head(w: *const u32, lo: usize, sc: *const u8, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, rows: c_int, t: c_int, base: u32, top: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_head(w: *const u32, lo: usize, sc: *const u8, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, rows: c_int, t: c_int, base: u32, top: c_int, tmp: *mut u32, s: *mut c_void) -> c_int;
         pub fn nemo_unpack8(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, base: u32, wex: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_unpack(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, top: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_rows(x: *const f32, ld: c_int, xh: *mut u32, ex: *mut i32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
@@ -111,17 +113,17 @@ impl Head {
     /// The first `rows` logits of `t` rows of `x`: all exact with `top` 0; else the `top` largest of each row are, the others to about 0.2 and below those.
     ///
     /// # Safety
-    /// As for `matvec`; `wide` as large as `y`, `most` for `MOST` values.
+    /// As for `matvec`; `wide` as large as `y`, `most` for `MOST` values, `tmp` as for `matvec_wide`.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn run(&self, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, rows: usize, t: c_int, top: usize) -> Result<()> {
+    pub unsafe fn run(&self, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, rows: usize, t: c_int, top: usize, tmp: *mut u32) -> Result<()> {
         match self {
-            Head::Plain(m) => matvec(m, x, y, rows, t, false),
-            Head::Planes(w, sc, base) => ck(sys::nemo_head(w.as_ptr(), w.len() / 2, sc.as_ptr(), x, y, wide, most, rows as c_int, t, *base, top as c_int, cur_stream())),
+            Head::Plain(m) => matvec_wide(m, x, y, rows, t, false, tmp),
+            Head::Planes(w, sc, base) => ck(sys::nemo_head(w.as_ptr(), w.len() / 2, sc.as_ptr(), x, y, wide, most, rows as c_int, t, *base, top as c_int, tmp, cur_stream())),
         }
     }
 }
 /// Values `Head::run` needs behind `most`.
-pub const MOST: usize = 4 + 4 * 4096;
+pub const MOST: usize = 8 + 8 * 4096;
 /// The `k` largest of each of `rows` rows of `n`, largest first, ties by lower index; a row with a NaN sets its `flag`.
 ///
 /// # Safety
@@ -226,6 +228,25 @@ pub fn unpack8(a: &[u32], sc: &[u8], base: u32, rows: usize, k: usize) -> Vec<f3
 /// `t` rows of `x` through the first `rows` rows of `m`: y [t][rows], rounded to BF16 when `round`.
 /// # Safety
 /// `x` and `y` are device memory of the matrix's card, large enough, and like the matrix alive until the stream has run it.
+/// As `matvec`, for windows of many rows: `tmp` holds [`wide_words`]`(t)` words, 16-byte aligned. The same bits whichever kernel runs (NM50).
+///
+/// # Safety
+/// As for `matvec`; `tmp` is this product's alone until it has run.
+pub unsafe fn matvec_wide(m: &Mat, x: *const f32, y: *mut f32, rows: usize, t: c_int, round: bool, tmp: *mut u32) -> Result<()> {
+    // `bench/nemochonk/wide_bench.cu`: from five rows on always; before, reading the rows from VRAM has to make up for a launch
+    let wide = t > if m.k > 3072 || rows * m.k > 5 << 20 { 3 } else { 4 } || t == 3 && rows * m.k > 20 << 20;
+    match m.form {
+        Form::Eight(base) if wide => {
+            assert!(rows <= m.rows);
+            ck(sys::nemo_matvec8w(m.w.as_ptr(), m.sc.as_ptr(), x, y, rows as c_int, m.k as c_int, t, base, round as c_int, tmp, cur_stream()))
+        }
+        _ => matvec(m, x, y, rows, t, round),
+    }
+}
+/// For matrices of up to 6144 columns.
+pub const fn wide_words(t: usize) -> usize {
+    t.next_multiple_of(8) * (6144 / 2 + 6144 / 16)
+}
 pub unsafe fn matvec(m: &Mat, x: *const f32, y: *mut f32, rows: usize, t: c_int, round: bool) -> Result<()> {
     assert!(rows <= m.rows);
     ck(match m.form {
@@ -386,6 +407,16 @@ pub unsafe fn inner(rec: *mut u32, tag: u16, out: &mut [f32]) -> Option<()> {
 pub const fn both(up: i32, down: i32) -> i32 {
     if up < 0 { -1 } else if down < 0 { up | !0xffff } else { up | down << 16 }
 }
+/// What `lookup` writes behind the slots, for `experts`: per job the up to four jobs of its expert that run at once, a byte each, or -1 (`groups` in nemo.cu).
+pub fn groups(slot: &[i32]) -> Vec<i32> {
+    (0..slot.len()).map(|i| {
+        let same = |j: &usize| slot[*j] & 0xffff == slot[i] & 0xffff;
+        if slot[i] & 0xffff == 0xffff || (0..i).filter(same).count() % 4 != 0 {
+            return -1;
+        }
+        (i..slot.len()).filter(same).take(4).enumerate().fold(!0u32, |v, (n, j)| v & !(255 << (8 * n)) | (j as u32) << (8 * n)) as i32
+    }).collect()
+}
 /// The part of an expert with inner rows `r0 .. r0 + ff`, from ggml's MXFP4 rows (17-byte blocks: exponent, 16 code bytes) to the slot layout of `nemo_experts`.
 pub fn pack_expert(w1: &[u8], w2: &[u8], r0: usize, ff: usize, out: &mut [u8]) {
     assert!(w1.len() == INTER * LATENT / 32 * 17 && w2.len() == w1.len() && out.len() == slot_bytes(ff) && r0 % 32 == 0 && ff % 32 == 0);
@@ -431,6 +462,7 @@ wrap! {
     write = nemo_write(h: *mut f32, u: *const f32, v: *const f32, keep: *const f32, wr: *const f32, t: c_int);
     /// y = a + b, rounded to BF16 when `round`.
     sum = nemo_sum(a: *const f32, b: *const f32, y: *mut f32, n: c_int, round: c_int);
+    rms_row = nemo_rms_row(x: *const f32, at: *const i32, w: *const f32, y: *mut f32, n: c_int, eps: f32);
     rms = nemo_rms(x: *const f32, w: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32);
     /// Rows of `x` lie `ldx` apart.
     layer_norm = nemo_layer_norm(x: *const f32, ldx: c_int, w: *const f32, b: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32);

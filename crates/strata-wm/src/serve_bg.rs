@@ -69,7 +69,7 @@ pub(super) enum Work {
     /// feed `ids[..ids.len() - 1]`, `chunk` rows per slice (0: the configured sizes)
     Prefill { chunk: usize },
     /// feed the prompt, then generate; `nd`: the drafts for the next step (T050)
-    Gen { q: Req, seq: Vec<u32>, cur: Option<u32>, made: usize, rng: Rng, nd: Drafts },
+    Gen { q: Req, seq: Vec<u32>, cur: Option<u32>, made: usize, rng: Rng, nd: Drafts, copier: Option<wm_engine::copy::Copier> },
 }
 
 pub(super) struct Job {
@@ -312,7 +312,7 @@ pub(super) fn parse_job(line: &str) -> Result<(String, Work, Vec<u32>), (String,
             }
             let ids = q.ids.clone();
             let rng = Rng(if q.seed != 0 { q.seed } else { 0x5eed ^ std::process::id() as u64 ^ Instant::now().elapsed().as_nanos() as u64 });
-            Ok((id.clone(), Work::Gen { seq: ids.clone(), q, cur: None, made: 0, rng, nd: Drafts::default() }, ids))
+            Ok((id.clone(), Work::Gen { seq: ids.clone(), q, cur: None, made: 0, rng, nd: Drafts::default(), copier: None }, ids))
         }
         Some(k) => Err(err(format!("unknown job kind {k}"))),
         None => Err(err("JOB needs a kind".into())),
@@ -706,7 +706,7 @@ impl Server<'_> {
             }
             return Ok(());
         }
-        let Work::Gen { q, seq, cur, made, rng, nd } = &mut job.work else {
+        let Work::Gen { q, seq, cur, made, rng, nd, copier } = &mut job.work else {
             let j = bg.jobs.pop_front().unwrap();
             self.bg_finish(j, "length");
             return Ok(());
@@ -728,7 +728,16 @@ impl Server<'_> {
         let mut drafts: Vec<u32> = std::mem::take(&mut nd.toks).into_iter().map(|x| x.0).collect();
         drafts.truncate((room - 1).min(lim.depth));
         // drafts the engine makes inside its window
-        let own = if inside { (room - 1).min(lim.depth) } else { 0 };
+        let mut own = if inside { (room - 1).min(lim.depth) } else { 0 };
+        if lim.depth > 0 && q.logprobs < 0 && cur.is_some() {
+            if copier.is_none() {
+                *copier = en.copier(seq);
+            }
+            let v = copier.as_mut().map_or(vec![], |c| c.next(copy_rows(room)));
+            if !v.is_empty() {
+                (drafts, own) = (v, 0);
+            }
+        }
         let mut win = vec![feed];
         win.extend_from_slice(&drafts);
         let toks = if drafts.is_empty() && own == 0 {
@@ -750,6 +759,10 @@ impl Server<'_> {
         let keep = toks.len(); // the state holds win[..keep]
         sess.held.extend_from_slice(&win[..keep]);
         seq.extend_from_slice(&toks);
+        if let Some(c) = copier {
+            c.learn(keep - 1);
+            c.push(&toks);
+        }
         let tok = *toks.last().unwrap();
         *cur = Some(tok);
         *made += keep;

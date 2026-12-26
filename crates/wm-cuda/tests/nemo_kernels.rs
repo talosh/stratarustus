@@ -190,7 +190,11 @@ fn sparse_attention() {
 #[test]
 fn experts_split_over_two_cards() {
     let Some(mut g) = start(5) else { return };
-    let t = 2;
+    experts(&mut g, 2);
+    // every expert has five or six jobs, more than the kernel reads at once
+    experts(&mut g, 12);
+}
+fn experts(g: &mut Rng, t: usize) {
     let (logits, bias) = (g.v(t * 512, 4.0), g.v(512, 0.1));
     let (mut ids, mut w) = (dev(&vec![0i32; t * 10]), zeros(t * 10));
     unsafe { k::route(dev(&logits).as_ptr(), dev(&bias).as_ptr(), ids.as_mut_ptr(), w.as_mut_ptr(), t as i32).unwrap() };
@@ -199,29 +203,31 @@ fn experts_split_over_two_cards() {
     assert_eq!(ids.to_vec().unwrap(), want.iter().map(|p| p.0 as i32).collect::<Vec<_>>());
     near("router weights", &w.to_vec().unwrap(), &want.iter().map(|p| p.1).collect::<Vec<_>>(), 1e-6);
 
-    let n = 20;
+    let n = 10 * t;
+    let own = if t == 2 { n } else { 23 };
     let mut mx = || -> Vec<u8> { (0..4096 * 768 / 32).flat_map(|_| { let mut b = [0u8; 17]; b.iter_mut().for_each(|b| *b = g.u() as u8); b[0] = 120 + b[0] % 5; b }).collect() };
-    let ex: Vec<(Vec<u8>, Vec<u8>)> = (0..n).map(|_| (mx(), mx())).collect();
+    let ex: Vec<(Vec<u8>, Vec<u8>)> = (0..own).map(|_| (mx(), mx())).collect();
     let x = g.b(t * 768, 1.0);
     let sb = k::slot_bytes(2048);
-    let slot: Vec<i32> = (0..n as i32).map(|j| if j == 13 { -1 } else { (j * 7) % n as i32 }).collect(); // job 13: not on the card
-    // jobs 5 and 16: only W1
-    let both: Vec<i32> = slot.iter().enumerate().map(|(j, &s)| if s < 0 { -1 } else { k::both(2 * s, if j == 5 || j == 16 { -1 } else { 2 * s + 1 }) }).collect();
+    let slot: Vec<i32> = (0..n).map(|j| if j % own == 13 { -1 } else { (j % own * 7 % own) as i32 }).collect(); // expert 13: not on the card
+    // experts 5 and 16: only W1
+    let first = |j: usize| j % own == 5 || j % own == 16;
+    let both: Vec<i32> = slot.iter().enumerate().map(|(j, &s)| if s < 0 { -1 } else { k::both(2 * s, if first(j) { -1 } else { 2 * s + 1 }) }).collect();
     let mut inner = wm_cuda::PinnedHost::<u32>::new(n * k::RECORDS * k::RECORD).unwrap();
     inner.as_mut_slice().fill(u32::MAX);
     let mut sum = vec![0f32; t * 768];
     for half in 0..2 {
-        let mut pool = vec![0u8; n * sb];
-        (0..n).filter(|&j| slot[j] >= 0).for_each(|j| k::pack_expert(&ex[j].0, &ex[j].1, half * 2048, 2048, &mut pool[slot[j] as usize * sb..][..sb]));
+        let mut pool = vec![0u8; own * sb];
+        (0..own).filter(|&j| slot[j] >= 0).for_each(|j| k::pack_expert(&ex[j].0, &ex[j].1, half * 2048, 2048, &mut pool[slot[j] as usize * sb..][..sb]));
         let (mut a, mut part, mut y) = (zeros(n * 2048), zeros(n * 8 * 768), zeros(t * 768));
-        let (pool, both, x, step) = (dev(&pool), dev(&both), dev(&x), dev(&[0i32, 41 + half as i32]));
+        let (pool, both, x, step) = (dev(&pool), dev(&[&both[..], &k::groups(&both)].concat()), dev(&x), dev(&[0i32, 41 + half as i32]));
         let host = inner.as_mut_slice().as_mut_ptr();
         unsafe { k::experts(pool.as_ptr(), both.as_ptr(), w.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), y.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
         synchronize().unwrap();
         let a = a.to_vec().unwrap();
         for j in 0..n {
             let at = (j * 2 + half) * 64;
-            if j == 5 || j == 16 {
+            if first(j) {
                 let mut got = vec![0f32; 2048];
                 (0..64).for_each(|b| unsafe { k::inner(host.add((at + b) * k::RECORD), k::tag(41 + half as i32, 7), &mut got[b * 32..]).unwrap() });
                 assert_eq!(&got, &a[j * 2048..][..2048], "inner values of job {j}");
@@ -234,7 +240,7 @@ fn experts_split_over_two_cards() {
     let mut want_y = vec![0f32; t * 768];
     for j in (0..n).filter(|&j| both[j] >= 0) {
         let row = j / 10;
-        let e = r::expert(&ex[j].0, &ex[j].1, &x[row * 768..][..768]);
+        let e = r::expert(&ex[j % own].0, &ex[j % own].1, &x[row * 768..][..768]);
         want_y[row * 768..][..768].iter_mut().zip(e).for_each(|(y, e)| *y += e * want[j].1);
     }
     near("experts, both halves", &sum, &want_y, 1e-3);
@@ -248,7 +254,7 @@ fn output_layer_in_two_passes() {
         return;
     }
     const K: usize = 3072;
-    for (rows, some, t) in [(8192usize, 8192usize, 3usize), (4000, 4000, 4), (4096, 1000, 1), (2048, 2048, 2)] {
+    for (rows, some, t) in [(8192usize, 8192usize, 3usize), (4000, 4000, 4), (4096, 1000, 1), (2048, 2048, 9), (3000, 3000, 6)] {
         let w: Vec<f32> = (0..rows).flat_map(|_| { let a = 0.02 * g.f(2.0).exp2(); g.b(K, a) }).collect();
         // row 0 points at one row of the matrix, the others at nothing: many come near the largest
         let mut x: Vec<f32> = (0..t).flat_map(|_| (0..K / 32).flat_map(|_| { let b = g.f(3.0).exp2(); g.b(32, b) }).collect::<Vec<_>>()).collect();
@@ -257,11 +263,11 @@ fn output_layer_in_two_passes() {
         let (a, sc, base) = k::pack8(&u16s(&w), K);
         let kept = k::unpack8(&a, &sc, base, rows, K);
         let h = k::Head::planes(&u16s(&w)).unwrap();
-        let (dx, mut most) = (dev(&x), dev(&vec![0i32; k::MOST]));
+        let (dx, mut most, mut tmp) = (dev(&x), dev(&vec![0i32; k::MOST]), dev(&vec![0u32; k::wide_words(t)]));
         for top_k in [1usize, 0, 20, 128] {
             let all = top_k == 0;
             let (mut y, mut wide) = (zeros(t * some), zeros(t * some));
-            unsafe { h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), some, t as i32, top_k).unwrap() };
+            unsafe { h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), some, t as i32, top_k, tmp.as_mut_ptr()).unwrap() };
             let kk = top_k.max(1);
             let mut n = wm_cuda::PinnedHost::<f32>::new(t * kk).unwrap();
             let mut at = wm_cuda::PinnedHost::<i32>::new(t * kk).unwrap();
@@ -297,7 +303,7 @@ fn eight_bits() {
     if !k::has_tc() {
         return;
     }
-    for (rows, kk, t) in [(24usize, 3072usize, 1usize), (9264, 3072, 3), (3072, 768, 4), (3072, 2048, 2), (3000, 6144, 4), (512, 3072, 7)] {
+    for (rows, kk, t) in [(24usize, 3072usize, 1usize), (9264, 3072, 3), (3072, 768, 13), (3072, 2048, 2), (3000, 6144, 4), (512, 3072, 7)] {
         let w: Vec<f32> = (0..rows).flat_map(|_| { let a = 0.02 * g.f(6.0).exp2(); g.b(kk, a) }).collect();
         // rows of very different size, and every other one with groups of very different size and a zero one
         let mut x: Vec<f32> = (0..t).flat_map(|i| { let a = g.f(9.0).exp2(); (0..kk / 32).flat_map(|_| { let b = if i % 2 == 0 { g.f(5.0).exp2() } else { 1.0 }; g.b(32, a * b) }).collect::<Vec<_>>() }).collect();
@@ -309,6 +315,10 @@ fn eight_bits() {
         let (dx, mut y, mut dn, mut xh, mut ex, mut z) = (dev(&x), zeros(t * rows), dev(&vec![0u32; m.dense_words()]), dev(&vec![0u32; t.next_multiple_of(8) * kk / 2]), dev(&vec![0i32; t.next_multiple_of(8)]), zeros(t * rows));
         unsafe {
             k::matvec(&m, dx.as_ptr(), y.as_mut_ptr(), rows, t as i32, false).unwrap();
+            // the kernel for many rows: the same bits
+            let (mut v, mut tmp) = (zeros(t * rows), dev(&vec![0u32; k::wide_words(t)]));
+            k::matvec_wide(&m, dx.as_ptr(), v.as_mut_ptr(), rows, t as i32, false, tmp.as_mut_ptr()).unwrap();
+            assert!(v.to_vec().unwrap() == y.to_vec().unwrap(), "{rows} x {kk}, {t} rows at once");
             let d = m.unpack(dn.as_mut_ptr()).unwrap();
             k::mm(d, dx.as_ptr(), kk, xh.as_mut_ptr(), ex.as_mut_ptr(), z.as_mut_ptr(), rows, t, false).unwrap();
         }

@@ -12,6 +12,7 @@ use wm_cpu::dequant::{self, dequant_row, row_bytes};
 use wm_cuda as cu;
 use wm_cuda::DeviceBuffer;
 
+pub mod copy;
 pub mod nemo;
 pub mod sample;
 mod tp;
@@ -1063,6 +1064,11 @@ impl<'a> AnyEngine<'a> {
             (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::Best)?.1),
             _ => Err("verify windows need --tp".into()),
         }
+    }
+    /// For drafts copied from `text` (NM49), where windows of many rows are cheap enough for them: NemoChonk. WM_COPY=0: none.
+    pub fn copier(&self, text: &[u32]) -> Option<copy::Copier> {
+        let on = matches!(self, AnyEngine::Nemo(_)) && std::env::var("WM_COPY").as_deref() != Ok("0");
+        on.then(|| copy::Copier::new(text, nemo::COST))
     }
     /// NemoChonk drafts inside its windows, not between them: `window_drafting`.
     pub fn drafts_inside(&self) -> bool {
