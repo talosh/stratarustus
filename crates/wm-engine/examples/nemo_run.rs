@@ -226,10 +226,17 @@ fn main() -> Result<(), String> {
                         let (mut at, mut i) = (0, 0);
                         while at < ids.len() - 1 {
                             let part = &ids[at..(at + m[i.min(m.len() - 1)]).min(ids.len() - 1)];
+                            // WM_PROFILE=1: all but the first piece
+                            if i == 1 && std::env::var("WM_PROFILE").is_ok() {
+                                wm_cuda::profiler(true);
+                            }
                             let t = Instant::now();
-                            en.read(&mut st, part, n as usize)?;
-                            println!("  from {at}: {} tokens in {:.0} ms, {:.0} t/s", part.len(), t.elapsed().as_secs_f64() * 1e3, part.len() as f64 / t.elapsed().as_secs_f64());
+                            let s = en.read(&mut st, part, n as usize)?;
+                            println!("  from {at}: {} tokens in {:.0} ms, {:.0} t/s; {s:.2?}", part.len(), t.elapsed().as_secs_f64() * 1e3, part.len() as f64 / t.elapsed().as_secs_f64());
                             (at, i) = (at + part.len(), i + 1);
+                        }
+                        if std::env::var("WM_PROFILE").is_ok() {
+                            wm_cuda::profiler(false);
                         }
                         println!("round {r} prompt {p} [{set}]: {} tokens at {:.0} t/s", ids.len() - 1, (ids.len() - 1) as f64 / t.elapsed().as_secs_f64());
                         continue;
