@@ -213,6 +213,10 @@ impl Api {
             "architecture": {"input_modalities": if self.vision.is_some() { json!(["text", "image"]) } else { json!(["text"]) }, "output_modalities": ["text"]}
         });
         dialect::current().describe(&mut model);
+        // the name for people, beside the id for programs (config "display_name")
+        if let Some(name) = env::var("STRATA_API_DISPLAY_NAME").ok().filter(|n| !n.trim().is_empty()) {
+            model["display_name"] = json!(name.trim());
+        }
         model
     }
 }

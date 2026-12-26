@@ -1,0 +1,22 @@
+[Unit]
+Description=NemoChonk Nano 95B-A7B UD-Q8_K_XL, strata-api + strata-wm, both RTX 5000s (:8080, embeddings :8095)
+After=network.target
+Conflicts=llama-bonsai.service strata-q6.service strata-q5.service strata-q5-2x.service strata-q6-2x.service strata-qwen4-q6-2x.service strata-wm-q6-2x.service strata-rc2@96k.service strata-rc2@112k.service strata-rc2@128k.service strata-rc2@144k.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=agent
+Group=agent
+WorkingDirectory=/home/agent/stratarustus-nemo/terminal
+Environment=PATH=/home/agent/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/bin
+Environment=CUDA_VISIBLE_DEVICES=0,1
+LimitMEMLOCK=infinity
+ExecStart=/home/agent/stratarustus-nemo/run-nemo.sh
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
