@@ -44,6 +44,10 @@ mod sys {
             u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
             norm: *const f32, aux: *mut f32, o: *mut f32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
         ) -> c_int;
+        pub fn nemo_gdp_tc(
+            u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
+            norm: *const f32, tmp: *mut f32, o: *mut f32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
+        ) -> c_int;
         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int, s: *mut c_void) -> c_int;
@@ -360,6 +364,10 @@ pub const fn select_words(t: usize) -> usize {
 pub const fn list_words(t: usize) -> usize {
     t * (2 * 6144 + 3)
 }
+/// Words of `tmp` for `gdp_tc`: a group's matrices by head, and three rows of its inputs before every 64.
+pub const fn gdp_tmp(t: usize, nh: usize) -> usize {
+    nh * (t.div_ceil(8) * 1120 + t.div_ceil(64) * 3 * 704)
+}
 /// Whether the current card has the tensor cores `mm` needs.
 pub fn has_tc() -> bool {
     unsafe { sys::nemo_has_tc() != 0 }
@@ -635,6 +643,9 @@ wrap! {
     /// `gdp` for many rows: only the state after the last one is kept, as row 0 of the banks. aux [t][nh][12] is scratch, rows of `u` start at multiples of 16 bytes, `u` is overwritten.
     gdp_chunk = nemo_gdp_chunk(u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32,
                    gate: *const f32, norm: *const f32, aux: *mut f32, o: *mut f32, nh: c_int, t: c_int, eps: f32);
+    /// The same on the tensor cores, eight tokens at a time (NM85): `u` has room for whole eights of rows, tmp: `gdp_tmp`.
+    gdp_tc = nemo_gdp_tc(u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32,
+                   gate: *const f32, norm: *const f32, tmp: *mut f32, o: *mut f32, nh: c_int, t: c_int, eps: f32);
     /// `t` rows of `width` values, `ld` apart, to `cache[*pos]..`
     put = nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int);
     /// Embeddings of `tok` from the host's BF16 table, each `copies` times.

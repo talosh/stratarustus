@@ -265,6 +265,8 @@ pub struct Read {
     pub rows: [usize; 7],
 }
 struct Reader<'a> {
+    /// the recurrence on the tensor cores (NM85)
+    solve: bool,
     en: &'a Nemo<'a>,
     desk: [Desk; 2],
     marks: [Marks; 2],
@@ -399,7 +401,8 @@ impl<'a> Nemo<'a> {
                 self.on(c)?;
                 cu::aux_stream(k).map_err(e)
             };
-            let mut rd = Reader { fly: Default::default(), other: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
+            let solve = k::has_tc() && std::env::var("WM_NEMO_GDP").as_deref() != Ok("0");
+            let mut rd = Reader { solve, fly: Default::default(), other: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
             for t in toks.chunks(n) {
                 // SAFETY: the buffers lie in the lent slots and in `st`, both held until the streams are drained below
                 let r = unsafe { rd.chunk(st, &mut tier, t, n) };
@@ -690,7 +693,12 @@ impl Reader<'_> {
                 self.mm(c, self.mats[c][0], d.x, DIM, d.u, LD, t, true)?;
                 let (cst, state) = st.side[c].gdp[b].as_mut().unwrap();
                 let (gate, alpha) = (d.u.add(CH), d.u.add(CH + NH * DV));
-                k::gdp_chunk(d.u, LD as i32, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), d.step.add(3 * (by_sub + i)), gate, norm.as_ptr(), d.kv, d.o, NH as i32, t as i32, EPS).map_err(e)?;
+                let step = d.step.add(3 * (by_sub + i)) as *const i32;
+                if self.solve {
+                    k::gdp_tc(d.u, LD as i32, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step, gate, norm.as_ptr(), d.xh.cast(), d.o, NH as i32, t as i32, EPS).map_err(e)?;
+                } else {
+                    k::gdp_chunk(d.u, LD as i32, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step, gate, norm.as_ptr(), d.kv, d.o, NH as i32, t as i32, EPS).map_err(e)?;
+                }
                 self.last(What::Mix, c, self.mats[c][1], d.o, t)?;
             }
             self.send(What::Mix, b, s, t)?;

@@ -1178,15 +1178,18 @@ int nemo_gdp(float* u, int ld, const float* conv, float* cbank, const float* alp
     gdp_k<<<nh, 256, 0, AT(s)>>>(u, ld, conv, cbank, alpha, beta, a, dt, sbank, step, gate, norm, o, p, nh, t, eps);
     return (int) cudaGetLastError();
 }
-// the same over a chunk; aux [t][nh][12]; the banks' row 0 gets the state after the last row
+int nemo_gdp_norm(float* o, const float* gate, int ld, const float* norm, int nh, int t, float eps, void* s) {
+    gdp_norm_k<<<nh * t, DV, 0, AT(s)>>>(o, gate, ld, norm, nh, t, eps);
+    return (int) cudaGetLastError();
+}
+// `nemo_gdp` over a chunk; aux [t][nh][12]; the banks' row 0 gets the state after the last row
 int nemo_gdp_chunk(float* u, int ld, const float* conv, float* cbank, const float* alpha, const float* beta, const float* a, const float* dt, float* sbank, const int* step, const float* gate,
                    const float* norm, float* aux, float* o, int nh, int t, float eps, void* s) {
     const int c = nh * (DK + HH * DK + HH * DV);
     conv_k<<<blocks(c, 256), 256, 0, AT(s)>>>(u, ld, conv, cbank, step, c, t);
     gdp_prep_k<<<dim3(nh, t), DK, 0, AT(s)>>>(u, ld, alpha, beta, a, dt, aux, nh);
     gdp_seq_k<<<dim3(nh, DV / 2), 32, 0, AT(s)>>>(u, ld, aux, sbank, step, o, nh, t);
-    gdp_norm_k<<<nh * t, DV, 0, AT(s)>>>(o, gate, ld, norm, nh, t, eps);
-    return (int) cudaGetLastError();
+    return nemo_gdp_norm(o, gate, ld, norm, nh, t, eps, s);
 }
 // `n` words from page-locked host memory, read by the shader: a DMA copy would queue behind every expert copy already issued
 int nemo_pull(int* dst, const int* host, int n, void* s) {

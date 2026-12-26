@@ -163,25 +163,41 @@ fn recurrence_split_over_two_cards() {
         }
         from = keep as i32 - 1;
     }
-    // the same recurrence over a chunk, from where the windows left it
-    let n = 256usize;
-    let rows: Vec<_> = (0..n).map(|_| (g.b(ch, 1.5), g.b(NH * 64, 2.0), g.b(NH, 2.0), g.b(NH * 3, 2.0))).collect();
-    let want: Vec<Vec<f32>> = rows.iter().map(|(u, z, al, be)| r::gdp_core(&c, u.clone(), z, al, be, &mut rc, &mut rs)).collect();
-    for (i, h) in [0usize, 12].into_iter().enumerate() {
-        let ld = ch / 2 + 12 * (64 + 1 + 3);
-        let mut u = dev(&rows.iter().flat_map(|x| [cut_u(&x.0, h, 1), cut(&x.1, h, 1, 64), x.2[h..h + 12].to_vec(), cut(&x.3, h, 3, 1)].concat()).collect::<Vec<f32>>());
-        let (w, s, mut o, mut aux, step) = (&half[i], &mut st[i], zeros(n * 12 * 64), zeros(n * 12 * 12), dev(&[0i32, 0, from]));
-        synchronize().unwrap();
-        let q = std::time::Instant::now();
-        unsafe {
-            let p = u.as_mut_ptr();
-            let (z, al) = (p.add(ch / 2), p.add(ch / 2 + 12 * 64));
-            k::gdp_chunk(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), aux.as_mut_ptr(), o.as_mut_ptr(), 12, n as i32, 1e-5).unwrap();
+    // the same recurrence over chunks, from where the windows left it: token by token, and on the tensor cores
+    let mut from = from;
+    for n in [256usize, 77, 5, 200] {
+        let rows: Vec<_> = (0..n).map(|_| (g.b(ch, 1.5), g.b(NH * 64, 2.0), g.b(NH, 2.0), g.b(NH * 3, 2.0))).collect();
+        let want: Vec<Vec<f32>> = rows.iter().map(|(u, z, al, be)| r::gdp_core(&c, u.clone(), z, al, be, &mut rc, &mut rs)).collect();
+        for (i, h) in [0usize, 12].into_iter().enumerate() {
+            let ld = ch / 2 + 12 * (64 + 1 + 3);
+            let mut flat = rows.iter().flat_map(|x| [cut_u(&x.0, h, 1), cut(&x.1, h, 1, 64), x.2[h..h + 12].to_vec(), cut(&x.3, h, 3, 1)].concat()).collect::<Vec<f32>>();
+            // rows after the last must not matter
+            flat.resize(n.next_multiple_of(8) * ld, f32::NAN);
+            let (w, step) = (&half[i], dev(&[0i32, 0, from]));
+            let before = (st[i].0.to_vec().unwrap(), st[i].1.to_vec().unwrap());
+            for tc in [false, true].into_iter().filter(|&tc| !tc || k::has_tc()) {
+                let (mut u, mut s) = (dev(&flat), (dev(&before.0), dev(&before.1)));
+                let (mut o, mut aux, mut tmp) = (zeros(n * 12 * 64), zeros(n * 12 * 12), zeros(k::gdp_tmp(n, 12)));
+                synchronize().unwrap();
+                let q = std::time::Instant::now();
+                unsafe {
+                    let p = u.as_mut_ptr();
+                    let (z, al) = (p.add(ch / 2), p.add(ch / 2 + 12 * 64));
+                    if tc {
+                        k::gdp_tc(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), tmp.as_mut_ptr(), o.as_mut_ptr(), 12, n as i32, 1e-5).unwrap();
+                    } else {
+                        k::gdp_chunk(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), aux.as_mut_ptr(), o.as_mut_ptr(), 12, n as i32, 1e-5).unwrap();
+                    }
+                }
+                synchronize().unwrap();
+                println!("chunk of {n}, tensor cores {tc}: {:.2} us a row", q.elapsed().as_secs_f64() * 1e6 / n as f64);
+                near(&format!("gdp chunk of {n}, tensor cores {tc}, heads {h}.."), &o.to_vec().unwrap(), &want.iter().flat_map(|o| o[h * 64..(h + 12) * 64].to_vec()).collect::<Vec<_>>(), 1e-3);
+                near("  state", &s.1.to_vec().unwrap()[..ss], &rs[h * 64 * 128..(h + 12) * 64 * 128], 1e-5);
+                near("  inputs", &s.0.to_vec().unwrap()[..cs], &(0..3).flat_map(|j| cut_u(&(0..ch).map(|i| rc[3 * i + j]).collect::<Vec<_>>(), h, 1)).collect::<Vec<_>>(), 1e-6);
+                st[i] = s;
+            }
         }
-        synchronize().unwrap();
-        println!("chunk of {n}: {:.2} us a row", q.elapsed().as_secs_f64() * 1e6 / n as f64);
-        near(&format!("gdp chunk heads {h}.."), &o.to_vec().unwrap(), &want.iter().flat_map(|o| o[h * 64..(h + 12) * 64].to_vec()).collect::<Vec<_>>(), 1e-3);
-        near("  state", &s.1.to_vec().unwrap()[..ss], &rs[h * 64 * 128..(h + 12) * 64 * 128], 1e-5);
+        from = 0;
     }
 }
 
