@@ -12,6 +12,7 @@
 //!            JOB <id> gen <max_new> [GEN's sampling keys] id,...   generation in the background (a summary)
 //!            JSTOP <id>                                      end a job (JDONE ... cancel)
 //!            JSTAT                                           one JS line
+//!            JPIECE <rows> <chunk> <ms>                      how a prompt is read between the foreground's tokens (`WM_BG_WIN_ROWS`, `WM_BG_CHUNK`, `WM_BG_GAP_MS`)
 //!            JSHARE <f>                                      the background share from now on (the controller's
 //!                                                            rebalancing: more when the context runs out); a JS line
 //!   stdout:  JACK <id> <session> <reused> <total>            accepted; `reused` tokens were already in the session
@@ -326,7 +327,7 @@ fn parse_ids(s: &str) -> Result<Vec<u32>, String> {
 /// Is this stdin line for the background scheduler?
 pub(super) fn is_job_line(l: &str) -> bool {
     let l = l.trim_start();
-    l.starts_with("JOB ") || l.starts_with("JSTOP ") || l.starts_with("JSHARE ") || l == "JSTAT"
+    ["JOB ", "JSTOP ", "JSHARE ", "JPIECE "].iter().any(|p| l.starts_with(p)) || l == "JSTAT"
 }
 
 impl Server<'_> {
@@ -359,6 +360,13 @@ impl Server<'_> {
                 }
                 _ => self.out.line(&format!("JERR - bad share {v}")),
             }
+        } else if let Some(v) = l.strip_prefix("JPIECE ") {
+            // <rows in windows, 0: prompt chunks> <rows of a chunk> <ms added between two tokens>: to compare them in one run
+            if let [w, c, g] = v.split_whitespace().filter_map(|x| x.parse::<usize>().ok()).collect::<Vec<_>>()[..] {
+                (self.bg.cfg.win_rows, self.bg.cfg.chunk, self.bg.cfg.gap_ms) = (w.min(256), c.clamp(8, 8192), g.clamp(1, 1000) as f64);
+            }
+            let s = self.bg_stat();
+            self.out.line(&s);
         } else if let Some(id) = l.strip_prefix("JSTOP ") {
             let id = id.trim();
             if let Some(i) = self.bg.jobs.iter().position(|j| j.id == id) {
@@ -428,11 +436,50 @@ impl Server<'_> {
                 }
             },
         };
-        let reused = self.bg.sess_mut(sess).map_or(0, |s| s.held.len());
+        let mut reused = self.bg.sess_mut(sess).map_or(0, |s| s.held.len());
+        let new = match &work {
+            Work::Gen { q, .. } => q.max_new,
+            Work::Prefill { .. } => 0,
+        };
+        match self.bg_prepare(sess, &ids, new) {
+            Ok(n) => reused = reused.max(n),
+            Err(m) => {
+                self.bg.pool.retain(|s| s.id != sess);
+                self.bg.failed += 1;
+                self.bg.mode = Mode::Recovery;
+                eprintln!("[bg] job {id} refused: {m}");
+                self.out.line(&format!("JERR {id} {m}"));
+                return;
+            }
+        }
         self.out.line(&format!("JACK {id} {sess} {reused} {}", ids.len()));
         eprintln!("[bg] job {id} on session {sess}: {} tokens, {reused} held", ids.len());
         self.bg.jobs.push_back(Job { id, ids, work, sess, t0: Instant::now(), catch_up: reused > 0 });
         self.bg_reserve_sync();
+    }
+
+    /// NemoChonk: room for the job's prompt and what it writes, at once; and an empty session starts from the longest checkpoint of the foreground conversation that
+    /// the prompt agrees with: its caches are copied on the cards instead of read again (UR5K-14; a compacted conversation shares the system prompt and the tools:
+    /// 28,359 tokens, 30 s of the engine, in production). Returns the tokens it then holds. `WM_BG_SEED=0`: it reads them.
+    fn bg_prepare(&mut self, sess: u64, ids: &[u32], new: usize) -> Result<usize, String> {
+        if !lang().nemo {
+            return Ok(0);
+        }
+        let Some(s) = self.bg.pool.iter_mut().find(|s| s.id == sess) else { return Ok(0) };
+        self.en.fit(&mut s.st, ids.len() + new)?;
+        if !s.held.is_empty() || std::env::var("WM_BG_SEED").as_deref() == Ok("0") {
+            return Ok(0);
+        }
+        let Some(from) = self.st.as_mut() else { return Ok(0) };
+        let same = crate::vision::common_cells(common(&self.resident, ids), &self.spans, &[]);
+        let Some(ck) = self.ckpts.iter().rev().find(|c| c.pos <= same && c.pos + 1 < ids.len() && c.pos >= super::CKPT_ANCHOR_MIN) else { return Ok(0) };
+        let t = Instant::now();
+        if !self.en.seed(&mut s.st, from, ck)? {
+            return Ok(0);
+        }
+        s.held = ids[..ck.pos].to_vec();
+        eprintln!("[bg] session {sess} starts with {} tokens of the foreground conversation, copied in {:.0} ms", ck.pos, t.elapsed().as_secs_f64() * 1e3);
+        Ok(ck.pos)
     }
 
     /// SC144-9: instead of dropping the foreground conversation for a request that shares little of it (`common`

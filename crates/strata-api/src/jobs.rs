@@ -42,6 +42,16 @@ pub fn trim_memory(memory: &str, budget: usize) -> (String, usize) {
 
 /// `trim_memory` for any sections, each of which keeps `keep` entries.
 pub(crate) fn trim_sections(memory: &str, budget: usize, sections: &[&str], keep: usize) -> (String, usize) {
+    trim_from(memory, budget, sections, keep, 3)
+}
+
+/// `trim_sections` for lists in the order things happened: the first entry goes first.
+pub(crate) fn trim_oldest(memory: &str, budget: usize, sections: &[&str], keep: usize) -> (String, usize) {
+    trim_from(memory, budget, sections, keep, usize::MAX)
+}
+
+/// One entry at a time, that at a `part`-th of the longest section.
+fn trim_from(memory: &str, budget: usize, sections: &[&str], keep: usize, part: usize) -> (String, usize) {
     let words = |t: &str| t.split_whitespace().count();
     let mut total = words(memory);
     if total <= budget {
@@ -74,7 +84,7 @@ pub(crate) fn trim_sections(memory: &str, budget: usize, sections: &[&str], keep
             }
         }
         let Some((_, at)) = best else { break };
-        total -= words(&blocks.remove(at[at.len() / 3]).2);
+        total -= words(&blocks.remove(at[at.len() / part]).2);
         gone += 1;
     }
     (blocks.into_iter().map(|b| b.2).collect::<Vec<_>>().join("\n"), gone)
@@ -495,6 +505,9 @@ pub struct Job {
     masked: usize,
     /// entries a cut or incomplete memory got back from the one before
     carried: usize,
+    /// UR5K-15: what the update changed; and that changes could not be used, so the memory is written whole
+    changes: Option<memory::Changes>,
+    whole: bool,
 }
 
 #[derive(Default)]
@@ -790,6 +803,8 @@ impl Seamless {
             restored: Vec::new(),
             masked: 0,
             carried: 0,
+            changes: None,
+            whole: false,
         });
         log(&format!(
             "#{n} planned: prompt {n_tokens} tokens, {total} messages, summarise view[{first}:{b}] (originals [..{b_orig}]), keep {} messages",
@@ -935,9 +950,18 @@ impl Seamless {
         memory::budget(&cfg.memory, cfg.mem_tokens, memory::words(like), if cfg.memory.on() { self.encode_plain(like) } else { 0 })
     }
 
+    /// UR5K-15: the prompt for changes, when this job's memory is updated that way: there is one worth it, and changes did not fail before.
+    fn edits(&self, j: &Job) -> Option<&str> {
+        self.machine.cfg.memory.edit.as_deref().filter(|_| !j.whole && memory::count(&j.prev) >= 8)
+    }
+
     fn summary_prompt(&self, j: &Job, recs: &[String]) -> Result<Vec<u32>, String> {
         let cfg = &self.machine.cfg;
-        let body = memory::merge_body(&cfg.prompt, &j.prev, self.budget(&j.prev), &cfg.memory, recs);
+        let budget = self.budget(&j.prev);
+        let body = match self.edits(j) {
+            Some(p) => memory::edit_body(p, &memory::fit(&cfg.memory, &j.prev, budget).0, budget, recs),
+            None => memory::merge_body(&cfg.prompt, &j.prev, budget, &cfg.memory, recs),
+        };
         self.encode_prompt(&[json!({"role": "user", "content": body})], &[], crate::dialect::current().lowest())
     }
 
@@ -997,14 +1021,18 @@ impl Seamless {
         let ids_text: Vec<String> = ids.iter().map(u32::to_string).collect();
         self.send(
             g,
-            format!("JOB {jid} gen {} temperature=0.6 top_p=0.95 top_k=20 seed={seed} {}", (cfg.mem_tokens as f64 * 1.5) as usize, ids_text.join(",")),
+            format!(
+                "JOB {jid} gen {} temperature=0.6 top_p=0.95 top_k=20 seed={seed} {}",
+                if self.edits(j).is_some() { cfg.mem_tokens } else { (cfg.mem_tokens as f64 * 1.5) as usize },
+                ids_text.join(",")
+            ),
         );
         let part = if j.passes == 0 && j.upto == j.recs.len() {
             String::new()
         } else {
             format!(" (part {}: messages {}-{} of {})", j.passes + 1, j.pos + 1, j.upto, j.recs.len())
         };
-        log(&format!("#{} COMPACTING: memory from {} prompt tokens{part}", g.n, ids.len()));
+        log(&format!("#{} COMPACTING: {} from {} prompt tokens{part}", g.n, if self.edits(j).is_some() { "changes to the memory" } else { "memory" }, ids.len()));
         let gone = memory::fit(&cfg.memory, &j.prev, self.budget(&j.prev)).1;
         if j.masked > 0 && j.passes == 0 && j.retries == 0 {
             log(&format!("#{} {} long tool results left out of the summary prompt", g.n, j.masked));
@@ -1240,6 +1268,9 @@ impl Seamless {
         if cfg.curate_every > 0 {
             told["curated"] = json!(j.curated);
         }
+        if cfg.edit.is_some() {
+            told["changes"] = json!(j.changes);
+        }
         self.journal("done", &j, g.n, told);
         log(&format!(
             "#{} DONE in {:.1} s: {} -> about {} tokens{}; the next request switches over",
@@ -1336,13 +1367,46 @@ impl Seamless {
                 if !done.starts_with("JDONE") || !matches!(last, "stop" | "length") {
                     return self.fail(g, j, &format!("memory job: {done}"));
                 }
-                if last == "length" && self.summary_extend(g, &mut j) {
+                let editing = self.edits(&j).is_some();
+                if last == "length" && !editing && self.summary_extend(g, &mut j) {
                     g.job = Some(j);
                     return;
                 }
                 let mut mem = clean_summary(&self.decode(&j.tokens));
                 let was_cut = last == "length";
-                if cfg.memory.on() && mem.chars().count() >= 40 {
+                if editing {
+                    let shown = memory::fit(&cfg.memory, &j.prev, self.budget(&j.prev)).0;
+                    match memory::apply(&shown, &mem, was_cut) {
+                        Ok((m, c)) => {
+                            log(&format!(
+                                "#{} the memory is updated with {} tokens: {} entries, {} dropped, {} changed, {} added{}{}; {} -> {} words",
+                                g.n,
+                                j.tokens.len(),
+                                c.before,
+                                c.dropped,
+                                c.set,
+                                c.added,
+                                if c.odd > 0 { format!(", {} lines not understood", c.odd) } else { String::new() },
+                                if was_cut { ", cut off" } else { "" },
+                                memory::words(&shown),
+                                memory::words(&m)
+                            ));
+                            j.changes = Some(c);
+                            mem = m;
+                        }
+                        Err(why) => {
+                            // written whole, as before; that one is taken as it is
+                            self.journal("rewrite", &j, g.n, json!({"why": format!("the changes cannot be used: {why}"), "memory": mem}));
+                            log(&format!("#{} the changes cannot be used ({why}): writing the whole memory", g.n));
+                            j.whole = true;
+                            j.retries += 1;
+                            return match self.summary_send(g, &mut j) {
+                                Ok(()) => g.job = Some(j),
+                                Err(e) => self.fail(g, j, &e),
+                            };
+                        }
+                    }
+                } else if cfg.memory.on() && mem.chars().count() >= 40 {
                     let (whole, kept) = memory::complete(&mem, &j.prev, was_cut);
                     if kept > 0 {
                         log(&format!("#{} the memory came out {}: {kept} entries kept from the one before", g.n, if was_cut { "cut off" } else { "without all its sections" }));
@@ -1494,7 +1558,8 @@ impl Seamless {
         if g.pace_set.is_some_and(|p| t.duration_since(p).as_secs_f64() < 15.0) && g.share != cfg.share_base {
             return g.share;
         }
-        let mem_est = cfg.mem_tokens.max(j.tokens.len()) as f64;
+        // changes to a memory are about a third of a whole one
+        let mem_est = if self.edits(j).is_some() { cfg.mem_tokens / 3 } else { cfg.mem_tokens }.max(j.tokens.len()) as f64;
         let shadow = if j.total > 0 { j.total } else if g.last_shadow > 0 { g.last_shadow } else { (j.n_view as f64 * 0.8) as usize } as f64;
         let (c_mem, c_pf) = (mem_est / cfg.gen_tps, shadow / cfg.pf_tps);
         let done = if matches!(j.state, JobState::Compacting | JobState::Curating) { j.tokens.len() as f64 / cfg.gen_tps } else { c_mem + j.fed as f64 / cfg.pf_tps };

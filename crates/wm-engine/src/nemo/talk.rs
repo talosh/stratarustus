@@ -202,6 +202,65 @@ impl Nemo<'_> {
             job.map(|j| j.join().unwrap()).into_iter().collect::<R<()>>()
         })
     }
+    /// Room for `tokens` tokens and some more, up to the most the conversation may hold. Between windows. Its memory moves to a larger loan on the cards themselves;
+    /// graphs are captured again.
+    pub(super) fn grow(&self, st: &mut State, tokens: usize) -> R<()> {
+        if tokens <= st.cap || st.cap >= st.most {
+            return Ok(());
+        }
+        self.resize(st, roomy(tokens, st.most))
+    }
+    fn resize(&self, st: &mut State, cap: usize) -> R<()> {
+        if st.aside.is_some() {
+            // laid out when it comes back
+            st.cap = cap;
+            return Ok(());
+        }
+        let (side, loan) = self.sides(cap)?;
+        let from = [Self::held(st, 0), Self::held(st, 1)];
+        // the graphs name addresses in the old loan, which goes back at the end
+        st.graphs.clear();
+        let _old = (std::mem::replace(&mut st.side, side), st.loan.replace(loan));
+        st.cap = cap;
+        let to = [Self::held(st, 0), Self::held(st, 1)];
+        self.carry(&from, &to)
+    }
+    /// Copies each card's places `from` to `to`, which are as large, and waits.
+    fn carry(&self, from: &[Vec<(usize, usize)>; 2], to: &[Vec<(usize, usize)>; 2]) -> R<()> {
+        for c in 0..2 {
+            self.on(c)?;
+            for (&(a, n), &(b, m)) in from[c].iter().zip(&to[c]) {
+                assert_eq!(n, m);
+                // SAFETY: `n` bytes of two conversations' memory on this card; no window runs
+                unsafe { cu::copy_raw(b as *mut _, a as *const _, n).map_err(e)? };
+            }
+        }
+        for c in 0..2 {
+            self.on(c)?;
+            cu::stream_synchronize().map_err(e)?;
+        }
+        Ok(())
+    }
+    /// The conversation is about to hold `tokens` tokens: one step instead of several. An empty one also gives back what it does not need.
+    pub fn fit(&self, st: &mut State, tokens: usize) -> R<()> {
+        let want = roomy(tokens, st.most);
+        if st.pos == 0 && want < st.cap && super::grows() {
+            return self.resize(st, want);
+        }
+        self.grow(st, tokens)
+    }
+    /// The empty conversation `st` as if it had read what `from` holds up to its checkpoint `ck`: copied on the cards.
+    pub fn seed(&self, st: &mut State, from: &mut State, ck: &TpCheckpoint) -> R<()> {
+        if st.pos != 0 || ck.pos > from.pos || ck.pos >= st.most {
+            return Err(format!("a conversation of {} tokens starts from the first {} of {}", st.pos, ck.pos, from.pos));
+        }
+        self.unpark(from)?;
+        self.unpark(st)?;
+        self.grow(st, ck.pos + WIN)?;
+        let rows = |s: &State| [0, 1].map(|c| s.side[c].dsa.iter().flatten().flat_map(|(a, b, i)| [(a.as_ptr() as usize, 2 * ck.pos * AD), (b.as_ptr() as usize, 2 * ck.pos * AD), (i.as_ptr() as usize, 2 * ck.pos * ID)]).collect::<Vec<_>>());
+        self.carry(&rows(from), &rows(st))?;
+        self.restore(st, ck)
+    }
     /// Bytes per card that another conversation of the engine's length would still leave above half of the experts' slots.
     pub fn room(&self) -> R<usize> {
         let mut t = self.tier.lock().unwrap();
@@ -209,7 +268,7 @@ impl Nemo<'_> {
         Ok((t.free() / 2).saturating_sub(self.state_slots(self.cap)? + self.slots / 2) * k::slot_bytes(FF))
     }
     pub fn checkpoint_fits(st: &State, ck: &TpCheckpoint) -> bool {
-        ck.nemo().is_some() && ck.pos <= st.cap
+        ck.nemo().is_some() && ck.pos <= st.most
     }
     /// Back to where `ck` was taken; the conversation must have gone on from there.
     pub fn restore(&self, st: &mut State, ck: &TpCheckpoint) -> R<()> {

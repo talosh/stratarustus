@@ -54,9 +54,20 @@ const NA: usize = AHEADS / 2;
 const FF: usize = INTER / 2;
 const CH: usize = NH * (DK + HH * DK + HH * DV);
 const PARTS: usize = 8;
-/// Bytes per card kept free after loading for a conversation of `cap` tokens (its caches, the recurrence banks, scratch) unless `WM_NEMO_SLOTS` names the slots.
-fn reserve(cap: usize) -> usize {
-    (320 << 20) + cap * (9 * (2 * AD + ID) * 2 + WIN * 4)
+/// MiB per card left free after loading, for what is made later: captured graphs, events (WM_NEMO_MARGIN_MIB). On two RTX 5000 about 195 were taken within an hour, with
+/// windows of 4 rows. A conversation's memory is not part of it: its slots are counted by `state_slots`.
+fn margin() -> usize {
+    std::env::var("WM_NEMO_MARGIN_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(320) << 20
+}
+/// WM_NEMO_GROW=0: every conversation takes the room of the longest one at once.
+fn grows() -> bool {
+    std::env::var("WM_NEMO_GROW").as_deref() != Ok("0")
+}
+/// Tokens a conversation's memory grows by.
+const STEP: usize = 16384;
+/// The room to give a conversation that is to hold `tokens` and may come to hold `most`.
+fn roomy(tokens: usize, most: usize) -> usize {
+    (tokens + STEP / 4).next_multiple_of(STEP).min(most)
 }
 
 type Fb = DeviceBuffer<f32>;
@@ -550,7 +561,9 @@ pub struct State {
     draft_h: PinnedHost<i32>,
     /// how sure the drafter was of each draft
     prob_h: PinnedHost<f32>,
+    /// tokens there is room for now, and the most there may ever be (`grow`)
     cap: usize,
+    most: usize,
     pub pos: usize,
     seq: i32,
     /// rows of the last window; how many of them count (`None`: not said yet)
@@ -695,19 +708,19 @@ impl<'a> Nemo<'a> {
             moe.push(DRAFTER);
         }
         let sb = k::slot_bytes(FF);
+        // the longest conversation's memory lies behind the experts; what it does not need yet holds experts too
+        let extra = state_slots(&cards, peer, cap)?;
         let mut slots = moe.len() * EXPERTS;
         // WM_NEMO_CARD_MIB: as if the cards had this much memory
         let card = std::env::var("WM_NEMO_CARD_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v << 20);
         for d in devs {
             cu::set_device(d).map_err(e)?;
             let (free, total) = cu::mem_info();
-            slots = slots.min(free.saturating_sub(card.map_or(0, |c| total.saturating_sub(c)) + reserve(cap)) / sb);
+            slots = slots.min((free.saturating_sub(card.map_or(0, |c| total.saturating_sub(c)) + margin()) / sb).saturating_sub(extra));
         }
         if let Some(n) = std::env::var("WM_NEMO_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) {
             slots = slots.min(n);
         }
-        // the first conversation's memory lies behind the experts
-        let extra = state_slots(&cards, peer, cap)?;
         let tier = tier::Tier::load(&s, &moe, devs, slots, extra, uses)?;
         let pool = [tier.vram[0].as_ptr() as usize, tier.vram[1].as_ptr() as usize];
         let (raw, ty, _) = s.raw("token_embd.weight")?;
@@ -737,8 +750,7 @@ impl<'a> Nemo<'a> {
     pub fn describe(&self) -> String {
         format!("NemoChonk on cards {:?}, {}; {} of {} experts in VRAM", self.devs, if self.peer { "NVLink" } else { "exchange through the host" }, self.slots, self.moe.len() * EXPERTS)
     }
-    /// An empty conversation of up to `cap` tokens.
-    /// Slots a conversation of `cap` tokens takes on each card.
+    /// Slots a conversation with room for `cap` tokens takes on each card.
     pub fn state_slots(&self, cap: usize) -> R<usize> {
         state_slots(&self.cards, self.peer, cap)
     }
@@ -758,7 +770,9 @@ impl<'a> Nemo<'a> {
         let two = [side(0)?, side(1)?];
         Ok((two, loan))
     }
-    pub fn new_state(&self, cap: usize) -> R<State> {
+    /// An empty conversation of up to `most` tokens. It takes room for few and grows (`grow`): what it does not need holds experts.
+    pub fn new_state(&self, most: usize) -> R<State> {
+        let cap = if grows() { roomy(0, most) } else { most };
         let (side, loan) = self.sides(cap)?;
         let flags = |n: usize| -> R<PinnedHost<i32>> {
             let mut h = PinnedHost::new(n).map_err(e)?;
@@ -794,6 +808,7 @@ impl<'a> Nemo<'a> {
             alive: 0,
             gate: std::env::var("WM_NEMO_GATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3),
             cap,
+            most,
             pos: 0,
             seq: 0,
             last: vec![],
@@ -827,7 +842,8 @@ impl<'a> Nemo<'a> {
             self.on(c)?;
             let (free, total) = cu::mem_info();
             // free now + this pool = free before it was made
-            n = n.min((free + (self.slots + self.state_slots(self.cap)?) * k::slot_bytes(FF)).saturating_sub(total.saturating_sub(mib << 20) + reserve(self.cap)) / k::slot_bytes(FF));
+            let extra = self.state_slots(self.cap)?;
+            n = n.min(((free + (self.slots + extra) * k::slot_bytes(FF)).saturating_sub(total.saturating_sub(mib << 20) + margin()) / k::slot_bytes(FF)).saturating_sub(extra));
         }
         Ok(n)
     }
@@ -930,6 +946,7 @@ impl<'a> Nemo<'a> {
     pub fn window(&self, st: &mut State, given: &[u32], ask: Ask) -> R<Window> {
         self.unpark(st)?;
         let kept = st.kept.ok_or("the last window's rows were not kept or dropped")?;
+        self.grow(st, st.pos + WIN)?;
         if given.is_empty() || given.len() > WIN || st.pos + given.len() > st.cap || given.iter().any(|&t| t as usize >= VOCAB) {
             return Err(format!("{} tokens at position {} of {}", given.len(), st.pos, st.cap));
         }

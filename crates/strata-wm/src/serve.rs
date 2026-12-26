@@ -1143,6 +1143,9 @@ impl Server<'_> {
                 r = self.fresh_state();
             }
         }
+        if let Some(st) = self.st.as_mut() {
+            self.en.fit(st, n)?;
+        }
         let start = self.resident.len();
         if start > 0 {
             self.out.line(&format!("RESUME {start}"));
@@ -1358,7 +1361,7 @@ impl Server<'_> {
             // SC-2: a background slice between decode steps, within its share of the time. SC144-11: the state is
             // back in `self.st` meanwhile, so a job that needs memory can demote its promoted KV (it decodes on from
             // paged KV; demotion drops the captured graphs). `WM_BG_FG_DEMOTE=0`: as before (refused mid-reply).
-            if bg_fg_demote() {
+            if bg_fg_demote() || lang().nemo {
                 self.st = Some(st);
                 self.bg_between(mark.elapsed().as_secs_f64());
                 st = self.st.take().ok_or("the foreground state went away during a background slice")?;

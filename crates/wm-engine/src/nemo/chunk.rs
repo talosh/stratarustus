@@ -277,6 +277,9 @@ impl<'a> Nemo<'a> {
     }
     /// Reads `toks` as the next tokens of the conversation, `chunk` at a time; at least one more token must follow in a window, which gives the first logits.
     pub fn read(&self, st: &mut State, toks: &[u32], chunk: usize) -> R<Read> {
+        if st.kept.is_some() {
+            self.grow(st, st.pos + toks.len() + 1)?;
+        }
         if st.kept.is_none() || st.pos + toks.len() >= st.cap || toks.iter().any(|&t| t as usize >= VOCAB) {
             return Err(format!("{} tokens at position {} of {}", toks.len(), st.pos, st.cap));
         }
