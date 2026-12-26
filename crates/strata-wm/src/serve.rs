@@ -142,6 +142,11 @@ fn ckpt_spared(ids: &[u32]) -> Vec<usize> {
     v.extend(anchor_position(ids));
     v
 }
+/// The same with `WM_CKPT_ANCHOR=0` heeded. Both feeding paths evict by it: the one for short requests left the anchor out, so a few short
+/// turns dropped it and the next switch read the system block again (28,359 tokens, 2026-12-26; UR5K-12).
+fn ckpt_kept(ids: &[u32]) -> Vec<usize> {
+    if anchor_off() { thought_positions(ids) } else { ckpt_spared(ids) }
+}
 /// Where a request that has `fed` tokens already takes its checkpoints, ascending: just after the <|im_start|> of each of
 /// the prompt's last `keep` turns of the same role as its last one (the reply asked for) and of its last replies with a
 /// thought, and at the anchor, at least one row before the end.
@@ -1186,7 +1191,7 @@ impl Server<'_> {
                 if take_ck {
                     let t_c = Instant::now();
                     if let Some(c) = self.en.checkpoint(&mut st)? {
-                        while let Some(i) = ckpt_evict(&self.ckpts.iter().map(|c| c.pos).collect::<Vec<_>>(), &thought_positions(&q.ids), ckpt_keep()) {
+                        while let Some(i) = ckpt_evict(&self.ckpts.iter().map(|c| c.pos).collect::<Vec<_>>(), &ckpt_kept(&q.ids), ckpt_keep()) {
                             self.ckpts.remove(i);
                         }
                         self.ckpts.push(c);
@@ -1215,7 +1220,7 @@ impl Server<'_> {
             if take_ck && fed == b && !cancelled {
                 let t_c = Instant::now();
                 if let Some(c) = self.en.checkpoint(&mut st)? {
-                    while let Some(i) = ckpt_evict(&self.ckpts.iter().map(|c| c.pos).collect::<Vec<_>>(), &if anchor_off() { thought_positions(&q.ids) } else { ckpt_spared(&q.ids) }, ckpt_keep()) {
+                    while let Some(i) = ckpt_evict(&self.ckpts.iter().map(|c| c.pos).collect::<Vec<_>>(), &ckpt_kept(&q.ids), ckpt_keep()) {
                         self.ckpts.remove(i);
                     }
                     self.ckpts.push(c);

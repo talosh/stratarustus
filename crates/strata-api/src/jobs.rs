@@ -510,6 +510,8 @@ pub struct Stats {
 pub struct Inner {
     job: Option<Job>,
     running: HashSet<String>,
+    /// those of `running` the engine was told to end because no job needs them any more
+    ended: HashSet<String>,
     running_since: Instant,
     running_gen: u64,
     last_end: Option<Instant>,
@@ -534,6 +536,16 @@ pub struct Machine {
     arrivals: AtomicU64,
 }
 
+/// seconds after a compaction in which an idle engine's leftover reading may still be taken over
+const LEFTOVER_S: f64 = 10.0;
+
+/// The engine's jobs that were not told to end yet, in order.
+fn unended(running: &HashSet<String>, ended: &HashSet<String>) -> Vec<String> {
+    let mut ids: Vec<String> = running.difference(ended).cloned().collect();
+    ids.sort();
+    ids
+}
+
 impl Machine {
     pub fn new(cfg: Config) -> Machine {
         let now = Instant::now();
@@ -543,6 +555,7 @@ impl Machine {
             inner: Mutex::new(Inner {
                 job: None,
                 running: HashSet::new(),
+                ended: HashSet::new(),
                 running_since: now,
                 running_gen: 0,
                 last_end: None,
@@ -609,6 +622,7 @@ impl Seamless {
         if line.starts_with("JDONE ") || line.starts_with("JERR ") {
             if let Some(id) = fields.get(1) {
                 g.running.remove(*id);
+                g.ended.remove(*id);
             }
         }
         match g.job.as_mut() {
@@ -1256,14 +1270,37 @@ impl Seamless {
         }
     }
 
+    /// A compaction taken over early leaves its reading behind in the engine. Nothing uses it once the request has gone out (what it read stays
+    /// adoptable), but it went on beside every reply and the next job waited for its end: 470 and 653 s on 2026-12-26 (UR5K-11).
+    fn end_leftovers(&self, g: &mut Inner) {
+        if g.running.is_empty() || g.job.as_ref().is_some_and(|j| j.state != JobState::Planned) {
+            return;
+        }
+        let Some(env) = self.env() else { return };
+        if g.running_gen != env.engine_gen.load(Ordering::Acquire) {
+            return;
+        }
+        // the request that switches over has the engine, or it had the time to
+        if env.slot.available_permits() > 0 && g.last_end.is_some_and(|t| t.elapsed().as_secs_f64() < LEFTOVER_S) {
+            return;
+        }
+        for id in unended(&g.running, &g.ended) {
+            log(&format!("{id} is of no use any more: ended"));
+            self.send(g, format!("JSTOP {id}"));
+            g.ended.insert(id);
+        }
+    }
+
     /// `_step`
     fn step(&self, g: &mut Inner) {
+        self.end_leftovers(g);
         let Some(mut j) = g.job.take() else { return };
         let cfg = &self.machine.cfg;
         let env = self.env().unwrap();
         let gen = env.engine_gen.load(Ordering::Acquire);
         if j.engine_gen != gen {
             g.running.clear();
+            g.ended.clear();
             return self.fail(g, j, "the engine restarted");
         }
         if j.t_pass.elapsed().as_secs_f64() > cfg.max_s {
@@ -1273,7 +1310,8 @@ impl Seamless {
         match j.state {
             JobState::Planned => {
                 if !g.running.is_empty() && (g.running_gen != gen || g.running_since.elapsed().as_secs_f64() > cfg.max_s) {
-                    g.running.clear(); // a restarted engine forgot them; or their end was lost
+                    g.running.clear();
+            g.ended.clear(); // a restarted engine forgot them; or their end was lost
                 }
                 if !g.running.is_empty() {
                     g.job = Some(j); // the engine still runs an earlier job (one at a time)
@@ -1573,6 +1611,14 @@ mod tests {
         assert_eq!(has(&trim_thoughts(&all, 1, 0)).iter().filter(|t| **t).count(), 1);
         // with two kept, the long result counts for both thoughts before it
         assert_eq!(has(&trim_thoughts(&all, 2, 10)), [false, true, false, true, false, false, false, true, false, true]);
+    }
+
+    #[test]
+    fn a_leftover_job_is_ended_once() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        assert_eq!(unended(&set(&["sc2p0", "sc1p0"]), &set(&[])), ["sc1p0", "sc2p0"]);
+        assert_eq!(unended(&set(&["sc2p0", "sc1p0"]), &set(&["sc1p0"])), ["sc2p0"]);
+        assert!(unended(&set(&["sc2p0"]), &set(&["sc2p0"])).is_empty());
     }
 
     #[test]
