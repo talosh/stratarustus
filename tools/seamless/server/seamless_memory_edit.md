@@ -21,11 +21,13 @@ about it, and never guess the rest.
 
 Now bring the memory up to date. Write one change per line, in these three forms, and nothing else:
 
-DROP <number>
+DROP <number>, <number>, ...
 SET <number>: <the whole new text of that entry>
 ADD <section>: <the text of a new entry>
 
-<section> is one of Objectives, Standing, Pending, Tools, Facts, Identifiers, Decisions, Hypotheses.
+<section> is one of Objectives, Standing, Pending, Tools, Facts, Identifiers, Decisions, Hypotheses. SET alone replaces an
+entry: no DROP for it. An entry that stays as it is gets no line: never write one back unchanged. A new entry is always
+an ADD, never a SET with a new number.
 
 What to change:
 - Pending: what is being done right now, the next step, what is armed or waiting. Go through every Pending entry: DROP

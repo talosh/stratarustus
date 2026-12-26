@@ -408,6 +408,17 @@ pub fn render(
     Ok(prompt)
 }
 
+/// What a rendered prompt goes on with so that the reply holds no thought, at a level that has one.
+pub fn no_thought() -> &'static str {
+    if crate::dialect::current().name == "mistral" { "[THINK][/THINK]" } else { "</think>" }
+}
+
+/// The tokens that begin a thought and a tool call.
+pub fn beginnings(tokenizer: &Tokenizer) -> Vec<u32> {
+    let names = if crate::dialect::current().name == "mistral" { ["[THINK]", "[TOOL_CALLS]"] } else { ["<think>", "<tool_call>"] };
+    names.iter().filter_map(|n| <[u32; 1]>::try_from(tokenizer.encode(n, &[])).ok()).map(|t| t[0]).collect()
+}
+
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64

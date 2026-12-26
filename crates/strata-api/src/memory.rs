@@ -23,6 +23,9 @@ pub struct Opts {
     /// UR5K-21, `STRATA_SEAMLESS_LEAVE_OUT=memory`: blocks between these tags in the user's messages are not summarised. chatus puts notes of its own store into
     /// `<memory>`; the model took them for new standing instructions (16 of 22 in one update), which nothing can drop again.
     pub leave_out: Vec<String>,
+    /// UR5K-26, `STRATA_SEAMLESS_LIVE=1` (with `STRATA_SEAMLESS_EDIT=1`): the prompt that asks for the changes in the conversation itself, behind its newest message.
+    /// The engine holds all that comes before it, so only the question is read, not 37K-57K tokens of records.
+    pub live: Option<String>,
 }
 
 impl Opts {
@@ -36,6 +39,7 @@ impl Opts {
             curate_prompt: prompt.unwrap_or_else(|| include_str!("../../../tools/seamless/server/seamless_curate.md").to_string()),
             edit: env_flag("STRATA_SEAMLESS_EDIT").then(|| include_str!("../../../tools/seamless/server/seamless_memory_edit.md").to_string()),
             leave_out: std::env::var("STRATA_SEAMLESS_LEAVE_OUT").unwrap_or_default().split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect(),
+            live: env_flag("STRATA_SEAMLESS_LIVE").then(|| include_str!("../../../tools/seamless/server/seamless_memory_live.md").to_string()),
         }
     }
 
@@ -319,10 +323,74 @@ fn withdrawn(entry: &str) -> bool {
 /// Entries of `previous`'s sections `heads` that `memory` lost come back at the section's end, those it reworded get their old words again. An entry stands as
 /// changed when the new one cites a record the old one did not, and as gone when it is marked `- WITHDRAWN`; such a line is dropped by the next pass.
 pub fn pin(memory: &str, previous: &str, heads: &[&str]) -> (String, Vec<String>) {
+    pin_by(memory, previous, heads, &|new, old| bare(new).1.difference(&bare(old).1).next().is_some())
+}
+
+/// `pin` for a memory whose changes were asked for in the conversation, where no record has an id (UR5K-26): a change of a standing instruction stands when the user
+/// said it, and a new one that the user did not say becomes a decision, which can be dropped again. Returns how many did.
+pub fn pin_said(memory: &str, previous: &str, said: &[HashSet<String>]) -> (String, Vec<String>, usize) {
+    let (memory, back) = pin_by(memory, previous, &STANDING, &|new, old| by_user(new, old, said));
+    let old: Vec<String> = entries(previous, &STANDING).into_iter().filter(|e| e.0 && e.1).map(|e| e.2).collect();
+    let near = |new: &str| old.iter().map(|o| (alike(new, o), o)).max_by(|a, b| a.0.total_cmp(&b.0)).filter(|n| n.0 >= 0.5).map_or("", |n| n.1.as_str());
+    let (mut lines, mut moved) = (vec![], vec![]);
+    for (inside, is_entry, t) in entries(&memory, &STANDING) {
+        let new = inside && is_entry && !says_none(&t) && !withdrawn(&t) && !old.iter().any(|o| bare(&t).0.contains(&bare(o).0));
+        if new && !by_user(&t, near(&t), said) { moved.push(t) } else { lines.push(t) }
+    }
+    if moved.is_empty() {
+        return (memory, back, 0);
+    }
+    let n = moved.len();
+    let head = |l: &String| l.starts_with("## ") && kind(l) == Some(DECISIONS);
+    let at = lines.iter().position(head).unwrap_or_else(|| {
+        lines.push(SECTIONS[DECISIONS].1.to_string());
+        lines.len() - 1
+    });
+    if lines.get(at + 1).is_some_and(|l| l.starts_with("- ") && says_none(l)) {
+        lines.remove(at + 1);
+    }
+    lines.splice(at + 1..at + 1, moved);
+    (lines.join("\n"), back, n)
+}
+
+fn word_set(t: &str) -> HashSet<String> {
+    t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+/// How much of their words two entries share, 0 to 1; citations aside.
+fn alike(a: &str, b: &str) -> f64 {
+    let (a, b) = (word_set(&bare(a).0), word_set(&bare(b).0));
+    a.intersection(&b).count() as f64 / a.union(&b).count().max(1) as f64
+}
+/// Three quarters of the words `new` has and `old` has not stand in one message of the user's.
+fn by_user(new: &str, old: &str, said: &[HashSet<String>]) -> bool {
+    let added = &word_set(&bare(new).0) - &word_set(&bare(old).0);
+    !added.is_empty() && said.iter().any(|m| added.intersection(m).count() * 4 >= added.len() * 3)
+}
+/// The words of each message the user wrote in `messages`, without the client's own notes (`leave_out`).
+pub fn said(messages: &[Value], o: &Opts) -> Vec<HashSet<String>> {
+    messages.iter().filter(|m| role(m) == "user").map(|m| word_set(&o.leave_out.iter().fold(text_of(m), |t, tag| without_blocks(&t, tag)))).collect()
+}
+/// How the question names the first message that stays in view.
+pub fn cut_label(m: &Value) -> String {
+    let short = |t: &str| cut(t, 90);
+    let text = m.get("content").and_then(Value::as_str).unwrap_or("").trim();
+    let call = m["tool_calls"].get(0).map(|c| c.get("function").unwrap_or(c));
+    match (role(m), call) {
+        ("user", _) => format!("the user's message that begins \"{}\"", short(text)),
+        (_, _) if !text.is_empty() => format!("your message that begins \"{}\"", short(text)),
+        (_, Some(f)) => {
+            let args = f.get("arguments").map(|v| v.as_str().map_or_else(|| v.to_string(), String::from)).unwrap_or_default();
+            format!("your call of {} with {}", f["name"].as_str().unwrap_or("a tool"), short(&args))
+        }
+        _ => "your newest messages".into(),
+    }
+}
+
+fn pin_by(memory: &str, previous: &str, heads: &[&str], stands: &dyn Fn(&str, &str) -> bool) -> (String, Vec<String>) {
     let mut now = entries(memory, heads);
     let mut back = vec![];
     for (inside, is_entry, old) in entries(previous, heads) {
-        let (text, ids) = bare(&old);
+        let (text, _) = bare(&old);
         if !inside || !is_entry || text.is_empty() || matches!(text.to_lowercase().as_str(), "none" | "(none)") {
             continue;
         }
@@ -333,18 +401,9 @@ pub fn pin(memory: &str, previous: &str, heads: &[&str]) -> (String, Vec<String>
         if now.iter().any(|e| e.0 && e.1 && bare(&e.2).0.contains(&text)) {
             continue;
         }
-        let set = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect::<HashSet<_>>();
-        let a = set(&text);
-        let near = (0..now.len())
-            .filter(|&i| now[i].0 && now[i].1)
-            .map(|i| {
-                let b = set(&bare(&now[i].2).0);
-                (a.intersection(&b).count() as f64 / a.union(&b).count().max(1) as f64, i)
-            })
-            .max_by(|x, y| x.0.total_cmp(&y.0))
-            .filter(|n| n.0 >= 0.5);
+        let near = (0..now.len()).filter(|&i| now[i].0 && now[i].1).map(|i| (alike(&old, &now[i].2), i)).max_by(|x, y| x.0.total_cmp(&y.0)).filter(|n| n.0 >= 0.5);
         match near {
-            Some((_, i)) if withdrawn(&now[i].2) || bare(&now[i].2).1.difference(&ids).next().is_some() => continue,
+            Some((_, i)) if withdrawn(&now[i].2) || stands(&now[i].2, &old) => continue,
             Some((_, i)) => now[i].2 = old.clone(),
             None => {
                 now.retain(|e| !(e.0 && e.1 && matches!(bare(&e.2).0.to_lowercase().as_str(), "none" | "(none)")));
@@ -385,6 +444,7 @@ const SECTIONS: [(&str, &str); 8] = [
     ("decision", "## Decisions and lessons"),
     ("hypothes", "## Hypotheses (active) and rejected ideas"),
 ];
+const DECISIONS: usize = 6;
 fn kind(name: &str) -> Option<usize> {
     let name = name.trim_start_matches(['#', ' ', '*', '<', '[']).to_lowercase();
     SECTIONS.iter().position(|s| name.starts_with(s.0))
@@ -452,6 +512,9 @@ pub struct Changes {
     pub odd: usize,
     /// dropped entries that came back, see `keep`
     pub kept: usize,
+    /// entries that can be dropped and are not marked as older; how many of them were (`thin`)
+    pub fresh: usize,
+    pub lost: usize,
 }
 
 /// `4, 7, 12-15` at the start of a text; what follows (a reason) does not count.
@@ -470,23 +533,44 @@ fn numbers(t: &str) -> Vec<usize> {
     out
 }
 
-/// The changes a model wrote, and how many lines are none. A list under an ADD, or under a section's name, is more entries for that section: an update that wrote
-/// everything new that way was taken for one change, a cut-off one, and 100 messages were lost (2026-12-26 06:40).
-fn changes(text: &str) -> (Vec<Change>, usize) {
-    let (mut out, mut odd, mut open, mut begun, mut place): (Vec<Change>, _, _, _, Option<usize>) = (vec![], 0, false, false, None);
-    for line in text.lines().map(str::trim) {
+/// What a line of an update is.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Line {
+    Empty,
+    /// a section's name: what is listed under it is new there
+    Place,
+    Change,
+    /// more of the change before it
+    More,
+    Odd,
+}
+
+/// Reads an update line by line.
+#[derive(Default)]
+struct Reader {
+    list: Vec<Change>,
+    odd: usize,
+    open: bool,
+    begun: bool,
+    place: Option<usize>,
+}
+
+impl Reader {
+    fn line(&mut self, line: &str) -> Line {
         let l = line.trim_start_matches(['-', '*', '`', '>', ' ']);
+        // "3. DROP 7": the number of a list
+        let l = l.split_once(['.', ')']).filter(|(n, t)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) && names_change(t.trim_start())).map_or(l, |(_, t)| t.trim_start());
         let (word, rest) = l.split_once([' ', '\t']).unwrap_or((l, ""));
         let rest = rest.trim();
         let word = word.trim_end_matches([':', '*']);
-        begun |= matches!(word, "DROP" | "SET" | "ADD");
+        self.begun |= names_change(l);
         let made = match word {
             "DROP" => {
-                place = None;
+                self.place = None;
                 Some(numbers(rest)).filter(|n| !n.is_empty()).map(Change::Drop)
             }
             "SET" => {
-                place = None;
+                self.place = None;
                 let t = rest.trim_start_matches(['[', '#', '<']);
                 let digits = t.bytes().take_while(u8::is_ascii_digit).count();
                 let new = t[digits..].trim_start_matches([']', '>', ':', '.', ')', ' ']).trim_start_matches("- ");
@@ -497,48 +581,172 @@ fn changes(text: &str) -> (Vec<Change>, usize) {
                 let new = new.trim_start_matches(['*', ' ']).trim_start_matches("- ");
                 let k = kind(name).or_else(|| kind(rest));
                 // a section nobody knows: better among the facts than lost
-                place = Some(k.unwrap_or(4));
+                self.place = Some(k.unwrap_or(4));
                 if new.is_empty() && k.is_some() {
-                    open = false;
-                    continue;
+                    self.open = false;
+                    return Line::Place;
                 }
                 (!new.is_empty()).then(|| k.map_or_else(|| Change::Add(4, rest.to_string()), |k| Change::Add(k, new.to_string())))
             }
-            _ => {
-                let item = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).map(str::trim).filter(|t| !t.is_empty());
-                // a heading: "## Facts and numbers", "**Facts**", "Facts:". A text that starts with one is a whole memory, not changes to one
-                if let Some(k) = kind(line).filter(|_| begun && item.is_none() && line.len() < 60 && (line.starts_with(['#', '*']) || line.ends_with(':'))) {
-                    (place, open) = (Some(k), false);
-                    continue;
-                }
-                match (place, item, out.last_mut()) {
-                    (Some(k), Some(t), _) => {
-                        out.push(Change::Add(k, t.to_string()));
-                        open = true;
-                    }
-                    // the text of a change that goes on
-                    (_, _, Some(Change::Set(_, t) | Change::Add(_, t))) if open && !line.is_empty() => {
-                        t.push_str("\n  ");
-                        t.push_str(line);
-                    }
-                    _ => {
-                        open = false;
-                        odd += (!line.is_empty() && !l.is_empty()) as usize;
-                    }
-                }
-                continue;
-            }
+            _ => return self.other(line, l),
         };
-        open = !matches!(made, None | Some(Change::Drop(_)));
-        odd += made.is_none() as usize;
-        out.extend(made);
+        self.open = !matches!(made, None | Some(Change::Drop(_)));
+        self.odd += made.is_none() as usize;
+        let what = if made.is_some() { Line::Change } else { Line::Odd };
+        self.list.extend(made);
+        what
     }
-    (out, odd)
+
+    fn other(&mut self, line: &str, l: &str) -> Line {
+        let item = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).map(str::trim).filter(|t| !t.is_empty());
+        // a heading: "## Facts and numbers", "**Facts**", "Facts:". A text that starts with one is a whole memory, not changes to one
+        if let Some(k) = kind(line).filter(|_| self.begun && item.is_none() && line.len() < 60 && (line.starts_with(['#', '*']) || line.ends_with(':'))) {
+            (self.place, self.open) = (Some(k), false);
+            return Line::Place;
+        }
+        match (self.place, item, self.list.last_mut()) {
+            (Some(k), Some(t), _) => {
+                self.list.push(Change::Add(k, t.to_string()));
+                self.open = true;
+                Line::Change
+            }
+            // the text of a change that goes on
+            (_, _, Some(Change::Set(_, t) | Change::Add(_, t))) if self.open && !line.is_empty() => {
+                t.push_str("\n  ");
+                t.push_str(line);
+                Line::More
+            }
+            _ => {
+                self.open = false;
+                let empty = line.is_empty() || l.is_empty();
+                self.odd += !empty as usize;
+                if empty { Line::Empty } else { Line::Odd }
+            }
+        }
+    }
+}
+
+/// Does a line begin with one of the three words?
+fn names_change(l: &str) -> bool {
+    matches!(l.split([' ', '\t']).next().unwrap_or("").trim_end_matches([':', '*']), "DROP" | "SET" | "ADD")
+}
+
+/// The changes a model wrote, and how many lines are none. A list under an ADD, or under a section's name, is more entries for that section: an update that wrote
+/// everything new that way was taken for one change, a cut-off one, and 100 messages were lost (2026-12-26 06:40).
+fn changes(text: &str) -> (Vec<Change>, usize) {
+    let mut r = Reader::default();
+    for line in text.lines().map(str::trim) {
+        r.line(line);
+    }
+    (r.list, r.odd)
+}
+
+/// How an update by changes stopped being one.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Stray {
+    /// it thinks aloud: `ALOUD` words that are no change
+    Aloud,
+    /// it writes entries back as they are: `SAME` in a row
+    Same,
+    /// it counts on past the last entry: `SAME` numbers that name none
+    Past,
+}
+const ALOUD: usize = 60;
+const SAME: usize = 3;
+
+/// UR5K-28: an update looked at while it is being written: has it gone astray, and the length of the part before that. Seen on 2026-12-26: 3,073 words of thinking
+/// in place of a list (212 s, refused); DROP 39, DROP 40 and so on to DROP 1459 for 75 entries (237 s, refused); 22 of 31 new texts that were the old ones (half of
+/// its 6,144 tokens). `all`: look for the last kind as well.
+pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
+    let old: Vec<String> = entries(shown, &[]).into_iter().filter(|e| e.1 && !says_none(&e.2)).map(|e| bare(&e.2).0).collect();
+    let mut r = Reader::default();
+    // `good`: the end of the last line that did something; `half`: a DROP that may belong to a SET of the same entry, and its end
+    let (mut at, mut good, mut words, mut same) = (0, 0, 0, 0);
+    let mut half: Option<(usize, usize)> = None;
+    // `run`: where the DROPs at the end began, with their last number
+    let (mut run, mut past): (Option<(usize, usize)>, usize) = (None, 0);
+    for line in text.split_inclusive('\n') {
+        let from = at;
+        at += line.len();
+        let t = line.trim();
+        if let Some(rest) = t.trim_start_matches(['-', '*', '`', ' ']).strip_prefix("DROP ") {
+            let named = numbers(rest);
+            past += named.iter().filter(|&&n| n > old.len()).count();
+            // one after the other they are one run: what it dropped on its way to the end was not chosen either
+            let follows = run.is_some_and(|(_, last)| named.first() == Some(&(last + 1)));
+            run = named.last().map(|&n| (if follows { run.unwrap().0 } else { from }, n));
+            if past >= SAME {
+                return Some((Stray::Past, run.map_or(from, |r| r.0)));
+            }
+        } else if !t.is_empty() {
+            (run, past) = (None, 0);
+        }
+        if !line.ends_with('\n') {
+            // being written: it counts when it is no change so far
+            let n = t.split_whitespace().count();
+            if n > 1 && !t.starts_with(['-', '*']) && !names_change(t.trim_start_matches(['`', '>', ' '])) {
+                words += if r.open { n / 2 } else { n };
+            }
+        } else {
+            let what = r.line(t);
+            let set = match r.list.last() {
+                Some(Change::Set(n, new)) if what == Line::Change => Some((*n, old.get(n.wrapping_sub(1)).is_some_and(|o| *o == bare(new).0))),
+                _ => None,
+            };
+            if what != Line::Empty {
+                if let Some((_, end)) = half.take().filter(|h| set.is_none_or(|s| s.0 != h.0)) {
+                    (good, words, same) = (end, 0, 0); // that one was taken out
+                }
+            }
+            match (what, set) {
+                (Line::Empty, _) => {}
+                (Line::Odd, _) => words += t.split_whitespace().count(),
+                // an entry may have lines under it, not a page
+                (Line::More, _) => words += t.split_whitespace().count() / 2,
+                (_, Some((_, true))) => same += 1,
+                _ => match r.list.last() {
+                    Some(Change::Drop(v)) if what == Line::Change && v.len() == 1 => half = Some((v[0], at)),
+                    _ => (good, words, same) = (at, 0, 0),
+                },
+            }
+        }
+        if words >= ALOUD {
+            return Some((Stray::Aloud, good));
+        }
+        if all && same >= SAME {
+            return Some((Stray::Same, good));
+        }
+    }
+    None
+}
+
+impl Changes {
+    /// An update that drops nearly all there was and writes next to nothing (UR5K-22). Entries marked `OLDER` do not count, and a good update may well drop three quarters
+    /// of the others: finished orders, old prices, closed rounds, with one long entry for several (UR5K-23, 2026-12-26 13:20 and 13:30).
+    ///
+    /// Or one that says next to nothing about a long stretch (UR5K-31): "DROP 87" and no more for 136 `messages` was taken, and they were gone. The updates around it
+    /// wrote 11 to 65 entries for 79 to 168 messages.
+    pub fn thin(&self, messages: usize) -> Option<String> {
+        let new = self.added + self.set;
+        if new < (if messages < 8 { 0 } else if messages < 40 { 1 } else { 3 }) {
+            return Some(format!("it writes {} about {messages} messages", if new == 0 { "nothing".into() } else { format!("{new} entries") }));
+        }
+        (self.lost > 8 && self.lost * 4 > self.fresh * 3 && new * 6 < self.lost).then(|| format!("it drops {} of {} entries and writes {new}", self.lost, self.fresh))
+    }
+}
+/// `apply`; a thin update is refused unless the model wrote one again when asked once more: then it means it, and `keep` brings back what should not go at once.
+/// `messages`: how many the update is about.
+pub fn update(shown: &str, text: &str, was_cut: bool, again: bool, messages: usize) -> Result<(String, Changes), String> {
+    let (m, c) = apply(shown, text, was_cut)?;
+    match c.thin(messages).filter(|_| !again) {
+        Some(why) => Err(why),
+        None => Ok((m, c)),
+    }
 }
 
 /// `shown` with the changes a model wrote for it, or why they are not taken. An entry nobody named stays word for word; standing instructions cannot be dropped, and
 /// `pin` undoes a new text for one that no record supports. `was_cut`: the text met the length limit, its last change is broken.
-pub fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes), String> {
+fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes), String> {
     let (mut list, odd) = changes(text);
     if was_cut {
         // the last line is broken; the lines before it are not
@@ -555,8 +763,8 @@ pub fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes)
     }
     let mut lines = entries(shown, &STANDING);
     let at: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].1 && !says_none(&lines[i].2)).collect();
-    // what can be dropped at all: not the standing instructions
-    let free = at.iter().filter(|&&i| !lines[i].0).count();
+    // what is missed when it goes: not the standing instructions, which stay, nor what is marked as older, which is there to be dropped
+    let fresh: HashSet<usize> = at.iter().copied().filter(|&i| !lines[i].0 && !lines[i].2.trim_start_matches("- ").starts_with(OLDER)).collect();
     let mut section = None;
     let of: Vec<Option<usize>> = lines.iter().map(|l| { if l.2.starts_with("## ") { section = kind(&l.2) }; section }).collect();
     let mut c = Changes { before: at.len(), odd, ..Default::default() };
@@ -579,7 +787,8 @@ pub fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes)
                     c.set += 1;
                     touched.insert(of[i]);
                 }
-                None => c.odd += 1,
+                // it counted on after the last entry, with something new: five such lines were thrown away (UR5K-31). Facts, as for a section nobody knows
+                None => add.push((4, t)),
             },
             Change::Add(k, t) => {
                 touched.insert(Some(k));
@@ -595,9 +804,7 @@ pub fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes)
             return Err("it was cut off before it wrote anything new".into());
         }
     }
-    if c.dropped > 8 && c.dropped * 4 > free * 3 && add.len() + c.set < c.dropped / 2 {
-        return Err(format!("it drops {} of {free} entries and writes {}", c.dropped, add.len() + c.set));
-    }
+    (c.fresh, c.lost) = (fresh.len(), gone.intersection(&fresh).count());
     // a heading with the lines under it
     let mut parts: Vec<(Option<usize>, Vec<(bool, String)>)> = vec![(None, vec![])];
     for (i, (_, is_entry, t)) in lines.into_iter().enumerate() {
@@ -685,7 +892,7 @@ pub fn keep(memory: &str, previous: &str, budget: usize) -> (String, usize) {
 
 /// `strata-api --memory-step`: one JSON object a line in, one out. {"op": "merge", "messages", "first", "previous", "budget"} -> body;
 /// {"op": "merged", "memory", "previous", "budget", "since"} -> memory, due; {"op": "curate", "memory", "budget"} -> body; {"op": "curated", "memory", "tidy"};
-/// {"op": "edit", "messages", "first", "previous", "budget"} -> body, shown; {"op": "edited", "shown", "text", "cut", "budget"} -> memory, changes or refused; {"op": "keep", "memory", "previous", "budget"} -> memory, kept.
+/// {"op": "edit", "messages", "first", "previous", "budget"} -> body, shown; {"op": "live", "previous", "budget", "kept"} -> body, shown; {"op": "edited", "shown", "text", "cut", "again", "budget"[, "about": how many messages, "messages": asked in this conversation]} -> memory, changes or refused; {"op": "keep", "memory", "previous", "budget"} -> memory, kept.
 pub fn step(line: &str) -> Result<Value, String> {
     let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
     let s = |k: &str| v[k].as_str().unwrap_or("");
@@ -708,11 +915,23 @@ pub fn step(line: &str) -> Result<Value, String> {
             let (shown, trimmed) = fit(&o, s("previous"), n("budget"));
             json!({"body": edit_body(o.edit.as_deref().ok_or("STRATA_SEAMLESS_EDIT=1")?, &shown, n("budget"), &recs), "shown": shown, "masked": masked, "trimmed": trimmed})
         }
-        "edited" => match apply(s("shown"), &crate::jobs::clean_summary(s("text")), v["cut"] == true) {
+        "live" => {
+            let (shown, trimmed) = fit(&o, s("previous"), n("budget"));
+            let p = o.live.as_deref().ok_or("STRATA_SEAMLESS_LIVE=1")?.replace("{cut}", &cut_label(&v["kept"]));
+            json!({"body": edit_body(&p, &shown, n("budget"), &[]), "shown": shown, "trimmed": trimmed})
+        }
+        "edited" => match update(s("shown"), &crate::jobs::clean_summary(s("text")), v["cut"] == true, v["again"] == true, n("about")) {
             Ok((mem, mut c)) => {
                 let (mem, kept) = keep(&mem, s("shown"), n("budget"));
                 c.kept = kept;
-                let (mem, back) = if o.pin { pin(&mem, s("shown"), &STANDING) } else { (mem, vec![]) };
+                let (mem, back) = match v["messages"].as_array().filter(|_| o.pin) {
+                    Some(m) => {
+                        let (mem, back, _) = pin_said(&mem, s("shown"), &said(m, &o));
+                        (mem, back)
+                    }
+                    None if o.pin => pin(&mem, s("shown"), &STANDING),
+                    None => (mem, vec![]),
+                };
                 json!({"points_back": crate::jobs::points_back(&mem, s("shown")), "memory": mem, "restored": back, "changes": c})
             }
             Err(why) => json!({"refused": why}),
@@ -737,6 +956,53 @@ mod tests {
     fn turn(id: &str, args: &str, result: &str) -> [Value; 2] {
         [json!({"role": "assistant", "content": "", "tool_calls": [{"id": id, "function": {"name": "scan", "arguments": args}}]}),
          json!({"role": "tool", "tool_call_id": id, "content": result})]
+    }
+
+    /// Real updates that went wrong: $ASTRAY_TEXTS, a JSON list of {"n", "shown", "text"}; how much of each was written before it is seen.
+    #[test]
+    #[ignore]
+    fn real_updates_that_went_astray() {
+        let list: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(std::env::var("ASTRAY_TEXTS").unwrap()).unwrap()).unwrap();
+        for x in list.as_array().unwrap() {
+            let (shown, text) = (x["shown"].as_str().unwrap(), x["text"].as_str().unwrap());
+            for all in [false, true] {
+                let seen = text.char_indices().step_by(120).map(|(i, _)| i).chain([text.len()]).find_map(|n| astray(shown, &text[..n], all).map(|a| (n, a)));
+                let part = |n: usize| text[..n].split_whitespace().count();
+                println!("#{} {} words, all {all}: {}", x["n"], part(text.len()), seen.map_or("fine".into(), |(n, (how, good))| format!("{how:?} seen after {} words, {} of them kept", part(n), part(good))));
+            }
+        }
+    }
+
+    #[test]
+    fn an_update_that_goes_astray_is_seen_while_it_is_written() {
+        let shown = "## Standing instructions\n- Count twice.\n## Facts and numbers\n- One [m1].\n- Two.\n- Three.\n- Four.\n## Pending actions and open questions\n- Five.";
+        let aloud = "I need to go through the records and see what is new in them. ".repeat(6);
+        let good = "DROP 2\nADD Facts: Six.\n";
+        // from the start, while its first line is being written; after good changes, which stay; as more of an entry
+        assert_eq!(astray(shown, &aloud, false), Some((Stray::Aloud, 0)));
+        assert_eq!(astray(shown, &format!("{good}\n{aloud}\n"), false), Some((Stray::Aloud, good.len())));
+        assert_eq!(astray(shown, &format!("{good}{aloud}{aloud}"), false), Some((Stray::Aloud, good.len())));
+        // a remark, a long entry, a list under a section
+        let long = "seven ".repeat(90);
+        let list = format!("ADD Tools:\n- {long}\n- {long}\n");
+        for fine in [format!("Here are the changes, one a line.\n\n{good}"), format!("ADD Facts: {long}"), format!("SET 3: {long}\nDROP 4"), list, format!("1. DROP 2\n2. SET 3: {long}\n3. ADD Facts: {long}\n")] {
+            assert_eq!(astray(shown, &fine, true), None, "{fine}");
+        }
+        // entries as they were, with their DROP or without, whatever records they cite
+        let same = "DROP 3\nSET 3: Two.\nSET 4: Three [m9].\n\nDROP 5\nSET 5: Four.\n";
+        assert_eq!(astray(shown, &format!("{good}{same}"), true), Some((Stray::Same, good.len())));
+        assert_eq!(astray(shown, &format!("{good}{same}"), false), None);
+        // not when something is done between them
+        assert_eq!(astray(shown, "SET 3: Two.\nSET 4: Three.\nDROP 2\nSET 5: Four.\nSET 6: Five.", true), None);
+        assert_eq!(astray(shown, "SET 3: Two.\nSET 4: Three.\nDROP 5\nSET 5: Four and a half.\nSET 6: Five.\n", true), None);
+        // counting on past the last entry, a line each or all in one: the run goes as a whole; one wrong number, or a run that ends, is fine
+        let count = |a: usize, b: usize, by: &str| (a..=b).map(|n| n.to_string()).collect::<Vec<_>>().join(by);
+        assert_eq!(astray(shown, &format!("{good}DROP {}", count(4, 9, "\nDROP ")), false), Some((Stray::Past, good.len())));
+        assert_eq!(astray(shown, &format!("{good}DROP {}", count(4, 9, ", ")), false), Some((Stray::Past, good.len())));
+        assert_eq!(astray(shown, &format!("DROP 2\nDROP {}\n", count(4, 9, "\nDROP ")), false), Some((Stray::Past, 7)));
+        assert_eq!(astray(shown, "DROP 3\nDROP 4\nDROP 5\nDROP 6\nDROP 7\nADD Facts: Six.\nDROP 8\n", false), None);
+        // the numbers of a list are no part of a change
+        assert_eq!(changes("1. DROP 2\n2) SET 3: Two and a half.\n3. of them"), (vec![Change::Drop(vec![2]), Change::Set(3, "Two and a half.\n  3. of them".into())], 0));
     }
 
     #[test]
@@ -782,6 +1048,38 @@ mod tests {
     }
 
     #[test]
+    fn only_the_user_changes_standing_instructions_in_the_live_way() {
+        let old = "## Standing instructions\n- keep the queue under 40 entries\n- write reports in English [m4]\n- never delete the archive\n## Decisions and lessons\n- none";
+        let user = |t: &str| json!({"role": "user", "content": t});
+        let talk = [user("please keep the queue under 60 entries from today"), json!({"role": "assistant", "content": "I shall write reports in German"}), user("Always answer within one hour, also on weekends.")];
+        let said = said(&talk, &Opts::default());
+        assert_eq!(said.len(), 2);
+        // the user's change stands; the model's own is undone; a new instruction needs the user's words, else it is a decision
+        let new = "## Standing instructions\n- keep the queue under 60 entries from today\n- write reports in German\n- WITHDRAWN: never delete the archive\n- always answer within one hour, also on weekends\n- check the disk space every morning\n## Decisions and lessons\n- none";
+        let (m, back, moved) = pin_said(new, old, &said);
+        assert_eq!((back, moved), (vec!["- write reports in English [m4]".to_string()], 1));
+        assert_eq!(m, "## Standing instructions\n- keep the queue under 60 entries from today\n- write reports in English [m4]\n- WITHDRAWN: never delete the archive\n- always answer within one hour, also on weekends\n## Decisions and lessons\n- check the disk space every morning");
+        // what a client put between its own marks is not the user's
+        let o = Opts { leave_out: vec!["memory".into()], ..Opts::default() };
+        assert!(!super::said(&[user("hello\n<memory>\ncheck the disk space every morning\n</memory>")], &o)[0].contains("disk"));
+        // an update that touches nothing there leaves it as it is
+        assert_eq!(pin_said(old, old, &[]), (old.to_string(), vec![], 0));
+    }
+
+    #[test]
+    fn the_live_question_is_complete() {
+        let p = include_str!("../../../tools/seamless/server/seamless_memory_live.md");
+        let kept = json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"ls\"}"}}]});
+        assert_eq!(cut_label(&kept), "your call of bash with {\"command\": \"ls\"}");
+        assert_eq!(cut_label(&json!({"role": "user", "content": "go  on\nplease"})), "the user's message that begins \"go on please\"");
+        let q = edit_body(&p.replace("{cut}", &cut_label(&kept)), "## Facts and numbers\n- a is 1", 100, &[]);
+        assert!(q.contains("everything before your call of bash") && q.contains("[1] a is 1"));
+        for name in ["{cut}", "{memory}", "{words}", "{budget}", "{size}", "{most}", "{history}"] {
+            assert!(!q.contains(name), "{name}");
+        }
+    }
+
+    #[test]
     fn tidying_is_scheduled_and_checked() {
         let o = Opts { curate_every: 5, ..Opts::default() };
         let long = "word ".repeat(200);
@@ -822,8 +1120,17 @@ mod tests {
         // nearly everything dropped and next to nothing written: not taken, however many rules there are (06:40: 38 of 47 dropped beside 38 rules, nothing new)
         let many = |s: &str, n: usize| (0..n).map(|i| format!("- {s} {i} [m{i}]\n")).collect::<String>();
         let mem = format!("## Standing instructions\n{}## Facts and numbers\n{}", many("rule", 38), many("fact", 47));
-        assert!(apply(&mem, "DROP 48-85\nADD Facts: one line that never ends", true).is_err() && apply(&mem, "DROP 48-85\nADD Facts: a [m99]", false).is_err());
-        assert!(apply(&mem, &format!("DROP 48-85\nADD Facts: a [m99]\n{}", many("new fact", 30)), false).is_ok());
+        assert!(apply(&mem, "DROP 48-85\nADD Facts: one line that never ends", true).is_err() && update(&mem, "DROP 48-85\nADD Facts: a [m99]", false, false, 5).is_err());
+        assert!(update(&mem, &format!("DROP 48-85\nADD Facts: a [m99]\n{}", many("new fact", 30)), false, false, 5).is_ok());
+        // the same again when asked once more: it means it
+        assert_eq!(update(&mem, "DROP 48-85\nADD Facts: a [m99]", false, true, 5).unwrap().1.dropped, 38);
+        // what is marked as older may all go: 47 of those and 6 of 16 others, 16 written (UR5K-23, 13:20)
+        let mem = format!("## Standing instructions\n{}## Facts and numbers\n{}{}", many("rule", 24), many(&format!("{OLDER}fact"), 47), many("fact", 16));
+        let c = update(&mem, &format!("DROP 25-71\nDROP 72-77\nADD Facts: a [m99]\n{}", many("new fact", 15)), false, false, 5).unwrap().1;
+        assert_eq!((c.dropped, c.fresh, c.lost, c.added), (53, 16, 6, 16));
+        // a round that is over: 20 of 24 go, 5 say what holds now
+        let mem = format!("## Facts and numbers\n{}", many("fact", 24));
+        assert!(update(&mem, &format!("DROP 1-20\nADD Facts: a [m99]\n{}", many("new fact", 4)), false, false, 5).is_ok() && update(&mem, "DROP 1-20\nADD Facts: a [m99]", false, false, 5).is_err());
     }
     #[test]
     fn dropped_names_come_back_once_while_there_is_room() {
@@ -852,13 +1159,15 @@ mod tests {
         let text = "DROP 3, 6\nSET 5: pot 3 weighs 402 g at 11:40Z [m12]\n- ADD Tools: weighed pot 3: 402 g [m12]\nADD Decisions: - water pot 3 daily,\nit dries in a day [m13]\nADD Hypotheses: the scale drifts [m14]\nSET 2: Door 7 may be opened";
         let (out, c) = apply(mem, text, false).unwrap();
         assert_eq!(out, "## Objectives (goals)\n- keep the plant green [m1]\n## Standing instructions (user)\n- Door 7 may be opened\n## Pending actions and open questions\n- wait for the delivery\n  of soil [m6]\n\n## Tool calls\n- weighed pot 3: 402 g [m12]\n## Facts and numbers\n- pot 3 weighs 402 g at 11:40Z [m12]\n## Decisions and lessons\n- water pot 3 daily,\n  it dries in a day [m13]\n## Hypotheses (active) and rejected ideas\n- the scale drifts [m14]");
-        assert_eq!(c, Changes { before: 6, dropped: 2, set: 2, added: 3, odd: 0, kept: 0 });
+        assert_eq!(c, Changes { before: 6, dropped: 2, set: 2, added: 3, odd: 0, kept: 0, fresh: 5, lost: 2 });
         // nobody changed that rule: no newer record is named
         assert!(pin(&out, mem, &STANDING).0.contains("- Never open door 7 [m2]"));
         // a rule cannot be dropped; numbers nobody has, a range, a reason behind the numbers
-        let (out, c) = apply(mem, "DROP 2-4 (done 2026-12-26)\nDROP [99]\nSET 77: x", false).unwrap();
+        let (out, c) = apply(mem, "DROP 2-4 (done 2026-12-26)\nDROP [99]\nSET 77: x\nSET 78: the lamp is off [m40]\nSET 0: y [m41]", false).unwrap();
         assert!(out.contains("Never open door 7") && !out.contains("weigh pot 3 [m5]") && out.contains("## Pending actions and open questions\n- none"));
-        assert_eq!((c.dropped, c.set, c.odd), (2, 0, 1));
+        // a new text for one of those is a new entry, unless it is known
+        assert_eq!((c.dropped, c.set, c.added, c.odd), (2, 0, 2, 0));
+        assert!(out.contains("- the lamp is off [m8]\n- x\n- y [m41]") || out.contains("\n- x\n- y [m41]"), "{out}");
         // cut off in the middle of a change: that one does not count
         assert!(!apply(mem, "DROP 6\nADD Facts: pot 9 weighs 88 g [m30]\nADD Facts: the lamp was replaced at 1", true).unwrap().0.contains("replaced"));
         assert!(apply(mem, "DROP 6\nADD Facts: the lamp was replaced at 1", true).is_err());
@@ -867,9 +1176,16 @@ mod tests {
         assert!(c.added == 1 && out.contains("- Weather: rain at 14:00Z [m31]\n## Decisions"));
         // not the form asked for
         assert!(apply(mem, "", false).is_err() && apply(mem, "## Objectives\n- keep the plant green\n## Facts\n- a\n- b", false).is_err());
-        assert_eq!(apply(mem, "No changes.", false).unwrap(), (mem.to_string(), Changes { before: 6, odd: 1, ..Default::default() }));
+        assert_eq!(apply(mem, "No changes.", false).unwrap(), (mem.to_string(), Changes { before: 6, odd: 1, fresh: 5, ..Default::default() }));
         let long = format!("## Facts\n{}", (0..40).map(|i| format!("- fact {i}\n")).collect::<String>());
-        assert!(apply(&long, "DROP 1-35", false).is_err() && apply(&long, "DROP 1-20", false).unwrap().1.dropped == 20);
+        assert!(update(&long, "DROP 1-35", false, false, 5).is_err() && update(&long, "DROP 1-20", false, false, 5).unwrap().1.dropped == 20);
+        // nothing or next to nothing about many messages: asked once more; the second answer counts (UR5K-31)
+        let two = "SET 3: fact three is 7 [m50]\nADD Facts: fact 41 [m51]";
+        for (text, messages, ok) in [("DROP 7", 136, false), ("No changes.", 136, false), ("DROP 7", 20, false), ("DROP 7", 7, true), (two, 136, false), (two, 39, true)] {
+            assert_eq!(update(&long, text, false, false, messages).is_ok(), ok, "{text} {messages}");
+            assert!(update(&long, text, false, true, messages).is_ok());
+        }
+        assert!(update(&long, &format!("{two}\nADD Tools: scan 12 done [m52]"), false, false, 136).is_ok());
     }
 
     #[test]
