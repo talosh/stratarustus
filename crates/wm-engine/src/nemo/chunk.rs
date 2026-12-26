@@ -110,7 +110,7 @@ impl Desk {
             tok: a.take(n + WIN),
             step: a.take(3 * steps(n, run)),
             uses: a.take(n * TOP),
-            items: a.take(n * TOP / 32 + EXPERTS),
+            items: a.take(items_of(n)),
         };
         (d, a.at)
     }
@@ -195,8 +195,14 @@ struct Plan {
     next: usize,
     sent: usize,
 }
+/// Places for the items of a layer with n rows: at most this many by 32 uses, and by 64.
+fn items_of(n: usize) -> usize {
+    n * TOP / 32 + n * TOP / 64 + 2 * EXPERTS
+}
 struct Call {
+    /// its items of up to 32 uses, and how many of up to 64 follow them
     items: std::ops::Range<usize>,
+    n64: usize,
     base: usize,
     batch: Option<usize>,
 }
@@ -407,7 +413,7 @@ impl<'a> Nemo<'a> {
                 PinnedHost::new(n).map_err(e)
             }
             let layers = self.layers();
-            let host = Host { ids: host(n * TOP)?, uses: host(layers * n * TOP)?, items: host(layers * (n * TOP / 32 + EXPERTS))?, ints: host(3 * steps(n, run) + n + WIN)?, lat: host(CPU * LATENT)?, out: host(CPU * LATENT)?,
+            let host = Host { ids: host(n * TOP)?, uses: host(layers * n * TOP)?, items: host(layers * items_of(n))?, ints: host(3 * steps(n, run) + n + WIN)?, lat: host(CPU * LATENT)?, out: host(CPU * LATENT)?,
                 part: (!self.peer).then(|| host(2 * PLACES * run * WIDE)).transpose()? };
             let var = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
             let mut cost = [40.0, 30.0, 140.0];
@@ -929,7 +935,7 @@ impl Reader<'_> {
             sum += count[x];
         }
         self.mine.1 = sum - self.mine.0;
-        let (cap_u, cap_i) = (n * TOP, n * TOP / 32 + EXPERTS);
+        let (cap_u, cap_i) = (n * TOP, items_of(n));
         let uses = &mut self.host.uses.as_mut_slice()[layer * cap_u..][..len * TOP];
         let mut at = first;
         for (u, &x) in ids.iter().enumerate() {
@@ -956,19 +962,30 @@ impl Reader<'_> {
         // calls: runs of items with at most ACT uses
         let (mut calls, mut ni): (Vec<Call>, usize) = (vec![], 0);
         let items = &mut self.host.items.as_mut_slice()[layer * cap_i..][..cap_i];
-        let mut held = 0;
-        for &(x, slot, batch) in &order {
-            if calls.last().is_none_or(|c| c.batch != batch || held + count[x] > ACT.max(n)) {
-                calls.push(Call { items: ni..ni, base: first[x], batch });
-                held = 0;
+        let (mut parts, uses_of): (Vec<(std::ops::Range<usize>, usize)>, _) = (vec![], |i: usize| count[order[i].0]);
+        for i in 0..order.len() {
+            match parts.last_mut() {
+                Some((r, held)) if order[r.start].2 == order[i].2 && *held + uses_of(i) <= ACT.max(n) => (r.end, *held) = (i + 1, *held + uses_of(i)),
+                _ => parts.push((i..i + 1, uses_of(i))),
             }
-            held += count[x];
-            let (up, down) = tier.staged(layer * EXPERTS + x, self.stage, slot).0;
-            for u in (0..count[x]).step_by(32) {
-                items[ni] = Item { up, down, first: (first[x] + u) as i32, n: 32.min(count[x] - u) as i32 };
-                ni += 1;
-            }
-            calls.last_mut().unwrap().items.end = ni;
+        }
+        for (r, held) in parts {
+            let start = ni;
+            let mut put = |by: usize| {
+                for &(x, slot, _) in &order[r.clone()] {
+                    let (up, down) = tier.staged(layer * EXPERTS + x, self.stage, slot).0;
+                    for u in (0..count[x]).step_by(by) {
+                        items[ni] = Item { up, down, first: (first[x] + u) as i32, n: by.min(count[x] - u) as i32 };
+                        ni += 1;
+                    }
+                }
+                ni
+            };
+            let end = put(32);
+            // the outputs go by 64 uses if such items are full enough (NM92)
+            let n64 = r.clone().map(|i| uses_of(i).div_ceil(64)).sum::<usize>();
+            let n64 = if 5 * held >= 3 * 64 * n64 { put(64) - end } else { 0 };
+            calls.push(Call { items: start..end, n64, base: first[order[r.start].0], batch: order[r.start].2 });
         }
         for c in 0..2 {
             self.en.on(c)?;
@@ -994,7 +1011,7 @@ impl Reader<'_> {
             if let Some(b) = call.batch {
                 self.copies.wait(c, b)?;
             }
-            k::chunk_experts(self.en.pool[c] as *const u8, d.items.add(call.items.start), d.uses, call.base as i32, d.lat_h, d.lat_ex, d.inner, d.out, FF as i32, call.items.len() as i32).map_err(e)?;
+            k::chunk_experts(self.en.pool[c] as *const u8, d.items.add(call.items.start), d.uses, call.base as i32, d.lat_h, d.lat_ex, d.inner, d.out, FF as i32, call.items.len() as i32, call.n64 as i32).map_err(e)?;
             if let Some(b) = call.batch.filter(|_| p.calls.get(p.at + 1).is_none_or(|n| n.batch != call.batch)) {
                 self.copies.ring.used[c][b % BATCHES].record().map_err(e)?;
             }

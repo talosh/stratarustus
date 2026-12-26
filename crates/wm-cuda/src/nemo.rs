@@ -29,7 +29,8 @@ mod sys {
         pub fn nemo_mm(w: *const u32, xh: *const u32, ex: *const i32, y: *mut f32, ldy: c_int, rows: c_int, k: c_int, t: c_int, wex: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_chunk_experts(
-            pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, s: *mut c_void,
+            pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, n64: c_int,
+            s: *mut c_void,
         ) -> c_int;
         pub fn nemo_place(out: *mut f32, uses: *const i32, v: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_mix(out: *const f32, w: *const f32, h: *mut u32, ex: *mut i32, t: c_int, s: *mut c_void) -> c_int;
@@ -724,8 +725,9 @@ wrap! {
     relu2 = nemo_relu2(x: *mut f32, p: *mut u32, k: c_int, t: c_int);
     /// The experts' input for `chunk_experts`: h [t][384], ex [t].
     lat = nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, t: c_int);
-    /// `n` items; `uses`: row * 10 + place in its routing; `a`: the items' uses x ff / 2 words, uses[base] has its first row; out [t * 10][768].
-    chunk_experts = nemo_chunk_experts(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int);
+    /// `n` items of up to 32 uses, behind them `n64` with the same uses by up to 64 (0: none; they pay from about 60 % full on, NM92); `uses`: row * 10 + place in its routing;
+    /// `a`: the items' uses x ff / 2 words, uses[base] has its first row; out [t * 10][768].
+    chunk_experts = nemo_chunk_experts(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, n64: c_int);
     /// Outputs of uses that the host has computed: out [uses[i]][768] = v [i][768], `v` page-locked host memory; null: zero.
     place = nemo_place(out: *mut f32, uses: *const i32, v: *const f32, n: c_int);
     /// Each row's experts, weighted and summed, in f16: h [t][384], ex [t].

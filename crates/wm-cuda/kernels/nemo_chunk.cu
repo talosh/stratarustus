@@ -1,5 +1,6 @@
 // NemoChonk (docs/NEMOCHONK.md): products for prompt chunks. A matrix is unpacked once a chunk to f16 in the order the tensor cores take it, then multiplied by many rows.
 // f16 holds a BF16 value (8 bits of mantissa) exactly over 28 binades below 2^15: matrices are scaled as a whole, activations by row; products and sums are f32.
+#include <type_traits>
 #include <cuda_fp16.h>
 #include <cstdint>
 #include "cc.cuh"
@@ -163,7 +164,7 @@ __global__ void mm_k(const uint4* __restrict__ w, const uint4* __restrict__ x, c
 #endif
 }
 // `mm_k` with a result of 16 bits in the order of `xat`, which the next product takes: BF16 values, or what the feed-forward layers' square keeps of them, as f16 times 64
-// (`expert_k`'s scale: they are at most 256; no row needs an exponent of its own). With w1 both cards' halves of a matrix: first card 0's, so that both get the same bits.
+// (`inner_k`'s scale: they are at most 256; no row needs an exponent of its own). With w1 both cards' halves of a matrix: first card 0's, so that both get the same bits.
 // Two lanes swap what they lack, then each has 16 bytes that lie together: 8 stores a thread instead of 64 (NM88). sx, sy: steps of 32 columns from one panel to the next.
 struct Half {
     const uint4 *w, *x;
@@ -454,7 +455,7 @@ __global__ void __launch_bounds__(256) both_k(const uint32_t* __restrict__ a, co
         o[at] = r < t ? __float_as_uint(bf(u.x + v.x)) >> 16 | (__float_as_uint(bf(u.y + v.y)) & 0xffff0000u) : 0u;
     }
 }
-// ---- experts of a chunk. An item is one expert with up to 32 of the rows that chose it. uses [..]: row * 10 + place in the row's routing.
+// ---- experts of a chunk. An item is one expert with up to 32 (`outer_k`: 64) of the rows that chose it. uses [..]: row * 10 + place in the row's routing.
 constexpr int LAT = 768, TOP = 10, NT = 32;
 struct Item {
     int up, down;    // places of W1 and W2 in the pool (nemo.cu)
@@ -484,155 +485,274 @@ __device__ __forceinline__ uint32_t code2(uint32_t v, uint32_t f) {
 // f16 2^(15 - d), twice
 __device__ __forceinline__ uint32_t near2(uint32_t d) { return 0x78007800u - d * 0x04000400u; }
 __device__ __forceinline__ uint32_t far2(uint32_t d) { return (d < 30 ? (30 - d) << 10 : d < 40 ? 1u << (39 - d) : 0u) * 0x10001u; }
-// UP: inner values a [use - base][ff] = relu2(W1 x), f16 times 64 (they are at most 256). Else out [uses[i]][768] = W2 a.
-// A warp unpacks the weights it multiplies in its registers; through shared memory they cost more than the products (NM81). Only the activations go through it.
-// A block: W warps of 32 rows by up to 32 uses. The order of columns inside a step and of rows inside a warp follows the bytes of the codes:
-//   W1, a step of 128 columns: lane 4 g + q has columns 32 q .. 32 q + 31 (16 bytes) of rows 16 m + 2 g + j; pair [w][s] of these are bytes 0, 1 (s even) or 2, 3 of word w, low nibbles (s < 2) or high ones
-//   W2, a step of 64 columns: columns 32 h + 8 q + 2 i, + 1, and of each the two bytes that hold rows 2 g + j (low nibbles), 16 + 2 g + j (high ones)
-template <bool UP, int W>
-__global__ void __launch_bounds__(W * 32) expert_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ lat, const int* __restrict__ ex,
-                                               uint32_t* __restrict__ a, float* __restrict__ out, int ff) {
+// High bytes of the f16s of a code's eight values 2^-d times too large by 2^15: 0, 1, 2, 3, 4, 6, 8, 12 are 00, 3c, 40, 42, 44, 46, 48, 4a, all but the first less 4 d; the low bytes are zero.
+// Looking them up spares the products: one of halves (HMUL2) keeps the tensor cores busy for 2.75 cycles (NM92).
+struct Tab { uint32_t lo, hi; };
+__device__ __forceinline__ Tab tab(uint32_t d) { return {0x42403c00u - d * 0x04040400u, 0x4a484644u - d * 0x04040404u}; }
+// Bytes 2 H, 2 H + 1 of v: f16s of both low nibbles, and of both high ones. v4: v << 4, m: v without the signs
+template <int H>
+__device__ __forceinline__ void codes(const Tab& t, uint32_t v, uint32_t v4, uint32_t m, uint32_t& low, uint32_t& high) {
+    constexpr uint32_t K = H ? 0x3424 : 0x1404, S = 0x7f007f00u;
+    const uint32_t p = __byte_perm(t.lo, t.hi, H ? m >> 16 : m), x = __byte_perm(v, 0, K), y = __byte_perm(v4, 0, K);
+    low = (p << 8 & S) | (y & ~S), high = (p & S) | (x & ~S);
+}
+// Bits of relu2(c row use) times 2^-106: its f16, times 64, are bits 13 .. 28. `use` holds a factor of 1 / 72, so that the product's clamp to 0 .. 1 is relu and the tanh's saturation.
+// 16 tanh(z / 16) = x P(u) / Q(u) with x = z / 72, u = x^2: 2.3e-8 off at most, 3.4e-7 in f32. To BF16 by rounding half up: a tie would need 16 zeros. Its square to BF16 by rounding half down,
+// which for squares of numbers of 8 bits is ties to even (their ties, 136^2, 152^2 and 168^2, lie above an even neighbour each).
+__device__ __forceinline__ uint32_t relu2_bits(float c, float row, float use) {
+    float x, r;
+    asm("mul.sat.f32 %0, %1, %2;" : "=f"(x) : "f"(c * row), "f"(use));
+    const float u = x * x, p = fmaf(fmaf(fmaf(3.649156109e-16f, u, 8.384104907e-15f), u, 2.038985842e-14f), u, 7.993605777e-15f), q = fmaf(fmaf(fmaf(1.453917265e+00f, u, 9.154206276e+00f), u, 9.300765991e+00f), u, 1.f);
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(q));
+    const float v = __uint_as_float((__float_as_uint(x * r * p) + 0x8000u) & 0xffff0000u);
+    return __float_as_uint(v * v) + 0x7fffu;
+}
+// A warp unpacks the weights it multiplies in its registers; through shared memory they cost more than the products (NM81). Only the activations go through it: read from L1 by every warp
+// they cost more (NM92). 128 registers at most, else only half as many warps fit. The order of columns inside a step and of rows inside a warp follows the bytes of the codes.
+// Inner values a [use - base][ff] = relu2(W1 x) of up to 32 uses, f16 times 64 (they are at most 256). A block has 256 rows, a step 128 columns.
+//   Lane 4 g + q has columns 32 q .. 32 q + 31 (16 bytes) of rows 16 m + 2 g + i: bytes 0, 1 of word j are one pair of columns in the low nibbles, one in the high ones; so are bytes 2, 3
+__global__ void __launch_bounds__(256, 2) inner_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ lat, const int* __restrict__ ex,
+                                                  uint32_t* __restrict__ a) {
 #if TC
-    constexpr int G = UP ? 4 : 2, CS = UP ? 128 : 64, L = 4 / W * G + (W == 8 ? G / 2 : 0);   // groups of four words a use and quarter, columns a step, words of 16 bytes a thread loads
-    static_assert(W == 4 || W == 8, "");
-    __shared__ uint4 bs[2][4][G][32];   // [turn][8 uses][group][lane]
-    __shared__ int us[NT];
+    constexpr int ff = 2048, steps = LAT / 128;   // of a card's half: the uses' rows are at fixed distances
+    __shared__ uint4 bs[2][4][4][32];   // [turn][8 uses][word][lane]
+    __shared__ float px[NT];
     const Item it = items[blockIdx.y];
-    const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3, r0 = (blockIdx.x * W + wid) * 32, np = (it.n + 7) >> 3, steps = (UP ? LAT : ff) / CS;
-    const uint8_t* e = pool + half_bytes(ff) * (UP ? it.up : it.down);
-    const uint8_t* sc = e + (size_t) ff * (LAT / 2);
-    if (id < NT) us[id] = id < it.n ? uses[it.first + id] : -1;
-    const Steps far(sc, ff);
-    uint2 mine[4];
-    uint32_t top[4], odd[2] = {};
+    const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3, r0 = (blockIdx.x * 8 + wid) * 32;
+    const uint8_t* e = pool + half_bytes(ff) * it.up;
+    uint2 mine[4];   // scales of rows 2 g, 2 g + 1, 16 + 2 g, 17 + 2 g
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int r = r0 + (i >> 1) * 16 + 2 * g + (i & 1);
-        if (UP) mine[i] = ((const uint2*) sc)[r], top[i] = mine[i].x & 255u;
-        else top[i] = far.top[r];
-    }
-    if (!UP) odd[0] = far.odd(0), odd[1] = far.odd(32);
-    __syncthreads();
-    // activations: thread's use, quarter of a step's columns
-    const int u = W == 4 ? id >> 2 : id >> 3, qa = W == 4 ? id & 3 : id >> 1 & 3, ia = W == 4 ? 0 : id & 1, use = us[u];
-    const uint32_t* xp = UP ? lat + (size_t) (max(use, 0) / TOP) * (LAT / 2) + 16 * qa : a + (size_t) (it.first - base + u) * (ff / 2) + 4 * qa;
-    uint4 xv[4];
-    auto ask = [&](int s) {   // UP: words 0 .. 15 of the quarter (W 8: 4 i .. + 3 and 8 + 4 i .. + 3); else the quarter's four words of each group
-        if (use < 0 || s >= steps) return;
-        if (UP) {
-            const uint4* p = (const uint4*) (xp + (size_t) s * 64);
-            if (W == 4) xv[0] = p[0], xv[1] = p[1], xv[2] = p[2], xv[3] = p[3];
-            else xv[0] = p[ia], xv[1] = p[2 + ia];
-        } else {
-            if (W == 4) xv[0] = *(const uint4*) (xp + (size_t) s * 32), xv[1] = *(const uint4*) (xp + (size_t) s * 32 + 16);
-            else xv[0] = *(const uint4*) (xp + (size_t) s * 32 + 16 * ia);
-        }
-    };
+    for (int i = 0; i < 4; ++i) mine[i] = ((const uint2*) (e + (size_t) ff * (LAT / 2)))[r0 + (i >> 1) * 16 + 2 * g + (i & 1)];
+    // activations: a thread has 32 bytes of a quarter of a step's columns of one use
+    const int u = id >> 3, qa = id >> 1 & 3, h = id & 1, use = u < it.n ? uses[it.first + u] : -1;
+    const uint4* xp = (const uint4*) (lat + (size_t) (max(use, 0) / TOP) * (LAT / 2) + 16 * qa) + h;
+    if ((id & 7) == 0) px[u] = use < 0 ? 0.f : pow2(ex[use / TOP]) * (1.f / 72.f);
+    uint4 xv[2], wv[4];
+    auto ask = [&](int s) { if (use >= 0 && s < steps) xv[0] = xp[16 * s], xv[1] = xp[16 * s + 2]; };
     auto give = [&](int s) {
         if (use < 0 || s >= steps) return;
         uint4(*o)[32] = bs[s & 1][u >> 3];
         const int l = (u & 7) * 4 + qa;
-        if (UP) {
-            if (W == 4) {
-                o[0][l] = make_uint4(xv[0].x, xv[0].y, xv[2].x, xv[2].y), o[1][l] = make_uint4(xv[0].z, xv[0].w, xv[2].z, xv[2].w);
-                o[2][l] = make_uint4(xv[1].x, xv[1].y, xv[3].x, xv[3].y), o[3][l] = make_uint4(xv[1].z, xv[1].w, xv[3].z, xv[3].w);
-            } else o[2 * ia][l] = make_uint4(xv[0].x, xv[0].y, xv[1].x, xv[1].y), o[2 * ia + 1][l] = make_uint4(xv[0].z, xv[0].w, xv[1].z, xv[1].w);
-        } else {
-            if (W == 4) o[0][l] = xv[0], o[1][l] = xv[1];
-            else o[ia][l] = xv[0];
-        }
+        o[2 * h][l] = make_uint4(xv[0].x, xv[0].y, xv[1].x, xv[1].y), o[2 * h + 1][l] = make_uint4(xv[0].z, xv[0].w, xv[1].z, xv[1].w);
     };
-    // weights
-    uint4 wv[4];
-    uint32_t cv[2][4][2], sv[2];
-    const uint8_t* wp = UP ? e + (size_t) (r0 + 2 * g) * (LAT / 2) + 16 * q : e + (size_t) (8 * q) * (LAT / 2) + r0 / 2 + 2 * g;
+    const uint8_t* wp = e + (size_t) (r0 + 2 * g) * (LAT / 2) + 16 * q;
     auto fetch = [&](int s) {
         if (s >= steps) return;
-        if (UP) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) wv[i] = *(const uint4*) (wp + ((i >> 1) * 16 + (i & 1)) * (LAT / 2) + (size_t) s * 64);
-        } else
+        for (int i = 0; i < 4; ++i) wv[i] = *(const uint4*) (wp + ((i >> 1) * 16 + (i & 1)) * (LAT / 2) + (size_t) s * 64);
+    };
+    float c[2][4][4] = {};
+    auto run = [&](auto groups, auto full) {
+        constexpr int M = decltype(groups)::value;
+        constexpr bool ALL = decltype(full)::value;
+        for (int s = 0; s < steps; ++s) {
+            ask(s + 1);
+            uint32_t w[4][4];
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
+            for (int i = 0; i < 4; ++i) w[0][i] = wv[i].x, w[1][i] = wv[i].y, w[2][i] = wv[i].z, w[3][i] = wv[i].w;
+            fetch(s + 1);
+            const int k = 4 * s + q;
+            Tab t[4];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) cv[h][i >> 1][i & 1] = *(const uint16_t*) (wp + (size_t) (s * 64 + 32 * h + i) * (LAT / 2));
-                sv[h] = far.step[(size_t) (2 * s + h) * 96 + r0 / 8 + (g >> 1)];
+            for (int i = 0; i < 4; ++i) t[i] = tab((k < 12 ? mine[i].x >> (8 + 2 * k) : mine[i].y >> 2 * (k - 12)) & 3u);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint4 x[M];
+#pragma unroll
+                for (int n = 0; n < M; ++n) x[n] = bs[s & 1][n][j][lane];
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t lo[4], hi[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const uint32_t v = w[j][i], v4 = v << 4, m = v & 0x77777777u;
+                        if (h == 0) codes<0>(t[i], v, v4, m, lo[i], hi[i]); else codes<1>(t[i], v, v4, m, lo[i], hi[i]);
+                    }
+#pragma unroll
+                    for (int n = 0; n < M; ++n) {
+                        const uint32_t y0 = h ? x[n].y : x[n].x, y1 = h ? x[n].w : x[n].z;
+                        mma(c[0][n], lo[0], lo[1], y0), mma(c[1][n], lo[2], lo[3], y0), mma(c[0][n], hi[0], hi[1], y1), mma(c[1][n], hi[2], hi[3], y1);
+                    }
+                }
             }
+            give(s + 1);
+            __syncthreads();
+        }
+        float pr[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) pr[i] = pow2((int) (mine[i].x & 255u) - 128);
+        uint32_t* to = a + ((size_t) (it.first - base + 2 * q) * ff + r0 + 2 * g) / 2;
+        const float* ps = px + 2 * q;
+        auto two_bits = [](uint32_t a, uint32_t b) { return __byte_perm(a, b, 0x7632) << 3; };
+#pragma unroll
+        for (int n = 0; n < M; ++n)
+#pragma unroll
+            for (int l = 0; l < 2; ++l) {
+                const float p = ps[8 * n + l];
+                const uint32_t o0 = two_bits(relu2_bits(c[0][n][l], pr[0], p), relu2_bits(c[0][n][2 + l], pr[1], p)), o1 = two_bits(relu2_bits(c[1][n][l], pr[2], p), relu2_bits(c[1][n][2 + l], pr[3], p));
+                if (ALL || 8 * n + 2 * q + l < it.n) to[(8 * n + l) * (ff / 2)] = o0, to[(8 * n + l) * (ff / 2) + 8] = o1;
+            }
+    };
+    ask(0), fetch(0), give(0);
+    __syncthreads();
+    if (it.n == NT) run(std::integral_constant<int, 4>(), std::true_type());
+    else if (it.n > 16) run(std::integral_constant<int, 4>(), std::false_type());
+    else run(std::integral_constant<int, 2>(), std::false_type());
+#endif
+}
+// out [uses[i]][768] = W2 a of up to 64 uses: a block has 256 rows, a step 32 columns. Lane 4 g + q has columns 8 q .. 8 q + 7, and of each the two bytes that hold rows 2 g + j (low nibbles)
+// and 16 + 2 g + j (high ones)
+__global__ void __launch_bounds__(256, 2) outer_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ a, float* __restrict__ out, int ff) {
+#if TC
+    __shared__ uint4 bs[2][8][32];   // [turn][8 uses][lane]
+    const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3, r0 = (blockIdx.x * 8 + wid) * 32, steps = ff / 32;
+    const Item it = items[blockIdx.y];
+    const uint8_t* e = pool + half_bytes(ff) * it.down;
+    const Steps far(e + (size_t) ff * (LAT / 2), ff);
+    const uint32_t odd[2] = {far.odd(0), far.odd(32)};
+    const int u = id >> 2, qa = id & 3;   // activations: this thread's use and quarter of a step
+    const uint4* xp = (const uint4*) (a + (size_t) (it.first - base + u) * (ff / 2)) + qa;
+    const uint8_t* wp = e + (size_t) (8 * q) * (LAT / 2) + r0 / 2 + 2 * g;
+    uint4 xv;
+    uint32_t wv[8], sv = 0;
+    auto ask = [&](int s) { if (u < it.n && s < steps) xv = xp[4 * s]; };
+    auto give = [&](int s) { if (u < it.n && s < steps) bs[s & 1][u >> 3][(u & 7) * 4 + qa] = xv; };
+    auto fetch = [&](int s) {
+        if (s >= steps) return;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wv[i] = *(const uint16_t*) (wp + (size_t) (s * 32 + i) * (LAT / 2));
+        sv = far.step[(size_t) s * 96 + r0 / 8 + (g >> 1)];
+    };
+    float c[2][8][4] = {};
+    auto run = [&](auto groups) {
+        constexpr int M = decltype(groups)::value;
+        for (int s = 0; s < steps; ++s) {
+            ask(s + 1);
+            uint32_t d[4][4];   // [pair of columns][row]
+            const uint32_t m = sv >> 4 * (g & 1);
+            const Tab t[4] = {tab(m & 3u), tab(m >> 2 & 3u), tab(m >> 8 & 3u), tab(m >> 10 & 3u)};
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {   // byte j of both columns
+                    const uint32_t z = __byte_perm(wv[2 * i], wv[2 * i + 1], j ? 0x5151 : 0x4040), z4 = z << 4;
+                    d[i][j] = __byte_perm(t[j].lo, t[j].hi, z4 & 0x7070u) | (__byte_perm(z4, 0, 0x1404) & 0x80008000u);
+                    d[i][2 + j] = __byte_perm(t[2 + j].lo, t[2 + j].hi, z & 0x7070u) | (__byte_perm(z, 0, 0x1404) & 0x80008000u);
+                }
+            if (odd[s >> 5] >> (s & 31) & 1u) {   // rows whose scale is further off than two bits can say: by products, as before
+                uint32_t f[4] = {near2(m & 3u), near2(m >> 2 & 3u), near2(m >> 8 & 3u), near2(m >> 10 & 3u)};
+#pragma unroll 1
+                for (uint32_t i = 0; i < far.list[2]; ++i) {
+                    const uint32_t v = far.list[4 + i], r = v & 1023u;
+                    if ((v >> 10 & 63u) == s && r / 32 * 32 == r0 && (r & 14u) == 2 * g) f[(r >> 3 & 2u) + (r & 1u)] = far2(v >> 16);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) { const uint32_t v = wv[2 * i] | wv[2 * i + 1] << 16; d[i][0] = code2<0>(v, f[0]), d[i][1] = code2<2>(v, f[1]), d[i][2] = code2<1>(v, f[2]), d[i][3] = code2<3>(v, f[3]); }
+            }
+            fetch(s + 1);
+#pragma unroll
+            for (int n = 0; n < M; ++n) {
+                const uint4 x = bs[s & 1][n][lane];
+                mma(c[0][n], d[0][0], d[0][1], x.x), mma(c[1][n], d[0][2], d[0][3], x.x);
+                mma(c[0][n], d[1][0], d[1][1], x.y), mma(c[1][n], d[1][2], d[1][3], x.y);
+                mma(c[0][n], d[2][0], d[2][1], x.z), mma(c[1][n], d[2][2], d[2][3], x.z);
+                mma(c[0][n], d[3][0], d[3][1], x.w), mma(c[1][n], d[3][2], d[3][3], x.w);
+            }
+            give(s + 1);
+            __syncthreads();
+        }
+        float pr[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) pr[i] = pow2((int) far.top[r0 + (i >> 1) * 16 + 2 * g + (i & 1)] - 134);
+#pragma unroll
+        for (int n = 0; n < M; ++n)
+#pragma unroll
+            for (int l = 0; l < 2; ++l) {
+                const int v = 8 * n + 2 * q + l;
+                if (v >= it.n) continue;
+                float* to = out + (size_t) uses[it.first + v] * LAT + r0 + 2 * g;
+                *(float2*) to = make_float2(c[0][n][l] * pr[0], c[0][n][2 + l] * pr[1]), *(float2*) (to + 16) = make_float2(c[1][n][l] * pr[2], c[1][n][2 + l] * pr[3]);
+            }
+    };
+    ask(0), fetch(0), give(0);
+    __syncthreads();
+    if (it.n > 48) run(std::integral_constant<int, 8>());
+    else if (it.n > 32) run(std::integral_constant<int, 6>());
+    else if (it.n > 16) run(std::integral_constant<int, 4>());
+    else run(std::integral_constant<int, 2>());
+#endif
+}
+// The same for up to 32 uses, faster when items of 64 would be far from full: a block has 128 rows, a step 64 columns
+__global__ void __launch_bounds__(128) outer32_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ a, float* __restrict__ out, int ff) {
+#if TC
+    __shared__ uint4 bs[2][4][2][32];   // [turn][8 uses][32 columns][lane]
+    __shared__ int us[NT];
+    const Item it = items[blockIdx.y];
+    const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3, r0 = (blockIdx.x * 4 + wid) * 32, np = (it.n + 7) >> 3, steps = ff / 64;
+    const uint8_t* e = pool + half_bytes(ff) * it.down;
+    if (id < NT) us[id] = id < it.n ? uses[it.first + id] : -1;
+    const Steps far(e + (size_t) ff * (LAT / 2), ff);
+    uint32_t top[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) top[i] = far.top[r0 + (i >> 1) * 16 + 2 * g + (i & 1)];
+    const uint32_t odd[2] = {far.odd(0), far.odd(32)};
+    __syncthreads();
+    const int u = id >> 2, qa = id & 3;
+    const uint4* xp = (const uint4*) (a + (size_t) (it.first - base + u) * (ff / 2)) + qa;
+    uint4 xv[2];
+    auto ask = [&](int s) { if (u < it.n && s < steps) xv[0] = xp[8 * s], xv[1] = xp[8 * s + 4]; };
+    auto give = [&](int s) { if (u < it.n && s < steps) bs[s & 1][u >> 3][0][(u & 7) * 4 + qa] = xv[0], bs[s & 1][u >> 3][1][(u & 7) * 4 + qa] = xv[1]; };
+    uint32_t cv[2][4][2], sv[2];
+    const uint8_t* wp = e + (size_t) (8 * q) * (LAT / 2) + r0 / 2 + 2 * g;
+    auto fetch = [&](int s) {
+        if (s >= steps) return;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) cv[h][i >> 1][i & 1] = *(const uint16_t*) (wp + (size_t) (s * 64 + 32 * h + i) * (LAT / 2));
+            sv[h] = far.step[(size_t) (2 * s + h) * 96 + r0 / 8 + (g >> 1)];
+        }
     };
     float c[2][4][4] = {};
     ask(0), fetch(0), give(0);
     __syncthreads();
     for (int s = 0; s < steps; ++s) {
         ask(s + 1);
-        const uint4(*b)[G][32] = bs[s & 1];
-        if (UP) {
-            const uint4 w[4] = {wv[0], wv[1], wv[2], wv[3]};
-            fetch(s + 1);
+        const uint4(*b)[2][32] = bs[s & 1];
+        uint32_t w[2][4], z[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            z[h] = sv[h];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) w[h][i] = cv[h][i][0] | cv[h][i][1] << 16;
+        }
+        fetch(s + 1);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            uint4 x[4];
+#pragma unroll
+            for (int n = 0; n < 4; ++n)
+                if (n < np) x[n] = b[n][h][lane];
+            // of rows 2 g, 2 g + 1, 16 + 2 g, 17 + 2 g
             uint32_t f[4];
-            const int k = 4 * s + q;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) f[i] = near2((s < 3 ? mine[i].x >> (8 + 2 * k) : mine[i].y >> 2 * (k - 12)) & 3u);
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                uint4 x[4];
-#pragma unroll
-                for (int n = 0; n < 4; ++n)
-                    if (n < np) x[n] = b[n][j][lane];
-                uint32_t v[4][2];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const uint32_t y = j == 0 ? w[i].x : j == 1 ? w[i].y : j == 2 ? w[i].z : w[i].w;
-                    v[i][0] = __byte_perm(y, 0, 0x4140), v[i][1] = __byte_perm(y, 0, 0x4342);
-                }
-#pragma unroll
-                for (int t = 0; t < 4; ++t) {
-                    uint32_t d[4];
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) d[i] = t < 2 ? code2<0>(v[i][t & 1], f[i]) : code2<1>(v[i][t & 1], f[i]);
-#pragma unroll
-                    for (int n = 0; n < 4; ++n)
-                        if (n < np) {
-                            const uint32_t y = t == 0 ? x[n].x : t == 1 ? x[n].y : t == 2 ? x[n].z : x[n].w;
-                            mma(c[0][n], d[0], d[1], y), mma(c[1][n], d[2], d[3], y);
-                        }
-                }
-            }
-        } else {
-            uint32_t w[2][4], z[2];
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                z[h] = sv[h];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) w[h][i] = cv[h][i][0] | cv[h][i][1] << 16;
-            }
-            fetch(s + 1);
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                uint4 x[4];
-#pragma unroll
-                for (int n = 0; n < 4; ++n)
-                    if (n < np) x[n] = b[n][h][lane];
-                // of rows 2 g, 2 g + 1, 16 + 2 g, 17 + 2 g
-                uint32_t f[4];
-                const uint32_t m = z[h] >> 4 * (g & 1);
-                f[0] = near2(m & 3u), f[1] = near2(m >> 2 & 3u), f[2] = near2(m >> 8 & 3u), f[3] = near2(m >> 10 & 3u);
-                const int k = 2 * s + h;
-                if (odd[k >> 5] >> (k & 31) & 1u)
+            const uint32_t m = z[h] >> 4 * (g & 1);
+            f[0] = near2(m & 3u), f[1] = near2(m >> 2 & 3u), f[2] = near2(m >> 8 & 3u), f[3] = near2(m >> 10 & 3u);
+            const int k = 2 * s + h;
+            if (odd[k >> 5] >> (k & 31) & 1u)
 #pragma unroll 1
-                    for (uint32_t i = 0; i < far.list[2]; ++i) {
-                        const uint32_t v = far.list[4 + i], r = v & 1023u;
-                        if ((v >> 10 & 63u) == k && r / 32 * 32 == r0 && (r & 14u) == 2 * g) f[(r >> 3 & 2u) + (r & 1u)] = far2(v >> 16);
-                    }
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const uint32_t v = w[h][i], d0 = code2<0>(v, f[0]), d1 = code2<2>(v, f[1]), d2 = code2<1>(v, f[2]), d3 = code2<3>(v, f[3]);
-#pragma unroll
-                    for (int n = 0; n < 4; ++n)
-                        if (n < np) {
-                            const uint32_t y = i == 0 ? x[n].x : i == 1 ? x[n].y : i == 2 ? x[n].z : x[n].w;
-                            mma(c[0][n], d0, d1, y), mma(c[1][n], d2, d3, y);
-                        }
+                for (uint32_t i = 0; i < far.list[2]; ++i) {
+                    const uint32_t v = far.list[4 + i], r = v & 1023u;
+                    if ((v >> 10 & 63u) == k && r / 32 * 32 == r0 && (r & 14u) == 2 * g) f[(r >> 3 & 2u) + (r & 1u)] = far2(v >> 16);
                 }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t v = w[h][i], d0 = code2<0>(v, f[0]), d1 = code2<2>(v, f[1]), d2 = code2<1>(v, f[2]), d3 = code2<3>(v, f[3]);
+#pragma unroll
+                for (int n = 0; n < 4; ++n)
+                    if (n < np) {
+                        const uint32_t y = i == 0 ? x[n].x : i == 1 ? x[n].y : i == 2 ? x[n].z : x[n].w;
+                        mma(c[0][n], d0, d1, y), mma(c[1][n], d2, d3, y);
+                    }
             }
         }
         give(s + 1);
@@ -644,23 +764,9 @@ __global__ void __launch_bounds__(W * 32) expert_k(const uint8_t* __restrict__ p
         for (int l = 0; l < 2; ++l) {
             const int v = 8 * n + 2 * q + l;
             if (v >= it.n) continue;
-            const int to = us[v];
+            float* to = out + (size_t) us[v] * LAT + r0 + 2 * g;
 #pragma unroll
-            for (int m = 0; m < 2; ++m) {
-                if (UP) {
-                    float i[2];
-                    const int x0 = ex[to / TOP] - 128;
-#pragma unroll
-                    for (int j = 0; j < 2; ++j) {
-                        const int x = (int) top[2 * m + j] + x0;
-                        const float z = c[m][n][2 * j + l] * pow2(x / 2) * pow2(x - x / 2);
-                        i[j] = 0.f;
-                        if (z > 0.f) i[j] = bf(16.f * tanhf(z * 0.0625f)), i[j] = bf(i[j] * i[j]);
-                    }
-                    a[((size_t) (it.first - base + v) * ff + r0 + 16 * m + 2 * g) / 2] = two(i[0] * 64.f, i[1] * 64.f);
-                } else
-                    *(float2*) (out + (size_t) to * LAT + r0 + 16 * m + 2 * g) = make_float2(c[m][n][l] * pow2((int) top[2 * m] - 134), c[m][n][2 + l] * pow2((int) top[2 * m + 1] - 134));
-            }
+            for (int m = 0; m < 2; ++m) *(float2*) (to + 16 * m) = make_float2(c[m][n][l] * pow2((int) top[2 * m] - 134), c[m][n][2 + l] * pow2((int) top[2 * m + 1] - 134));
         }
 #endif
 }
@@ -1716,11 +1822,13 @@ int nemo_lat(const float* x, uint32_t* h, int* ex, int t, void* s) {
     lat_k<<<t, 256, 0, AT(s)>>>(x, h, ex);
     return (int) cudaGetLastError();
 }
-// items [n]; a: (uses of these items) x ff / 2 words, uses[base] is its first row; out [t * 10][768]
-int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, int base, const uint32_t* lat, const int* ex, uint32_t* a, float* out, int ff, int n, void* s) {
-    if (ff % 256) return (int) cudaErrorInvalidValue;
-    expert_k<true, 8><<<dim3(ff / 256, n), 256, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a, out, ff);
-    expert_k<false, 4><<<dim3(LAT / 128, n), 128, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a, out, ff);
+// items [n], each with up to 32 uses, then the same uses in items [n64] of up to 64 (0: there are none); a: (uses of these items) x ff / 2 words, uses[base] is its first row; out [t * 10][768]
+int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, int base, const uint32_t* lat, const int* ex, uint32_t* a, float* out, int ff, int n, int n64, void* s) {
+    if (ff != 2048) return (int) cudaErrorInvalidValue;
+    const Item* it = (const Item*) items;
+    inner_k<<<dim3(ff / 256, n), 256, 0, AT(s)>>>(pool, it, uses, base, lat, ex, a);
+    if (n64) outer_k<<<dim3(LAT / 256, n64), 256, 0, AT(s)>>>(pool, it + n, uses, base, a, out, ff);
+    else outer32_k<<<dim3(LAT / 128, n), 128, 0, AT(s)>>>(pool, it, uses, base, a, out, ff);
     return (int) cudaGetLastError();
 }
 int nemo_place(float* out, const int* uses, const float* v, int n, void* s) {

@@ -749,28 +749,33 @@ fn chunk_experts() {
     let w = g.v(t * 10, 0.5);
     // row t takes experts t .. t + 9; expert 0 is everybody's first
     let ids: Vec<usize> = (0..t * 10).map(|u| if u % 10 == 0 { 0 } else { 1 + (u / 10 + u % 10) % (n - 1) }).collect();
-    let (mut uses, mut items) = (vec![], vec![]);
+    let (mut uses, mut items, mut big) = (vec![], vec![], vec![]);
     for e in 0..n {
         let u: Vec<i32> = (0..t * 10).filter(|&u| ids[u] == e).map(|u| u as i32).collect();
-        for u in u.chunks(32) {
-            items.push(k::Item { up: 2 * e as i32, down: 2 * e as i32 + 1, first: uses.len() as i32, n: u.len() as i32 });
-            uses.extend(u);
+        for (by, items) in [(32, &mut items), (64, &mut big)] {
+            for (i, u) in u.chunks(by).enumerate() {
+                items.push(k::Item { up: 2 * e as i32, down: 2 * e as i32 + 1, first: (uses.len() + by * i) as i32, n: u.len() as i32 });
+            }
         }
+        uses.extend(u);
     }
+    let (ni, n64) = (items.len() as i32, big.len() as i32);
+    items.extend(big);
     let mut parts = vec![];
     for half in 0..2 {
         let mut pool = vec![0u8; n * k::slot_bytes(ff)];
         pool.chunks_exact_mut(k::slot_bytes(ff)).zip(&ex).for_each(|(p, e)| k::pack_expert(&e.0, &e.1, half * ff, ff, p));
         let (dp, dx, du, di, dw) = (dev(&pool), dev(&x), dev(&uses), dev(&items), dev(&w));
         let (mut lh, mut e, mut a, mut out, mut y, mut ye) = (dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]), dev(&vec![0u32; t * 10 * ff / 2]), zeros(t * 10 * 768), dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]));
-        let ni = items.len() as i32;
         unsafe {
             k::lat(dx.as_ptr(), lh.as_mut_ptr(), e.as_mut_ptr(), t as i32).unwrap();
-            for _ in 0..2 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni).unwrap() }
+            for _ in 0..2 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, 0).unwrap() }
             synchronize().unwrap();
+            let by32 = out.to_vec().unwrap();
             let q = std::time::Instant::now();
-            for _ in 0..10 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni).unwrap() }
+            for _ in 0..10 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, n64).unwrap() }
             synchronize().unwrap();
+            assert!(by32 == out.to_vec().unwrap(), "outputs by 32 and by 64 uses");
             println!("{} uses in {ni} items: {:.1} us an item", uses.len(), q.elapsed().as_secs_f64() * 1e5 / ni as f64);
             k::mix(out.as_ptr(), dw.as_ptr(), y.as_mut_ptr(), ye.as_mut_ptr(), t as i32).unwrap();
             synchronize().unwrap();
