@@ -10,7 +10,7 @@
 //! `--uses`: expert use of earlier runs, read at the start (which experts go into VRAM) and written at the end.
 use std::time::Instant;
 use wm_core::{gguf::GgufFile, oracle::argmax};
-use wm_engine::nemo::{Ask, Nemo, WIN};
+use wm_engine::{nemo::{Ask, Nemo, WIN}, sample};
 use wm_ref::nemo as rf;
 
 fn rel(a: &[f32], b: &[f32]) -> f64 {
@@ -55,7 +55,7 @@ fn main() -> Result<(), String> {
             // 1, 2, 3, .. right tokens, the rest of the window wrong
             n = (n % WIN + 1).min(ids.len() - i);
             let toks: Vec<u32> = ids[i..i + n].iter().copied().chain((n..WIN).map(|j| 1000 + j as u32)).collect();
-            let w = en.window(&mut st, &toks, Ask { best: true, logits: true, ..Ask::default() })?;
+            let w = en.window(&mut st, &toks, Ask { best: true, logits: true, top: 64, ..Ask::default() })?;
             for (r, &id) in ids[i..i + n].iter().enumerate() {
                 let mut taps = rf::Taps::default();
                 let want = cpu.forward(&mut cs, id, true, Some(&mut taps));
@@ -65,6 +65,11 @@ fn main() -> Result<(), String> {
                 let e: Vec<f64> = got.iter().zip(&taps.streams).map(|(g, w)| rel(&part(&g[0]), w)).collect();
                 worst.iter_mut().zip(&e).for_each(|(w, r)| *w = w.max(*r));
                 let logits = &w.logits[r * rf::VOCAB..][..rf::VOCAB];
+                let mut order: Vec<usize> = (0..rf::VOCAB).collect();
+                order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+                if w.top[r].iter().zip(&order).any(|(t, &o)| t.1 as usize != o || t.0 != logits[o]) {
+                    return Err(format!("token {}: the most likely tokens are not those of the logits", i + r));
+                }
                 println!("token {:2} (row {r} of {n} kept): block 0 {:.1e}, 1 {:.1e}, 5 {:.1e}, 20 {:.1e}, 39 {:.1e}; logits {:.1e}, top {} = {} / {}; cards {}", i + r, e[0], e[1], e[5], e[20], e[39], rel(logits, &want), argmax(logits), w.best[r], argmax(&want), if same { "equal" } else { "DIFFER" });
             }
             st.keep(n);
@@ -90,7 +95,7 @@ fn main() -> Result<(), String> {
             let (mut next, mut out, mut logits, mut drafts) = (last[0], vec![], vec![], vec![]);
             for _ in 0..gen {
                 // the drafts show the state of the drafter's cache
-                let w = en.window(&mut st, &[next], Ask { drafts: 1, best: true, logits: true })?;
+                let w = en.window(&mut st, &[next], Ask { drafts: 1, best: true, logits: true, top: 0 })?;
                 logits.push(w.logits[..rf::VOCAB].to_vec());
                 drafts.push(w.tokens[1]);
                 next = w.best[0];
@@ -136,7 +141,15 @@ fn main() -> Result<(), String> {
         let sets = if tiers.is_empty() { vec![None] } else { tiers.iter().map(Some).collect() };
         for (r, &d, set) in (0..rounds).flat_map(|r| drafts.iter().map(move |d| (r, d))).flat_map(|(r, d)| sets.iter().map(move |s| (r, d, *s))) {
             if let Some(v) = set { en.tune(v[0], v[1], v[2] as usize) }
-            let (mut tok, mut sec) = (0, 0.0);
+            let (mut tok, mut sec, mut wins) = (0, 0.0, 0usize);
+            // WM_NEMO_SAMPLE=T:K:P: replies drawn at temperature T from the K most likely tokens, cut at P; "-": greedy; several with / between them: one a round, in turn
+            let how = std::env::var("WM_NEMO_SAMPLE").unwrap_or("-".into());
+            let how = how.split('/').nth(r as usize % how.split('/').count()).unwrap();
+            let cut = (how != "-").then(|| {
+                let v: Vec<f32> = how.split(':').map(|v| v.parse().expect("WM_NEMO_SAMPLE=T:K:P")).collect();
+                sample::Cut { temperature: v[0], top_k: v[1] as usize, top_p: v[2], min_p: 0.0 }
+            });
+            let mut rng = sample::Rng(1 + r as u64);
             for (p, ids) in prompts.iter().enumerate() {
                 let mut st = en.new_state(ctx)?;
                 st.follow &= d > 0;
@@ -160,17 +173,22 @@ fn main() -> Result<(), String> {
                 let (copies, mut out, t) = (en.copies(), vec![next], Instant::now());
                 let (mut windows, mut drafted) = (0, 0);
                 while out.len() < gen {
-                    let w = en.window(&mut st, &[next], Ask { drafts: d as usize, best: true, logits: false })?;
-                    let a = w.accepted(1);
-                    out.extend(&w.tokens[1..=a]);
-                    next = w.best[a];
-                    out.push(next);
-                    st.keep(a + 1);
+                    let w = en.window(&mut st, &[next], Ask { drafts: d as usize, best: cut.is_none(), logits: false, top: cut.map_or(0, |c| c.top_k) })?;
+                    let took = match &cut {
+                        Some(c) => sample::accept(&w.tokens[1..w.rows], |i| sample::dist(&w.top[i], c), &mut rng),
+                        None => {
+                            let a = w.accepted(1);
+                            w.tokens[1..=a].iter().copied().chain([w.best[a]]).collect()
+                        }
+                    };
+                    next = took[took.len() - 1];
+                    st.keep(took.len());
+                    out.extend(took);
                     windows += 1;
                     drafted += w.rows - 1;
                 }
                 let (s, n) = (t.elapsed().as_secs_f64(), out.len() - 1);
-                (tok, sec) = (tok + n, sec + s);
+                (tok, sec, wins) = (tok + n, sec + s, wins + windows);
                 let ms = st.time.map(|v| v * 1e3 / windows as f64);
                 println!("round {r} drafts {d} prompt {p}: {} tokens read at {:.1} ms; reply {:.1} t/s, {windows} windows of {:.2} ms with {:.2} tokens, {:.0} % of drafts taken; {:.1} % of experts in VRAM, {:.1} and {:.1} halves computed and {:.1} halves copied a window; launch {:.2}, routings {:.2}, experts {:.2}, end {:.2}, tier {:.2}, capture {:.2} ms",
                     ids.len(), first * 1e3 / ids.len() as f64, n as f64 / s, s * 1e3 / windows as f64, n as f64 / windows as f64, 100.0 * (n - windows) as f64 / drafted.max(1) as f64,
@@ -181,7 +199,7 @@ fn main() -> Result<(), String> {
                 }
                 println!("ids {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
             }
-            println!("round {r} drafts {d} tier {set:?}: replies {:.1} t/s", tok as f64 / sec);
+            println!("round {r} drafts {d} tier {set:?} sample {how}: replies {:.1} t/s, windows of {:.2} ms", tok as f64 / sec, sec * 1e3 / wins as f64);
         }
     }
     if let Some(p) = trace {

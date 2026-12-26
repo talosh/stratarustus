@@ -34,7 +34,7 @@ use std::io::{BufRead, Write};
 use std::sync::mpsc;
 use std::time::Instant;
 use wm_core::gguf::GgufFile;
-use wm_engine::{AnyEngine, AnyState};
+use wm_engine::{sample::{self, draw, draw_rest, Rng}, AnyEngine, AnyState};
 
 #[path = "serve_bg.rs"]
 mod bg;
@@ -446,20 +446,6 @@ fn parse_gen(line: &str) -> Result<Req, String> {
 }
 
 /// splitmix64: the request's random stream (seed 0: from the clock)
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        z ^ (z >> 31)
-    }
-    fn uniform(&mut self) -> f64 {
-        (self.next() >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
-
 /// llama-style penalties over the window of the sequence so far (upstream `apply_penalties`)
 fn apply_penalties(lg: &mut [f32], q: &Req, seq: &[u32]) {
     if !q.has_penalty() || q.pen_last_n == 0 {
@@ -538,29 +524,7 @@ fn host_topk(lg: &[f32], k: usize) -> Vec<(f32, u32)> {
 
 /// `dist` after the top-k: softmax(/T) over the top-k (most likely first), then the min-p and top-p cuts.
 fn dist_top(top: &[(f32, u32)], q: &Req) -> Vec<(u32, f64)> {
-    let v0 = top[0].0 as f64;
-    let pr: Vec<f64> = top.iter().map(|t| ((t.0 as f64 - v0) / q.temperature as f64).exp()).collect();
-    let z: f64 = pr.iter().sum();
-    let mut cut = pr.len();
-    if q.min_p > 0.0 {
-        let mut c2 = 1;
-        while c2 < pr.len() && pr[c2] >= q.min_p as f64 {
-            c2 += 1;
-        }
-        cut = cut.min(c2);
-    }
-    if q.top_p < 1.0 {
-        let mut acc = 0.0;
-        for i in 0..cut {
-            acc += pr[i] / z;
-            if acc >= q.top_p as f64 {
-                cut = i + 1;
-                break;
-            }
-        }
-    }
-    let zc: f64 = pr[..cut].iter().sum();
-    (0..cut).map(|i| (top[i].1, pr[i] / zc)).collect()
+    sample::dist(top, &sample::Cut { temperature: q.temperature, top_k: top.len(), top_p: q.top_p, min_p: q.min_p })
 }
 
 /// RC2-G2: device top-k size for a request: its top-k (1 when greedy), plus the ids its edits touch and one, at most 128.
@@ -653,29 +617,6 @@ fn top_dist(t: &[(f32, u32)], q: &Req, seq: &[u32]) -> Option<Vec<(u32, f64)>> {
     Some(dist_top(&ed[..k], q))
 }
 
-fn draw(d: &[(u32, f64)], rng: &mut Rng, without: Option<u32>) -> u32 {
-    let z: f64 = d.iter().filter(|x| Some(x.0) != without).map(|x| x.1).sum();
-    let mut r = rng.uniform() * z;
-    let mut last = d[0].0;
-    for &(t, p) in d {
-        if Some(t) == without {
-            continue;
-        }
-        last = t;
-        r -= p;
-        if r <= 0.0 {
-            return t;
-        }
-    }
-    last
-}
-
-/// T035: a draft drawn from `qd` was refused: the token comes from max(p - q, 0), so accepted and redrawn tokens together
-/// follow p exactly (speculative sampling).
-fn draw_rest(p: &[(u32, f64)], qd: &[(u32, f64)], rng: &mut Rng) -> u32 {
-    let rest: Vec<(u32, f64)> = p.iter().map(|&(t, a)| (t, (a - qd.iter().find(|x| x.0 == t).map_or(0.0, |x| x.1)).max(0.0))).filter(|x| x.1 > 0.0).collect();
-    draw(if rest.is_empty() { p } else { &rest }, rng, None)
-}
 /// T035: sampled requests draw their drafts from the drafter's own distribution, cut as the request cuts the model's
 /// instead of always proposing its most likely token (accepted with the model's probability of it). Exact either way. On from
 /// temperature 0.95 (T036: +3% there, nothing at 0.7); `WM_SPEC_SAMPLE=0` / `1`: never / always.

@@ -13,6 +13,7 @@ use wm_cuda as cu;
 use wm_cuda::DeviceBuffer;
 
 pub mod nemo;
+pub mod sample;
 mod tp;
 pub use tp::{calib_flush, is_oom, replay_header, replay_stats, token_hash, ImgRows, KvStorage, ReplayStats, StateOpts, STEPS, TopRow, TpCheckpoint, TpEngine, TpState, TOPK_MAX};
 /// T041: drafts per window: 5 where a window row is cheap (sm_70+), 3 on Pascal (T025, Q6F-D2).

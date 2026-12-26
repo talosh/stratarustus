@@ -440,6 +440,12 @@ struct Side {
     wide: Fb,
     most: DeviceBuffer<i32>,
     best: Fb,
+    /// `k::topk`: scratch, rows with a NaN, the lists
+    top_ws: DeviceBuffer<i32>,
+    top_bad: DeviceBuffer<i32>,
+    top_bad_h: PinnedHost<i32>,
+    top_v: PinnedHost<f32>,
+    top_i: PinnedHost<i32>,
     /// the window's last hidden states, as the head and the drafter read them; the drafter's residual and its last hidden state
     fin: Fb,
     dr: Fb,
@@ -455,8 +461,9 @@ struct Key {
     rows: usize,
     drafts: usize,
     pairs: usize,
-    head: bool,
+    best: bool,
     logits: bool,
+    top: usize,
     taps: bool,
 }
 impl Key {
@@ -478,7 +485,13 @@ pub struct Ask {
     pub best: bool,
     /// and all logits
     pub logits: bool,
+    /// the most likely tokens after each row, at least this many (at most `TOP_MAX`)
+    pub top: usize,
 }
+/// Longest list of likely tokens a window returns.
+pub const TOP_MAX: usize = 128;
+/// The list lengths graphs are captured for.
+const TOPS: [usize; 4] = [0, 20, 64, TOP_MAX];
 pub struct Window {
     /// the given tokens, then the drafts
     pub tokens: Vec<u32>,
@@ -487,6 +500,8 @@ pub struct Window {
     pub best: Vec<u32>,
     /// [rows][vocabulary]
     pub logits: Vec<f32>,
+    /// per row: logits and tokens, largest first
+    pub top: Vec<Vec<(f32, u32)>>,
 }
 impl Window {
     /// Of the drafts behind `given` tokens, those the model would have chosen itself.
@@ -654,7 +669,12 @@ impl<'a> Nemo<'a> {
                 ap: zeros(WIN * NA * PARTS * (AD + 2))?,
                 head: zeros(WIN * VOCAB / 2)?,
                 wide: zeros(WIN * VOCAB / 2)?,
-                most: dev(&[0i32; WIN])?,
+                most: dev(&vec![0i32; k::MOST])?,
+                top_ws: dev(&vec![0i32; cu::topk_ws_len(WIN)])?,
+                top_bad: dev(&[0i32; WIN])?,
+                top_bad_h: PinnedHost::new(WIN).map_err(e)?,
+                top_v: PinnedHost::new(WIN * TOP_MAX).map_err(e)?,
+                top_i: PinnedHost::new(WIN * TOP_MAX).map_err(e)?,
                 best: zeros(WIN * 4 * 64)?,
                 fin: zeros(WIN * DIM)?,
                 dr: zeros(WIN * DIM)?,
@@ -834,12 +854,13 @@ impl<'a> Nemo<'a> {
             return Err("drafts follow a single token".into());
         }
         let rows = given.len() + drafts;
+        let top = TOPS.into_iter().find(|&n| n >= ask.top).ok_or("too many likely tokens asked for")?;
         let mut tier = self.tier.lock().unwrap();
         let t0 = Instant::now();
         tier.tick(rows)?;
         let n = st.pos + rows;
         let bound = if n <= DSA_TOPK { n.next_multiple_of(1024) } else { n.next_multiple_of(4096) }.min(st.cap.max(n));
-        let key = Key { bound, rows, drafts, pairs, head: ask.best || ask.logits, logits: ask.logits, taps: st.taps.is_some() };
+        let key = Key { bound, rows, drafts, pairs, best: ask.best || ask.logits, logits: ask.logits, top, taps: st.taps.is_some() };
         st.seq = st.seq % i32::MAX + 1;
         let v = st.ints.as_mut_slice();
         v[..3].copy_from_slice(&[st.pos as i32, st.seq, kept.max(1) as i32 - 1]);
@@ -898,15 +919,26 @@ impl<'a> Nemo<'a> {
         st.last.clone_from(&tokens);
         st.kept = None;
         let (half, side) = (VOCAB / 2, &st.side);
+        if key.top > 0 && side.iter().any(|s| s.top_bad_h.as_slice()[..st.alive].iter().any(|&b| b != 0)) {
+            return Err("a logit is not a number".into());
+        }
         Ok(Window {
             tokens,
             rows: st.alive,
-            best: if key.head { st.best_h.as_slice()[..rows].iter().map(|&t| t as u32).collect() } else { vec![] },
+            best: if key.best { st.best_h.as_slice()[..rows].iter().map(|&t| t as u32).collect() } else { vec![] },
             logits: if key.logits { {
                 // each card's share: common tokens, then the rest
                 let part = |r: usize, c: usize, from: usize, n: usize| &side[c].head_h.as_slice()[r * half + from..][..n];
                 (0..rows).flat_map(|r| [part(r, 0, 0, COMMON), part(r, 1, 0, COMMON), part(r, 0, COMMON, half - COMMON), part(r, 1, COMMON, half - COMMON)]).flatten().copied().collect()
             } } else { vec![] },
+            top: (0..if key.top > 0 { st.alive } else { 0 }).map(|r| {
+                // both lists are sorted, and on each card larger places are larger tokens
+                let id = |c: usize, i: usize| (if i < COMMON { c * COMMON + i } else if c == 0 { COMMON + i } else { half + i }) as u32;
+                let mut v: Vec<(f32, u32)> = (0..2).flat_map(|c| (r * key.top..(r + 1) * key.top).map(move |j| (side[c].top_v.as_slice()[j], id(c, side[c].top_i.as_slice()[j] as usize)))).collect();
+                v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                v.truncate(key.top);
+                v
+            }).collect(),
         })
     }
 }
@@ -1025,7 +1057,7 @@ impl<'a> Pass<'a> {
         k::xadd(dr, part, to, from, self.late, s.r.as_ptr(), 0, t)?;
         if let Some((dev, host)) = next {
             k::rms(dr.add((t as usize - 1) * DIM), d.out.as_ptr(), s.dh.as_mut_ptr(), D, 1, EPS)?;
-            en.cards[self.c].head.run(s.dh.as_ptr(), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), COMMON, 1, false)?;
+            en.cards[self.c].head.run(s.dh.as_ptr(), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), COMMON, 1, 1)?;
             let (to, from) = self.place();
             k::best(s.head.as_ptr(), COMMON as i32, self.c as i32, COMMON as i32, (VOCAB / 2) as i32, s.best.as_mut_ptr(), to, from, self.late, dev, if self.c == 0 { host.0 } else { null_mut() }, if self.c == 0 { host.1 } else { null_mut() }, 1)?;
         }
@@ -1074,11 +1106,18 @@ impl<'a> Pass<'a> {
         }
         let s = &mut st.side[c];
         k::read(h, cd.head_read.as_ptr(), cd.head_norm.as_ptr(), s.fin.as_mut_ptr(), t, EPS).map_err(e)?;
-        if key.head {
+        if key.best || key.top > 0 {
             let half = (VOCAB / 2) as i32;
-            cd.head.run(s.fin.as_ptr(), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), VOCAB / 2, t, key.logits).map_err(e)?;
-            let (to, from) = self.place();
-            k::best(s.head.as_ptr(), half, c as i32, COMMON as i32, half, s.best.as_mut_ptr(), to, from, self.late, null_mut(), if c == 0 { mp(&st.best_h, 0) } else { null_mut() }, if c == 0 { mp(&st.sure_h, 0) } else { null_mut() }, t).map_err(e)?;
+            let exact = if key.logits { 0 } else { key.top.max(1) };
+            cd.head.run(s.fin.as_ptr(), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), VOCAB / 2, t, exact).map_err(e)?;
+            if key.top > 0 {
+                k::topk(s.head.as_ptr(), VOCAB / 2, key.top, key.rows, s.top_v.as_mut_slice().as_mut_ptr(), s.top_i.as_mut_slice().as_mut_ptr(), s.top_bad.as_mut_ptr(), s.top_ws.as_mut_ptr()).map_err(e)?;
+                cu::copy_d2h_async(&s.top_bad_h, 0, &s.top_bad, key.rows).map_err(e)?;
+            }
+            if key.best {
+                let (to, from) = self.place();
+                k::best(s.head.as_ptr(), half, c as i32, COMMON as i32, half, s.best.as_mut_ptr(), to, from, self.late, null_mut(), if c == 0 { mp(&st.best_h, 0) } else { null_mut() }, if c == 0 { mp(&st.sure_h, 0) } else { null_mut() }, t).map_err(e)?;
+            }
             if key.logits {
                 cu::copy_d2h_async(&s.head_h, 0, &s.head, key.rows * VOCAB / 2).map_err(e)?;
             }

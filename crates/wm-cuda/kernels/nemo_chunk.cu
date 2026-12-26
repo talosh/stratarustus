@@ -416,7 +416,7 @@ __global__ void __launch_bounds__(2 * S * 32) mv8_k(const uint4* __restrict__ w,
 constexpr float SIGMAS = 10.f;
 __device__ __forceinline__ int sortable(float v) { const int b = __float_as_int(v); return b < 0 ? b ^ 0x7fffffff : b; }
 template <int T>
-__global__ void __launch_bounds__(256) mv4_k(const uint2* __restrict__ w, const uint16_t* __restrict__ s, const float* __restrict__ x, float* __restrict__ y, float* __restrict__ wide, int* most, int rows, uint32_t base) {
+__global__ void __launch_bounds__(256) mv4_k(const uint2* __restrict__ w, const uint16_t* __restrict__ s, const float* __restrict__ x, float* __restrict__ y, float* __restrict__ wide, int* most, int* low, int rows, uint32_t base) {
 #if TC
     constexpr int S = 4, KM = 3072, k = KM;
     __shared__ __align__(16) uint32_t xs[T * KM / 2];
@@ -517,11 +517,40 @@ __global__ void __launch_bounds__(256) mv4_k(const uint2* __restrict__ w, const 
         float m = fmaxf(o[i], o[i + 2]);
 #pragma unroll
         for (int f = 4; f < 32; f <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, f));
-        if (g == 0 && 2 * q + i < T) atomicMax(most + 2 * q + i, sortable(m));
+        if (g == 0 && 2 * q + i < T) {
+            // for the largest only, or for the k largest: `kth_k` finds their bar among the blocks' largest
+            if (low) low[(2 * q + i) * gridDim.x + blockIdx.x] = sortable(m);
+            else atomicMax(most + 2 * q + i, sortable(m));
+        }
     }
 #endif
 }
 // The values that can still be the largest (or, with `all`, every one), exactly as the whole 8 bits have them. A block looks after 128 rows of the matrix.
+// Row blockIdx.x: most = the K-th largest of `n` values, to 2^-13 of it from below. They are lower bounds of different logits, so at least K logits reach it.
+constexpr int BARS = 4096;
+__global__ void __launch_bounds__(256) kth_k(const int* __restrict__ low, int n, int K, int* __restrict__ most) {
+    __shared__ uint32_t v[BARS];
+    __shared__ int part[8];
+    const int id = threadIdx.x;
+    for (int i = id; i < n; i += 256) v[i] = (uint32_t) low[blockIdx.x * n + i] ^ 0x80000000u;
+    __syncthreads();
+    uint32_t cur = 0;
+    for (int bit = 31; bit >= 10; --bit) {
+        const uint32_t c = cur | 1u << bit;
+        int m = 0;
+        for (int i = id; i < n; i += 256) m += v[i] >= c;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m += __shfl_xor_sync(0xffffffffu, m, o);
+        if ((id & 31) == 0) part[id >> 5] = m;
+        __syncthreads();
+        m = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) m += part[i];
+        if (m >= K) cur = c;
+        __syncthreads();
+    }
+    if (id == 0) most[blockIdx.x] = (int) (cur ^ 0x80000000u);
+}
 __global__ void __launch_bounds__(256) refine_k(const uint2* __restrict__ lo, const uint16_t* __restrict__ s, const float* __restrict__ x, float* __restrict__ y, const float* __restrict__ wide,
                                                 const int* __restrict__ most, int rows, int T, uint32_t base, int all) {
     constexpr int k = 3072, G = k / 32;
@@ -608,15 +637,18 @@ int nemo_matvec8(const uint32_t* w, const uint8_t* sc, const float* x, float* y,
     return (int) cudaGetLastError();
 }
 // `mv8_k`'s product in two passes, t <= 4 rows of 3072; `lo` words behind w: the lower plane. y: the largest value of each row and all that came near it are exact.
-int nemo_head(const uint32_t* w, size_t lo, const uint8_t* sc, const float* x, float* y, float* wide, int* most, int rows, int t, uint32_t base, int all, void* s) {
-    if ((size_t) x % 8 || t > 4) return (int) cudaErrorInvalidValue;
+int nemo_head(const uint32_t* w, size_t lo, const uint8_t* sc, const float* x, float* y, float* wide, int* most, int rows, int t, uint32_t base, int top, void* s) {
+    // top: 0 = every logit exact, 1 = the largest, k = the k largest. most: 4 values, for k > 1 BARS a row behind them
+    if ((size_t) x % 8 || t > 4 || top < 0 || (top > 1 && blocks(rows, 32) > BARS)) return (int) cudaErrorInvalidValue;
+    int* low = top > 1 ? most + 4 : nullptr;
     const uint2* hi = (const uint2*) w;
     const uint16_t* q = (const uint16_t*) sc;
     cudaMemsetAsync(most, 0x80, 4 * sizeof(int), AT(s));
-#define MV4(T) mv4_k<T><<<blocks(rows, 32), 256, 0, AT(s)>>>(hi, q, x, y, wide, most, rows, base)
+#define MV4(T) mv4_k<T><<<blocks(rows, 32), 256, 0, AT(s)>>>(hi, q, x, y, wide, most, low, rows, base)
     t == 1 ? MV4(1) : t == 2 ? MV4(2) : t == 3 ? MV4(3) : MV4(4);
 #undef MV4
-    refine_k<<<blocks(rows, 128), 256, 0, AT(s)>>>((const uint2*) (w + lo), q, x, y, wide, most, rows, t, base, all);
+    if (low) kth_k<<<t, 256, 0, AT(s)>>>(low, blocks(rows, 32), top, most);
+    refine_k<<<blocks(rows, 128), 256, 0, AT(s)>>>((const uint2*) (w + lo), q, x, y, wide, most, rows, t, base, top == 0);
     return (int) cudaGetLastError();
 }
 int nemo_unpack8(const uint32_t* w, const uint8_t* sc, uint32_t* o, int rows, int k, uint32_t base, int wex, void* s) {

@@ -257,10 +257,17 @@ fn output_layer_in_two_passes() {
         let (a, sc, base) = k::pack8(&u16s(&w), K);
         let kept = k::unpack8(&a, &sc, base, rows, K);
         let h = k::Head::planes(&u16s(&w)).unwrap();
-        let (dx, mut most) = (dev(&x), dev(&[0i32; 4]));
-        for all in [false, true] {
+        let (dx, mut most) = (dev(&x), dev(&vec![0i32; k::MOST]));
+        for top_k in [1usize, 0, 20, 128] {
+            let all = top_k == 0;
             let (mut y, mut wide) = (zeros(t * some), zeros(t * some));
-            unsafe { h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), some, t as i32, all).unwrap() };
+            unsafe { h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), some, t as i32, top_k).unwrap() };
+            let kk = top_k.max(1);
+            let mut n = wm_cuda::PinnedHost::<f32>::new(t * kk).unwrap();
+            let mut at = wm_cuda::PinnedHost::<i32>::new(t * kk).unwrap();
+            let (mut flag, mut ws) = (dev(&vec![0i32; t]), dev(&vec![0i32; wm_cuda::topk_ws_len(t)]));
+            unsafe { k::topk(y.as_ptr(), some, kk, t, n.as_mut_slice().as_mut_ptr(), at.as_mut_slice().as_mut_ptr(), flag.as_mut_ptr(), ws.as_mut_ptr()).unwrap() };
+            wm_cuda::stream_synchronize().unwrap();
             let (y, wide) = (y.to_vec().unwrap(), wide.to_vec().unwrap());
             for i in 0..t {
                 let want: Vec<f32> = kept.chunks_exact(K).take(some).map(|w| w.iter().zip(&x[i * K..]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() as f32).collect();
@@ -270,8 +277,15 @@ fn output_layer_in_two_passes() {
                 assert_eq!(top(y), best, "{rows} rows, row {i}: the largest");
                 assert!((y[best] - want[best]).abs() < 3e-5 * size, "row {i}: {} for {}", y[best], want[best]);
                 let far = (0..some).filter(|&r| (y[r] - want[r]).abs() > 3e-5 * size).count();
-                println!("{rows} rows, all {all}, row {i}: {far} of {some} not exact");
-                assert!(if all { far == 0 } else { i > 0 || far > some / 2 });
+                println!("{rows} rows, top {top_k}, row {i}: {far} of {some} not exact");
+                // the list against the exact sums: each place as large as it should be, each token's logit its own
+                let mut order: Vec<usize> = (0..some).collect();
+                order.sort_by(|&a, &b| want[b].total_cmp(&want[a]));
+                for j in 0..kk {
+                    let (v, a) = (n.as_slice()[i * kk + j], at.as_slice()[i * kk + j] as usize);
+                    assert!((v - want[a]).abs() < 3e-5 * size && (v - want[order[j]]).abs() < 6e-5 * size, "row {i}, place {j}: token {a} with {v}, exact {}, wanted {}", want[a], want[order[j]]);
+                }
+                assert!(if all { far == 0 } else { i > 0 || top_k > 1 || far > some / 2 });
                 assert!((0..some).all(|r| (y[r] - want[r]).abs() <= wide[r]), "outside the bound");
             }
         }

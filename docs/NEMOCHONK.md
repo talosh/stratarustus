@@ -71,7 +71,7 @@ Now: replies 113 t/s in ~18 ms steps (NM24); prompts in windows of 4 tokens, 100
 | # | Step | Expected | Quality |
 |---|---|---|---|
 | 1 | Chunked prompt reading through page-locked RAM | **built** (NM35, NM38-NM41): 256 -> 1,313-1,480 t/s at 4K. The last matrix's inputs travel as 16-bit rows beside the computing of the next 256 rows; a small kernel fetches them; each card multiplies both halves, the other one's unpacked from RAM (1.1 GB) | same |
-| 2 | Output layer in two passes | **built** (NM36), +4.5 %: the upper four bits of the 8-bit matrix for all tokens, the rest for those that can still win. Sampling (N5) needs its candidates exact too | same token |
+| 2 | Output layer in two passes | **built** (NM36), +4.5 %: the upper four bits of the 8-bit matrix for all tokens, the rest for those that can still win. For sampling the k largest are exact (NM42) | same token |
 | 3 | Merge small kernels (router + latent-down, reads into products); send partial sums as they are computed. Launching earlier brings nothing (NM37) | ~-0.2 ms | same |
 | 4 | W1 of less-used experts in VRAM, W2 on the CPU (NM26) | -1 ms | same |
 | 5 | Drafts copied from the text itself when it repeats | up to ~1.7x on code, JSON and quotes, nothing on prose | same |

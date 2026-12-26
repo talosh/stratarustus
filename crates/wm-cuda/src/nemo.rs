@@ -16,7 +16,7 @@ mod sys {
         pub fn nemo_has_tc() -> c_int;
         pub fn nemo_matvec8(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, base: u32, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_fetch(dst: *mut f32, host: *const f32, n: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_head(w: *const u32, lo: usize, sc: *const u8, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, rows: c_int, t: c_int, base: u32, all: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_head(w: *const u32, lo: usize, sc: *const u8, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, rows: c_int, t: c_int, base: u32, top: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_unpack8(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, base: u32, wex: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_unpack(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, top: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_rows(x: *const f32, ld: c_int, xh: *mut u32, ex: *mut i32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
@@ -108,17 +108,27 @@ impl Head {
         }
         Ok(Head::Planes(super::DeviceBuffer::from_slice(&p)?, super::DeviceBuffer::from_slice(&sc)?, base))
     }
-    /// The first `rows` logits of `t` rows of `x`. All exact with `all`; else those that are or come near the largest of their row, the others to about 0.2.
+    /// The first `rows` logits of `t` rows of `x`: all exact with `top` 0; else the `top` largest of each row are, the others to about 0.2 and below those.
     ///
     /// # Safety
-    /// As for `matvec`; `wide` as large as `y`, `most` for four values.
+    /// As for `matvec`; `wide` as large as `y`, `most` for `MOST` values.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn run(&self, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, rows: usize, t: c_int, all: bool) -> Result<()> {
+    pub unsafe fn run(&self, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, rows: usize, t: c_int, top: usize) -> Result<()> {
         match self {
             Head::Plain(m) => matvec(m, x, y, rows, t, false),
-            Head::Planes(w, sc, base) => ck(sys::nemo_head(w.as_ptr(), w.len() / 2, sc.as_ptr(), x, y, wide, most, rows as c_int, t, *base, all as c_int, cur_stream())),
+            Head::Planes(w, sc, base) => ck(sys::nemo_head(w.as_ptr(), w.len() / 2, sc.as_ptr(), x, y, wide, most, rows as c_int, t, *base, top as c_int, cur_stream())),
         }
     }
+}
+/// Values `Head::run` needs behind `most`.
+pub const MOST: usize = 4 + 4 * 4096;
+/// The `k` largest of each of `rows` rows of `n`, largest first, ties by lower index; a row with a NaN sets its `flag`.
+///
+/// # Safety
+/// `val`, `idx`: rows * k values the device can write (page-locked RAM too); `flag`: `rows`, `ws`: `topk_ws_len(rows)` ints in VRAM.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn topk(x: *const f32, n: usize, k: usize, rows: usize, val: *mut f32, idx: *mut i32, flag: *mut i32, ws: *mut i32) -> Result<()> {
+    ck(super::sys::wm_topk_rows(x, n as c_int, k as c_int, rows as c_int, val, idx, flag, ws, cur_stream()))
 }
 /// BF16 rows of `k` to groups of 32: twelve words each, and the biased exponent of the group's scale.
 pub fn pack(w: &[u16], k: usize) -> (Vec<u32>, Vec<u8>) {
