@@ -1,0 +1,33 @@
+{
+ "exe": "/home/agent/stratarustus-nemo/bin/strata-wm",
+ "args": [
+  "--max-context",
+  "147456",
+  "--embed-port",
+  "8095",
+  "/mnt/ssd_cache/nemochonk/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf",
+  "/mnt/ssd_cache/nemochonk/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf",
+  "/mnt/ssd_cache/nemochonk/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+ ],
+ "cwd": "/home/agent/stratarustus-nemo/serve",
+ "tokenizer": "/mnt/ssd_cache/nemochonk/tokenizer-serve",
+ "model_name": "mistral_nemo",
+ "display_name": "Mistral Nemo",
+ "arch": "nemochonk",
+ "log": "/home/agent/stratarustus-nemo/serve/logs/engine.log",
+ "port": 8080,
+ "effort": "high",
+ "gpu": [
+  0,
+  1
+ ],
+ "open_browser": false,
+ "env": {
+  "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+  "WM_NVLINK": "0",
+  "WM_NEMO_USES": "/home/agent/stratarustus-nemo/serve/uses.f32",
+  "STRATA_SEAMLESS": "opt-in",
+  "STRATA_EMBED_CONFIG": "/home/agent/stratarustus-nemo/serve/embed-cpu.toml"
+ },
+ "_note": "NemoChonk trial (2026-12-26, owner-directed) on two RTX 5000 without NVLink; main matrices in 8 bits (WM_NEMO_BITS=12: the file's weights); embeddings on the CPU."
+}

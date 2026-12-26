@@ -152,8 +152,8 @@ const REFUSED: [&str; 22] = [
 ];
 
 /// Keys that are read here, that only setup and the app use, or that say nothing for this model.
-const KNOWN: [&str; 79] = [
-    "exe", "args", "cwd", "tokenizer", "model_name", "arch", "log", "port", "host", "gpu", "gpu_order", "layer_split", "backend", "env", "vision", "drafting", "effort", "thinking",
+const KNOWN: [&str; 80] = [
+    "exe", "args", "cwd", "tokenizer", "model_name", "display_name", "arch", "log", "port", "host", "gpu", "gpu_order", "layer_split", "backend", "env", "vision", "drafting", "effort", "thinking",
     "ui_thinking_written", "ui_vision_enabled", "reasoning_effort", "sampling", "sampling_thinking", "aliases", "strict_model", "answer_room", "open_browser", "api_key", "allowed_hosts",
     "trusted_origins", "cors_origins", "user_args", "args_written", "reasoning_budget_tokens", "fit_max_tokens", "anthropic_thinking", "effort_position", "slot_cache_mib",
     "conversation_cache_gb", "idle_unload_s", "mtp", "lazy_load", "engine_silence_s", "engine_ready_s", "api_monitor", "before_load", "before_load_timeout_s", "before_load_strict",
@@ -384,6 +384,9 @@ pub fn start(text: &str, path: &Path, launch_dir: &Path, host: Option<&str>, por
     env.extend(switches(&cfg)?);
     env.push(("STRATA_API_CONFIG".into(), path.into()));
     env.push(("STRATA_API_DIALECT".into(), dialect.name.into()));
+    if let Some(name) = string("display_name") {
+        env.push(("STRATA_API_DISPLAY_NAME".into(), name.into()));
+    }
     // the environment's keys win; "none" is the owner's word for no key
     for (key, name) in [("api_key", "STRATA_API_KEY"), ("telemetry_read_key", "STRATA_TELEMETRY_KEY")] {
         let given = words_of(&cfg, key)?;
@@ -492,8 +495,11 @@ mod tests {
         assert_eq!(env(THINKING).as_deref(), Some(r#"{"temperature":0.98}"#));
         assert_eq!(env("STRATA_API_VISION"), None);
         assert_eq!(env("STRATA_API_DIALECT").as_deref(), Some("qwen4"));
+        assert_eq!(env("STRATA_API_DISPLAY_NAME"), None);
         c["vision"] = json!({"exe": "x", "gpu": true});
+        c["display_name"] = json!("Mistral Nemo");
         let s = started(&c).unwrap();
+        assert!(s.env.iter().any(|e| e.0 == "STRATA_API_DISPLAY_NAME" && e.1 == "Mistral Nemo"));
         assert_eq!(words(&s)[9..], ["--vram-reserve-mib", "700", "--layer-split", "auto"]);
         assert!(s.env.iter().any(|e| e.0 == "STRATA_API_VISION" && e.1 == "/p/c.json"));
     }

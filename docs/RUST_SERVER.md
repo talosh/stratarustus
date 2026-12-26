@@ -209,6 +209,7 @@ Checked by `bench/serve/rust_api_check.py`: whole bodies, response headers, stre
 | mistral (NemoChonk, `arch` nemochonk) | off, low, high, xhigh (= its `max`) | true | high |
 
 - `/v1/models` and `/props` report `reasoning_efforts` and `thinking_off`; chatus (0.5.77 on) builds its thinking menu from them. The Python server does not have them.
+- The run config's `display_name` is the name for people beside the id (`mistral_nemo` / "Mistral Nemo"); `/v1/models` reports it as `display_name`.
 - Every effort word gets the model's level: the same one, else the next one up, else the next one down. `none`, `off`, `minimal`, `disabled`, `false` and `enable_thinking: false` count as
   off, which is `low` for a model that always thinks. A word that is no effort word is a 400 that names the model's levels.
 - The server's own compaction requests use the lowest level.
