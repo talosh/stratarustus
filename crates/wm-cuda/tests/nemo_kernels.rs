@@ -328,7 +328,7 @@ fn experts(g: &mut Rng, t: usize) {
         let (pool, both, x, step) = (dev(&pool), dev(&[&both[..], &k::groups(&both)].concat()), dev(&x), dev(&[0i32, 41 + half as i32]));
         let host = inner.as_mut_slice().as_mut_ptr();
         unsafe { k::ahead(pool.as_ptr(), both.as_ptr(), x.as_ptr(), a.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
-        unsafe { k::experts(pool.as_ptr(), both.as_ptr(), w.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), y.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
+        unsafe { k::experts(pool.as_ptr(), both.as_ptr(), w.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), y.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7, null_mut(), 0, std::ptr::null()).unwrap() };
         synchronize().unwrap();
         let a = a.to_vec().unwrap();
         for j in 0..n {

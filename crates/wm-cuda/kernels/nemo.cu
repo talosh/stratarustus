@@ -893,8 +893,9 @@ __global__ void __launch_bounds__(96) w2_k(const uint8_t* __restrict__ pool, siz
 #pragma unroll
     for (int b = 0; b < 4; ++b) o[b] = s[b] * scale30(t0 >> 8 * b & 255u), o[16 + b] = s[4 + b] * scale30(t1 >> 8 * b & 255u);
 }
-// y[t] = sum over the row's experts, in router order, of w part
-__global__ void __launch_bounds__(256) wsum_k(const float* __restrict__ part, const int* __restrict__ slot, const float* __restrict__ w, float* __restrict__ y, int t) {
+// y[t] = sum over the row's experts, in router order, of w part; with `tx` also to the other card, marked as `gather_k` says
+__global__ void __launch_bounds__(256) wsum_k(const float* __restrict__ part, const int* __restrict__ slot, const float* __restrict__ w, float* __restrict__ y, int t, int4* tx, int mark,
+                                              const int* marks) {
     const int i = blockIdx.x * 256 + threadIdx.x, r = i / LAT;
     if (r >= t) return;
     float s = 0.f;
@@ -910,9 +911,11 @@ __global__ void __launch_bounds__(256) wsum_k(const float* __restrict__ part, co
         s = fmaf(q, w[r * TOP + j], s);
     }
     y[i] = s;
+    if (tx) xsend1(s, tx + i / 8, marks ? *marks >> r & 1 : mark);
 }
 // ---- what lets a whole token run as one graph per card: the cards meet inside kernels (xspin.cuh), the CPU follows through flags in host memory.
-// The routed experts' sum of both cards and of the CPU (when a slot is missing: once *ready is the token's number), normalised. One block a row.
+// The routed experts' sum of both cards and of the CPU (when a slot is missing: once *ready is the token's number), normalised. One block a row. Without `tx` this card's part is
+// on its way already (`wsum_k`), and most likely the other's as well.
 __global__ void __launch_bounds__(96) gather_k(const float* __restrict__ ye, int4* tx, const int4* rx, int* late, int mark, const int* marks, const int* __restrict__ slot,
                                                const int* __restrict__ step, const volatile int* ready, const float* miss, const float* __restrict__ norm, float* __restrict__ y, uint32_t* p,
                                                int t, float eps) {
@@ -920,7 +923,7 @@ __global__ void __launch_bounds__(96) gather_k(const float* __restrict__ ye, int
     __shared__ int cold;
     const int row = blockIdx.x, j = row * (LAT / 8) + threadIdx.x;
     if (marks) mark = *marks >> row & 1;
-    const int4 mine = xsend(ye + 8 * j, tx + j, mark);
+    const int4 mine = tx ? xsend(ye + 8 * j, tx + j, mark) : xpack(ye + 8 * j, mark);
     if (threadIdx.x == 0) {
         int c = 0;
         for (int i = 0; i < TOP; ++i) c |= slot[row * TOP + i] < 0;
@@ -937,7 +940,7 @@ __global__ void __launch_bounds__(96) gather_k(const float* __restrict__ ye, int
     }
     __syncthreads();
     float v[8], q = 0.f;
-    xsums(mine, rx + j, mark, late, v);
+    xsums(mine, rx + j, mark, late, v, !tx);
     if (cold) {
         const int4 m = xload4(miss + 8 * j), n = xload4(miss + 8 * j + 4);
         v[0] += __int_as_float(m.x), v[1] += __int_as_float(m.y), v[2] += __int_as_float(m.z), v[3] += __int_as_float(m.w);
@@ -953,6 +956,15 @@ __global__ void __launch_bounds__(96) gather_k(const float* __restrict__ ye, int
     }
     if (p) in8_put<8>(p, in8_sums(p, LAT, t), LAT, row, threadIdx.x / 4, v);
 }
+// part = bf(part + the other card's), beside other kernels: what comes next finds the sums in VRAM. One block a row.
+__global__ void __launch_bounds__(384) swap_k(float* __restrict__ part, int4* tx, const int4* rx, int* late, int mark, const int* marks) {
+    const int j = blockIdx.x * 384 + threadIdx.x;
+    if (marks) mark = *marks >> blockIdx.x & 1;
+    float d[8];
+    xsums(xsend(part + 8 * j, tx + j, mark), rx + j, mark, late, d);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) part[8 * j + i] = bf(d[i]);
+}
 // What the next product reads, as read_k makes it
 struct Next {
     const float *w, *norm;
@@ -960,14 +972,15 @@ struct Next {
     uint32_t* p;
 };
 // v = bf(own addend + the other card's); streams[r] = streams[r] keep[r] + write[r] (u + v), u may be null. One block a row; what follows reads the streams at once (NM73): N inputs.
-// Whatever else a thread needs it fetches while the other card's part is on its way.
-template <int N>
+// Whatever else a thread needs it fetches while the other card's part is on its way. X = false: `part` has the sums (swap_k).
+template <int N, bool X>
 __global__ void __launch_bounds__(384) xwrite_k(float* __restrict__ h, const float* __restrict__ part, int4* tx, const int4* rx, int* late, int mark, const float* __restrict__ u,
                                                 const float* __restrict__ keep, const float* __restrict__ wr, Next n0, Next n1, int t, float eps) {
     __shared__ float sh[12][N ? N : 1];
     constexpr int M = N ? N : 1;
     const int row = blockIdx.x, i0 = threadIdx.x, j = row * 384 + i0;
-    const int4 mine = xsend(part + 8 * j, tx + j, mark);
+    int4 mine = make_int4(0, 0, 0, 0);
+    if (X) mine = xsend(part + 8 * j, tx + j, mark);
     const Next to[2] = {n0, n1};
     float4* p = (float4*) (h + (size_t) row * S * H + 8 * i0);
     float4 v[S][2], add[2], c[M][2];
@@ -986,7 +999,10 @@ __global__ void __launch_bounds__(384) xwrite_k(float* __restrict__ h, const flo
         for (int n = 0; n < N; ++n) c[n][q] = ((const float4*) (to[n].norm + 8 * i0))[q];
     }
     float d[8], s[S][8];
-    xsums(mine, rx + j, mark, late, d);
+    if (X) xsums(mine, rx + j, mark, late, d);
+    else
+#pragma unroll
+        for (int i = 0; i < 8; ++i) d[i] = part[8 * j + i];
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
         float* e = d + 4 * q;
@@ -1038,14 +1054,14 @@ __global__ void __launch_bounds__(256) embed_k(const int* __restrict__ tok, cons
         }
     }
 }
-// The drafter's one stream: r = bf((first ? 0 : r) + bf(u + bf(both cards' addends))), u may be null
+// The drafter's one stream: r = bf((first ? 0 : r) + bf(u + bf(both cards' addends))), u may be null; without `tx`: `part` has the sums (swap_k)
 __global__ void __launch_bounds__(128) xadd_k(float* __restrict__ r, const float* __restrict__ part, int4* tx, const int4* rx, int* late, const int* marks, const float* __restrict__ u, int first) {
     const int j = blockIdx.x * 128 + threadIdx.x, mark = *marks >> blockIdx.x / 3 & 1;
     float d[8];
-    xsums(xsend(part + 8 * j, tx + j, mark), rx + j, mark, late, d);
+    if (tx) xsums(xsend(part + 8 * j, tx + j, mark), rx + j, mark, late, d);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        d[i] = bf(d[i]);
+        d[i] = tx ? bf(d[i]) : part[8 * j + i];
         if (u) d[i] = bf(u[8 * j + i] + d[i]);
         r[8 * j + i] = first ? d[i] : bf(r[8 * j + i] + d[i]);
     }
@@ -1226,12 +1242,13 @@ int nemo_patch(int* table, const int* at, const int* v, int n, void* s) {
     return (int) cudaGetLastError();
 }
 // part [t][10][8][768]
-int nemo_experts(const uint8_t* pool, const int* slot, const float* w, const float* x, float* a, float* part, float* y, int ff, int t, const int* step, void* host, int card, int call, void* s) {
+int nemo_experts(const uint8_t* pool, const int* slot, const float* w, const float* x, float* a, float* part, float* y, int ff, int t, const int* step, void* host, int card, int call, float* tx,
+                 int mark, const int* marks, void* s) {
     const size_t half = half_bytes(ff);
     if (ff % 1024 || ff > 4096 || t * TOP > 256) return (int) cudaErrorInvalidValue;
     w1_k<<<dim3(ff / 32, TOP * t), 256, 0, AT(s)>>>(false, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
     w2_k<<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff);
-    wsum_k<<<blocks(t * LAT, 256), 256, 0, AT(s)>>>(part, slot, w, y, t);
+    wsum_k<<<blocks(t * LAT, 256), 256, 0, AT(s)>>>(part, slot, w, y, t, (int4*) tx, mark, marks);
     return (int) cudaGetLastError();
 }
 // before nemo_experts or beside it: W1 of the experts the CPU waits for
@@ -1246,12 +1263,17 @@ int nemo_gather(const float* ye, float* tx, const float* rx, int* late, int mark
     gather_k<<<t, LAT / 8, 0, AT(s)>>>(ye, (int4*) tx, (const int4*) rx, late, mark, marks, slot, step, ready, miss, norm, y, p, t, eps);
     return (int) cudaGetLastError();
 }
-// `next`: the n <= 2 inputs that are read next
+int nemo_swap(float* part, float* tx, const float* rx, int* late, int mark, const int* marks, int t, void* s) {
+    swap_k<<<t, 384, 0, AT(s)>>>(part, (int4*) tx, (const int4*) rx, late, mark, marks);
+    return (int) cudaGetLastError();
+}
+// `next`: the n <= 2 inputs that are read next; without `tx`: nemo_swap has been there
 int nemo_xwrite(float* h, const float* part, float* tx, const float* rx, int* late, int mark, const float* u, const float* keep, const float* wr, const void* next, int n, int t, float eps, void* s) {
     if (n < 0 || n > 2) return (int) cudaErrorInvalidValue;
     const Next a = n > 0 ? ((const Next*) next)[0] : Next{}, b = n > 1 ? ((const Next*) next)[1] : Next{};
-#define XW(N) xwrite_k<N><<<t, 384, 0, AT(s)>>>(h, part, (int4*) tx, (const int4*) rx, late, mark, u, keep, wr, a, b, t, eps)
-    n == 0 ? XW(0) : n == 1 ? XW(1) : XW(2);
+#define XW(N, X) xwrite_k<N, X><<<t, 384, 0, AT(s)>>>(h, part, (int4*) tx, (const int4*) rx, late, mark, u, keep, wr, a, b, t, eps)
+    if (tx) n == 0 ? XW(0, true) : n == 1 ? XW(1, true) : XW(2, true);
+    else n == 0 ? XW(0, false) : n == 1 ? XW(1, false) : XW(2, false);
 #undef XW
     return (int) cudaGetLastError();
 }

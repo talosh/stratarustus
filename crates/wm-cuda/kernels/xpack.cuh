@@ -45,12 +45,32 @@ __device__ __forceinline__ int4 xsend(const float* v, int4* tx, int mark) {
     __asm__ volatile("st.volatile.global.v4.b32 [%0], {%1, %2, %3, %4};" :: "l"(tx), "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w));
     return a;
 }
-// and the sums with the other card's. One thread waits for the warp's last ones, so that nobody's questions keep the link busy.
-__device__ __forceinline__ void xsums(int4 mine, const int4* rx, int mark, int* late, float* d) {
+// A value of each lane, eight neighbours (all of the warp must be here) to a place: as xsend, a word from every second lane
+__device__ __forceinline__ void xsend1(float v, int4* tx, int mark) {
+    const int l = threadIdx.x & 7;
+    float m = fabsf(v);
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    const int e = min(max(__float_as_int(m) >> 23, 13), 254), a = min(__float2int_rn(v * __int_as_float((266 - e) << 23)), 8191);
+    const int b = __shfl_xor_sync(0xffffffffu, a, 1);
+    if (l & 1) return;
+    __asm__ volatile("st.volatile.global.b32 [%0], %1;" :: "l"((int*) tx + l / 2), "r"(a << 18 | (b & 0x3fff) << 4 | (e >> l & 3) << 1 | mark));
+}
+// The sums with the other card's. One thread waits for the warp's last ones, so that nobody's questions keep the link busy; `early`: they were sent long ago, so all ask at once first.
+__device__ __forceinline__ void xsums(int4 mine, const int4* rx, int mark, int* late, float* d, bool early = false) {
     float b[8];
-    if ((threadIdx.x & 31) == 31) xawait(rx, mark, late);
-    __syncwarp();
-    xunpack(xawait(rx, mark, late), b);
+    int4 v = make_int4(0, 0, 0, 0);
+    bool here = false;
+    if (early) {
+        v = xload4((const float*) rx);
+        here = __all_sync(0xffffffffu, (((v.x ^ mark) | (v.y ^ mark) | (v.z ^ mark) | (v.w ^ mark)) & 1) == 0);
+    }
+    if (!here) {
+        if ((threadIdx.x & 31) == 31) xawait(rx, mark, late);
+        __syncwarp();
+        v = xawait(rx, mark, late);
+    }
+    xunpack(v, b);
     xunpack(mine, d);
 #pragma unroll
     for (int i = 0; i < 8; ++i) d[i] += b[i];

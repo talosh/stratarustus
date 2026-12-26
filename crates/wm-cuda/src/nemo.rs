@@ -55,7 +55,10 @@ mod sys {
         pub fn nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_experts(
             pool: *const u8, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int,
-            call: c_int, s: *mut c_void,
+            call: c_int, tx: *mut f32,
+            mark: c_int,
+            marks: *const i32,
+            s: *mut c_void,
         ) -> c_int;
         pub fn nemo_routes(
             logits: *const f32, bias: *const f32, w: *mut f32, t: c_int, lat: *const f32, step: *const i32, table: *const i32, slot: *mut i32, told: *mut u64, lat_h: *mut f32, flag: *mut i32,
@@ -69,6 +72,7 @@ mod sys {
             ye: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, slot: *const i32, step: *const i32, ready: *const i32, miss: *const f32, norm: *const f32, y: *mut f32, p: *mut u32, t: c_int, eps: f32,
             s: *mut c_void,
         ) -> c_int;
+        pub fn nemo_swap(part: *mut f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, next: *const super::Next, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
     }
 }
@@ -637,9 +641,13 @@ wrap! {
     /// Both cards' experts and the CPU's, normalised. `tx` / `rx`: the other card's and this card's exchange place, `PACKED` of the values' words (`kernels/xpack.cuh`). A place's
     /// `mark`s are 0 and 1 in turn, its memory starts with every bit set; with `marks` each row has its own, that bit of the word on the card.
     gather = nemo_gather(ye: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, slot: *const i32, step: *const i32, ready: *const i32, miss: *const f32, norm: *const f32, y: *mut f32, p: *mut u32, t: c_int, eps: f32);
+    /// part = both cards' addends, summed and rounded: `xwrite` and `xadd` without `tx` go on from there.
+    swap = nemo_swap(part: *mut f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, t: c_int);
     /// The two cards' addends, summed, rounded and (plus `u` unless null) added to the streams; then what `read` would make of those for each of the `n` <= 2 of `next`.
     xwrite = nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, next: *const Next, n: c_int, t: c_int, eps: f32);
     /// Ten experts a row (at most 4 rows) from the pool, weighted and summed (`part`: [t][10][8][768]). `slot`: see `both`; negative: left out (its share is zero), and if
-    /// its W1 is there the inner values go to `host` ([jobs][`RECORDS`][`RECORD`] page-locked words, see [`inner`]). Null: nothing of that.
-    experts = nemo_experts(pool: *const u8, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int, call: c_int);
+    /// its W1 is there the inner values go to `host` ([jobs][`RECORDS`][`RECORD`] page-locked words, see [`inner`]). Null: nothing of that. With `tx` the sum also goes to the
+    /// other card, and `gather` is called without.
+    experts = nemo_experts(pool: *const u8, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int, call: c_int,
+                   tx: *mut f32, mark: c_int, marks: *const i32);
 }
