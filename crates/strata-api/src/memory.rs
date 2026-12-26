@@ -723,15 +723,22 @@ pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
 impl Changes {
     /// An update that drops nearly all there was and writes next to nothing (UR5K-22). Entries marked `OLDER` do not count, and a good update may well drop three quarters
     /// of the others: finished orders, old prices, closed rounds, with one long entry for several (UR5K-23, 2026-12-26 13:20 and 13:30).
-    pub fn thin(&self) -> Option<String> {
+    ///
+    /// Or one that says next to nothing about a long stretch (UR5K-31): "DROP 87" and no more for 136 `messages` was taken, and they were gone. The updates around it
+    /// wrote 11 to 65 entries for 79 to 168 messages.
+    pub fn thin(&self, messages: usize) -> Option<String> {
         let new = self.added + self.set;
+        if new < (if messages < 8 { 0 } else if messages < 40 { 1 } else { 3 }) {
+            return Some(format!("it writes {} about {messages} messages", if new == 0 { "nothing".into() } else { format!("{new} entries") }));
+        }
         (self.lost > 8 && self.lost * 4 > self.fresh * 3 && new * 6 < self.lost).then(|| format!("it drops {} of {} entries and writes {new}", self.lost, self.fresh))
     }
 }
 /// `apply`; a thin update is refused unless the model wrote one again when asked once more: then it means it, and `keep` brings back what should not go at once.
-pub fn update(shown: &str, text: &str, was_cut: bool, again: bool) -> Result<(String, Changes), String> {
+/// `messages`: how many the update is about.
+pub fn update(shown: &str, text: &str, was_cut: bool, again: bool, messages: usize) -> Result<(String, Changes), String> {
     let (m, c) = apply(shown, text, was_cut)?;
-    match c.thin().filter(|_| !again) {
+    match c.thin(messages).filter(|_| !again) {
         Some(why) => Err(why),
         None => Ok((m, c)),
     }
@@ -780,7 +787,8 @@ fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes), St
                     c.set += 1;
                     touched.insert(of[i]);
                 }
-                None => c.odd += 1,
+                // it counted on after the last entry, with something new: five such lines were thrown away (UR5K-31). Facts, as for a section nobody knows
+                None => add.push((4, t)),
             },
             Change::Add(k, t) => {
                 touched.insert(Some(k));
@@ -884,7 +892,7 @@ pub fn keep(memory: &str, previous: &str, budget: usize) -> (String, usize) {
 
 /// `strata-api --memory-step`: one JSON object a line in, one out. {"op": "merge", "messages", "first", "previous", "budget"} -> body;
 /// {"op": "merged", "memory", "previous", "budget", "since"} -> memory, due; {"op": "curate", "memory", "budget"} -> body; {"op": "curated", "memory", "tidy"};
-/// {"op": "edit", "messages", "first", "previous", "budget"} -> body, shown; {"op": "live", "previous", "budget", "kept"} -> body, shown; {"op": "edited", "shown", "text", "cut", "again", "budget"[, "messages": asked in this conversation]} -> memory, changes or refused; {"op": "keep", "memory", "previous", "budget"} -> memory, kept.
+/// {"op": "edit", "messages", "first", "previous", "budget"} -> body, shown; {"op": "live", "previous", "budget", "kept"} -> body, shown; {"op": "edited", "shown", "text", "cut", "again", "budget"[, "about": how many messages, "messages": asked in this conversation]} -> memory, changes or refused; {"op": "keep", "memory", "previous", "budget"} -> memory, kept.
 pub fn step(line: &str) -> Result<Value, String> {
     let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
     let s = |k: &str| v[k].as_str().unwrap_or("");
@@ -912,7 +920,7 @@ pub fn step(line: &str) -> Result<Value, String> {
             let p = o.live.as_deref().ok_or("STRATA_SEAMLESS_LIVE=1")?.replace("{cut}", &cut_label(&v["kept"]));
             json!({"body": edit_body(&p, &shown, n("budget"), &[]), "shown": shown, "trimmed": trimmed})
         }
-        "edited" => match update(s("shown"), &crate::jobs::clean_summary(s("text")), v["cut"] == true, v["again"] == true) {
+        "edited" => match update(s("shown"), &crate::jobs::clean_summary(s("text")), v["cut"] == true, v["again"] == true, n("about")) {
             Ok((mem, mut c)) => {
                 let (mem, kept) = keep(&mem, s("shown"), n("budget"));
                 c.kept = kept;
@@ -1112,17 +1120,17 @@ mod tests {
         // nearly everything dropped and next to nothing written: not taken, however many rules there are (06:40: 38 of 47 dropped beside 38 rules, nothing new)
         let many = |s: &str, n: usize| (0..n).map(|i| format!("- {s} {i} [m{i}]\n")).collect::<String>();
         let mem = format!("## Standing instructions\n{}## Facts and numbers\n{}", many("rule", 38), many("fact", 47));
-        assert!(apply(&mem, "DROP 48-85\nADD Facts: one line that never ends", true).is_err() && update(&mem, "DROP 48-85\nADD Facts: a [m99]", false, false).is_err());
-        assert!(update(&mem, &format!("DROP 48-85\nADD Facts: a [m99]\n{}", many("new fact", 30)), false, false).is_ok());
+        assert!(apply(&mem, "DROP 48-85\nADD Facts: one line that never ends", true).is_err() && update(&mem, "DROP 48-85\nADD Facts: a [m99]", false, false, 5).is_err());
+        assert!(update(&mem, &format!("DROP 48-85\nADD Facts: a [m99]\n{}", many("new fact", 30)), false, false, 5).is_ok());
         // the same again when asked once more: it means it
-        assert_eq!(update(&mem, "DROP 48-85\nADD Facts: a [m99]", false, true).unwrap().1.dropped, 38);
+        assert_eq!(update(&mem, "DROP 48-85\nADD Facts: a [m99]", false, true, 5).unwrap().1.dropped, 38);
         // what is marked as older may all go: 47 of those and 6 of 16 others, 16 written (UR5K-23, 13:20)
         let mem = format!("## Standing instructions\n{}## Facts and numbers\n{}{}", many("rule", 24), many(&format!("{OLDER}fact"), 47), many("fact", 16));
-        let c = update(&mem, &format!("DROP 25-71\nDROP 72-77\nADD Facts: a [m99]\n{}", many("new fact", 15)), false, false).unwrap().1;
+        let c = update(&mem, &format!("DROP 25-71\nDROP 72-77\nADD Facts: a [m99]\n{}", many("new fact", 15)), false, false, 5).unwrap().1;
         assert_eq!((c.dropped, c.fresh, c.lost, c.added), (53, 16, 6, 16));
         // a round that is over: 20 of 24 go, 5 say what holds now
         let mem = format!("## Facts and numbers\n{}", many("fact", 24));
-        assert!(update(&mem, &format!("DROP 1-20\nADD Facts: a [m99]\n{}", many("new fact", 4)), false, false).is_ok() && update(&mem, "DROP 1-20\nADD Facts: a [m99]", false, false).is_err());
+        assert!(update(&mem, &format!("DROP 1-20\nADD Facts: a [m99]\n{}", many("new fact", 4)), false, false, 5).is_ok() && update(&mem, "DROP 1-20\nADD Facts: a [m99]", false, false, 5).is_err());
     }
     #[test]
     fn dropped_names_come_back_once_while_there_is_room() {
@@ -1155,9 +1163,11 @@ mod tests {
         // nobody changed that rule: no newer record is named
         assert!(pin(&out, mem, &STANDING).0.contains("- Never open door 7 [m2]"));
         // a rule cannot be dropped; numbers nobody has, a range, a reason behind the numbers
-        let (out, c) = apply(mem, "DROP 2-4 (done 2026-12-26)\nDROP [99]\nSET 77: x", false).unwrap();
+        let (out, c) = apply(mem, "DROP 2-4 (done 2026-12-26)\nDROP [99]\nSET 77: x\nSET 78: the lamp is off [m40]\nSET 0: y [m41]", false).unwrap();
         assert!(out.contains("Never open door 7") && !out.contains("weigh pot 3 [m5]") && out.contains("## Pending actions and open questions\n- none"));
-        assert_eq!((c.dropped, c.set, c.odd), (2, 0, 1));
+        // a new text for one of those is a new entry, unless it is known
+        assert_eq!((c.dropped, c.set, c.added, c.odd), (2, 0, 2, 0));
+        assert!(out.contains("- the lamp is off [m8]\n- x\n- y [m41]") || out.contains("\n- x\n- y [m41]"), "{out}");
         // cut off in the middle of a change: that one does not count
         assert!(!apply(mem, "DROP 6\nADD Facts: pot 9 weighs 88 g [m30]\nADD Facts: the lamp was replaced at 1", true).unwrap().0.contains("replaced"));
         assert!(apply(mem, "DROP 6\nADD Facts: the lamp was replaced at 1", true).is_err());
@@ -1168,7 +1178,14 @@ mod tests {
         assert!(apply(mem, "", false).is_err() && apply(mem, "## Objectives\n- keep the plant green\n## Facts\n- a\n- b", false).is_err());
         assert_eq!(apply(mem, "No changes.", false).unwrap(), (mem.to_string(), Changes { before: 6, odd: 1, fresh: 5, ..Default::default() }));
         let long = format!("## Facts\n{}", (0..40).map(|i| format!("- fact {i}\n")).collect::<String>());
-        assert!(update(&long, "DROP 1-35", false, false).is_err() && update(&long, "DROP 1-20", false, false).unwrap().1.dropped == 20);
+        assert!(update(&long, "DROP 1-35", false, false, 5).is_err() && update(&long, "DROP 1-20", false, false, 5).unwrap().1.dropped == 20);
+        // nothing or next to nothing about many messages: asked once more; the second answer counts (UR5K-31)
+        let two = "SET 3: fact three is 7 [m50]\nADD Facts: fact 41 [m51]";
+        for (text, messages, ok) in [("DROP 7", 136, false), ("No changes.", 136, false), ("DROP 7", 20, false), ("DROP 7", 7, true), (two, 136, false), (two, 39, true)] {
+            assert_eq!(update(&long, text, false, false, messages).is_ok(), ok, "{text} {messages}");
+            assert!(update(&long, text, false, true, messages).is_ok());
+        }
+        assert!(update(&long, &format!("{two}\nADD Tools: scan 12 done [m52]"), false, false, 136).is_ok());
     }
 
     #[test]

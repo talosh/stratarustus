@@ -19,7 +19,7 @@ be compared byte for byte. It does no model work:
   JSHARE <x>                               remembered (and recorded)
 
 The jobs finish at once: the point is the lines, not the timing. $MOCK_JOB_DELAY (seconds) delays JDONE, to let a request meet a job that runs;
-$MOCK_TOKEN_S (seconds) passes between two JT lines, to let the server stop a job while it writes.
+$MOCK_TOKEN_S (seconds) passes between two JT lines, to let the server stop a job while it writes. $MOCK_EXTEND_BAD=1: a job that goes on (c<n>) fails.
 """
 import json
 import os
@@ -139,6 +139,9 @@ def main():
                 say(f"JDONE {jid} 0 {total} {(time.monotonic() - t0) * 1000:.0f} {finish}")
             elif kind == "gen":
                 if re.search(r"c\d+$", jid[2:]):
+                    if os.environ.get("MOCK_EXTEND_BAD") == "1":
+                        say(f"JDONE {jid} 0 {len(ids)} {(time.monotonic() - t0) * 1000:.0f} cancel")
+                        continue
                     text = rest[0]
                 elif bad_left[0] > 0:
                     bad_left[0] -= 1

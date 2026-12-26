@@ -1098,6 +1098,12 @@ impl Seamless {
         Err("a summary prompt could not be made to fit the context".into())
     }
 
+    /// In the conversation itself the model would think, or go on with its task: a memory job there may do neither.
+    fn bans(&self, j: &Job) -> String {
+        let bans: Vec<String> = if j.live { prompt::beginnings(self.tok()).iter().map(|t| format!("{t}:-100")).collect() } else { vec![] };
+        if bans.is_empty() { String::new() } else { format!("logit_bias={} ", bans.join(",")) }
+    }
+
     fn summary_send(&self, g: &mut Inner, j: &mut Job) -> Result<(), String> {
         let ids = self.summary_ids(j)?;
         let cfg = &self.machine.cfg;
@@ -1119,14 +1125,12 @@ impl Seamless {
         }
         let seed = g.n + 1000 * j.retries as u64 + 100 * j.strays as u64;
         let ids_text: Vec<String> = ids.iter().chain(&j.tokens).map(u32::to_string).collect();
-        // in the conversation itself the model would think, or go on with its task
-        let bans: Vec<String> = if j.live { prompt::beginnings(self.tok()).iter().map(|t| format!("{t}:-100")).collect() } else { vec![] };
         self.send(
             g,
             format!(
                 "JOB {jid} gen {} temperature=0.6 top_p=0.95 top_k=20 seed={seed} {}{}",
                 if self.edits(j).is_some() { (cfg.mem_tokens * 3 / 4).saturating_sub(j.tokens.len()).max(cfg.mem_tokens / 8) } else { (cfg.mem_tokens as f64 * 1.5) as usize },
-                if bans.is_empty() { String::new() } else { format!("logit_bias={} ", bans.join(",")) },
+                self.bans(j),
                 ids_text.join(",")
             ),
         );
@@ -1153,21 +1157,23 @@ impl Seamless {
 
     /// UP5K-5: a memory that met its length limit goes on where it stopped, up to `MAX_EXTENDS` times. Cut off, it loses its last sections
     /// ("Pending actions", "Tool calls") for good. The engine still holds the prompt and what was written, so nothing is read again.
+    /// UR5K-31: an update by changes as well, by half as much at a time: 7 of 44 were cut off, one of them before it came to the decisions.
     fn summary_extend(&self, g: &mut Inner, j: &mut Job) -> bool {
         let cfg = &self.machine.cfg;
-        let more = cfg.mem_tokens / 2;
+        let editing = self.edits(j).is_some();
+        let more = cfg.mem_tokens / if editing { 4 } else { 2 };
         if j.extends >= MAX_EXTENDS || j.tokens.is_empty() || j.asked.len() + j.tokens.len() + more + 512 > cfg.ctx {
             return false;
         }
         j.extends += 1;
-        let jid = format!("{}c{}", memory_jid(g.n, j), j.extends);
+        let jid = format!("{}{}c{}", memory_jid(g.n, j), if j.strays > 0 { format!("b{}", j.strays) } else { String::new() }, j.extends);
         j.jid = Some(jid.clone());
         j.done = None;
         j.t_pass = Instant::now();
         let seed = g.n + 1000 * j.retries as u64;
         let ids: Vec<String> = j.asked.iter().chain(&j.tokens).map(u32::to_string).collect();
-        self.send(g, format!("JOB {jid} gen {more} temperature=0.6 top_p=0.95 top_k=20 seed={seed} {}", ids.join(",")));
-        log(&format!("#{} the memory met its limit at {} tokens: going on for up to {more} more", g.n, j.tokens.len()));
+        self.send(g, format!("JOB {jid} gen {more} temperature=0.6 top_p=0.95 top_k=20 seed={seed} {}{}", self.bans(j), ids.join(",")));
+        log(&format!("#{} the {} met its limit at {} tokens: going on for up to {more} more", g.n, if editing { "update" } else { "memory" }, j.tokens.len()));
         true
     }
 
@@ -1513,7 +1519,10 @@ impl Seamless {
                         Err(e) => self.fail(g, j, &e),
                     };
                 }
-                if !done.starts_with("JDONE") || !matches!(last, "stop" | "length") {
+                let editing = self.edits(&j).is_some();
+                // the part of an update from before it went on (`summary_extend`) stays good when that fails
+                let short = editing && j.extends > 0 && !matches!(last, "stop" | "length");
+                if !short && (!done.starts_with("JDONE") || !matches!(last, "stop" | "length")) {
                     if j.live {
                         // a copy of the whole conversation needs most of the engine's memory; records need less
                         j.records = true;
@@ -1526,17 +1535,17 @@ impl Seamless {
                     }
                     return self.fail(g, j, &format!("memory job: {done}"));
                 }
-                let editing = self.edits(&j).is_some();
-                if last == "length" && !editing && self.summary_extend(g, &mut j) {
+                // not an update while the conversation is nearly out of room: what there is will do
+                if last == "length" && (!editing || j.now < cfg.urgent) && self.summary_extend(g, &mut j) {
                     g.job = Some(j);
                     return;
                 }
                 let mut mem = clean_summary(&self.decode(&j.tokens));
-                let was_cut = last == "length";
+                let was_cut = last == "length" || short;
                 if editing {
                     let budget = self.budget(&j.prev);
                     let shown = memory::fit(&cfg.memory, &j.prev, budget).0;
-                    match memory::update(&shown, &mem, was_cut, j.retries > 0) {
+                    match memory::update(&shown, &mem, was_cut, j.retries > 0, j.upto.saturating_sub(j.pos)) {
                         Ok((m, mut c)) => {
                             let (m, kept) = memory::keep(&m, &shown, budget);
                             c.kept = kept;
@@ -1554,10 +1563,8 @@ impl Seamless {
                                 memory::words(&shown),
                                 memory::words(&m)
                             ));
-                            if was_cut || c.odd > 0 || j.live {
-                                // to see what it wrote
-                                self.journal("changes", &j, g.n, json!({"text": mem, "cut": was_cut, "live": j.live}));
-                            }
+                            // to see what it wrote
+                            self.journal("changes", &j, g.n, json!({"text": mem, "cut": was_cut, "live": j.live}));
                             j.changes = Some(c);
                             mem = m;
                         }

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""UR5K-26, 28, 29: the changes to a memory are asked for in the conversation itself. Drives one server on the engine mock (`mock_jobs_engine.py`).
+"""UR5K-26, 28, 29, 31: the changes to a memory are asked for in the conversation itself. Drives one server on the engine mock (`mock_jobs_engine.py`).
 
   1. the second compaction (the first writes a memory): its job must begin with the very prompt that was sent last, end with the question and no thought, and ban
      thoughts and tool calls; the memory made of the answer stands in the next prompt
   2. the answer is no list of changes: the next job must be made from records, and its answer is used
   3. the answer thinks aloud, writes entries back as they were, or counts on past the last entry: the job is stopped, and the next one goes on from what was good, behind the newest prompt
-  4. a request longer than URGENT meets a job that reads the new conversation: with FINISH the job goes on, without it the next request switches over
+  4. the answer drops an entry and writes nothing: asked once more. It meets its length limit: it goes on where it stopped, and its last entry is in the memory;
+     when it cannot go on, what there was is used
+  5. a request longer than URGENT meets a job that reads the new conversation: with FINISH the job goes on, without it the next request switches over
 
   seam_live_check.py --prod <folder with terminal/ and pack/tokenizer> --rust <strata-api> --work <empty folder> [--port 8098]
 """
@@ -136,6 +138,23 @@ for name, first, kept, then in (("past", PAST, "", " Facts: Shelf 4 holds 52 cra
     check(f"{name}: in the conversation, behind its newest prompt", "logit_bias" in job and same >= len(ids(before)) - 6, f"{len(ids(job)) - same} tokens to read")
     last = tok.decode(ids([l for l in L if l.startswith("GEN ")][-1]))
     check(f"{name}: both parts are in the memory", "Shelf 4 holds 52 crates" in last and "Shelf 5 is next" in last and "Shelf 1 holds" not in last and "Shelf 2 holds" in last and "go through the messages" not in last)
+
+L, ids = run("nothing", [MEMORY, "DROP 3", CHANGES])
+jobs = [l for l in L if l.startswith("JOB ") and " gen " in l]
+last = tok.decode(ids([l for l in L if l.startswith("GEN ")][-1]))
+check("an update that writes nothing is asked for once more", len(jobs) == 3 and "<history>" in tok.decode(ids(jobs[2])) and "Shelf 4 holds 52 crates" in last)
+
+MANY = "DROP 3\n" + "".join(f"ADD Facts: Shelf {i} holds {i * 13} crates at 11:{i}Z.\n" for i in range(10, 48)) + "ADD Decisions: Count the blue crates first."
+for bad in "01":
+    L, ids = run("cut" + bad, [MEMORY, MANY], MOCK_EXTEND_BAD=bad)
+    jobs = [l for l in L if l.startswith("JOB ") and " gen " in l]
+    last = tok.decode(ids([l for l in L if l.startswith("GEN ")][-1]))
+    if bad == "0":
+        a1, a2 = ids(jobs[1]), ids(jobs[2])
+        check("a cut-off update goes on where it stopped", jobs[2].split()[1] == jobs[1].split()[1] + "c1" and a2[:len(a1)] == a1 and "logit_bias" in jobs[2], f"{len(a1)} -> {len(a2)} tokens, {len(jobs) - 2} times")
+        check("and nothing of it is missing", all(f"Shelf {i} holds {i * 13} crates" in last for i in range(10, 48)) and "Count the blue crates first" in last and "Shelf 1 holds" not in last)
+    else:
+        check("when it cannot go on, what there was is used", len(jobs) == 3 and "Shelf 20 holds 260 crates" in last and "Count the blue crates first" not in last and "Shelf 2 holds" in last)
 
 for finish in "10":
     log, _ = run("finish" + finish, [MEMORY], meet=True, MOCK_JOB_DELAY="1.5", STRATA_SEAMLESS_URGENT="4100", STRATA_SEAMLESS_FINISH=finish, STRATA_SEAMLESS_PACE="1", STRATA_SEAMLESS_PACE_PHASES="1")
