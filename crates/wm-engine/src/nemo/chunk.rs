@@ -59,7 +59,6 @@ struct Desk {
     iq: *mut f32,
     iw: *mut f32,
     score: *mut f32,
-    sel: *mut i32,
     aw: *mut f32,
     ap: *mut f32,
     tok: *mut i32,
@@ -79,8 +78,8 @@ impl Area {
     }
 }
 impl Desk {
-    /// Lays the buffers for chunks of `n` tokens in runs of `run` out from `base` on; the bytes they take.
-    fn new(base: usize, n: usize, run: usize, cap: usize, rooms: [usize; 5]) -> (Desk, usize) {
+    /// Lays the buffers for chunks of `n` tokens in runs of `run` out from `base` on; the bytes they take. `alone`: some attention takes its rows one by one.
+    fn new(base: usize, n: usize, run: usize, cap: usize, rooms: [usize; 5], alone: bool) -> (Desk, usize) {
         let a = &mut Area { base, at: 0 };
         let d = Desk {
             h: a.take(n * STREAMS * DIM),
@@ -106,9 +105,8 @@ impl Desk {
             iq: a.take(run * IHEADS * ID),
             iw: a.take(run * IHEADS),
             score: a.take(ROWS * (cap.max(DSA_TOPK) + 3)),
-            sel: a.take(ROWS * DSA_TOPK),
             aw: a.take(ROWS * NA * DSA_TOPK),
-            ap: a.take(ROWS * NA * PARTS * (AD + 2)),
+            ap: a.take(if alone { ROWS * NA * PARTS * (AD + 2) } else { 0 }),
             tok: a.take(n + WIN),
             step: a.take(3 * steps(n, run)),
             uses: a.take(n * TOP),
@@ -387,12 +385,13 @@ impl<'a> Nemo<'a> {
         let n = chunk.min(toks.len()).next_multiple_of(ROWS);
         let (run, rooms) = (run_of(n), self.rooms());
         let mut tier = self.tier.lock().unwrap();
-        let bytes = Desk::new(0, n, run, st.cap, rooms).1;
+        let alone = self.cards.iter().flat_map(|c| &c.blocks).any(|b| matches!(b.mix, Mix::Dsa { fit: None, .. }));
+        let bytes = Desk::new(0, n, run, st.cap, rooms, alone).1;
         let slots = bytes.div_ceil(SLOT) + BATCHES * BATCH;
         let loan = tier.lend(slots)?;
         let first = loan.at.0;
         let r = (|| {
-            let desk = [0, 1].map(|c| Desk::new(self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2), n, run, st.cap, rooms).0);
+            let desk = [0, 1].map(|c| Desk::new(self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2), n, run, st.cap, rooms, alone).0);
             let marks = |c: usize| -> R<Marks> {
                 self.on(c)?;
                 let ev = || Event::new().map_err(e);
@@ -788,23 +787,32 @@ impl Reader<'_> {
                     k::mul(iw, x.x, x.ex, d.iw, IHEADS, t, true).map_err(e)?;
                 }
                 let (keys, vals, ik) = st.side[c].dsa[b].as_ref().unwrap();
+                // the run's choices lie where the last matrix's addends go afterwards, the lists made of them where a recurrence has its results
+                let chosen = d.r.cast::<i32>();
                 for a in (0..t).step_by(ROWS) {
-                    let (n, step) = (ROWS.min(t - a), d.step.add(3 * (by_rows + (s + a) / ROWS)) as *const i32);
+                    let (n, step, sel) = (ROWS.min(t - a), d.step.add(3 * (by_rows + (s + a) / ROWS)) as *const i32, chosen.add(a * top));
                     let bound = pos + s + a + n;
                     let sparse = bound > top;
                     if sparse && *tc {
-                        k::select_tc(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), d.score, d.sel, step, bound as i32, n as i32, top as i32, d.xh, lists(d.aw)).map_err(e)?;
+                        k::select_tc(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), d.score, sel, step, bound as i32, n as i32, top as i32, d.xh, lists(d.aw)).map_err(e)?;
                     } else if sparse {
-                        k::select(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), d.score, bound as i32, d.sel, step, bound as i32, n as i32, top as i32).map_err(e)?;
+                        k::select(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), d.score, bound as i32, sel, step, bound as i32, n as i32, top as i32).map_err(e)?;
                     }
-                    let (q, o, sel) = (d.u.add(a * NA * AD), d.o.add(a * NA * AD), if sparse { d.sel } else { null() });
-                    if let &Some((ke, ve)) = fit {
-                        k::attn_tc(q, keys.as_ptr(), vals.as_ptr(), sel, d.ap, PARTS as i32, o, null_mut(), NA as i32, step, bound as i32, n as i32, top as i32, ke, ve).map_err(e)?;
-                    } else {
+                    if fit.is_none() {
+                        let (q, o, sel) = (d.u.add(a * NA * AD), d.o.add(a * NA * AD), if sparse { sel } else { null() });
                         k::attn(q, keys.as_ptr(), vals.as_ptr(), sel, d.aw, top as i32, d.ap, PARTS as i32, o, null_mut(), NA as i32, step, bound as i32, n as i32, top as i32).map_err(e)?;
                     }
                 }
-                self.last(c, out, d.o, t)?;
+                let &Some((ke, ve)) = fit else {
+                    self.last(c, out, d.o, t)?;
+                    continue;
+                };
+                let inputs = self.both[What::Mix as usize].is_some();
+                let to = if inputs { behind(d.own(self.place), NA * AD, t) } else { d.held() };
+                k::attn_run(d.u, keys.as_ptr(), vals.as_ptr(), chosen, d.o.cast(), d.iw.cast(), to.x, to.ex, (pos + s) as i32, t as i32, top as i32, ke, ve).map_err(e)?;
+                if !inputs {
+                    self.addends(c, out, to, t)?;
+                }
             }
             self.send(What::Mix, b, s, t)?;
         }

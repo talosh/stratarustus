@@ -274,6 +274,59 @@ fn sparse_attention() {
     }
 }
 
+// a run of a prompt chunk over the union of neighbouring rows' choices; the first rows of a conversation see everything
+#[test]
+fn attention_of_a_run() {
+    let Some(mut g) = start(12) else { return };
+    if !k::has_tc() {
+        return;
+    }
+    const K: usize = 2048;
+    for (pos, t, size) in [(0usize, 21usize, 1.0f32), (2039, 42, 4.0), (9000, 37, 1.0), (33000, 64, 4.0), (100_000, 9, 2.0)] {
+        let n = pos + t;
+        let (keys, vals, q) = (g.b(n * 256, 1.0), g.b(n * 256, 1.0), g.b(t * 4096, size));
+        // what neighbours may choose from; a row always takes itself. Choices that must not be read are nonsense.
+        let pool: Vec<usize> = (0..pos).filter(|_| pos <= 3000 || (g.f(1.0).abs() as f64) * (pos as f64) < 3000.0).collect();
+        let seen: Vec<Vec<usize>> = (0..t).map(|r| {
+            let m = pos + r + 1;
+            if m <= K {
+                return (0..m).collect();
+            }
+            let mut s: std::collections::BTreeSet<usize> = [m - 1].into();
+            let all: Vec<usize> = pool.iter().copied().chain(pos..m).collect();
+            while s.len() < K {
+                s.insert(all[(g.f(1.0).abs() * all.len() as f32) as usize % all.len()]);
+            }
+            s.into_iter().collect()
+        }).collect();
+        let sel: Vec<i32> = seen.iter().flat_map(|s| if s.len() < K || s[K - 1] == K - 1 { vec![-7; K] } else { s.iter().map(|&p| p as i32).collect() }).collect();
+        let want: Vec<f32> = (0..t).flat_map(|r| r::attend(&q[r * 4096..][..4096], &keys[..(pos + r + 1) * 256], &vals[..(pos + r + 1) * 256], &seen[r])[..K].to_vec()).collect();
+        let fit = |v: &[f32]| (65504.0 / v.iter().fold(0f32, |m, x| m.max(x.abs()))).log2().floor() as i32;
+        let q8: Vec<f32> = q.chunks(4096).flat_map(|r| r[..K].to_vec()).collect();
+        let up = t.next_multiple_of(8);
+        let (mut list, mut nu, mut o, mut ex) = (dev(&vec![0u32; up * K]), dev(&vec![0i32; up / 4]), dev(&vec![0x7fc0_7fc0u32; up * K / 2]), dev(&vec![99i32; up]));
+        let (dq, dk, dv, ds) = (dev(&q8), dev(&u16s(&keys)), dev(&u16s(&vals)), dev(&sel));
+        let mut first: Option<(Vec<u32>, Vec<i32>)> = None;
+        for _ in 0..4 {
+            unsafe { k::attn_run(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), ds.as_ptr(), list.as_mut_ptr(), nu.as_mut_ptr(), o.as_mut_ptr(), ex.as_mut_ptr(), pos as i32, t as i32, K as i32, fit(&keys), fit(&vals)).unwrap() };
+            synchronize().unwrap();
+            let r = (o.to_vec().unwrap(), ex.to_vec().unwrap());
+            assert!(first.as_ref().is_none_or(|f| *f == r), "the same bits every time: no warp reads what another one is writing");
+            first = Some(r);
+        }
+        let (o, ex) = first.unwrap();
+        // the lists: every choice once, with its rows
+        let (list, nu) = (list.to_vec().unwrap(), nu.to_vec().unwrap());
+        for (b, &c) in nu.iter().enumerate() {
+            let mut m = std::collections::BTreeMap::new();
+            (0..4).filter(|i| b * 4 + i < t).for_each(|i| seen[b * 4 + i].iter().for_each(|&p| *m.entry(p as u32).or_insert(0u32) |= 1 << i));
+            assert_eq!(list[b * 4 * K..][..c as usize], m.into_iter().map(|(p, r)| p | r << 24).collect::<Vec<_>>()[..], "block {b}");
+        }
+        near(&format!("attention of rows {pos}.. {n}, queries times {size}"), &plain(&o, As::Rows(&ex), K, t), &want, 2e-3);
+        assert!(ex[t..].iter().all(|&e| e == 0) && plain(&o, As::Bf, K, up)[t * K..].iter().all(|v| *v == 0.0), "rows behind the last");
+    }
+}
+
 // the choice of the keys from lists: the same as from all scores, also where a bound does not do
 #[test]
 fn keys_from_lists() {

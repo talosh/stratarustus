@@ -70,6 +70,9 @@ mod sys {
             q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int,
             k: c_int, s: *mut c_void,
         ) -> c_int;
+        pub fn nemo_attn_run(
+            q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, list: *mut u32, nu: *mut i32, o: *mut u32, oex: *mut i32, pos: c_int, t: c_int, k: c_int, ke: c_int, ve: c_int, s: *mut c_void,
+        ) -> c_int;
         pub fn nemo_attn_tc(
             q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int, ke: c_int,
             ve: c_int, s: *mut c_void,
@@ -757,6 +760,9 @@ wrap! {
     attn = nemo_attn(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int);
     /// The same on the tensor cores (NM78), for |keys| < 65504 / 2^`ke` and |values| < 65504 / 2^`ve`; `part`: [t][nh][parts][258], a part for every 128 keys of a row.
     attn_tc = nemo_attn_tc(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int, ke: c_int, ve: c_int);
+    /// Attention of a run of rows from position `pos` on, 8 heads each, over the keys they chose, on the tensor cores (NM89); limits as for `attn_tc`. `sel` [t][k]: a row's choice, for rows that see
+    /// more than `k` positions (the others take all, theirs are not read). `o`, `oex`: rows of 2,048 values as `rows` leaves them. Working memory, t rounded up to 8: `list` [t][k], `nu` [t / 4].
+    attn_run = nemo_attn_run(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, list: *mut u32, nu: *mut i32, o: *mut u32, oex: *mut i32, pos: c_int, t: c_int, k: c_int, ke: c_int, ve: c_int);
     route = nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int);
     /// A window's routing (t <= 16) and what goes on from there (`Follow` in kernels/nemo.cu). `slot`: the routed experts' entries of the layer's `table`, then W1's jobs ([`groups`]);
     /// `step`: position, window's number. With `told` the host is, see [`told`]; `flag`: the window's number once the inputs `lat_h` of rows with an expert of its own are there.
