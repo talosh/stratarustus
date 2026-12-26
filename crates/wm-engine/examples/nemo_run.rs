@@ -7,7 +7,7 @@
 //! `--turn N,..`: with `--read`, prompts of these lengths from the first text, and the 128 tokens that follow there as the reply: milliseconds until each part is there.
 //! `--steps ADD:REPLY,..`: a session behind the first text's first `--turn` tokens (16,384): each step takes the text's next REPLY tokens as a reply, in windows with drafts
 //! and copies, and then reads the next ADD ones, as a tool's result.
-//! `--sweep 'A=1 B=2,A=3'`: with `--read`, every read once under each of these environments.
+//! `--sweep 'A=1 B=2,A=3'`: with `--read` or `--after`, every round once under each of these environments.
 //! `--trace FILE`: the routing of every window of the replies, as lines "kept rows expert ..".
 //! `--check` feeds windows with wrong tokens behind the right ones and drops those. `--drafts`: answers once with each number of drafted tokens a window.
 //! `--uses`: expert use of earlier runs, read at the start (which experts go into VRAM) and written at the end.
@@ -336,7 +336,10 @@ fn main() -> Result<(), String> {
     }
     if !after.is_empty() {
         en.limit(en.slots_for(cards.first().map_or(1 << 20, |&m| m as usize))?)?;
-        for (r, &n) in (0..rounds).flat_map(|r| rows.iter().map(move |n| (r, n as &u32))) {
+        let runs: Vec<_> = (0..rounds).flat_map(|r| rows.iter().flat_map(|&n| sweep.iter().map(move |s| (r, n, s))).collect::<Vec<_>>()).collect();
+        for (r, n, set) in runs {
+            // every round's conversations are new and capture their windows anew
+            set.split_whitespace().filter_map(|v| v.split_once('=')).for_each(|(k, v)| std::env::set_var(k, v));
             let mut each = vec![];
             let (mut sec, mut wins, mut toks, mut right, mut time, mut used) = (0.0, 0usize, 0usize, 0usize, [0.0f64; 6], [0usize; 3]);
             for (ids, &from) in prompts.iter().zip(&after) {
@@ -393,7 +396,7 @@ fn main() -> Result<(), String> {
             }
             let ms = time.map(|v| v * 1e3 / wins as f64);
             println!("  text by text, first windows included: {} t/s", each.join(" "));
-            println!("round {r} rows {n:2}: {:.2} ms a window, {wins} windows of {:.2} tokens, {:.1} t/s, {:.1} % as the text; {:.1} and {:.1} halves computed; launch {:.2}, routings {:.2}, experts {:.2}, end {:.2}, tier {:.2}, capture {:.2} ms",
+            println!("round {r} rows {n:2} [{set}]: {:.2} ms a window, {wins} windows of {:.2} tokens, {:.1} t/s, {:.1} % as the text; {:.1} and {:.1} halves computed; launch {:.2}, routings {:.2}, experts {:.2}, end {:.2}, tier {:.2}, capture {:.2} ms",
                 sec * 1e3 / wins as f64, toks as f64 / wins as f64, toks as f64 / sec, 100.0 * right as f64 / toks as f64, used[1] as f64 / wins as f64, used[2] as f64 / wins as f64, ms[0], ms[1], ms[2], ms[3], ms[4], ms[5]);
         }
         return Ok(());

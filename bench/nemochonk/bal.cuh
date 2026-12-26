@@ -11,6 +11,6 @@ struct Bal {
         if (!v || sscanf(v, "%d:%lf", &sms, &gb) != 2 || !sms) { sms = 0; return; }
         cycles = (int) (sms * 16384. / gb * 1.8), cudaMalloc(&m, (64 << 20) + 4096), cudaMallocHost(&off, 4), cudaStreamCreate(&s);
     }
-    void start() { if (sms) *(volatile int*) off = 0, wm_ballast(off, m, 64 << 20, sms, cycles, m + (16 << 20), s), usleep(20000); }
+    void start() { if (sms) *(volatile int*) off = 0, wm_ballast(off, 1, m, 64 << 20, sms, cycles, 1LL << 40, m + (16 << 20), s), usleep(20000); }
     void stop() { if (sms) *(volatile int*) off = 1, cudaStreamSynchronize(s); }
 };
