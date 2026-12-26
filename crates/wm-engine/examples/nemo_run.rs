@@ -53,7 +53,7 @@ impl Seen {
 fn main() -> Result<(), String> {
     let (mut prompts, mut devs, mut check, mut gen, mut ctx, mut files) = (vec![], [0, 1], 0usize, 32usize, 32768usize, vec![]);
     let (mut tiers, mut trace, mut traced): (Vec<Vec<f64>>, _, _) = (vec![], None, String::new());
-    let (mut chunk, mut agree, mut read) = (0usize, 0usize, vec![]);
+    let (mut chunk, mut agree, mut read, mut same) = (0usize, 0usize, vec![], 0usize);
     let mut sweep = vec![String::new()];
     let mut copy = vec![(0usize, 0usize)];
     let (mut after, mut rows) = (vec![], vec![0u32]);
@@ -62,7 +62,7 @@ fn main() -> Result<(), String> {
     while let Some(x) = a.next() {
         let list = |v: Option<String>| -> Result<Vec<u32>, String> { v.ok_or(x.clone())?.split(',').map(|v| v.trim().parse::<u32>().map_err(|e| format!("{x}: {e}"))).collect() };
         match x.as_str() {
-            "--check" | "--gen" | "--ctx" | "--rounds" | "--chunk" | "--agree" => *(match x.as_str() { "--check" => &mut check, "--gen" => &mut gen, "--ctx" => &mut ctx, "--chunk" => &mut chunk, "--agree" => &mut agree, _ => &mut rounds }) = list(a.next())?[0] as usize,
+            "--check" | "--gen" | "--ctx" | "--rounds" | "--chunk" | "--agree" | "--same" => *(match x.as_str() { "--same" => &mut same, "--check" => &mut check, "--gen" => &mut gen, "--ctx" => &mut ctx, "--chunk" => &mut chunk, "--agree" => &mut agree, _ => &mut rounds }) = list(a.next())?[0] as usize,
             // the tokens, or @file: an argument holds 128 KB
             "--ids" => prompts.push(list(a.next().map(|v| v.strip_prefix('@').map_or(v.clone(), |f| std::fs::read_to_string(f).unwrap().trim().to_string())))?),
             "--devs" => { let v = list(a.next())?; devs = [v[0] as i32, v[1] as i32] }
@@ -125,6 +125,55 @@ fn main() -> Result<(), String> {
             all.sort_by(f64::total_cmp);
             println!("{win}:{first} {right} of {} tokens as the reference; logits off by {mean:.2e} (geometric mean), {:.2e} (median), {:.2e} (nine in ten)", all.len(), all[all.len() / 2], all[all.len() * 9 / 10]);
         }
+    }
+    // --same N: the first text's windows N times more. With the experts staying where they are (WM_NEMO_GAIN=1e9) and each thread at its own work (WM_NEMO_STEAL=0) every result must have the first round's bits, however the cards and the
+    // CPU are timed: what does not has read something too early or too late. (A round before that lets the drafter learn the text's tokens.)
+    // Without those settings only the distances say something: rounding keeps them small, a window that went wrong stands out.
+    if same > 0 {
+        let ids = &prompts[0];
+        let mut st = en.new_state(ctx)?;
+        let (mut first, mut bad, mut all) = (vec![], 0, 0);
+        let (mut tops, mut far): (std::collections::HashMap<usize, std::collections::HashMap<u32, f32>>, Vec<(f32, usize, usize)>) = Default::default();
+        for round in 0..=same + 1 {
+            en.reset(&mut st)?;
+            let (mut i, mut n, mut off) = (0, 0, None);
+            while i + 1 < ids.len() {
+                use std::hash::{Hash, Hasher};
+                let given = if i < 64 { &ids[i..ids.len().min(i + WIN)] } else { &ids[i..i + 1] };
+                let w = en.window(&mut st, given, Ask { drafts: if i < 64 { 0 } else { n % 7 }, best: true, top: 64, ..Ask::default() })?;
+                let mut h = std::hash::DefaultHasher::new();
+                (&w.tokens, &w.best).hash(&mut h);
+                w.top.iter().flatten().for_each(|t| (t.0.to_bits(), t.1).hash(&mut h));
+                if round == 1 {
+                    first.push(h.finish());
+                } else if round > 1 && first.get(n) != Some(&h.finish()) && off.is_none() {
+                    off = Some((n, w.tokens.len(), i));
+                }
+                let right = given.len() + w.tokens[given.len()..].iter().zip(&ids[i + given.len()..]).take_while(|(a, b)| a == b).count();
+                for (r, top) in w.top[..right].iter().enumerate() {
+                    if round == 1 {
+                        tops.insert(i + r, top.iter().map(|t| (t.1, t.0)).collect());
+                    } else if round > 1 {
+                        let t = &tops[&(i + r)];
+                        let (mut d, mut q) = (0f32, 0f32);
+                        top.iter().filter_map(|v| t.get(&v.1).map(|o| (v.0, o))).for_each(|(v, o)| (d, q) = (d + (v - o) * (v - o), q + o * o));
+                        far.push(((d / q).sqrt(), round - 1, i + r));
+                    }
+                }
+                st.keep(right);
+                (i, n) = (i + right, n + 1);
+            }
+            all += n;
+            if let Some((n, rows, i)) = off {
+                bad += 1;
+                println!("round {}: other bits from window {n} on ({rows} rows, position {i})", round - 1);
+            }
+        }
+        println!("{bad} of {same} rounds of {} windows have other bits than the first ({all} windows)", first.len());
+        far.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let at = |q: f64| far[((far.len() - 1) as f64 * q) as usize].0;
+        println!("likely tokens' logits off by {:.1e} (median), {:.1e} (nine in ten), {:.1e} (99 in 100), {:.1e} (999 in 1000)", at(0.5), at(0.9), at(0.99), at(0.999));
+        println!("the farthest: {}", far.iter().rev().take(12).map(|(d, r, i)| format!("{d:.1e} (round {r}, position {i})")).collect::<Vec<_>>().join(", "));
     }
     if agree > 0 {
         let ids = &prompts[0][..agree.min(prompts[0].len())];

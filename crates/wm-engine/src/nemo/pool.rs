@@ -81,6 +81,8 @@ impl Span {
 }
 struct Shared {
     t: usize,
+    /// Threads take over what others still have, which makes the order of a sum a matter of timing. WM_NEMO_STEAL=0: never, so that calls can be repeated to the bit.
+    steal: bool,
     /// calls started; of all calls together: threads through with W1, with their sums, with everything
     go: AtomicUsize,
     mid: AtomicUsize,
@@ -254,7 +256,7 @@ impl Shared {
                 break;
             }
             let (h0, h1) = self.share(most.1);
-            let Some((k0, k1)) = (if most.0 > 0 { self.span[most.1].back(h1 - h0) } else { None }) else {
+            let Some((k0, k1)) = (if most.0 > 0 && self.steal { self.span[most.1].back(h1 - h0) } else { None }) else {
                 std::hint::spin_loop();
                 continue;
             };
@@ -322,6 +324,7 @@ impl Pool {
     pub unsafe fn over(t: usize, base: *const u8, n: usize) -> Pool {
         let sh = Arc::new(Shared {
             t,
+            steal: std::env::var("WM_NEMO_STEAL").map_or(true, |v| v != "0"),
             go: AtomicUsize::new(0),
             mid: AtomicUsize::new(0),
             summed: AtomicUsize::new(0),
