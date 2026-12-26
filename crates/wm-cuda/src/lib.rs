@@ -887,9 +887,9 @@ pub fn stream_new() -> Result<*mut c_void> {
     ck(unsafe { sys::cudaStreamCreateWithPriority(&mut st, 0, FIRST.load(std::sync::atomic::Ordering::Relaxed)) })?;
     Ok(st)
 }
-/// Streams of their own on the current device, created once: 0 = `PipeXchg` uploads (T019), 1 = prompt staging (T020).
+/// Streams of their own on the current device, created once: 0 = `PipeXchg` uploads (T019), 1 = prompt staging (T020), 2 = what the CPU's experts read (NM84).
 pub fn aux_stream(k: usize) -> Result<*mut c_void> {
-    static AS: std::sync::Mutex<[Vec<usize>; 2]> = std::sync::Mutex::new([Vec::new(), Vec::new()]);
+    static AS: std::sync::Mutex<[Vec<usize>; 3]> = std::sync::Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
     let d = CUR_DEV.with(|c| c.get()) as usize;
     let mut g = AS.lock().unwrap();
     let v = &mut g[k];

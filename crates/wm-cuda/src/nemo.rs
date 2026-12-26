@@ -7,7 +7,7 @@ mod sys {
     use super::*;
     extern "C" {
         pub fn nemo_read(h: *const f32, w: *const f32, norm: *const f32, y: *mut f32, p: *mut u32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
-        pub fn nemo_write(h: *mut f32, u: *const f32, v: *const f32, keep: *const f32, wr: *const f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_write(h: *mut f32, u: *const f32, v: *const f32, keep: *const f32, wr: *const f32, t: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_sum(a: *const f32, b: *const f32, y: *mut f32, n: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_rms_row(x: *const f32, at: *const i32, w: *const f32, y: *mut f32, n: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_rms(x: *const f32, w: *const f32, y: *mut f32, p: *mut u32, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
@@ -32,7 +32,9 @@ mod sys {
             pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_place(out: *mut f32, uses: *const i32, v: *const f32, n: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_mix(out: *const f32, w: *const f32, y: *mut f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_mix(out: *const f32, w: *const f32, h: *mut u32, ex: *mut i32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_sums(a: *const u32, ax: *const i32, b: *const u32, bx: *const i32, norm: *const f32, xh: *mut u32, ex: *mut i32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
+        pub fn nemo_hand(lat: *const u32, ex: *const i32, uses: *const i32, host: *mut f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_gdp(
             u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
             norm: *const f32, o: *mut f32, p: *mut u32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
@@ -46,11 +48,15 @@ mod sys {
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, names: *const i32, extra: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, s: *mut c_void) -> c_int;
+        pub fn nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, more: *mut u32, s: *mut c_void) -> c_int;
         pub fn nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_attn(
             q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int,
             k: c_int, s: *mut c_void,
+        ) -> c_int;
+        pub fn nemo_attn_tc(
+            q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int, ke: c_int,
+            ve: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_experts(
@@ -344,12 +350,17 @@ pub struct Item {
     pub first: i32,
     pub n: i32,
 }
-/// Whether the current card has the tensor cores `mm` needs.
 /// Largest size of an index key `select_tc` can take.
 pub const SELECT_KEYS: f32 = 32.0;
 pub const fn select_words(t: usize) -> usize {
-    t.next_power_of_two() * 264
+    // tiles of two rows, 512 words each, and 4 words a row
+    if t < 2 { 528 } else { t.next_power_of_two() * 264 }
 }
+/// Words of `more` for `select_tc`.
+pub const fn list_words(t: usize) -> usize {
+    t * (2 * 6144 + 3)
+}
+/// Whether the current card has the tensor cores `mm` needs.
 pub fn has_tc() -> bool {
     unsafe { sys::nemo_has_tc() != 0 }
 }
@@ -423,6 +434,12 @@ pub unsafe fn mm(m: Dense, x: *const f32, ld: usize, xh: *mut u32, ex: *mut i32,
 /// As for `matvec`; the events around it keep both places alive and unshared.
 pub unsafe fn fetch(dst: *mut f32, host: *const f32, n: usize, s: *mut c_void) -> Result<()> {
     ck(sys::nemo_fetch(dst, host, n as c_int, s))
+}
+/// The inputs (`lat`) of the experts' uses `uses[0 .. n]` into page-locked host memory, 768 floats each, on stream `s`. `uses` is page-locked too.
+/// # Safety
+/// As for `fetch`.
+pub unsafe fn hand(lat: *const u32, ex: *const i32, uses: *const i32, host: *mut f32, n: usize, s: *mut c_void) -> Result<()> {
+    ck(sys::nemo_hand(lat, ex, uses, host, n as c_int, s))
 }
 /// Rows for `mul`: xh [t to a multiple of 8][k / 2], ex as many.
 /// # Safety
@@ -590,8 +607,8 @@ macro_rules! wrap {
 wrap! {
     /// Weighted sum of the streams, normalised.
     read = nemo_read(h: *const f32, w: *const f32, norm: *const f32, y: *mut f32, p: *mut u32, t: c_int, eps: f32);
-    /// Adds `u` (and `v` unless null) to the streams.
-    write = nemo_write(h: *mut f32, u: *const f32, v: *const f32, keep: *const f32, wr: *const f32, t: c_int);
+    /// Adds `u` (and `v` unless null; their sum rounded to BF16 when `round`) to the streams, of which `keep` stays (null: all).
+    write = nemo_write(h: *mut f32, u: *const f32, v: *const f32, keep: *const f32, wr: *const f32, t: c_int, round: c_int);
     /// y = a + b, rounded to BF16 when `round`.
     sum = nemo_sum(a: *const f32, b: *const f32, y: *mut f32, n: c_int, round: c_int);
     rms_row = nemo_rms_row(x: *const f32, at: *const i32, w: *const f32, y: *mut f32, n: c_int, eps: f32);
@@ -605,8 +622,10 @@ wrap! {
     chunk_experts = nemo_chunk_experts(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int);
     /// Outputs of uses that the host has computed: out [uses[i]][768] = v [i][768], `v` page-locked host memory; null: zero.
     place = nemo_place(out: *mut f32, uses: *const i32, v: *const f32, n: c_int);
-    /// Each row's experts, weighted and summed.
-    mix = nemo_mix(out: *const f32, w: *const f32, y: *mut f32, t: c_int);
+    /// Each row's experts, weighted and summed, in f16: h [t][384], ex [t].
+    mix = nemo_mix(out: *const f32, w: *const f32, h: *mut u32, ex: *mut i32, t: c_int);
+    /// Two cards' `mix`, added and normalised, as rows for `mul` with k = 768.
+    sums = nemo_sums(a: *const u32, ax: *const i32, b: *const u32, bx: *const i32, norm: *const f32, xh: *mut u32, ex: *mut i32, t: c_int, eps: f32);
     /// Convolution, recurrence and output norm for the card's `nh` heads. u, alpha, beta and gate are parts of the same rows of `ld` values. The banks hold the states
     /// after each row of the last window; this one starts from row `step[2]`'s. `o` is scratch when the result goes to `p`.
     gdp = nemo_gdp(u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32,
@@ -625,10 +644,13 @@ wrap! {
     /// Each row's best token over the first `n` of both cards' `half` logits (tokens: see the kernel), to `tok` and, with its probability, to `out` and
     /// `prob` (host memory); either may be null.
     best = nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, names: *const i32, extra: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int);
-    /// The same on the tensor cores, for keys below `SELECT_KEYS`: `score` t x (bound rounded up to 4), `tmp` `select_words(t)`.
-    select_tc = nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32);
+    /// The same on the tensor cores, for keys below `SELECT_KEYS`: `score` t x (bound rounded up to 4), `tmp` `select_words(t)`; `more`: null, or `list_words(t)` for the choice from
+    /// lists (NM79; the same keys).
+    select_tc = nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, more: *mut u32);
     select = nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int);
     attn = nemo_attn(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int);
+    /// The same on the tensor cores (NM78), for |keys| < 65504 / 2^`ke` and |values| < 65504 / 2^`ve`; `part`: [t][nh][parts][258], a part for every 128 keys of a row.
+    attn_tc = nemo_attn_tc(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int, ke: c_int, ve: c_int);
     route = nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int);
     /// A window's routing (t <= 16) and what goes on from there (`Follow` in kernels/nemo.cu). `slot`: the routed experts' entries of the layer's `table`, then W1's jobs ([`groups`]);
     /// `step`: position, window's number. With `told` the host is, see [`told`]; `flag`: the window's number once the inputs `lat_h` of rows with an expert of its own are there.

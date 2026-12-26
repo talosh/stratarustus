@@ -73,13 +73,13 @@ __global__ void __launch_bounds__(256) read_k(const float* __restrict__ h, const
     }
 }
 // streams[r] = streams[r] keep[r] + write[r] (u + v); v may be null
-__global__ void __launch_bounds__(256) write_k(float* __restrict__ h, const float* __restrict__ u, const float* __restrict__ v, const float* __restrict__ keep, const float* __restrict__ wr, int t) {
+__global__ void __launch_bounds__(256) write_k(float* __restrict__ h, const float* __restrict__ u, const float* __restrict__ v, const float* __restrict__ keep, const float* __restrict__ wr, int t, int round) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= t * H) return;
-    const float d = v ? u[i] + v[i] : u[i];
+    const float a = v ? u[i] + v[i] : u[i], d = round ? bf(a) : a;
     float* p = h + (size_t) (i / H) * S * H + i % H;
 #pragma unroll
-    for (int r = 0; r < S; ++r) p[r * H] = fmaf(p[r * H], keep[r], wr[r] * d);
+    for (int r = 0; r < S; ++r) p[r * H] = fmaf(p[r * H], keep ? keep[r] : 1.f, wr[r] * d);
 }
 // y = x + z for the exchange of the two cards' halves (the same order on both cards), optionally rounded
 __global__ void __launch_bounds__(256) sum_k(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int n, int round) {
@@ -1130,8 +1130,8 @@ int nemo_read(const float* h, const float* w, const float* norm, float* y, uint3
     read_k<<<t, 256, 0, AT(s)>>>(h, w, norm, y, p, t, eps);
     return (int) cudaGetLastError();
 }
-int nemo_write(float* h, const float* u, const float* v, const float* keep, const float* wr, int t, void* s) {
-    write_k<<<t * H / 256, 256, 0, AT(s)>>>(h, u, v, keep, wr, t);
+int nemo_write(float* h, const float* u, const float* v, const float* keep, const float* wr, int t, int round, void* s) {
+    write_k<<<t * H / 256, 256, 0, AT(s)>>>(h, u, v, keep, wr, t, round);
     return (int) cudaGetLastError();
 }
 int nemo_sum(const float* a, const float* b, float* y, int n, int round, void* s) {
@@ -1210,6 +1210,11 @@ int nemo_select(const float* q, const float* w, const uint16_t* keys, float* sco
     return (int) cudaGetLastError();
 }
 // sel null: every position up to the row's own. a [t][nh][stride], part [t nh][parts][258]
+// the parts of `t` rows' heads put together: `amerge_k`
+int nemo_amerge(const float* part, float* o, uint32_t* p, int parts, int nh, int t, void* s) {
+    amerge_k<<<nh * t, 256, 0, AT(s)>>>(part, o, p, parts, nh, t);
+    return (int) cudaGetLastError();
+}
 int nemo_attn(const float* q, const uint16_t* keys, const uint16_t* vals, const int* sel, float* a, int stride, float* part, int parts, float* o, uint32_t* p, int nh, const int* pos, int bound,
               int t, int k, void* s) {
     const int n = sel ? k : bound;

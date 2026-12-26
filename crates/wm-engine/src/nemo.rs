@@ -65,7 +65,7 @@ const NH: usize = HEADS / 2;
 const NA: usize = AHEADS / 2;
 const FF: usize = INTER / 2;
 const CH: usize = NH * (DK + HH * DK + HH * DV);
-const PARTS: usize = 8;
+const PARTS: usize = 16;
 /// MiB per card left free after loading, for what is made later: captured graphs, events (WM_NEMO_MARGIN_MIB). On two RTX 5000 186 were taken within half an hour, with
 /// windows of up to 16 rows and a compaction beside (320 left 36 free, 2026-12-26). A conversation's memory is not part of it: its slots are counted by `state_slots`.
 fn margin() -> usize {
@@ -91,6 +91,13 @@ const COMMON: usize = 32768;
 /// And the others a card keeps at hand for it: those the conversations had lately (`names`).
 const NAMES: usize = 8192;
 
+// a row's attention weights leave room for the lists of its choice of keys, which comes before them
+const _: () = assert!(k::list_words(1) <= NA * DSA_TOPK);
+/// Scratch for `k::select_tc`'s lists, which lies where the attention's weights go later; WM_NEMO_LIST=0: none.
+fn lists(aw: *mut f32) -> *mut u32 {
+    if std::env::var("WM_NEMO_LIST").as_deref() == Ok("0") { null_mut() } else { aw.cast() }
+}
+
 struct Conn {
     read: Fb,
     write: Fb,
@@ -100,7 +107,7 @@ enum Mix {
     /// `inp`: rows u (q, k, v), gate, alpha, beta of the card's heads, one matrix; `out` [3072][768]
     Gdp { inp: Mat, out: Mat, conv: Fb, a: Fb, dt: Fb, norm: Fb },
     /// `kv`: key rows, value rows, indexer key rows; `iq`: indexer query rows; `iw`: head weights
-    Dsa { q: Mat, kv: Mat, out: Mat, iq: Mat, iw: Mat, kn: [Fb; 2], qn: [Fb; 2], tc: bool },
+    Dsa { q: Mat, kv: Mat, out: Mat, iq: Mat, iw: Mat, kn: [Fb; 2], qn: [Fb; 2], tc: bool, fit: Option<(i32, i32)> },
 }
 struct Moe {
     read: Fb,
@@ -319,6 +326,18 @@ impl Card {
         let (kw, kb) = (s.vec(&w("indexer.k_norm"), ID)?, s.vec(&n("indexer.k_norm.bias"), ID)?);
         let most = kw.iter().zip(&kb).map(|(w, b)| w.abs() * (ID as f32).sqrt() + b.abs()).fold(0.0, f32::max) * 1.01;
         let tc = k::has_tc() && most < k::SELECT_KEYS && std::env::var("WM_NEMO_SELECT").as_deref() != Ok("0");
+        // the input is a normalised row (of length sqrt(DIM)) times the norm's weights: no key or value is larger than a row of its matrix makes of that. The powers of two that fit
+        // them into f16 (`k::attn_tc`); 5 % for rounding.
+        let nw = s.vec(&w("attn_norm"), DIM)?;
+        let fit = |rows: &[u16]| -> i32 {
+            let most = rows.chunks(DIM).map(|r| r.iter().zip(&nw).map(|(&v, n)| (f32::from_bits((v as u32) << 16) * n).powi(2)).sum::<f32>()).fold(0f32, f32::max).sqrt() * (DIM as f32).sqrt() * 1.05;
+            (65504.0 / most.max(1e-9)).log2().floor() as i32
+        };
+        let (ke, ve) = (fit(&kv[..AD * DIM]), fit(&kv[AD * DIM..2 * AD * DIM]));
+        if std::env::var("WM_NEMO_FITS").is_ok() {
+            eprintln!("[nemo] block {b}: keys fit f16 times 2^{ke}, values 2^{ve}");
+        }
+        let fit = (k::has_tc() && (0..=20).contains(&ke) && (0..=20).contains(&ve) && std::env::var("WM_NEMO_ATTN").as_deref() != Ok("0")).then_some((ke, ve));
         Ok(Mix::Dsa {
             q: mat(&rows("attn_q", DIM, AHEADS * AD, &[half(AHEADS * AD)])?, DIM)?,
             kv: mat(&kv, DIM)?,
@@ -328,6 +347,7 @@ impl Card {
             kn: pair("indexer.k_norm", ID)?,
             qn: pair("indexer.q_norm", DIM)?,
             tc,
+            fit,
         })
     }
     /// Router and latent projections of block `b`; `read`: the streams' weights.
@@ -1356,7 +1376,7 @@ impl<'a> Pass<'a> {
                 k::gdp(u, ld, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step, gate, norm.as_ptr(), o.x, o.p, NH as i32, t, EPS)?;
                 k::product(out, o, part, DIM, t, false)
             }
-            Mix::Dsa { q, kv, out, iq, iw, kn, qn, tc } => {
+            Mix::Dsa { q, kv, out, iq, iw, kn, qn, tc, fit } => {
                 let (keys, vals, ik) = s.dsa[b].as_mut().unwrap();
                 let (iqb, top, ld) = (s.iq.as_mut_ptr(), DSA_TOPK as i32, (2 * AD + ID) as i32);
                 k::product(kv, i, iqb, ld as usize, t, true)?;
@@ -1373,13 +1393,18 @@ impl<'a> Pass<'a> {
                     k::product(iq, n, u, IHEADS * ID, t, true)?;
                     k::product(iw, i, s.iw.as_mut_ptr(), IHEADS, t, true)?;
                     if *tc {
-                        k::select_tc(u, s.iw.as_ptr(), ik.as_ptr(), s.score.as_mut_ptr(), s.sel.as_mut_ptr(), step, self.bound, t, top, wide)?;
+                        k::select_tc(u, s.iw.as_ptr(), ik.as_ptr(), s.score.as_mut_ptr(), s.sel.as_mut_ptr(), step, self.bound, t, top, wide, lists(s.aw.as_mut_ptr()))?;
                     } else {
                         k::select(u, s.iw.as_ptr(), ik.as_ptr(), s.score.as_mut_ptr(), stride, s.sel.as_mut_ptr(), step, self.bound, t, top)?;
                     }
                 }
                 k::product(q, i, u, NA * AD, t, true)?;
-                k::attn(u, keys.as_ptr(), vals.as_ptr(), if sparse { s.sel.as_ptr() } else { null() }, s.aw.as_mut_ptr(), top, s.ap.as_mut_ptr(), PARTS as i32, o.x, o.p, NA as i32, step, self.bound, t, top)?;
+                let sel = if sparse { s.sel.as_ptr() } else { null() };
+                if let &Some((ke, ve)) = fit {
+                    k::attn_tc(u, keys.as_ptr(), vals.as_ptr(), sel, s.ap.as_mut_ptr(), PARTS as i32, o.x, o.p, NA as i32, step, self.bound, t, top, ke, ve)?;
+                } else {
+                    k::attn(u, keys.as_ptr(), vals.as_ptr(), sel, s.aw.as_mut_ptr(), top, s.ap.as_mut_ptr(), PARTS as i32, o.x, o.p, NA as i32, step, self.bound, t, top)?;
+                }
                 k::product(out, o, part, DIM, t, false)
             }
         }
