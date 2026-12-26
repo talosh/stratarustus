@@ -284,15 +284,16 @@ impl<'a> Nemo<'a> {
             return Ok(Read::default());
         }
         self.unpark(st)?;
+        self.grow(st, st.pos + toks.len() + 1)?;
         self.names.lock().unwrap().see(toks);
         let n = chunk.min(toks.len()).next_multiple_of(ROWS);
         let mut tier = self.tier.lock().unwrap();
-        let bytes = Desk::new(0, n, st.cap).1;
+        let bytes = Desk::new(0, n, st.room).1;
         let slots = bytes.div_ceil(SLOT) + BATCHES * BATCH;
         let loan = tier.lend(slots)?;
         let first = loan.at.0;
         let r = (|| {
-            let desk = [0, 1].map(|c| Desk::new(self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2), n, st.cap).0);
+            let desk = [0, 1].map(|c| Desk::new(self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2), n, st.room).0);
             let marks = |c: usize| -> R<Marks> {
                 self.on(c)?;
                 let ev = || Event::new().map_err(e);

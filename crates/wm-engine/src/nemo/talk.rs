@@ -20,9 +20,15 @@ impl Nemo<'_> {
     pub fn has_drafter(&self) -> bool {
         self.cards[0].draft.is_some()
     }
-    /// Empties the conversation in place.
+    /// Empties the conversation; what it had grown by goes back to the experts.
     pub fn reset(&self, st: &mut State) -> R<()> {
-        self.unpark(st)?;
+        let room = self.by.min(st.cap);
+        if st.room > room || st.aside.is_some() {
+            st.graphs.clear();
+            (st.aside, st.loan, st.room) = (None, None, room);
+            let (side, loan) = self.sides(room)?;
+            (st.side, st.loan, st.marks) = (side, Some(loan), 0);
+        }
         for c in 0..2 {
             self.on(c)?;
             for (a, b) in st.side[c].gdp.iter_mut().flatten() {
@@ -38,6 +44,8 @@ impl Nemo<'_> {
     /// Reads `toks`; `cb(tokens read)` between pieces, false stops there. Returns the tokens read.
     pub fn feed(&self, st: &mut State, toks: &[u32], cb: &mut dyn FnMut(usize) -> bool) -> R<usize> {
         let mut done = 0;
+        self.unpark(st)?;
+        self.grow(st, (st.pos + toks.len() + WIN).min(st.cap))?;
         if toks.len() >= SHORT && self.reads_chunks() {
             // no piece so short that a chunk is not worth it
             while toks.len() - done >= SHORT {
@@ -181,7 +189,7 @@ impl Nemo<'_> {
         if st.aside.is_none() {
             return Ok(());
         }
-        let (side, loan) = self.sides(st.cap)?;
+        let (side, loan) = self.sides(st.room)?;
         (st.side, st.loan, st.marks) = (side, Some(loan), 0);
         let list = [Self::held(st, 0), Self::held(st, 1)];
         let aside = st.aside.take().unwrap();
@@ -201,6 +209,42 @@ impl Nemo<'_> {
             });
             job.map(|j| j.join().unwrap()).into_iter().collect::<R<()>>()
         })
+    }
+    /// Makes room for `n` tokens of the conversation, `by` at a time: until then the experts have the use of the memory (NM72).
+    pub(super) fn grow(&self, st: &mut State, n: usize) -> R<()> {
+        if n <= st.room {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        let room = n.next_multiple_of(self.by).min(st.cap).max(n);
+        let Ok((side, loan)) = self.sides(room) else {
+            // no room for both at once
+            if !self.park(st)? {
+                return Err(format!("no memory for {room} tokens"));
+            }
+            st.room = room;
+            return self.unpark(st);
+        };
+        let old = [Self::held(st, 0), Self::held(st, 1)];
+        // the graphs name addresses in the old loan
+        st.graphs.clear();
+        let gone = (std::mem::replace(&mut st.side, side), st.loan.replace(loan));
+        (st.room, st.marks) = (room, 0);
+        for c in 0..2 {
+            let new = Self::held(st, c);
+            self.on(c)?;
+            for (&(from, n), (to, _)) in old[c].iter().zip(new) {
+                // SAFETY: the same list for both loans, which are held until the copies are done
+                unsafe { cu::copy_raw(to as *mut _, from as *const _, n).map_err(e)? };
+            }
+        }
+        for c in 0..2 {
+            self.on(c)?;
+            cu::stream_synchronize().map_err(e)?;
+        }
+        drop(gone);
+        eprintln!("[nemo] room for {room} tokens in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+        Ok(())
     }
     /// Bytes per card that another conversation of the engine's length would still leave above half of the experts' slots.
     pub fn room(&self) -> R<usize> {
