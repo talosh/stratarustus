@@ -172,11 +172,11 @@ impl Cfg {
 }
 impl Cfg {
     /// NemoChonk (NM46): sessions live in the experts' slots and the engine says itself when there is room; pieces of a prompt cost it other times: 8 rows between
-    /// the foreground's tokens 30 ms, chunks of 1,024 / 2,048 rows 0.7 / 1.1 s.
+    /// the foreground's tokens 30 ms. While the foreground is idle a piece is given up within a block when a request comes (NM94), so it may be long: 32,768 rows take 7 s.
     pub fn for_nemo(&mut self) {
         (self.min_free_mb, self.reserve_mb, self.reserve_hold_s, self.demote) = (1, 0, 0.0, false);
         self.park_slots = self.park_slots.max(2);
-        for (k, v, to) in [("WM_BG_CHUNK_IDLE", 1024, &mut self.chunk_idle), ("WM_BG_CHUNK_FAR", 2048, &mut self.chunk_far), ("WM_BG_WIN_ROWS", 8, &mut self.win_rows)] {
+        for (k, v, to) in [("WM_BG_CHUNK_IDLE", 8192, &mut self.chunk_idle), ("WM_BG_CHUNK_FAR", 32768, &mut self.chunk_far), ("WM_BG_CHUNK_MAX", 32768, &mut self.chunk_max), ("WM_BG_WIN_ROWS", 8, &mut self.win_rows)] {
             if std::env::var(k).is_err() {
                 *to = v;
             }
@@ -200,6 +200,8 @@ pub(super) struct Bg {
     pub failed: u64,
     /// SC144-7: the reserve last given to the engine (bytes)
     pub reserve_set: usize,
+    /// NM94: rows of an idle slice at most, halved whenever a request made the engine drop one: however often that happens, a job gets on
+    pub piece: usize,
     /// T066: when the foreground last decoded or began a request
     pub last_fg: Instant,
     /// SC144-11: the reserve is kept until then (a generation job ended; its prefill job comes next)
@@ -208,7 +210,7 @@ pub(super) struct Bg {
 
 impl Bg {
     pub fn new() -> Self {
-        Bg { cfg: Cfg::from_env(), pool: vec![], jobs: VecDeque::new(), next_sess: 1, mode: Mode::FullSpeed, fg_s: 0.0, bg_s: 0.0, slices: 0, adopted: 0, failed: 0, reserve_set: 0, last_fg: Instant::now(), reserve_until: None }
+        Bg { cfg: Cfg::from_env(), pool: vec![], jobs: VecDeque::new(), next_sess: 1, mode: Mode::FullSpeed, fg_s: 0.0, bg_s: 0.0, slices: 0, adopted: 0, failed: 0, reserve_set: 0, piece: usize::MAX, last_fg: Instant::now(), reserve_until: None }
     }
     fn sess_mut(&mut self, id: u64) -> Option<&mut Sess> {
         self.pool.iter_mut().find(|s| s.id == id)
@@ -737,12 +739,25 @@ impl Server<'_> {
                     en.feed_rows(&mut sess.st, &job.ids[fed..b], job.ids[b], w)?;
                     b
                 }
+                None if idle && lang().nemo => {
+                    let most = chunk.min(bg.piece);
+                    let b = (fed + most).min(n - 1);
+                    let (rx, pending, quit) = (&self.rx, &mut self.pending, &mut self.quit);
+                    // a request, or the end of this very job; other lines about jobs wait
+                    let mut stop = || poll(rx, pending, quit) || pending.iter().any(|l| !is_job_line(l) || l.trim().strip_prefix("JSTOP ").is_some_and(|v| v.trim() == job.id));
+                    let got = en.prefill_until(&mut sess.st, &job.ids[fed..b], job.ids[b], &mut stop)?;
+                    bg.piece = if fed + got < b { (most / 2).max(1024) } else { most.saturating_mul(2) };
+                    fed + got
+                }
                 None => {
                     let b = (fed + chunk).min(n - 1);
                     en.prefill(&mut sess.st, &job.ids[fed..b], job.ids[b])?;
                     b
                 }
             };
+            if b == fed {
+                return en.sync();
+            }
             sess.held.extend_from_slice(&job.ids[fed..b]);
             let line = format!("JP {} {b} {n} {:.0}", job.id, job.t0.elapsed().as_secs_f64() * 1e3);
             en.sync()?;
@@ -878,6 +893,10 @@ impl Server<'_> {
             }
             if !self.bg_slice(true) {
                 return None;
+            }
+            // `QUIT`, or the end of the input, came during a slice
+            if self.quit {
+                return Some(Ctl::Eof);
             }
         }
     }

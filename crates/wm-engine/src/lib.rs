@@ -1207,6 +1207,13 @@ impl<'a> AnyEngine<'a> {
             _ => self.prefill(st, tokens, next).map(|_| tokens.len()),
         }
     }
+    /// `prefill` that may be given up: NemoChonk asks `stop` after every block of a long piece, the others read all of `tokens`. Returns the tokens read.
+    pub fn prefill_until(&self, st: &mut AnyState, tokens: &[u32], next: u32, stop: &mut dyn FnMut() -> bool) -> R<usize> {
+        match (self, &mut *st) {
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.feed_asking(s, tokens, &mut |_, _| !stop()),
+            _ => self.prefill(st, tokens, next).map(|_| tokens.len()),
+        }
+    }
     pub fn prefill(&self, st: &mut AnyState, tokens: &[u32], next: u32) -> R<()> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) if en.chunked_prefill_on() => en.prefill_chunks(s, tokens, next),

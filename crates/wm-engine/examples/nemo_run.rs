@@ -4,6 +4,7 @@
 //! `--tier HL:GAIN:SPARE[:FIRST[:GATE]]` (repeatable): the same with each of these settings of the expert tier.
 //! `--chunk N`: prompts are read N tokens at a time (all but the last token) when they have more than 256, not in windows; `--agree N`: the first N tokens of the first prompt read both ways, and what follows compared.
 //! `--read N,..`: only reads every prompt in chunks of each size, `--rounds` times, prompt after prompt, on cards of `--cards` (first value).
+//! `--turn N,..`: with `--read`, prompts of these lengths from the first text, and the 128 tokens that follow there as the reply: milliseconds until each part is there.
 //! `--sweep 'A=1 B=2,A=3'`: with `--read`, every read once under each of these environments.
 //! `--trace FILE`: the routing of every window of the replies, as lines "kept rows expert ..".
 //! `--check` feeds windows with wrong tokens behind the right ones and drops those. `--drafts`: answers once with each number of drafted tokens a window.
@@ -56,7 +57,7 @@ fn main() -> Result<(), String> {
     let (mut chunk, mut agree, mut read, mut same) = (0usize, 0usize, vec![], 0usize);
     let mut sweep = vec![String::new()];
     let mut copy = vec![(0usize, 0usize)];
-    let (mut after, mut rows) = (vec![], vec![0u32]);
+    let (mut after, mut rows, mut turn) = (vec![], vec![0u32], vec![]);
     let (mut cards, mut rounds, mut uses, mut drafts) = (vec![], 1, None, vec![0]);
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
@@ -70,6 +71,7 @@ fn main() -> Result<(), String> {
             "--drafts" => drafts = list(a.next())?,
             "--sweep" => sweep = a.next().ok_or("--sweep SETTINGS")?.split(',').map(String::from).collect(),
             "--read" => read = list(a.next())?,
+            "--turn" => turn = list(a.next())?,
             "--tier" => tiers.push(a.next().ok_or("--tier")?.split(':').map(|v| v.parse().map_err(|e| format!("--tier: {e}"))).collect::<Result<_, _>>()?),
             "--trace" => trace = a.next(),
             "--uses" => uses = a.next(),
@@ -186,6 +188,22 @@ fn main() -> Result<(), String> {
                     en.window(&mut st, w, Ask::default())?;
                     st.keep(w.len());
                 }
+            } else if how == 1 {
+                // chunks that are given up half way: the first one, one behind a chunk, one behind a window
+                let (a, b) = (body.len() / 3, body.len() / 3 + 5);
+                let mut stop = |st: &mut _, part: &[u32]| -> Result<(), String> {
+                    let mut heard = vec![];
+                    let got = en.read_until(st, part, part.len(), Some(&mut |k| { heard.push(k); k < part.len() / 2 }))?.0;
+                    println!("given up at {heard:?} of {}, {got} read", part.len());
+                    if got == 0 { Ok(()) } else { Err("it was not given up".into()) }
+                };
+                stop(&mut st, body)?;
+                en.read(&mut st, &body[..a], a)?;
+                stop(&mut st, &body[a..])?;
+                en.window(&mut st, &body[a..b], Ask::default())?;
+                st.keep(b - a);
+                stop(&mut st, &body[b..])?;
+                en.read(&mut st, &body[b..], body.len())?;
             } else {
                 en.read(&mut st, body, how)?;
             }
@@ -203,7 +221,7 @@ fn main() -> Result<(), String> {
             Ok((logits, out, drafts))
         };
         let (a, a2) = (run(0, 12)?, run(0, 12)?);
-        for how in [a2, run(chunk.max(256), 12)?, run(chunk.max(256) / 2 + 32, 12)?] {
+        for how in [a2, run(chunk.max(256), 12)?, run(chunk.max(256) / 2 + 32, 12)?, run(1, 12)?] {
             let e: Vec<String> = a.0.iter().zip(&how.0).zip(a.1.iter().zip(&how.1)).take_while(|(_, _)| true).map(|((x, y), (p, q))| format!("{:.1e}{}", rel(y, x), if p == q { "" } else { "*" })).collect();
             println!("against the first windows: logits {} (*: another token); tokens {:?} / {:?}; drafts {:?} / {:?}", e.join(" "), a.1, how.1, a.2, how.2);
             // up to the first other token both have read the same text: how far apart are the two tokens there, against how far all logits moved?
@@ -213,6 +231,30 @@ fn main() -> Result<(), String> {
                 println!("  first other token at {i}: {p} ahead of {q} by {:.3} there, by {:.3} here; logits moved by {moved:.3} (rms)", x[p] - x[q], y[p] - y[q]);
             }
         }
+    }
+    if !turn.is_empty() {
+        const MARKS: [usize; 5] = [1, 8, 32, 64, 128];
+        for (r, &n, &len) in (0..rounds).flat_map(|r| turn.iter().flat_map(|n| read.iter().map(move |l| (n, l))).map(move |(n, l)| (r, n, l))) {
+            for set in &sweep {
+                set.split_whitespace().filter_map(|v| v.split_once('=')).for_each(|(k, v)| std::env::set_var(k, v));
+                let (ids, mut st) = (&prompts[0], en.new_state(ctx)?);
+                let (t, mut at, mut told) = (Instant::now(), n as usize, vec![]);
+                let ms = || t.elapsed().as_secs_f64() * 1e3;
+                en.read(&mut st, &ids[..at], len as usize)?;
+                let read = ms();
+                while told.len() < MARKS.len() {
+                    let w = en.window(&mut st, &ids[at..at + 1], Ask { drafts: drafts[0] as usize, best: true, ..Ask::default() })?;
+                    let keep = 1 + (1..w.rows).take_while(|&i| w.tokens[i] == ids[at + i]).count();
+                    st.keep(keep);
+                    at += keep;
+                    while told.len() < MARKS.len() && at - n as usize >= MARKS[told.len()] {
+                        told.push(ms() - read);
+                    }
+                }
+                println!("round {r} prompt of {n} in chunks of {len} [{set}]: read in {read:.0} ms, tokens {MARKS:?} of the reply after {:.0?} more, all in {:.0}", told, ms());
+            }
+        }
+        return Ok(());
     }
     if !read.is_empty() {
         for (r, &n) in (0..rounds).flat_map(|r| read.iter().map(move |n| (r, n))) {

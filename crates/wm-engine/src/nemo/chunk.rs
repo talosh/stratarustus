@@ -392,8 +392,33 @@ impl<'a> Nemo<'a> {
     pub fn reads_chunks(&self) -> bool {
         self.on(0).is_ok() && k::has_tc()
     }
+    /// The working memory of chunks of `n` tokens: its layout from `base` on, bytes, whether the choice of keys goes many rows at a time.
+    fn plan_desk(&self, st: &State, n: usize, base: usize) -> (Desk, usize, bool) {
+        let dsa = |f: fn(&Mix) -> bool| self.cards.iter().flat_map(|c| &c.blocks).any(|b| f(&b.mix));
+        let alone = dsa(|m| matches!(m, Mix::Dsa { fit: None, .. }));
+        let picks = st.cap <= k::PICK_BOUND && k::pick_words(st.cap, ROWS) <= inner_words(n) && std::env::var("WM_NEMO_PICK").as_deref() != Ok("0");
+        let scored = !picks || dsa(|m| matches!(m, Mix::Dsa { tc: false, .. }));
+        let (d, bytes) = Desk::new(base, n, run_of(n), st.cap, self.rooms(), alone, scored);
+        (d, bytes, picks)
+    }
+    /// Slots that chunks of `n` tokens borrow, on each card.
+    fn loan(&self, st: &State, n: usize) -> usize {
+        self.plan_desk(st, n, 0).1.div_ceil(SLOT) + BATCHES * BATCH
+    }
+    /// How many tokens of a prompt to read at once: a chunk copies the experts it lacks once, so the fewer chunks the better, but its memory comes from the experts, which keep
+    /// at least half of what they have (NM94). WM_NEMO_CHUNK=N: at most N.
+    pub fn longest(&self, st: &State) -> usize {
+        let most = std::env::var("WM_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX).max(256);
+        let free = self.tier.lock().unwrap().free() / 2;
+        [32768, 16384, 8192].into_iter().find(|&n| n <= most && 2 * self.loan(st, n) <= free).unwrap_or(most.min(4096))
+    }
     /// Reads `toks` as the next tokens of the conversation, `chunk` at a time; at least one more token must follow in a window, which gives the first logits.
     pub fn read(&self, st: &mut State, toks: &[u32], chunk: usize) -> R<Read> {
+        Ok(self.read_until(st, toks, chunk, None)?.1)
+    }
+    /// The same with a word after every block: `tell(tokens)`, how far it has come by the blocks done; false: the chunk under way is dropped, and the conversation goes on from
+    /// where that began. Returns the tokens read.
+    pub fn read_until(&self, st: &mut State, toks: &[u32], chunk: usize, mut tell: Option<&mut dyn FnMut(usize) -> bool>) -> R<(usize, Read)> {
         if st.kept.is_some() {
             self.grow(st, st.pos + toks.len() + 1)?;
         }
@@ -401,22 +426,18 @@ impl<'a> Nemo<'a> {
             return Err(format!("{} tokens at position {} of {}", toks.len(), st.pos, st.cap));
         }
         if toks.is_empty() {
-            return Ok(Read::default());
+            return Ok((0, Read::default()));
         }
         self.unpark(st)?;
         self.names.lock().unwrap().see(toks);
         let n = chunk.min(toks.len()).next_multiple_of(ROWS);
-        let (run, rooms) = (run_of(n), self.rooms());
+        let (run, slots) = (run_of(n), self.loan(st, n));
         let mut tier = self.tier.lock().unwrap();
-        let alone = self.cards.iter().flat_map(|c| &c.blocks).any(|b| matches!(b.mix, Mix::Dsa { fit: None, .. }));
-        let picks = st.cap <= k::PICK_BOUND && k::pick_words(st.cap, ROWS) <= inner_words(n) && std::env::var("WM_NEMO_PICK").as_deref() != Ok("0");
-        let scored = !picks || self.cards.iter().flat_map(|c| &c.blocks).any(|b| matches!(b.mix, Mix::Dsa { tc: false, .. }));
-        let bytes = Desk::new(0, n, run, st.cap, rooms, alone, scored).1;
-        let slots = bytes.div_ceil(SLOT) + BATCHES * BATCH;
         let loan = tier.lend(slots)?;
         let first = loan.at.0;
         let r = (|| {
-            let desk = [0, 1].map(|c| Desk::new(self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2), n, run, st.cap, rooms, alone, scored).0);
+            let [(d0, _, picks), (d1, ..)] = [0, 1].map(|c| self.plan_desk(st, n, self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2)));
+            let desk = [d0, d1];
             let marks = |c: usize| -> R<Marks> {
                 self.on(c)?;
                 let ev = || Event::new().map_err(e);
@@ -444,20 +465,25 @@ impl<'a> Nemo<'a> {
             let mut rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], picks, words: inner_words(n), guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
             // tests: with WM_SMS=48 WM_NEMO_SLOTS=7503 two RTX 6000s are close to two RTX 5000s
             let _ballast = [0, 1].map(|c| self.on(c).and_then(|_| k::Ballast::wanted().map_err(e)));
+            let mut done = 0;
             for t in toks.chunks(n) {
+                let mut go = |b: usize| tell.as_mut().is_none_or(|f| f(done + t.len() * b / BLOCKS));
                 // SAFETY: the buffers lie in the lent slots and in `st`, both held until the streams are drained below
-                let r = unsafe { rd.chunk(st, &mut tier, t, n) };
+                let r = unsafe { rd.chunk(st, &mut tier, t, n, &mut go) };
                 for c in 0..2 {
                     self.on(c)?;
                     cu::stream_synchronize().map_err(e)?;
                 }
-                r?;
+                if !r? {
+                    break;
+                }
+                done += t.len();
                 tier.pass(t.len());
                 st.pos += t.len();
                 st.last = vec![t[t.len() - 1]];
                 st.kept = Some(1);
             }
-            Ok(rd.stat)
+            Ok((done, rd.stat))
         })();
         drop(loan);
         tier.reclaim()?;
@@ -632,8 +658,21 @@ impl Reader<'_> {
         }
         Ok(())
     }
-    /// `toks` through the model; `n`: rows the working memory is laid out for.
-    unsafe fn chunk(&mut self, st: &mut State, tier: &mut tier::Tier, toks: &[u32], n: usize) -> R<()> {
+    /// Copies the recurrences' states in bank `from` to bank `to`.
+    unsafe fn banks(&self, st: &mut State, from: usize, to: usize) -> R<()> {
+        for c in 0..2 {
+            self.en.on(c)?;
+            for (conv, state) in st.side[c].gdp.iter_mut().flatten() {
+                for (p, n) in [(conv.as_mut_ptr(), 3 * CH), (state.as_mut_ptr(), NH * DV * DK)] {
+                    copy(p.add(to * n), p.add(from * n), n)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// `toks` through the model; `n`: rows the working memory is laid out for. `go` hears after each block how many are done; false: the conversation is again as before, and so
+    /// is what this returns.
+    unsafe fn chunk(&mut self, st: &mut State, tier: &mut tier::Tier, toks: &[u32], n: usize, go: &mut dyn FnMut(usize) -> bool) -> R<bool> {
         let (en, len, pos, kept, run) = (self.en, toks.len(), st.pos, st.kept.unwrap(), self.run);
         (self.len, self.share) = (len, len >= self.long);
         let subs: Vec<(usize, usize)> = (0..len).step_by(run).map(|s| (s, run.min(len - s))).collect();
@@ -660,6 +699,10 @@ impl Reader<'_> {
             copy(d.step, mp(&self.host.ints, 0), at)?;
             copy(d.tok, mp(&self.host.ints, at), n + WIN)?;
             k::embed(d.tok, en.emb.as_slice().as_ptr(), d.h, STREAMS as i32, len as i32).map_err(e)?;
+        }
+        // the chunk leaves its states in bank 0; if it starts from there, a copy lets it be given up
+        if kept < 2 {
+            self.banks(st, 0, 1)?;
         }
         self.prefetch(tier, 0, len)?;
         for &(s, t) in &subs {
@@ -704,11 +747,19 @@ impl Reader<'_> {
                     self.sums(b, &subs)?;
                 }
             }
+            if b + 1 < BLOCKS && !go(b + 1) {
+                while self.land()? {}
+                if kept < 2 {
+                    self.banks(st, 1, 0)?;
+                }
+                return Ok(false);
+            }
             // the sooner the next block's experts are known, the sooner they can be on their way
             while self.chooses(b + 1) && self.land()? {}
         }
         while self.land()? {}
-        self.finish(st, &subs, len, pairs, n, by_sub, old)
+        self.finish(st, &subs, len, pairs, n, by_sub, old)?;
+        Ok(true)
     }
     /// The feed-forward layer of block `b`; it needs nothing of the experts, so those that have been copied ahead go between its runs.
     unsafe fn feed_forward(&mut self, b: usize, f: [&Ffn; 2], subs: &[(usize, usize)], mut plan: Option<&mut Plan>) -> R<()> {

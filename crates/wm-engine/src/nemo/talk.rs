@@ -5,8 +5,6 @@ use crate::{TopRow, TpCheckpoint};
 
 /// Prompts of fewer tokens go through windows: lending and refilling the slots a chunk needs costs more.
 const SHORT: usize = 64;
-/// Tokens read at a time.
-const CHUNK: usize = 4096;
 
 /// What a window should return for each row.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -14,6 +12,15 @@ pub enum Want {
     Best,
     Top(usize),
     All,
+}
+
+/// The next piece of `left` tokens, of at most `most`: as few pieces as can be, of about the same length, since a short one costs nearly as much as one of 8,192. What is left behind it
+/// is no shorter than `SHORT`.
+fn piece(left: usize, most: usize) -> usize {
+    match left.div_ceil(most) {
+        1 => left,
+        n => left.div_ceil(n).next_multiple_of(256).min(most).min(left - SHORT),
+    }
 }
 
 impl Nemo<'_> {
@@ -41,19 +48,31 @@ impl Nemo<'_> {
         st.last.clear();
         Ok(())
     }
-    /// Reads `toks`; `cb(tokens read)` between pieces, false stops there. Returns the tokens read.
+    /// Reads `toks`; `cb(tokens read)` between pieces and, by how many blocks are done, a few times a second within a long one; false stops there: a piece under way is dropped.
+    /// Returns the tokens read.
     pub fn feed(&self, st: &mut State, toks: &[u32], cb: &mut dyn FnMut(usize) -> bool) -> R<usize> {
+        let mut told = std::time::Instant::now();
+        self.feed_asking(st, toks, &mut |k, whole| {
+            if !whole && told.elapsed().as_millis() < 250 {
+                return true;
+            }
+            told = std::time::Instant::now();
+            cb(k)
+        })
+    }
+    /// The same, but `cb(tokens, whole)` hears after every block of a long piece too (then not `whole`: its tokens are not read yet, and false drops them).
+    pub fn feed_asking(&self, st: &mut State, toks: &[u32], cb: &mut dyn FnMut(usize, bool) -> bool) -> R<usize> {
         let mut done = 0;
         self.unpark(st)?;
         self.grow(st, st.pos + toks.len() + WIN)?;
         if toks.len() >= SHORT && self.reads_chunks() {
             // no piece so short that a chunk is not worth it
+            let most = self.longest(st);
             while toks.len() - done >= SHORT {
-                let left = toks.len() - done;
-                let n = if left > CHUNK && left < CHUNK + SHORT { CHUNK - SHORT } else { left.min(CHUNK) };
-                self.read(st, &toks[done..][..n], CHUNK)?;
-                done += n;
-                if !cb(done) {
+                let n = piece(toks.len() - done, most);
+                let got = self.read_until(st, &toks[done..][..n], n, Some(&mut |k| cb(done + k, false)))?.0;
+                done += got;
+                if got < n || !cb(done, true) {
                     return Ok(done);
                 }
             }
@@ -62,7 +81,7 @@ impl Nemo<'_> {
             self.window(st, w, Ask::default())?;
             st.keep(w.len());
             done += w.len();
-            if i % 16 == 15 && !cb(done) {
+            if i % 16 == 15 && !cb(done, true) {
                 break;
             }
         }
@@ -307,5 +326,24 @@ impl Nemo<'_> {
         (st.pos, st.kept, st.alive) = (ck.pos, Some(kept), kept);
         st.last = last.to_vec();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pieces_cover_a_prompt() {
+        for most in [256, 4096, 8192, 32768] {
+            for left in (SHORT..3 * most + 700).step_by(97).chain([most, most + 1, most + SHORT, 2 * most, 2 * most + 1]) {
+                let (mut at, mut n) = (0, 0);
+                while left - at >= SHORT {
+                    let p = piece(left - at, most);
+                    assert!((SHORT..=most).contains(&p) && at + p <= left, "{p} of {} by {most}", left - at);
+                    (at, n) = (at + p, n + 1);
+                }
+                assert_eq!((at, n), (left, left.div_ceil(most)), "{left} by {most}");
+            }
+        }
     }
 }
