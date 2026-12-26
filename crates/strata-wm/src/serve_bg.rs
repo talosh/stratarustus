@@ -169,6 +169,19 @@ impl Cfg {
         }
     }
 }
+impl Cfg {
+    /// NemoChonk (NM46): sessions live in the experts' slots and the engine says itself when there is room; pieces of a prompt cost it other times: 8 rows between
+    /// the foreground's tokens 30 ms, chunks of 1,024 / 2,048 rows 0.7 / 1.1 s.
+    pub fn for_nemo(&mut self) {
+        (self.min_free_mb, self.reserve_mb, self.reserve_hold_s, self.demote) = (1, 0, 0.0, false);
+        self.park_slots = self.park_slots.max(2);
+        for (k, v, to) in [("WM_BG_CHUNK_IDLE", 1024, &mut self.chunk_idle), ("WM_BG_CHUNK_FAR", 2048, &mut self.chunk_far), ("WM_BG_WIN_ROWS", 8, &mut self.win_rows)] {
+            if std::env::var(k).is_err() {
+                *to = v;
+            }
+        }
+    }
+}
 
 /// Background scheduling state.
 pub(super) struct Bg {
@@ -576,8 +589,15 @@ impl Server<'_> {
         // the first to go when another session needs the place or the memory.
         if matches!(j.work, Work::Gen { .. }) {
             if keeps_session(fin) {
-                if let Some(s) = self.bg.sess_mut(j.sess) {
+                if let Some(s) = self.bg.pool.iter_mut().find(|s| s.id == j.sess) {
                     s.used = Instant::now();
+                    // NM46: idle, it would hold slots of the experts; it comes back by itself when it is needed
+                    if lang().nemo {
+                        if let Err(m) = self.en.park(&mut s.st) {
+                            eprintln!("[bg] session {} dropped: {m}", j.sess);
+                            self.bg.pool.retain(|s| s.id != j.sess);
+                        }
+                    }
                 }
             } else {
                 self.bg.pool.retain(|s| s.id != j.sess);
@@ -698,7 +718,8 @@ impl Server<'_> {
         let dev_top = !fast && q.logprobs < 0 && std::env::var("WM_GPU_TOPK").as_deref() != Ok("0");
         let dq = (!q.greedy() && q.spec.unwrap_or_else(|| spec_sample(q.temperature))).then(|| Req { temperature: q.temperature * q.draft_t.unwrap_or(1.0), ..q.clone() });
         let mut lim = Limits::of(q, dq.is_some(), self.depth, self.chain_min);
-        if !(bg.cfg.spec && self.mtp && en.state_has_mtp(st)) {
+        let inside = en.drafts_inside();
+        if !(bg.cfg.spec && (inside || self.mtp && en.state_has_mtp(st))) {
             lim.depth = 0;
         }
         // tokens this step may still emit: the request's, and the context's
@@ -706,9 +727,11 @@ impl Server<'_> {
         let feed = cur.unwrap_or(job.ids[n - 1]);
         let mut drafts: Vec<u32> = std::mem::take(&mut nd.toks).into_iter().map(|x| x.0).collect();
         drafts.truncate((room - 1).min(lim.depth));
+        // drafts the engine makes inside its window
+        let own = if inside { (room - 1).min(lim.depth) } else { 0 };
         let mut win = vec![feed];
         win.extend_from_slice(&drafts);
-        let toks = if drafts.is_empty() {
+        let toks = if drafts.is_empty() && own == 0 {
             let tok = if fast {
                 en.forward_greedy(st, feed)?
             } else if dev_top {
@@ -720,9 +743,9 @@ impl Server<'_> {
             };
             vec![tok]
         } else {
-            let lenient = q.lenient.unwrap_or_else(lenient_default).clamp(0.0, 1.0) as f64;
+            let lenient = q.lenient.unwrap_or_else(|| if lang().nemo { 0.0 } else { lenient_default() }).clamp(0.0, 1.0) as f64;
             let spec = Spec { q, fast, dev_top, lp: false, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature) };
-            spec.window(en, st, &mut win, 0, seq, &nd.qd, rng, &mut Lenient::default(), &mut None, &mut [0f64; 4])?.0
+            spec.window(en, st, &mut win, own, seq, &nd.qd, rng, &mut Lenient::default(), &mut None, &mut [0f64; 4])?.0
         };
         let keep = toks.len(); // the state holds win[..keep]
         sess.held.extend_from_slice(&win[..keep]);
@@ -737,7 +760,7 @@ impl Server<'_> {
         } else {
             None
         };
-        if end.is_none() && lim.depth > 0 {
+        if end.is_none() && lim.depth > 0 && !inside {
             let w: &[u32] = if drafts.is_empty() { &[] } else { &win };
             nd.next(en, st, w, if drafts.is_empty() { 0 } else { keep }, tok, lim, dq.as_ref(), rng)?;
         }

@@ -22,6 +22,7 @@ impl Nemo<'_> {
     }
     /// Empties the conversation in place.
     pub fn reset(&self, st: &mut State) -> R<()> {
+        self.unpark(st)?;
         for c in 0..2 {
             self.on(c)?;
             for (a, b) in st.side[c].gdp.iter_mut().flatten() {
@@ -74,6 +75,7 @@ impl Nemo<'_> {
     }
     /// All logits of row `r` of the last window.
     pub fn logits_row(&self, st: &mut State, r: usize) -> R<Vec<f32>> {
+        self.unpark(st)?;
         if r >= st.alive {
             return Err(format!("row {r} of {}", st.alive));
         }
@@ -103,6 +105,7 @@ impl Nemo<'_> {
         v
     }
     pub fn checkpoint(&self, st: &mut State) -> R<TpCheckpoint> {
+        self.unpark(st)?;
         let kept = st.kept.filter(|&k| k > 0).ok_or("nothing to keep a checkpoint of")?;
         let mut pin = vec![];
         for c in 0..2 {
@@ -126,11 +129,91 @@ impl Nemo<'_> {
         let b = pin.pop().unwrap();
         Ok(TpCheckpoint::of_nemo(st.pos, [pin.pop().unwrap(), b], st.last.clone(), kept))
     }
+    /// (device address, bytes) of all a conversation at `pos` consists of on card `c`.
+    fn held(st: &mut State, c: usize) -> Vec<(usize, usize)> {
+        let (pos, kept) = (st.pos, st.kept.unwrap_or(0));
+        if kept == 0 {
+            return vec![];
+        }
+        let mut v: Vec<_> = Self::banks(st, c, kept).into_iter().map(|b| (b.0 as usize, 4 * b.1)).collect();
+        for (a, b, i) in st.side[c].dsa.iter().flatten() {
+            v.extend([(a.as_ptr() as usize, 2 * pos * AD), (b.as_ptr() as usize, 2 * pos * AD), (i.as_ptr() as usize, 2 * pos * ID)]);
+        }
+        v
+    }
+    /// Moves the conversation to RAM and gives its slots back to the experts; whatever comes next brings it back. False: too little RAM.
+    pub fn park(&self, st: &mut State) -> R<bool> {
+        if st.aside.is_some() {
+            return Ok(true);
+        }
+        let list = [Self::held(st, 0), Self::held(st, 1)];
+        let bytes = list.each_ref().map(|l| l.iter().map(|x| x.1).sum::<usize>());
+        let free = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| m.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().split(' ').next()?.parse::<usize>().ok())).unwrap_or(0) << 10;
+        if free < bytes[0] + bytes[1] + (4 << 30) {
+            return Ok(false);
+        }
+        let two = std::thread::scope(|t| {
+            let job = [0, 1].map(|c| {
+                let l = &list[c];
+                t.spawn(move || -> R<Vec<u8>> {
+                    self.on(c)?;
+                    let mut v = Vec::<u8>::with_capacity(bytes[c]);
+                    for &(p, n) in l {
+                        // SAFETY: room for all of them; the length covers what has been copied
+                        unsafe {
+                            cu::copy_wait(v.as_mut_ptr().add(v.len()).cast(), p as *const _, n).map_err(e)?;
+                            v.set_len(v.len() + n);
+                        }
+                    }
+                    Ok(v)
+                })
+            });
+            job.map(|j| j.join().unwrap())
+        });
+        let [a, b] = two;
+        st.aside = Some([a?, b?]);
+        // the graphs name addresses in the loan
+        st.graphs.clear();
+        st.loan = None;
+        Ok(true)
+    }
+    pub(super) fn unpark(&self, st: &mut State) -> R<()> {
+        if st.aside.is_none() {
+            return Ok(());
+        }
+        let (side, loan) = self.sides(st.cap)?;
+        (st.side, st.loan) = (side, Some(loan));
+        let list = [Self::held(st, 0), Self::held(st, 1)];
+        let aside = st.aside.take().unwrap();
+        std::thread::scope(|t| {
+            let job = [0, 1].map(|c| {
+                let (l, v) = (&list[c], &aside[c]);
+                t.spawn(move || -> R<()> {
+                    self.on(c)?;
+                    let mut at = 0;
+                    for &(p, n) in l {
+                        // SAFETY: the same list, for the new loan
+                        unsafe { cu::copy_wait(p as *mut _, v[at..][..n].as_ptr().cast(), n).map_err(e)? };
+                        at += n;
+                    }
+                    Ok(())
+                })
+            });
+            job.map(|j| j.join().unwrap()).into_iter().collect::<R<()>>()
+        })
+    }
+    /// Bytes per card that another conversation of the engine's length would still leave above half of the experts' slots.
+    pub fn room(&self) -> R<usize> {
+        let mut t = self.tier.lock().unwrap();
+        t.reclaim()?;
+        Ok((t.free() / 2).saturating_sub(self.state_slots(self.cap)? + self.slots / 2) * k::slot_bytes(FF))
+    }
     pub fn checkpoint_fits(st: &State, ck: &TpCheckpoint) -> bool {
         ck.nemo().is_some() && ck.pos <= st.cap
     }
     /// Back to where `ck` was taken; the conversation must have gone on from there.
     pub fn restore(&self, st: &mut State, ck: &TpCheckpoint) -> R<()> {
+        self.unpark(st)?;
         let (pin, last, kept) = ck.nemo().ok_or("another engine's checkpoint")?;
         for c in 0..2 {
             self.on(c)?;

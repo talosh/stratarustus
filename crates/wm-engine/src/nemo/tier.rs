@@ -40,6 +40,18 @@ struct Copy {
     place: usize,
     id: usize,
 }
+/// Slots lent for something else than experts, on both cards: given back when this is dropped, which only happens when no card uses them any more.
+pub struct Loan {
+    /// first place, places
+    pub at: (usize, usize),
+    back: Back,
+}
+type Back = Arc<std::sync::Mutex<Vec<(usize, usize)>>>;
+impl Drop for Loan {
+    fn drop(&mut self) {
+        self.back.lock().unwrap().push(self.at);
+    }
+}
 pub struct Tier {
     mv: Arc<Mover>,
     jobs: Option<mpsc::Sender<Copy>>,
@@ -55,6 +67,9 @@ pub struct Tier {
     /// half in a place; usize::MAX: empty, or a copy is under way
     owner: Vec<usize>,
     empty: Vec<usize>,
+    /// places lent; those of dropped loans
+    lent: Vec<(usize, usize)>,
+    back: Back,
     /// halves to bring back into slots that were lent, the hottest last
     refill: Vec<usize>,
     /// how many places to keep empty
@@ -82,7 +97,8 @@ fn var(n: &str, d: f64) -> f64 {
 }
 impl Tier {
     /// Packs all experts of the blocks `moe` into RAM and `slots` of them into VRAM: the most used ones by `uses` (tokens, then uses per expert; empty: unknown).
-    pub fn load(s: &Src, moe: &[usize], devs: [i32; 2], slots: usize, uses: &[f32]) -> R<Tier> {
+    /// `extra` more slots stay empty, for what `lend` will be asked for first.
+    pub fn load(s: &Src, moe: &[usize], devs: [i32; 2], slots: usize, extra: usize, uses: &[f32]) -> R<Tier> {
         let n = moe.len() * EXPERTS;
         let src: Vec<(&[u8], &[u8])> = moe
             .iter()
@@ -122,7 +138,7 @@ impl Tier {
             let on = |c: usize| { cu::set_device(devs[c]).map_err(e)?; f(c) };
             Ok([on(0)?, on(1)?])
         };
-        let vram = two(&|_| DeviceBuffer::new(2 * slots * HALF).map_err(e))?;
+        let vram = two(&|_| DeviceBuffer::new(2 * (slots + extra) * HALF).map_err(e))?;
         let ev = || -> R<[Event; 2]> {
             let on = |c: usize| { cu::set_device(devs[c]).map_err(e)?; Event::new().map_err(e) };
             Ok([on(0)?, on(1)?])
@@ -149,8 +165,8 @@ impl Tier {
         slot.as_mut_slice().fill(-1);
         let mut t = Tier {
             mv, jobs: Some(jobs), thread: Some(thread), cpu: Pool::new(var("WM_NEMO_THREADS", cores as f64) as usize), vram, slot, n, place: vec![-1; 2 * n], first, cold: vec![],
-            owner: vec![usize::MAX; 2 * slots],
-            empty: vec![], refill: vec![], spare: var("WM_NEMO_SPARE", 48.0) as usize, floor: 0.0,
+            owner: vec![usize::MAX; 2 * (slots + extra)],
+            empty: (2 * slots..2 * (slots + extra)).collect(), lent: vec![], back: Default::default(), refill: vec![], spare: var("WM_NEMO_SPARE", 48.0) as usize, floor: 0.0,
             // what steady use at the known rate would have left
             heat: uses.iter().map(|u| (u / tokens.max(1.0)) as f64 * hl / std::f64::consts::LN_2).collect(), uses, tokens, unit: 1.0,
             hl, gain: var("WM_NEMO_GAIN", 3.0), flying: vec![], ids: (0..FLIGHT).collect(), copies: 0,
@@ -187,6 +203,10 @@ impl Tier {
     }
     /// Gives up the slots from `n` on (to measure a smaller card without loading again). Between tokens.
     pub fn limit(&mut self, n: usize) -> R<()> {
+        self.reclaim()?;
+        if !self.lent.is_empty() {
+            return Err("slots are lent".into());
+        }
         self.cold.clear();
         while !self.flying.is_empty() {
             self.arrivals()?;
@@ -210,20 +230,34 @@ impl Tier {
     }
     /// Lends the last `n` slots, on both cards; what is in them and worth more than what is elsewhere moves there. Returns the first place. Between windows;
     /// `give_back` must follow before the next.
-    pub fn lend(&mut self, n: usize) -> R<usize> {
+    pub fn lend(&mut self, n: usize) -> R<Loan> {
+        self.reclaim()?;
         self.cold.clear();
         self.refill.clear();
         while !self.flying.is_empty() {
             self.arrivals()?;
         }
-        let first = self.owner.len().checked_sub(2 * n).filter(|&f| f > 0).ok_or(format!("{n} slots wanted for reading a prompt, there are {}", self.owner.len() / 2))?;
-        self.empty.retain(|&s| s < first);
-        let hot = |t: &Tier, r: std::ops::Range<usize>| -> Vec<(f64, usize)> {
-            let mut v: Vec<_> = r.filter(|&s| t.owner[s] != usize::MAX).map(|s| (t.worth(t.owner[s]), s)).collect();
+        if self.free() < 2 * n + self.owner.len() / 4 {
+            return Err(format!("{n} slots wanted, {} of {} are left to the experts", self.free() / 2, self.owner.len() / 2));
+        }
+        // the last gap between loans that is large enough
+        let mut end = self.owner.len();
+        self.lent.sort_unstable();
+        for &(at, len) in self.lent.iter().rev() {
+            if end - (at + len) >= 2 * n {
+                break;
+            }
+            end = at;
+        }
+        let first = end.checked_sub(2 * n).ok_or(format!("no {n} slots side by side"))?;
+        let mine = first..end;
+        self.empty.retain(|s| !mine.contains(s));
+        let hot = |t: &Tier, inside: bool| -> Vec<(f64, usize)> {
+            let mut v: Vec<_> = (0..t.owner.len()).filter(|&s| t.owner[s] != usize::MAX && mine.contains(&s) == inside).map(|s| (t.worth(t.owner[s]), s)).collect();
             v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             v
         };
-        let (mut rest, moving) = (hot(self, 0..first), hot(self, first..self.owner.len()));
+        let (mut rest, moving) = (hot(self, false), hot(self, true));
         for (h, s) in moving {
             let x = std::mem::replace(&mut self.owner[s], usize::MAX);
             self.put_at(x, -1);
@@ -248,22 +282,33 @@ impl Tier {
             cu::set_device(self.mv.devs[c]).map_err(e)?;
             cu::stream_synchronize().map_err(e)?;
         }
-        Ok(first)
+        self.lent.push((first, 2 * n));
+        Ok(Loan { at: (first, 2 * n), back: self.back.clone() })
+    }
+    /// Places that are not lent.
+    pub fn free(&self) -> usize {
+        self.owner.len() - self.lent.iter().map(|l| l.1).sum::<usize>()
     }
     /// The lent slots are free again: what is worth most goes there, and into the places of residents that are worth less by more than `gain`. As many copies as can be
     /// under way start now, the others beside the next windows (NM44).
-    pub fn give_back(&mut self, n: usize) -> R<()> {
+    pub fn reclaim(&mut self) -> R<()> {
+        let back = std::mem::take(&mut *self.back.lock().unwrap());
+        if back.is_empty() {
+            return Ok(());
+        }
         self.cold.clear();
         for c in 0..2 {
             cu::set_device(self.mv.devs[c]).map_err(e)?;
             // staging copies
             Event::new().and_then(|v| v.record_on(self.mv.streams[c]).and_then(|_| v.synchronize())).map_err(e)?;
         }
-        let all = self.owner.len();
-        self.empty.extend(all - 2 * n..all);
+        for (at, n) in back {
+            self.lent.retain(|l| l.0 != at);
+            self.empty.extend(at..at + n);
+        }
         // W2 counts here as if its W1 were in VRAM: that one is worth more and comes before it
         let mut hot: Vec<(f64, usize)> = (0..2 * self.n).filter(|&h| self.place[h] < 0).map(|h| (if h < self.n { self.worth(h) } else { self.heat[h - self.n] }, h)).collect();
-        let most = (4 * n + self.empty.len()).min(hot.len());
+        let most = (2 * self.empty.len()).min(hot.len());
         if most < hot.len() {
             hot.select_nth_unstable_by(most, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             hot.truncate(most);
@@ -332,6 +377,7 @@ impl Tier {
     }
     /// A window of `rows` tokens starts: copies that have arrived count from now on.
     pub fn tick(&mut self, rows: usize) -> R<()> {
+        self.reclaim()?;
         self.unit *= 2f64.powf(rows as f64 / self.hl);
         if self.unit > 1e12 {
             self.heat.iter_mut().for_each(|h| *h /= self.unit);

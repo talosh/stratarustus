@@ -913,6 +913,7 @@ impl<'a> AnyEngine<'a> {
     pub fn new_state_opts(&self, cap: usize, opts: StateOpts) -> R<AnyState> {
         match self {
             AnyEngine::Tp(en) => Ok(AnyState::Tp(en.new_state_opts(cap, opts)?)),
+            AnyEngine::Nemo(en) => Ok(AnyState::Nemo(en.new_state(cap)?)),
             _ => Err("no background sessions with this engine".into()),
         }
     }
@@ -939,6 +940,7 @@ impl<'a> AnyEngine<'a> {
     pub fn park(&self, st: &mut AnyState) -> R<bool> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.park(s),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.park(s),
             _ => Ok(false),
         }
     }
@@ -953,6 +955,7 @@ impl<'a> AnyEngine<'a> {
     pub fn free_mem(&self) -> R<Vec<usize>> {
         match self {
             AnyEngine::Tp(en) => Ok(en.free_mem()?.to_vec()),
+            AnyEngine::Nemo(en) => Ok(vec![en.room()?; 2]),
             _ => Ok(vec![]),
         }
     }

@@ -283,11 +283,13 @@ impl<'a> Nemo<'a> {
         if toks.is_empty() {
             return Ok(Read::default());
         }
+        self.unpark(st)?;
         let n = chunk.min(toks.len()).next_multiple_of(ROWS);
         let mut tier = self.tier.lock().unwrap();
         let bytes = Desk::new(0, n, st.cap).1;
         let slots = bytes.div_ceil(SLOT) + BATCHES * BATCH;
-        let first = tier.lend(slots)?;
+        let loan = tier.lend(slots)?;
+        let first = loan.at.0;
         let r = (|| {
             let desk = [0, 1].map(|c| Desk::new(self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2), n, st.cap).0);
             let marks = |c: usize| -> R<Marks> {
@@ -329,7 +331,8 @@ impl<'a> Nemo<'a> {
             }
             Ok(rd.stat)
         })();
-        tier.give_back(slots)?;
+        drop(loan);
+        tier.reclaim()?;
         r
     }
 }

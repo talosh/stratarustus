@@ -559,6 +559,12 @@ impl<T: Copy> DeviceBuffer<T> {
         }
         Ok(v)
     }
+    /// A buffer inside memory somebody else owns; dropping it frees nothing.
+    /// # Safety
+    /// `ptr` holds `len` elements of T for as long as the buffer is used.
+    pub unsafe fn view(ptr: *mut T, len: usize) -> Self {
+        DeviceBuffer { ptr: ptr.cast(), len, acct: mem::VIEW, _t: std::marker::PhantomData }
+    }
     /// Host -> device copy into the start of this buffer.
     pub fn copy_from(&mut self, h: &[T]) -> Result<()> {
         assert!(h.len() <= self.len);
@@ -643,8 +649,11 @@ impl<T: Copy> DeviceBuffer<T> {
 
 impl<T: Copy> Drop for DeviceBuffer<T> {
     fn drop(&mut self) {
+        if self.acct == mem::VIEW {
+            return;
+        }
         mem::sub_dev(self.acct, self.len.max(1) * std::mem::size_of::<T>());
-        if self.acct != mem::VIEW && self.acct & mem::ARENA_BIT != 0 {
+        if self.acct & mem::ARENA_BIT != 0 {
             mem::arena_free(self.ptr);
         } else {
             unsafe { sys::cudaFree(self.ptr) };
@@ -923,6 +932,13 @@ pub fn copy_d2d_async<T: Copy>(dst: &mut DeviceBuffer<T>, src: &DeviceBuffer<T>)
 /// Both ends are that large and stay as they are until the stream has run the copy.
 pub unsafe fn copy_raw(dst: *mut c_void, src: *const c_void, n: usize) -> Result<()> {
     ck(sys::cudaMemcpyAsync(dst, src, n, 4, cur_stream()))
+}
+
+/// Copies `n` bytes between any two memories, plain host memory included, and waits for them.
+/// # Safety
+/// Both ends are that large.
+pub unsafe fn copy_wait(dst: *mut c_void, src: *const c_void, n: usize) -> Result<()> {
+    ck(sys::cudaMemcpy(dst, src, n, 4))
 }
 
 /// `copy_raw` on stream `s`.

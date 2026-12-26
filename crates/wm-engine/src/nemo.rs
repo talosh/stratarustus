@@ -514,7 +514,11 @@ impl Window {
 pub struct State {
     /// dropped before the buffers they use
     graphs: Vec<(Key, [Graph; 2])>,
+    /// views into the loan
     side: [Side; 2],
+    loan: Option<tier::Loan>,
+    /// parked: what each card held; there is no loan then
+    aside: Option<[Vec<u8>; 2]>,
     ints: PinnedHost<i32>,
     /// per MoE call: the routing, the experts' input, the CPU's share; `told` / `ready`: the number of the window they belong to
     ids_h: PinnedHost<i32>,
@@ -570,6 +574,93 @@ fn atom(p: &PinnedHost<i32>, i: usize) -> &AtomicI32 {
     unsafe { AtomicI32::from_ptr(p.as_slice()[i..].as_ptr() as *mut i32) }
 }
 
+/// Zeroed memory on the current card, handed out from the front; `base` 0: only counts.
+struct Arena {
+    base: usize,
+    at: std::cell::Cell<usize>,
+    end: usize,
+}
+impl Arena {
+    fn of<T: Copy + Default + PartialEq>(&self, v: T, n: usize) -> R<DeviceBuffer<T>> {
+        let at = self.at.get().next_multiple_of(256);
+        self.at.set(at + n * std::mem::size_of::<T>());
+        if self.at.get() > self.end {
+            return Err(format!("a conversation needs more than its {} bytes", self.end));
+        }
+        // SAFETY: inside the loan the state holds; nothing is read or written when only counting
+        let mut b = unsafe { DeviceBuffer::view((self.base + at) as *mut T, n) };
+        if self.base != 0 && v != T::default() {
+            b.copy_from(&vec![v; n]).map_err(e)?;
+        }
+        Ok(b)
+    }
+    fn f(&self, n: usize) -> R<Fb> {
+        self.of(0f32, n)
+    }
+    fn pin<T: Copy>(&self, n: usize) -> R<PinnedHost<T>> {
+        PinnedHost::new(if self.base == 0 { 1 } else { n }).map_err(e)
+    }
+}
+/// A card's part of a conversation of `cap` tokens, laid out in `a`.
+fn lay(cd: &Card, peer: bool, cap: usize, a: &Arena) -> R<Side> {
+    let gdp = |b: &Block| matches!(b.mix, Mix::Gdp { .. });
+    let cache = || -> R<Option<(Cache, Cache, Cache)>> { Ok(Some((a.of(0u16, cap * AD)?, a.of(0u16, cap * AD)?, a.of(0u16, cap * ID)?))) };
+    Ok(Side {
+        gdp: cd.blocks.iter().map(|b| if gdp(b) { Ok(Some((a.f(WIN * 3 * CH)?, a.f(WIN * NH * DV * DK)?))) } else { Ok(None) }).collect::<R<_>>()?,
+        dsa: cd.blocks.iter().map(|b| if gdp(b) { Ok(None) } else { cache() }).chain(cd.draft.iter().map(|_| cache())).collect::<R<_>>()?,
+        step: a.of(0, INTS)?,
+        h: a.f(WIN * STREAMS * DIM)?,
+        x: a.f(WIN * DIM)?,
+        u: a.f(WIN * (CH + NH * (DV + 1 + HH)).max(NA * AD).max(12288 / 2))?,
+        o: a.f(WIN * (NH * DV).max(NA * AD))?,
+        part: a.f(WIN * DIM)?,
+        rx: if peer {
+            Rx::Card(a.of(-1, 2 * WIN * DIM)?)
+        } else {
+            let mut h = a.pin(2 * WIN * DIM)?;
+            h.as_mut_slice().fill(-1);
+            Rx::Host(h)
+        },
+        logit: a.f(WIN * EXPERTS)?,
+        ids: a.of(0, WIN * TOP)?,
+        w: a.f(WIN * TOP)?,
+        lat: a.f(WIN * LATENT)?,
+        slot: a.of(-1, WIN * TOP)?,
+        ea: a.f(WIN * TOP * FF)?,
+        ep: a.f(WIN * TOP * 8 * LATENT)?,
+        ye: a.f(WIN * LATENT)?,
+        yn: a.f(WIN * LATENT)?,
+        r: a.f(WIN * DIM)?,
+        iq: a.f(WIN * DIM.max(2 * AD + ID))?,
+        iw: a.f(WIN * IHEADS)?,
+        score: a.f(WIN * cap.max(DSA_TOPK))?,
+        sel: a.of(0, WIN * DSA_TOPK)?,
+        aw: a.f(WIN * NA * DSA_TOPK)?,
+        ap: a.f(WIN * NA * PARTS * (AD + 2))?,
+        head: a.f(WIN * VOCAB / 2)?,
+        wide: a.f(WIN * VOCAB / 2)?,
+        most: a.of(0, k::MOST)?,
+        top_ws: a.of(0, cu::topk_ws_len(WIN))?,
+        top_bad: a.of(0, WIN)?,
+        top_bad_h: a.pin(WIN)?,
+        top_v: a.pin(WIN * TOP_MAX)?,
+        top_i: a.pin(WIN * TOP_MAX)?,
+        best: a.f(WIN * 4 * 64)?,
+        fin: a.f(WIN * DIM)?,
+        dr: a.f(WIN * DIM)?,
+        dh: a.f(DIM)?,
+        head_h: a.pin(WIN * VOCAB / 2)?,
+        taps_h: a.pin(BLOCKS * WIN * STREAMS * DIM)?,
+    })
+}
+fn state_slots(cards: &[Card; 2], peer: bool, cap: usize) -> R<usize> {
+    let a = Arena { base: 0, at: Default::default(), end: usize::MAX };
+    lay(&cards[0], peer, cap, &a)?;
+    let n = a.at.get();
+    a.at.set(0);
+    lay(&cards[1], peer, cap, &a)?;
+    Ok(n.max(a.at.get()).div_ceil(k::slot_bytes(FF)))
+}
 impl<'a> Nemo<'a> {
     /// `cap`: the longest conversation to leave room for. `uses`: what `uses()` returned in an earlier run, to start with the right experts in VRAM (may be empty).
     pub fn load(files: &'a [GgufFile], devs: [i32; 2], cap: usize, uses: &[f32]) -> R<Self> {
@@ -600,7 +691,9 @@ impl<'a> Nemo<'a> {
         if let Some(n) = std::env::var("WM_NEMO_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) {
             slots = slots.min(n);
         }
-        let tier = tier::Tier::load(&s, &moe, devs, slots, uses)?;
+        // the first conversation's memory lies behind the experts
+        let extra = state_slots(&cards, peer, cap)?;
+        let tier = tier::Tier::load(&s, &moe, devs, slots, extra, uses)?;
         let pool = [tier.vram[0].as_ptr() as usize, tier.vram[1].as_ptr() as usize];
         let (raw, ty, _) = s.raw("token_embd.weight")?;
         if ty != BF16 {
@@ -630,62 +723,28 @@ impl<'a> Nemo<'a> {
         format!("NemoChonk on cards {:?}, {}; {} of {} experts in VRAM", self.devs, if self.peer { "NVLink" } else { "exchange through the host" }, self.slots, self.moe.len() * EXPERTS)
     }
     /// An empty conversation of up to `cap` tokens.
-    pub fn new_state(&self, cap: usize) -> R<State> {
+    /// Slots a conversation of `cap` tokens takes on each card.
+    pub fn state_slots(&self, cap: usize) -> R<usize> {
+        state_slots(&self.cards, self.peer, cap)
+    }
+    /// Memory for a conversation, from the experts' slots: empty, as `new_state` leaves it.
+    fn sides(&self, cap: usize) -> R<([Side; 2], tier::Loan)> {
+        let loan = self.tier.lock().unwrap().lend(self.state_slots(cap)?)?;
+        let bytes = loan.at.1 * (k::slot_bytes(FF) / 2);
         let side = |c: usize| -> R<Side> {
             cu::set_device(self.devs[c]).map_err(e)?;
-            let u16z = |n: usize| dev(&vec![0u16; n]);
-            let gdp = |b: &Block| matches!(b.mix, Mix::Gdp { .. });
-            let cache = || -> R<Option<(Cache, Cache, Cache)>> { Ok(Some((u16z(cap * AD)?, u16z(cap * AD)?, u16z(cap * ID)?))) };
-            let cd = &self.cards[c];
-            Ok(Side {
-                gdp: cd.blocks.iter().map(|b| if gdp(b) { Ok(Some((zeros(WIN * 3 * CH)?, zeros(WIN * NH * DV * DK)?))) } else { Ok(None) }).collect::<R<_>>()?,
-                dsa: cd.blocks.iter().map(|b| if gdp(b) { Ok(None) } else { cache() }).chain(cd.draft.iter().map(|_| cache())).collect::<R<_>>()?,
-                step: dev(&[0i32; INTS])?,
-                h: zeros(WIN * STREAMS * DIM)?,
-                x: zeros(WIN * DIM)?,
-                u: zeros(WIN * (CH + NH * (DV + 1 + HH)).max(NA * AD).max(12288 / 2))?,
-                o: zeros(WIN * (NH * DV).max(NA * AD))?,
-                part: zeros(WIN * DIM)?,
-                rx: if self.peer {
-                    Rx::Card(dev(&vec![-1i32; 2 * WIN * DIM])?)
-                } else {
-                    let mut h = PinnedHost::new(2 * WIN * DIM).map_err(e)?;
-                    h.as_mut_slice().fill(-1);
-                    Rx::Host(h)
-                },
-                logit: zeros(WIN * EXPERTS)?,
-                ids: dev(&[0i32; WIN * TOP])?,
-                w: zeros(WIN * TOP)?,
-                lat: zeros(WIN * LATENT)?,
-                slot: dev(&[-1i32; WIN * TOP])?,
-                ea: zeros(WIN * TOP * FF)?,
-                ep: zeros(WIN * TOP * 8 * LATENT)?,
-                ye: zeros(WIN * LATENT)?,
-                yn: zeros(WIN * LATENT)?,
-                r: zeros(WIN * DIM)?,
-                iq: zeros(WIN * DIM.max(2 * AD + ID))?,
-                iw: zeros(WIN * IHEADS)?,
-                score: zeros(WIN * cap.max(DSA_TOPK))?,
-                sel: dev(&[0i32; WIN * DSA_TOPK])?,
-                aw: zeros(WIN * NA * DSA_TOPK)?,
-                ap: zeros(WIN * NA * PARTS * (AD + 2))?,
-                head: zeros(WIN * VOCAB / 2)?,
-                wide: zeros(WIN * VOCAB / 2)?,
-                most: dev(&vec![0i32; k::MOST])?,
-                top_ws: dev(&vec![0i32; cu::topk_ws_len(WIN)])?,
-                top_bad: dev(&[0i32; WIN])?,
-                top_bad_h: PinnedHost::new(WIN).map_err(e)?,
-                top_v: PinnedHost::new(WIN * TOP_MAX).map_err(e)?,
-                top_i: PinnedHost::new(WIN * TOP_MAX).map_err(e)?,
-                best: zeros(WIN * 4 * 64)?,
-                fin: zeros(WIN * DIM)?,
-                dr: zeros(WIN * DIM)?,
-                dh: zeros(DIM)?,
-                head_h: PinnedHost::new(WIN * VOCAB / 2).map_err(e)?,
-                taps_h: PinnedHost::new(BLOCKS * WIN * STREAMS * DIM).map_err(e)?,
-            })
+            let base = self.pool[c] + loan.at.0 * (k::slot_bytes(FF) / 2);
+            // SAFETY: the loan's places on this card
+            unsafe { DeviceBuffer::<u8>::view(base as *mut u8, bytes) }.zero_async().map_err(e)?;
+            let s = lay(&self.cards[c], self.peer, cap, &Arena { base, at: Default::default(), end: bytes })?;
+            cu::stream_synchronize().map_err(e)?;
+            Ok(s)
         };
-        let side = [side(0)?, side(1)?];
+        let two = [side(0)?, side(1)?];
+        Ok((two, loan))
+    }
+    pub fn new_state(&self, cap: usize) -> R<State> {
+        let (side, loan) = self.sides(cap)?;
         let flags = |n: usize| -> R<PinnedHost<i32>> {
             let mut h = PinnedHost::new(n).map_err(e)?;
             h.as_mut_slice().fill(0);
@@ -696,6 +755,8 @@ impl<'a> Nemo<'a> {
         Ok(State {
             graphs: vec![],
             side,
+            loan: Some(loan),
+            aside: None,
             ints: flags(INTS)?,
             ids_h: flags(m * WIN * TOP)?,
             w_h: host(m * WIN * TOP)?,
@@ -741,7 +802,7 @@ impl<'a> Nemo<'a> {
     /// From now on at most `n` experts in VRAM.
     pub fn limit(&mut self, n: usize) -> R<()> {
         self.slots = self.slots.min(n);
-        self.tier.lock().unwrap().limit(n)
+        self.tier.lock().unwrap().limit(self.slots + self.state_slots(self.cap)?)
     }
     /// Experts that would fit on cards of `mib` MiB.
     pub fn slots_for(&self, mib: usize) -> R<usize> {
@@ -750,7 +811,7 @@ impl<'a> Nemo<'a> {
             self.on(c)?;
             let (free, total) = cu::mem_info();
             // free now + this pool = free before it was made
-            n = n.min((free + self.slots * k::slot_bytes(FF)).saturating_sub(total.saturating_sub(mib << 20) + reserve(self.cap)) / k::slot_bytes(FF));
+            n = n.min((free + (self.slots + self.state_slots(self.cap)?) * k::slot_bytes(FF)).saturating_sub(total.saturating_sub(mib << 20) + reserve(self.cap)) / k::slot_bytes(FF));
         }
         Ok(n)
     }
@@ -849,6 +910,7 @@ impl<'a> Nemo<'a> {
     /// Feed `given` tokens and as many drafts behind them as asked for (fewer when the drafter has nothing to go on or the conversation is nearly full), at most
     /// `WIN` in all. `State::keep` must follow.
     pub fn window(&self, st: &mut State, given: &[u32], ask: Ask) -> R<Window> {
+        self.unpark(st)?;
         let kept = st.kept.ok_or("the last window's rows were not kept or dropped")?;
         if given.is_empty() || given.len() > WIN || st.pos + given.len() > st.cap || given.iter().any(|&t| t as usize >= VOCAB) {
             return Err(format!("{} tokens at position {} of {}", given.len(), st.pos, st.cap));

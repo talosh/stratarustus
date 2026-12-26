@@ -1684,7 +1684,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         bg: bg::Bg::new(),
     };
     if nemo {
-        s.bg.cfg.sessions = 0; // no background sessions with this engine yet
+        s.bg.cfg.for_nemo();
     }
     s.fresh_state()?;
     s.out.line(&format!(
