@@ -11,13 +11,14 @@ export STRATA_SEAMLESS_PREWARM=1 STRATA_SEAMLESS_DROP_RATIO=2 STRATA_SEAMLESS_OR
 # When: a compaction starts at 116K of 192K and has 49K tokens of room before it must switch early (URGENT), 60K before a request waits for it (HOLD)
 export STRATA_SEAMLESS_START=118784 STRATA_SEAMLESS_URGENT=167936 STRATA_SEAMLESS_HOLD=0.91
 # How fast: what is left is counted by phase with Nemo's rates in tokens per second of the engine's time (writing: 59-92 t/s at half the engine; reading:
-# a piece of 1,024 in 1.06 s); a job's own writing rate replaces the first once it is known
-export STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.25 STRATA_SEAMLESS_PACE_MAX=0.6 STRATA_SEAMLESS_PACE_PHASES=1 STRATA_SEAMLESS_GEN_TPS=80 STRATA_SEAMLESS_PF_TPS=900
+# a piece of 2,048 in 1.6 s, of 1,024 in 1.06); a job's own writing rate replaces the first once it is known
+export STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.25 STRATA_SEAMLESS_PACE_MAX=0.6 STRATA_SEAMLESS_PACE_PHASES=1 STRATA_SEAMLESS_GEN_TPS=80 STRATA_SEAMLESS_PF_TPS=1200
 # What: the first memory is written whole (prompt v2), later ones by their changes (EDIT); no tidying pass then. MEMORY=8192: up to 12,288 tokens; with half
-# of it the model had to cut a third of the memory at once and dropped facts and decisions (UR5K-15)
-export STRATA_SEAMLESS_MEMORY=8192 STRATA_SEAMLESS_PROMPT_FILE=$V/seamless_memory_v2.md STRATA_SEAMLESS_EDIT=1 STRATA_SEAMLESS_LEAVE_OUT=memory STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=0
-# The background reads its prompts in chunks between the foreground's tokens, not in windows of 8 tokens
-export WM_BG_WIN_ROWS=0 WM_BG_CHUNK=1024
+# of it the model had to cut a third of the memory at once and dropped facts and decisions (UR5K-15). LIVE=1: the changes are asked for in the conversation the engine
+# holds, so that only the question is read (5K-16K tokens, not 37K-57K); a second try is made from records, as before (UR5K-26)
+export STRATA_SEAMLESS_MEMORY=8192 STRATA_SEAMLESS_PROMPT_FILE=$V/seamless_memory_v2.md STRATA_SEAMLESS_EDIT=1 STRATA_SEAMLESS_LIVE=1 STRATA_SEAMLESS_LEAVE_OUT=memory STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=0
+# The background reads its prompts in chunks between the foreground's tokens, not in windows of 8 tokens; 2,048 cost a third less a token than 1,024 (UR5K-27)
+export WM_BG_WIN_ROWS=0 WM_BG_CHUNK=2048
 key=$(awk -F= '$1=="CODER_API_KEY"{print $2; exit}' /etc/agentctl/bonsai.env)
 [ -n "$key" ] || { echo "run-nemo: no CODER_API_KEY in /etc/agentctl/bonsai.env" >&2; exit 1; }
 export STRATA_API_KEY="$key" HOME="$P/serve/home" XDG_CONFIG_HOME="$P/serve/home/.config" CUDA_DEVICE_ORDER=PCI_BUS_ID

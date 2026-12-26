@@ -521,6 +521,9 @@ pub struct Job {
     /// UR5K-15: what the update changed; and that changes could not be used, so the memory is written whole
     changes: Option<memory::Changes>,
     whole: bool,
+    /// UR5K-26: the running pass is asked for in the conversation itself; that failed, so the memory is made from records
+    live: bool,
+    records: bool,
     /// share seconds since the running memory began to be written
     write_s: f64,
 }
@@ -679,9 +682,13 @@ impl Seamless {
 
     /// `encode_prompt` of the server: the chat template rendered for `messages`, as token ids.
     fn encode_prompt(&self, messages: &[Value], tools: &[Value], effort: &str) -> Result<Vec<u32>, String> {
+        self.encode_prompt_with(messages, tools, effort, "")
+    }
+
+    fn encode_prompt_with(&self, messages: &[Value], tools: &[Value], effort: &str, end: &str) -> Result<Vec<u32>, String> {
         let messages: Vec<Message> = serde_json::from_value(Value::Array(messages.to_vec())).map_err(|e| format!("unsupported message: {e}"))?;
         let prompt = prompt::render(self.tok(), &messages, tools, effort, true).map_err(|e| e.to_string())?;
-        Ok(self.tok().encode(&prompt.text, &prompt.plain))
+        Ok(self.tok().encode(&(prompt.text + end), &prompt.plain))
     }
 
     fn encode_plain(&self, text: &str) -> usize {
@@ -834,6 +841,8 @@ impl Seamless {
             carried: 0,
             changes: None,
             whole: false,
+            live: false,
+            records: false,
             write_s: 0.0,
         });
         log(&format!(
@@ -996,11 +1005,35 @@ impl Seamless {
         self.encode_prompt(&[json!({"role": "user", "content": body})], &[], crate::dialect::current().lowest())
     }
 
+    /// UR5K-26: the question for the conversation itself, when this pass is asked there: the first one for a memory that is updated by changes.
+    fn live(&self, j: &Job) -> Option<&str> {
+        self.machine.cfg.memory.live.as_deref().filter(|_| !j.records && j.retries == 0 && j.passes == 0 && self.edits(j).is_some())
+    }
+
+    /// The prompt of the request the job was planned from, with the question behind it and no thought before the answer. The engine starts from its checkpoint of
+    /// that request, so it reads the question and little else.
+    fn live_ids(&self, j: &Job, question: &str) -> Result<Vec<u32>, String> {
+        let budget = self.budget(&j.prev);
+        let shown = memory::fit(&self.machine.cfg.memory, &j.prev, budget).0;
+        let question = question.replace("{cut}", &memory::cut_label(&j.base[j.b_view]));
+        let mut messages = j.base.clone();
+        messages.push(json!({"role": "user", "content": memory::edit_body(&question, &shown, budget, &[])}));
+        self.encode_prompt_with(&messages, &j.tools, j.effort, if j.effort == "off" { "" } else { prompt::no_thought() })
+    }
+
     /// `_summary_ids`: the prompt of the job's next pass: every record not yet in the memory if they fit the context together, else an even
     /// part of them. Sets `j.upto` to the first record left for a later pass.
     fn summary_ids(&self, j: &mut Job) -> Result<Vec<u32>, String> {
         let cfg = &self.machine.cfg;
         let limit = cfg.ctx.saturating_sub((cfg.mem_tokens as f64 * 1.5) as usize + 512);
+        j.live = false;
+        if let Some(question) = self.live(j) {
+            let ids = self.live_ids(j, question)?;
+            if ids.len() <= limit {
+                (j.live, j.upto) = (true, j.recs.len());
+                return Ok(ids);
+            }
+        }
         let rest: Vec<String> = j.recs[j.pos..].to_vec();
         let ids = self.summary_prompt(j, &rest)?;
         if ids.len() <= limit {
@@ -1050,15 +1083,19 @@ impl Seamless {
         j.t_pass = Instant::now();
         j.write_s = 0.0;
         if cfg.phases {
-            (j.fed, j.total) = (0, 0);
+            // the engine says what it holds as soon as it takes the job
+            (j.fed, j.total) = if j.live { (j.n_view.min(ids.len()), ids.len()) } else { (0, 0) };
         }
         let seed = g.n + 1000 * j.retries as u64;
         let ids_text: Vec<String> = ids.iter().map(u32::to_string).collect();
+        // in the conversation itself the model would think, or go on with its task
+        let bans: Vec<String> = if j.live { prompt::beginnings(self.tok()).iter().map(|t| format!("{t}:-100")).collect() } else { vec![] };
         self.send(
             g,
             format!(
-                "JOB {jid} gen {} temperature=0.6 top_p=0.95 top_k=20 seed={seed} {}",
+                "JOB {jid} gen {} temperature=0.6 top_p=0.95 top_k=20 seed={seed} {}{}",
                 if self.edits(j).is_some() { cfg.mem_tokens * 3 / 4 } else { (cfg.mem_tokens as f64 * 1.5) as usize },
+                if bans.is_empty() { String::new() } else { format!("logit_bias={} ", bans.join(",")) },
                 ids_text.join(",")
             ),
         );
@@ -1067,9 +1104,13 @@ impl Seamless {
         } else {
             format!(" (part {}: messages {}-{} of {})", j.passes + 1, j.pos + 1, j.upto, j.recs.len())
         };
-        log(&format!("#{} COMPACTING: {} from {} prompt tokens{part}", g.n, if self.edits(j).is_some() { "changes to the memory" } else { "memory" }, ids.len()));
+        if j.live {
+            log(&format!("#{} COMPACTING: changes to the memory, asked in the conversation itself: {} prompt tokens, about {} behind it", g.n, ids.len(), ids.len().saturating_sub(j.n_view)));
+        } else {
+            log(&format!("#{} COMPACTING: {} from {} prompt tokens{part}", g.n, if self.edits(j).is_some() { "changes to the memory" } else { "memory" }, ids.len()));
+        }
         let gone = memory::fit(&cfg.memory, &j.prev, self.budget(&j.prev)).1;
-        if j.masked > 0 && j.passes == 0 && j.retries == 0 {
+        if j.masked > 0 && j.passes == 0 && j.retries == 0 && !j.live {
             log(&format!("#{} {} long tool results left out of the summary prompt", g.n, j.masked));
         }
         if gone > 0 {
@@ -1329,6 +1370,12 @@ impl Seamless {
                         j.tokens.push(t);
                     }
                 }
+                // what it holds of the conversation already (UR5K-26): without this the pace counts all of it as still to read
+                Some("JACK") if j.live && k.len() > 4 => {
+                    j.fed = k[3].parse().unwrap_or(0);
+                    j.total = k[4].parse().unwrap_or(0);
+                    log(&format!("the engine holds {} of the job's {} prompt tokens", j.fed, j.total));
+                }
                 Some("JP") if k.len() > 3 => {
                     j.fed = k[2].parse().unwrap_or(j.fed);
                     j.total = k[3].parse().unwrap_or(j.total);
@@ -1403,6 +1450,15 @@ impl Seamless {
                 let done = j.done.clone().unwrap();
                 let last = done.split_whitespace().last().unwrap_or("");
                 if !done.starts_with("JDONE") || !matches!(last, "stop" | "length") {
+                    if j.live {
+                        // a copy of the whole conversation needs most of the engine's memory; records need less
+                        j.records = true;
+                        log(&format!("#{} the conversation itself could not be asked ({done}): from records", g.n));
+                        return match self.summary_send(g, &mut j) {
+                            Ok(()) => g.job = Some(j),
+                            Err(e) => self.fail(g, j, &e),
+                        };
+                    }
                     return self.fail(g, j, &format!("memory job: {done}"));
                 }
                 let editing = self.edits(&j).is_some();
@@ -1433,9 +1489,9 @@ impl Seamless {
                                 memory::words(&shown),
                                 memory::words(&m)
                             ));
-                            if was_cut || c.odd > 0 {
+                            if was_cut || c.odd > 0 || j.live {
                                 // to see what it wrote
-                                self.journal("changes", &j, g.n, json!({"text": mem, "cut": was_cut}));
+                                self.journal("changes", &j, g.n, json!({"text": mem, "cut": was_cut, "live": j.live}));
                             }
                             j.changes = Some(c);
                             mem = m;
@@ -1477,7 +1533,16 @@ impl Seamless {
                     };
                 }
                 let mem = if cfg.memory.pin {
-                    let (mem, back) = memory::pin(&mem, &j.prev, &memory::STANDING);
+                    let (mem, back) = if j.live {
+                        let said = memory::said(&j.base[(j.prot + 1).min(j.base.len())..], &cfg.memory);
+                        let (mem, back, moved) = memory::pin_said(&mem, &j.prev, &said);
+                        if moved > 0 {
+                            log(&format!("#{} {moved} new standing instructions are not the user's words: kept as decisions", g.n));
+                        }
+                        (mem, back)
+                    } else {
+                        memory::pin(&mem, &j.prev, &memory::STANDING)
+                    };
                     if !back.is_empty() {
                         log(&format!("#{} {} standing instructions were lost or reworded: put back", g.n, back.len()));
                         j.restored.extend(back);

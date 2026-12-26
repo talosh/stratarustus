@@ -23,6 +23,9 @@ pub struct Opts {
     /// UR5K-21, `STRATA_SEAMLESS_LEAVE_OUT=memory`: blocks between these tags in the user's messages are not summarised. chatus puts notes of its own store into
     /// `<memory>`; the model took them for new standing instructions (16 of 22 in one update), which nothing can drop again.
     pub leave_out: Vec<String>,
+    /// UR5K-26, `STRATA_SEAMLESS_LIVE=1` (with `STRATA_SEAMLESS_EDIT=1`): the prompt that asks for the changes in the conversation itself, behind its newest message.
+    /// The engine holds all that comes before it, so only the question is read, not 37K-57K tokens of records.
+    pub live: Option<String>,
 }
 
 impl Opts {
@@ -36,6 +39,7 @@ impl Opts {
             curate_prompt: prompt.unwrap_or_else(|| include_str!("../../../tools/seamless/server/seamless_curate.md").to_string()),
             edit: env_flag("STRATA_SEAMLESS_EDIT").then(|| include_str!("../../../tools/seamless/server/seamless_memory_edit.md").to_string()),
             leave_out: std::env::var("STRATA_SEAMLESS_LEAVE_OUT").unwrap_or_default().split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect(),
+            live: env_flag("STRATA_SEAMLESS_LIVE").then(|| include_str!("../../../tools/seamless/server/seamless_memory_live.md").to_string()),
         }
     }
 
@@ -319,10 +323,74 @@ fn withdrawn(entry: &str) -> bool {
 /// Entries of `previous`'s sections `heads` that `memory` lost come back at the section's end, those it reworded get their old words again. An entry stands as
 /// changed when the new one cites a record the old one did not, and as gone when it is marked `- WITHDRAWN`; such a line is dropped by the next pass.
 pub fn pin(memory: &str, previous: &str, heads: &[&str]) -> (String, Vec<String>) {
+    pin_by(memory, previous, heads, &|new, old| bare(new).1.difference(&bare(old).1).next().is_some())
+}
+
+/// `pin` for a memory whose changes were asked for in the conversation, where no record has an id (UR5K-26): a change of a standing instruction stands when the user
+/// said it, and a new one that the user did not say becomes a decision, which can be dropped again. Returns how many did.
+pub fn pin_said(memory: &str, previous: &str, said: &[HashSet<String>]) -> (String, Vec<String>, usize) {
+    let (memory, back) = pin_by(memory, previous, &STANDING, &|new, old| by_user(new, old, said));
+    let old: Vec<String> = entries(previous, &STANDING).into_iter().filter(|e| e.0 && e.1).map(|e| e.2).collect();
+    let near = |new: &str| old.iter().map(|o| (alike(new, o), o)).max_by(|a, b| a.0.total_cmp(&b.0)).filter(|n| n.0 >= 0.5).map_or("", |n| n.1.as_str());
+    let (mut lines, mut moved) = (vec![], vec![]);
+    for (inside, is_entry, t) in entries(&memory, &STANDING) {
+        let new = inside && is_entry && !says_none(&t) && !withdrawn(&t) && !old.iter().any(|o| bare(&t).0.contains(&bare(o).0));
+        if new && !by_user(&t, near(&t), said) { moved.push(t) } else { lines.push(t) }
+    }
+    if moved.is_empty() {
+        return (memory, back, 0);
+    }
+    let n = moved.len();
+    let head = |l: &String| l.starts_with("## ") && kind(l) == Some(DECISIONS);
+    let at = lines.iter().position(head).unwrap_or_else(|| {
+        lines.push(SECTIONS[DECISIONS].1.to_string());
+        lines.len() - 1
+    });
+    if lines.get(at + 1).is_some_and(|l| l.starts_with("- ") && says_none(l)) {
+        lines.remove(at + 1);
+    }
+    lines.splice(at + 1..at + 1, moved);
+    (lines.join("\n"), back, n)
+}
+
+fn word_set(t: &str) -> HashSet<String> {
+    t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+/// How much of their words two entries share, 0 to 1; citations aside.
+fn alike(a: &str, b: &str) -> f64 {
+    let (a, b) = (word_set(&bare(a).0), word_set(&bare(b).0));
+    a.intersection(&b).count() as f64 / a.union(&b).count().max(1) as f64
+}
+/// Three quarters of the words `new` has and `old` has not stand in one message of the user's.
+fn by_user(new: &str, old: &str, said: &[HashSet<String>]) -> bool {
+    let added = &word_set(&bare(new).0) - &word_set(&bare(old).0);
+    !added.is_empty() && said.iter().any(|m| added.intersection(m).count() * 4 >= added.len() * 3)
+}
+/// The words of each message the user wrote in `messages`, without the client's own notes (`leave_out`).
+pub fn said(messages: &[Value], o: &Opts) -> Vec<HashSet<String>> {
+    messages.iter().filter(|m| role(m) == "user").map(|m| word_set(&o.leave_out.iter().fold(text_of(m), |t, tag| without_blocks(&t, tag)))).collect()
+}
+/// How the question names the first message that stays in view.
+pub fn cut_label(m: &Value) -> String {
+    let short = |t: &str| cut(t, 90);
+    let text = m.get("content").and_then(Value::as_str).unwrap_or("").trim();
+    let call = m["tool_calls"].get(0).map(|c| c.get("function").unwrap_or(c));
+    match (role(m), call) {
+        ("user", _) => format!("the user's message that begins \"{}\"", short(text)),
+        (_, _) if !text.is_empty() => format!("your message that begins \"{}\"", short(text)),
+        (_, Some(f)) => {
+            let args = f.get("arguments").map(|v| v.as_str().map_or_else(|| v.to_string(), String::from)).unwrap_or_default();
+            format!("your call of {} with {}", f["name"].as_str().unwrap_or("a tool"), short(&args))
+        }
+        _ => "your newest messages".into(),
+    }
+}
+
+fn pin_by(memory: &str, previous: &str, heads: &[&str], stands: &dyn Fn(&str, &str) -> bool) -> (String, Vec<String>) {
     let mut now = entries(memory, heads);
     let mut back = vec![];
     for (inside, is_entry, old) in entries(previous, heads) {
-        let (text, ids) = bare(&old);
+        let (text, _) = bare(&old);
         if !inside || !is_entry || text.is_empty() || matches!(text.to_lowercase().as_str(), "none" | "(none)") {
             continue;
         }
@@ -333,18 +401,9 @@ pub fn pin(memory: &str, previous: &str, heads: &[&str]) -> (String, Vec<String>
         if now.iter().any(|e| e.0 && e.1 && bare(&e.2).0.contains(&text)) {
             continue;
         }
-        let set = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect::<HashSet<_>>();
-        let a = set(&text);
-        let near = (0..now.len())
-            .filter(|&i| now[i].0 && now[i].1)
-            .map(|i| {
-                let b = set(&bare(&now[i].2).0);
-                (a.intersection(&b).count() as f64 / a.union(&b).count().max(1) as f64, i)
-            })
-            .max_by(|x, y| x.0.total_cmp(&y.0))
-            .filter(|n| n.0 >= 0.5);
+        let near = (0..now.len()).filter(|&i| now[i].0 && now[i].1).map(|i| (alike(&old, &now[i].2), i)).max_by(|x, y| x.0.total_cmp(&y.0)).filter(|n| n.0 >= 0.5);
         match near {
-            Some((_, i)) if withdrawn(&now[i].2) || bare(&now[i].2).1.difference(&ids).next().is_some() => continue,
+            Some((_, i)) if withdrawn(&now[i].2) || stands(&now[i].2, &old) => continue,
             Some((_, i)) => now[i].2 = old.clone(),
             None => {
                 now.retain(|e| !(e.0 && e.1 && matches!(bare(&e.2).0.to_lowercase().as_str(), "none" | "(none)")));
@@ -385,6 +444,7 @@ const SECTIONS: [(&str, &str); 8] = [
     ("decision", "## Decisions and lessons"),
     ("hypothes", "## Hypotheses (active) and rejected ideas"),
 ];
+const DECISIONS: usize = 6;
 fn kind(name: &str) -> Option<usize> {
     let name = name.trim_start_matches(['#', ' ', '*', '<', '[']).to_lowercase();
     SECTIONS.iter().position(|s| name.starts_with(s.0))
@@ -703,7 +763,7 @@ pub fn keep(memory: &str, previous: &str, budget: usize) -> (String, usize) {
 
 /// `strata-api --memory-step`: one JSON object a line in, one out. {"op": "merge", "messages", "first", "previous", "budget"} -> body;
 /// {"op": "merged", "memory", "previous", "budget", "since"} -> memory, due; {"op": "curate", "memory", "budget"} -> body; {"op": "curated", "memory", "tidy"};
-/// {"op": "edit", "messages", "first", "previous", "budget"} -> body, shown; {"op": "edited", "shown", "text", "cut", "again", "budget"} -> memory, changes or refused; {"op": "keep", "memory", "previous", "budget"} -> memory, kept.
+/// {"op": "edit", "messages", "first", "previous", "budget"} -> body, shown; {"op": "live", "previous", "budget", "kept"} -> body, shown; {"op": "edited", "shown", "text", "cut", "again", "budget"[, "messages": asked in this conversation]} -> memory, changes or refused; {"op": "keep", "memory", "previous", "budget"} -> memory, kept.
 pub fn step(line: &str) -> Result<Value, String> {
     let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
     let s = |k: &str| v[k].as_str().unwrap_or("");
@@ -726,11 +786,23 @@ pub fn step(line: &str) -> Result<Value, String> {
             let (shown, trimmed) = fit(&o, s("previous"), n("budget"));
             json!({"body": edit_body(o.edit.as_deref().ok_or("STRATA_SEAMLESS_EDIT=1")?, &shown, n("budget"), &recs), "shown": shown, "masked": masked, "trimmed": trimmed})
         }
+        "live" => {
+            let (shown, trimmed) = fit(&o, s("previous"), n("budget"));
+            let p = o.live.as_deref().ok_or("STRATA_SEAMLESS_LIVE=1")?.replace("{cut}", &cut_label(&v["kept"]));
+            json!({"body": edit_body(&p, &shown, n("budget"), &[]), "shown": shown, "trimmed": trimmed})
+        }
         "edited" => match update(s("shown"), &crate::jobs::clean_summary(s("text")), v["cut"] == true, v["again"] == true) {
             Ok((mem, mut c)) => {
                 let (mem, kept) = keep(&mem, s("shown"), n("budget"));
                 c.kept = kept;
-                let (mem, back) = if o.pin { pin(&mem, s("shown"), &STANDING) } else { (mem, vec![]) };
+                let (mem, back) = match v["messages"].as_array().filter(|_| o.pin) {
+                    Some(m) => {
+                        let (mem, back, _) = pin_said(&mem, s("shown"), &said(m, &o));
+                        (mem, back)
+                    }
+                    None if o.pin => pin(&mem, s("shown"), &STANDING),
+                    None => (mem, vec![]),
+                };
                 json!({"points_back": crate::jobs::points_back(&mem, s("shown")), "memory": mem, "restored": back, "changes": c})
             }
             Err(why) => json!({"refused": why}),
@@ -797,6 +869,38 @@ mod tests {
         assert!(pin("## Facts\n- x", prev, &STANDING).0.contains("## Standing instructions\n- Never push"));
         assert_eq!(pin("## Standing instructions\n- none", "## Standing instructions\n- Be brief", &STANDING).0, "## Standing instructions\n- Be brief");
         assert_eq!(pin("## Standing instructions\n- none", "## Standing instructions\n- none", &STANDING).1.len(), 0);
+    }
+
+    #[test]
+    fn only_the_user_changes_standing_instructions_in_the_live_way() {
+        let old = "## Standing instructions\n- keep the queue under 40 entries\n- write reports in English [m4]\n- never delete the archive\n## Decisions and lessons\n- none";
+        let user = |t: &str| json!({"role": "user", "content": t});
+        let talk = [user("please keep the queue under 60 entries from today"), json!({"role": "assistant", "content": "I shall write reports in German"}), user("Always answer within one hour, also on weekends.")];
+        let said = said(&talk, &Opts::default());
+        assert_eq!(said.len(), 2);
+        // the user's change stands; the model's own is undone; a new instruction needs the user's words, else it is a decision
+        let new = "## Standing instructions\n- keep the queue under 60 entries from today\n- write reports in German\n- WITHDRAWN: never delete the archive\n- always answer within one hour, also on weekends\n- check the disk space every morning\n## Decisions and lessons\n- none";
+        let (m, back, moved) = pin_said(new, old, &said);
+        assert_eq!((back, moved), (vec!["- write reports in English [m4]".to_string()], 1));
+        assert_eq!(m, "## Standing instructions\n- keep the queue under 60 entries from today\n- write reports in English [m4]\n- WITHDRAWN: never delete the archive\n- always answer within one hour, also on weekends\n## Decisions and lessons\n- check the disk space every morning");
+        // what a client put between its own marks is not the user's
+        let o = Opts { leave_out: vec!["memory".into()], ..Opts::default() };
+        assert!(!super::said(&[user("hello\n<memory>\ncheck the disk space every morning\n</memory>")], &o)[0].contains("disk"));
+        // an update that touches nothing there leaves it as it is
+        assert_eq!(pin_said(old, old, &[]), (old.to_string(), vec![], 0));
+    }
+
+    #[test]
+    fn the_live_question_is_complete() {
+        let p = include_str!("../../../tools/seamless/server/seamless_memory_live.md");
+        let kept = json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"ls\"}"}}]});
+        assert_eq!(cut_label(&kept), "your call of bash with {\"command\": \"ls\"}");
+        assert_eq!(cut_label(&json!({"role": "user", "content": "go  on\nplease"})), "the user's message that begins \"go on please\"");
+        let q = edit_body(&p.replace("{cut}", &cut_label(&kept)), "## Facts and numbers\n- a is 1", 100, &[]);
+        assert!(q.contains("everything before your call of bash") && q.contains("[1] a is 1"));
+        for name in ["{cut}", "{memory}", "{words}", "{budget}", "{size}", "{most}", "{history}"] {
+            assert!(!q.contains(name), "{name}");
+        }
     }
 
     #[test]
