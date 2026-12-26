@@ -27,12 +27,13 @@ Upstream on the same file and cards: 29-35 t/s, prompts 88-119 (NC4). Sampling w
 - **Since 13:11:43: engine `39e199d13766` (NM57 to NM77), server `760f6a9205e0` (UR5K-18 to 22)**; off for 4 min 40 s (L0 on both cards, packing 122 s, a lost memory update done again). Replies 90-130K deep 95 ->
   138 t/s, beside a compaction 43 -> 64 (UR5K-24, same conversation, not interleaved). The first three compactions took 450, 426 and 567 s because good updates were
   refused; a request waited 72 s for the third.
-- **Since 13:50:14 also server `52d42bddebee` (UR5K-23) and `STRATA_SEAMLESS_DROP_RATIO=2` (UR5K-25):** a request waits 2.1 s on average (4.2 before), a step of the agent takes 12 s (19). 19 compactions to 16:26
-  in 239-415 s; six were overtaken by bursts of reading or lost their update, and switched early: waits of 40, 20, 8, 48, 24 and 42 s. Every 3 hours chatus extracts memories (requests of 27,650, 2,649 and
+- **Since 13:50:14 also server `52d42bddebee` (UR5K-23) and `STRATA_SEAMLESS_DROP_RATIO=2` (UR5K-25):** a request waits 2.1 s on average (4.2 before), a step of the agent takes 12 s (19). 32 compactions to 18:08
+  in 219-552 s; twelve were overtaken by bursts of reading or lost their update, and ended early: 90 s of waits an hour, the longest 118 s (#32, two updates refused). Every 3 hours chatus extracts memories (requests of 27,650, 2,649 and
   959 tokens at 16:17): the agent stood still for 41 s. One wait of 59 s at 13:57: a changed thinking level reads the whole conversation again. Back: the
   `.bak-5` files.
 - **Built, not in service:** server `d969f6db82eb`: reading goes on above URGENT (UR5K-29), updates that go astray are stopped (UR5K-28), a larger share for the background (UR5K-30), pieces of 2,048 tokens (UR5K-27),
-  the changes asked for in the conversation the engine holds (UR5K-26). The last two wait for a test with the real model (6 minutes on the cards); the others need a restart of the service.
+  the changes asked for in the conversation the engine holds (UR5K-26). The last two wait for a test with the real model (6 minutes on the cards); the others need a restart of the service (about 40 s) and leave
+  7 to 11 s of waits an hour in the replay of real requests (UR5K-30).
 - Undo: stop, delete `/dev/shm/nemo-q8kxl.experts` (the old packing has another size), the `.bak-4` files in `bin/` and `run-nemo.sh.bak-4`, start (~200 s).
 - **Next log review:** `the memory is updated with` (entries dropped), `the changes cannot be used`, `pace: need`, `a request is waiting`, `starts with .. tokens of the foreground`; time per compaction, waits
   over 10 s, prompt at the switch against 167,936, free card memory (74 MiB at least in the check).
