@@ -1,7 +1,7 @@
 //! Experts of a prompt chunk that only a few rows chose, computed on the CPU: a copy over PCIe would cost more than the work. A thread takes a whole expert with all
 //! its rows, so the weights are read from RAM once and no thread waits for another.
 use super::pool::W1;
-use chonk_cpu::{cols, mx_rows_many};
+use chonk_cpu::{cols, mx_rows_dealt};
 use std::collections::VecDeque;
 use std::sync::{atomic::{AtomicUsize, Ordering::*}, Arc, Condvar, Mutex};
 use wm_ref::nemo::{relu2, INTER, LATENT};
@@ -31,7 +31,7 @@ struct Inner([[f32; INTER]; USERS]);
 unsafe fn work(j: &Job, a: &mut Inner, plans: &mut [cols::Plan]) {
     let n = j.x.len();
     let outs: Vec<*mut f32> = a.0[..n].iter_mut().map(|a| a.as_mut_ptr()).collect();
-    mx_rows_many(j.w, j.w.add(INTER * LATENT / 2), LATENT, INTER, &j.x, &outs);
+    mx_rows_dealt(j.w, (0, INTER, INTER, INTER), &j.x, &outs);
     let mut y = [[0f32; LATENT]; USERS];
     a.0[..n].iter_mut().flatten().for_each(|v| *v = relu2(*v, true));
     plans.iter_mut().zip(&a.0[..n]).for_each(|(p, a)| p.find(a, 0, cols::GROUPS));
@@ -99,17 +99,15 @@ impl Drop for Bulk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nemo::pool::{pack, EXPERT};
+    use crate::nemo::pool::{pack, random, EXPERT};
     #[repr(C, align(64))]
     struct Al([u8; EXPERT]);
     /// Jobs of 1 to 8 rows against the reference's expert.
     #[test]
     fn bulk_matches_the_reference() {
         let mut s = 5u64;
-        let mut r = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 33) as u32 };
-        let mut m = || -> Vec<u8> { (0..INTER * LATENT / 32).flat_map(|_| { let mut b = [0u8; 17]; b.iter_mut().for_each(|b| *b = r() as u8); b[0] = 119 + b[0] % 5; b }).collect() };
-        let ex: Vec<_> = (0..3).map(|_| (m(), m())).collect();
-        let ram: Vec<Box<Al>> = ex.iter().map(|(a, b)| { let mut o = Box::new(Al([0; EXPERT])); pack(a, b, &mut o.0); o }).collect();
+        let ex: Vec<_> = (0..3).map(|_| random(&mut s)).collect();
+        let ram: Vec<Box<Al>> = ex.iter().map(|(a, b)| { let mut o = Box::new(Al([0; EXPERT])); pack(a, b, &mut o.0).unwrap(); o }).collect();
         let x: Vec<f32> = (0..USERS * LATENT).map(|i| wm_ref::nemo::bf(((i * 37 % 101) as f32 - 50.0) * 0.02)).collect();
         let sizes = [1usize, 5, 8];
         let mut y = vec![0f32; 14 * LATENT];

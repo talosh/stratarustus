@@ -8,6 +8,7 @@
 #include "cc.cuh"
 #include "xpack.cuh"
 #include "in8.cuh"
+#include "ex2.cuh"
 
 // Kernels that make a product's inputs write them plain (y), packed for 8-bit matrices (p, in8.cuh; `t` rows in all), or both; a null pointer: not wanted.
 namespace {
@@ -677,7 +678,7 @@ struct Patch {
 __global__ void patch_k(int* table, Patch p) {
     if ((int) threadIdx.x < p.n) table[p.at[threadIdx.x]] = p.v[threadIdx.x];
 }
-// A card's half of an expert is in two places of the pool, W1 and W2, each of ff (384 + 24) bytes; `slot` names both: W1's place in the low 16 bits, W2's in the high ones,
+// A card's half of an expert is in two places of the pool, W1 and W2, each of `half_bytes`; `slot` names both: W1's place in the low 16 bits, W2's in the high ones,
 // 0xffff: not in VRAM. So slot < 0 means that the CPU has something to do (W2 is there only together with W1), and slot = -1 that it has all of it to do.
 // W1: codes [ff][768] (4 bits), exponents [ff][24]. W2 by columns as the host keeps it (chonk-cpu/src/cols.rs): codes
 // [ff][24 tiles][16], a tile = 32 rows, exponents [ff / 32][768]. 32 codes are 16 bytes as ggml has them: byte j holds code j (low) and code 16 + j (high).
@@ -697,13 +698,15 @@ __device__ __forceinline__ void w1_rows(const uint8_t* e, const uint16_t (*xs)[L
     const int r = blockIdx.x * 32 + (threadIdx.x >> 3), l = threadIdx.x & 7;
     // a thread takes a word of each pair of blocks: the 8 threads of a row read 32 bytes side by side, and different banks of xs
     const uint32_t* w = (const uint32_t*) (e + (size_t) r * (LAT / 2)) + l;
-    const uint8_t* sc = e + (size_t) ff * (LAT / 2) + (size_t) r * (LAT / 32) + (l >> 2);
+    const uint2 ex = ((const uint2*) (e + (size_t) ff * (LAT / 2)))[r];
     float s[N] = {};
 #pragma unroll 1
     for (int p = 0; p < LAT / 64; p += 6) {
-        uint32_t v[6], d[6];
+        uint32_t v[6];
+        // the distances of twelve blocks, from this thread's half of the first pair on
+        const uint32_t d = (p ? ex.y : ex.x >> 8) >> 2 * (l >> 2);
 #pragma unroll
-        for (int i = 0; i < 6; ++i) v[i] = w[(p + i) * 8], d[i] = sc[(p + i) * 2];
+        for (int i = 0; i < 6; ++i) v[i] = w[(p + i) * 8];
 #pragma unroll
         for (int i = 0; i < 6; ++i) {
             const uint32_t c = v[i];
@@ -713,7 +716,7 @@ __device__ __forceinline__ void w1_rows(const uint8_t* e, const uint16_t (*xs)[L
             for (int m = 0; m < N; ++m) {
                 const uint2 x = *(const uint2*) &xs[m][at], y = *(const uint2*) &xs[m][at + 16];
                 const float g = c0 * lo(x.x) + c1 * up(x.x) + c2 * lo(x.y) + c3 * up(x.y) + (c4 * lo(y.x) + c5 * up(y.x) + c6 * lo(y.y) + c7 * up(y.y));
-                s[m] = fmaf(g, scale30(d[i]), s[m]);
+                s[m] = fmaf(g, below(d >> 4 * i & 3u), s[m]);
             }
         }
     }
@@ -721,7 +724,7 @@ __device__ __forceinline__ void w1_rows(const uint8_t* e, const uint16_t (*xs)[L
     for (int m = 0; m < N; ++m) {
 #pragma unroll
         for (int o = 4; o > 0; o >>= 1) s[m] += __shfl_xor_sync(0xffffffffu, s[m], o);
-        if (l == 0) a[(size_t) to[m] * ff + r] = hs[m][r & 31] = relu2(s[m], true);
+        if (l == 0) a[(size_t) to[m] * ff + r] = hs[m][r & 31] = relu2(s[m] * scale30(ex.x & 255u), true);
     }
 }
 // The inner values of an expert whose W2 the CPU does go to host memory packed, because six in seven are zero and PCIe is slow. 32 rows are a record of up to five packets
@@ -785,13 +788,15 @@ __global__ void __launch_bounds__(96) w2_k(const uint8_t* __restrict__ pool, siz
     __syncthreads();
     const uint8_t* e = pool + half * (slot[j] >> 16);
     const uint32_t* w = (const uint32_t*) (e + (size_t) c0 * (LAT / 2)) + l;
-    const uint8_t* sc = e + (size_t) ff * (LAT / 2) + (size_t) (c0 / 32) * LAT;
+    const Steps ex(e + (size_t) ff * (LAT / 2), ff);
+    const uint32_t odd = ex.odd(c0 / 32);
     const int r0 = l / 4 * 32 + l % 4 * 4;   // rows r0 .. r0 + 3 in the low nibbles, r0 + 16 .. in the high ones
     float s[8] = {};
     for (int g = 0; g < run / 32; ++g) {
         uint32_t m = mask[g];
         if (!m) continue;
-        const uint32_t e0 = *(const uint32_t*) (sc + (size_t) g * LAT + r0), e1 = *(const uint32_t*) (sc + (size_t) g * LAT + r0 + 16);
+        uint32_t d[8];
+        ex.get(c0 / 32 + g, l, odd >> g & 1u, d);
         float f[8] = {};
         while (m) {
             // four columns are asked for before the first is used
@@ -811,14 +816,12 @@ __global__ void __launch_bounds__(96) w2_k(const uint8_t* __restrict__ pool, siz
             }
         }
 #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            s[b] = fmaf(f[b], scale30((e0 >> (8 * b)) & 255u), s[b]);
-            s[4 + b] = fmaf(f[4 + b], scale30((e1 >> (8 * b)) & 255u), s[4 + b]);
-        }
+        for (int b = 0; b < 8; ++b) s[b] = fmaf(f[b], below(d[b]), s[b]);
     }
+    const uint32_t t0 = *(const uint32_t*) (ex.top + r0), t1 = *(const uint32_t*) (ex.top + r0 + 16);
     float* o = part + ((size_t) j * W2P + blockIdx.x) * LAT + r0;
 #pragma unroll
-    for (int b = 0; b < 4; ++b) o[b] = s[b], o[16 + b] = s[4 + b];
+    for (int b = 0; b < 4; ++b) o[b] = s[b] * scale30(t0 >> 8 * b & 255u), o[16 + b] = s[4 + b] * scale30(t1 >> 8 * b & 255u);
 }
 // y[t] = sum over the row's experts, in router order, of w part
 __global__ void __launch_bounds__(256) wsum_k(const float* __restrict__ part, const int* __restrict__ slot, const float* __restrict__ w, float* __restrict__ y, int t) {
@@ -1105,7 +1108,7 @@ int nemo_patch(int* table, const int* at, const int* v, int n, void* s) {
 }
 // part [t][10][8][768]
 int nemo_experts(const uint8_t* pool, const int* slot, const float* w, const float* x, float* a, float* part, float* y, int ff, int t, const int* step, void* host, int card, int call, void* s) {
-    const size_t half = (size_t) ff * (LAT / 2 + LAT / 32);
+    const size_t half = half_bytes(ff);
     if (ff % 1024 || ff > 4096 || t * TOP > 256) return (int) cudaErrorInvalidValue;
     w1_k<<<dim3(ff / 32, TOP * t), 256, 0, AT(s)>>>(false, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
     w2_k<<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff);
@@ -1114,7 +1117,7 @@ int nemo_experts(const uint8_t* pool, const int* slot, const float* w, const flo
 }
 // before nemo_experts or beside it: W1 of the experts the CPU waits for
 int nemo_ahead(const uint8_t* pool, const int* slot, const float* x, float* a, int ff, int t, const int* step, void* host, int card, int call, void* s) {
-    const size_t half = (size_t) ff * (LAT / 2 + LAT / 32);
+    const size_t half = half_bytes(ff);
     if (ff % 1024 || ff > 4096 || t * TOP > 256) return (int) cudaErrorInvalidValue;
     w1_k<<<dim3(ff / 32, AHEAD), 256, 0, AT(s)>>>(true, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
     return (int) cudaGetLastError();

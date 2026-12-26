@@ -7,7 +7,7 @@
 //! Which thread computes a group depends on timing, and with it the order of the sums: results differ in their last bits, as they do between an expert on a card and here.
 //!
 //! Threads spin between calls (a token brings a call every few hundred microseconds) and park after `IDLE` without one.
-use chonk_cpu::{cols, mx_rows_dealt};
+use chonk_cpu::{cols, exps, mx_rows_dealt};
 use std::arch::x86_64::*;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use wm_cuda::nemo::{here, inner, RECORD};
 use wm_ref::nemo::{relu2, INTER, LATENT, TOP};
 
-/// An expert in RAM: W1 codes [4096][384], exponents [4096][24], then W2 as `cols` has it.
-pub const W1: usize = INTER * (LATENT / 2 + LATENT / 32);
+/// An expert in RAM: W1 codes [4096][384], the exponents of either half of its rows (`exps`), then W2 as `cols` has it.
+pub const W1: usize = INTER * LATENT / 2 + INTER / exps::FF * exps::INFO;
 pub const EXPERT: usize = W1 + cols::BYTES;
 /// Rows of a window at most.
 pub const ROWS: usize = super::WIN;
@@ -153,6 +153,9 @@ impl Ahead {
             if self.columns {
                 self.bits = s.seen(e, self.g - 1).load(Relaxed);
             } else {
+                if self.g - 1 == g0 || (self.g - 1) % (exps::FF / 32) == 0 {
+                    cols::tops::<false>(e.add(W1), self.g - 1);
+                }
                 cols::scales::<false>(e.add(W1), self.g - 1);
                 return true;
             }
@@ -185,7 +188,7 @@ impl Shared {
                     for (k, j) in users.clone().enumerate() {
                         (xs[k], outs[k]) = (x[job.ex[j].2].as_ptr(), self.a[j].get().cast::<f32>());
                     }
-                    mx_rows_dealt(w, w.add(INTER * LATENT / 2), LATENT, (t * 32, 32, self.t * 32, INTER), &xs[..users.len()], &outs[..users.len()]);
+                    mx_rows_dealt(w, (t * 32, 32, self.t * 32, INTER), &xs[..users.len()], &outs[..users.len()]);
                     for o in &outs[..users.len()] {
                         for r in (t * 32..INTER).step_by(self.t * 32) {
                             std::slice::from_raw_parts_mut(o.add(r), 32).iter_mut().for_each(|v| *v = relu2(*v, true));
@@ -414,23 +417,27 @@ pub fn records(a: &[f32], tag: u16, o: &mut [u32]) -> *mut u32 {
     o.as_mut_ptr()
 }
 /// One expert from ggml's MXFP4 rows (17-byte blocks) to the RAM layout.
-pub fn pack(w1: &[u8], w2: &[u8], out: &mut [u8]) {
+pub fn pack(w1: &[u8], w2: &[u8], out: &mut [u8]) -> Result<(), String> {
     assert!(w1.len() == INTER * LATENT / 32 * 17 && w2.len() == w1.len() && out.len() == EXPERT);
     let (o1, o2) = out.split_at_mut(W1);
-    let (codes, exps) = o1.split_at_mut(INTER * LATENT / 2);
-    for ((b, c), e) in w1.chunks_exact(17).zip(codes.chunks_exact_mut(16)).zip(exps) {
-        *e = b[0];
-        c.copy_from_slice(&b[1..]);
+    // a block of zeros (of either sign) fits any scale
+    let exp = |b: &[u8]| (u128::from_le_bytes(b[1..17].try_into().unwrap()) & 0x7777_7777_7777_7777_7777_7777_7777_7777 != 0).then_some(b[0]);
+    let (codes, ex) = o1.split_at_mut(INTER * LATENT / 2);
+    w1.chunks_exact(17).zip(codes.chunks_exact_mut(16)).for_each(|(b, c)| c.copy_from_slice(&b[1..]));
+    for (h, o) in ex.chunks_exact_mut(exps::INFO).enumerate() {
+        exps::rows(|r, b| exp(&w1[((h * exps::FF + r) * LATENT / 32 + b) * 17..][..17]), o)?;
+    }
+    let (oc, ex) = o2.split_at_mut(cols::COLS * cols::COL);
+    let row = INTER / 32 * 17;
+    for (h, o) in ex.chunks_exact_mut(exps::INFO).enumerate() {
+        exps::cols(|r, g| exp(&w2[r * row + (h * exps::FF / 32 + g) * 17..][..17]), o)?;
     }
     // 32 rows x 32 columns at a time: 32 blocks of 16 bytes in, 32 columns of 16 bytes out
-    let (oc, oe) = o2.split_at_mut(cols::COLS * cols::COL);
-    let row = INTER / 32 * 17;
     for tile in 0..LATENT / 32 {
         for g in 0..cols::GROUPS {
             let mut t = [[0u8; 16]; 32];
             for r in 0..32 {
                 let b = &w2[(tile * 32 + r) * row + g * 17..][..17];
-                oe[g * LATENT + tile * 32 + r] = b[0];
                 for j in 0..16 {
                     let v = b[1 + j];
                     if r < 16 {
@@ -447,17 +454,30 @@ pub fn pack(w1: &[u8], w2: &[u8], out: &mut [u8]) {
             }
         }
     }
+    Ok(())
+}
+/// An expert in ggml's rows with random codes, for tests: the blocks of a row lie within a factor of 8, but for a few of W2's.
+#[cfg(test)]
+pub fn random(s: &mut u64) -> (Vec<u8>, Vec<u8>) {
+    let mut r = || { *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (*s >> 33) as u32 };
+    let mut m = |blocks: usize, far: bool| -> Vec<u8> {
+        (0..INTER * LATENT / 32 / blocks).flat_map(|_| {
+            let top = 121 + (r() % 4) as u8;
+            (0..blocks).flat_map(|_| {
+                let mut b = [0u8; 17];
+                b.iter_mut().for_each(|b| *b = r() as u8);
+                b[0] = top - if far && r() % 500 == 0 { 4 + b[0] % 5 } else { b[0] % 4 };
+                b
+            }).collect::<Vec<u8>>()
+        }).collect()
+    };
+    (m(LATENT / 32, false), m(INTER / 32, true))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chonk_cpu::mx_rows;
-    fn expert(s: &mut u64) -> (Vec<u8>, Vec<u8>) {
-        let mut r = || { *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (*s >> 33) as u32 };
-        let mut m = || -> Vec<u8> { (0..INTER * LATENT / 32).flat_map(|_| { let mut b = [0u8; 17]; b.iter_mut().for_each(|b| *b = r() as u8); b[0] = 119 + b[0] % 5; b }).collect() };
-        (m(), m())
-    }
     #[repr(C, align(64))]
     struct Al([u8; EXPERT]);
     fn off(a: &[f32], b: &[f32]) -> f64 {
@@ -468,8 +488,8 @@ mod tests {
     #[test]
     fn pool_matches_the_reference() {
         let mut s = 3;
-        let ex: Vec<_> = (0..3).map(|_| expert(&mut s)).collect();
-        let ram: Vec<Box<Al>> = ex.iter().map(|(a, b)| { let mut o = Box::new(Al([0; EXPERT])); pack(a, b, &mut o.0); o }).collect();
+        let ex: Vec<_> = (0..3).map(|_| random(&mut s)).collect();
+        let ram: Vec<Box<Al>> = ex.iter().map(|(a, b)| { let mut o = Box::new(Al([0; EXPERT])); pack(a, b, &mut o.0).unwrap(); o }).collect();
         let x: Vec<f32> = (0..3 * LATENT).map(|i| wm_ref::nemo::bf(((i * 37 % 101) as f32 - 50.0) * 0.02)).collect();
         // expert, weight, row
         let use_ = [(0usize, 0.4f32, 0usize), (1, 0.3, 0), (2, 0.2, 0), (1, 0.7, 1), (2, 0.1, 2), (1, 0.5, 2)];
@@ -496,8 +516,8 @@ mod tests {
         #[repr(C, align(64))]
         struct Rec([u32; wm_cuda::nemo::RECORDS * RECORD]);
         let mut s = 5;
-        let ex: Vec<_> = (0..3).map(|_| expert(&mut s)).collect();
-        let ram: Vec<Box<Al>> = ex.iter().map(|(a, b)| { let mut o = Box::new(Al([0; EXPERT])); pack(a, b, &mut o.0); o }).collect();
+        let ex: Vec<_> = (0..3).map(|_| random(&mut s)).collect();
+        let ram: Vec<Box<Al>> = ex.iter().map(|(a, b)| { let mut o = Box::new(Al([0; EXPERT])); pack(a, b, &mut o.0).unwrap(); o }).collect();
         let x: Vec<f32> = (0..2 * LATENT).map(|i| wm_ref::nemo::bf(((i * 41 % 103) as f32 - 51.0) * 0.02)).collect();
         let use_ = [(0usize, 0.4f32, 0usize), (1, 0.3, 0), (1, 0.7, 1), (2, 0.1, 1)];
         let mut p = Pool::new(6);
@@ -511,7 +531,7 @@ mod tests {
             for (j, &(i, w, r)) in use_.iter().enumerate() {
                 let to = if half >> j & 1 == 1 {
                     let mut a = vec![0f32; INTER];
-                    unsafe { mx_rows(ram[i].0.as_ptr(), ram[i].0.as_ptr().add(INTER * LATENT / 2), &x[r * LATENT..][..LATENT], &mut a) };
+                    unsafe { mx_rows(ram[i].0.as_ptr(), &x[r * LATENT..][..LATENT], &mut a) };
                     a.iter_mut().for_each(|v| *v = relu2(*v, true));
                     late.push((a, recs[j].0.as_mut_ptr() as usize));
                     recs[j].0.as_mut_ptr()
@@ -543,13 +563,13 @@ mod tests {
     /// The fast transposition equals `chonk_cpu::cols::pack`.
     #[test]
     fn pack_matches_cols() {
-        let (a, b) = expert(&mut 9);
+        let (a, b) = random(&mut 9);
         let mut o = vec![0u8; EXPERT];
-        pack(&a, &b, &mut o);
+        pack(&a, &b, &mut o).unwrap();
         let codes: Vec<u8> = b.chunks_exact(17).flat_map(|b| b[1..].to_vec()).collect();
         let exps: Vec<u8> = b.chunks_exact(17).map(|b| b[0]).collect();
         let mut want = vec![0u8; cols::BYTES];
-        cols::pack(&codes, &exps, &mut want);
+        cols::pack(&codes, &exps, &mut want).unwrap();
         assert!(o[W1..] == want[..]);
     }
 }

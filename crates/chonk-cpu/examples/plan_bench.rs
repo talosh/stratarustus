@@ -6,8 +6,9 @@ fn main() {
     let mut r = || { s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (s >> 33) as u32 };
     let mut v = vec![0u8; cols::BYTES + 64];
     let o = v.as_ptr().align_offset(64);
-    v.iter_mut().for_each(|b| *b = r() as u8);
-    v[o + cols::COLS * cols::COL..].iter_mut().for_each(|b| *b = 118 + *b % 6);
+    let codes: Vec<u8> = (0..cols::ROWS * cols::COLS / 2).map(|_| r() as u8).collect();
+    let exps: Vec<u8> = (0..cols::ROWS * cols::GROUPS).map(|_| 118 + (r() % 4) as u8).collect();
+    cols::pack(&codes, &exps, &mut v[o..o + cols::BYTES]).unwrap();
     let w = v[o..].as_ptr();
     for density in [5, 10, 17, 20, 30, 50] {
         let mut a = [0f32; cols::COLS];

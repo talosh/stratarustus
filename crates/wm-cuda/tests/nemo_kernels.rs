@@ -249,6 +249,21 @@ fn experts_split_over_two_cards() {
     // every expert has five or six jobs, more than the kernel reads at once
     experts(&mut g, 12);
 }
+/// An expert in ggml's rows with random codes: the blocks of a row lie within a factor of 8, but for a few of W2's.
+fn expert(g: &mut Rng) -> (Vec<u8>, Vec<u8>) {
+    let mut m = |blocks: usize, far: u32| -> Vec<u8> {
+        (0..4096 * 768 / 32 / blocks).flat_map(|_| {
+            let top = 121 + (g.u() % 4) as u8;
+            (0..blocks).flat_map(|_| {
+                let mut b = [0u8; 17];
+                b.iter_mut().for_each(|b| *b = g.u() as u8);
+                b[0] = top - if g.u() % 1000 < far { 4 + b[0] % 6 } else { b[0] % 4 };
+                b
+            }).collect::<Vec<u8>>()
+        }).collect()
+    };
+    (m(768 / 32, 0), m(4096 / 32, 3))
+}
 fn experts(g: &mut Rng, t: usize) {
     let (logits, bias) = (g.v(t * 512, 4.0), g.v(512, 0.1));
     let (mut ids, mut w) = (dev(&vec![0i32; t * 10]), zeros(t * 10));
@@ -297,8 +312,7 @@ fn experts(g: &mut Rng, t: usize) {
 
     let n = 10 * t;
     let own = if t == 2 { n } else { 23 };
-    let mut mx = || -> Vec<u8> { (0..4096 * 768 / 32).flat_map(|_| { let mut b = [0u8; 17]; b.iter_mut().for_each(|b| *b = g.u() as u8); b[0] = 120 + b[0] % 5; b }).collect() };
-    let ex: Vec<(Vec<u8>, Vec<u8>)> = (0..own).map(|_| (mx(), mx())).collect();
+    let ex: Vec<(Vec<u8>, Vec<u8>)> = (0..own).map(|_| expert(g)).collect();
     let x = g.b(t * 768, 1.0);
     let sb = k::slot_bytes(2048);
     let slot: Vec<i32> = (0..n).map(|j| if j % own == 13 { -1 } else { (j % own * 7 % own) as i32 }).collect(); // expert 13: not on the card
@@ -588,8 +602,7 @@ fn chunk_experts() {
         return;
     }
     let (n, t, ff) = (24usize, 40usize, 2048usize);
-    let mut mx = || -> Vec<u8> { (0..4096 * 768 / 32).flat_map(|_| { let mut b = [0u8; 17]; b.iter_mut().for_each(|b| *b = g.u() as u8); b[0] = 118 + b[0] % 7; b }).collect() };
-    let ex: Vec<(Vec<u8>, Vec<u8>)> = (0..n).map(|_| (mx(), mx())).collect();
+    let ex: Vec<(Vec<u8>, Vec<u8>)> = (0..n).map(|_| expert(&mut g)).collect();
     let x: Vec<f32> = (0..t).flat_map(|_| { let a = g.f(3.0).exp2(); g.b(768, a) }).collect();
     let w = g.v(t * 10, 0.5);
     // row t takes experts t .. t + 9; expert 0 is everybody's first

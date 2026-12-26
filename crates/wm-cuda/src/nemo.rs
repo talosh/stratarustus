@@ -435,9 +435,9 @@ pub unsafe fn mul(m: Dense, xh: *const u32, ex: *const i32, y: *mut f32, ldy: us
 
 pub const LATENT: usize = 768;
 pub const INTER: usize = 4096;
-/// Bytes of a slot that holds `ff` of an expert's 4096 inner rows: 4-bit codes and one exponent per 32 weights, for both matrices.
+/// Bytes of a slot that holds `ff` of an expert's 4096 inner rows: 4-bit codes and their exponents (kernels/ex2.cuh), for both matrices.
 pub const fn slot_bytes(ff: usize) -> usize {
-    2 * (ff * (LATENT / 2 + LATENT / 32))
+    2 * (ff * (LATENT / 2 + 8) + LATENT)
 }
 /// Words of a record of 32 inner values; records of an expert.
 pub const RECORD: usize = 20;
@@ -521,27 +521,45 @@ pub fn groups(slot: &[i32]) -> Vec<i32> {
 pub fn pack_expert(w1: &[u8], w2: &[u8], r0: usize, ff: usize, out: &mut [u8]) {
     assert!(w1.len() == INTER * LATENT / 32 * 17 && w2.len() == w1.len() && out.len() == slot_bytes(ff) && r0 % 32 == 0 && ff % 32 == 0);
     let (o1, o2) = out.split_at_mut(slot_bytes(ff) / 2);
-    let split = |src: &mut dyn Iterator<Item = &[u8]>, o: &mut [u8]| {
-        let (codes, exps) = o.split_at_mut(o.len() / 17 * 16);
-        for ((b, c), e) in src.zip(codes.chunks_exact_mut(16)).zip(exps) {
-            *e = b[0];
-            c.copy_from_slice(&b[1..]);
+    assert!(ff <= 2048);
+    let (row1, row2) = (LATENT / 32 * 17, INTER / 32 * 17);
+    let (codes, info) = o1.split_at_mut(ff * LATENT / 2);
+    info.fill(0);
+    for (r, row) in w1[r0 * row1..(r0 + ff) * row1].chunks_exact(row1).enumerate() {
+        let top = row.iter().step_by(17).copied().max().unwrap();
+        let mut w = top as u64;
+        for (g, b) in row.chunks_exact(17).enumerate() {
+            codes[r * LATENT / 2 + 16 * g..][..16].copy_from_slice(&b[1..]);
+            assert!(top - b[0] < 4, "row {r}: two bits do not hold {}", top - b[0]);
+            w |= ((top - b[0]) as u64) << (8 + 2 * g);
         }
-    };
-    let row1 = LATENT / 32 * 17;
-    split(&mut w1[r0 * row1..(r0 + ff) * row1].chunks_exact(17), o1);
+        info[8 * r..][..8].copy_from_slice(&w.to_le_bytes());
+    }
     // W2 by columns
-    let (codes, exps) = o2.split_at_mut(ff * LATENT / 2);
+    let (codes, info) = o2.split_at_mut(ff * LATENT / 2);
     codes.fill(0);
-    for (r, row) in w2.chunks_exact(INTER / 32 * 17).enumerate() {
-        for (g, b) in row[r0 / 32 * 17..(r0 + ff) / 32 * 17].chunks_exact(17).enumerate() {
-            exps[g * LATENT + r] = b[0];
+    info.fill(0);
+    let list = LATENT + 6 * ff;
+    let (mut some, mut n) = (0u64, 0usize);
+    for (r, row) in w2.chunks_exact(row2).enumerate() {
+        let row = &row[r0 / 32 * 17..(r0 + ff) / 32 * 17];
+        info[r] = row.iter().step_by(17).copied().max().unwrap();
+        for (g, b) in row.chunks_exact(17).enumerate() {
+            let d = info[r] - b[0];
+            // two bytes a lane: rows 4 k .. 4 k + 3 of a tile of 32, then those 16 further on
+            info[LATENT + g * 192 + r / 32 * 8 + r % 16 / 4 * 2 + r / 16 % 2] |= d.min(3) << (2 * (r % 4));
+            if d > 3 {
+                info[list + 16 + 4 * n..][..4].copy_from_slice(&(r as u32 | (g as u32) << 10 | (d as u32) << 16).to_le_bytes());
+                (some, n) = (some | 1 << g, n + 1);
+            }
             for j in 0..32 {
                 let v = b[1 + j % 16] >> (4 * (j / 16)) & 15;
                 codes[(g * 32 + j) * (LATENT / 2) + r / 32 * 16 + r % 16] |= v << (4 * (r % 32 / 16));
             }
         }
     }
+    info[list..][..8].copy_from_slice(&some.to_le_bytes());
+    info[list + 8..][..4].copy_from_slice(&(n as u32).to_le_bytes());
 }
 
 macro_rules! wrap {

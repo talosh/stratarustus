@@ -5,6 +5,7 @@
 //! per instruction instead of the 4 of `mulps`). The rounding of the activations is about 2^-16 of the block's largest value; the model's own BF16 activations
 //! carry 2^-9 of each value. The activations are stored in the order in which each format's decoder produces its weights, which saves the interleaving shuffles.
 pub mod cols;
+pub mod exps;
 
 use std::arch::x86_64::*;
 
@@ -37,8 +38,11 @@ trait Fmt: Copy {
     const UNIT: f32;
     /// Position `p` of the decoded block holds element `PERM(p)`.
     fn perm(p: usize) -> usize;
+    /// What the blocks of a row share.
+    type Row;
+    unsafe fn row(self, row: usize) -> Self::Row;
     /// Integer sum over one block for every right-hand side, and the block's weight scale.
-    unsafe fn block<const M: usize>(self, row: usize, b: usize, x: &[*const i16; M], sum: &mut [__m128i; M]) -> f32;
+    unsafe fn block<const M: usize>(self, of: &Self::Row, row: usize, b: usize, x: &[*const i16; M], sum: &mut [__m128i; M]) -> f32;
     /// Address of the row's first weight byte (for the prefetch).
     unsafe fn addr(self, row: usize, b: usize) -> *const u8;
 }
@@ -59,34 +63,77 @@ unsafe fn madd_hi<const M: usize>(w: __m128i, x: &[*const i16; M], at: usize, su
     }
 }
 
-/// `GGML`: the file's own order (low nibbles hold weights 0-15 of a block, high nibbles 16-31); otherwise upstream's repacked one (low even, high odd).
+/// Upstream's repacked order: low nibbles hold a block's even weights, high ones the odd.
 #[derive(Clone, Copy)]
-struct FMx<const GGML: bool> {
+struct FMx {
     w: *const u8,
     ws: usize,
     sc: *const u8,
     ss: usize,
 }
-impl<const GGML: bool> Fmt for FMx<GGML> {
+impl Fmt for FMx {
     const W: usize = 32;
     const UNIT: f32 = 0.5 / 256.0;
     #[inline(always)]
     fn perm(p: usize) -> usize {
-        if GGML { p } else { 2 * (p % 16) + p / 16 }
+        2 * (p % 16) + p / 16
     }
     #[inline(always)]
     unsafe fn addr(self, row: usize, b: usize) -> *const u8 {
         self.w.add(row * self.ws + 16 * b)
     }
+    type Row = *const u8;
     #[inline(always)]
-    unsafe fn block<const M: usize>(self, row: usize, b: usize, x: &[*const i16; M], sum: &mut [__m128i; M]) -> f32 {
-        let e = *self.sc.add(row * self.ss + b) as u32;
-        let lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-        let m = _mm_set1_epi8(15);
-        let raw = load(self.addr(row, b));
-        madd_hi(_mm_shuffle_epi8(lut, _mm_and_si128(raw, m)), x, 32 * b, sum);
-        madd_hi(_mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(raw), m)), x, 32 * b + 16, sum);
-        f32::from_bits(e << 23) // 2^(e - 127); e = 0 is a zero block
+    unsafe fn row(self, row: usize) -> *const u8 {
+        self.sc.add(row * self.ss)
+    }
+    #[inline(always)]
+    unsafe fn block<const M: usize>(self, of: &*const u8, row: usize, b: usize, x: &[*const i16; M], sum: &mut [__m128i; M]) -> f32 {
+        mx_block(self.addr(row, b), b, x, sum);
+        f32::from_bits((*of.add(b) as u32) << 23) // 2^(e - 127); e = 0 is a zero block
+    }
+}
+#[inline(always)]
+unsafe fn mx_block<const M: usize>(p: *const u8, b: usize, x: &[*const i16; M], sum: &mut [__m128i; M]) {
+    let lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    let m = _mm_set1_epi8(15);
+    let raw = load(p);
+    madd_hi(_mm_shuffle_epi8(lut, _mm_and_si128(raw, m)), x, 32 * b, sum);
+    madd_hi(_mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(raw), m)), x, 32 * b + 16, sum);
+}
+
+/// W1 of an expert as the engine keeps it: 4096 rows of 384 bytes in ggml's order, then for each half of them the exponents as `exps` has them.
+#[derive(Clone, Copy)]
+struct FW1(*const u8);
+#[repr(C, align(16))]
+struct Scales([f32; cols::ROWS / 32]);
+impl Fmt for FW1 {
+    const W: usize = 32;
+    const UNIT: f32 = 0.5 / 256.0;
+    #[inline(always)]
+    fn perm(p: usize) -> usize {
+        p
+    }
+    #[inline(always)]
+    unsafe fn addr(self, row: usize, b: usize) -> *const u8 {
+        self.0.add(row * cols::COL + 16 * b)
+    }
+    type Row = Scales;
+    #[inline(always)]
+    unsafe fn row(self, row: usize) -> Scales {
+        let p = self.0.add(cols::COLS * cols::COL + row / exps::FF * exps::INFO + row % exps::FF * 8);
+        let top = _mm_set1_epi32(*p as i32);
+        let mut s = Scales([0.0; cols::ROWS / 32]);
+        for i in 0..cols::ROWS / 128 {
+            let d = _mm_load_si128(exps::STEPS.0.as_ptr().add(*p.add(1 + i) as usize).cast());
+            _mm_store_si128(s.0.as_mut_ptr().add(4 * i).cast(), _mm_slli_epi32::<23>(_mm_sub_epi32(top, d)));
+        }
+        s
+    }
+    #[inline(always)]
+    unsafe fn block<const M: usize>(self, of: &Scales, row: usize, b: usize, x: &[*const i16; M], sum: &mut [__m128i; M]) -> f32 {
+        mx_block(self.addr(row, b), b, x, sum);
+        *of.0.get_unchecked(b)
     }
 }
 
@@ -119,8 +166,11 @@ impl Fmt for FS3 {
     unsafe fn addr(self, row: usize, b: usize) -> *const u8 {
         self.w.add(row * self.ws + (b >> 2) * 102)
     }
+    type Row = ();
     #[inline(always)]
-    unsafe fn block<const M: usize>(self, row: usize, b: usize, x: &[*const i16; M], sum: &mut [__m128i; M]) -> f32 {
+    unsafe fn row(self, _: usize) {}
+    #[inline(always)]
+    unsafe fn block<const M: usize>(self, _: &(), row: usize, b: usize, x: &[*const i16; M], sum: &mut [__m128i; M]) -> f32 {
         let (sb, j) = (self.addr(row, b), b & 3);
         // element 4i + k: bits 2k, 2k+1 of lo[i], and bit k of nibble i of hi as the third bit. Value 2q - 7.
         let lut = _mm_setr_epi8(-7, -5, -3, -1, 1, 3, 5, 7, -7, -5, -3, -1, 1, 3, 5, 7);
@@ -155,8 +205,11 @@ impl Fmt for FE8 {
     unsafe fn addr(self, row: usize, b: usize) -> *const u8 {
         self.w.add(row * self.ws + (b >> 2) * 70)
     }
+    type Row = ();
     #[inline(always)]
-    unsafe fn block<const M: usize>(self, row: usize, b: usize, x: &[*const i16; M], sum: &mut [__m128i; M]) -> f32 {
+    unsafe fn row(self, _: usize) {}
+    #[inline(always)]
+    unsafe fn block<const M: usize>(self, _: &(), row: usize, b: usize, x: &[*const i16; M], sum: &mut [__m128i; M]) -> f32 {
         let (sb, j) = (self.addr(row, b), b & 3);
         let bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
         for g in 0..4 {
@@ -229,9 +282,10 @@ unsafe fn rows_m<F: Fmt, const M: usize>(f: F, k: usize, r0: usize, n: usize, a:
                 // what is read after this range starts `gap` bytes behind its end
                 let next = PREFETCH + if (n - i) * (f.addr(1, 0) as usize - f.addr(0, 0) as usize) <= PREFETCH { gap } else { 0 };
                 let x: [*const i16; M] = std::array::from_fn(|m| a.get_unchecked(m).q.as_ptr());
+                let of = f.row(r0 + i);
                 for b in b0..b1 {
                     let mut sum = [_mm_setzero_si128(); M];
-                    let s = f.block::<M>(r0 + i, b, &x, &mut sum);
+                    let s = f.block::<M>(&of, r0 + i, b, &x, &mut sum);
                     if PREFETCH > 0 {
                         _mm_prefetch::<_MM_HINT_NTA>(f.addr(r0 + i, b).wrapping_add(next).cast());
                     }
@@ -284,7 +338,7 @@ pub unsafe extern "C" fn chonk_rows(code: i32, mags: *const Mags, base: *const u
     }
     let (xs, outs) = (std::slice::from_raw_parts(xs, m), std::slice::from_raw_parts(outs, m));
     match code {
-        MX => rows(FMx::<false> { w: base, ws: k / 2, sc: base.add(rows_ as usize * (k / 2)), ss: k / 32 }, k, r0, n, xs, outs),
+        MX => rows(FMx { w: base, ws: k / 2, sc: base.add(rows_ as usize * (k / 2)), ss: k / 32 }, k, r0, n, xs, outs),
         S3 => rows(FS3 { w: base, ws: k / 256 * 102 }, k, r0, n, xs, outs),
         E8P => {
             // Read from the pool's shared copy, 12 threads were 7x slower (NC7): each lookup missed the core's own caches.
@@ -306,33 +360,32 @@ pub unsafe extern "C" fn chonk_mx_rows(w: *const u8, sc: *const u8, k: i32, n: i
     if m == 0 || m > MAX_M || k > MAX_K || k % 256 != 0 {
         return 0;
     }
-    rows(FMx::<false> { w, ws: k / 2, sc, ss: k / 32 }, k, 0, n, std::slice::from_raw_parts(xs, m), std::slice::from_raw_parts(outs, m));
+    rows(FMx { w, ws: k / 2, sc, ss: k / 32 }, k, 0, n, std::slice::from_raw_parts(xs, m), std::slice::from_raw_parts(outs, m));
     1
 }
-/// [`chonk_mx_rows`] for weights in ggml's order, one right-hand side: `out[i] = row i . x`.
+/// `out[i] = row i . x` for the first rows of an expert's W1 as the engine keeps it ([`exps`]).
 ///
 /// # Safety
-/// `w` holds `out.len()` rows of `x.len() / 2` bytes, `sc` as many of `x.len() / 32`.
-pub unsafe fn mx_rows(w: *const u8, sc: *const u8, x: &[f32], out: &mut [f32]) {
-    let k = x.len();
-    assert!(k <= MAX_K && k % 256 == 0);
-    rows(FMx::<true> { w, ws: k / 2, sc, ss: k / 32 }, k, 0, out.len(), &[x.as_ptr()], &[out.as_mut_ptr()]);
+/// `w` holds the expert's W1.
+pub unsafe fn mx_rows(w: *const u8, x: &[f32], out: &mut [f32]) {
+    assert!(x.len() == cols::ROWS && out.len() <= cols::COLS);
+    mx_rows_dealt(w, (0, cols::COLS, cols::COLS, out.len()), &[x.as_ptr()], &[out.as_mut_ptr()]);
 }
-/// [`mx_rows_many`] for the rows `first .. first + piece`, then those `stride` further on, and so on before `end`: several threads that take turns with small pieces go through the
-/// matrix together, which RAM serves faster than a stretch for each. Outputs are indexed by row.
+/// The same for up to 8 right-hand sides, whose weights are read once: rows `first .. first + piece`, then those `stride` further on, and so on before `end`. Several threads
+/// that take turns with small pieces go through the matrix together, which RAM serves faster than a stretch for each. Outputs are indexed by row.
 ///
 /// # Safety
-/// `w` and `sc` hold `end` rows, every `xs` `k` values and every `outs` `end`.
-pub unsafe fn mx_rows_dealt(w: *const u8, sc: *const u8, k: usize, (first, piece, stride, end): (usize, usize, usize, usize), xs: &[*const f32], outs: &[*mut f32]) {
-    assert!(k <= MAX_K && k % 256 == 0 && (1..=MAX_M).contains(&xs.len()) && xs.len() == outs.len() && piece > 0 && stride >= piece);
-    let f = FMx::<true> { w, ws: k / 2, sc, ss: k / 32 };
+/// `w` holds the expert's W1, every `xs` 768 values and every `outs` `end`.
+pub unsafe fn mx_rows_dealt(w: *const u8, (first, piece, stride, end): (usize, usize, usize, usize), xs: &[*const f32], outs: &[*mut f32]) {
+    assert!((1..=MAX_M).contains(&xs.len()) && xs.len() == outs.len() && piece > 0 && stride >= piece && end <= cols::COLS);
+    let (f, k) = (FW1(w), cols::ROWS);
     let mut a = std::mem::MaybeUninit::<[Act; MAX_M]>::uninit();
     let a = &mut *a.as_mut_ptr();
     for (m, &x) in xs.iter().enumerate() {
-        quantise::<FMx<true>>(x, k, &mut a[m]);
+        quantise::<FW1>(x, k, &mut a[m]);
     }
     for r in (first..end).step_by(stride) {
-        let (n, gap) = (piece.min(end - r), (stride - piece) * (k / 2));
+        let (n, gap) = (piece.min(end - r), (stride - piece) * cols::COL);
         let mut m = 0;
         while m < xs.len() {
             let o: [*mut f32; 4] = std::array::from_fn(|i| outs.get(m + i).map_or(std::ptr::null_mut(), |o| o.add(r)));
@@ -345,12 +398,4 @@ pub unsafe fn mx_rows_dealt(w: *const u8, sc: *const u8, k: usize, (first, piece
             m += 4;
         }
     }
-}
-/// [`mx_rows`] for up to 8 right-hand sides of `k` values, `n` rows each; the weights are read once.
-///
-/// # Safety
-/// `w` and `sc` hold `n` rows, every `xs` `k` values and every `outs` `n`.
-pub unsafe fn mx_rows_many(w: *const u8, sc: *const u8, k: usize, n: usize, xs: &[*const f32], outs: &[*mut f32]) {
-    assert!(k <= MAX_K && k % 256 == 0 && (1..=MAX_M).contains(&xs.len()) && xs.len() == outs.len());
-    rows(FMx::<true> { w, ws: k / 2, sc, ss: k / 32 }, k, 0, n, xs, outs);
 }

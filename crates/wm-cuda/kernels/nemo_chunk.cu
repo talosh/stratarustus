@@ -4,6 +4,7 @@
 #include <cstdint>
 #include "cc.cuh"
 #include "in8.cuh"
+#include "ex2.cuh"
 
 namespace {
 #define AT(s) (cudaStream_t) (s)
@@ -192,35 +193,19 @@ __global__ void __launch_bounds__(256) expert_k(const uint8_t* __restrict__ pool
 #if TC
     __shared__ uint4 as[2][MR / 16 * 32];
     __shared__ uint2 bs[2][NT / 8 * 32];
-    __shared__ int top[MR], tw[8][MR / 4], us[NT];
+    __shared__ int top[MR], us[NT];
     const Item it = items[blockIdx.y];
     const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3, r0 = blockIdx.x * MR, k = UP ? LAT : ff;
-    const uint8_t* e = pool + (size_t) ff * (LAT / 2 + LAT / 32) * (UP ? it.up : it.down);
+    const uint8_t* e = pool + half_bytes(ff) * (UP ? it.up : it.down);
     const uint8_t* sc = e + (size_t) ff * (LAT / 2);
     // the largest scale of each row becomes 2 (more would not fit d below): f16 then holds the codes exactly down to 2^-24 of it
     if (id < NT) us[id] = id < it.n ? uses[it.first + id] : -1;
-    if (UP) {
-        if (id < MR) {
-            int m = 0;
-            for (int i = 0; i < LAT / 32; ++i) m = max(m, (int) sc[(size_t) (r0 + id) * (LAT / 32) + i]);
-            top[id] = m;
-        }
-    } else {
-        uint32_t m0 = 0, m1 = 0;   // bytes 0, 2 and 1, 3
-        for (int i = wid; i < ff / 32; i += 8) {
-            const uint32_t v = ((const uint32_t*) (sc + (size_t) i * LAT + r0))[lane], a0 = v & 0x00ff00ffu, a1 = (v >> 8) & 0x00ff00ffu;
-            m0 = max(m0 & 0xffffu, a0 & 0xffffu) | max(m0 >> 16, a0 >> 16) << 16;
-            m1 = max(m1 & 0xffffu, a1 & 0xffffu) | max(m1 >> 16, a1 >> 16) << 16;
-        }
-        tw[wid][lane] = (int) (m0 | m1 << 8);
-        __syncthreads();
-        if (id < MR) {
-            int m = 0;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) m = max(m, (tw[i][id >> 2] >> (8 * (id & 3))) & 255);
-            top[id] = m;
-        }
-    }
+    const uint2* rows = (const uint2*) sc + r0;
+    const Steps far(sc, ff);
+    const uint2 mine = UP ? rows[id >> 1] : make_uint2(0, 0);
+    uint32_t odd[2] = {};
+    if (!UP) odd[0] = far.odd(0), odd[1] = far.odd(32);
+    if (id < MR) top[id] = UP ? rows[id].x & 255u : far.top[r0 + id];
     __syncthreads();
     const int pm = 2 * (wid >> 1), pn = 2 * (wid & 1);   // the warp: 32 rows by 16 uses
     float c[2][2][4] = {};
@@ -233,7 +218,7 @@ __global__ void __launch_bounds__(256) expert_k(const uint8_t* __restrict__ pool
         if (UP) {
             const int r = id >> 1, w0 = 2 * (id & 1);
             const uint2 v = *(const uint2*) (e + (size_t) (r0 + r) * (LAT / 2) + s * 16 + 4 * w0);
-            const float d = pow2((int) sc[(size_t) (r0 + r) * (LAT / 32) + s] - top[r] + 1) * 0x1p126f;
+            const float d = __uint_as_float((254u - ((s < 12 ? mine.x >> (8 + 2 * s) : mine.y >> 2 * (s - 12)) & 3u)) << 23);   // 2^(1 - distance) * 2^126
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 const uint32_t x = j ? v.y : v.x;
@@ -245,10 +230,11 @@ __global__ void __launch_bounds__(256) expert_k(const uint8_t* __restrict__ pool
             const int at = 2 * (id >> 4), w = id & 15, r = (w >> 2) * 32 + (w & 3) * 4;
             const uint32_t* p = (const uint32_t*) (e + (size_t) (s * 32 + at) * (LAT / 2)) + r0 / 8 + w;
             const uint32_t x = p[0], y = p[LAT / 8];
-            const uint32_t e0 = *(const uint32_t*) (sc + (size_t) s * LAT + r0 + r), e1 = *(const uint32_t*) (sc + (size_t) s * LAT + r0 + r + 16);
+            uint32_t d[8];
+            far.get(s, r0 / 8 + w, odd[s >> 5] >> (s & 31) & 1u, d);
 #define ROW(B)                                                                                                                       \
     {                                                                                                                                \
-        const float d0 = pow2((int) ((e0 >> (8 * B)) & 255u) - top[r + B] + 1) * 0x1p126f, d1 = pow2((int) ((e1 >> (8 * B)) & 255u) - top[r + 16 + B] + 1) * 0x1p126f; \
+        const float d0 = __uint_as_float((254u - d[B]) << 23), d1 = __uint_as_float((254u - d[4 + B]) << 23); \
         put(r + B, at, code<8 * B>(x) * d0, code<8 * B>(y) * d0), put(r + 16 + B, at, code<8 * B + 4>(x) * d1, code<8 * B + 4>(y) * d1);                                \
     }
             ROW(0) ROW(1) ROW(2) ROW(3)

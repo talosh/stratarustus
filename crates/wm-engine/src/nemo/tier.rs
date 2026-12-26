@@ -8,14 +8,16 @@
 //! changes only between windows: the cards read theirs, which follow it (`changes`), while one runs.
 use super::pool::{pack, Pool, EXPERT, W1};
 use super::{e, Src, EXPERTS, FF, LATENT, R, TOP};
+use chonk_cpu::exps;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{mpsc, Arc};
 use wm_cuda::{self as cu, nemo as k, DeviceBuffer, Event, LockedRam};
 
+/// Bytes of a place: a card's part of W1 or W2, its codes and what `exps` has behind them.
 const HALF: usize = k::slot_bytes(FF) / 2;
-/// W2 codes come first in their part of an expert: 4096 columns of 384 bytes
-const CODES: usize = 4096 * (LATENT / 2);
+const CODES: usize = FF * LATENT / 2;
+const _: () = assert!(FF == exps::FF && HALF == CODES + exps::INFO);
 /// Copies under way at a time.
 const FLIGHT: usize = 128;
 /// Copies a window starts for slots that were lent.
@@ -114,6 +116,7 @@ impl Tier {
             .collect::<R<_>>()?;
         let t0 = std::time::Instant::now();
         let mut t1 = t0;
+        let bad = std::sync::Mutex::new(None);
         // WM_NEMO_KEEP: a file in /dev/shm that keeps the packed experts between runs of one model
         let keep = std::env::var("WM_NEMO_KEEP").ok();
         let ram = LockedRam::new(n * EXPERT, keep.as_deref(), |ram| {
@@ -125,7 +128,10 @@ impl Tier {
                         let (w1, w2) = src[i / EXPERTS];
                         let (b, x) = (w1.len() / EXPERTS, i % EXPERTS);
                         let (w1, w2) = (&w1[x * b..][..b], &w2[x * b..][..b]);
-                        pack(w1, w2, o);
+                        if let Err(m) = pack(w1, w2, o) {
+                            *bad.lock().unwrap() = Some(format!("blk.{}, expert {x}: {m}", moe[i / EXPERTS]));
+                            return;
+                        }
                         // this copy and the file's pages together do not fit in RAM: without this, pages not yet read are thrown out
                         s.forget(w1);
                         s.forget(w2);
@@ -135,6 +141,10 @@ impl Tier {
             t1 = std::time::Instant::now();
         })
         .map_err(e)?;
+        if let Some(m) = bad.into_inner().unwrap() {
+            keep.map(std::fs::remove_file);
+            return Err(m);
+        }
         let t2 = std::time::Instant::now();
         let two = |f: &dyn Fn(usize) -> R<DeviceBuffer<u8>>| -> R<[DeviceBuffer<u8>; 2]> {
             let on = |c: usize| { cu::set_device(devs[c]).map_err(e)?; f(c) };
@@ -525,19 +535,12 @@ impl Mover {
     /// Card `c`'s part of a half into a place, on the card's copy stream; the card is the current one.
     fn put(&self, c: usize, half: usize, place: usize) -> R<()> {
         let n = self.ram.as_slice().len() / EXPERT;
-        let at = half % n * EXPERT;
-        let (row, ex, col, grp) = (LATENT / 2, LATENT / 32, LATENT / 2, FF / 32 * LATENT);
-        let to_ = (self.vram[c] + place * HALF) as *mut u8;
+        let at = half % n * EXPERT + half / n * W1;
+        let to = (self.vram[c] + place * HALF) as *mut u8;
         // SAFETY: the place belongs to this copy until its end is seen, the engine keeps the pool allocated
         unsafe {
-            let put = |to: usize, from: usize, n: usize| self.ram.copy_to(self.streams[c], to_.add(to), at + from, n).map_err(e);
-            if half < n {
-                put(0, c * FF * row, FF * row)?;
-                put(FF * row, 4096 * row + c * FF * ex, FF * ex)
-            } else {
-                put(0, W1 + c * FF * col, FF * col)?;
-                put(FF * col, W1 + CODES + c * grp, grp)
-            }
+            self.ram.copy_to(self.streams[c], to, at + c * CODES, CODES).map_err(e)?;
+            self.ram.copy_to(self.streams[c], to.add(CODES), at + 2 * CODES + c * exps::INFO, exps::INFO).map_err(e)
         }
     }
 }
