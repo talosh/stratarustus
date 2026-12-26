@@ -83,6 +83,7 @@ async fn exercise() {
     )
     .await;
     assert!(response.starts_with("HTTP/1.1 200") && response.contains(r#""id":"smoke""#));
+    assert!(response.contains(r#""reasoning_efforts":["off","low","high","xhigh"]"#) && response.contains(r#""thinking_off":true"#));
     let response = generate_request(&api, r#"{"prompt_ids":[1],"max_tokens":16}"#).await;
     assert!(response.starts_with("HTTP/1.1 400"));
     let response = generate_request(&api, NORMAL).await;

@@ -360,6 +360,16 @@ impl Tokenizer {
         self.prompts.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.ids != ids);
     }
 
+    /// The served family's tokenizer from `dir`: another model's is refused.
+    pub fn for_served(dir: &Path) -> io::Result<Self> {
+        let t = Self::load(dir)?;
+        if t.nemo != crate::nemo::served() {
+            let is = if t.nemo { "NemoChonk's (config \"arch\": \"nemochonk\", or STRATA_API_DIALECT=mistral)" } else { "Qwen4's" };
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("this tokenizer is {is}, the server is set to the family {}", crate::dialect::current().name)));
+        }
+        Ok(t)
+    }
+
     fn encode_plain(&self, mut text: &str, ids: &mut Vec<u32>) {
         while !text.is_empty() {
             let piece = self

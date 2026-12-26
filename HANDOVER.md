@@ -247,6 +247,8 @@ See docs/VISION.md: reader build, the run config's `vision` section, the project
 - `WM_NEMO_KEEP=/dev/shm/FILE` keeps the packed experts between runs (load 22 s instead of 98 s) and **holds 46 GiB of RAM: delete the file before production or upstream's engine starts.**
 - **After a power-off:** everything needed is on `/nvme`; `/dev/shm` is empty, so the first run with `WM_NEMO_KEEP` loads in 98 s and writes the cache again. GPU fans are automatic again and the PSU fan's override (`/run/mp51-fan-psu-override`) is gone: for long loads `sudo python3 -I bench/nemochonk/fanhold.py 100 LOG` holds the GPU fans and logs the cards until stopped (ask the owner first). Before the first run check that all cards answer (`nvidia-smi`), 6 memory modules of 16 GB are seen, and `dmesg` has no Xid. `ktest.sh` = kernel tests.
 - Server: `strata-wm --serve --no-embed --max-context N SHARD1 SHARD2 MTP` (drafter last); `WM_NEMO_USES=FILE` keeps the experts' use between runs. `python3 -I bench/nemochonk/serve_check.py` tests it in about a minute.
+- API server: `bench/nemochonk/api.sh start [CONTEXT]` / `stop` (port 8099, own config and memory files). Build: in `crates/strata-api`, `CARGO_TARGET_DIR=/nvme/strata-nemochonk/target-api cargo build --release --offline`.
+  Tests: `cargo test --release` there, `api_check.py URL` (20 requests, 25 s), `tok_corpus.py` (tokens against upstream's tokenizer; Qwen4 old / new), `off_check.py` (answers and memories without thinking), `bg_check.py`.
 - `--uses FILE` is read at the start and overwritten at the end: copy a frozen file first when runs are to be compared.
 
 ## Gotchas

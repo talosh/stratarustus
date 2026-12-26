@@ -269,7 +269,7 @@ pub async fn count_tokens(api: Api, body: hyper::body::Bytes) -> Result<HttpResp
         if let Some(message) = request.late.take() {
             return Err(bad(message));
         }
-        let effort = prompt::template_effort(request.reasoning_effort.as_ref(), None, None, &py_repr).map_err(bad)?;
+        let effort = prompt::template_effort(crate::dialect::current(), request.reasoning_effort.as_ref(), None, None, &py_repr).map_err(bad)?;
         let typed: Vec<Message> = serde_json::from_value(Value::Array(messages)).map_err(|_| bad("unsupported message (role, content or tool call)"))?;
         let prompt = prompt::render(&tokenizer, &typed, &request.tools, effort, true).map_err(bad)?;
         Ok(tokenizer.encode(&prompt.text, &prompt.plain).len())
@@ -287,7 +287,7 @@ pub async fn handle(api: Api, body: hyper::body::Bytes) -> Result<HttpResponse, 
     let tokenizer = api.tokenizer.clone().ok_or_else(unavailable)?;
     let mut prep = prepare(&tokenizer, &mut request, &messages, Some(&api)).await?;
     // #6460: thinking nobody asked for must not use up the little room left (Claude Code's own compaction summary runs there)
-    if prep.effort != "off" && !asked && api.context() >= 32768 && prep.ids.len() >= (api.context() as f64 * 0.85) as usize {
+    if prep.effort != crate::dialect::current().lowest() && !asked && api.context() >= 32768 && prep.ids.len() >= (api.context() as f64 * 0.85) as usize {
         request.tools = (*prep.tools).clone();
         request.reasoning_effort = Some(json!("off"));
         prep = prepare(&tokenizer, &mut request, &messages, Some(&api)).await?;

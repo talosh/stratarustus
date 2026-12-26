@@ -360,7 +360,7 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
         }
     }
     let forced = choose_tool(request.tool_choice.as_ref(), &request.tools, &request.callable).map(|f| if tokenizer.nemo { crate::nemo::opening(&f) } else { f });
-    let effort = prompt::template_effort(request.reasoning_effort.as_ref(), request.reasoning.as_ref(), request.chat_template_kwargs.as_ref(), &py_repr).map_err(bad)?;
+    let effort = prompt::template_effort(crate::dialect::current(), request.reasoning_effort.as_ref(), request.reasoning.as_ref(), request.chat_template_kwargs.as_ref(), &py_repr).map_err(bad)?;
     let thinking = effort != "off";
     let encode_with = tokenizer.clone();
     let tools = Arc::new(std::mem::take(&mut request.tools));
@@ -2357,7 +2357,7 @@ fn qwen4_prompt_oracle() {
     let fixtures: Vec<Fixture> = serde_json::from_slice(&std::fs::read(fixture).unwrap()).unwrap();
     for (index, fixture) in fixtures.into_iter().enumerate() {
         let request = fixture.request;
-        let effort = prompt::template_effort(request.reasoning_effort.as_ref(), request.reasoning.as_ref(), request.chat_template_kwargs.as_ref(), &py_repr).unwrap();
+        let effort = prompt::template_effort(crate::dialect::current(), request.reasoning_effort.as_ref(), request.reasoning.as_ref(), request.chat_template_kwargs.as_ref(), &py_repr).unwrap();
         let rendered = prompt::render(
             &tokenizer,
             &request.messages,

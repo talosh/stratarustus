@@ -18,7 +18,7 @@ alphabet = ["a", "Zé", "ÀB", "ß", "ǅ", "ʰ", "ª", "e\u0301", "\u0301", "你
 for _ in range(1500): texts.append("".join(rng.choice(alphabet) for _ in range(rng.randrange(1, 60))))
 ask = "".join(json.dumps({"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": t}]}) + "\n" for t in texts)
 def run(api):
-    r = subprocess.run([api, "--prepare"], input=ask, capture_output=True, text=True, env={**os.environ, "STRATA_API_TOKENIZER": str(pack)})
+    r = subprocess.run([api, "--prepare"], input=ask, capture_output=True, text=True, env={**os.environ, "STRATA_API_TOKENIZER": str(pack), "STRATA_API_DIALECT": "mistral" if mode == "nemo" else "qwen4"})
     rows = [json.loads(x) for x in r.stdout.split("\n") if x]
     assert len(rows) == len(texts), (len(rows), r.stderr[-400:])
     return rows

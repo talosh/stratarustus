@@ -10,7 +10,6 @@ use crate::prompt::{json_text, order_messages, text, Message, Prompt, Role, Tool
 use crate::tokenizer::Tokenizer;
 use crate::toolparse::{new_call_id, Call, Ev, Parser};
 use serde_json::{json, Map, Value};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub const VOCAB: u32 = 262144;
 /// </s>
@@ -23,13 +22,9 @@ const TAGS: [(char, &str); 4] = [(CALLS, "[TOOL_CALLS]"), (ARGS, "[ARGS]"), (THI
 /// what the model is made to write when its thinking reaches the budget
 pub const WRAP_UP: &str = "\n\nI have thought about this long enough; time to give my answer.[/THINK]";
 
-/// Which model this server serves: set once at the start, from its tokenizer.
-static SERVED: AtomicBool = AtomicBool::new(false);
-pub fn serve(on: bool) {
-    SERVED.store(on, Relaxed);
-}
+/// Whether this server serves NemoChonk.
 pub fn served() -> bool {
-    SERVED.load(Relaxed)
+    crate::dialect::current().name == "mistral"
 }
 
 /// The text the parser is given for a control token of the reply format.

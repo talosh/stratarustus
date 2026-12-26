@@ -197,3 +197,23 @@ Checked by `bench/serve/rust_api_check.py`: whole bodies, response headers, stre
 - opt-in extras nobody here has on: per-key limits (`api_keys`), `reasoning_loop_recovery`, `reasoning_close_retry`, `codex_*`.
 
 `json_schema` is checked as "one JSON object", not against the schema: so does the Python server here, whose venv has no `jsonschema`.
+
+## Thinking levels by model family
+
+`crates/strata-api/src/dialect.rs` has one entry a model family: its levels (lowest first), its default, the run config's `arch` values. The family comes from `arch`
+(`STRATA_API_DIALECT` in the plain form; Qwen4 without it).
+
+| Family | `reasoning_efforts` | `thinking_off` | Default |
+|---|---|---|---|
+| qwen4 | off, low, high, xhigh | true | high |
+| mistral (NemoChonk, `arch` nemochonk) | off, low, high, xhigh (= its `max`) | true | high |
+
+- `/v1/models` and `/props` report `reasoning_efforts` and `thinking_off`; chatus (0.5.77 on) builds its thinking menu from them. The Python server does not have them.
+- Every effort word gets the model's level: the same one, else the next one up, else the next one down. `none`, `off`, `minimal`, `disabled`, `false` and `enable_thinking: false` count as
+  off, which is `low` for a model that always thinks. A word that is no effort word is a 400 that names the model's levels.
+- The server's own compaction requests use the lowest level.
+- NemoChonk's levels are those its `tekken.json` declares (low, high, max; none accepted; high the default): it has no "medium", which becomes high. Off = no `[MODEL_SETTINGS]` block and an
+  empty thought in front of the reply; upstream had not checked that with the real model. Here 20 of 20 test prompts were answered so, but 1 of 29 replies of a soak was reasoning written as the
+  answer: `low` is safer where it matters. Compaction uses off: with `low` the thinking ate the memory's room (NM47). Give it `STRATA_SEAMLESS_PROMPT_FILE` = prompt v2.
+- `nemo.rs` has NemoChonk's prompt format and reply parser, `tokenizer.rs` its splitting rule (Tekken v15). The tokenizer and the family must fit, or the server does not start.
+  Defaults: temperature 1.0, min_p 0.005 (the model card's). No pictures yet.

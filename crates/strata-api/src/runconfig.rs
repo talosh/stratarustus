@@ -302,9 +302,7 @@ pub fn start(text: &str, path: &Path, launch_dir: &Path, host: Option<&str>, por
     let cfg: Map<String, Value> = serde_json::from_str(text).map_err(|e| format!("{}: {e}", path.display()))?;
     let string = |key: &str| cfg.get(key).and_then(Value::as_str);
     let need = |key: &str| string(key).ok_or_else(|| format!("config: \"{key}\" is missing"));
-    if !matches!(string("arch"), Some("qwen4exp_q4_lite" | "nemochonk")) {
-        return Err("config \"arch\": this server runs qwen4exp_q4_lite and nemochonk only".into());
-    }
+    let dialect = string("arch").and_then(crate::dialect::Dialect::of_arch).ok_or("config \"arch\": this server runs qwen4exp_q4_lite and nemochonk only")?;
     if let Some(key) = REFUSED.iter().find(|k| cfg.get(**k).is_some_and(|v| !empty(v))) {
         return Err(format!("config \"{key}\" is not supported by this server"));
     }
@@ -385,6 +383,7 @@ pub fn start(text: &str, path: &Path, launch_dir: &Path, host: Option<&str>, por
     }
     env.extend(switches(&cfg)?);
     env.push(("STRATA_API_CONFIG".into(), path.into()));
+    env.push(("STRATA_API_DIALECT".into(), dialect.name.into()));
     // the environment's keys win; "none" is the owner's word for no key
     for (key, name) in [("api_key", "STRATA_API_KEY"), ("telemetry_read_key", "STRATA_TELEMETRY_KEY")] {
         let given = words_of(&cfg, key)?;
@@ -492,6 +491,7 @@ mod tests {
         assert_eq!(env("WM_GRAPH").as_deref(), Some("1"));
         assert_eq!(env(THINKING).as_deref(), Some(r#"{"temperature":0.98}"#));
         assert_eq!(env("STRATA_API_VISION"), None);
+        assert_eq!(env("STRATA_API_DIALECT").as_deref(), Some("qwen4"));
         c["vision"] = json!({"exe": "x", "gpu": true});
         let s = started(&c).unwrap();
         assert_eq!(words(&s)[9..], ["--vram-reserve-mib", "700", "--layer-split", "auto"]);

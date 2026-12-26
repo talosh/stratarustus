@@ -228,11 +228,11 @@ try:
             return j
         return f
     def props(j):
-        j = drop("model_path", "build_info", "chat_template")(j)
+        j = drop("model_path", "build_info", "chat_template", "reasoning_efforts", "thinking_off")(j)
         return j
     route("GET", "/props", norm=props)
     route("GET", "/props?model=nope")
-    route("GET", "/v1/models", norm=lambda j: {**j, "data": [{k: ("<t>" if k == "created" else v) for k, v in m.items() if k != "id"} for m in j.get("data", [])]})
+    route("GET", "/v1/models", norm=lambda j: {**j, "data": [{k: ("<t>" if k == "created" else v) for k, v in m.items() if k not in ("id", "reasoning_efforts", "thinking_off")} for m in j.get("data", [])]})
     route("GET", "/health", norm=lambda j: {k: v for k, v in j.items() if k not in ("model", "api_key") and not k.startswith("seamless")})
     route("GET", "/no/such/route")
     # /metrics: the same keys, and the same counts after the same requests (times and rates differ)
