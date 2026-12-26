@@ -722,7 +722,7 @@ impl Server<'_> {
         } else {
             let lenient = q.lenient.unwrap_or_else(lenient_default).clamp(0.0, 1.0) as f64;
             let spec = Spec { q, fast, dev_top, lp: false, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature) };
-            spec.window(en, st, &win, seq, &nd.qd, rng, &mut Lenient::default(), &mut None, &mut [0f64; 4])?.0
+            spec.window(en, st, &mut win, 0, seq, &nd.qd, rng, &mut Lenient::default(), &mut None, &mut [0f64; 4])?.0
         };
         let keep = toks.len(); // the state holds win[..keep]
         sess.held.extend_from_slice(&win[..keep]);
@@ -730,7 +730,7 @@ impl Server<'_> {
         let tok = *toks.last().unwrap();
         *cur = Some(tok);
         *made += keep;
-        let end = if EOS.contains(&tok) {
+        let end = if lang().eos.contains(&tok) {
             Some("stop")
         } else if *made >= q.max_new || sess.held.len() + 2 > self.max_ctx {
             Some("length")

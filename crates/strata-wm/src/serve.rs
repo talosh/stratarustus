@@ -34,13 +34,36 @@ use std::io::{BufRead, Write};
 use std::sync::mpsc;
 use std::time::Instant;
 use wm_core::gguf::GgufFile;
-use wm_engine::{sample::{self, draw, draw_rest, Rng}, AnyEngine, AnyState};
+use wm_engine::{nemo::Want, sample::{self, draw, draw_rest, Rng}, AnyEngine, AnyState};
 
 #[path = "serve_bg.rs"]
 mod bg;
 
-const EOS: [u32; 2] = [248046, 248044]; // <|im_end|>, <|endoftext|> (generation_config.json)
-const VOCAB: usize = 248320;
+/// What the server knows of the model's tokens.
+struct Lang {
+    /// tokens that end a reply
+    eos: &'static [u32],
+    vocab: usize,
+    arch: &'static str,
+    /// Mistral's turns (`nemo_turns`), not Qwen's
+    nemo: bool,
+}
+/// Qwen4: <|im_end|>, <|endoftext|> (generation_config.json)
+const QWEN: Lang = Lang { eos: &[248046, 248044], vocab: 248320, arch: "qwen4exp_q4_lite", nemo: false };
+/// NemoChonk: </s>
+const NEMO: Lang = Lang { eos: &[2], vocab: 262144, arch: "nemochonk", nemo: true };
+static LANG: std::sync::OnceLock<&'static Lang> = std::sync::OnceLock::new();
+/// The loaded model's (set once, before the first request).
+fn lang() -> &'static Lang {
+    LANG.get().copied().unwrap_or(&QWEN)
+}
+/// Where a Mistral prompt (`[INST] .. [/INST] reply </s>`, `[TOOL_RESULTS] .. [/TOOL_RESULTS]`) asks for a reply: the last token before each one, ascending, with
+/// whether it starts with a thought. A checkpoint there leaves a prompt row to follow it, and the next request repeats everything up to it.
+fn nemo_turns(ids: &[u32]) -> Vec<(usize, bool)> {
+    let (inst, inst_end, results, results_end, think) = (3, 4, 7, 8, 34);
+    let ends = |i: usize| (ids[i] == inst_end || ids[i] == results_end) && !ids.get(i + 1).is_some_and(|&t| t == inst || t == results);
+    (1..ids.len()).filter(|&i| ends(i)).map(|i| (i - 1, ids.get(i + 1) == Some(&think))).collect()
+}
 /// Q6F-I1: <|im_start|>; prompt-end checkpoints sit just after a prompt's last one.
 const IM_START: u32 = 248045;
 /// Q6F-I1: rows a request must feed before its checkpoint position for a checkpoint to be taken.
@@ -85,6 +108,11 @@ const CKPT_THOUGHTS: usize = 4;
 /// edit the prompt at one of these.
 fn thought_positions(ids: &[u32]) -> Vec<usize> {
     let n = ids.len();
+    if lang().nemo {
+        let mut at: Vec<usize> = nemo_turns(ids).into_iter().rev().filter(|t| t.1).take(CKPT_THOUGHTS).map(|t| t.0).collect();
+        at.reverse();
+        return at;
+    }
     let mut at: Vec<usize> = (0..n.saturating_sub(5)).rev().filter(|&i| ids[i] == IM_START && ids[i + 3] == THINK && ids[i + 4] != THINK_END).take(CKPT_THOUGHTS).map(|i| i + 1).collect();
     at.reverse();
     at
@@ -96,6 +124,11 @@ const CKPT_ANCHOR_MIN: usize = 2048;
 /// that share a system prompt, and a conversation and its compacted form (protected system messages, then the memory),
 /// diverge just after it; it is kept while it is valid, so a switch between them reads only what follows it.
 fn anchor_position(ids: &[u32]) -> Option<usize> {
+    if lang().nemo {
+        // behind the system prompt and the tools, whichever comes last before the first user turn
+        let end = ids.iter().position(|&t| t == 3).unwrap_or(0);
+        return ids[..end].iter().rposition(|&t| t == 18 || t == 6).map(|i| i + 1).filter(|&p| p >= CKPT_ANCHOR_MIN);
+    }
     if ids.len() < 2 || ids[0] != IM_START {
         return None;
     }
@@ -114,6 +147,17 @@ fn ckpt_spared(ids: &[u32]) -> Vec<usize> {
 /// thought, and at the anchor, at least one row before the end.
 fn ckpt_positions(ids: &[u32], fed: usize, keep: usize) -> Vec<usize> {
     let n = ids.len();
+    if lang().nemo {
+        let mut at: Vec<usize> = nemo_turns(ids).into_iter().rev().take(keep).map(|t| t.0).collect();
+        at.extend(thought_positions(ids));
+        if !anchor_off() {
+            at.extend(anchor_position(ids));
+        }
+        at.sort_unstable();
+        at.dedup();
+        at.retain(|&p| p > fed + CKPT_MIN && p + 1 < n);
+        return at;
+    }
     let Some(last) = ids[..n.saturating_sub(1)].iter().rposition(|&t| t == IM_START) else {
         return vec![];
     };
@@ -302,7 +346,7 @@ fn parse_bias(v: &str) -> Result<Vec<(u32, f32)>, String> {
         let (i, b) = kv.split_once(':').ok_or("logit_bias: expected id:value,...")?;
         let i: u32 = i.parse().map_err(|_| "logit_bias: invalid token id")?;
         let b: f32 = b.parse().map_err(|_| "logit_bias: invalid value")?;
-        if i as usize >= VOCAB || out.iter().any(|x| x.0 == i) {
+        if i as usize >= lang().vocab || out.iter().any(|x| x.0 == i) {
             return Err("logit_bias: id outside the vocabulary or duplicated".into());
         }
         if !b.is_finite() || !(-100.0..=100.0).contains(&b) {
@@ -310,7 +354,7 @@ fn parse_bias(v: &str) -> Result<Vec<(u32, f32)>, String> {
         }
         out.push((i, if b == -100.0 { f32::NEG_INFINITY } else { b }));
     }
-    if out.iter().filter(|x| x.1 == f32::NEG_INFINITY).count() == VOCAB {
+    if out.iter().filter(|x| x.1 == f32::NEG_INFINITY).count() == lang().vocab {
         return Err("logit_bias bans the entire vocabulary".into());
     }
     Ok(out)
@@ -434,7 +478,7 @@ fn parse_gen(line: &str) -> Result<Req, String> {
     }
     for s in w[w.len() - 1].split(',').filter(|s| !s.is_empty()) {
         let t: u32 = s.parse().map_err(|_| "bad token id list")?;
-        if t as usize >= VOCAB {
+        if t as usize >= lang().vocab {
             return Err(format!("token id {t} out of range"));
         }
         r.ids.push(t);
@@ -662,16 +706,23 @@ struct Spec<'a> {
     draft_temp: f32,
 }
 impl Spec<'_> {
-    /// One window over `win` = the last token and its drafts: the emitted tokens (accepted drafts, then the correction
+    /// One window over `win` = the last token and its drafts (or, with `own` > 0, up to that many the engine drafts itself, which are added to `win`): the emitted tokens (accepted drafts, then the correction
     /// or bonus token; cut after an EOS) and, with logprobs, their rows. The state is left holding `win[..tokens]`.
     /// `seq`: prompt and emitted tokens before this window (penalties); `qd`: the drawn drafts' distributions.
     #[allow(clippy::too_many_arguments)]
-    fn window(&self, en: &AnyEngine, st: &mut AnyState, win: &[u32], seq: &[u32], qd_all: &[Vec<(u32, f64)>], rng: &mut Rng, ln: &mut Lenient, spec_log: &mut Option<std::fs::File>, prof: &mut [f64; 4]) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
-        let (q, drafts, lenient) = (self.q, &win[1..], self.lenient);
+    fn window(&self, en: &AnyEngine, st: &mut AnyState, win: &mut Vec<u32>, own: usize, seq: &[u32], qd_all: &[Vec<(u32, f64)>], rng: &mut Rng, ln: &mut Lenient, spec_log: &mut Option<std::fs::File>, prof: &mut [f64; 4]) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
+        let (q, lenient) = (self.q, self.lenient);
         let mut toks: Vec<u32> = Vec::with_capacity(win.len());
         let mut rows_lp = vec![];
         if self.fast {
-            let p = en.forward_window_greedy(st, win)?;
+            let p = if own > 0 {
+                let (w, p, _) = en.window_drafting(st, win[0], own, Want::Best)?;
+                *win = w;
+                p
+            } else {
+                en.forward_window_greedy(st, win)?
+            };
+            let drafts = &win[1..];
             let mut a = 0;
             while a < drafts.len() && drafts[a] == p[a] {
                 a += 1;
@@ -680,8 +731,13 @@ impl Spec<'_> {
         } else {
             let tf = Instant::now();
             // the penalty window grows by up to win.len() - 1 accepted drafts within the window
-            let kw = if self.dev_top { (dev_k(q, seq) + if q.has_penalty() { win.len() } else { 0 }).min(wm_engine::TOPK_MAX) } else { 0 };
-            let (rows, trows) = if self.dev_top { (vec![], en.forward_window_topk(st, win, kw)?) } else { (en.forward_window_pending(st, win)?, vec![]) };
+            let kw = if self.dev_top { (dev_k(q, seq) + if q.has_penalty() { win.len().max(own + 1) } else { 0 }).min(wm_engine::TOPK_MAX) } else { 0 };
+            let (rows, trows) = if own > 0 {
+                let (w, _, r) = en.window_drafting(st, win[0], own, if self.dev_top { Want::Top(kw) } else { Want::All })?;
+                *win = w;
+                if self.dev_top { (vec![], r) } else { (r.into_iter().filter_map(|r| if let wm_engine::TopRow::Full(l) = r { Some(l) } else { None }).collect(), vec![]) }
+            } else if self.dev_top { (vec![], en.forward_window_topk(st, win, kw)?) } else { (en.forward_window_pending(st, win)?, vec![]) };
+            let (win, drafts) = (&win[..], &win[1..]);
             let th = Instant::now();
             prof[0] += (th - tf).as_secs_f64() * 1e3;
             prof[3] += win.len() as f64;
@@ -746,7 +802,7 @@ impl Spec<'_> {
             }
         }
         // an EOS ends the window there: keep only the rows that produced the emitted tokens
-        let cut = toks.iter().position(|t| EOS.contains(t)).map_or(toks.len(), |j| j + 1);
+        let cut = toks.iter().position(|t| lang().eos.contains(t)).map_or(toks.len(), |j| j + 1);
         toks.truncate(cut);
         en.window_accept(st, toks.len())?;
         Ok((toks, rows_lp))
@@ -1249,7 +1305,7 @@ impl Server<'_> {
                 }
                 *made += 1;
                 seq.push(t);
-                if EOS.contains(&t) {
+                if lang().eos.contains(&t) {
                     eos = true;
                     break;
                 }
@@ -1265,7 +1321,7 @@ impl Server<'_> {
         let mut nd = Drafts::default();
         // T035: the request the drafts are drawn for: its temperature and cuts, the temperature scaled by WM_DRAFT_T
         static DT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        let dq = (!q.greedy() && q.spec.unwrap_or_else(|| spec_sample(q.temperature))).then(|| Req { temperature: q.temperature * q.draft_t.unwrap_or_else(|| envf_once(&DT, "WM_DRAFT_T", 1.0)), ..q.clone() });
+        let dq = (!q.greedy() && !self.en.drafts_inside() && q.spec.unwrap_or_else(|| spec_sample(q.temperature))).then(|| Req { temperature: q.temperature * q.draft_t.unwrap_or_else(|| envf_once(&DT, "WM_DRAFT_T", 1.0)), ..q.clone() });
         let mut spec_log = std::env::var("WM_SPEC_LOG").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
         // V1: WM_VISION_MTP=0 decodes picture requests without drafts (MTP stays exact either way: drafts are verified)
         let mut lim = Limits::of(&q, dq.is_some(), self.depth, self.chain_min);
@@ -1274,7 +1330,7 @@ impl Server<'_> {
         }
         // T043: lossy acceptance (sampled requests only). Default 0.3 (owner's decision 2026-12-16: +8.7% decode, no
         // measurable quality loss); WM_SPEC_LENIENT=0 or the request key lenient=0 gives exact sampling.
-        let lenient = q.lenient.unwrap_or_else(lenient_default).clamp(0.0, 1.0) as f64;
+        let lenient = q.lenient.unwrap_or_else(|| if lang().nemo { 0.0 } else { lenient_default() }).clamp(0.0, 1.0) as f64;
         let mut ln = Lenient::default();
         let use_mtp = self.mtp && lim.depth > 0;
         if finish != "stop" && made < max_new && use_mtp {
@@ -1301,7 +1357,8 @@ impl Server<'_> {
             let room = max_new - made; // tokens still allowed; a window of d drafts emits up to d + 1
             let mut drafts: Vec<u32> = std::mem::take(&mut nd.toks).into_iter().map(|x| x.0).collect();
             drafts.truncate(room.saturating_sub(1).min(lim.depth));
-            if drafts.is_empty() {
+            let own = if self.en.drafts_inside() { room.saturating_sub(1).min(lim.depth) } else { 0 };
+            if drafts.is_empty() && own == 0 {
                 // single token
                 let nx = if fast {
                     self.en.forward_greedy(&mut st, cur)?
@@ -1343,12 +1400,12 @@ impl Server<'_> {
             let mut win = vec![cur];
             win.extend_from_slice(&drafts);
             let spec = Spec { q: &q, fast, dev_top, lp, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature) };
-            let (toks, rows) = spec.window(&self.en, &mut st, &win, &seq, &nd.qd, &mut rng, &mut ln, &mut spec_log, &mut prof)?;
+            let (toks, rows) = spec.window(&self.en, &mut st, &mut win, own, &seq, &nd.qd, &mut rng, &mut ln, &mut spec_log, &mut prof)?;
             rows_lp = rows;
             let keep = toks.len(); // row j predicts toks[j]; rows 0..keep are fed
             self.resident.extend_from_slice(&win[..keep]);
             accepted += keep - 1;
-            drafted += drafts.len();
+            drafted += win.len() - 1;
             cur = *toks.last().unwrap();
             if emit(self, &toks, &mut made, &mut seq, &mut rows_lp) {
                 finish = "stop";
@@ -1524,7 +1581,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    if files.len() != 2 || gpus.len() != 2 {
+    if files.len() < 2 || gpus.len() != 2 {
         return Err("usage: strata-wm --serve [--gpus 0,1] [--max-context N] [--model-name S] <trunk.gguf> <ple-shard.gguf>".into());
     }
     // MTP by default when <model dir>/mtp-rt exists (as `generate`); WM_SPEC=off disables
@@ -1565,7 +1622,19 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         }
     }
     let pl = wm_engine::Placement { split: vec![(gpus[0], 0), (gpus[1], 21)], resident_experts: true };
-    let mut en = AnyEngine::load(&ggufs, pl, Some([gpus[0], gpus[1]]))?;
+    let nemo = ggufs[0].meta_str("general.architecture") == Some("nemochonk");
+    if !nemo && files.len() != 2 {
+        return Err("one trunk and one PLE file".into());
+    }
+    let _ = LANG.set(if nemo { &NEMO } else { &QWEN });
+    // NemoChonk: which experts earlier runs used, so that the right ones start in VRAM
+    let uses_at = std::env::var("WM_NEMO_USES").ok().filter(|_| nemo);
+    let mut en = if nemo {
+        let known: Vec<f32> = uses_at.as_ref().and_then(|p| std::fs::read(p).ok()).map_or(vec![], |b| b.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect());
+        AnyEngine::Nemo(wm_engine::nemo::Nemo::load(&ggufs, [gpus[0], gpus[1]], max_ctx, &known)?)
+    } else {
+        AnyEngine::load(&ggufs, pl, Some([gpus[0], gpus[1]]))?
+    };
     en.set_taps(false);
     let mtp = en.has_mtp() && std::env::var("WM_SPEC").as_deref() != Ok("off");
     if embed_on {
@@ -1575,7 +1644,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     }
     eprintln!("[strata-wm] engine: {}; loaded in {:.1} s; mtp {mtp}", en.describe(), t0.elapsed().as_secs_f64());
     let envf = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
-    let depth: usize = std::env::var("WM_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or_else(wm_engine::mtp_depth_default).clamp(1, 7);
+    let depth: usize = std::env::var("WM_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| if nemo { 2 } else { wm_engine::mtp_depth_default() }).clamp(1, if nemo { wm_engine::nemo::DRAFTS } else { 7 });
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -1614,10 +1683,15 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         out: Out(std::io::stdout()),
         bg: bg::Bg::new(),
     };
+    if nemo {
+        s.bg.cfg.sessions = 0; // no background sessions with this engine yet
+    }
     s.fresh_state()?;
     s.out.line(&format!(
-        "INFO engine=strata-wm-serve-0 arch=qwen4exp_q4_lite backend=cuda model={model_name} layers=40 vocab={VOCAB} chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec={} images={} loop=0 bg_sessions={} bg_jobs=1",
-        if mtp { "mtp" } else { "off" },
+        "INFO engine=strata-wm-serve-0 arch={} backend=cuda model={model_name} layers=40 vocab={} chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec={} images={} loop=0 bg_sessions={} bg_jobs=1",
+        lang().arch,
+        lang().vocab,
+        if mtp || s.en.drafts_inside() { "mtp" } else { "off" },
         vision as u8,
         s.bg.cfg.sessions
     ));
@@ -1653,6 +1727,9 @@ pub fn serve(args: &[String]) -> Result<(), String> {
             _ => s.out.line(&format!("ERR unknown command {}", l.split_whitespace().next().unwrap_or(""))),
         }
     }
+    if let (Some(p), AnyEngine::Nemo(en)) = (uses_at, &s.en) {
+        std::fs::write(&p, en.uses().iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{p}: {e}"))?;
+    }
     Ok(())
 }
 
@@ -1675,6 +1752,14 @@ mod tests {
         assert_eq!((r.max_new, r.top_k, r.seed, r.ids.clone()), (16, 20, 7, vec![5, 6, 7]));
         assert!(parse_gen("GEN 1 bogus=1 5").is_err());
         assert!(parse_gen("GEN x 5").is_err());
+    }
+
+    #[test]
+    fn mistral_turns() {
+        // <s> [INST] a [/INST] [THINK] b [/THINK] c </s> [INST] d [/INST] [TOOL_CALLS] e </s> [TOOL_RESULTS] f [/TOOL_RESULTS] [TOOL_RESULTS] g [/TOOL_RESULTS]
+        let ids = [1, 3, 100, 4, 34, 101, 35, 102, 2, 3, 103, 4, 9, 104, 2, 7, 105, 8, 7, 106, 8];
+        assert_eq!(nemo_turns(&ids), vec![(2, true), (10, false), (19, false)]);
+        assert!(nemo_turns(&[1, 100]).is_empty());
     }
 
     #[test]

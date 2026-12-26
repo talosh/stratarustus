@@ -540,6 +540,7 @@ pub struct EngineState {
 }
 
 /// What one token's forward produced (same meaning as wm_ref::Step; taps empty unless `Engine::taps`).
+#[derive(Default)]
 pub struct Step {
     pub taps: Vec<Vec<f32>>,
     pub logits: Vec<f32>,
@@ -852,10 +853,13 @@ impl<'a> Engine<'a> {
 pub enum AnyEngine<'a> {
     Layers(Engine<'a>),
     Tp(TpEngine<'a>),
+    /// NemoChonk, another model with an engine of its own
+    Nemo(nemo::Nemo<'a>),
 }
 pub enum AnyState {
     Layers(EngineState),
     Tp(TpState),
+    Nemo(nemo::State),
 }
 impl<'a> AnyEngine<'a> {
     /// `tp`: H2 over `devs` (exactly two); otherwise `placement` decides.
@@ -869,6 +873,7 @@ impl<'a> AnyEngine<'a> {
         match self {
             AnyEngine::Layers(en) => en.taps = on,
             AnyEngine::Tp(en) => en.taps = on,
+            AnyEngine::Nemo(_) => {}
         }
     }
     pub fn describe(&self) -> String {
@@ -885,12 +890,14 @@ impl<'a> AnyEngine<'a> {
                 gib(en.resident[1]),
                 en.settings()
             ),
+            AnyEngine::Nemo(en) => en.describe(),
         }
     }
     pub fn new_state(&self) -> R<AnyState> {
         Ok(match self {
             AnyEngine::Layers(en) => AnyState::Layers(en.new_state()?),
             AnyEngine::Tp(en) => AnyState::Tp(en.new_state()?),
+            AnyEngine::Nemo(en) => AnyState::Nemo(en.new_state(en.cap())?),
         })
     }
     /// A3: a state holding `cap` tokens (H2; the layer-split engine holds ATTN_MAX_CTX).
@@ -899,13 +906,14 @@ impl<'a> AnyEngine<'a> {
             AnyEngine::Layers(en) if cap <= wm_cuda::ATTN_MAX_CTX => AnyState::Layers(en.new_state()?),
             AnyEngine::Layers(_) => return Err(format!("context {cap} needs --tp (the layer-split engine holds {})", wm_cuda::ATTN_MAX_CTX)),
             AnyEngine::Tp(en) => AnyState::Tp(en.new_state_ctx(cap)?),
+            AnyEngine::Nemo(en) => AnyState::Nemo(en.new_state(cap)?),
         })
     }
     /// SC-1: a state with explicit options (H2 only).
     pub fn new_state_opts(&self, cap: usize, opts: StateOpts) -> R<AnyState> {
         match self {
             AnyEngine::Tp(en) => Ok(AnyState::Tp(en.new_state_opts(cap, opts)?)),
-            AnyEngine::Layers(_) => Err("background sessions need --tp".into()),
+            _ => Err("no background sessions with this engine".into()),
         }
     }
     /// SC-1: give back what the state rebuilds on demand (H2; a no-op otherwise).
@@ -945,7 +953,7 @@ impl<'a> AnyEngine<'a> {
     pub fn free_mem(&self) -> R<Vec<usize>> {
         match self {
             AnyEngine::Tp(en) => Ok(en.free_mem()?.to_vec()),
-            AnyEngine::Layers(_) => Ok(vec![]),
+            _ => Ok(vec![]),
         }
     }
     /// SC-1: wait for the devices (between sessions).
@@ -953,6 +961,7 @@ impl<'a> AnyEngine<'a> {
         match self {
             AnyEngine::Tp(en) => en.sync(),
             AnyEngine::Layers(_) => wm_cuda::synchronize().map_err(|e| e.to_string()),
+            AnyEngine::Nemo(_) => Ok(()), // every call waits for its own work
         }
     }
     /// Host enqueue time of the last forward (µs), when the engine records it (H2).
@@ -966,6 +975,12 @@ impl<'a> AnyEngine<'a> {
         match (self, st) {
             (AnyEngine::Layers(en), AnyState::Layers(s)) => en.forward(s, token),
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward(s, token),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => {
+                let row = en.step(s, &[token], 0, nemo::Want::All)?.2.remove(0);
+                s.keep(1);
+                let TopRow::Full(logits) = row else { unreachable!() };
+                Ok(Step { logits, ..Default::default() })
+            }
             _ => Err("engine / state mismatch".into()),
         }
     }
@@ -976,6 +991,11 @@ impl<'a> AnyEngine<'a> {
     pub fn forward_greedy(&self, st: &mut AnyState, token: u32) -> R<u32> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) if en.gpu_argmax => en.forward_greedy(s, token),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => {
+                let t = en.step(s, &[token], 0, nemo::Want::Best)?.1[0];
+                s.keep(1);
+                Ok(t)
+            }
             (en, st) => Ok(wm_core::oracle::argmax(&en.forward(st, token)?.logits) as u32),
         }
     }
@@ -990,6 +1010,7 @@ impl<'a> AnyEngine<'a> {
     pub fn forward_window_pending(&self, st: &mut AnyState, tokens: &[u32]) -> R<Vec<Vec<f32>>> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_window_pending(s, tokens),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::All)?.2.into_iter().map(|r| if let TopRow::Full(l) = r { l } else { unreachable!() }).collect()),
             _ => Err("verify windows need --tp".into()),
         }
     }
@@ -997,6 +1018,11 @@ impl<'a> AnyEngine<'a> {
     pub fn forward_topk(&self, st: &mut AnyState, token: u32, k: usize) -> R<TopRow> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_topk(s, token, k),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => {
+                let r = en.step(s, &[token], 0, nemo::Want::Top(k))?.2.remove(0);
+                s.keep(1);
+                Ok(r)
+            }
             _ => Err("device top-k needs --tp".into()),
         }
     }
@@ -1004,6 +1030,7 @@ impl<'a> AnyEngine<'a> {
     pub fn logits_row(&self, st: &mut AnyState, win: bool, r: usize) -> R<Vec<f32>> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.logits_row(s, win, r),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.logits_row(s, r),
             _ => Err("device top-k needs --tp".into()),
         }
     }
@@ -1011,6 +1038,7 @@ impl<'a> AnyEngine<'a> {
     pub fn forward_window_topk(&self, st: &mut AnyState, tokens: &[u32], k: usize) -> R<Vec<TopRow>> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_window_topk(s, tokens, k),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::Top(k))?.2),
             _ => Err("verify windows need --tp".into()),
         }
     }
@@ -1018,6 +1046,10 @@ impl<'a> AnyEngine<'a> {
     pub fn window_accept(&self, st: &mut AnyState, keep: usize) -> R<()> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.window_accept(s, keep),
+            (AnyEngine::Nemo(_), AnyState::Nemo(s)) => {
+                s.keep(keep);
+                Ok(())
+            }
             _ => Err("verify windows need --tp".into()),
         }
     }
@@ -1025,7 +1057,19 @@ impl<'a> AnyEngine<'a> {
     pub fn forward_window_greedy(&self, st: &mut AnyState, tokens: &[u32]) -> R<Vec<u32>> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_window_greedy(s, tokens),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::Best)?.1),
             _ => Err("verify windows need --tp".into()),
+        }
+    }
+    /// NemoChonk drafts inside its windows, not between them: `window_drafting`.
+    pub fn drafts_inside(&self) -> bool {
+        matches!(self, AnyEngine::Nemo(en) if en.has_drafter())
+    }
+    /// A window of `cur` and up to `drafts` tokens the engine drafts behind it, left pending: its tokens, each row's best token or what `want` says.
+    pub fn window_drafting(&self, st: &mut AnyState, cur: u32, drafts: usize, want: nemo::Want) -> R<(Vec<u32>, Vec<u32>, Vec<TopRow>)> {
+        match (self, st) {
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.step(s, &[cur], drafts, want),
+            _ => Err("this engine drafts between windows".into()),
         }
     }
     /// E078: whether the engine has the MTP drafter (`WM_MTP`, H2 only).
@@ -1067,6 +1111,7 @@ impl<'a> AnyEngine<'a> {
     pub fn checkpoint(&self, st: &mut AnyState) -> R<Option<TpCheckpoint>> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.checkpoint(s).map(Some),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.checkpoint(s).map(Some),
             _ => Ok(None),
         }
     }
@@ -1074,6 +1119,7 @@ impl<'a> AnyEngine<'a> {
     pub fn reset(&self, st: &mut AnyState) -> R<bool> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.reset(s),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.reset(s).map(|_| true),
             _ => Ok(false),
         }
     }
@@ -1087,6 +1133,7 @@ impl<'a> AnyEngine<'a> {
     pub fn short_window(&self, st: &AnyState) -> Option<usize> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.short_window(s),
+            (AnyEngine::Nemo(_), AnyState::Nemo(_)) => Some(nemo::WIN),
             _ => None,
         }
     }
@@ -1094,6 +1141,7 @@ impl<'a> AnyEngine<'a> {
     pub fn checkpoint_fits(&self, st: &mut AnyState, ck: &TpCheckpoint) -> bool {
         match (self, st) {
             (AnyEngine::Tp(_), AnyState::Tp(s)) => TpEngine::checkpoint_fits(s, ck),
+            (AnyEngine::Nemo(_), AnyState::Nemo(s)) => nemo::Nemo::checkpoint_fits(s, ck),
             _ => false,
         }
     }
@@ -1101,6 +1149,7 @@ impl<'a> AnyEngine<'a> {
     pub fn restore(&self, st: &mut AnyState, ck: &TpCheckpoint) -> R<()> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.restore(s, ck),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.restore(s, ck),
             _ => Err("checkpoints need the H2 engine".into()),
         }
     }
@@ -1131,6 +1180,7 @@ impl<'a> AnyEngine<'a> {
     pub fn prefill_progress(&self, st: &mut AnyState, tokens: &[u32], next: u32, cb: &mut dyn FnMut(usize) -> bool) -> R<usize> {
         match (self, &mut *st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) if en.chunked_prefill_on() => en.prefill_chunks_cb(s, tokens, next, cb),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.feed(s, tokens, cb),
             _ => self.prefill(st, tokens, next).map(|_| tokens.len()),
         }
     }
@@ -1150,6 +1200,7 @@ impl<'a> AnyEngine<'a> {
                 }
                 Ok(())
             }
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.feed(s, tokens, &mut |_| true).map(|_| ()),
             (en, st) => {
                 for &t in tokens {
                     en.advance(st, t)?;
@@ -1184,6 +1235,7 @@ impl<'a> AnyEngine<'a> {
         match (self, st) {
             (AnyEngine::Layers(en), AnyState::Layers(s)) => en.forward(s, token).map(|_| ()),
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_opt(s, token, false).map(|_| ()),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.feed(s, &[token], &mut |_| true).map(|_| ()),
             _ => Err("engine / state mismatch".into()),
         }
     }

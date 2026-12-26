@@ -173,8 +173,16 @@ pub struct TpCheckpoint {
     bufs: Vec<Vec<f32>>,
     /// T028b: one pinned block per card instead (the buffers back to back, in `ck_bufs` order)
     pin: Option<[cu::PinnedHost<f32>; 2]>,
+    /// NemoChonk's (`nemo/talk.rs`): the last window's tokens and how many rows of it count
+    nemo: Option<(Vec<u32>, usize)>,
 }
 impl TpCheckpoint {
+    pub(crate) fn of_nemo(pos: usize, pin: [cu::PinnedHost<f32>; 2], last: Vec<u32>, kept: usize) -> Self {
+        TpCheckpoint { pos, bufs: vec![], pin: Some(pin), nemo: Some((last, kept)) }
+    }
+    pub(crate) fn nemo(&self) -> Option<(&[cu::PinnedHost<f32>; 2], &[u32], usize)> {
+        self.pin.as_ref().zip(self.nemo.as_ref()).map(|(p, (l, k))| (p, &l[..], *k))
+    }
     /// SC144-11: a copy, for when a parked conversation and the adopted one both hold its prefix (the caller has
     /// synchronised the cards). None when the pinned block cannot be allocated: that checkpoint is then not copied.
     pub fn try_clone(&self) -> Option<TpCheckpoint> {
@@ -187,7 +195,7 @@ impl TpCheckpoint {
                 Some([na, nb])
             }
         };
-        Some(TpCheckpoint { pos: self.pos, bufs: self.bufs.clone(), pin })
+        Some(TpCheckpoint { pos: self.pos, bufs: self.bufs.clone(), pin, nemo: self.nemo.clone() })
     }
 }
 /// T028b: blocks of dropped checkpoints, for the next ones (a server keeps a few checkpoints and replaces them as it goes).
@@ -695,13 +703,13 @@ impl<'a> TpEngine<'a> {
                 cu::set_device(d).map_err(e)?;
                 cu::stream_synchronize().map_err(e)?;
             }
-            return Ok(TpCheckpoint { pos, bufs, pin: Some(pin) });
+            return Ok(TpCheckpoint { pos, bufs, pin: Some(pin), nemo: None });
         }
         for (c, b) in Self::ck_bufs(st) {
             cu::set_device(devs[c]).map_err(e)?;
             bufs.push(b.to_vec().map_err(e)?);
         }
-        Ok(TpCheckpoint { pos, bufs, pin: None })
+        Ok(TpCheckpoint { pos, bufs, pin: None, nemo: None })
     }
     /// T029: back to an empty state in place: every buffer, and with them the captured graphs, stays. What a checkpoint
     /// covers is zeroed, as in a new state; everything else is written before it is read (KV rows and compressed keys in

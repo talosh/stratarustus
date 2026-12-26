@@ -13,7 +13,9 @@
 mod bulk;
 mod chunk;
 pub mod pool;
+mod talk;
 mod tier;
+pub use talk::Want;
 pub use chunk::Read;
 use super::{e, R};
 use std::sync::Mutex;
@@ -754,6 +756,10 @@ impl<'a> Nemo<'a> {
     }
     fn on(&self, c: usize) -> R<()> {
         cu::set_device(self.devs[c]).map_err(e)
+    }
+    /// Room for this many tokens was left when loading.
+    pub fn cap(&self) -> usize {
+        self.cap
     }
     /// The model's MoE layers, without the drafter's.
     fn layers(&self) -> usize {
