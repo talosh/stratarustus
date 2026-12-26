@@ -1415,7 +1415,7 @@ impl Seamless {
                 if editing {
                     let budget = self.budget(&j.prev);
                     let shown = memory::fit(&cfg.memory, &j.prev, budget).0;
-                    match memory::apply(&shown, &mem, was_cut) {
+                    match memory::update(&shown, &mem, was_cut, j.retries > 0) {
                         Ok((m, mut c)) => {
                             let (m, kept) = memory::keep(&m, &shown, budget);
                             c.kept = kept;
