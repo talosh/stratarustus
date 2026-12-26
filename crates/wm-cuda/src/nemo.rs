@@ -42,6 +42,7 @@ mod sys {
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, u: *const f32, first: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, s: *mut c_void) -> c_int;
         pub fn nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_attn(
             q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, nh: c_int, pos: *const i32, bound: c_int, t: c_int,
@@ -265,6 +266,11 @@ pub struct Item {
     pub n: i32,
 }
 /// Whether the current card has the tensor cores `mm` needs.
+/// Largest size of an index key `select_tc` can take.
+pub const SELECT_KEYS: f32 = 32.0;
+pub const fn select_words(t: usize) -> usize {
+    t.next_power_of_two() * 264
+}
 pub fn has_tc() -> bool {
     unsafe { sys::nemo_has_tc() != 0 }
 }
@@ -493,6 +499,8 @@ wrap! {
     /// Each row's best token over the first `n` of both cards' `half` logits (tokens: see the kernel), to `tok` and, with its probability, to `out` and
     /// `prob` (host memory); either may be null.
     best = nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int);
+    /// The same on the tensor cores, for keys below `SELECT_KEYS`: `score` t x (bound rounded up to 4), `tmp` `select_words(t)`.
+    select_tc = nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32);
     select = nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int);
     attn = nemo_attn(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int);
     route = nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int);

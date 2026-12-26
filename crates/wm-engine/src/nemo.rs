@@ -85,7 +85,7 @@ enum Mix {
     /// `inp`: rows u (q, k, v), gate, alpha, beta of the card's heads, one matrix; `out` [3072][768]
     Gdp { inp: Mat, out: Mat, conv: Fb, a: Fb, dt: Fb, norm: Fb },
     /// `kv`: key rows, value rows, indexer key rows; `iq`: indexer query rows; `iw`: head weights
-    Dsa { q: Mat, kv: Mat, out: Mat, iq: Mat, iw: Mat, kn: [Fb; 2], qn: [Fb; 2] },
+    Dsa { q: Mat, kv: Mat, out: Mat, iq: Mat, iw: Mat, kn: [Fb; 2], qn: [Fb; 2], tc: bool },
 }
 struct Moe {
     read: Fb,
@@ -289,6 +289,10 @@ impl Card {
         kv.extend(rows("attn_v", DIM, AD, &[(0, AD)])?);
         kv.extend(rows("indexer.attn_k", DIM, ID, &[(0, ID)])?);
         let pair = |t: &str, len| -> R<[Fb; 2]> { Ok([dev(&bfs(s.vec(&w(t), len)?))?, dev(&bfs(s.vec(&n(&format!("{t}.bias")), len)?))?]) };
+        // a normalised row has no value beyond sqrt(ID): what its weights can make of that bounds the keys
+        let (kw, kb) = (s.vec(&w("indexer.k_norm"), ID)?, s.vec(&n("indexer.k_norm.bias"), ID)?);
+        let most = kw.iter().zip(&kb).map(|(w, b)| w.abs() * (ID as f32).sqrt() + b.abs()).fold(0.0, f32::max) * 1.01;
+        let tc = k::has_tc() && most < k::SELECT_KEYS && std::env::var("WM_NEMO_SELECT").as_deref() != Ok("0");
         Ok(Mix::Dsa {
             q: mat(&rows("attn_q", DIM, AHEADS * AD, &[half(AHEADS * AD)])?, DIM)?,
             kv: mat(&kv, DIM)?,
@@ -297,6 +301,7 @@ impl Card {
             iw: mat(&rows("indexer.proj", DIM, IHEADS, &[(0, IHEADS)])?, DIM)?,
             kn: pair("indexer.k_norm", ID)?,
             qn: pair("indexer.q_norm", DIM)?,
+            tc,
         })
     }
     /// Router and latent projections of block `b`; `read`: the streams' weights.
@@ -661,7 +666,7 @@ fn lay(cd: &Card, peer: bool, cap: usize, a: &Arena) -> R<Side> {
         r: a.f(WIN * DIM)?,
         iq: a.f(WIN * DIM.max(2 * AD + ID))?,
         iw: a.f(WIN * IHEADS)?,
-        score: a.f(WIN * cap.max(DSA_TOPK))?,
+        score: a.f(WIN * (cap.max(DSA_TOPK) + 3))?,
         sel: a.of(0, WIN * DSA_TOPK)?,
         aw: a.f(WIN * NA * DSA_TOPK)?,
         ap: a.f(WIN * NA * PARTS * (AD + 2))?,
@@ -1109,7 +1114,7 @@ impl<'a> Pass<'a> {
                 k::gdp(u, ld, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step, gate, norm.as_ptr(), o, NH as i32, t, EPS)?;
                 k::matvec_wide(&out, o, part, DIM, t, false, wide)
             }
-            Mix::Dsa { q, kv, out, iq, iw, kn, qn } => {
+            Mix::Dsa { q, kv, out, iq, iw, kn, qn, tc } => {
                 let (keys, vals, ik) = s.dsa[b].as_mut().unwrap();
                 let (iqb, top, ld) = (s.iq.as_mut_ptr(), DSA_TOPK as i32, (2 * AD + ID) as i32);
                 k::matvec_wide(&kv, x, iqb, ld as usize, t, true, wide)?;
@@ -1122,7 +1127,11 @@ impl<'a> Pass<'a> {
                     k::layer_norm(x, D, qn[0].as_ptr(), qn[1].as_ptr(), iqb, D, t, LN_EPS)?;
                     k::matvec_wide(&iq, iqb, u, IHEADS * ID, t, true, wide)?;
                     k::matvec_wide(&iw, x, s.iw.as_mut_ptr(), IHEADS, t, true, wide)?;
-                    k::select(u, s.iw.as_ptr(), ik.as_ptr(), s.score.as_mut_ptr(), stride, s.sel.as_mut_ptr(), step, self.bound, t, top)?;
+                    if *tc {
+                        k::select_tc(u, s.iw.as_ptr(), ik.as_ptr(), s.score.as_mut_ptr(), s.sel.as_mut_ptr(), step, self.bound, t, top, wide)?;
+                    } else {
+                        k::select(u, s.iw.as_ptr(), ik.as_ptr(), s.score.as_mut_ptr(), stride, s.sel.as_mut_ptr(), step, self.bound, t, top)?;
+                    }
                 }
                 k::matvec_wide(&q, x, u, NA * AD, t, true, wide)?;
                 k::attn(u, keys.as_ptr(), vals.as_ptr(), if sparse { s.sel.as_ptr() } else { null() }, s.aw.as_mut_ptr(), top, s.ap.as_mut_ptr(), PARTS as i32, o, NA as i32, step, self.bound, t, top)?;
