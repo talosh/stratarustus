@@ -814,6 +814,11 @@ fn spec_dump() -> Option<&'static std::sync::Mutex<std::fs::File>> {
     static F: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
     F.get_or_init(|| std::env::var("WM_SPEC_DUMP").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(std::sync::Mutex::new)).as_ref()
 }
+/// Window sizes for copied drafts that emit no more than `room` tokens.
+fn copy_rows(room: usize) -> &'static [usize] {
+    let v = &wm_engine::nemo::COPY_ROWS;
+    &v[..v.iter().take_while(|&&n| n <= room).count()]
+}
 /// How far a request's drafts go: at most `depth` per window; the chain ends once the product of the drafter's top probabilities falls
 /// below `min_p` or, with `rule`, where `StopRule` ends it.
 #[derive(Clone, Copy)]
@@ -1332,6 +1337,8 @@ impl Server<'_> {
         // measurable quality loss); WM_SPEC_LENIENT=0 or the request key lenient=0 gives exact sampling.
         let lenient = q.lenient.unwrap_or_else(|| if lang().nemo { 0.0 } else { lenient_default() }).clamp(0.0, 1.0) as f64;
         let mut ln = Lenient::default();
+        // copied drafts belong to speculation: a request without it gets none
+        let mut copier = if lim.depth > 0 && !lp { self.en.copier(&seq) } else { None };
         let use_mtp = self.mtp && lim.depth > 0;
         if finish != "stop" && made < max_new && use_mtp {
             let (w, keep): (&[u32], usize) = if tail > 0 { (&head, head.len()) } else { (&[], 0) };
@@ -1357,7 +1364,13 @@ impl Server<'_> {
             let room = max_new - made; // tokens still allowed; a window of d drafts emits up to d + 1
             let mut drafts: Vec<u32> = std::mem::take(&mut nd.toks).into_iter().map(|x| x.0).collect();
             drafts.truncate(room.saturating_sub(1).min(lim.depth));
-            let own = if self.en.drafts_inside() { room.saturating_sub(1).min(lim.depth) } else { 0 };
+            let mut own = if self.en.drafts_inside() { room.saturating_sub(1).min(lim.depth) } else { 0 };
+            if let Some(c) = &mut copier {
+                let v = c.next(copy_rows(room));
+                if !v.is_empty() {
+                    (drafts, own) = (v, 0);
+                }
+            }
             if drafts.is_empty() && own == 0 {
                 // single token
                 let nx = if fast {
@@ -1407,6 +1420,10 @@ impl Server<'_> {
             accepted += keep - 1;
             drafted += win.len() - 1;
             cur = *toks.last().unwrap();
+            if let Some(c) = &mut copier {
+                c.learn(keep - 1);
+                c.push(&toks);
+            }
             if emit(self, &toks, &mut made, &mut seq, &mut rows_lp) {
                 finish = "stop";
                 break;
