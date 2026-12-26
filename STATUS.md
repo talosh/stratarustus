@@ -2,7 +2,7 @@
 
 ## NemoChonk (in `seamless` since 2026-12-26; not in production)
 
-**2026-12-26, long prompts (NM55, NM56), in `seamless`:** a 116K text reads at 1,580 t/s against 1,075 and no longer slows with depth; replies 100K deep 97-100 t/s against 84-86 (16 GB a card, no NVLink, RTX 6000s). `WM_NEMO_SELECT=0`: the old way. Checked: L0 9 of 9 on two card types, both architectures build, no AVX. reference 29 of 30 tokens, `serve_check.py` all good. **Pushed before the last checks (owner):** Qwen4's tokens (its kernels did not change) and `bg_check.py` still have to run on this version; not run on RTX 5000 / P5000, nor over NVLink.
+**2026-12-26, long prompts (NM55, NM56), in `seamless`:** a 116K text reads at 1,580 t/s against 1,075 and no longer slows with depth; replies 100K deep 97-100 t/s against 84-86 (16 GB a card, no NVLink, RTX 6000s). `WM_NEMO_SELECT=0`: the old way. Checked: L0 9 of 9 on two card types, both architectures build, no AVX. reference 29 of 30 tokens, `serve_check.py` all good. `bg_check.py` all good and Qwen4's tokens 10 of 10 the same (run right after the push, on the pushed version); not run on RTX 5000 / P5000, nor over NVLink.
 
 **2026-12-26, in `seamless`:** drafts copied from the text (NM49) with a main-matrix kernel for up to 16 rows (NM50): whole code edits +28 to +41 % (170 -> 214-244 t/s) on fixed texts, other text unchanged; exact acceptance; `WM_COPY=0` turns it off. Checked: L0 9 of 9 on two card types, reference, server checks, Qwen4's tokens 10 of 10 the same, both architectures build, no AVX. Merged with `seamless` 37e9c12 (UR5K-10 to 12); on the merge: unit tests (API 63, engine server 24), `api_check.py`, `serve_check.py` all good. Not checked: RTX 5000 / P5000, NVLink. Next: prompt reading.
 

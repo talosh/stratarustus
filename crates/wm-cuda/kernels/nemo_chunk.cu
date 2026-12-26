@@ -89,39 +89,56 @@ __device__ __forceinline__ void mma(float (&c)[4], uint32_t a0, uint32_t a1, uin
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n" : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b));
 }
 #endif
-// y[t][ldy] = W x[t]: 128 rows of W by 128 rows of x a block; a warp has 32 by 32
-constexpr int MP = 8, NP = 16;   // panels a block
-__global__ void __launch_bounds__(512) mm_k(const uint4* __restrict__ w, const uint2* __restrict__ x, const int* __restrict__ ex, float* __restrict__ y, int ldy, int rows, int k, int t, int wex, int round) {
+// y[t][ldy] = W x[t], W in panels of 16 rows, x in panels of 8 activation rows, sums in f32 on the tensor cores.
+// SB steps of 16 columns at a time: the next batch is asked for while this one is multiplied, and the threads meet twice a batch instead of once a step (NM57).
+template <int SB, int MP, int NP>   // MP panels of 16 rows, NP of 8 activation rows a block; a warp takes 2 by 4, a block MP / 2 * NP / 4 warps
+__global__ void mm_k(const uint4* __restrict__ w, const uint2* __restrict__ x, const int* __restrict__ ex, float* __restrict__ y, int ldy, int rows, int k, int t, int wex, int round) {
 #if TC
-    __shared__ uint4 as[2][MP * 32];
-    __shared__ uint2 bs[2][NP * 32];
+    __shared__ uint4 as[SB][MP * 32];
+    __shared__ uint2 bs[SB][NP * 32];
+    constexpr int WN = NP / 4, W = MP / 2 * WN, LB = (NP + W - 1) / W;   // activation panels, warps, activation panels a warp loads
+    static_assert(MP <= W, "a warp loads one row panel at most");
     const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3;
-    const int p0 = blockIdx.x * MP, n0 = blockIdx.y * NP, steps = k / 16, pm = wid >> 2, pn = wid & 3;   // the warp: row panels 2 pm, 2 pm + 1, activation panels 4 pn ..
-    const bool aw = id < MP * 32 && (p0 + (id >> 5)) * 16 < rows, bx = (n0 + (id >> 5)) * 8 < t;
-    const uint4* wp = w + (size_t) (p0 + (id >> 5)) * steps * 32 + lane;
-    const uint2* xp = x + (size_t) (n0 + (id >> 5)) * steps * 32 + lane;
+    const int p0 = blockIdx.y * MP, n0 = blockIdx.x * NP, steps = k / 16, pm = wid / WN, pn = wid % WN;
+    const bool aw = wid < MP && (p0 + wid) * 16 < rows;
+    const uint4* wp = w + (size_t) (p0 + wid) * steps * 32 + lane;
     float c[2][4][4] = {};
-    uint4 av = aw ? wp[0] : make_uint4(0, 0, 0, 0);
-    uint2 bv = bx ? xp[0] : make_uint2(0, 0);
-    for (int i = 0; i < steps; ++i) {
-        const int s = i & 1;
-        if (id < MP * 32) as[s][id] = av;
-        bs[s][id] = bv;
-        if (i + 1 < steps) {   // asked for now, used after this step's products
-            if (aw) av = wp[(size_t) (i + 1) * 32];
-            if (bx) bv = xp[(size_t) (i + 1) * 32];
+    uint4 av[SB]; uint2 bv[SB][LB];
+    auto load = [&](int i) {
+#pragma unroll
+        for (int s = 0; s < SB; ++s) {
+            av[s] = aw && i + s < steps ? wp[(size_t) (i + s) * 32] : make_uint4(0, 0, 0, 0);
+#pragma unroll
+            for (int l = 0; l < LB; ++l) {
+                const int n = l * W + wid;
+                bv[s][l] = n < NP && (n0 + n) * 8 < t && i + s < steps ? x[((size_t) (n0 + n) * steps + i + s) * 32 + lane] : make_uint2(0, 0);
+            }
+        }
+    };
+    load(0);
+    for (int i = 0; i < steps; i += SB) {
+#pragma unroll
+        for (int s = 0; s < SB; ++s) {
+            if (id < MP * 32) as[s][id] = av[s];
+#pragma unroll
+            for (int l = 0; l < LB; ++l)
+                if (l * W + wid < NP) bs[s][(l * W + wid) * 32 + lane] = bv[s][l];
+        }
+        if (i + SB < steps) load(i + SB);
+        __syncthreads();
+#pragma unroll
+        for (int s = 0; s < SB; ++s) {
+            uint4 a[2]; uint2 b[4];
+#pragma unroll
+            for (int m = 0; m < 2; ++m) a[m] = as[s][(2 * pm + m) * 32 + lane];
+#pragma unroll
+            for (int n = 0; n < 4; ++n) b[n] = bs[s][(4 * pn + n) * 32 + lane];
+#pragma unroll
+            for (int m = 0; m < 2; ++m)
+#pragma unroll
+                for (int n = 0; n < 4; ++n) mma(c[m][n], a[m].x, a[m].y, b[n].x), mma(c[m][n], a[m].z, a[m].w, b[n].y);
         }
         __syncthreads();
-        uint4 a[2];
-        uint2 b[4];
-#pragma unroll
-        for (int m = 0; m < 2; ++m) a[m] = as[s][(2 * pm + m) * 32 + lane];
-#pragma unroll
-        for (int n = 0; n < 4; ++n) b[n] = bs[s][(4 * pn + n) * 32 + lane];
-#pragma unroll
-        for (int m = 0; m < 2; ++m)
-#pragma unroll
-            for (int n = 0; n < 4; ++n) mma(c[m][n], a[m].x, a[m].y, b[n].x), mma(c[m][n], a[m].z, a[m].w, b[n].y);
     }
 #pragma unroll
     for (int m = 0; m < 2; ++m)
@@ -1050,7 +1067,7 @@ int nemo_rows(const float* x, int ld, uint32_t* xh, int* ex, int k, int t, void*
     return (int) cudaGetLastError();
 }
 int nemo_mm(const uint32_t* w, const uint32_t* xh, const int* ex, float* y, int ldy, int rows, int k, int t, int wex, int round, void* s) {
-    mm_k<<<dim3(blocks(rows, 16 * MP), blocks(t, 8 * NP)), 512, 0, AT(s)>>>((const uint4*) w, (const uint2*) xh, ex, y, ldy, rows, k, t, wex, round);
+    mm_k<2, 8, 8><<<dim3(blocks(t, 64), blocks(rows, 128)), 256, 0, AT(s)>>>((const uint4*) w, (const uint2*) xh, ex, y, ldy, rows, k, t, wex, round);
     return (int) cudaGetLastError();
 }
 // lat [t][768] to f16: h [t][384] words, ex [t]
