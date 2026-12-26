@@ -540,11 +540,11 @@ fn changes(text: &str) -> (Vec<Change>, usize) {
 }
 
 impl Changes {
-    /// An update that drops nearly all there was and writes next to nothing (UR5K-22). Entries marked `OLDER` do not count: on 2026-12-26 13:20 the model dropped all 47
-    /// of them with 6 of 16 others, which was right (UR5K-23).
+    /// An update that drops nearly all there was and writes next to nothing (UR5K-22). Entries marked `OLDER` do not count, and a good update may well drop three quarters
+    /// of the others: finished orders, old prices, closed rounds, with one long entry for several (UR5K-23, 2026-12-26 13:20 and 13:30).
     pub fn thin(&self) -> Option<String> {
         let new = self.added + self.set;
-        (self.lost > 8 && self.lost * 4 > self.fresh * 3 && new < self.lost / 2).then(|| format!("it drops {} of {} entries and writes {new}", self.lost, self.fresh))
+        (self.lost > 8 && self.lost * 4 > self.fresh * 3 && new * 6 < self.lost).then(|| format!("it drops {} of {} entries and writes {new}", self.lost, self.fresh))
     }
 }
 /// `apply`; a thin update is refused unless the model wrote one again when asked once more: then it means it, and `keep` brings back what should not go at once.
@@ -848,6 +848,9 @@ mod tests {
         let mem = format!("## Standing instructions\n{}## Facts and numbers\n{}{}", many("rule", 24), many(&format!("{OLDER}fact"), 47), many("fact", 16));
         let c = update(&mem, &format!("DROP 25-71\nDROP 72-77\nADD Facts: a [m99]\n{}", many("new fact", 15)), false, false).unwrap().1;
         assert_eq!((c.dropped, c.fresh, c.lost, c.added), (53, 16, 6, 16));
+        // a round that is over: 20 of 24 go, 5 say what holds now
+        let mem = format!("## Facts and numbers\n{}", many("fact", 24));
+        assert!(update(&mem, &format!("DROP 1-20\nADD Facts: a [m99]\n{}", many("new fact", 4)), false, false).is_ok() && update(&mem, "DROP 1-20\nADD Facts: a [m99]", false, false).is_err());
     }
     #[test]
     fn dropped_names_come_back_once_while_there_is_room() {

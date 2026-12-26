@@ -4,10 +4,10 @@
 set -eu
 P=/home/agent/stratarustus-nemo; V=$P/terminal/serve
 # Nemo's own balance (UR5K-13 to 16, 2026-12-26). Qwen4 keeps its settings in stratarustus-q6-rc2/run-rc2.sh; nothing here applies to it.
-# DROP_RATIO=10: an old thought with more than ten times its length behind it stays until a compaction; dropping it had the newest tool results
-# read again after each reply (15K-40K tokens, 18-58 s)
+# DROP_RATIO=2: an old thought with more than twice its length behind it stays until a compaction. Dropping it has all that read again before the next
+# reply: at 10 a third of all reading, 1.1 s a request (UR5K-25); the conversation grows 10 % faster at 2
 # ORPHAN_S=60: the job of a conversation left alone makes room for another one's after a minute (300 s: an old conversation held it for ten)
-export STRATA_SEAMLESS_PREWARM=1 STRATA_SEAMLESS_DROP_RATIO=10 STRATA_SEAMLESS_ORPHAN_S=60 STRATA_SEAMLESS_RETAIN=12288
+export STRATA_SEAMLESS_PREWARM=1 STRATA_SEAMLESS_DROP_RATIO=2 STRATA_SEAMLESS_ORPHAN_S=60 STRATA_SEAMLESS_RETAIN=12288
 # When: a compaction starts at 116K of 192K and has 49K tokens of room before it must switch early (URGENT), 60K before a request waits for it (HOLD)
 export STRATA_SEAMLESS_START=118784 STRATA_SEAMLESS_URGENT=167936 STRATA_SEAMLESS_HOLD=0.91
 # How fast: what is left is counted by phase with Nemo's rates in tokens per second of the engine's time (writing: 59-92 t/s at half the engine; reading:

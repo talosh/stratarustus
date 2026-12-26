@@ -25,8 +25,8 @@ Upstream on the same file and cards: 29-35 t/s, prompts 88-119 (NC4). Sampling w
 - **2026-12-26 05:43-06:52, seven compactions live:** no request waited for the first four; replies 88 t/s (median) without one, 40 beside. Memories by changes lose too much (UR5K-15, 19, 21, 22: the sixth kept
   8-45 % of its references), and a changed thinking level cost two whole re-reads (UR5K-20). Fixed (UR5K-18 to 22), in service since 13:11.
 - **Since 13:11:43: engine `39e199d13766` (NM57 to NM77), server `760f6a9205e0` (UR5K-18 to 22)**; off for 4 min 40 s (L0 on both cards, packing 122 s, a lost memory update done again). Replies 90-130K deep 95 ->
-  138 t/s, beside a compaction 43 -> 64 (UR5K-24, same conversation, not interleaved). First compaction 450 s, 198 of them for a refused update (UR5K-23: fixed, server `5aada50fa830`, not in service); no request
-  waited for it. Undo: stop, delete `/dev/shm/nemo-q8kxl.experts` (the old packing has another size), the `.bak-4` files in `bin/` and `run-nemo.sh.bak-4`, start (~200 s).
+  138 t/s, beside a compaction 43 -> 64 (UR5K-24, same conversation, not interleaved). The first two compactions took 450 and 426 s, 198 and 168 of them for
+  updates refused without need; no request waited for one. **Built, not in service:** server `52d42bddebee` (UR5K-23, fixes that) and `STRATA_SEAMLESS_DROP_RATIO=2` (UR5K-25: replay, wait a request 3.0 -> 1.9 s). Undo: stop, delete `/dev/shm/nemo-q8kxl.experts` (the old packing has another size), the `.bak-4` files in `bin/` and `run-nemo.sh.bak-4`, start (~200 s).
 - **Next log review:** `the memory is updated with` (entries dropped), `the changes cannot be used`, `pace: need`, `a request is waiting`, `starts with .. tokens of the foreground`; time per compaction, waits
   over 10 s, prompt at the switch against 167,936, free card memory (74 MiB at least in the check).
 - chatus learns the context size only when it starts (its own summary would begin at 135K): restart it after a change. The server now sends `X-Strata-Context` with each chat reply; a prompt for its session was given to the owner.
