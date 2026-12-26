@@ -81,13 +81,16 @@ impl Sampling {
     /// reply. `asked`: the request's own temperature. Greedy asked for (by the request, else by `sampling`) drops the card's penalty (`asks_greedy`).
     pub fn defaults(all: &Sampling, thinking: &Sampling, thinks: bool, asked: Option<f32>) -> Sampling {
         let greedy = asked.or(all.temperature).is_some_and(|t| t <= 0.0);
-        let card = Sampling {
+        let card = if crate::nemo::served() {
+            // the model card's, for every reply
+            Sampling { temperature: Some(1.0), top_p: Some(1.0), min_p: Some(0.005), ..Sampling::default() }
+        } else { Sampling {
             temperature: Some(if thinks { 1.0 } else { 0.7 }),
             top_p: Some(if thinks { 0.95 } else { 0.8 }),
             top_k: Some(20),
             presence_penalty: Some(if thinks || greedy { 0.0 } else { 1.5 }),
             ..Sampling::default()
-        };
+        } };
         let config = if thinks { thinking.over(all) } else { all.clone() };
         config.over(&card)
     }
@@ -299,8 +302,8 @@ pub fn start(text: &str, path: &Path, launch_dir: &Path, host: Option<&str>, por
     let cfg: Map<String, Value> = serde_json::from_str(text).map_err(|e| format!("{}: {e}", path.display()))?;
     let string = |key: &str| cfg.get(key).and_then(Value::as_str);
     let need = |key: &str| string(key).ok_or_else(|| format!("config: \"{key}\" is missing"));
-    if string("arch") != Some("qwen4exp_q4_lite") {
-        return Err("config \"arch\": this server runs qwen4exp_q4_lite only".into());
+    if !matches!(string("arch"), Some("qwen4exp_q4_lite" | "nemochonk")) {
+        return Err("config \"arch\": this server runs qwen4exp_q4_lite and nemochonk only".into());
     }
     if let Some(key) = REFUSED.iter().find(|k| cfg.get(**k).is_some_and(|v| !empty(v))) {
         return Err(format!("config \"{key}\" is not supported by this server"));

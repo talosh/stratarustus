@@ -359,7 +359,7 @@ pub async fn prepare(tokenizer: &Arc<Tokenizer>, request: &mut Request, view: &[
             return Err(bad("expected a named function tool"));
         }
     }
-    let forced = choose_tool(request.tool_choice.as_ref(), &request.tools, &request.callable);
+    let forced = choose_tool(request.tool_choice.as_ref(), &request.tools, &request.callable).map(|f| if tokenizer.nemo { crate::nemo::opening(&f) } else { f });
     let effort = prompt::template_effort(request.reasoning_effort.as_ref(), request.reasoning.as_ref(), request.chat_template_kwargs.as_ref(), &py_repr).map_err(bad)?;
     let thinking = effort != "off";
     let encode_with = tokenizer.clone();
@@ -1786,9 +1786,9 @@ impl Reader {
                 Ok((Vec::new(), None))
             }
             Event::Token {
-                id: id @ (248044 | 248046),
+                id,
                 ..
-            } => {
+            } if self.tokenizer.ends(id) => {
                 self.passes.count += 1;
                 self.passes.live.token(self.passes.count);
                 if self.passes.force.is_some() && self.output.parser.holds_think_end() {
@@ -1825,12 +1825,13 @@ impl Reader {
                     StatusCode::BAD_GATEWAY,
                     "engine returned an invalid token",
                 ))?;
-                self.utf8.extend_from_slice(bytes);
+                let tag = if self.tokenizer.nemo { crate::nemo::piece(id) } else { None };
+                self.utf8.extend_from_slice(tag.map_or(bytes, str::as_bytes));
                 let (text, consumed) = decode_prefix(&self.utf8);
                 self.utf8.drain(..consumed);
                 self.passes.tail = format!("{}{}", self.passes.tail, text).chars().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect();
                 if let Some(probabilities) =
-                    probabilities.filter(|_| !self.output.in_call() && !self.output.stopped)
+                    probabilities.filter(|_| !self.output.in_call() && !self.output.stopped && tag.is_none())
                 {
                     let (own, listed) = only_allowed(&self.passes.generation.allowed, id, probabilities.logprob, probabilities.alternatives);
                     let alternatives: Vec<_> = listed.into_iter()
@@ -2002,7 +2003,9 @@ impl Reader {
         let wrap = self.passes.end == Some(End::Wrap);
         let text = if wrap {
             self.passes.budget = None;
-            format!("{REASONING_WRAP_UP}{}", self.passes.force.take().unwrap_or_default())
+            format!("{}{}", if self.tokenizer.nemo { crate::nemo::WRAP_UP } else { REASONING_WRAP_UP }, self.passes.force.take().unwrap_or_default())
+        } else if self.tokenizer.nemo {
+            self.passes.force.take().unwrap_or_default()
         } else {
             let newlines = self.passes.tail.chars().rev().take_while(|c| *c == '\n').count();
             format!("{}{}", "\n".repeat(2usize.saturating_sub(newlines)), self.passes.force.take().unwrap_or_default())
@@ -2018,7 +2021,8 @@ impl Reader {
                 self.thinking += 1;
             }
             let bytes = self.tokenizer.bytes(token).ok_or(api_error(StatusCode::BAD_GATEWAY, "engine returned an invalid token"))?;
-            deltas.extend(self.output.push(&String::from_utf8_lossy(bytes)));
+            let tag = if self.tokenizer.nemo { crate::nemo::piece(token) } else { None };
+            deltas.extend(self.output.push(&tag.map_or_else(|| String::from_utf8_lossy(bytes), Into::into)));
         }
         if self.output.stopped {
             return Ok(false);
@@ -2210,7 +2214,10 @@ impl Output {
         let flat = crate::normalize::with_history_tools(flat, history);
         let declared: Vec<String> = flat.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect();
         Self {
-            parser: Parser::new(thinking, &flat, true, true, deferred).streaming(),
+            parser: {
+                let p = Parser::new(thinking, &flat, true, true, deferred).streaming();
+                if crate::nemo::served() { p.for_nemo(thinking) } else { p }
+            },
             declared,
             opened: 0,
             sent: String::new(),

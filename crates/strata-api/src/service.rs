@@ -320,7 +320,8 @@ pub async fn feed(api: Api, headers: HeaderMap, body: hyper::body::Bytes) -> Res
     let start = object(&body)?["start"] == true;
     let mut ids = crate::chat::feed_prompt(&api, &headers, body).await?;
     let tokenizer = api.tokenizer.clone().ok_or_else(|| api_error(StatusCode::SERVICE_UNAVAILABLE, "Qwen4 tokenizer is not loaded"))?;
-    let (opening, close) = (tokenizer.encode("<|im_start|>user", &[]), tokenizer.encode("<|im_end|>", &[]));
+    let (opening, close) = if tokenizer.nemo { ("[INST]", "[/INST]") } else { ("<|im_start|>user", "<|im_end|>") };
+    let (opening, close) = (tokenizer.encode(opening, &[]), tokenizer.encode(close, &[]));
     let at = ids.windows(opening.len()).rposition(|w| w == opening).unwrap_or(0);
     let end = ids[at..].iter().position(|id| Some(id) == close.first()).map_or(ids.len(), |n| at + n);
     ids.truncate(end.saturating_sub(2));

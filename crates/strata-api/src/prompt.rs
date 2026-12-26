@@ -87,19 +87,19 @@ pub fn template_effort(
 
 #[derive(Deserialize)]
 pub struct Message {
-    role: Role,
+    pub role: Role,
     #[serde(default)]
-    content: Value,
+    pub content: Value,
     #[serde(default, alias = "reasoning")]
-    reasoning_content: Value,
+    pub reasoning_content: Value,
     #[serde(default)]
-    tool_calls: Vec<ToolCall>,
+    pub tool_calls: Vec<ToolCall>,
     tool_call_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
-enum Role {
+pub enum Role {
     System,
     Developer,
     User,
@@ -108,16 +108,16 @@ enum Role {
 }
 
 #[derive(Deserialize)]
-struct ToolCall {
+pub struct ToolCall {
     id: Option<String>,
-    function: Function,
+    pub function: Function,
 }
 
 #[derive(Deserialize)]
-struct Function {
-    name: String,
+pub struct Function {
+    pub name: String,
     #[serde(default)]
-    arguments: Value,
+    pub arguments: Value,
 }
 
 pub struct Prompt {
@@ -131,7 +131,7 @@ pub struct Prompt {
 pub const IMAGE_MARKER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 impl Prompt {
-    fn literal(
+    pub fn literal(
         &mut self,
         tokenizer: &Tokenizer,
         text: &str,
@@ -147,7 +147,7 @@ impl Prompt {
     }
 }
 
-fn json_text(value: &Value) -> String {
+pub fn json_text(value: &Value) -> String {
     fn write(value: &Value, out: &mut String) {
         match value {
             Value::Array(values) => {
@@ -181,7 +181,7 @@ fn json_text(value: &Value) -> String {
     out
 }
 
-fn text(value: &Value, reasoning: bool) -> Result<String, &'static str> {
+pub fn text(value: &Value, reasoning: bool) -> Result<String, &'static str> {
     Ok(match value {
         Value::Null => String::new(),
         Value::String(text) => text.clone(),
@@ -204,7 +204,7 @@ fn text(value: &Value, reasoning: bool) -> Result<String, &'static str> {
     })
 }
 
-fn order_messages(messages: &[Message]) -> Vec<&Message> {
+pub fn order_messages(messages: &[Message]) -> Vec<&Message> {
     let mut messages = messages.iter().peekable();
     let mut ordered = Vec::new();
     let mut calls: &[ToolCall] = &[];
@@ -275,6 +275,9 @@ pub fn render(
     effort: &str,
     preserve: bool,
 ) -> Result<Prompt, &'static str> {
+    if tokenizer.nemo {
+        return crate::nemo::render(tokenizer, messages, tools, effort, preserve);
+    }
     let mut prompt = Prompt {
         text: format!("<|im_start|>system\nReasoning effort is set to {effort}."),
         plain: Vec::new(),

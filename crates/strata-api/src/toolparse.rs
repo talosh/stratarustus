@@ -1028,6 +1028,8 @@ enum State {
 }
 
 pub struct Parser {
+    /// NemoChonk's replies have a format of their own (nemo.rs)
+    nemo: Option<Box<crate::nemo::Reply>>,
     state: State,
     buf: String,
     lead: bool,
@@ -1120,6 +1122,7 @@ impl Parser {
             .map(|(alias, set)| (alias, set.into_iter().next().unwrap()))
             .collect();
         Parser {
+            nemo: None,
             state: if thinking { State::Reasoning } else { State::Content },
             buf: String::new(),
             lead: false,
@@ -1151,6 +1154,12 @@ impl Parser {
         }
     }
 
+    /// Reads NemoChonk's format from now on.
+    pub fn for_nemo(mut self, thinking: bool) -> Parser {
+        self.nemo = Some(Box::new(crate::nemo::Reply::new(thinking)));
+        self
+    }
+
     /// stream_tools: also report a call while it is being written (`Ev::ToolStart`, `Ev::ToolArgs`).
     pub fn streaming(mut self) -> Parser {
         self.stream_tools = true;
@@ -1159,22 +1168,22 @@ impl Parser {
 
     /// Reasoning is being written (the state the server counts `reasoning_tokens` in).
     pub fn reasoning_now(&self) -> bool {
-        matches!(self.state, State::Reasoning | State::RCall)
+        self.nemo.as_ref().map_or(matches!(self.state, State::Reasoning | State::RCall), |n| n.reasoning_now())
     }
 
     /// A call is being written (a stop string does not run across it).
     pub fn in_call(&self) -> bool {
-        matches!(self.state, State::Call | State::Json | State::Invoke)
+        self.nemo.as_ref().map_or(matches!(self.state, State::Call | State::Json | State::Invoke), |n| n.in_call())
     }
 
     /// Python `parser.state == "reasoning"` (not the reasoning inside a call): what the thinking budget counts.
     pub fn is_reasoning(&self) -> bool {
-        self.state == State::Reasoning
+        self.nemo.as_ref().map_or(self.state == State::Reasoning, |n| n.is_reasoning())
     }
 
     /// Python `parser.state == "content"`.
     pub fn is_content(&self) -> bool {
-        self.state == State::Content
+        self.nemo.as_ref().map_or(self.state == State::Content, |n| n.is_content())
     }
 
     /// Python `parser.state == "reasoning" and parser.buf == THINK_END`: the output stopped on a held `</think>`, which is the end of the thinking.
@@ -1185,14 +1194,22 @@ impl Parser {
     /// Nothing is held back: a clean point to close the thinking at (Python `parser.clean`: no buffer, nothing held; the call body that Python
     /// compacts into chunks exists only inside a call, where this is not asked).
     pub fn clean(&self) -> bool {
-        self.buf.is_empty() && self.held.is_empty()
+        self.nemo.as_ref().is_none_or(|n| !n.in_call()) && self.buf.is_empty() && self.held.is_empty()
     }
 
-    fn alias<'a>(&'a self, name: &'a str) -> &'a str {
+    pub fn alias<'a>(&'a self, name: &'a str) -> &'a str {
         self.aliases.get(name).map_or(name, String::as_str)
     }
 
-    fn callable(&self, name: &str) -> bool {
+    /// A call that named a tool the request did not declare.
+    pub fn not_declared(&mut self, name: &str) {
+        self.unread += 1;
+        if self.unread_names.len() < 5 {
+            self.unread_names.push(name.chars().take(80).collect());
+        }
+    }
+
+    pub fn callable(&self, name: &str) -> bool {
         if self.schemas.is_empty() {
             return !self.declared_only;
         }
@@ -1727,6 +1744,11 @@ impl Parser {
     // ------------------------------------------------------------ feeding
 
     pub fn feed(&mut self, delta: &str) -> Vec<Ev> {
+        if let Some(mut n) = self.nemo.take() {
+            let out = n.feed(&mut crate::nemo::Names(self), delta);
+            self.nemo = Some(n);
+            return out;
+        }
         let mut delta = delta.to_string();
         if !self.held.is_empty() {
             delta = format!("{}{}", std::mem::take(&mut self.held), delta);
@@ -2351,6 +2373,11 @@ impl Parser {
 
     /// End of generation: flush what is held. `reason`: how the turn ended ("stop", "length", ...).
     pub fn finish(&mut self, reason: Option<&str>) -> Vec<Ev> {
+        if let Some(mut n) = self.nemo.take() {
+            let out = n.finish(&mut crate::nemo::Names(self), matches!(reason, None | Some("stop")));
+            self.nemo = Some(n);
+            return out;
+        }
         let mut out = Vec::new();
         if !self.held.is_empty() {
             let h = std::mem::take(&mut self.held);

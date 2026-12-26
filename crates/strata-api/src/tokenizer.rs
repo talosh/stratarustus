@@ -12,17 +12,26 @@ use std::path::Path;
 
 const SPLIT: &str = r#"^(?:(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|(\s+))"#;
 
+// Tekken v15's `config.pattern` (terminal/tools/strata_tokenizer.py `NEMOCHONK_PATTERN` at Strata commit 915679620f48630d9b3c30bd37e06695784cc3a6, MIT) without its two
+// lookaheads: `encode_plain` does those (group "s": `\s+(?!\S)`, group "n": digits in threes from the right).
+const SPLIT_NEMO: &str = r"^(?:[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|(?P<n>\p{N}+)| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|(?P<s>\s+))";
+
 #[derive(Deserialize)]
 struct Metadata {
     model: String,
     pre: String,
     vocab_size: usize,
     n_merges: usize,
+    #[serde(default)]
     ignore_merges: bool,
     add_bos_token: bool,
 }
 
 pub struct Tokenizer {
+    /// NemoChonk's (Mistral's Tekken v15); else Qwen4's
+    pub nemo: bool,
+    /// the pack's own chat template, for `/props` (NemoChonk's; Qwen4's is built in)
+    pub template: Option<String>,
     /// the longest special token's text: the margin of the incremental encoder
     max_special_len: usize,
     /// kept prompts of recent conversations (`encode_prompt`)
@@ -130,17 +139,18 @@ impl Tokenizer {
         let metadata: Metadata = read(dir, "tokenizer.json")?;
         let vocab: HashMap<String, u32> = read(dir, "vocab.json")?;
         let types: Vec<u8> = read(dir, "token_type.json")?;
+        let nemo = metadata.pre == "nemochonk";
         if metadata.model != "gpt2"
-            || !matches!(metadata.pre.as_str(), "qwen4" | "qwen35") // the pack says qwen35 + ignore_merges; llama.cpp's name for it is qwen4
-            || !metadata.ignore_merges
+            || !nemo && !matches!(metadata.pre.as_str(), "qwen4" | "qwen35") // the pack says qwen35 + ignore_merges; llama.cpp's name for it is qwen4
+            || metadata.ignore_merges == nemo
             || metadata.add_bos_token
-            || metadata.vocab_size > crate::VOCAB_SIZE as usize // the engine pads the vocabulary (248320); the pack holds the real 248077
+            || metadata.vocab_size > if nemo { crate::nemo::VOCAB } else { 248320 } as usize // the engine pads the vocabulary (248320); the pack holds the real 248077
             || vocab.len() != metadata.vocab_size
             || types.len() != vocab.len()
         {
-            return Err(invalid("expected a Qwen4 vocabulary and token types"));
+            return Err(invalid("expected a Qwen4 or NemoChonk vocabulary and token types"));
         }
-        for (token, id) in [
+        let qwen = [
             ("<|im_start|>", 248045),
             ("<|im_end|>", 248046),
             ("<|endoftext|>", 248044),
@@ -148,9 +158,11 @@ impl Tokenizer {
             ("</think>", 248069),
             ("<tool_call>", 248058),
             ("</tool_call>", 248059),
-        ] {
+        ];
+        let mistral = [("<s>", 1), ("</s>", 2), ("[INST]", 3), ("[TOOL_CALLS]", 9), ("[ARGS]", 32), ("[THINK]", 34), ("[/THINK]", 35)];
+        for (token, id) in if nemo { mistral } else { qwen } {
             if vocab.get(token) != Some(&id) || !matches!(types[id as usize], 3 | 4) {
-                return Err(invalid("unexpected Qwen4 special token layout"));
+                return Err(invalid("unexpected special token layout"));
             }
         }
         let mut extra = 256;
@@ -174,7 +186,7 @@ impl Tokenizer {
         let mut decoded = vec![None; vocab.len()];
         let mut seen = vec![false; vocab.len()];
         let mut special = Vec::new();
-        let mut protect = vec![
+        let mut protect = if nemo { vec![] } else { vec![
             "<think>",
             "</think>",
             "<tool_call>",
@@ -185,7 +197,7 @@ impl Tokenizer {
             "<|vision_end|>",
             "<|image_pad|>",
             "<|video_pad|>",
-        ];
+        ] };
         for (token, &id) in &vocab {
             let id = id as usize;
             if id >= types.len() || std::mem::replace(&mut seen[id], true) || token.is_empty() {
@@ -235,6 +247,8 @@ impl Tokenizer {
             return Err(invalid("unexpected merge count"));
         }
         Ok(Self {
+            nemo,
+            template: if nemo { fs::read_to_string(dir.join("chat_template.jinja")).ok() } else { None },
             max_special_len,
             prompts: std::sync::Mutex::new(Vec::new()),
             vocab,
@@ -244,7 +258,7 @@ impl Tokenizer {
             merges,
             special,
             protect,
-            split: Regex::new(SPLIT).unwrap(),
+            split: Regex::new(if nemo { SPLIT_NEMO } else { SPLIT }).unwrap(),
         })
     }
 
@@ -351,21 +365,26 @@ impl Tokenizer {
             let piece = self
                 .split
                 .captures(text)
-                .expect("Qwen4 pattern covers all text");
+                .expect("the pattern covers all text");
             let mut end = piece.get(0).unwrap().end();
             // Implement \s+(?!\S) before the final \s+ alternative.
-            if piece.get(1).is_some() && end < text.len() {
+            if piece.get(if self.nemo { 2 } else { 1 }).is_some() && end < text.len() {
                 let last = text[..end].char_indices().next_back().unwrap().0;
                 if last != 0 {
                     end = last;
                 }
+            }
+            // a run of digits is cut into threes from its right end
+            if let Some(digits) = piece.get(1).filter(|_| self.nemo) {
+                let n = digits.as_str().chars().count();
+                end = digits.as_str().char_indices().nth((n - 1) % 3 + 1).map_or(end, |c| c.0);
             }
             let word = &text[..end];
             let mapped: String = word
                 .bytes()
                 .map(|byte| self.byte_chars[byte as usize])
                 .collect();
-            if let Some(id) = self.vocab.get(&mapped) {
+            if let Some(id) = self.vocab.get(&mapped).filter(|id| !self.nemo || **id >= 1000) {
                 ids.push(*id);
             } else {
                 self.bpe(word, ids);
@@ -415,6 +434,11 @@ impl Tokenizer {
             ids.push(symbols[position]);
             position = next[position];
         }
+    }
+
+    /// Whether this token ends a reply.
+    pub fn ends(&self, id: u32) -> bool {
+        if self.nemo { id == crate::nemo::END } else { matches!(id, 248044 | 248046) }
     }
 
     pub fn bytes(&self, id: u32) -> Option<&[u8]> {

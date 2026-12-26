@@ -514,7 +514,7 @@ fn parse_probabilities(line: &str) -> io::Result<Option<Probabilities>> {
             let id = id
                 .parse()
                 .ok()
-                .filter(|id| *id < crate::VOCAB_SIZE)
+                .filter(|id| *id < crate::vocab_size())
                 .ok_or_else(invalid)?;
             let value = value.parse::<f64>().map_err(|_| invalid())?;
             Ok((id, value))

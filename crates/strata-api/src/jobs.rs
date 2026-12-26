@@ -194,9 +194,10 @@ pub fn points_back(memory: &str, previous: &str) -> String {
 
 /// `clean_summary`
 pub fn clean_summary(text: &str) -> String {
-    let text = text.split("<|im_end|>").next().unwrap_or("");
-    let text = match text.rfind("</think>") {
-        Some(i) => &text[i + "</think>".len()..],
+    let (end, thought) = if crate::nemo::served() { ("</s>", "[/THINK]") } else { ("<|im_end|>", "</think>") };
+    let text = text.split(end).next().unwrap_or("");
+    let text = match text.rfind(thought) {
+        Some(i) => &text[i + thought.len()..],
         None => text,
     };
     text.trim_matches(crate::mini_re::py_space).to_string()

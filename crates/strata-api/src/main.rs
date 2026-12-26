@@ -12,6 +12,7 @@ mod normalize;
 mod markup;
 mod memory;
 mod models;
+mod nemo;
 mod jobs;
 mod jsonsplit;
 mod seamless;
@@ -46,7 +47,10 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
-const VOCAB_SIZE: u32 = 248320; // Qwen4, strata-wm/src/serve.rs
+/// The served model's vocabulary as the engine has it (strata-wm/src/serve.rs).
+fn vocab_size() -> u32 {
+    if nemo::served() { nemo::VOCAB } else { 248320 }
+}
 // A conversation is sent whole until the client uses `strata_base`: 75 MB / 28k messages has been measured in use.
 const BODY_LIMIT: usize = 1024 * 1024 * 1024;
 
@@ -157,7 +161,7 @@ impl Api {
             "default_generation_settings": {"n_ctx": self.reported_context(), "params": params},
             "total_slots": 1,
             "model_alias": self.model.as_ref(),
-            "chat_template": include_str!("../qwen4_chat_template.jinja").replace("\r\n", "\n"), // Python reads the file in text mode: LF
+            "chat_template": self.tokenizer.as_ref().and_then(|t| t.template.clone()).unwrap_or_else(|| include_str!("../qwen4_chat_template.jinja").replace("\r\n", "\n")), // Python reads the file in text mode: LF
             "chat_template_caps": {"supports_tools": true, "supports_tool_calls": true, "supports_system_role": true,
                                    "supports_parallel_tool_calls": true, "supports_preserve_reasoning": true},
             "modalities": {"vision": self.vision.is_some()},
@@ -309,7 +313,7 @@ fn health(api: &Api) -> HttpResponse {
         status,
         json!({
             "status": label, "model": api.model.as_ref(), "max_context": context,
-            "loaded": loaded, "family": "qwen4", "api_key": !api.keyless, "service": "strata",
+            "loaded": loaded, "family": if nemo::served() { "nemochonk" } else { "qwen4" }, "api_key": !api.keyless, "service": "strata",
             // what this server does (the Python server's fields): no pictures yet, the seamless view and `strata_base` yes
             "images": api.vision.is_some(), "image_generation": false,
             "seamless": if api.seamless.is_some() { "opt-in" } else { "off" },
@@ -658,7 +662,7 @@ struct Generate {
 impl Generate {
     fn command(&self, context: usize) -> Result<String, ApiError> {
         let bad = |msg| api_error(StatusCode::BAD_REQUEST, msg);
-        if self.prompt_ids.is_empty() || self.prompt_ids.iter().any(|id| *id >= VOCAB_SIZE) {
+        if self.prompt_ids.is_empty() || self.prompt_ids.iter().any(|id| *id >= vocab_size()) {
             return Err(bad("expected nonempty Qwen4 prompt token IDs"));
         }
         if (self.max_tokens == 0) != self.prefill_only || self.max_tokens > context.saturating_sub(self.prompt_ids.len()) {
@@ -722,8 +726,8 @@ impl Generate {
         if let Some(biases) = self.logit_bias.as_ref().filter(|values| !values.is_empty()) {
             if biases
                 .iter()
-                .any(|(&id, value)| id >= VOCAB_SIZE || !(-100.0..=100.0).contains(value))
-                || (biases.len() == VOCAB_SIZE as usize
+                .any(|(&id, value)| id >= vocab_size() || !(-100.0..=100.0).contains(value))
+                || (biases.len() == vocab_size() as usize
                     && biases.values().all(|&value| value == -100.0))
             {
                 return Err(bad("invalid logit_bias"));
@@ -1003,6 +1007,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|dir| tokenizer::Tokenizer::load(std::path::Path::new(&dir)).map(Arc::new))
         .transpose()?;
     if let Some(tokenizer) = &tokenizer {
+        nemo::serve(tokenizer.nemo);
         chat::VOCAB_FOR_BIAS.store(tokenizer.len(), std::sync::atomic::Ordering::Relaxed);
     }
     let mut term = signal(SignalKind::terminate())?;
@@ -1161,6 +1166,7 @@ async fn prepare_mode() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{BufRead, Write};
     let dir = env::var_os("STRATA_API_TOKENIZER").ok_or_else(|| io::Error::other("STRATA_API_TOKENIZER is not set"))?;
     let tokenizer = Arc::new(tokenizer::Tokenizer::load(std::path::Path::new(&dir))?);
+    nemo::serve(tokenizer.nemo);
     let stdin = io::stdin();
     let mut out = io::stdout().lock();
     for line in stdin.lock().lines() {
