@@ -759,3 +759,120 @@ fn chunk_experts() {
 fn half_value(h: u16) -> f32 {
     f32::from_bits((h as u32 & 0x7fff) << 13 | (h as u32 >> 15) << 31) * 112f32.exp2()
 }
+
+/// Rows of 16-bit values in the order products take them: BF16, f16 with an exponent a row, or f16 times 64.
+enum As<'a> {
+    Bf,
+    Rows(&'a [i32]),
+    Square,
+}
+fn plain(x: &[u32], how: As, k: usize, t: usize) -> Vec<f32> {
+    let at = |r: usize, c: usize| ((r / 8 * (k / 32) + c / 32) * 32 + r % 8 * 4 + c % 8 / 2) * 4 + c % 32 / 8;
+    let value = |r: usize, h: u16| match how {
+        As::Bf => f32::from_bits((h as u32) << 16),
+        As::Rows(ex) => half_value(h) * (ex[r] as f32).exp2(),
+        As::Square => half_value(h) / 64.0,
+    };
+    (0..t * k).map(|i| value(i / k, (x[at(i / k, i % k)] >> (16 * (i % k % 2))) as u16)).collect()
+}
+/// What lies between two phases of a chunk (NM88): 16-bit products of one matrix or both cards' halves, the pass over the streams, and the norms that end in rows.
+#[test]
+fn between_two_phases() {
+    let Some(mut g) = start(8) else { return };
+    if !k::has_tc() {
+        return;
+    }
+    const D: usize = r::DIM;
+    let words = |k: usize, t: usize| dev(&vec![0x7fc0_7fc0u32; t.next_multiple_of(8) * k / 2]);
+    let exps = |t: usize| dev(&vec![99i32; t.next_multiple_of(8)]);
+    for (rows, kk, t, square) in [(D, 768usize, 130usize, false), (D, 2048, 64, false), (2048, D, 77, true), (6144, D, 5, true)] {
+        // the halves' rows differ in size, as the cards' inputs do
+        let half = |g: &mut Rng| {
+            let w: Vec<f32> = (0..rows).flat_map(|_| { let a = 0.02 * g.f(3.0).exp2(); g.b(kk, a) }).collect();
+            let x: Vec<f32> = (0..t).flat_map(|_| { let a = g.f(4.0).exp2(); g.b(kk, a) }).collect();
+            let m = k::Mat::new(&u16s(&w), kk).unwrap();
+            let (mut dn, mut xh, mut ex) = (dev(&vec![0u32; m.dense_words()]), words(kk, t), exps(t));
+            unsafe { k::rows(dev(&x).as_ptr(), kk, xh.as_mut_ptr(), ex.as_mut_ptr(), kk, t).unwrap() };
+            let d = unsafe { m.unpack(dn.as_mut_ptr()).unwrap() };
+            synchronize().unwrap();
+            let y: Vec<f64> = x.chunks(kk).flat_map(|x| w.chunks(kk).map(|w| w.iter().zip(x).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>()).collect::<Vec<_>>()).collect();
+            (d, xh, ex, y, dn)
+        };
+        let mut h = [half(&mut g), half(&mut g)];
+        let parts: Vec<_> = h.iter_mut().map(|h| (h.0, k::Rows { x: h.1.as_mut_ptr(), ex: h.2.as_mut_ptr() })).collect();
+        for n in 1..=2 - square as usize {
+            let mut y = words(rows, t);
+            unsafe { k::mul16(&parts[..n], y.as_mut_ptr(), t, square).unwrap() };
+            synchronize().unwrap();
+            let want: Vec<f32> = (0..t * rows).map(|i| { let s = h[..n].iter().map(|h| h.3[i]).sum::<f64>() as f32; if square { r::relu2(r::bf(s), false) } else { r::bf(s) } }).collect();
+            let y = y.to_vec().unwrap();
+            near(&format!("16 bits of {rows} x {kk}, {n} halves{}", if square { ", squared" } else { "" }), &plain(&y, if square { As::Square } else { As::Bf }, rows, t), &want, 1e-3);
+            // rows up to a multiple of 8 are zero: the next product takes them
+            let at = |r: usize, c: usize| ((r / 8 * (rows / 32) + c / 32) * 32 + r % 8 * 4 + c % 8 / 2) * 4 + c % 32 / 8;
+            assert!((t..t.next_multiple_of(8)).all(|r| (0..rows).step_by(2).all(|c| y[at(r, c)] & 0x7fff_7fff == 0)), "rows behind the last");
+        }
+    }
+
+    let t = 21;
+    let (h, a, b) = (g.v(t * 3 * D, 2.0), g.b(t * D, 1.0), g.b(t * D, 3.0));
+    let (keep, wr) = (g.v(3, 1.0), g.v(3, 1.0));
+    let looks: Vec<(Vec<f32>, Vec<f32>)> = (0..2).map(|_| (g.v(3, 1.0), g.b(D, 1.5))).collect();
+    let bf_rows = |x: &[f32]| {
+        let mut o = vec![0u32; t.next_multiple_of(8) * D / 2];
+        x.iter().enumerate().for_each(|(i, v)| { let (r, c) = (i / D, i % D); o[((r / 8 * (D / 32) + c / 32) * 32 + r % 8 * 4 + c % 8 / 2) * 4 + c % 32 / 8] |= v.to_bits() >> 16 << (16 * (c % 2)) });
+        o
+    };
+    let (dk, dw) = (dev(&keep), dev(&wr));
+    let dl: Vec<_> = looks.iter().map(|l| (dev(&l.0), dev(&l.1))).collect();
+    for (n, m) in [(0usize, 1usize), (0, 2), (1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)] {
+        // the first term lies where the first reader's rows go, as in the engine
+        let (mut dh, mut one, two) = (dev(&h), dev(&bf_rows(&a)), dev(&bf_rows(&b)));
+        let (mut other, mut ex) = (words(D, t), [exps(t), exps(t)]);
+        let terms = [one.as_ptr(), two.as_ptr()];
+        let to = [one.as_mut_ptr(), other.as_mut_ptr()];
+        let l: Vec<_> = (0..m).map(|i| k::Look { read: dl[i].0.as_ptr(), norm: dl[i].1.as_ptr(), to: k::Rows { x: to[i], ex: ex[i].as_mut_ptr() } }).collect();
+        unsafe { k::turn(dh.as_mut_ptr(), &terms[..n], dk.as_ptr(), dw.as_ptr(), &l, t, 1e-5).unwrap() };
+        synchronize().unwrap();
+        let want: Vec<f32> = (0..t * 3 * D).map(|i| {
+            let (row, s, c) = (i / (3 * D), i / D % 3, i % D);
+            let v = if n > 0 { h[i].mul_add(keep[s], wr[s] * a[row * D + c]) } else { h[i] };
+            if n > 1 { v + wr[s] * b[row * D + c] } else { v }
+        }).collect();
+        assert_eq!(dh.to_vec().unwrap(), want, "{n} terms into the streams are exact");
+        for (i, y) in [&one, &other].into_iter().enumerate().take(m) {
+            let e = ex[i].to_vec().unwrap();
+            let got = plain(&y.to_vec().unwrap(), As::Rows(&e), D, t);
+            near(&format!("{n} terms, reader {i}"), &got, &want.chunks(3 * D).flat_map(|h| r::read(h, &looks[i].0, &looks[i].1)).collect::<Vec<_>>(), ROUNDED);
+            assert!(e[t..].iter().all(|&e| e == 0) && plain(&y.to_vec().unwrap(), As::Bf, D, t.next_multiple_of(8))[t * D..].iter().all(|v| *v == 0.0), "rows behind the last");
+        }
+    }
+
+    let (w, c) = (&looks[0].1, g.b(D, 0.5));
+    let (dn, dc) = (&dl[0].1, dev(&c));
+    let get = |x: &DeviceBuffer<u32>, e: &DeviceBuffer<i32>| plain(&x.to_vec().unwrap(), As::Rows(&e.to_vec().unwrap()), D, t);
+    let want: Vec<f32> = a.chunks(D).flat_map(|x| r::rms_norm(x, w, 1e-5)).collect();
+    let (df, dp) = (dev(&a), dev(&bf_rows(&a)));
+    for (x, packed) in [(df.as_ptr(), false), (dp.as_ptr().cast(), true)] {
+        let (mut o, mut e) = (words(D, t), exps(t));
+        unsafe { k::rms16(x, packed, dn.as_ptr(), k::Rows { x: o.as_mut_ptr(), ex: e.as_mut_ptr() }, t, 1e-5).unwrap() };
+        synchronize().unwrap();
+        near(&format!("rms to rows, packed {packed}"), &get(&o, &e), &want, ROUNDED);
+    }
+    let (mut x, mut ex) = ([words(D, t), words(D, t), words(D, t)], [exps(t), exps(t), exps(t)]);
+    let at = [0, 1, 2].map(|i| k::Rows { x: x[i].as_mut_ptr(), ex: ex[i].as_mut_ptr() });
+    unsafe {
+        k::rows(dev(&a).as_ptr(), D, at[0].x, at[0].ex, D, t).unwrap();
+        k::rows(dev(&b).as_ptr(), D, at[1].x, at[1].ex, D, t).unwrap();
+        k::ln_rows(at[0], dn.as_ptr(), dc.as_ptr(), at[2], t, 1e-6).unwrap();
+    }
+    synchronize().unwrap();
+    near("layer norm to rows", &get(&x[2], &ex[2]), &a.chunks(D).flat_map(|x| r::layer_norm(x, w, &c)).collect::<Vec<_>>(), ROUNDED);
+    let sums = [(0, 1), (1, 0)].map(|(i, j)| {
+        let mut o = words(D, t);
+        unsafe { k::add_rows(at[i], at[j], o.as_mut_ptr(), t).unwrap() };
+        synchronize().unwrap();
+        o.to_vec().unwrap()
+    });
+    assert!(sums[0] == sums[1], "sums differ between the cards");
+    near("both cards' addends", &plain(&sums[0], As::Bf, D, t), &a.iter().zip(&b).map(|(a, b)| r::bf(a + b)).collect::<Vec<_>>(), 1e-3);
+}

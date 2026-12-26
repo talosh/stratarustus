@@ -11,7 +11,7 @@
 use super::*;
 use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering::{Acquire, Release}}, mpsc::{channel, Sender}, Arc};
 use std::thread::JoinHandle;
-use wm_cuda::{nemo::{Dense, Item}, Event};
+use wm_cuda::{nemo::{Dense, Item, Look, Rows}, Event};
 
 /// Rows that go through a phase and between the cards together, in chunks of `n` (NM82): more fill a card better, fewer give the exchange more to hide behind.
 fn run_of(n: usize) -> usize {
@@ -33,15 +33,17 @@ const SLOT: usize = k::slot_bytes(FF);
 /// A card's working memory, in the lent slots.
 struct Desk {
     h: *mut f32,
+    /// what the next phase of a row takes, 16 bits a value (NM88): a mixer's inputs, then the feed-forward layer's, then that one's output until the experts' is there
+    row: *mut u32,
+    rex: *mut i32,
     x: *mut f32,
     xh: *mut u32,
     ex: *mut i32,
     u: *mut f32,
     o: *mut f32,
-    /// by place: this card's addends; what is exchanged: the other card's addends, or 16-bit rows with their exponents behind them, this card's (`own`) and the other's (`theirs`):
-    /// the last matrix's inputs (NM41) or the experts' sums
-    part: [*mut f32; PLACES],
-    far: [*mut f32; PLACES],
+    /// by place, what is exchanged: 16-bit rows with their exponents behind them, this card's (`own`) and the other's (`theirs`): the last matrix's inputs (NM41), its addends,
+    /// or the experts' sums
+    far: [*mut u32; PLACES],
     /// unpacked matrices by phase, `ROOMS`
     room: [*mut u32; 5],
     logit: *mut f32,
@@ -82,12 +84,13 @@ impl Desk {
         let a = &mut Area { base, at: 0 };
         let d = Desk {
             h: a.take(n * STREAMS * DIM),
+            row: a.take(n * DIM / 2),
+            rex: a.take(n),
             x: a.take(run * DIM),
             xh: a.take(run * 6144 / 2),
             ex: a.take(run),
             u: a.take(run * LD),
             o: a.take(run * (NA * AD)),
-            part: std::array::from_fn(|_| a.take(run * DIM)),
             far: std::array::from_fn(|_| a.take(2 * run * WIDE)),
             room: rooms.map(|w| a.take(w)),
             logit: a.take(run * EXPERTS),
@@ -113,8 +116,17 @@ impl Desk {
         };
         (d, a.at)
     }
+    /// The next phase's rows from `s` on.
+    fn rows(&self, s: usize) -> Rows {
+        // SAFETY: `s` is below the rows it was laid out for
+        unsafe { Rows { x: self.row.add(s * DIM / 2), ex: self.rex.add(s) } }
+    }
+    /// A run's rows that are used at once.
+    fn held(&self) -> Rows {
+        Rows { x: self.xh, ex: self.ex }
+    }
     fn own(&self, p: usize) -> *mut u32 {
-        self.far[p].cast()
+        self.far[p]
     }
     fn theirs(&self, p: usize, run: usize) -> *mut u32 {
         // SAFETY: `far` has room for both
@@ -123,8 +135,12 @@ impl Desk {
 }
 /// Words of a row on its way: at most DIM values of 16 bits and its exponent.
 const WIDE: usize = DIM / 2 + 1;
+/// `t` rows of `k` values that are exchanged, with their exponents behind them.
+unsafe fn behind(x: *mut u32, k: usize, t: usize) -> Rows {
+    Rows { x, ex: x.add(t.next_multiple_of(8) * k / 2).cast() }
+}
 /// Whether a last matrix's inputs may travel in place of its addends: wider ones are no fewer bytes, and each card would do both halves of the product.
-fn narrow(m: &Mat) -> bool {
+pub(super) fn narrow(m: &Mat) -> bool {
     m.k <= DIM
 }
 /// (position, 0, bank) of every `ROWS` rows, of every run, and of what the drafter has to catch up on.
@@ -139,7 +155,7 @@ struct Host {
     /// the CPU's inputs and its outputs, a row a use
     lat: PinnedHost<f32>,
     out: PinnedHost<f32>,
-    /// without a direct link: what is on its way, [card that sent it][place][run][2 WIDE]
+    /// without a direct link: what is on its way, [card that sent it][place][run][WIDE]
     part: Option<PinnedHost<f32>>,
 }
 struct Marks {
@@ -153,13 +169,12 @@ struct Marks {
     routed: Event,
     lat: Event,
 }
-/// What is on its way between the cards: the addends (or inputs) of a mixer's or a feed-forward layer's last matrix, the experts' sums, the drafter's first product.
+/// What is on its way between the cards: the addends (or inputs) of a mixer's or a feed-forward layer's last matrix, the experts' sums.
 #[derive(Clone, Copy, PartialEq)]
 enum What {
     Mix,
     Ffn,
     Sums,
-    Draft,
 }
 /// Rows `s .. s + t` of block `b`, in place `p`.
 #[derive(Clone, Copy)]
@@ -282,8 +297,8 @@ struct Reader<'a> {
     len: usize,
     /// what is on its way, the oldest first, and the streams that carry it
     fly: std::collections::VecDeque<Flight>,
-    /// by phase (`What::Mix`, `What::Ffn`), what is exchanged: addends (none), or inputs for the other card's half of the last matrix, unpacked on each card
-    other: [Option<[Dense; 2]>; 2],
+    /// by phase (`What::Mix`, `What::Ffn`), what is exchanged: addends (none), or inputs. Then each card has both halves of the last matrix: [card][whose half]
+    both: [Option<[[Dense; 2]; 2]>; 2],
     /// gate and way down of the next block with experts; the way up of the last one
     gates: Vec<[Dense; 2]>,
     /// this block's mixer
@@ -347,7 +362,7 @@ impl<'a> Nemo<'a> {
                 }
             }
             if let Some(Draft { eh, mix: Mix::Dsa { kv, .. }, .. }) = &c.draft {
-                most(0, &[eh, kv]);
+                most(0, &[eh, eh, kv]);
             }
         }
         r
@@ -389,7 +404,7 @@ impl<'a> Nemo<'a> {
             }
             let layers = self.layers();
             let host = Host { ids: host(n * TOP)?, uses: host(layers * n * TOP)?, items: host(layers * (n * TOP / 32 + EXPERTS))?, ints: host(3 * steps(n, run) + n + WIN)?, lat: host(CPU * LATENT)?, out: host(CPU * LATENT)?,
-                part: (!self.peer).then(|| host(2 * PLACES * 2 * run * WIDE)).transpose()? };
+                part: (!self.peer).then(|| host(2 * PLACES * run * WIDE)).transpose()? };
             let var = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
             let mut cost = [40.0, 30.0, 140.0];
             if let Ok(v) = std::env::var("WM_NEMO_COST") {
@@ -402,7 +417,7 @@ impl<'a> Nemo<'a> {
                 cu::aux_stream(k).map_err(e)
             };
             let solve = k::has_tc() && std::env::var("WM_NEMO_GDP").as_deref() != Ok("0");
-            let mut rd = Reader { solve, fly: Default::default(), other: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
+            let mut rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
             // tests: with WM_SMS=48 WM_NEMO_SLOTS=7503 two RTX 6000s are close to two RTX 5000s
             let _ballast = [0, 1].map(|c| self.on(c).and_then(|_| k::Ballast::wanted().map_err(e)));
             for t in toks.chunks(n) {
@@ -426,37 +441,43 @@ impl<'a> Nemo<'a> {
     }
 }
 impl Reader<'_> {
-    /// Rows from `x` through dense matrices: y [t][ldy].
-    unsafe fn mm(&self, c: usize, m: Dense, x: *const f32, ld: usize, y: *mut f32, ldy: usize, t: usize, round: bool) -> R<()> {
-        let d = &self.desk[c];
-        k::mm(m, x, ld, d.xh, d.ex, y, ldy, t, round).map_err(e)
-    }
     /// Where what card `c` sends goes: into the other card, or, without a link, to page-locked memory. From there a kernel of the other card fetches it: a copy would
     /// stand in line behind the experts' (NM38).
-    fn way(&self, c: usize, p: usize, rows: bool) -> *mut f32 {
-        let d = &self.desk[1 - c];
-        self.host.part.as_ref().map_or(if rows { d.theirs(p, self.run).cast() } else { d.far[p] }, |h| mp(h, (PLACES * c + p) * 2 * self.run * WIDE))
+    fn way(&self, c: usize, p: usize) -> *mut u32 {
+        self.host.part.as_ref().map_or(self.desk[1 - c].theirs(p, self.run), |h| mp(h, (PLACES * c + p) * self.run * WIDE).cast())
     }
-    /// The last matrix of a phase on card `c`: its addends in their place, and what `send` takes when inputs travel.
-    unsafe fn last(&self, what: What, c: usize, m: Dense, x: *const f32, t: usize) -> R<()> {
-        let (d, p) = (&self.desk[c], self.place);
-        if self.other[what as usize].is_none() {
-            return self.mm(c, m, x, m.k, d.part[p], DIM, t, false);
+    /// A mixer's last matrix `m` on card `c`: what `send` takes of its inputs `x`.
+    unsafe fn last(&self, c: usize, m: Dense, x: *const f32, t: usize) -> R<()> {
+        let (d, to) = (&self.desk[c], behind(self.desk[c].own(self.place), m.k, t));
+        if self.both[What::Mix as usize].is_some() {
+            return k::rows(x, m.k, to.x, to.ex, m.k, t).map_err(e);
         }
-        let xh = d.own(p);
-        let ex = xh.add(t.next_multiple_of(8) * m.k / 2).cast();
-        k::rows(x, m.k, xh, ex, m.k, t).map_err(e)?;
-        k::mul(m, xh, ex, d.part[p], DIM, t, false).map_err(e)
+        k::rows(x, m.k, d.xh, d.ex, m.k, t).map_err(e)?;
+        self.addends(c, m, d.held(), t)
     }
-    /// Both cards unpack the other one's half of a last matrix, if inputs are to travel. Nothing of this phase may be on its way.
-    unsafe fn halves(&mut self, what: What, m: [&Mat; 2]) -> R<()> {
+    /// This card's addends of a last matrix, for `send`.
+    unsafe fn addends(&self, c: usize, m: Dense, x: Rows, t: usize) -> R<()> {
+        let (d, to) = (&self.desk[c], behind(self.desk[c].own(self.place), DIM, t));
+        k::mul(m, x.x, x.ex, d.r, DIM, t, false).map_err(e)?;
+        k::rows(d.r, DIM, to.x, to.ex, DIM, t).map_err(e)
+    }
+    /// Both cards unpack the other one's half of a last matrix as well, if inputs are to travel; `own`: theirs. Nothing of this phase may be on its way.
+    unsafe fn halves(&mut self, what: What, m: [&Mat; 2], own: [Dense; 2]) -> R<()> {
         let mut o = vec![];
         for c in (0..2).filter(|_| self.share && self.host.part.is_some() && narrow(m[0])) {
             self.en.on(c)?;
-            o.push(m[1 - c].unpack_shared(self.desk[c].room[2 * what as usize + 1]).map_err(e)?);
+            let mut h = own;
+            h[1 - c] = m[1 - c].unpack_shared(self.desk[c].room[2 * what as usize + 1]).map_err(e)?;
+            o.push(h);
         }
-        self.other[what as usize] = o.try_into().ok();
+        self.both[what as usize] = o.try_into().ok();
         Ok(())
+    }
+    /// What reads the streams once block `b - 1` is through: the mixer of `b`, and its experts' router, whose rows `route` takes at once.
+    fn next(&self, c: usize, b: usize, s: usize) -> Vec<Look> {
+        let (d, Some(bl)) = (&self.desk[c], self.en.cards[c].blocks.get(b)) else { return vec![] };
+        let router = bl.ffn.as_ref().and_then(|f| f.moe.as_ref()).map(|q| Look { read: q.read.as_ptr(), norm: q.pre.as_ptr(), to: d.held() });
+        std::iter::once(Look { read: bl.conn.read.as_ptr(), norm: bl.norm.as_ptr(), to: d.rows(s) }).chain(router).collect()
     }
     /// Before run `s ..` of a phase: what earlier phases have on its way for these rows must be in the streams, and there must be a free place.
     unsafe fn before(&mut self, what: What, b: usize, s: usize) -> R<()> {
@@ -467,13 +488,13 @@ impl Reader<'_> {
     }
     /// Sends a run to the other card beside the computing: that takes milliseconds through the host, in which the cards can do the next runs (NM39).
     unsafe fn send(&mut self, what: What, b: usize, s: usize, t: usize) -> R<()> {
-        // values of a 16-bit row, by the card that sends it
-        let rows = match what {
-            What::Sums => Some([LATENT; 2]),
-            What::Draft => None,
-            _ => self.other[what as usize].map(|o: [Dense; 2]| [o[1].k, o[0].k]),
+        // words of a row, by the card that sends it; the squares of a feed-forward layer need no exponent
+        let row = match (what, self.both.get(what as usize).copied().flatten()) {
+            (What::Sums, _) => [LATENT / 2 + 1; 2],
+            (_, None) => [WIDE; 2],
+            (_, Some([h, _])) => h.map(|m| m.k / 2 + (what == What::Mix) as usize),
         };
-        let words = |c: usize| rows.map_or(t * DIM, |k| t.next_multiple_of(8) * (k[c] / 2 + 1));
+        let words = |c: usize| t.next_multiple_of(8) * row[c];
         let p = self.place;
         self.place = (p + 1) % PLACES;
         for c in 0..2 {
@@ -482,8 +503,7 @@ impl Reader<'_> {
             self.marks[c].made[p].record().map_err(e)?;
             self.marks[c].made[p].wait_on(side).map_err(e)?;
             self.marks[1 - c].free[p].wait_on(side).map_err(e)?;
-            let from = if rows.is_some() { d.own(p).cast() } else { d.part[p] };
-            cu::copy_on(side, self.way(c, p, rows.is_some()).cast(), from.cast(), words(c) * 4).map_err(e)?;
+            cu::copy_on(side, self.way(c, p).cast(), d.own(p).cast(), words(c) * 4).map_err(e)?;
             self.marks[c].sent[p].record_on(side).map_err(e)?;
         }
         for c in (0..2).filter(|_| self.host.part.is_some()) {
@@ -491,18 +511,24 @@ impl Reader<'_> {
             let (side, own, d) = (self.side_in[c], &self.marks[c], &self.desk[c]);
             self.marks[1 - c].sent[p].wait_on(side).map_err(e)?;
             own.summed[p].wait_on(side).map_err(e)?;
-            let to = if rows.is_some() { d.theirs(p, self.run).cast() } else { d.far[p] };
-            k::fetch(to, self.way(1 - c, p, true), words(1 - c), side).map_err(e)?;
+            k::fetch(d.theirs(p, self.run).cast(), self.way(1 - c, p).cast(), words(1 - c), side).map_err(e)?;
             own.free[p].record_on(side).map_err(e)?;
             own.got[p].record_on(side).map_err(e)?;
         }
         self.fly.push_back(Flight { what, b, p, s, t });
         Ok(())
     }
-    /// The oldest run on its way arrives: into the streams, or for the drafter into `part`. False: there was none.
+    /// The oldest run on its way arrives: into the streams, and the next phase's rows leave them. False: there was none.
     unsafe fn land(&mut self) -> R<bool> {
         let Some(Flight { what, b, p, s, t }) = self.fly.pop_front() else { return Ok(false) };
-        let (en, t8) = (self.en, t.next_multiple_of(8));
+        let en = self.en;
+        // block b's last word on these rows: the next one can begin, and choose their experts
+        let f = en.cards[0].blocks[b].ffn.as_ref();
+        let last = match what {
+            What::Mix => f.is_none(),
+            What::Ffn => f.is_some_and(|f| f.moe.is_none()),
+            What::Sums => true,
+        };
         for c in 0..2 {
             en.on(c)?;
             // its own copy must have been made too before the source is written again
@@ -510,41 +536,39 @@ impl Reader<'_> {
             let own = &self.marks[c];
             let (here, done) = if self.host.part.is_some() { (&own.got[p], &own.summed[p]) } else { (&self.marks[1 - c].sent[p], &own.free[p]) };
             here.wait().map_err(e)?;
-            let d = &self.desk[c];
-            let (mine, theirs) = (d.own(p), d.theirs(p, self.run));
-            if what == What::Draft {
-                k::sum(d.part[p], d.far[p], d.part[p], (t * DIM) as i32, 1).map_err(e)?;
-                done.record().map_err(e)?;
-                continue;
+            let (d, bl) = (&self.desk[c], &en.cards[c].blocks[b]);
+            // card 0's, card 1's: both cards do the same with them and get the same bits
+            let mut from = [d.own(p), d.theirs(p, self.run)];
+            if c == 1 {
+                from.reverse();
             }
-            let bl = &en.cards[c].blocks[b];
-            let h = d.h.add(s * STREAMS * DIM);
+            let now = d.rows(s);
+            let mut terms = vec![now.x.cast_const()];
             if what == What::Sums {
-                let (f, q) = bl.ffn.as_ref().and_then(|f| f.moe.as_ref().map(|q| (f, q))).unwrap();
-                let ex = |xh: *mut u32| xh.add(t8 * LATENT / 2) as *const i32;
-                k::sums(mine, ex(mine), theirs, ex(theirs), q.norm.as_ptr(), d.xh, d.ex, t as i32, EPS).map_err(e)?;
-                done.record().map_err(e)?;
-                k::mul(self.ups[c], d.xh, d.ex, d.r, DIM, t, true).map_err(e)?;
-                k::write(h, d.r, null(), null(), f.conn.write.as_ptr(), t as i32, 0).map_err(e)?;
-                continue;
+                let q = bl.ffn.as_ref().and_then(|f| f.moe.as_ref()).unwrap();
+                let [x, y] = from.map(|x| behind(x, LATENT, t));
+                k::sums(x.x, x.ex, y.x, y.ex, q.norm.as_ptr(), d.xh, d.ex, t as i32, EPS).map_err(e)?;
+                k::mul16(&[(self.ups[c], d.held())], d.r.cast(), t, false).map_err(e)?;
+                terms.push(d.r.cast_const().cast());
+            } else if let Some(m) = self.both[what as usize] {
+                let of = |i: usize| {
+                    let x = behind(from[i], m[c][i].k, t);
+                    (m[c][i], if what == What::Ffn { Rows { ex: null_mut(), ..x } } else { x })
+                };
+                k::mul16(&[of(0), of(1)], now.x, t, false).map_err(e)?;
+            } else {
+                k::add_rows(behind(from[0], DIM, t), behind(from[1], DIM, t), now.x, t).map_err(e)?;
             }
-            let mut other = d.far[p];
-            if let Some(o) = self.other[what as usize] {
-                k::mul(o[c], theirs, theirs.add(t8 * o[c].k / 2).cast(), d.r, DIM, t, false).map_err(e)?;
-                other = d.r;
-            }
-            let conn = if what == What::Mix { &bl.conn } else { &bl.ffn.as_ref().unwrap().conn };
-            k::write(h, d.part[p], other, conn.keep.as_ptr(), conn.write.as_ptr(), t as i32, 1).map_err(e)?;
             done.record().map_err(e)?;
+            let (conn, looks) = match (what, &bl.ffn) {
+                (What::Mix, Some(f)) => (&bl.conn, vec![Look { read: f.conn.read.as_ptr(), norm: f.norm.as_ptr(), to: now }]),
+                (What::Mix, None) => (&bl.conn, self.next(c, b + 1, s)),
+                // the experts' output joins it
+                (What::Ffn, _) if !last => continue,
+                (_, f) => (&f.as_ref().unwrap().conn, self.next(c, b + 1, s)),
+            };
+            k::turn(d.h.add(s * STREAMS * DIM), &terms, conn.keep.as_ptr(), conn.write.as_ptr(), &looks, t, EPS).map_err(e)?;
         }
-        // block b's last word on these rows: the next one can choose their experts
-        let f = en.cards[0].blocks.get(b).and_then(|b| b.ffn.as_ref());
-        let last = match what {
-            What::Mix => f.is_none(),
-            What::Ffn => f.is_some_and(|f| f.moe.is_none()),
-            What::Sums => true,
-            What::Draft => false,
-        };
         if last && self.chooses(b + 1) {
             self.route(b + 1, s, t)?;
         }
@@ -554,7 +578,7 @@ impl Reader<'_> {
     fn chooses(&self, b: usize) -> bool {
         self.en.cards[0].blocks.get(b).and_then(|b| b.ffn.as_ref()).is_some_and(|f| f.moe.is_some())
     }
-    /// The experts of block `b` for a run and their inputs. The host gets the choice with the chunk's last run.
+    /// The experts of block `b` for a run and their inputs, from the rows the last `turn` left. The host gets the choice with the chunk's last run.
     unsafe fn route(&mut self, b: usize, s: usize, t: usize) -> R<()> {
         if s == 0 {
             self.gates.clear();
@@ -566,8 +590,7 @@ impl Reader<'_> {
                 self.gates.push(unpack(d.room[4], [&q.gate, &q.down])?);
             }
             let [gate, down] = self.gates[c];
-            k::read(d.h.add(s * STREAMS * DIM), q.read.as_ptr(), q.pre.as_ptr(), d.x, null_mut(), t as i32, EPS).map_err(e)?;
-            self.mm(c, gate, d.x, DIM, d.logit, EXPERTS, t, false)?;
+            k::mul(gate, d.xh, d.ex, d.logit, EXPERTS, t, false).map_err(e)?;
             k::mul(down, d.xh, d.ex, d.lat, LATENT, t, true).map_err(e)?;
             k::route(d.logit, q.bias.as_ptr(), d.ids.add(s * TOP), d.w.add(s * TOP), t as i32).map_err(e)?;
             k::lat(d.lat, d.lat_h.add(s * LATENT / 2), d.lat_ex.add(s), t as i32).map_err(e)?;
@@ -608,8 +631,14 @@ impl Reader<'_> {
             k::embed(d.tok, en.emb.as_slice().as_ptr(), d.h, STREAMS as i32, len as i32).map_err(e)?;
         }
         self.prefetch(tier, 0, len)?;
-        for &(s, t) in subs.iter().filter(|_| self.chooses(0)).collect::<Vec<_>>() {
-            self.route(0, s, t)?;
+        for &(s, t) in &subs {
+            for c in 0..2 {
+                en.on(c)?;
+                k::turn(self.desk[c].h.add(s * STREAMS * DIM), &[], null(), null(), &self.next(c, 0, s), t, EPS).map_err(e)?;
+            }
+            if self.chooses(0) {
+                self.route(0, s, t)?;
+            }
         }
         let mut layer = 0;
         for b in 0..BLOCKS {
@@ -662,16 +691,18 @@ impl Reader<'_> {
                 self.ups.push(q.up.unpack(room.add(f[c].up.dense_words() + f[c].down.dense_words())).map_err(e)?);
             }
         }
-        self.halves(What::Ffn, [&f[0].down, &f[1].down])?;
+        self.halves(What::Ffn, [&f[0].down, &f[1].down], [m[0][1], m[1][1]])?;
+        let wide = self.both[What::Ffn as usize].is_none();
         for &(s, t) in subs {
             self.before(What::Ffn, b, s)?;
             for c in 0..2 {
                 self.en.on(c)?;
-                let (d, w) = (&self.desk[c], f[c].inter);
-                k::read(d.h.add(s * STREAMS * DIM), f[c].conn.read.as_ptr(), f[c].norm.as_ptr(), d.x, null_mut(), t as i32, EPS).map_err(e)?;
-                self.mm(c, m[c][0], d.x, DIM, d.u, w, t, true)?;
-                k::relu2(d.u, null_mut(), w as i32, t as i32).map_err(e)?;
-                self.last(What::Ffn, c, m[c][1], d.u, t)?;
+                let d = &self.desk[c];
+                let to = if wide { d.xh } else { d.own(self.place) };
+                k::mul16(&[(m[c][0], d.rows(s))], to, t, true).map_err(e)?;
+                if wide {
+                    self.addends(c, m[c][1], Rows { x: to, ex: null_mut() }, t)?;
+                }
             }
             self.send(What::Ffn, b, s, t)?;
             if let Some(p) = &mut plan {
@@ -691,8 +722,8 @@ impl Reader<'_> {
                 self.en.on(c)?;
                 let d = &self.desk[c];
                 let Mix::Gdp { conv, a, dt, norm, .. } = &bl[c].mix else { unreachable!() };
-                k::read(d.h.add(s * STREAMS * DIM), bl[c].conn.read.as_ptr(), bl[c].norm.as_ptr(), d.x, null_mut(), t as i32, EPS).map_err(e)?;
-                self.mm(c, self.mats[c][0], d.x, DIM, d.u, LD, t, true)?;
+                let x = d.rows(s);
+                k::mul(self.mats[c][0], x.x, x.ex, d.u, LD, t, true).map_err(e)?;
                 let (cst, state) = st.side[c].gdp[b].as_mut().unwrap();
                 let (gate, alpha) = (d.u.add(CH), d.u.add(CH + NH * DV));
                 let step = d.step.add(3 * (by_sub + i)) as *const i32;
@@ -701,7 +732,7 @@ impl Reader<'_> {
                 } else {
                     k::gdp_chunk(d.u, LD as i32, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step, gate, norm.as_ptr(), d.kv, d.o, NH as i32, t as i32, EPS).map_err(e)?;
                 }
-                self.last(What::Mix, c, self.mats[c][1], d.o, t)?;
+                self.last(c, self.mats[c][1], d.o, t)?;
             }
             self.send(What::Mix, b, s, t)?;
         }
@@ -721,14 +752,15 @@ impl Reader<'_> {
             self.mats.push(m);
             outs.push(out);
         }
-        self.halves(What::Mix, [outs[0], outs[1]])
+        let own = [0, 1].map(|c| self.mats[c][if matches!(bl[c].mix, Mix::Gdp { .. }) { 1 } else { 2 }]);
+        self.halves(What::Mix, [outs[0], outs[1]], own)
     }
     /// Keys, values and indexer keys of the rows in `x` into the caches of block `b`.
-    unsafe fn caches(&self, st: &mut State, c: usize, b: usize, kv: Dense, kn: &[Fb; 2], x: *const f32, step: *const i32, t: usize) -> R<()> {
+    unsafe fn caches(&self, st: &mut State, c: usize, b: usize, kv: Dense, kn: &[Fb; 2], x: Rows, step: *const i32, t: usize) -> R<()> {
         let d = &self.desk[c];
         let (keys, vals, ik) = st.side[c].dsa[b].as_mut().unwrap();
         let ld = 2 * AD + ID;
-        self.mm(c, kv, x, DIM, d.kv, ld, t, true)?;
+        k::mul(kv, x.x, x.ex, d.kv, ld, t, true).map_err(e)?;
         k::put(d.kv, ld as i32, keys.as_mut_ptr(), step, AD as i32, t as i32).map_err(e)?;
         k::put(d.kv.add(AD), ld as i32, vals.as_mut_ptr(), step, AD as i32, t as i32).map_err(e)?;
         k::layer_norm(d.kv.add(2 * AD), ld as i32, kn[0].as_ptr(), kn[1].as_ptr(), d.o, null_mut(), ID as i32, t as i32, LN_EPS).map_err(e)?;
@@ -747,13 +779,13 @@ impl Reader<'_> {
                 let &[q, kv, out, iq, iw] = &self.mats[c][..] else { unreachable!() };
                 let Mix::Dsa { kn, qn, tc, fit, .. } = &bl[c].mix else { unreachable!() };
                 let d = &self.desk[c];
-                k::read(d.h.add(s * STREAMS * DIM), bl[c].conn.read.as_ptr(), bl[c].norm.as_ptr(), d.x, null_mut(), t as i32, EPS).map_err(e)?;
-                self.caches(st, c, b, kv, kn, d.x, d.step.add(3 * (by_sub + i)), t)?;
-                k::mul(q, d.xh, d.ex, d.u, NA * AD, t, true).map_err(e)?;
+                let (x, y) = (d.rows(s), d.held());
+                self.caches(st, c, b, kv, kn, x, d.step.add(3 * (by_sub + i)), t)?;
+                k::mul(q, x.x, x.ex, d.u, NA * AD, t, true).map_err(e)?;
                 if pos + s + t > top {
-                    k::layer_norm(d.x, D, qn[0].as_ptr(), qn[1].as_ptr(), d.r, null_mut(), D, t as i32, LN_EPS).map_err(e)?;
-                    self.mm(c, iq, d.r, DIM, d.iq, IHEADS * ID, t, true)?;
-                    self.mm(c, iw, d.x, DIM, d.iw, IHEADS, t, true)?;
+                    k::ln_rows(x, qn[0].as_ptr(), qn[1].as_ptr(), y, t, LN_EPS).map_err(e)?;
+                    k::mul(iq, y.x, y.ex, d.iq, IHEADS * ID, t, true).map_err(e)?;
+                    k::mul(iw, x.x, x.ex, d.iw, IHEADS, t, true).map_err(e)?;
                 }
                 let (keys, vals, ik) = st.side[c].dsa[b].as_ref().unwrap();
                 for a in (0..t).step_by(ROWS) {
@@ -772,7 +804,7 @@ impl Reader<'_> {
                         k::attn(q, keys.as_ptr(), vals.as_ptr(), sel, d.aw, top as i32, d.ap, PARTS as i32, o, null_mut(), NA as i32, step, bound as i32, n as i32, top as i32).map_err(e)?;
                     }
                 }
-                self.last(What::Mix, c, out, d.o, t)?;
+                self.last(c, out, d.o, t)?;
             }
             self.send(What::Mix, b, s, t)?;
         }
@@ -967,9 +999,14 @@ impl Reader<'_> {
         let mut m = vec![];
         for c in 0..2 {
             en.on(c)?;
-            let Some(Draft { eh, mix: Mix::Dsa { kv, .. }, .. }) = draft[c] else { continue };
-            let d = &self.desk[c];
-            m.push(unpack(d.room[0], [eh, kv])?);
+            // both halves of the first product, so that nothing is exchanged here (NM88)
+            let (Some(own), Some(other)) = (draft[c], draft[1 - c]) else { continue };
+            let Mix::Dsa { kv, .. } = &own.mix else { unreachable!() };
+            let room = self.desk[c].room[0];
+            let kv_words = kv.dense_words();
+            let [eh, kv] = unpack(room, [&own.eh, kv])?;
+            let far = other.eh.unpack_shared(room.add(own.eh.dense_words() + kv_words)).map_err(e)?;
+            m.push((if c == 0 { [eh, far] } else { [far, eh] }, kv));
         }
         // rows of hidden states, where their tokens and steps are; first those the last window left
         let runs = (pairs > 0).then_some((None, n, old, pairs)).into_iter().chain(subs.iter().enumerate().map(|(i, &(s, t))| (Some((s, t)), s + 1, by_sub + i, t.min(len - 1 - s))));
@@ -984,27 +1021,16 @@ impl Reader<'_> {
                     }
                 }
                 let Some(dr) = draft[c].filter(|_| st.follow && t > 0) else { continue };
-                let x = if rows.is_some() { d.x } else { st.side[c].fin.as_mut_ptr() };
-                if c == 0 {
-                    k::embed(d.tok.add(tok), en.emb.as_slice().as_ptr(), d.u, 1, t as i32).map_err(e)?;
-                    k::rms(d.u, dr.enorm.as_ptr(), d.r, null_mut(), D, t as i32, EPS).map_err(e)?;
-                } else {
-                    k::rms(x, dr.hnorm.as_ptr(), d.r, null_mut(), D, t as i32, EPS).map_err(e)?;
-                }
-                self.mm(c, m[c][0], d.r, DIM, d.part[self.place], DIM, t, false)?;
-            }
-            if draft[0].is_none() || !st.follow || t == 0 {
-                continue;
-            }
-            let p = self.place;
-            self.send(What::Draft, BLOCKS, 0, t)?;
-            self.land()?;
-            for c in 0..2 {
-                en.on(c)?;
-                let (d, dr) = (&self.desk[c], draft[c].unwrap());
+                let hidden = if rows.is_some() { d.x } else { st.side[c].fin.as_mut_ptr() };
+                let (eh, kv) = m[c];
+                let (x, y) = (d.held(), d.rows(0));
+                k::embed(d.tok.add(tok), en.emb.as_slice().as_ptr(), d.u, 1, t as i32).map_err(e)?;
+                k::rms16(d.u, false, dr.enorm.as_ptr(), x, t, EPS).map_err(e)?;
+                k::rms16(hidden, false, dr.hnorm.as_ptr(), y, t, EPS).map_err(e)?;
+                k::mul16(&[(eh[0], x), (eh[1], y)], d.r.cast(), t, false).map_err(e)?;
+                k::rms16(d.r, true, dr.norm.as_ptr(), x, t, EPS).map_err(e)?;
                 let Mix::Dsa { kn, .. } = &dr.mix else { unreachable!() };
-                k::rms(d.part[p], dr.norm.as_ptr(), d.r, null_mut(), D, t as i32, EPS).map_err(e)?;
-                self.caches(st, c, BLOCKS, m[c][1], kn, d.r, d.step.add(3 * step), t)?;
+                self.caches(st, c, BLOCKS, kv, kn, x, d.step.add(3 * step), t)?;
             }
         }
         Ok(())

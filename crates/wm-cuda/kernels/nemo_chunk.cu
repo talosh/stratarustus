@@ -18,6 +18,7 @@ __device__ __forceinline__ float bf(float x) {
     return __uint_as_float((b + 0x7fffu + ((b >> 16) & 1u)) & 0xffff0000u);
 }
 __device__ __forceinline__ uint32_t two(float a, float b) { return (uint32_t) __half_as_ushort(__float2half_rn(a)) | (uint32_t) __half_as_ushort(__float2half_rn(b)) << 16; }
+__device__ __forceinline__ float2 halves(uint32_t v, float p) { return make_float2(__half2float(__ushort_as_half((uint16_t) v)) * p, __half2float(__ushort_as_half((uint16_t) (v >> 16))) * p); }
 __device__ __forceinline__ float w12(uint32_t w, uint32_t one) { return __uint_as_float((w & 0x87ff0000u) | one); }
 __device__ __forceinline__ float w12(uint32_t a, uint32_t b, uint32_t c, uint32_t one) {
     return __uint_as_float(((a >> 4) & 0x07800000u) | ((c >> 11) & 0x000f0000u) | ((b & 0x40000000u) << 1) | ((b >> 7) & 0x00700000u) | one);
@@ -95,7 +96,7 @@ __device__ __forceinline__ void mma(float (&c)[4], uint32_t a0, uint32_t a1, uin
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n" : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(b));
 }
 #endif
-// y[t][ldy] = W x[t], W in panels of 16 rows, x in panels of 8 activation rows, k a multiple of 32, sums in f32 on the tensor cores. A warp takes 32 rows by 64 activation rows and
+// y[t][ldy] = W x[t] (ex null: x is f16 times 64), W in panels of 16 rows, x in panels of 8 activation rows, k a multiple of 32, sums in f32 on the tensor cores. A warp takes 32 rows by 64 activation rows and
 // keeps its weights in registers; only the activations go through shared memory, whose queue was what the tensor cores waited for (NM80). The next step is asked for while this
 // one is multiplied; two buffers in turn, so the threads meet once a step.
 // A block: R groups of 32 rows by A groups of 64 activation rows, a warp each.
@@ -147,7 +148,7 @@ __global__ void mm_k(const uint4* __restrict__ w, const uint4* __restrict__ x, c
         for (int l = 0; l < 2; ++l) {
             const int u = (n0 + 8 * ag + n) * 8 + 2 * q + l;
             if (u >= t) continue;
-            const int e = wex + ex[u];
+            const int e = wex + (ex ? ex[u] : -6);
             const float e0 = pow2(e / 2), e1 = pow2(e - e / 2);
 #pragma unroll
             for (int m = 0; m < 2; ++m)
@@ -160,6 +161,298 @@ __global__ void mm_k(const uint4* __restrict__ w, const uint4* __restrict__ x, c
                 }
         }
 #endif
+}
+// `mm_k` with a result of 16 bits in the order of `xat`, which the next product takes: BF16 values, or what the feed-forward layers' square keeps of them, as f16 times 64
+// (`expert_k`'s scale: they are at most 256; no row needs an exponent of its own). With w1 both cards' halves of a matrix: first card 0's, so that both get the same bits.
+// Two lanes swap what they lack, then each has 16 bytes that lie together: 8 stores a thread instead of 64 (NM88). sx, sy: steps of 32 columns from one panel to the next.
+struct Half {
+    const uint4 *w, *x;
+    const int* ex;   // null: 2^-6 for all rows
+    int sx, wex;
+};
+template <int R>
+__global__ void __launch_bounds__(R * 32) mul16_k(const Half h0, const Half h1, uint4* __restrict__ y, int sy, int rows, int k, int t, int square) {
+#if TC
+    constexpr int LOADS = 8 / R;
+    __shared__ uint4 bs[2][8][32];
+    const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3, steps = k / 32, at = blockIdx.y * R + wid, n0 = blockIdx.x * 8;
+    const bool has = at * 32 < rows;
+    float c[2][8][4] = {};
+    auto pass = [&](const uint4* w, const uint4* x, int sx) {
+        const uint4* wp[2] = {w + (size_t) (2 * at) * (k / 16) * 32 + lane, w + (size_t) (2 * at + 1) * (k / 16) * 32 + lane};
+        uint4 wv[2][2] = {}, xv[LOADS];
+        auto ask = [&](int s) {
+            if (s >= steps) return;
+#pragma unroll
+            for (int m = 0; m < 2; ++m)
+                if (has) wv[m][0] = wp[m][(size_t) (2 * s) * 32], wv[m][1] = wp[m][(size_t) (2 * s + 1) * 32];
+#pragma unroll
+            for (int l = 0; l < LOADS; ++l) {
+                const int n = n0 + l * R + wid;
+                xv[l] = n * 8 < t ? x[((size_t) n * sx + s) * 32 + lane] : make_uint4(0, 0, 0, 0);
+            }
+        };
+        auto give = [&](int s) {
+            if (s >= steps) return;
+#pragma unroll
+            for (int l = 0; l < LOADS; ++l) bs[s & 1][l * R + wid][lane] = xv[l];
+        };
+        ask(0), give(0);
+        __syncthreads();
+        for (int s = 0; s < steps; ++s) {
+            const uint4 a[2][2] = {{wv[0][0], wv[0][1]}, {wv[1][0], wv[1][1]}};
+            ask(s + 1);
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const uint4 b = bs[s & 1][n][lane];
+#pragma unroll
+                for (int m = 0; m < 2; ++m) mma(c[m][n], a[m][0].x, a[m][0].y, b.x), mma(c[m][n], a[m][0].z, a[m][0].w, b.y), mma(c[m][n], a[m][1].x, a[m][1].y, b.z), mma(c[m][n], a[m][1].z, a[m][1].w, b.w);
+            }
+            give(s + 1);
+            __syncthreads();
+        }
+    };
+    auto scale = [&](const int* ex, int wex, int u) { return wex + (ex ? (u < t ? ex[u] : 0) : -6); };
+    const bool both = h1.w != nullptr;
+    pass(h0.w, h0.x, h0.sx);
+    if (both) {
+#pragma unroll
+        for (int n = 0; n < 8; ++n)
+#pragma unroll
+            for (int l = 0; l < 2; ++l) {
+                const int u = (n0 + n) * 8 + 2 * q + l;
+                const float d = pow2(scale(h0.ex, h0.wex, u) - scale(h1.ex, h1.wex, u));
+#pragma unroll
+                for (int m = 0; m < 2; ++m) c[m][n][l] *= d, c[m][n][2 + l] *= d;
+            }
+        pass(h1.w, h1.x, h1.sx);
+    }
+    if (!has) return;
+    const int* ex = both ? h1.ex : h0.ex;
+    const int wex = both ? h1.wex : h0.wex;
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        if ((n0 + n) * 8 >= t) continue;
+        uint32_t v[2][4];   // [row 2 q + l][columns g + 8 i]
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const int e = scale(ex, wex, (n0 + n) * 8 + 2 * q + l);
+            const float e0 = pow2(e / 2), e1 = pow2(e - e / 2);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float x = bf(c[i >> 1][n][2 * (i & 1) + l] * e0 * e1);
+                if (square) {
+                    const float z = x > 0.f ? 16.f * tanhf(x * 0.0625f) : 0.f;
+                    v[l][i] = __half_as_ushort(__float2half_rn(bf(z * z) * 64.f));
+                } else {
+                    v[l][i] = __float_as_uint(x) >> 16;
+                }
+            }
+        }
+        // lane 4 g + q keeps row 2 q + g % 2 and gives the other one to the lane with the column beside its own
+        const int odd = g & 1;
+        const uint32_t a = __shfl_xor_sync(0xffffffffu, odd ? v[0][0] | v[0][1] << 16 : v[1][0] | v[1][1] << 16, 4), b = __shfl_xor_sync(0xffffffffu, odd ? v[0][2] | v[0][3] << 16 : v[1][2] | v[1][3] << 16, 4);
+        const uint32_t w[4] = {a & 0xffffu, a >> 16, b & 0xffffu, b >> 16};
+        uint4 o;
+        if (odd) o = make_uint4(w[0] | v[1][0] << 16, w[1] | v[1][1] << 16, w[2] | v[1][2] << 16, w[3] | v[1][3] << 16);
+        else o = make_uint4(v[0][0] | w[0] << 16, v[0][1] | w[1] << 16, v[0][2] | w[2] << 16, v[0][3] | w[3] << 16);
+        y[((size_t) (n0 + n) * sy + at) * 32 + 4 * (2 * q + odd) + (g >> 1)] = o;
+    }
+#endif
+}
+// ---- between two phases of a block, a row a block: the streams take what the last phase gave and the next one's inputs leave them, in one pass (NM88).
+constexpr int WID = 3072;
+__device__ __forceinline__ float2 pair(const uint32_t* d, int r, int c) {
+    const uint32_t w = d[xat(r, c, WID)];
+    return make_float2(__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000u));
+}
+__device__ __forceinline__ float4 four(const uint32_t* d, int r, int c) {
+    const float2 a = pair(d, r, c), b = pair(d, r, c + 2);
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+// What reads the streams: their weights, the norm's, where the rows go (as `rows_k` leaves them).
+struct Look {
+    const float *w, *norm;
+    uint32_t* o;
+    int* ex;
+};
+// x [N][12]: columns 4 (l + 256 j) .. + 3 of row r for each of N readers, q their squares summed over this thread: normalised, BF16, and as `rows_k` leaves them
+template <int N>
+__device__ __forceinline__ void leave(float (&x)[N][12], float (&q)[N], const Look* look, int r, float eps, float (*sh)[8]) {
+    const int l = threadIdx.x;
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+#pragma unroll
+        for (int i = 16; i > 0; i >>= 1) q[n] += __shfl_xor_sync(0xffffffffu, q[n], i);
+        if ((l & 31) == 0) sh[n][l >> 5] = q[n];
+    }
+    __syncthreads();
+    uint32_t top[N] = {};
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s += sh[n][i];
+        const float inv = rsqrtf(s / WID + eps);
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const float4 v = ((const float4*) look[n].norm)[l + 256 * j];
+            const float m[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) x[n][4 * j + i] = bf(x[n][4 * j + i] * inv * m[i]), top[n] = max(top[n], __float_as_uint(x[n][4 * j + i]) & 0x7fffffffu);
+        }
+#pragma unroll
+        for (int i = 16; i > 0; i >>= 1) top[n] = max(top[n], __shfl_xor_sync(0xffffffffu, top[n], i));
+    }
+    __syncthreads();
+#pragma unroll
+    for (int n = 0; n < N; ++n)
+        if ((l & 31) == 0) ((uint32_t*) sh[n])[l >> 5] = top[n];
+    __syncthreads();
+#pragma unroll
+    for (int n = 0; n < N; ++n) {
+        uint32_t m = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) m = max(m, ((const uint32_t*) sh[n])[i]);
+        const int e = m ? (int) (m >> 23) - 127 : 14;
+        const float d = pow2(14 - e);
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int c = 4 * (l + 256 * j);
+            look[n].o[xat(r, c, WID)] = two(x[n][4 * j] * d, x[n][4 * j + 1] * d);
+            look[n].o[xat(r, c + 2, WID)] = two(x[n][4 * j + 2] * d, x[n][4 * j + 3] * d);
+        }
+        if (l == 0) look[n].ex[r] = e - 14;
+    }
+}
+// h [t][3][3072] = keep h + wr a, then + wr b; a and b rows of BF16 values in the order of `xat`, which may lie where the results go.
+template <int D, int N>
+__global__ void __launch_bounds__(256) turn_k(float* __restrict__ h, const uint32_t* a, const uint32_t* b, const float* __restrict__ keep, const float* __restrict__ wr, const Look l0, const Look l1, int t, float eps) {
+    __shared__ float sh[2][8];
+    const int r = blockIdx.x, l = threadIdx.x;
+    const Look look[2] = {l0, l1};
+    if (r >= t) {
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+            for (int i = l; i < WID / 2; i += 256) look[n].o[xat(r, 2 * i, WID)] = 0;
+            if (l == 0) look[n].ex[r] = 0;
+        }
+        return;
+    }
+    float x[N ? N : 1][12];
+    float q[N ? N : 1] = {};
+    float4* p = (float4*) (h + (size_t) r * 3 * WID);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = l + 256 * j;
+        float4 s[3];
+#pragma unroll
+        for (int m = 0; m < 3; ++m) s[m] = p[i + m * (WID / 4)];
+        if (D > 0) {
+            const float4 v = four(a, r, 4 * i);
+#pragma unroll
+            for (int m = 0; m < 3; ++m) {
+                const float k = keep[m], w = wr[m];
+                s[m] = make_float4(fmaf(s[m].x, k, w * v.x), fmaf(s[m].y, k, w * v.y), fmaf(s[m].z, k, w * v.z), fmaf(s[m].w, k, w * v.w));
+            }
+        }
+        if (D > 1) {
+            const float4 v = four(b, r, 4 * i);
+#pragma unroll
+            for (int m = 0; m < 3; ++m) {
+                const float w = wr[m];
+                // two roundings, as `write_k` does it
+                s[m] = make_float4(__fadd_rn(s[m].x, __fmul_rn(w, v.x)), __fadd_rn(s[m].y, __fmul_rn(w, v.y)), __fadd_rn(s[m].z, __fmul_rn(w, v.z)), __fadd_rn(s[m].w, __fmul_rn(w, v.w)));
+            }
+        }
+        if (D > 0) {
+#pragma unroll
+            for (int m = 0; m < 3; ++m) p[i + m * (WID / 4)] = s[m];
+        }
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+            const float w0 = look[n].w[0], w1 = look[n].w[1], w2 = look[n].w[2];
+            float* o = x[n] + 4 * j;
+            o[0] = bf(fmaf(s[0].x, w0, fmaf(s[1].x, w1, s[2].x * w2))), o[1] = bf(fmaf(s[0].y, w0, fmaf(s[1].y, w1, s[2].y * w2)));
+            o[2] = bf(fmaf(s[0].z, w0, fmaf(s[1].z, w1, s[2].z * w2))), o[3] = bf(fmaf(s[0].w, w0, fmaf(s[1].w, w1, s[2].w * w2)));
+            q[n] += o[0] * o[0] + o[1] * o[1] + o[2] * o[2] + o[3] * o[3];
+        }
+    }
+    if constexpr (N > 0) leave<N>(x, q, look, r, eps, sh);
+}
+// Rows x [t][3072], f32 or (P) BF16 in the order of `xat`, normalised as `leave` does.
+template <bool P>
+__global__ void __launch_bounds__(256) rms16_k(const float* __restrict__ x, const Look to, int t, float eps) {
+    __shared__ float sh[1][8];
+    const int r = blockIdx.x, l = threadIdx.x;
+    if (r >= t) {
+        for (int i = l; i < WID / 2; i += 256) to.o[xat(r, 2 * i, WID)] = 0;
+        if (l == 0) to.ex[r] = 0;
+        return;
+    }
+    float v[1][12], q[1] = {};
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = l + 256 * j;
+        const float4 f = P ? four((const uint32_t*) x, r, 4 * i) : ((const float4*) (x + (size_t) r * WID))[i];
+        v[0][4 * j] = f.x, v[0][4 * j + 1] = f.y, v[0][4 * j + 2] = f.z, v[0][4 * j + 3] = f.w;
+        q[0] += f.x * f.x + f.y * f.y + f.z * f.z + f.w * f.w;
+    }
+    leave<1>(v, q, &to, r, eps, sh);
+}
+// Layer norm of such rows of f16 with their exponents: o, oex = w (x - mean) / deviation + b, BF16.
+__global__ void __launch_bounds__(256) ln_rows_k(const uint32_t* __restrict__ x, const int* __restrict__ ex, const float* __restrict__ w, const float* __restrict__ b, uint32_t* __restrict__ o, int* __restrict__ oex,
+                                                 int t, float eps) {
+    __shared__ uint32_t sh[8];
+    const int r = blockIdx.x, l = threadIdx.x;
+    if (r >= t) {
+        for (int i = l; i < WID / 2; i += 256) o[xat(r, 2 * i, WID)] = 0;
+        if (l == 0) oex[r] = 0;
+        return;
+    }
+    const float p = pow2(ex[r]);
+    float2 v[6];
+    float m = 0.f, q = 0.f;
+#pragma unroll
+    for (int j = 0; j < 6; ++j) v[j] = halves(x[xat(r, 2 * (l + 256 * j), WID)], p), m += v[j].x + v[j].y;
+    auto sum = [&](float a) {
+#pragma unroll
+        for (int i = 16; i > 0; i >>= 1) a += __shfl_xor_sync(0xffffffffu, a, i);
+        if ((l & 31) == 0) ((float*) sh)[l >> 5] = a;
+        __syncthreads();
+        a = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) a += ((float*) sh)[i];
+        __syncthreads();
+        return a;
+    };
+    m = sum(m) / WID;
+#pragma unroll
+    for (int j = 0; j < 6; ++j) q += (v[j].x - m) * (v[j].x - m) + (v[j].y - m) * (v[j].y - m);
+    const float inv = rsqrtf(sum(q) / WID + eps);
+    uint32_t top = 0;
+#pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        const int c = 2 * (l + 256 * j);
+        const float2 wv = *(const float2*) (w + c), bv = *(const float2*) (b + c);
+        v[j].x = bf((v[j].x - m) * inv * wv.x + bv.x), v[j].y = bf((v[j].y - m) * inv * wv.y + bv.y);
+        top = max(top, max(__float_as_uint(v[j].x) & 0x7fffffffu, __float_as_uint(v[j].y) & 0x7fffffffu));
+    }
+    const int e = most(top, sh);
+    const float d = pow2(14 - e);
+#pragma unroll
+    for (int j = 0; j < 6; ++j) o[xat(r, 2 * (l + 256 * j), WID)] = two(v[j].x * d, v[j].y * d);
+    if (l == 0) oex[r] = e - 14;
+}
+// BF16 of a + b, rows of f16 with their exponents, `rows` of 3072 values: both cards' addends. Which is whose does not change a bit.
+__global__ void __launch_bounds__(256) both_k(const uint32_t* __restrict__ a, const int* __restrict__ ax, const uint32_t* __restrict__ b, const int* __restrict__ bx, uint32_t* __restrict__ o, int t) {
+    const int r = blockIdx.x;
+    const float pa = pow2(r < t ? ax[r] : 0), pb = pow2(r < t ? bx[r] : 0);
+    for (int i = threadIdx.x; i < WID / 2; i += 256) {
+        const size_t at = xat(r, 2 * i, WID);
+        const float2 u = halves(a[at], pa), v = halves(b[at], pb);
+        o[at] = r < t ? __float_as_uint(bf(u.x + v.x)) >> 16 | (__float_as_uint(bf(u.y + v.y)) & 0xffff0000u) : 0u;
+    }
 }
 // ---- experts of a chunk. An item is one expert with up to 32 of the rows that chose it. uses [..]: row * 10 + place in the row's routing.
 constexpr int LAT = 768, TOP = 10, NT = 32;
@@ -395,7 +688,6 @@ __global__ void __launch_bounds__(256) mix_k(const float* __restrict__ out, cons
     }
     if (l == 0) ex[r] = e - 14;
 }
-__device__ __forceinline__ float2 halves(uint32_t v, float p) { return make_float2(__half2float(__ushort_as_half((uint16_t) v)) * p, __half2float(__ushort_as_half((uint16_t) (v >> 16))) * p); }
 // Both cards' `mix_k`, added and normalised, as rows for `mm_k`. Which is whose does not change a bit: powers of two scale without rounding.
 __global__ void __launch_bounds__(256) sums_k(const uint32_t* __restrict__ a, const int* __restrict__ ax, const uint32_t* __restrict__ b, const int* __restrict__ bx, const float* __restrict__ norm,
                                               uint32_t* __restrict__ o, int* __restrict__ ex, int t, float eps) {
@@ -1437,6 +1729,39 @@ int nemo_place(float* out, const int* uses, const float* v, int n, void* s) {
 }
 int nemo_mix(const float* out, const float* w, uint32_t* h, int* ex, int t, void* s) {
     mix_k<<<t, 256, 0, AT(s)>>>(out, w, h, ex);
+    return (int) cudaGetLastError();
+}
+// halves of a matrix [rows][k]: w0 by rows x0, and by w1's x1 (null: only one); wex: their scales; sx: steps of 32 columns between panels of x, sy of y; ex null: f16 times 64
+int nemo_mul16(const uint32_t* w0, const uint32_t* x0, const int* ex0, int sx0, int wex0, const uint32_t* w1, const uint32_t* x1, const int* ex1, int sx1, int wex1, uint32_t* y, int sy, int rows, int k, int t,
+               int square, void* s) {
+    if (rows % 32 || k % 32) return (int) cudaErrorInvalidValue;
+    const Half a = {(const uint4*) w0, (const uint4*) x0, ex0, sx0, wex0}, b = {(const uint4*) w1, (const uint4*) x1, ex1, sx1, wex1};
+    mul16_k<4><<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>(a, b, (uint4*) y, sy, rows, k, t, square);
+    return (int) cudaGetLastError();
+}
+// a, b: what is written (null: nothing); look 0 and 1: weights, norm, rows, exponents (null weights: none)
+int nemo_turn(float* h, const uint32_t* a, const uint32_t* b, const float* keep, const float* wr, const float* w0, const float* n0, uint32_t* o0, int* e0, const float* w1, const float* n1, uint32_t* o1, int* e1, int t,
+              float eps, void* s) {
+    const int g = blocks(t, 8) * 8;
+    const Look x = {w0, n0, o0, e0}, y = {w1, n1, o1, e1};
+#define TURN(D, N) if (D == (a ? b ? 2 : 1 : 0) && N == (w0 ? w1 ? 2 : 1 : 0)) turn_k<D, N><<<g, 256, 0, AT(s)>>>(h, a, b, keep, wr, x, y, t, eps);
+    TURN(0, 1) TURN(0, 2) TURN(1, 0) TURN(1, 1) TURN(1, 2) TURN(2, 0) TURN(2, 1) TURN(2, 2)
+#undef TURN
+    return (int) cudaGetLastError();
+}
+// x: f32 [t][3072], or BF16 values in the order of `xat`
+int nemo_rms16(const float* x, int packed, const float* norm, uint32_t* o, int* ex, int t, float eps, void* s) {
+    const Look to = {nullptr, norm, o, ex};
+    if (packed) rms16_k<true><<<blocks(t, 8) * 8, 256, 0, AT(s)>>>(x, to, t, eps);
+    else rms16_k<false><<<blocks(t, 8) * 8, 256, 0, AT(s)>>>(x, to, t, eps);
+    return (int) cudaGetLastError();
+}
+int nemo_ln_rows(const uint32_t* x, const int* ex, const float* w, const float* b, uint32_t* o, int* oex, int t, float eps, void* s) {
+    ln_rows_k<<<blocks(t, 8) * 8, 256, 0, AT(s)>>>(x, ex, w, b, o, oex, t, eps);
+    return (int) cudaGetLastError();
+}
+int nemo_both(const uint32_t* a, const int* ax, const uint32_t* b, const int* bx, uint32_t* o, int t, void* s) {
+    both_k<<<blocks(t, 8) * 8, 256, 0, AT(s)>>>(a, ax, b, bx, o, t);
     return (int) cudaGetLastError();
 }
 int nemo_sums(const uint32_t* a, const int* ax, const uint32_t* b, const int* bx, const float* norm, uint32_t* xh, int* ex, int t, float eps, void* s) {

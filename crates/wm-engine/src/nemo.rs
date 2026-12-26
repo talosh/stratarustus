@@ -386,17 +386,19 @@ impl Card {
             out: norm("nextn.shared_head_norm")?,
         }))
     }
-    /// Without a link, prompt chunks let each card multiply both halves of what follows heads and inner rows (NM41): those matrices go to page-locked memory too.
+    /// Prompt chunks let each card multiply both halves of the drafter's first matrix (NM88) and, without a link, of what follows heads and inner rows (NM41): those matrices
+    /// go to page-locked memory too.
     fn share(cards: &[Card; 2], devs: [i32; 2], peer: bool) -> R<()> {
-        if peer || !k::has_tc() {
+        if !k::has_tc() {
             return Ok(());
         }
         for (c, card) in cards.iter().enumerate() {
             cu::set_device(devs[c]).map_err(e)?;
-            for b in &card.blocks {
+            card.draft.as_ref().map_or(Ok(()), |d| d.eh.share()).map_err(e)?;
+            for b in card.blocks.iter().filter(|_| !peer) {
                 let (Mix::Gdp { out, .. } | Mix::Dsa { out, .. }) = &b.mix;
                 out.share().map_err(e)?;
-                b.ffn.as_ref().map_or(Ok(()), |f| f.down.share()).map_err(e)?;
+                b.ffn.as_ref().filter(|f| chunk::narrow(&f.down)).map_or(Ok(()), |f| f.down.share()).map_err(e)?;
             }
         }
         Ok(())

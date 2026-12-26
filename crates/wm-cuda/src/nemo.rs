@@ -48,6 +48,17 @@ mod sys {
             u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
             norm: *const f32, tmp: *mut f32, o: *mut f32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
         ) -> c_int;
+        pub fn nemo_mul16(
+            w0: *const u32, x0: *const u32, ex0: *const i32, sx0: c_int, wex0: c_int, w1: *const u32, x1: *const u32, ex1: *const i32, sx1: c_int, wex1: c_int, y: *mut u32, sy: c_int, rows: c_int, k: c_int, t: c_int,
+            square: c_int, s: *mut c_void,
+        ) -> c_int;
+        pub fn nemo_turn(
+            h: *mut f32, a: *const u32, b: *const u32, keep: *const f32, wr: *const f32, w0: *const f32, n0: *const f32, o0: *mut u32, e0: *mut i32, w1: *const f32, n1: *const f32, o1: *mut u32, e1: *mut i32, t: c_int,
+            eps: f32, s: *mut c_void,
+        ) -> c_int;
+        pub fn nemo_both(a: *const u32, ax: *const i32, b: *const u32, bx: *const i32, o: *mut u32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_rms16(x: *const f32, packed: c_int, norm: *const f32, o: *mut u32, ex: *mut i32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
+        pub fn nemo_ln_rows(x: *const u32, ex: *const i32, w: *const f32, b: *const f32, o: *mut u32, oex: *mut i32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn wm_ballast(stop: *const c_int, m: *const c_void, bytes: u32, sms: c_int, cycles: c_int, sink: *mut c_void, s: *mut c_void) -> c_int;
         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
@@ -488,6 +499,62 @@ pub unsafe fn rows(x: *const f32, ld: usize, xh: *mut u32, ex: *mut i32, k: usiz
 /// As for `matvec`.
 pub unsafe fn mul(m: Dense, xh: *const u32, ex: *const i32, y: *mut f32, ldy: usize, t: usize, round: bool) -> Result<()> {
     ck(sys::nemo_mm(m.w, xh, ex, y, ldy as c_int, m.rows as c_int, m.k as c_int, t as c_int, m.wex, round as c_int, cur_stream()))
+}
+/// Rows of 16-bit values in the order `mul` takes them, f16 with an exponent each (null: all times 64); made by `rows`, `turn` and `mul16`.
+#[derive(Clone, Copy)]
+pub struct Rows {
+    pub x: *mut u32,
+    pub ex: *mut i32,
+}
+/// A matrix, or both cards' halves of one, by its rows. The results have 16 bits in the order the next product takes: BF16 values (for `turn`), or with `square` what the
+/// feed-forward layers make of them, as `Rows` without exponents. Halves in the same order on both cards give the same bits.
+/// # Safety
+/// As for `mul`; `y`: `t` rounded up to a multiple of 8 rows.
+pub unsafe fn mul16(m: &[(Dense, Rows)], y: *mut u32, t: usize, square: bool) -> Result<()> {
+    let (a, x) = m[0];
+    let (b, z) = m.get(1).map_or((None, Rows { x: std::ptr::null_mut(), ex: std::ptr::null_mut() }), |m| (Some(m.0), m.1));
+    debug_assert!(b.is_none_or(|b| (b.rows, b.k) == (a.rows, a.k)));
+    let step = (a.k / 32) as c_int;
+    ck(sys::nemo_mul16(a.w, x.x, x.ex, step, a.wex, b.map_or(std::ptr::null(), |b| b.w), z.x, z.ex, step, b.map_or(0, |b| b.wex), y, (a.rows / 32) as c_int, a.rows as c_int, a.k as c_int, t as c_int, square as c_int, cur_stream()))
+}
+/// What reads the streams next: its weights, its norm's, where its rows go.
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub read: *const f32,
+    pub norm: *const f32,
+    pub to: Rows,
+}
+/// The pass between two phases: the streams `h` take what the last one gave (`terms`: rows of BF16 values from `mul16` or `both`; keep, write: their weights), and leave the next readers' rows.
+/// `terms` may lie where the rows go.
+/// # Safety
+/// As for `matvec`.
+pub unsafe fn turn(h: *mut f32, terms: &[*const u32], keep: *const f32, write: *const f32, looks: &[Look], t: usize, eps: f32) -> Result<()> {
+    let term = |i: usize| terms.get(i).copied().unwrap_or(std::ptr::null());
+    let none = Look { read: std::ptr::null(), norm: std::ptr::null(), to: Rows { x: std::ptr::null_mut(), ex: std::ptr::null_mut() } };
+    let look = |i: usize| looks.get(i).copied().unwrap_or(none);
+    if terms.is_empty() && looks.is_empty() {
+        return Ok(());
+    }
+    let (a, b) = (look(0), look(1));
+    ck(sys::nemo_turn(h, term(0), term(1), keep, write, a.read, a.norm, a.to.x, a.to.ex, b.read, b.norm, b.to.x, b.to.ex, t as c_int, eps, cur_stream()))
+}
+/// BF16 of the sum of both cards' addends, the same bits on both.
+/// # Safety
+/// As for `matvec`.
+pub unsafe fn add_rows(a: Rows, b: Rows, o: *mut u32, t: usize) -> Result<()> {
+    ck(sys::nemo_both(a.x, a.ex, b.x, b.ex, o, t as c_int, cur_stream()))
+}
+/// Rows of 3072 values, normalised: f32, or BF16 values as `mul16` leaves them.
+/// # Safety
+/// As for `matvec`.
+pub unsafe fn rms16(x: *const f32, packed: bool, norm: *const f32, to: Rows, t: usize, eps: f32) -> Result<()> {
+    ck(sys::nemo_rms16(x, packed as c_int, norm, to.x, to.ex, t as c_int, eps, cur_stream()))
+}
+/// Layer norm of rows of 3072 values.
+/// # Safety
+/// As for `matvec`.
+pub unsafe fn ln_rows(x: Rows, w: *const f32, b: *const f32, to: Rows, t: usize, eps: f32) -> Result<()> {
+    ck(sys::nemo_ln_rows(x.x, x.ex, w, b, to.x, to.ex, t as c_int, eps, cur_stream()))
 }
 
 pub const LATENT: usize = 768;
