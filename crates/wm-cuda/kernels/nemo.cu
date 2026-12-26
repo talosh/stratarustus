@@ -329,9 +329,19 @@ __global__ void __launch_bounds__(256) gdp_k(const float* __restrict__ u, int ld
         __syncthreads();
     }
 }
-// The same for much data on a stream beside the computing: few blocks, so that most of the card stays free for the kernels that run meanwhile. n: 16-byte words.
-__global__ void fetch_k(uint4* __restrict__ dst, const uint4* __restrict__ host, int n) {
-    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) dst[i] = host[i];
+// The same for much data on a stream beside the computing. One block whose threads fill an SM, so that no block of another kernel can land there: it would wait behind these loads,
+// and its kernel for it (NM86: a product took 9 times as long). Half of the threads load, which is enough for all of PCIe 2. n: 16-byte words.
+__global__ void __launch_bounds__(1024) fetch_k(uint4* __restrict__ dst, const uint4* __restrict__ host, int n) {
+    constexpr int T = 512;
+    const int l = threadIdx.x;
+    for (int i = l; l < T && i < n; i += 2 * T) {
+        uint4 a, b;
+        a = host[i];
+        if (i + T < n) b = host[i + T];
+        dst[i] = a;
+        if (i + T < n) dst[i + T] = b;
+    }
+    __syncthreads();
 }
 __global__ void pull_k(int* __restrict__ dst, const int* __restrict__ host, int n) {
     for (int i = blockIdx.x * 1024 + threadIdx.x, e = min(n, (int) (blockIdx.x + 1) * 1024); i < e; i += 256) dst[i] = host[i];
@@ -1198,7 +1208,7 @@ int nemo_pull(int* dst, const int* host, int n, void* s) {
 }
 int nemo_fetch(float* dst, const float* host, int n, void* s) {
     if (n % 4) return (int) cudaErrorInvalidValue;
-    fetch_k<<<min(8, blocks(n / 4, 256)), 256, 0, AT(s)>>>((uint4*) dst, (const uint4*) host, n / 4);
+    fetch_k<<<1, 1024, 0, AT(s)>>>((uint4*) dst, (const uint4*) host, n / 4);
     return (int) cudaGetLastError();
 }
 int nemo_put(const float* x, int ld, uint16_t* cache, const int* pos, int width, int t, void* s) {
