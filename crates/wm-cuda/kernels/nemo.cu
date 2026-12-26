@@ -975,6 +975,23 @@ __global__ void __launch_bounds__(384) swap_k(float* __restrict__ part, int4* tx
 #pragma unroll
     for (int i = 0; i < 8; ++i) part[8 * j + i] = bf(d[i]);
 }
+// Within a graph a kernel that waits for one of another stream starts 8 to 15 us after that one's end; within a stream it is 2 (NM104). So the experts' branch says in the card's
+// memory that its sums are ready (`open_k`), and the kernel that needs them, long started, looks there. What it reads then goes past the L1.
+struct Gate {
+    const int *at, *step;
+    int call;
+};
+__global__ void open_k(int* gate, const int* step, int call) { *(volatile int*) gate = step[1] * 64 + call; }
+__device__ __forceinline__ void through(const Gate& g, int* late) {
+    if (!g.at) return;
+    const int want = g.step[1] * 64 + g.call;
+    for (int n = 1; *(const volatile int*) g.at != want; ++n)
+        if ((n & 4095) == 0 && (n >= XTRIES || *(volatile int*) late)) {
+            *late = 1;
+            break;
+        }
+    __threadfence();
+}
 // What the next product reads, as read_k makes it
 struct Next {
     const float *w, *norm;
@@ -985,7 +1002,7 @@ struct Next {
 // Whatever else a thread needs it fetches while the other card's part is on its way. X = false: `part` has the sums (swap_k).
 template <int N, bool X>
 __global__ void __launch_bounds__(384) xwrite_k(float* __restrict__ h, const float* __restrict__ part, int4* tx, const int4* rx, int* late, int mark, const float* __restrict__ u,
-                                                const float* __restrict__ keep, const float* __restrict__ wr, Next n0, Next n1, int t, float eps) {
+                                                const float* __restrict__ keep, const float* __restrict__ wr, Next n0, Next n1, int t, float eps, Gate gate) {
     __shared__ float sh[12][N ? N : 1];
     constexpr int M = N ? N : 1;
     const int row = blockIdx.x, i0 = threadIdx.x, j = row * 384 + i0;
@@ -1003,8 +1020,6 @@ __global__ void __launch_bounds__(384) xwrite_k(float* __restrict__ h, const flo
     }
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
-        add[q] = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (u) add[q] = ((const float4*) (u + 8 * j))[q];
 #pragma unroll
         for (int n = 0; n < N; ++n) c[n][q] = ((const float4*) (to[n].norm + 8 * i0))[q];
     }
@@ -1013,6 +1028,12 @@ __global__ void __launch_bounds__(384) xwrite_k(float* __restrict__ h, const flo
     else
 #pragma unroll
         for (int i = 0; i < 8; ++i) d[i] = part[8 * j + i];
+    through(gate, late);
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const int4 a = u ? xload4(u + 8 * j + 4 * q) : make_int4(0, 0, 0, 0);
+        add[q] = make_float4(__int_as_float(a.x), __int_as_float(a.y), __int_as_float(a.z), __int_as_float(a.w));
+    }
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
         float* e = d + 4 * q;
@@ -1065,14 +1086,15 @@ __global__ void __launch_bounds__(256) embed_k(const int* __restrict__ tok, cons
     }
 }
 // The drafter's one stream: r = bf((first ? 0 : r) + bf(u + bf(both cards' addends))), u may be null; without `tx`: `part` has the sums (swap_k)
-__global__ void __launch_bounds__(128) xadd_k(float* __restrict__ r, const float* __restrict__ part, int4* tx, const int4* rx, int* late, const int* marks, const float* __restrict__ u, int first) {
+__global__ void __launch_bounds__(128) xadd_k(float* __restrict__ r, const float* __restrict__ part, int4* tx, const int4* rx, int* late, const int* marks, const float* __restrict__ u, int first, Gate gate) {
     const int j = blockIdx.x * 128 + threadIdx.x, mark = *marks >> blockIdx.x / 3 & 1;
     float d[8];
     if (tx) xsums(xsend(part + 8 * j, tx + j, mark), rx + j, mark, late, d);
+    through(gate, late);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         d[i] = tx ? bf(d[i]) : part[8 * j + i];
-        if (u) d[i] = bf(u[8 * j + i] + d[i]);
+        if (u) d[i] = bf(*(const volatile float*) (u + 8 * j + i) + d[i]);
         r[8 * j + i] = first ? d[i] : bf(r[8 * j + i] + d[i]);
     }
 }
@@ -1286,10 +1308,11 @@ int nemo_swap(float* part, float* tx, const float* rx, int* late, int mark, cons
     return (int) cudaGetLastError();
 }
 // `next`: the n <= 2 inputs that are read next; without `tx`: nemo_swap has been there
-int nemo_xwrite(float* h, const float* part, float* tx, const float* rx, int* late, int mark, const float* u, const float* keep, const float* wr, const void* next, int n, int t, float eps, void* s) {
+int nemo_xwrite(float* h, const float* part, float* tx, const float* rx, int* late, int mark, const float* u, const float* keep, const float* wr, const void* next, int n, int t, float eps, const int* gate, const int* step, int call,
+                void* s) {
     if (n < 0 || n > 2) return (int) cudaErrorInvalidValue;
     const Next a = n > 0 ? ((const Next*) next)[0] : Next{}, b = n > 1 ? ((const Next*) next)[1] : Next{};
-#define XW(N, X) xwrite_k<N, X><<<t, 384, 0, AT(s)>>>(h, part, (int4*) tx, (const int4*) rx, late, mark, u, keep, wr, a, b, t, eps)
+#define XW(N, X) xwrite_k<N, X><<<t, 384, 0, AT(s)>>>(h, part, (int4*) tx, (const int4*) rx, late, mark, u, keep, wr, a, b, t, eps, Gate{gate, step, call})
     if (tx) n == 0 ? XW(0, true) : n == 1 ? XW(1, true) : XW(2, true);
     else n == 0 ? XW(0, false) : n == 1 ? XW(1, false) : XW(2, false);
 #undef XW
@@ -1299,8 +1322,12 @@ int nemo_embed(const int* tok, const uint16_t* table, float* y, int copies, int 
     embed_k<<<t, 256, 0, AT(s)>>>(tok, table, y, copies);
     return (int) cudaGetLastError();
 }
-int nemo_xadd(float* r, const float* part, float* tx, const float* rx, int* late, const int* marks, const float* u, int first, int t, void* s) {
-    xadd_k<<<3 * t, 128, 0, AT(s)>>>(r, part, (int4*) tx, (const int4*) rx, late, marks, u, first);
+int nemo_open(int* gate, const int* step, int call, void* s) {
+    open_k<<<1, 1, 0, AT(s)>>>(gate, step, call);
+    return (int) cudaGetLastError();
+}
+int nemo_xadd(float* r, const float* part, float* tx, const float* rx, int* late, const int* marks, const float* u, int first, int t, const int* gate, const int* step, int call, void* s) {
+    xadd_k<<<3 * t, 128, 0, AT(s)>>>(r, part, (int4*) tx, (const int4*) rx, late, marks, u, first, Gate{gate, step, call});
     return (int) cudaGetLastError();
 }
 // y [t][n], the first n of a card's `half` rows of the head: tokens card * common .. for the first `common` of them, then 2 common + card * (half - common) .. ;

@@ -67,7 +67,8 @@ mod sys {
         pub fn wm_ballast(stop: *const c_int, mine: c_int, m: *const c_void, bytes: u32, sms: c_int, cycles: c_int, most: i64, sink: *mut c_void, s: *mut c_void) -> c_int;
         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int, gate: *const i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_open(gate: *mut i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, names: *const i32, extra: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, more: *mut u32, s: *mut c_void) -> c_int;
         pub fn nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, s: *mut c_void) -> c_int;
@@ -103,7 +104,7 @@ mod sys {
             s: *mut c_void,
         ) -> c_int;
         pub fn nemo_swap(part: *mut f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, t: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, next: *const super::Next, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
+        pub fn nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, next: *const super::Next, n: c_int, t: c_int, eps: f32, gate: *const i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
     }
 }
 
@@ -784,7 +785,9 @@ wrap! {
     /// Embeddings of `tok` from the host's BF16 table, each `copies` times.
     embed = nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int);
     /// The drafter's residual: r (0 when `first`) + both cards' addends (+ `u` unless null). The exchange as in `gather`.
-    xadd = nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int);
+    xadd = nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int, gate: *const i32, step: *const i32, call: c_int);
+    /// What the stream has made so far may be used by an `xwrite` or `xadd` of another one that names the same gate, step and call as this.
+    open = nemo_open(gate: *mut i32, step: *const i32, call: c_int);
     /// Each row's best token over the first `n` of both cards' `half` logits (tokens: see the kernel), to `tok` and, with its probability, to `out` and
     /// `prob` (host memory); either may be null.
     best = nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, names: *const i32, extra: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int);
@@ -816,7 +819,7 @@ wrap! {
     /// part = both cards' addends, summed and rounded: `xwrite` and `xadd` without `tx` go on from there.
     swap = nemo_swap(part: *mut f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, t: c_int);
     /// The two cards' addends, summed, rounded and (plus `u` unless null) added to the streams; then what `read` would make of those for each of the `n` <= 2 of `next`.
-    xwrite = nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, next: *const Next, n: c_int, t: c_int, eps: f32);
+    xwrite = nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, next: *const Next, n: c_int, t: c_int, eps: f32, gate: *const i32, step: *const i32, call: c_int);
     /// Ten experts a row (at most 4 rows) from the pool, weighted and summed (`part`: [t][10][8][768]). `slot`: see `both`; negative: left out (its share is zero), and if
     /// its W1 is there the inner values go to `host` ([jobs][`RECORDS`][`RECORD`] page-locked words, see [`inner`]). Null: nothing of that. With `tx` the sum also goes to the
     /// other card, and `gather` is called without.

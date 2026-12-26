@@ -559,7 +559,7 @@ fn exchange_between_two_cards() {
             for n in 0..3 {
                 let (mut dh, mut a, mut b) = (dev(&h), bufs(), bufs());
                 let v: Vec<k::Next> = next.iter().zip(&mut a).map(|(w, o)| k::Next { w: w.0.as_ptr(), norm: w.1.as_ptr(), y: o.0.as_mut_ptr(), p: o.1.as_mut_ptr() }).collect();
-                unsafe { k::xwrite(dh.as_mut_ptr(), part.as_ptr(), to.cast(), from.cast(), late, mark, du.as_ptr(), dk.as_ptr(), dw.as_ptr(), v.as_ptr(), n, t as i32, 1e-5).unwrap() };
+                unsafe { k::xwrite(dh.as_mut_ptr(), part.as_ptr(), to.cast(), from.cast(), late, mark, du.as_ptr(), dk.as_ptr(), dw.as_ptr(), v.as_ptr(), n, t as i32, 1e-5, null(), null(), 0).unwrap() };
                 for (w, o) in next.iter().zip(&mut b) {
                     unsafe { k::read(dh.as_ptr(), w.0.as_ptr(), w.1.as_ptr(), o.0.as_mut_ptr(), o.1.as_mut_ptr(), t as i32, 1e-5).unwrap() };
                 }
