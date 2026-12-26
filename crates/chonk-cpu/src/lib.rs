@@ -214,7 +214,7 @@ unsafe fn hsum(v: __m128) -> f32 {
 }
 
 #[inline(never)]
-unsafe fn rows_m<F: Fmt, const M: usize>(f: F, k: usize, r0: usize, n: usize, a: &[Act], out: &[*mut f32]) {
+unsafe fn rows_m<F: Fmt, const M: usize>(f: F, k: usize, r0: usize, n: usize, a: &[Act], out: &[*mut f32], gap: usize) {
     let nb = k / F::W;
     // the columns are cut so that the activations in use stay in L1; the sum of a row is carried in `out`
     let cb = if M <= 2 { nb } else { 6144 / M / 256 * 256 / F::W };
@@ -226,12 +226,14 @@ unsafe fn rows_m<F: Fmt, const M: usize>(f: F, k: usize, r0: usize, n: usize, a:
             let b1 = (b0 + cb).min(nb);
             for i in rr..re {
                 let mut acc = [_mm_setzero_ps(); M];
+                // what is read after this range starts `gap` bytes behind its end
+                let next = PREFETCH + if (n - i) * (f.addr(1, 0) as usize - f.addr(0, 0) as usize) <= PREFETCH { gap } else { 0 };
                 let x: [*const i16; M] = std::array::from_fn(|m| a.get_unchecked(m).q.as_ptr());
                 for b in b0..b1 {
                     let mut sum = [_mm_setzero_si128(); M];
                     let s = f.block::<M>(r0 + i, b, &x, &mut sum);
                     if PREFETCH > 0 {
-                        _mm_prefetch::<_MM_HINT_NTA>(f.addr(r0 + i, b).wrapping_add(PREFETCH).cast());
+                        _mm_prefetch::<_MM_HINT_NTA>(f.addr(r0 + i, b).wrapping_add(next).cast());
                     }
                     for m in 0..M {
                         let sm = _mm_set1_ps(s * *a.get_unchecked(m).s.get_unchecked(b));
@@ -262,10 +264,10 @@ unsafe fn rows<F: Fmt>(f: F, k: usize, r0: usize, n: usize, xs: &[*const f32], o
         let left = xs.len() - m;
         let (a, o) = (&a[m..], &out[m..]);
         m += match left {
-            1 => { rows_m::<F, 1>(f, k, r0, n, a, o); 1 }
-            2 => { rows_m::<F, 2>(f, k, r0, n, a, o); 2 }
-            3 => { rows_m::<F, 3>(f, k, r0, n, a, o); 3 }
-            _ => { rows_m::<F, 4>(f, k, r0, n, a, o); 4 }
+            1 => { rows_m::<F, 1>(f, k, r0, n, a, o, 0); 1 }
+            2 => { rows_m::<F, 2>(f, k, r0, n, a, o, 0); 2 }
+            3 => { rows_m::<F, 3>(f, k, r0, n, a, o, 0); 3 }
+            _ => { rows_m::<F, 4>(f, k, r0, n, a, o, 0); 4 }
         };
     }
 }
@@ -315,6 +317,34 @@ pub unsafe fn mx_rows(w: *const u8, sc: *const u8, x: &[f32], out: &mut [f32]) {
     let k = x.len();
     assert!(k <= MAX_K && k % 256 == 0);
     rows(FMx::<true> { w, ws: k / 2, sc, ss: k / 32 }, k, 0, out.len(), &[x.as_ptr()], &[out.as_mut_ptr()]);
+}
+/// [`mx_rows_many`] for the rows `first .. first + piece`, then those `stride` further on, and so on before `end`: several threads that take turns with small pieces go through the
+/// matrix together, which RAM serves faster than a stretch for each. Outputs are indexed by row.
+///
+/// # Safety
+/// `w` and `sc` hold `end` rows, every `xs` `k` values and every `outs` `end`.
+pub unsafe fn mx_rows_dealt(w: *const u8, sc: *const u8, k: usize, (first, piece, stride, end): (usize, usize, usize, usize), xs: &[*const f32], outs: &[*mut f32]) {
+    assert!(k <= MAX_K && k % 256 == 0 && (1..=MAX_M).contains(&xs.len()) && xs.len() == outs.len() && piece > 0 && stride >= piece);
+    let f = FMx::<true> { w, ws: k / 2, sc, ss: k / 32 };
+    let mut a = std::mem::MaybeUninit::<[Act; MAX_M]>::uninit();
+    let a = &mut *a.as_mut_ptr();
+    for (m, &x) in xs.iter().enumerate() {
+        quantise::<FMx<true>>(x, k, &mut a[m]);
+    }
+    for r in (first..end).step_by(stride) {
+        let (n, gap) = (piece.min(end - r), (stride - piece) * (k / 2));
+        let mut m = 0;
+        while m < xs.len() {
+            let o: [*mut f32; 4] = std::array::from_fn(|i| outs.get(m + i).map_or(std::ptr::null_mut(), |o| o.add(r)));
+            match xs.len() - m {
+                1 => rows_m::<_, 1>(f, k, r, n, &a[m..], &o, gap),
+                2 => rows_m::<_, 2>(f, k, r, n, &a[m..], &o, gap),
+                3 => rows_m::<_, 3>(f, k, r, n, &a[m..], &o, gap),
+                _ => rows_m::<_, 4>(f, k, r, n, &a[m..], &o, gap),
+            }
+            m += 4;
+        }
+    }
 }
 /// [`mx_rows`] for up to 8 right-hand sides of `k` values, `n` rows each; the weights are read once.
 ///

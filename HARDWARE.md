@@ -180,3 +180,5 @@ where native atomics are reported.
 | Read, 12 threads, contiguous slices | 16 GB/s in the even pages, 25-26 GB/s in the 3-of-4 pages |
 | Read, one socket, only its own lines | socket 0 11 GB/s, socket 1 15-17 GB/s |
 | CPU reads + copies to both cards | 22-24 GB/s in total (NM2) |
+- **By physical region** (2026-12-26, `bench/nemochonk/{rule,bygb,split}.cpp`): between 4 and 68 GB socket 0 serves one line in four and socket 1 three (17.5 GB/s for lines from random 4 KB pages); in 0-2 GB and 68-98 GB half and half, but only 13.6 GB/s, because socket 1 then answers from a single module (7.5 GB/s; socket 0 about 9). 38 % of the experts' file lay in the slower region. All threads sweeping one range together read 23.0 GB/s, each its own stretch 18.7.
+- So the same CPU kernel differs by up to 30 % between two processes, by where their memory landed: compare variants inside one process, or many interleaved runs.

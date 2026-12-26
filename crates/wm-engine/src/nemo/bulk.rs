@@ -28,15 +28,16 @@ pub struct Bulk {
 #[repr(C, align(64))]
 struct Inner([[f32; INTER]; USERS]);
 
-unsafe fn work(j: &Job, a: &mut Inner) {
+unsafe fn work(j: &Job, a: &mut Inner, plans: &mut [cols::Plan]) {
     let n = j.x.len();
     let outs: Vec<*mut f32> = a.0[..n].iter_mut().map(|a| a.as_mut_ptr()).collect();
     mx_rows_many(j.w, j.w.add(INTER * LATENT / 2), LATENT, INTER, &j.x, &outs);
     let mut y = [[0f32; LATENT]; USERS];
     a.0[..n].iter_mut().flatten().for_each(|v| *v = relu2(*v, true));
-    for g in (0..cols::GROUPS).step_by(2) {
-        for (a, y) in a.0[..n].iter().zip(&mut y) {
-            cols::add_groups(j.w.add(W1), a, g, g + 2, y);
+    plans.iter_mut().zip(&a.0[..n]).for_each(|(p, a)| p.find(a, 0, cols::GROUPS));
+    for g in 0..cols::GROUPS {
+        for ((a, y), p) in a.0[..n].iter().zip(&mut y).zip(plans.iter_mut()) {
+            p.add(j.w.add(W1), a, g, 1.0, y);
         }
     }
     std::ptr::copy_nonoverlapping(y.as_ptr().cast(), j.y, n * LATENT);
@@ -45,6 +46,7 @@ impl Shared {
     fn run(&self, helper: bool) {
         // SAFETY: plain floats
         let mut a: Box<Inner> = unsafe { Box::new_zeroed().assume_init() };
+        let mut plans: Vec<cols::Plan> = (0..USERS).map(|_| cols::Plan::new()).collect();
         loop {
             let j = {
                 let mut q = self.jobs.lock().unwrap();
@@ -56,7 +58,7 @@ impl Shared {
                     }
                 }
             };
-            unsafe { work(&j, &mut a) };
+            unsafe { work(&j, &mut a, &mut plans) };
             self.left.fetch_sub(1, AcqRel);
         }
     }

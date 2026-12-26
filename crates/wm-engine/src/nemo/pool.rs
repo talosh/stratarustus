@@ -1,15 +1,19 @@
 //! The CPU's part of the expert tier: experts that are not in VRAM, computed from their copy in RAM by a fixed set of threads.
 //!
-//! Each expert's inner rows are cut into one range per thread, then its W2 columns into one range per thread; every thread sums into its own output and the caller
-//! adds those in thread order, so the result does not depend on timing. Threads spin between calls (a token brings a call every few hundred microseconds) and
-//! park after `IDLE` without one.
-use chonk_cpu::{cols, mx_rows};
-use std::arch::x86_64::{_mm_loadu_si128, _mm_prefetch, _mm_store_si128, _MM_HINT_T0};
+//! The threads take turns with an expert's inner rows, 32 each, then each has a range of its W2 columns. The RAM sets the pace, so
+//! - while the cards still compute the inner values, every thread has its part of the exponents fetched, and of the columns that were active when the expert was last used;
+//! - a thread that is through takes groups of columns from the one that has most left (threads reach the RAM at different speeds, and columns are not active evenly);
+//! - every thread sums into its own output, and all of them add these up, a stretch each.
+//! Which thread computes a group depends on timing, and with it the order of the sums: results differ in their last bits, as they do between an expert on a card and here.
+//!
+//! Threads spin between calls (a token brings a call every few hundred microseconds) and park after `IDLE` without one.
+use chonk_cpu::{cols, mx_rows_dealt};
+use std::arch::x86_64::*;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use wm_cuda::nemo::{inner, RECORD};
+use wm_cuda::nemo::{here, inner, RECORD};
 use wm_ref::nemo::{relu2, INTER, LATENT, TOP};
 
 /// An expert in RAM: W1 codes [4096][384], exponents [4096][24], then W2 as `cols` has it.
@@ -29,18 +33,58 @@ struct Job {
     /// the records of `ex`'s inner values, which come from the cards under `tag`; null: from W1 and `x`
     inner: [*mut u32; JOBS],
     tag: u16,
-    /// some have to go through W1
-    whole: bool,
+    /// the experts: first use and number of uses in `ex`; those that need W1 last
+    part: [(usize, usize); JOBS],
+    parts: usize,
+    /// what `mid` reaches when all threads are through with W1; 0: nothing to wait for
+    mid: usize,
+    out: *mut f32,
 }
 #[repr(C, align(64))]
 struct Out([[f32; LATENT]; ROWS]);
 #[repr(C, align(64))]
 struct Inner([f32; INTER]);
+/// What is left of a thread's share of a call, in groups of 32 columns counted over the call's experts: first | end << 32. The owner takes from the front, others from the back.
+#[repr(align(128))]
+struct Span {
+    left: AtomicU64,
+    /// so many have their inner values
+    ready: AtomicUsize,
+}
+/// `f` of the word, unless it says no; what stood there.
+fn change(a: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> Option<u64> {
+    let mut v = a.load(Acquire);
+    loop {
+        match a.compare_exchange_weak(v, f(v)?, AcqRel, Acquire) {
+            Ok(_) => return Some(v),
+            Err(n) => v = n,
+        }
+    }
+}
+impl Span {
+    fn look(&self) -> (usize, usize) {
+        let v = self.left.load(Acquire);
+        (v as u32 as usize, (v >> 32) as usize)
+    }
+    /// The next group, if it is before `end`.
+    fn front(&self, end: usize) -> Option<usize> {
+        change(&self.left, |v| ((v as u32 as usize) < end.min((v >> 32) as usize)).then_some(v + 1)).map(|v| v as u32 as usize)
+    }
+    /// A few from the end, all of one expert; `w`: groups an expert.
+    fn back(&self, w: usize) -> Option<(usize, usize)> {
+        let cut = |v: u64| {
+            let (a, b) = (v as u32 as usize, (v >> 32) as usize);
+            (a < b).then(|| (a.max(b - (b - a).div_ceil(4)).max((b - 1) / w * w), b))
+        };
+        change(&self.left, |v| cut(v).map(|c| v & 0xffff_ffff | (c.0 as u64) << 32)).and_then(cut)
+    }
+}
 struct Shared {
     t: usize,
-    /// calls started; of all calls together: threads through with W1, threads through with W2
+    /// calls started; of all calls together: threads through with W1, with their sums, with everything
     go: AtomicUsize,
     mid: AtomicUsize,
+    summed: AtomicUsize,
     done: AtomicUsize,
     asleep: AtomicUsize,
     stop: AtomicBool,
@@ -50,77 +94,196 @@ struct Shared {
     x: UnsafeCell<[[f32; LATENT]; ROWS]>,
     a: Vec<UnsafeCell<Inner>>,
     y: Vec<UnsafeCell<Out>>,
+    span: Vec<Span>,
+    /// the experts in RAM from `base` on: columns that were active at the last use, a word for each group of 32
+    base: usize,
+    seen: Vec<AtomicU32>,
 }
 // SAFETY: `job` and `x` are written only by the caller while no thread works (between `done` and `go`); of `a` every thread writes its own rows before the
-// `mid` barrier and only reads after it; `y[t]` belongs to thread t until `done`.
+// `mid` barrier and its own groups before they count as `ready`, and others only read after that; `y[t]` belongs to thread t until `summed`, then all read it until `done`.
 unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
 /// expert, weight, row, records of its inner values or null
 pub type Use = (*const u8, f32, usize, *mut u32);
+/// A thread's own notes.
+struct Own(Vec<cols::Plan>);
+impl Own {
+    fn new() -> Self {
+        Own((0..ROWS).map(|_| cols::Plan::new()).collect())
+    }
+}
 pub struct Pool {
     sh: Arc<Shared>,
+    own: Own,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
-impl Shared {
-    /// Thread `t`'s share of call `call` (counted from 1).
-    unsafe fn work(&self, t: usize, call: usize) {
-        let (job, x) = (&*self.job.get(), &*self.x.get());
-        let (r0, r1) = (INTER / 8 * t / self.t * 8, INTER / 8 * (t + 1) / self.t * 8);
-        let jobs = &job.ex[..job.n];
-        // an expert that several rows use is read from RAM once: its weights go by in pieces that stay in the cache
-        let mut i = 0;
-        for users in jobs.chunk_by(|a, b| a.0 == b.0) {
-            let w = users[0].0;
-            if !job.inner[i].is_null() {
-                i += users.len();
+/// What a thread asks RAM for while it waits: the exponents of its groups for all experts from the one it is at, then their columns.
+struct Ahead {
+    part: usize,
+    g: usize,
+    columns: bool,
+    bits: u32,
+}
+impl Ahead {
+    /// A few lines more; false: nothing left.
+    #[inline(always)]
+    unsafe fn step(&mut self, s: &Shared, job: &Job, at: usize, (g0, g1): (usize, usize)) -> bool {
+        loop {
+            if self.part < at {
+                (self.part, self.g, self.bits) = (at, g0, 0);
+            }
+            if self.part == job.parts {
+                if self.columns || s.seen.is_empty() {
+                    return false;
+                }
+                (self.columns, self.part, self.g, self.bits) = (true, at, g0, 0);
+            }
+            let e = job.ex[job.part[self.part].0].0;
+            if self.bits != 0 {
+                cols::fetch::<false>(e.add(W1), (self.g - 1) * 32 + self.bits.trailing_zeros() as usize);
+                self.bits &= self.bits - 1;
+                return true;
+            }
+            if self.g == g1 {
+                (self.part, self.g) = (self.part + 1, g0);
                 continue;
             }
-            for p in (r0..r1).step_by(64) {
-                let n = 64.min(r1 - p);
-                for (j, u) in users.iter().enumerate() {
-                    let a = std::slice::from_raw_parts_mut(self.a[i + j].get().cast::<f32>().add(p), n);
-                    mx_rows(w.add(p * LATENT / 2), w.add(INTER * LATENT / 2 + p * LATENT / 32), &x[u.2], a);
-                    a.iter_mut().for_each(|v| *v = relu2(*v, true));
-                }
+            self.g += 1;
+            if self.columns {
+                self.bits = s.seen(e, self.g - 1).load(Relaxed);
+            } else {
+                cols::scales::<false>(e.add(W1), self.g - 1);
+                return true;
             }
-            i += users.len();
         }
-        self.mid.fetch_add(1, AcqRel);
-        while job.whole && self.mid.load(Acquire) < call * self.t {
-            std::hint::spin_loop();
-        }
-        let y = &mut (*self.y[t].get()).0;
-        y[..job.rows].iter_mut().for_each(|y| y.fill(0.0));
-        let (g0, g1) = (cols::GROUPS * t / self.t, cols::GROUPS * (t + 1) / self.t);
-        let mut i = 0;
-        for users in jobs.chunk_by(|a, b| a.0 == b.0) {
-            for (j, &rec) in job.inner[i..][..users.len()].iter().enumerate().filter(|r| !r.1.is_null()) {
-                let a = std::slice::from_raw_parts_mut(self.a[i + j].get().cast::<f32>().add(g0 * 32), (g1 - g0) * 32);
-                (0..(g1 - g0) * RECORD / 16 + 1).for_each(|l| _mm_prefetch::<_MM_HINT_T0>(rec.add(g0 * RECORD + 16 * l).cast()));
-                for (g, a) in (g0..g1).zip(a.chunks_exact_mut(32)) {
-                    if self.late.load(Relaxed) || inner(rec.add(g * RECORD), job.tag, a).is_none() {
-                        self.late.store(true, Relaxed);
+    }
+}
+impl Shared {
+    fn seen(&self, e: *const u8, g: usize) -> &AtomicU32 {
+        &self.seen[(e as usize - self.base) / EXPERT * cols::GROUPS + g]
+    }
+    fn share(&self, t: usize) -> (usize, usize) {
+        (cols::GROUPS * t / self.t, cols::GROUPS * (t + 1) / self.t)
+    }
+    /// Inner values of use `i`.
+    unsafe fn values(&self, i: usize) -> &[f32; cols::COLS] {
+        &*self.a[i].get().cast()
+    }
+    /// Thread `t`'s share of call `call` (counted from 1).
+    unsafe fn work(&self, t: usize, call: usize, own: &mut Own) {
+        let (job, x) = (&*self.job.get(), &*self.x.get());
+        let part = &job.part[..job.parts];
+        if job.mid > 0 {
+            for &(i, n) in part.iter().filter(|p| job.inner[p.0].is_null()) {
+                // the threads take turns with 32 rows; what several rows of the window use is read from RAM once
+                let w = job.ex[i].0;
+                for j in (i..i + n).step_by(8) {
+                    let users = j..(i + n).min(j + 8);
+                    let mut xs = [std::ptr::null(); 8];
+                    let mut outs = [std::ptr::null_mut(); 8];
+                    for (k, j) in users.clone().enumerate() {
+                        (xs[k], outs[k]) = (x[job.ex[j].2].as_ptr(), self.a[j].get().cast::<f32>());
+                    }
+                    mx_rows_dealt(w, w.add(INTER * LATENT / 2), LATENT, (t * 32, 32, self.t * 32, INTER), &xs[..users.len()], &outs[..users.len()]);
+                    for o in &outs[..users.len()] {
+                        for r in (t * 32..INTER).step_by(self.t * 32) {
+                            std::slice::from_raw_parts_mut(o.add(r), 32).iter_mut().for_each(|v| *v = relu2(*v, true));
+                        }
                     }
                 }
             }
-            let mut one = [[0f32; LATENT]; ROWS];
-            // one user: in one go, so that reading ahead does not start anew; several: in pieces that stay in the cache
-            let step = if users.len() == 1 { (g1 - g0).max(1) } else { 2 };
-            for g in (g0..g1).step_by(step) {
-                for j in 0..users.len() {
-                    cols::add_groups(users[0].0.add(W1), &*self.a[i + j].get().cast(), g, g1.min(g + step), &mut one[j]);
+            self.mid.fetch_add(1, AcqRel);
+        }
+        let y = &mut (*self.y[t].get()).0;
+        y[..job.rows].iter_mut().for_each(|y| y.fill(0.0));
+        let (g0, g1) = self.share(t);
+        let (w, span) = (g1 - g0, &self.span[t]);
+        span.ready.store(0, Relaxed);
+        span.left.store(((w * job.parts) as u64) << 32, Release);
+        let mut ahead = Ahead { part: 0, g: g0, columns: false, bits: 0 };
+        for (c, &(i, n)) in part.iter().enumerate() {
+            let e = job.ex[i].0;
+            if job.inner[i].is_null() {
+                while self.mid.load(Acquire) < job.mid {
+                    std::hint::spin_loop();
+                }
+                (0..n).for_each(|j| own.0[j].find(self.values(i + j), g0, g1));
+            } else {
+                own.0[..n].iter_mut().for_each(|p| p.start(g0));
+                for g in g0..g1 {
+                    let mut any = 0;
+                    for j in 0..n {
+                        let rec = job.inner[i + j].add(g * RECORD);
+                        while !here(rec, job.tag) && ahead.step(self, job, c, (g0, g1)) {}
+                        let a = std::slice::from_raw_parts_mut(self.a[i + j].get().cast::<f32>().add(g * 32), 32);
+                        let mask = if self.late.load(Relaxed) { None } else { inner(rec, job.tag, a) };
+                        if mask.is_none() {
+                            self.late.store(true, Relaxed);
+                        }
+                        own.0[j].push(mask.unwrap_or(0));
+                        any |= mask.unwrap_or(0);
+                    }
+                    if !self.seen.is_empty() {
+                        self.seen(e, g).store(any, Relaxed);
+                    }
                 }
             }
-            for (u, one) in users.iter().zip(&one) {
-                y[u.2].iter_mut().zip(one).for_each(|(y, v)| *y += v * u.1);
+            span.ready.store((c + 1) * w, Release);
+            while let Some(k) = span.front((c + 1) * w) {
+                for j in 0..n {
+                    let u = &job.ex[i + j];
+                    own.0[j].add(e.add(W1), self.values(i + j), g0 + k - c * w, u.1, &mut y[u.2]);
+                }
             }
-            i += users.len();
+        }
+        // what the others still have
+        loop {
+            let (mut most, mut open) = ((0, t), false);
+            for v in (0..self.t).filter(|&v| v != t) {
+                let (a, b) = self.span[v].look();
+                open |= a < b;
+                if a < b && self.span[v].ready.load(Acquire) >= b {
+                    most = most.max((b - a, v));
+                }
+            }
+            if !open {
+                break;
+            }
+            let (h0, h1) = self.share(most.1);
+            let Some((k0, k1)) = (if most.0 > 0 { self.span[most.1].back(h1 - h0) } else { None }) else {
+                std::hint::spin_loop();
+                continue;
+            };
+            let c = k0 / (h1 - h0);
+            let ((i, n), g) = (part[c], h0 + k0 - c * (h1 - h0));
+            (0..n).for_each(|j| own.0[j].find(self.values(i + j), g, g + k1 - k0));
+            for g in g..g + k1 - k0 {
+                for j in 0..n {
+                    let u = &job.ex[i + j];
+                    own.0[j].add(u.0.add(W1), self.values(i + j), g, u.1, &mut y[u.2]);
+                }
+            }
+        }
+        self.summed.fetch_add(1, AcqRel);
+        while self.summed.load(Acquire) < call * self.t {
+            std::hint::spin_loop();
+        }
+        // a stretch of the sums, in lines of 16
+        let lines = job.rows * LATENT / 16;
+        let mine = lines * t / self.t..lines * (t + 1) / self.t;
+        let line = |s: usize, l: usize| self.y[s].get().cast::<f32>().add(16 * l);
+        (0..self.t).for_each(|s| mine.clone().for_each(|l| _mm_prefetch::<_MM_HINT_T0>(line(s, l).cast())));
+        for l in mine {
+            for i in 0..4 {
+                let v = (1..self.t).fold(_mm_load_ps(line(0, l).add(4 * i)), |v, s| _mm_add_ps(v, _mm_load_ps(line(s, l).add(4 * i))));
+                _mm_storeu_ps(job.out.add(16 * l + 4 * i), v);
+            }
         }
         self.done.fetch_add(1, AcqRel);
     }
     fn run(&self, t: usize) {
-        let (mut call, mut since) = (0, Instant::now());
+        let (mut call, mut since, mut own) = (0, Instant::now(), Own::new());
         loop {
             let mut spins = 0u32;
             while self.go.load(Acquire) == call {
@@ -139,60 +302,80 @@ impl Shared {
                 return;
             }
             call += 1;
-            unsafe { self.work(t, call) };
+            unsafe { self.work(t, call, &mut own) };
             since = Instant::now();
         }
     }
 }
 impl Pool {
     pub fn new(t: usize) -> Pool {
+        // SAFETY: no experts to remember
+        unsafe { Self::over(t, std::ptr::null(), 0) }
+    }
+    /// For `n` experts that stand one behind the other from `base` on: remembers which columns each used last. All calls must be for those.
+    ///
+    /// # Safety
+    /// They stay there as long as the pool.
+    pub unsafe fn over(t: usize, base: *const u8, n: usize) -> Pool {
         let sh = Arc::new(Shared {
             t,
             go: AtomicUsize::new(0),
             mid: AtomicUsize::new(0),
+            summed: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
             asleep: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             late: AtomicBool::new(false),
-            job: UnsafeCell::new(Job { n: 0, rows: 0, ex: [(std::ptr::null(), 0.0, 0); JOBS], inner: [std::ptr::null_mut(); JOBS], tag: 0, whole: false }),
+            job: UnsafeCell::new(Job {
+                n: 0, rows: 0, ex: [(std::ptr::null(), 0.0, 0); JOBS], inner: [std::ptr::null_mut(); JOBS], tag: 0, part: [(0, 0); JOBS], parts: 0, mid: 0, out: std::ptr::null_mut(),
+            }),
             x: UnsafeCell::new([[0.0; LATENT]; ROWS]),
             a: (0..JOBS).map(|_| UnsafeCell::new(Inner([0.0; INTER]))).collect(),
             y: (0..t).map(|_| UnsafeCell::new(Out([[0.0; LATENT]; ROWS]))).collect(),
+            span: (0..t).map(|_| Span { left: AtomicU64::new(0), ready: AtomicUsize::new(0) }).collect(),
+            base: base as usize,
+            seen: (0..n * cols::GROUPS).map(|_| AtomicU32::new(0)).collect(),
         });
         let threads = (1..t).map(|i| { let s = sh.clone(); std::thread::spawn(move || s.run(i)) }).collect();
-        Pool { sh, threads }
+        Pool { sh, own: Own::new(), threads }
     }
-    /// Each row of `y` = the weighted sum of up to ten experts of that row of `x`; `ex`: expert, weight, row, sorted here. The caller is one of the threads.
+    /// Each row of `y` = the weighted sum of up to ten experts of that row of `x`; `ex`: expert, weight, row. The caller is one of the threads.
     ///
     /// # Safety
     /// Every pointer holds an expert ([`EXPERT`] bytes, 16-byte aligned).
-    pub unsafe fn experts(&mut self, ex: &mut [(*const u8, f32, usize)], x: &[f32], y: &mut [f32]) {
-        let mut v: Vec<Use> = ex.iter().map(|e| (e.0, e.1, e.2, std::ptr::null_mut())).collect();
-        self.mixed(&mut v, 0, x, y);
+    pub unsafe fn experts(&mut self, ex: &[(*const u8, f32, usize)], x: &[f32], y: &mut [f32]) {
+        let v: Vec<Use> = ex.iter().map(|e| (e.0, e.1, e.2, std::ptr::null_mut())).collect();
+        self.mixed(&v, 0, x, y);
     }
-    /// As `experts`; for those with a fourth part the cards do W1 and send the inner values there under `tag` (`wm_cuda::nemo::inner`), maybe later than this call starts.
-    /// False: they did not come.
+    /// As `experts`; for those with a fourth part the cards do W1 and send the inner values there under `tag` (`wm_cuda::nemo::inner`), maybe later than this call starts,
+    /// in about the order of `ex`. False: they did not come.
     ///
     /// # Safety
-    /// As for `experts`; the fourth part is null or an expert's records.
-    pub unsafe fn mixed(&mut self, ex: &mut [Use], tag: u16, x: &[f32], y: &mut [f32]) -> bool {
+    /// As for `experts`; the fourth part is null or an expert's records, for all uses of an expert alike.
+    pub unsafe fn mixed(&mut self, ex: &[Use], tag: u16, x: &[f32], y: &mut [f32]) -> bool {
         let s = &*self.sh;
-        ex.sort_unstable_by_key(|e| (e.0, e.2));
         let job = &mut *s.job.get();
-        (job.n, job.rows, job.tag, job.whole) = (ex.len(), x.len() / LATENT, tag, ex.iter().any(|e| e.3.is_null()));
-        for (i, e) in ex.iter().enumerate() {
-            (job.ex[i], job.inner[i]) = ((e.0, e.1, e.2), e.3);
+        assert!(y.len() == x.len());
+        (job.n, job.rows, job.tag, job.parts, job.out) = (0, x.len() / LATENT, tag, 0, y.as_mut_ptr());
+        // the uses of one expert together, in the order of the first ones; those that need W1 last
+        for whole in [false, true] {
+            for (i, e) in ex.iter().enumerate().filter(|(i, e)| e.3.is_null() == whole && !ex[..*i].iter().any(|f| f.0 == e.0)) {
+                let first = job.n;
+                for u in ex[i..].iter().filter(|u| u.0 == e.0) {
+                    (job.ex[job.n], job.inner[job.n]) = ((u.0, u.1, u.2), u.3);
+                    job.n += 1;
+                }
+                job.part[job.parts] = (first, job.n - first);
+                job.parts += 1;
+            }
         }
+        job.mid = if ex.iter().any(|e| e.3.is_null()) { s.mid.load(Relaxed) + s.t } else { 0 };
         (*s.x.get()).iter_mut().zip(x.chunks_exact(LATENT)).for_each(|(o, x)| o.copy_from_slice(x));
         let call = s.go.load(Relaxed) + 1;
         self.wake(call);
-        s.work(0, call);
+        s.work(0, call, &mut self.own);
         while s.done.load(Acquire) < call * s.t {
             std::hint::spin_loop();
-        }
-        y.fill(0.0);
-        for t in 0..s.t {
-            y.iter_mut().zip((*s.y[t].get()).0.as_flattened()).for_each(|(y, v)| *y += v);
         }
         !s.late.load(Relaxed)
     }
@@ -269,6 +452,7 @@ pub fn pack(w1: &[u8], w2: &[u8], out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chonk_cpu::mx_rows;
     fn expert(s: &mut u64) -> (Vec<u8>, Vec<u8>) {
         let mut r = || { *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (*s >> 33) as u32 };
         let mut m = || -> Vec<u8> { (0..INTER * LATENT / 32).flat_map(|_| { let mut b = [0u8; 17]; b.iter_mut().for_each(|b| *b = r() as u8); b[0] = 119 + b[0] % 5; b }).collect() };
@@ -276,6 +460,10 @@ mod tests {
     }
     #[repr(C, align(64))]
     struct Al([u8; EXPERT]);
+    fn off(a: &[f32], b: &[f32]) -> f64 {
+        let (d, n) = a.iter().zip(b).fold((0f64, 0f64), |(d, n), (a, b)| (d + (*a as f64 - *b as f64).powi(2), n + (*b as f64).powi(2)));
+        (d / n).sqrt()
+    }
     /// Against the reference's expert, over several calls (with a pause long enough to park), and the same bits every time.
     #[test]
     fn pool_matches_the_reference() {
@@ -290,15 +478,15 @@ mod tests {
             want[r * LATENT..][..LATENT].iter_mut().zip(wm_ref::nemo::expert(&ex[i].0, &ex[i].1, &x[r * LATENT..][..LATENT])).for_each(|(y, v)| *y += v * w);
         }
         let mut p = Pool::new(6);
-        let mut jobs: Vec<(*const u8, f32, usize)> = use_.iter().map(|&(i, w, r)| (ram[i].0.as_ptr(), w, r)).collect();
+        let jobs: Vec<(*const u8, f32, usize)> = use_.iter().map(|&(i, w, r)| (ram[i].0.as_ptr(), w, r)).collect();
         let mut first = vec![];
-        for i in 0..50 {
+        for i in 0..300 {
             let mut y = vec![0f32; 3 * LATENT];
-            unsafe { p.experts(&mut jobs, &x, &mut y) };
+            unsafe { p.experts(&jobs, &x, &mut y) };
             let (d, n) = y.iter().zip(&want).fold((0f64, 0f64), |(d, n), (a, b)| (d + (*a as f64 - *b as f64).powi(2), n + (*b as f64).powi(2)));
             assert!((d / n).sqrt() < 1e-3, "relative L2 {:.1e}", (d / n).sqrt());
             if i == 0 { println!("relative L2 {:.1e}", (d / n).sqrt()); first = y.clone() }
-            assert_eq!(y, first);
+            assert!(off(&y, &first) < 1e-6, "{:.1e}", off(&y, &first));
             if i % 20 == 0 { std::thread::sleep(Duration::from_millis(8)) }
         }
     }
@@ -315,8 +503,8 @@ mod tests {
         let mut p = Pool::new(6);
         for half in [0b1111u32, 0b0110, 0b1000, 0b0001] {
             let mut want = vec![0f32; 2 * LATENT];
-            let mut jobs: Vec<(*const u8, f32, usize)> = use_.iter().map(|&(i, w, r)| (ram[i].0.as_ptr(), w, r)).collect();
-            unsafe { p.experts(&mut jobs, &x, &mut want) };
+            let jobs: Vec<(*const u8, f32, usize)> = use_.iter().map(|&(i, w, r)| (ram[i].0.as_ptr(), w, r)).collect();
+            unsafe { p.experts(&jobs, &x, &mut want) };
             let mut recs: Vec<Box<Rec>> = (0..4).map(|_| Box::new(Rec([!0; wm_cuda::nemo::RECORDS * RECORD]))).collect();
             let mut jobs: Vec<Use> = vec![];
             let mut late = vec![];
@@ -347,9 +535,9 @@ mod tests {
                         }
                     }
                 });
-                assert!(unsafe { p.mixed(&mut jobs, 9, &x, &mut y) });
+                assert!(unsafe { p.mixed(&jobs, 9, &x, &mut y) });
             });
-            assert_eq!(y, want, "{half:b}");
+            assert!(off(&y, &want) < 1e-6, "{half:b}: {:.1e}", off(&y, &want));
         }
     }
     /// The fast transposition equals `chonk_cpu::cols::pack`.

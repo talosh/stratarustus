@@ -5,13 +5,13 @@
 //! (one in seven, NM34), from the inner values that the cards send it. So W1 comes first and goes last. What is missing when it is needed is computed by the CPU for that window;
 //! if it is worth more than the least valuable resident by more than `gain`, a thread of its own also copies it into an empty place while the window goes on, and it is used
 //! from the next window on that starts after the copy has arrived. A few places are kept empty for that by giving up the least valuable residents. The table
-//! changes only between windows: the cards read it while one runs.
+//! changes only between windows: the cards read theirs, which follow it (`changes`), while one runs.
 use super::pool::{pack, Pool, EXPERT, W1};
 use super::{e, Src, EXPERTS, FF, LATENT, R, TOP};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{mpsc, Arc};
-use wm_cuda::{self as cu, nemo as k, DeviceBuffer, Event, LockedRam, PinnedHost};
+use wm_cuda::{self as cu, nemo as k, DeviceBuffer, Event, LockedRam};
 
 const HALF: usize = k::slot_bytes(FF) / 2;
 /// W2 codes come first in their part of an expert: 4096 columns of 384 bytes
@@ -59,7 +59,9 @@ pub struct Tier {
     pub cpu: Pool,
     pub vram: [DeviceBuffer<u8>; 2],
     /// `k::both` of an expert's places; read by the cards
-    slot: PinnedHost<i32>,
+    slot: Vec<i32>,
+    /// entries of `slot` the cards do not know yet
+    changed: Vec<i32>,
     /// experts; a half is W1 of expert `h` or W2 of `h - n`
     n: usize,
     /// place of a half, -1: none
@@ -153,7 +155,7 @@ impl Tier {
         let m = mv.clone();
         let thread = std::thread::spawn(move || todo.iter().for_each(|c| m.copy(c)));
         let cores = std::thread::available_parallelism().map_or(12, |v| v.get() / 2).max(1);
-        let (hl, first) = (var("WM_NEMO_HL", 256.0), var("WM_NEMO_FIRST", 6.0));
+        let (hl, first) = (var("WM_NEMO_HL", 256.0), var("WM_NEMO_FIRST", 4.0));
         // a file from before the drafter's layer was added knows nothing of that one
         let known = uses.len() > 1 && uses.len() <= n + 1 && (n + 1 - uses.len()) % EXPERTS == 0 && uses[0] > 0.0;
         let (tokens, uses) = if known { (uses[0], uses[1..].iter().copied().chain(std::iter::repeat(uses[0] * TOP as f32 / EXPERTS as f32)).take(n).collect()) } else { (0.0, vec![0.0; n]) };
@@ -161,10 +163,10 @@ impl Tier {
         let worth = |h: usize| if h < n { uses[h] * first as f32 } else { uses[h - n] };
         let mut order: Vec<usize> = (0..2 * n).collect();
         order.sort_by(|&a, &b| worth(b).total_cmp(&worth(a)).then((a % n % EXPERTS, a % n, a).cmp(&(b % n % EXPERTS, b % n, b))));
-        let mut slot = PinnedHost::new(n).map_err(e)?;
-        slot.as_mut_slice().fill(-1);
+        // SAFETY: the pool goes before `mv`'s memory does: it only reads during calls, which borrow the tier
+        let cpu = unsafe { Pool::over(var("WM_NEMO_THREADS", cores as f64) as usize, mv.ram.as_slice().as_ptr(), n) };
         let mut t = Tier {
-            mv, jobs: Some(jobs), thread: Some(thread), cpu: Pool::new(var("WM_NEMO_THREADS", cores as f64) as usize), vram, slot, n, place: vec![-1; 2 * n], first, cold: vec![],
+            mv, jobs: Some(jobs), thread: Some(thread), cpu, vram, slot: vec![-1; n], changed: vec![], n, place: vec![-1; 2 * n], first, cold: vec![],
             owner: vec![usize::MAX; 2 * (slots + extra)],
             empty: (2 * slots..2 * (slots + extra)).collect(), lent: vec![], back: Default::default(), refill: vec![], spare: var("WM_NEMO_SPARE", 48.0) as usize, floor: 0.0,
             // what steady use at the known rate would have left
@@ -187,18 +189,27 @@ impl Tier {
     pub fn ram(&self, x: usize) -> *const u8 {
         self.mv.ram.as_slice()[x * EXPERT..].as_ptr()
     }
-    /// The table the cards read.
-    pub fn table(&self) -> *const i32 {
-        self.slot.as_slice().as_ptr()
+    /// What the cards must know of every expert (`k::both`), for tables of their own; `changes` from now on.
+    pub fn table(&mut self) -> &[i32] {
+        self.changed.clear();
+        &self.slot
+    }
+    /// Entries of the table that changed since the last call, and what they are now.
+    pub fn changes(&mut self) -> (Vec<i32>, Vec<i32>) {
+        let mut at = std::mem::take(&mut self.changed);
+        at.sort_unstable();
+        at.dedup();
+        let v = at.iter().map(|&x| self.slot[x as usize]).collect();
+        (at, v)
     }
     /// Tokens and uses per expert so far (`load` takes it back).
     pub fn uses(&self) -> Vec<f32> {
         [&[self.tokens][..], &self.uses].concat()
     }
     /// Half-life in tokens, gain in uses, places kept empty (to compare settings without loading again).
-    pub fn tune(&mut self, hl: f64, gain: f64, spare: usize) {
+    pub fn tune(&mut self, hl: f64, gain: f64, spare: usize, first: f64) {
         self.heat.iter_mut().for_each(|h| *h *= hl / self.hl);
-        (self.hl, self.gain, self.spare) = (hl, gain, spare);
+        (self.hl, self.gain, self.spare, self.first) = (hl, gain, spare, first);
         self.cold.clear();
     }
     /// Gives up the slots from `n` on (to measure a smaller card without loading again). Between tokens.
@@ -222,7 +233,8 @@ impl Tier {
     fn put_at(&mut self, h: usize, place: i32) {
         self.place[h] = place;
         let x = h % self.n;
-        self.slot.as_mut_slice()[x] = k::both(self.place[x], self.place[self.n + x]);
+        self.slot[x] = k::both(self.place[x], self.place[self.n + x]);
+        self.changed.push(x as i32);
     }
     /// What a half is worth in VRAM. W2 alone: nothing.
     fn worth(&self, h: usize) -> f64 {
@@ -367,7 +379,7 @@ impl Tier {
     pub fn likely(&self, layer: usize, rows: usize, least: f32, n: usize) -> Vec<usize> {
         let at = layer * EXPERTS;
         let least = least * self.tokens.max(1.0) / rows as f32;
-        let mut v: Vec<usize> = (0..EXPERTS).filter(|&x| self.slot.as_slice()[at + x] < 0 && self.uses[at + x] >= least).collect();
+        let mut v: Vec<usize> = (0..EXPERTS).filter(|&x| self.slot[at + x] < 0 && self.uses[at + x] >= least).collect();
         v.sort_by(|&a, &b| self.uses[at + b].total_cmp(&self.uses[at + a]).then(a.cmp(&b)));
         v.truncate(n);
         v
@@ -402,6 +414,11 @@ impl Tier {
         self.floor = v.get(n).map_or(self.floor, |v| v.0 as f64);
         self.fill(REFILL)
     }
+    /// The window has `rows` tokens more than `tick` was told.
+    pub fn more(&mut self, rows: usize) {
+        self.unit *= 2f64.powf(rows as f64 / self.hl);
+        self.tokens += rows as f32;
+    }
     /// Finds the least valuable residents for the next `tick`: 0.2 ms that the CPU has while the cards finish a window. Its uses must be counted.
     pub fn rank(&mut self) {
         let mut v = std::mem::take(&mut self.cold);
@@ -434,13 +451,13 @@ impl Tier {
     }
     /// Negative: the CPU has something to do for `x`; -1: all of it.
     pub fn slot(&self, x: usize) -> i32 {
-        self.slot.as_slice()[x]
+        self.slot[x]
     }
     /// One use of expert `x`; as `slot`.
     pub fn used(&mut self, x: usize) -> i32 {
         self.heat[x] += self.unit;
         self.uses[x] += 1.0;
-        self.slot.as_slice()[x]
+        self.slot[x]
     }
     /// The CPU has just worked for `x`: into VRAM with what was missing, if it is worth a place. While a window runs: no card looks at an empty place.
     pub fn promote(&mut self, x: usize) {

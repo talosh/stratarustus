@@ -284,6 +284,7 @@ impl<'a> Nemo<'a> {
             return Ok(Read::default());
         }
         self.unpark(st)?;
+        self.names.lock().unwrap().see(toks);
         let n = chunk.min(toks.len()).next_multiple_of(ROWS);
         let mut tier = self.tier.lock().unwrap();
         let bytes = Desk::new(0, n, st.cap).1;
@@ -472,7 +473,7 @@ impl Reader<'_> {
                 let d = &self.desk[c];
                 let (gate, down) = (q.gate.unpack(d.dense[0]).map_err(e)?, q.down.unpack(d.dense[1]).map_err(e)?);
                 for &(s, t) in &subs {
-                    k::read(row(d, s), q.read.as_ptr(), q.pre.as_ptr(), d.x, t as i32, EPS).map_err(e)?;
+                    k::read(row(d, s), q.read.as_ptr(), q.pre.as_ptr(), d.x, null_mut(), t as i32, EPS).map_err(e)?;
                     self.mm(c, gate, d.x, DIM, d.logit, EXPERTS, t, false)?;
                     k::mul(down, d.xh, d.ex, d.lat.add(s * LATENT), LATENT, t, true).map_err(e)?;
                     k::route(d.logit, q.bias.as_ptr(), d.ids.add(s * TOP), d.w.add(s * TOP), t as i32).map_err(e)?;
@@ -520,9 +521,9 @@ impl Reader<'_> {
                     en.on(c)?;
                     let d = &self.desk[c];
                     let w = f[c].inter;
-                    k::read(row(d, s), f[c].conn.read.as_ptr(), f[c].norm.as_ptr(), d.x, t as i32, EPS).map_err(e)?;
+                    k::read(row(d, s), f[c].conn.read.as_ptr(), f[c].norm.as_ptr(), d.x, null_mut(), t as i32, EPS).map_err(e)?;
                     self.mm(c, m[c].0, d.x, DIM, d.u, w, t, true)?;
-                    k::relu2(d.u, (w * t) as i32).map_err(e)?;
+                    k::relu2(d.u, null_mut(), w as i32, t as i32).map_err(e)?;
                     self.last(c, m[c].1, d.u, t)?;
                 }
                 self.send(s, t)?;
@@ -564,7 +565,7 @@ impl Reader<'_> {
                 self.en.on(c)?;
                 let d = &self.desk[c];
                 let Mix::Gdp { conv, a, dt, norm, .. } = &bl[c].mix else { unreachable!() };
-                k::read(d.h.add(s * STREAMS * DIM), bl[c].conn.read.as_ptr(), bl[c].norm.as_ptr(), d.x, t as i32, EPS).map_err(e)?;
+                k::read(d.h.add(s * STREAMS * DIM), bl[c].conn.read.as_ptr(), bl[c].norm.as_ptr(), d.x, null_mut(), t as i32, EPS).map_err(e)?;
                 self.mm(c, m[c].0, d.x, DIM, d.u, LD, t, true)?;
                 let (cst, state) = st.side[c].gdp[b].as_mut().unwrap();
                 let (gate, alpha) = (d.u.add(CH), d.u.add(CH + NH * DV));
@@ -595,7 +596,7 @@ impl Reader<'_> {
         self.mm(c, kv, x, DIM, d.kv, ld, t, true)?;
         k::put(d.kv, ld as i32, keys.as_mut_ptr(), step, AD as i32, t as i32).map_err(e)?;
         k::put(d.kv.add(AD), ld as i32, vals.as_mut_ptr(), step, AD as i32, t as i32).map_err(e)?;
-        k::layer_norm(d.kv.add(2 * AD), ld as i32, kn[0].as_ptr(), kn[1].as_ptr(), d.o, ID as i32, t as i32, LN_EPS).map_err(e)?;
+        k::layer_norm(d.kv.add(2 * AD), ld as i32, kn[0].as_ptr(), kn[1].as_ptr(), d.o, null_mut(), ID as i32, t as i32, LN_EPS).map_err(e)?;
         k::put(d.o, ID as i32, ik.as_mut_ptr(), step, ID as i32, t as i32).map_err(e)
     }
     #[allow(clippy::too_many_arguments)]
@@ -621,11 +622,11 @@ impl Reader<'_> {
                 let [q, kv, out, iq, iw] = m[c];
                 let Mix::Dsa { kn, qn, tc, .. } = &bl[c].mix else { unreachable!() };
                 let d = &self.desk[c];
-                k::read(d.h.add(s * STREAMS * DIM), bl[c].conn.read.as_ptr(), bl[c].norm.as_ptr(), d.x, t as i32, EPS).map_err(e)?;
+                k::read(d.h.add(s * STREAMS * DIM), bl[c].conn.read.as_ptr(), bl[c].norm.as_ptr(), d.x, null_mut(), t as i32, EPS).map_err(e)?;
                 self.caches(st, c, b, kv, kn, d.x, d.step.add(3 * (by_sub + i)), t)?;
                 k::mul(q, d.xh, d.ex, d.u, NA * AD, t, true).map_err(e)?;
                 if pos + s + t > top {
-                    k::layer_norm(d.x, D, qn[0].as_ptr(), qn[1].as_ptr(), d.r, D, t as i32, LN_EPS).map_err(e)?;
+                    k::layer_norm(d.x, D, qn[0].as_ptr(), qn[1].as_ptr(), d.r, null_mut(), D, t as i32, LN_EPS).map_err(e)?;
                     self.mm(c, iq, d.r, DIM, d.iq, IHEADS * ID, t, true)?;
                     self.mm(c, iw, d.x, DIM, d.iw, IHEADS, t, true)?;
                 }
@@ -639,7 +640,7 @@ impl Reader<'_> {
                     } else if sparse {
                         k::select(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), d.score, bound as i32, d.sel, step, bound as i32, n as i32, top as i32).map_err(e)?;
                     }
-                    k::attn(d.u.add(a * NA * AD), keys.as_ptr(), vals.as_ptr(), if sparse { d.sel } else { null() }, d.aw, top as i32, d.ap, PARTS as i32, d.o.add(a * NA * AD), NA as i32, step, bound as i32, n as i32, top as i32).map_err(e)?;
+                    k::attn(d.u.add(a * NA * AD), keys.as_ptr(), vals.as_ptr(), if sparse { d.sel } else { null() }, d.aw, top as i32, d.ap, PARTS as i32, d.o.add(a * NA * AD), null_mut(), NA as i32, step, bound as i32, n as i32, top as i32).map_err(e)?;
                 }
                 self.last(c, out, d.o, t)?;
             }
@@ -846,7 +847,7 @@ impl Reader<'_> {
             here.wait().map_err(e)?;
             k::sum(d.y, d.far_y, d.y, (len * LATENT) as i32, 0).map_err(e)?;
             done.record().map_err(e)?;
-            k::rms(d.y, moe[c].unwrap().norm.as_ptr(), d.y, LATENT as i32, len as i32, EPS).map_err(e)?;
+            k::rms(d.y, moe[c].unwrap().norm.as_ptr(), d.y, null_mut(), LATENT as i32, len as i32, EPS).map_err(e)?;
         }
         Ok(())
     }
@@ -870,7 +871,7 @@ impl Reader<'_> {
                 en.on(c)?;
                 let d = &self.desk[c];
                 if let Some((s, t)) = rows {
-                    k::read(d.h.add(s * STREAMS * DIM), en.cards[c].head_read.as_ptr(), en.cards[c].head_norm.as_ptr(), d.x, t as i32, EPS).map_err(e)?;
+                    k::read(d.h.add(s * STREAMS * DIM), en.cards[c].head_read.as_ptr(), en.cards[c].head_norm.as_ptr(), d.x, null_mut(), t as i32, EPS).map_err(e)?;
                     if s + t == len {
                         copy(st.side[c].fin.as_mut_ptr(), d.x.add((t - 1) * DIM), DIM)?;
                     }
@@ -879,9 +880,9 @@ impl Reader<'_> {
                 let x = if rows.is_some() { d.x } else { st.side[c].fin.as_mut_ptr() };
                 if c == 0 {
                     k::embed(d.tok.add(tok), en.emb.as_slice().as_ptr(), d.u, 1, t as i32).map_err(e)?;
-                    k::rms(d.u, dr.enorm.as_ptr(), d.r, D, t as i32, EPS).map_err(e)?;
+                    k::rms(d.u, dr.enorm.as_ptr(), d.r, null_mut(), D, t as i32, EPS).map_err(e)?;
                 } else {
-                    k::rms(x, dr.hnorm.as_ptr(), d.r, D, t as i32, EPS).map_err(e)?;
+                    k::rms(x, dr.hnorm.as_ptr(), d.r, null_mut(), D, t as i32, EPS).map_err(e)?;
                 }
                 self.mm(c, m[c].0, d.r, DIM, self.part(c), DIM, t, false)?;
             }
@@ -894,7 +895,7 @@ impl Reader<'_> {
                 en.on(c)?;
                 let (d, dr) = (&self.desk[c], draft[c].unwrap());
                 let Mix::Dsa { kn, .. } = &dr.mix else { unreachable!() };
-                k::rms(d.part[p], dr.norm.as_ptr(), d.r, D, t as i32, EPS).map_err(e)?;
+                k::rms(d.part[p], dr.norm.as_ptr(), d.r, null_mut(), D, t as i32, EPS).map_err(e)?;
                 self.caches(st, c, BLOCKS, m[c].1, kn, d.r, d.step.add(3 * step), t)?;
             }
         }

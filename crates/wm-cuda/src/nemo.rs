@@ -6,18 +6,22 @@ use std::os::raw::c_int;
 mod sys {
     use super::*;
     extern "C" {
-        pub fn nemo_read(h: *const f32, w: *const f32, norm: *const f32, y: *mut f32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
+        pub fn nemo_read(h: *const f32, w: *const f32, norm: *const f32, y: *mut f32, p: *mut u32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_write(h: *mut f32, u: *const f32, v: *const f32, keep: *const f32, wr: *const f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_sum(a: *const f32, b: *const f32, y: *mut f32, n: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_rms_row(x: *const f32, at: *const i32, w: *const f32, y: *mut f32, n: c_int, eps: f32, s: *mut c_void) -> c_int;
-        pub fn nemo_rms(x: *const f32, w: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
-        pub fn nemo_layer_norm(x: *const f32, ldx: c_int, w: *const f32, b: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
-        pub fn nemo_relu2(x: *mut f32, n: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_rms(x: *const f32, w: *const f32, y: *mut f32, p: *mut u32, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
+        pub fn nemo_layer_norm(x: *const f32, ldx: c_int, w: *const f32, b: *const f32, y: *mut f32, p: *mut u32, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
+        pub fn nemo_relu2(x: *mut f32, p: *mut u32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_matvec(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_has_tc() -> c_int;
-        pub fn nemo_matvec8w(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, base: u32, round: c_int, tmp: *mut u32, s: *mut c_void) -> c_int;
-        pub fn nemo_matvec8(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, base: u32, round: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_pack8(x: *const f32, p: *mut u32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_mul8(
+            w: *const u32, sc: *const u8, y: *mut f32, rows: c_int, base: u32, round: c_int, w2: *const u32, sc2: *const u8, y2: *mut f32, rows2: c_int, base2: u32, round2: c_int, p: *const u32,
+            k: c_int, t: c_int, s: *mut c_void,
+        ) -> c_int;
         pub fn nemo_fetch(dst: *mut f32, host: *const f32, n: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_head_copy(w: *mut u32, lo: usize, sc: *mut u8, names: *mut i32, at: *const i32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_head(w: *const u32, lo: usize, sc: *const u8, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, rows: c_int, t: c_int, base: u32, top: c_int, tmp: *mut u32, s: *mut c_void) -> c_int;
         pub fn nemo_unpack8(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, base: u32, wex: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_unpack(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, top: c_int, s: *mut c_void) -> c_int;
@@ -31,7 +35,7 @@ mod sys {
         pub fn nemo_mix(out: *const f32, w: *const f32, y: *mut f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_gdp(
             u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
-            norm: *const f32, o: *mut f32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
+            norm: *const f32, o: *mut f32, p: *mut u32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_pull(dst: *mut i32, host: *const i32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_gdp_chunk(
@@ -40,12 +44,12 @@ mod sys {
         ) -> c_int;
         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, u: *const f32, first: c_int, t: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, names: *const i32, extra: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, s: *mut c_void) -> c_int;
         pub fn nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_attn(
-            q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, nh: c_int, pos: *const i32, bound: c_int, t: c_int,
+            q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int,
             k: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int, s: *mut c_void) -> c_int;
@@ -53,15 +57,19 @@ mod sys {
             pool: *const u8, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int,
             call: c_int, s: *mut c_void,
         ) -> c_int;
-        pub fn nemo_lookup(
-            ids: *const i32, w: *const f32, lat: *const f32, step: *const i32, table: *const i32, slot: *mut i32, t: c_int, tell: c_int, ids_h: *mut i32, w_h: *mut f32, lat_h: *mut f32,
-            flag: *mut i32, s: *mut c_void,
-        ) -> c_int;
-        pub fn nemo_gather(
-            ye: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, slot: *const i32, step: *const i32, ready: *const i32, miss: *const f32, norm: *const f32, y: *mut f32, t: c_int, eps: f32,
+        pub fn nemo_routes(
+            logits: *const f32, bias: *const f32, w: *mut f32, t: c_int, lat: *const f32, step: *const i32, table: *const i32, slot: *mut i32, told: *mut u64, lat_h: *mut f32, flag: *mut i32,
             s: *mut c_void,
         ) -> c_int;
-        pub fn nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, u: *const f32, keep: *const f32, wr: *const f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_patch(table: *mut i32, at: *const i32, v: *const i32, n: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_ahead(
+            pool: *const u8, slot: *const i32, x: *const f32, a: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int, call: c_int, s: *mut c_void,
+        ) -> c_int;
+        pub fn nemo_gather(
+            ye: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, slot: *const i32, step: *const i32, ready: *const i32, miss: *const f32, norm: *const f32, y: *mut f32, p: *mut u32, t: c_int, eps: f32,
+            s: *mut c_void,
+        ) -> c_int;
+        pub fn nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, t: c_int, s: *mut c_void) -> c_int;
     }
 }
 
@@ -97,29 +105,60 @@ impl Mat {
 /// The output layer: rows of 3072, read in two passes where the card has tensor cores (kernels/nemo_chunk.cu, `mv4_k`).
 pub enum Head {
     Plain(Mat),
-    /// upper plane, then lower plane; the scales; their base
-    Planes(super::DeviceBuffer<u32>, super::DeviceBuffer<u8>, u32),
+    /// upper plane, then lower plane; the scales; their base; the tokens of the extra rows in front
+    Planes(super::DeviceBuffer<u32>, super::DeviceBuffer<u8>, u32, super::DeviceBuffer<i32>),
 }
 impl Head {
-    pub fn planes(w: &[u16]) -> Result<Head> {
+    /// With `extra` rows (a multiple of 32) in front of `w`, all zero until `copy` fills them.
+    pub fn planes(w: &[u16], extra: usize) -> Result<Head> {
+        assert!(extra % 32 == 0);
         let (a, sc, base) = pack8(w, 3072);
-        let mut p = vec![0u32; a.len()];
-        let (hi, lo) = p.split_at_mut(a.len() / 2);
-        for ((a, h), l) in a.chunks_exact(2).zip(hi).zip(lo) {
+        let front = extra * 3072 / 8;
+        let mut p = vec![0x8888_8888u32; a.len() + 2 * front];
+        let (hi, lo) = p.split_at_mut(a.len() / 2 + front);
+        lo[..front].fill(0);
+        for ((a, h), l) in a.chunks_exact(2).zip(&mut hi[front..]).zip(&mut lo[front..]) {
             *h = a[0] & 0xf0f0_f0f0 | a[1] >> 4 & 0x0f0f_0f0f;
             *l = (a[0] & 0x0f0f_0f0f) << 4 | a[1] & 0x0f0f_0f0f;
         }
-        Ok(Head::Planes(super::DeviceBuffer::from_slice(&p)?, super::DeviceBuffer::from_slice(&sc)?, base))
+        let sc = [vec![0; extra * 96], sc].concat();
+        Ok(Head::Planes(super::DeviceBuffer::from_slice(&p)?, super::DeviceBuffer::from_slice(&sc)?, base, super::DeviceBuffer::from_slice(&vec![0; extra])?))
     }
-    /// The first `rows` logits of `t` rows of `x`: all exact with `top` 0; else the `top` largest of each row are, the others to about 0.2 and below those.
+    /// The rows in front of the matrix.
+    pub fn extra(&self) -> usize {
+        match self {
+            Head::Plain(_) => 0,
+            Head::Planes(_, _, _, names) => names.len(),
+        }
+    }
+    pub fn names(&self) -> *const i32 {
+        match self {
+            Head::Plain(_) => std::ptr::null(),
+            Head::Planes(_, _, _, names) => names.as_ptr(),
+        }
+    }
+    /// For each of `n` triples (from, to, token): extra row `to` becomes a copy of row `from`, both counted from the first extra one; asynchronous.
     ///
     /// # Safety
-    /// As for `matvec`; `wide` as large as `y`, `most` for `MOST` values, `tmp` as for `matvec_wide`.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn run(&self, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, rows: usize, t: c_int, top: usize, tmp: *mut u32) -> Result<()> {
+    /// `at`: 3 `n` values the device can read, unchanged until the kernel ran; no two triples with the same `to`, rows inside the matrix.
+    pub unsafe fn copy(&self, at: *const i32, n: usize) -> Result<()> {
         match self {
-            Head::Plain(m) => matvec_wide(m, x, y, rows, t, false, tmp),
-            Head::Planes(w, sc, base) => ck(sys::nemo_head(w.as_ptr(), w.len() / 2, sc.as_ptr(), x, y, wide, most, rows as c_int, t, *base, top as c_int, tmp, cur_stream())),
+            Head::Plain(_) => Ok(()),
+            Head::Planes(w, sc, _, names) => ck(sys::nemo_head_copy(w.as_ptr() as *mut u32, w.len() / 2, sc.as_ptr() as *mut u8, names.as_ptr() as *mut i32, at, n as c_int, cur_stream())),
+        }
+    }
+    /// The logits of `rows` rows from row `from` on (a multiple of 32; the extra rows count) for `t` rows of `x`: all exact with `top` 0; else the `top` largest of each row are, the others to about 0.2 and below those.
+    ///
+    /// # Safety
+    /// As for `matvec`; `wide` as large as `y`, `most` for `MOST` values, `tmp` as for `matvec`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run(&self, x: *const f32, y: *mut f32, wide: *mut f32, most: *mut i32, from: usize, rows: usize, t: c_int, top: usize, tmp: *mut u32) -> Result<()> {
+        match self {
+            Head::Plain(m) => {
+                assert!(from == 0);
+                matvec(m, x, y, rows, t, false, tmp)
+            }
+            Head::Planes(w, sc, base, _) => ck(sys::nemo_head(w.as_ptr().add(from * 3072 / 8), w.len() / 2, sc.as_ptr().add(from * 96), x, y, wide, most, rows as c_int, t, *base, top as c_int, tmp, cur_stream())),
         }
     }
 }
@@ -229,31 +268,67 @@ pub fn unpack8(a: &[u32], sc: &[u8], base: u32, rows: usize, k: usize) -> Vec<f3
 /// `t` rows of `x` through the first `rows` rows of `m`: y [t][rows], rounded to BF16 when `round`.
 /// # Safety
 /// `x` and `y` are device memory of the matrix's card, large enough, and like the matrix alive until the stream has run it.
-/// As `matvec`, for windows of many rows: `tmp` holds [`wide_words`]`(t)` words, 16-byte aligned. The same bits whichever kernel runs (NM50).
-///
-/// # Safety
-/// As for `matvec`; `tmp` is this product's alone until it has run.
-pub unsafe fn matvec_wide(m: &Mat, x: *const f32, y: *mut f32, rows: usize, t: c_int, round: bool, tmp: *mut u32) -> Result<()> {
-    // `bench/nemochonk/wide_bench.cu`: from five rows on always; before, reading the rows from VRAM has to make up for a launch
-    let wide = t > if m.k > 3072 || rows * m.k > 5 << 20 { 3 } else { 4 } || t == 3 && rows * m.k > 20 << 20;
-    match m.form {
-        Form::Eight(base) if wide => {
-            assert!(rows <= m.rows);
-            ck(sys::nemo_matvec8w(m.w.as_ptr(), m.sc.as_ptr(), x, y, rows as c_int, m.k as c_int, t, base, round as c_int, tmp, cur_stream()))
-        }
-        _ => matvec(m, x, y, rows, t, round),
-    }
-}
+/// Values a word of an exchange between the cards holds (`kernels/xpack.cuh`).
+pub const PACKED: usize = 2;
 /// For matrices of up to 6144 columns.
 pub const fn wide_words(t: usize) -> usize {
     t.next_multiple_of(8) * (6144 / 2 + 6144 / 16)
 }
-pub unsafe fn matvec(m: &Mat, x: *const f32, y: *mut f32, rows: usize, t: c_int, round: bool) -> Result<()> {
+/// What a product multiplies, t rows of k values: `x` for 12-bit matrices, `p` for 8-bit ones: the same packed ([`wide_words`]`(t)` words, 16-byte aligned; `kernels/in8.cuh`). The
+/// kernels that make such rows write either or both. Null: not there.
+#[derive(Clone, Copy)]
+pub struct In {
+    pub x: *mut f32,
+    pub p: *mut u32,
+}
+/// y [t][rows] = m x, rounded to BF16 when `round`.
+///
+/// # Safety
+/// Live buffers of the current device of the sizes above; `t` <= 16 for 8-bit matrices.
+pub unsafe fn product(m: &Mat, i: In, y: *mut f32, rows: usize, t: c_int, round: bool) -> Result<()> {
     assert!(rows <= m.rows);
-    ck(match m.form {
-        Form::Twelve(_) => sys::nemo_matvec(m.w.as_ptr(), m.sc.as_ptr(), x, y, rows as c_int, m.k as c_int, t, round as c_int, cur_stream()),
-        Form::Eight(base) => sys::nemo_matvec8(m.w.as_ptr(), m.sc.as_ptr(), x, y, rows as c_int, m.k as c_int, t, base, round as c_int, cur_stream()),
-    })
+    let (w, sc, rows, k) = (m.w.as_ptr(), m.sc.as_ptr(), rows as c_int, m.k as c_int);
+    match m.form {
+        Form::Twelve(_) => {
+            assert!(!i.x.is_null(), "a 12-bit matrix needs plain inputs");
+            ck(sys::nemo_matvec(w, sc, i.x, y, rows, k, t, round as c_int, cur_stream()))
+        }
+        Form::Eight(base) => {
+            assert!(!i.p.is_null(), "an 8-bit matrix needs packed inputs");
+            ck(sys::nemo_mul8(w, sc, y, rows, base, round as c_int, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), 0, 0, 0, i.p, k, t, cur_stream()))
+        }
+    }
+}
+/// Two products of the same inputs, 8-bit ones in one launch.
+///
+/// # Safety
+/// As for `product`.
+pub unsafe fn products(a: (&Mat, *mut f32, bool), b: (&Mat, *mut f32, bool), i: In, t: c_int) -> Result<()> {
+    if let (Form::Eight(u), Form::Eight(v)) = (a.0.form, b.0.form) {
+        assert!(!i.p.is_null() && a.0.k == b.0.k);
+        let r = |m: &Mat| (m.w.as_ptr(), m.sc.as_ptr(), m.rows as c_int);
+        let ((w, sc, rows), (w2, sc2, rows2)) = (r(a.0), r(b.0));
+        return ck(sys::nemo_mul8(w, sc, a.1, rows, u, a.2 as c_int, w2, sc2, b.1, rows2, v, b.2 as c_int, i.p, a.0.k as c_int, t, cur_stream()));
+    }
+    product(a.0, i, a.1, a.0.rows, t, a.2)?;
+    product(b.0, i, b.1, b.0.rows, t, b.2)
+}
+/// `x` [t][k] packed, for whoever does not get it so from the kernel that makes it.
+///
+/// # Safety
+/// As for `product`.
+pub unsafe fn inputs(x: *const f32, p: *mut u32, k: usize, t: c_int) -> Result<()> {
+    ck(sys::nemo_pack8(x, p, k as c_int, t, cur_stream()))
+}
+/// `product` of plain rows whatever the matrix; `tmp`: [`wide_words`]`(t)` words, this product's alone until it has run.
+///
+/// # Safety
+/// As for `product`.
+pub unsafe fn matvec(m: &Mat, x: *const f32, y: *mut f32, rows: usize, t: c_int, round: bool, tmp: *mut u32) -> Result<()> {
+    if m.eight() {
+        inputs(x, tmp, m.k, t)?;
+    }
+    product(m, In { x: x as *mut f32, p: tmp }, y, rows, t, round)
 }
 
 /// An expert with up to 32 of the rows that chose it: the places of its W1 and W2 in the pool, its part of the list of uses.
@@ -285,6 +360,10 @@ pub struct Dense {
 impl Mat {
     pub fn dense_words(&self) -> usize {
         self.rows.next_multiple_of(16) * self.k / 2
+    }
+    /// 8 bits a weight: products need packed inputs.
+    pub fn eight(&self) -> bool {
+        matches!(self.form, Form::Eight(_))
     }
     /// # Safety
     /// `to`: `dense_words()` words of this card, left alone while the result is in use.
@@ -363,16 +442,24 @@ pub const fn slot_bytes(ff: usize) -> usize {
 /// Words of a record of 32 inner values; records of an expert.
 pub const RECORD: usize = 20;
 pub const RECORDS: usize = INTER / 32;
-/// The tag of call `call` (< 32) in window `seq`.
+/// The tag of call `call` (< 64) in window `seq`.
 pub const fn tag(seq: i32, call: usize) -> u16 {
-    (seq as u32).wrapping_mul(32).wrapping_add(call as u32) as u16
+    (seq as u32).wrapping_mul(64).wrapping_add(call as u32) as u16
 }
-/// The 32 inner values of a record that `experts` writes under `tag`, once they are there; what was read is emptied. None: they did not come within seconds.
+/// Whether the first values of a record written under `tag` are there.
+///
+/// # Safety
+/// As [`inner`].
+#[inline(always)]
+pub unsafe fn here(rec: *const u32, tag: u16) -> bool {
+    rec.cast::<u16>().add(2).read_volatile() == tag
+}
+/// The 32 inner values of a record that `experts` writes under `tag`, once they are there, and which are not zero; what was read is emptied. None: they did not come within seconds.
 /// Records that are not read must be emptied (all words !0) before the cards write there again.
 ///
 /// # Safety
 /// `rec` holds [`RECORD`] words, 16-byte aligned; nothing else reads or, after its packets, writes them meanwhile.
-pub unsafe fn inner(rec: *mut u32, tag: u16, out: &mut [f32]) -> Option<()> {
+pub unsafe fn inner(rec: *mut u32, tag: u16, out: &mut [f32]) -> Option<u32> {
     use std::arch::x86_64::*;
     let packet = |p: usize| -> Option<[u16; 8]> {
         let at = rec.add(4 * p).cast::<__m128i>();
@@ -396,7 +483,8 @@ pub unsafe fn inner(rec: *mut u32, tag: u16, out: &mut [f32]) -> Option<()> {
     };
     out[..32].fill(0.0);
     let mut v = packet(0)?;
-    let mut mask = v[0] as u32 | (v[1] as u32) << 16;
+    let all = v[0] as u32 | (v[1] as u32) << 16;
+    let mut mask = all;
     let (mut p, mut i) = (0, 3);
     while mask != 0 {
         if i == 8 {
@@ -407,21 +495,27 @@ pub unsafe fn inner(rec: *mut u32, tag: u16, out: &mut [f32]) -> Option<()> {
         mask &= mask - 1;
         i += 1;
     }
-    Some(())
+    Some(all)
 }
 /// What the cards read of an expert whose W1 and W2 are in these places of the pool (in units of half a slot; -1: not in VRAM).
 pub const fn both(up: i32, down: i32) -> i32 {
     if up < 0 { -1 } else if down < 0 { up | !0xffff } else { up | down << 16 }
 }
-/// What `lookup` writes behind the slots, for `experts`: per job the up to four jobs of its expert that run at once, a byte each, or -1 (`groups` in nemo.cu).
+/// Expert and weight out of a word that `routes` wrote for the host, if it belongs to window `number`.
+pub fn told(v: u64, number: i32) -> Option<(usize, f32)> {
+    ((v >> 41) as u32 == number as u32 & 0x7f_ffff).then(|| ((v >> 32 & 511) as usize, f32::from_bits(v as u32)))
+}
+/// What `routes` writes behind the slots, for `experts`: the up to four jobs of an expert that run at once, a byte each, first of experts whose W2 is not in VRAM; then -1s.
 pub fn groups(slot: &[i32]) -> Vec<i32> {
-    (0..slot.len()).map(|i| {
+    let mut v: Vec<(usize, i32)> = (0..slot.len()).map(|i| {
         let same = |j: &usize| slot[*j] & 0xffff == slot[i] & 0xffff;
         if slot[i] & 0xffff == 0xffff || (0..i).filter(same).count() % 4 != 0 {
-            return -1;
+            return (2, -1);
         }
-        (i..slot.len()).filter(same).take(4).enumerate().fold(!0u32, |v, (n, j)| v & !(255 << (8 * n)) | (j as u32) << (8 * n)) as i32
-    }).collect()
+        ((slot[i] >= 0) as usize, (i..slot.len()).filter(same).take(4).enumerate().fold(!0u32, |v, (n, j)| v & !(255 << (8 * n)) | (j as u32) << (8 * n)) as i32)
+    }).collect();
+    v.sort_by_key(|v| v.0);
+    v.iter().map(|v| v.1).collect()
 }
 /// The part of an expert with inner rows `r0 .. r0 + ff`, from ggml's MXFP4 rows (17-byte blocks: exponent, 16 code bytes) to the slot layout of `nemo_experts`.
 pub fn pack_expert(w1: &[u8], w2: &[u8], r0: usize, ff: usize, out: &mut [u8]) {
@@ -463,16 +557,16 @@ macro_rules! wrap {
 }
 wrap! {
     /// Weighted sum of the streams, normalised.
-    read = nemo_read(h: *const f32, w: *const f32, norm: *const f32, y: *mut f32, t: c_int, eps: f32);
+    read = nemo_read(h: *const f32, w: *const f32, norm: *const f32, y: *mut f32, p: *mut u32, t: c_int, eps: f32);
     /// Adds `u` (and `v` unless null) to the streams.
     write = nemo_write(h: *mut f32, u: *const f32, v: *const f32, keep: *const f32, wr: *const f32, t: c_int);
     /// y = a + b, rounded to BF16 when `round`.
     sum = nemo_sum(a: *const f32, b: *const f32, y: *mut f32, n: c_int, round: c_int);
     rms_row = nemo_rms_row(x: *const f32, at: *const i32, w: *const f32, y: *mut f32, n: c_int, eps: f32);
-    rms = nemo_rms(x: *const f32, w: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32);
+    rms = nemo_rms(x: *const f32, w: *const f32, y: *mut f32, p: *mut u32, n: c_int, t: c_int, eps: f32);
     /// Rows of `x` lie `ldx` apart.
-    layer_norm = nemo_layer_norm(x: *const f32, ldx: c_int, w: *const f32, b: *const f32, y: *mut f32, n: c_int, t: c_int, eps: f32);
-    relu2 = nemo_relu2(x: *mut f32, n: c_int);
+    layer_norm = nemo_layer_norm(x: *const f32, ldx: c_int, w: *const f32, b: *const f32, y: *mut f32, p: *mut u32, n: c_int, t: c_int, eps: f32);
+    relu2 = nemo_relu2(x: *mut f32, p: *mut u32, k: c_int, t: c_int);
     /// The experts' input for `chunk_experts`: h [t][384], ex [t].
     lat = nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, t: c_int);
     /// `n` items; `uses`: row * 10 + place in its routing; `a`: the items' uses x ff / 2 words, uses[base] has its first row; out [t * 10][768].
@@ -482,9 +576,9 @@ wrap! {
     /// Each row's experts, weighted and summed.
     mix = nemo_mix(out: *const f32, w: *const f32, y: *mut f32, t: c_int);
     /// Convolution, recurrence and output norm for the card's `nh` heads. u, alpha, beta and gate are parts of the same rows of `ld` values. The banks hold the states
-    /// after each row of the last window; this one starts from row `step[2]`'s.
+    /// after each row of the last window; this one starts from row `step[2]`'s. `o` is scratch when the result goes to `p`.
     gdp = nemo_gdp(u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32,
-                   gate: *const f32, norm: *const f32, o: *mut f32, nh: c_int, t: c_int, eps: f32);
+                   gate: *const f32, norm: *const f32, o: *mut f32, p: *mut u32, nh: c_int, t: c_int, eps: f32);
     /// `n` words from page-locked host memory without the copy engine, whose queue may be full of experts.
     pull = nemo_pull(dst: *mut i32, host: *const i32, n: c_int);
     /// `gdp` for many rows: only the state after the last one is kept, as row 0 of the banks. aux [t][nh][12] is scratch, rows of `u` start at multiples of 16 bytes, `u` is overwritten.
@@ -494,22 +588,29 @@ wrap! {
     put = nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int);
     /// Embeddings of `tok` from the host's BF16 table, each `copies` times.
     embed = nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int);
-    /// The drafter's residual: r (0 when `first`) + both cards' addends (+ `u` unless null).
-    xadd = nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, u: *const f32, first: c_int, t: c_int);
+    /// The drafter's residual: r (0 when `first`) + both cards' addends (+ `u` unless null). The exchange as in `gather`.
+    xadd = nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int);
     /// Each row's best token over the first `n` of both cards' `half` logits (tokens: see the kernel), to `tok` and, with its probability, to `out` and
     /// `prob` (host memory); either may be null.
-    best = nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int);
+    best = nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, names: *const i32, extra: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int);
     /// The same on the tensor cores, for keys below `SELECT_KEYS`: `score` t x (bound rounded up to 4), `tmp` `select_words(t)`.
     select_tc = nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32);
     select = nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int);
-    attn = nemo_attn(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int);
+    attn = nemo_attn(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int);
     route = nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int);
-    /// Slots of the routed experts from the host's table; card 0 tells the host (`step` = position, token number).
-    lookup = nemo_lookup(ids: *const i32, w: *const f32, lat: *const f32, step: *const i32, table: *const i32, slot: *mut i32, t: c_int, tell: c_int, ids_h: *mut i32, w_h: *mut f32, lat_h: *mut f32, flag: *mut i32);
-    /// Both cards' experts and the CPU's, normalised. `tx` / `rx`: the other card's and this card's exchange slot (XEMPTY = -1 bits when nothing is there).
-    gather = nemo_gather(ye: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, slot: *const i32, step: *const i32, ready: *const i32, miss: *const f32, norm: *const f32, y: *mut f32, t: c_int, eps: f32);
+    /// A window's routing (t <= 16) and what goes on from there (`Follow` in kernels/nemo.cu). `slot`: the routed experts' entries of the layer's `table`, then W1's jobs ([`groups`]);
+    /// `step`: position, window's number. With `told` the host is, see [`told`]; `flag`: the window's number once the inputs `lat_h` of rows with an expert of its own are there.
+    routes = nemo_routes(logits: *const f32, bias: *const f32, w: *mut f32, t: c_int, lat: *const f32, step: *const i32, table: *const i32, slot: *mut i32, told: *mut u64, lat_h: *mut f32,
+                         flag: *mut i32);
+    /// table[at[i]] = v[i]; `at` and `v` may change at once.
+    patch = nemo_patch(table: *mut i32, at: *const i32, v: *const i32, n: c_int);
+    /// Part of `experts` that may run on another stream, before it or beside it, but after `routes`: the inner values the host waits for.
+    ahead = nemo_ahead(pool: *const u8, slot: *const i32, x: *const f32, a: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int, call: c_int);
+    /// Both cards' experts and the CPU's, normalised. `tx` / `rx`: the other card's and this card's exchange place, `PACKED` of the values' words (`kernels/xpack.cuh`). A place's
+    /// `mark`s are 0 and 1 in turn, its memory starts with every bit set; with `marks` each row has its own, that bit of the word on the card.
+    gather = nemo_gather(ye: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, slot: *const i32, step: *const i32, ready: *const i32, miss: *const f32, norm: *const f32, y: *mut f32, p: *mut u32, t: c_int, eps: f32);
     /// The two cards' addends, summed, rounded and (plus `u` unless null) added to the streams.
-    xwrite = nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *mut f32, late: *mut i32, u: *const f32, keep: *const f32, wr: *const f32, t: c_int);
+    xwrite = nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, t: c_int);
     /// Ten experts a row (at most 4 rows) from the pool, weighted and summed (`part`: [t][10][8][768]). `slot`: see `both`; negative: left out (its share is zero), and if
     /// its W1 is there the inner values go to `host` ([jobs][`RECORDS`][`RECORD`] page-locked words, see [`inner`]). Null: nothing of that.
     experts = nemo_experts(pool: *const u8, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int, call: c_int);

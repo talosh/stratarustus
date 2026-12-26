@@ -1666,7 +1666,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     }
     eprintln!("[strata-wm] engine: {}; loaded in {:.1} s; mtp {mtp}", en.describe(), t0.elapsed().as_secs_f64());
     let envf = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
-    let depth: usize = std::env::var("WM_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| if nemo { 2 } else { wm_engine::mtp_depth_default() }).clamp(1, if nemo { wm_engine::nemo::DRAFTS } else { 7 });
+    let depth: usize = std::env::var("WM_MTP_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| if nemo { 4 } else { wm_engine::mtp_depth_default() }).clamp(1, if nemo { wm_engine::nemo::DRAFTS } else { 7 });
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();

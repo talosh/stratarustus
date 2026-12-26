@@ -34,97 +34,133 @@ pub fn pack(codes: &[u8], exps: &[u8], out: &mut [u8]) {
 #[repr(C, align(16))]
 struct Al<T>(T);
 
-/// `y += W2[:, groups g0..g1] a[g0 * 32 .. g1 * 32]`; `a` holds all 4096 inner values. Returns the number of columns read.
+/// Columns asked for ahead of the group being read: they are scattered, so the hardware prefetcher does not find them (2 to 13 measured: 4 to 8 alike).
+const AHEAD: usize = 6;
+/// Asks for a column's lines; `NEAR`: they are read soon, else they wait in the L2.
 ///
 /// # Safety
-/// `w` holds [`BYTES`] bytes and is 16-byte aligned.
-pub unsafe fn add_groups(w: *const u8, a: &[f32; COLS], g0: usize, g1: usize, y: &mut [f32; ROWS]) -> usize {
-    debug_assert!(g0 <= g1 && g1 <= GROUPS);
-    // not cleared: 20 KB a call, and calls may be for two groups
-    let mut idx = std::mem::MaybeUninit::<[[u8; 34]; GROUPS]>::uninit();
-    let idx = &mut *idx.as_mut_ptr();
-    let mut cnt = [0u8; GROUPS];
-    let exps = w.add(COLS * COL);
-    for g in g0..g1 {
-        let mut n = 0;
-        for b in 0..8 {
-            let v = _mm_loadu_ps(a.as_ptr().add(g * 32 + 4 * b));
-            let mut m = _mm_movemask_ps(_mm_cmpneq_ps(v, _mm_setzero_ps())) as u32;
-            while m != 0 {
-                *idx.get_unchecked_mut(g).get_unchecked_mut(n) = (4 * b) as u8 + m.trailing_zeros() as u8;
-                n += 1;
-                m &= m - 1;
-            }
-        }
-        cnt[g] = n as u8;
+/// As [`Plan::add`].
+#[inline(always)]
+pub unsafe fn fetch<const NEAR: bool>(w: *const u8, c: usize) {
+    for l in 0..COL / 64 {
+        let p = w.add(c * COL + 64 * l).cast();
+        if NEAR { _mm_prefetch::<_MM_HINT_NTA>(p) } else { _mm_prefetch::<_MM_HINT_T1>(p) }
     }
-    // the columns are scattered, so the hardware prefetcher does not find them: ask for the ones AHEAD columns away
-    const AHEAD: usize = 10;
-    let mut line = std::mem::MaybeUninit::<[u32; COLS + AHEAD + 2]>::uninit();
-    let line = &mut *line.as_mut_ptr();
-    let mut total = 0;
-    for g in g0..g1 {
-        for i in 0..cnt[g] as usize {
-            line[total] = (g * 32 + idx[g][i] as usize) as u32;
-            total += 1;
+}
+/// Asks for the exponents of group `g`.
+///
+/// # Safety
+/// As [`Plan::add`].
+#[inline(always)]
+pub unsafe fn scales<const NEAR: bool>(w: *const u8, g: usize) {
+    for l in 0..ROWS / 64 {
+        let p = w.add(COLS * COL + g * ROWS + 64 * l).cast();
+        if NEAR { _mm_prefetch::<_MM_HINT_NTA>(p) } else { _mm_prefetch::<_MM_HINT_T1>(p) }
+    }
+}
+/// The columns of some groups in a row whose inner value is not zero. They are read a group at a time, the next ones asked for ahead across groups.
+pub struct Plan {
+    from: usize,
+    to: usize,
+    /// where each group's columns start in `line`
+    at: [u16; GROUPS + 1],
+    line: [u16; COLS + 1],
+    asked: usize,
+}
+impl Plan {
+    pub fn new() -> Self {
+        Plan { from: 0, to: 0, at: [0; GROUPS + 1], line: [0; COLS + 1], asked: 0 }
+    }
+    /// Empty, to be filled from group `g` on.
+    pub fn start(&mut self, g: usize) {
+        (self.from, self.to, self.at[0], self.asked) = (g, g, 0, 0);
+    }
+    /// The next group's columns, a bit each.
+    #[inline(always)]
+    pub fn push(&mut self, mut mask: u32) {
+        let (k, base) = (self.to - self.from, (self.to * 32) as u16);
+        let mut n = self.at[k] as usize;
+        while mask != 0 {
+            self.line[n] = base + mask.trailing_zeros() as u16;
+            n += 1;
+            mask &= mask - 1;
+        }
+        self.at[k + 1] = n as u16;
+        self.to += 1;
+    }
+    /// The groups `g0..g1` of `a`.
+    pub fn find(&mut self, a: &[f32; COLS], g0: usize, g1: usize) {
+        self.start(g0);
+        for g in g0..g1 {
+            self.push(active(&a[g * 32..][..32]));
         }
     }
-    let fetch = |c: usize| {
-        for l in 0..COL / 64 {
-            _mm_prefetch::<_MM_HINT_NTA>(w.add(c * COL + 64 * l).cast());
-        }
-    };
-    // a group's exponents, 12 lines, are asked for one group ahead
-    let scales = |g: usize| {
-        for l in 0..ROWS / 64 {
-            _mm_prefetch::<_MM_HINT_NTA>(exps.add(g * ROWS + 64 * l).cast());
-        }
-    };
-    scales(g0);
-    for &c in &line[..AHEAD.min(total)] {
-        fetch(c as usize);
+    /// Columns in all.
+    pub fn columns(&self) -> usize {
+        self.at[self.to - self.from] as usize
     }
-    let lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-    let m15 = _mm_set1_epi8(15);
-    let mut at = 0;
-    for g in g0..g1 {
-        let n = cnt[g] as usize;
-        if g + 1 < g1 && cnt[g + 1] > 0 {
-            scales(g + 1);
+    /// `y += weight W2[:, group g] a[group g]`; `a` holds all 4096 inner values, this group's as planned.
+    ///
+    /// # Safety
+    /// `w` holds [`BYTES`] bytes and is 16-byte aligned; `g` is one of the plan's groups.
+    pub unsafe fn add(&mut self, w: *const u8, a: &[f32; COLS], g: usize, weight: f32, y: &mut [f32; ROWS]) {
+        debug_assert!(g >= self.from && g < self.to);
+        let k = g - self.from;
+        let (l0, l1, all) = (self.at[k] as usize, self.at[k + 1] as usize, self.columns());
+        if self.asked <= l0 {
+            // the first group, or one behind a gap
+            self.asked = l0;
+            scales::<true>(w, g);
         }
+        let n = l1 - l0;
         if n == 0 {
-            continue;
+            if g + 1 < self.to {
+                scales::<true>(w, g + 1);
+            }
+            return;
         }
+        // a core has ten requests at most on their way, so what is asked for goes between the arithmetic: columns up to AHEAD behind this group's, and the next group's exponents
+        let (from, until) = (self.asked, all.min(l1 + AHEAD).max(self.asked));
+        let first = from.max(l1.min(from + n)).min(until);
+        self.asked = until;
+        for i in from..first {
+            fetch::<true>(w, self.line[i] as usize);
+        }
+        let (mut at, lines) = (0, (until - first) * (COL / 64));
+        let more = if g + 1 < self.to { ROWS / 64 } else { 0 };
+        let mut idx = [0usize; 34];
         let mut top = 0f32;
         for i in 0..n {
-            top = top.max(a[g * 32 + idx[g][i] as usize].abs());
+            idx[i] = self.line[l0 + i] as usize;
+            top = top.max(a[idx[i]].abs());
         }
         let inv = 32767.0 / top;
         // pairs of columns: both int16 activations in every 32-bit lane
         let mut pa = Al([0i32; 16]);
         for i in 0..n {
-            let q = _mm_cvtss_si32(_mm_set_ss(a[g * 32 + idx[g][i] as usize] * inv));
+            let q = _mm_cvtss_si32(_mm_set_ss(a[idx[i]] * inv));
             pa.0[i / 2] |= if i % 2 == 0 { q & 0xffff } else { q << 16 };
         }
         if n % 2 == 1 {
-            idx[g][n] = idx[g][n - 1]; // its activation half is 0
+            idx[n] = idx[n - 1]; // its activation half is 0
         }
-        for i in 0..n {
-            if at + i + AHEAD < total {
-                fetch(line[at + i + AHEAD] as usize);
-            }
-        }
-        at += n;
-        let base = w.add(g * 32 * COL);
-        let scale = _mm_set1_ps(top * (1.0 / 32767.0) * 0.5);
-        let ex = exps.add(g * ROWS);
+        let lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+        let m15 = _mm_set1_epi8(15);
+        let scale = _mm_set1_ps(top * (1.0 / 32767.0) * 0.5 * weight);
+        let ex = w.add(COLS * COL + g * ROWS);
         for t in 0..TILES {
+            let due = (lines + more) * (t + 1) / TILES;
+            while at < due {
+                let p = if at < more { w.add(COLS * COL + (g + 1) * ROWS + 64 * at) } else { let l = at - more; w.add(self.line[first + l / (COL / 64)] as usize * COL + l % (COL / 64) * 64) };
+                _mm_prefetch::<_MM_HINT_NTA>(p.cast());
+                at += 1;
+            }
             let mut acc = [_mm_setzero_si128(); 8];
             for p in 0..n.div_ceil(2) {
-                let c = [*idx.get_unchecked(g).get_unchecked(2 * p) as usize, *idx.get_unchecked(g).get_unchecked(2 * p + 1) as usize];
+                let c = [*idx.get_unchecked(2 * p), *idx.get_unchecked(2 * p + 1)];
                 let x = _mm_shuffle_epi32::<0>(_mm_cvtsi32_si128(*pa.0.get_unchecked(p)));
-                let u = _mm_load_si128(base.add(c[0] * COL + 16 * t).cast());
-                let v = _mm_load_si128(base.add(c[1] * COL + 16 * t).cast());
+                let u = _mm_load_si128(w.add(c[0] * COL + 16 * t).cast());
+                let v = _mm_load_si128(w.add(c[1] * COL + 16 * t).cast());
                 let mut half = |u: __m128i, v: __m128i, k: usize| {
                     let (u, v) = (_mm_shuffle_epi8(lut, _mm_and_si128(u, m15)), _mm_shuffle_epi8(lut, _mm_and_si128(v, m15)));
                     let (l, h) = (_mm_unpacklo_epi8(u, v), _mm_unpackhi_epi8(u, v));
@@ -143,7 +179,27 @@ pub unsafe fn add_groups(w: *const u8, a: &[f32; COLS], g0: usize, g1: usize, y:
             }
         }
     }
-    total
+}
+/// Which of 32 values are not zero.
+#[inline(always)]
+pub fn active(a: &[f32]) -> u32 {
+    assert!(a.len() == 32);
+    // SAFETY: SSE2, 32 values
+    let half = |p: *const f32| unsafe {
+        let m = |i: usize| _mm_castps_si128(_mm_cmpneq_ps(_mm_loadu_ps(p.add(4 * i)), _mm_setzero_ps()));
+        _mm_movemask_epi8(_mm_packs_epi16(_mm_packs_epi32(m(0), m(1)), _mm_packs_epi32(m(2), m(3)))) as u32
+    };
+    half(a.as_ptr()) | half(a[16..].as_ptr()) << 16
+}
+/// `y += W2[:, groups g0..g1] a[g0 * 32 .. g1 * 32]`; `a` holds all 4096 inner values. Returns the number of columns read.
+///
+/// # Safety
+/// As [`Plan::add`].
+pub unsafe fn add_groups(w: *const u8, a: &[f32; COLS], g0: usize, g1: usize, y: &mut [f32; ROWS]) -> usize {
+    let mut p = Plan::new();
+    p.find(a, g0, g1);
+    (g0..g1).for_each(|g| p.add(w, a, g, 1.0, y));
+    p.columns()
 }
 
 #[cfg(test)]

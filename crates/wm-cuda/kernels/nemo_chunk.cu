@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 #include "cc.cuh"
+#include "in8.cuh"
 
 namespace {
 #define AT(s) (cudaStream_t) (s)
@@ -15,7 +16,6 @@ __device__ __forceinline__ float bf(float x) {
     const uint32_t b = __float_as_uint(x);
     return __uint_as_float((b + 0x7fffu + ((b >> 16) & 1u)) & 0xffff0000u);
 }
-__device__ __forceinline__ float pow2(int e) { return e < -126 ? 0.f : __uint_as_float((uint32_t) (min(e, 127) + 127) << 23); }
 __device__ __forceinline__ uint32_t two(float a, float b) { return (uint32_t) __half_as_ushort(__float2half_rn(a)) | (uint32_t) __half_as_ushort(__float2half_rn(b)) << 16; }
 __device__ __forceinline__ float w12(uint32_t w, uint32_t one) { return __uint_as_float((w & 0x87ff0000u) | one); }
 __device__ __forceinline__ float w12(uint32_t a, uint32_t b, uint32_t c, uint32_t one) {
@@ -338,96 +338,75 @@ __device__ __forceinline__ void mma1(float (&c)[4], uint32_t a0, uint32_t a1, ui
 #endif
 // the upper four bits of each byte with 8 below them: 1152 + v + 0.5 in the f16 trick above, so the accumulator starts at -1152.5 times the activations
 __device__ __forceinline__ uint32_t hi4(uint32_t w) { return (w & 0xf0f0f0f0u) | 0x08080808u; }
-// y [T][rows] = W x [T][k] for a window: two bands a block, S warps a band. Every 32 activations have their own exponent, which goes into the group's scale.
-template <int T, int S, int KM>
-__global__ void __launch_bounds__(2 * S * 32) mv8_k(const uint4* __restrict__ w, const uint16_t* __restrict__ s, const float* __restrict__ x, float* __restrict__ y, int rows, int k, uint32_t base, int round) {
+// Up to 16 rows through one or two 8-bit matrices (NM66), y [t][rows]. Inputs: in8.cuh, P panels of eight rows; FEW: at most four rows, the other lanes have nothing to load. One
+// block for 16 rows of the matrix, S warps with a part of its columns each. Reading the matrix is all that counts: with inputs in VRAM instead of a copy in each block's shared memory
+// and few registers there is work for the whole card until the end, and 1 row takes as long as 8. Order of the matrix: `pack8` in src/nemo.rs.
+struct By8 {
+    const uint4* w;
+    const uint16_t* s;
+    float* y;
+    int rows;
+    uint32_t base;
+    int round;
+};
+template <int S, int P, bool FEW>
+__global__ void __launch_bounds__(S * 32) mul8_k(By8 a, By8 second, const uint4* __restrict__ x, const float4* __restrict__ e, int k, int t) {
 #if TC
-    __shared__ __align__(16) uint32_t xs[T * KM / 2];
-    __shared__ float xe[KM / 32][T], xg[KM / 32][T], red[2 * (S - 1)][32][4];
-    const int id = threadIdx.x, lane = id & 31, wid = id >> 5, G = k / 32, q = lane & 3;
+    __shared__ float red[S - 1][32][P * 4];
+    const int lane = threadIdx.x & 31, part = threadIdx.x >> 5, G = k / 32, q = lane & 3, g = lane >> 2;
+    int band = blockIdx.x;
+    if (band * 16 >= a.rows) band -= (a.rows + 15) / 16, a = second;
+    const uint4* __restrict__ w = a.w + (size_t) band * G * 32 + lane;
+    const uint16_t* __restrict__ s = a.s + (size_t) band * 8 * G + g * G;
+    // whole pairs of groups: their scales are one word
+    const int from = G / 2 * part / S * 2, to = G / 2 * (part + 1) / S * 2;
+    float o[P][4] = {};
+    for (int c = from; c < to; c += 2) {
+        uint4 v[2], b[P][2];
+        float4 f[P][2];
 #pragma unroll
-    for (int t = 0; t < T; ++t)
-        // four lanes a group with eight values each; k is a multiple of 256, so a warp's eight groups all exist or none does
-        for (int g = wid * 8 + (lane >> 2); g < G; g += 2 * S * 8) {
-            const float2* p = (const float2*) x + (size_t) t * (k / 2) + g * 16 + q;
-            float2 u[4];
-            uint32_t m = 0, h[4];
+        for (int i = 0; i < 2; ++i) {
+            v[i] = w[(size_t) (c + i) * 32];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                u[j] = p[4 * j];
-                m = max(m, max(__float_as_uint(u[j].x) & 0x7fffffffu, __float_as_uint(u[j].y) & 0x7fffffffu));
+            for (int p = 0; p < P; ++p) {
+                b[p][i] = make_uint4(0, 0, 0, 0);
+                if (!FEW || g < 4) b[p][i] = x[(size_t) (p * G + c + i) * 32 + lane];
+                f[p][i] = e[(size_t) (p * G + c + i) * 4 + q];
             }
-            m = max(m, __shfl_xor_sync(0xffffffffu, m, 1));
-            m = max(m, __shfl_xor_sync(0xffffffffu, m, 2));
-            const uint32_t up = min(268u - (m >> 23), 254u);   // the largest to 2^14 .. 2^15
-            const float d = __uint_as_float(up << 23);
-            float v = 0.f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                h[j] = two(u[j].x * d, u[j].y * d);
-                v += __half2float(__ushort_as_half((unsigned short) h[j])) + __half2float(__ushort_as_half((unsigned short) (h[j] >> 16)));
-            }
-            *(uint4*) &xs[t * (k / 2) + g * 16 + q * 4] = make_uint4(h[0], h[1], h[2], h[3]);
-            v += __shfl_xor_sync(0xffffffffu, v, 1);
-            v += __shfl_xor_sync(0xffffffffu, v, 2);
-            if (q == 0) xe[g][t] = pow2(127 - (int) up), xg[g][t] = -1152.f * v;
         }
-    __syncthreads();
-    const int band = blockIdx.x * 2 + wid / S, part = wid % S, g = lane >> 2;
-    float o[4] = {};
-    if (band * 16 < rows) {
-        const int from = part * (G / S), to = from + G / S, t0 = min(2 * q, T - 1), t1 = min(2 * q + 1, T - 1);
-        const uint4* wp = w + (size_t) band * G * 32 + lane;
-        const uint16_t* sp = s + (size_t) band * 8 * G + g * G;
-        const uint32_t* xp = xs + (g < T ? g : 0) * (k / 2) + q * 4;
-        uint4 wn[4];
+        const uint32_t h = *(const uint32_t*) (s + c);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) wn[i] = wp[(size_t) (from + i) * 32];
-        uint2 sn = *(const uint2*) (sp + from);
-        for (int c = from; c < to; c += 4) {
-            uint4 wc[4];
-            const uint2 sc = sn;
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t u[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+            const float s0 = scale8(h >> 16 * i, a.base), s1 = scale8(h >> (16 * i + 8), a.base);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) wc[i] = wn[i];
-            if (c + 4 < to) {
+            for (int p = 0; p < P; ++p) {
+                const uint32_t d[4] = {b[p][i].x, b[p][i].y, b[p][i].z, b[p][i].w};
+                const float4 m = f[p][i];
+                float r[4] = {m.z, m.w, m.z, m.w};
 #pragma unroll
-                for (int i = 0; i < 4; ++i) wn[i] = wp[(size_t) (c + 4 + i) * 32];
-                sn = *(const uint2*) (sp + c + 4);
-            }
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                uint4 b = make_uint4(0, 0, 0, 0);
-                if (g < T) b = *(const uint4*) (xp + (c + i) * 16);
-                const uint32_t v[4] = {wc[i].x, wc[i].y, wc[i].z, wc[i].w}, bb[4] = {b.x, b.y, b.z, b.w};
-                float a[4];
-                a[0] = a[2] = xg[c + i][t0], a[1] = a[3] = xg[c + i][t1];
-#pragma unroll
-                for (int j = 0; j < 4; ++j) mma1(a, (v[j] & 0x00ff00ffu) | 0x64006400u, ((v[j] >> 8) & 0x00ff00ffu) | 0x64006400u, bb[j]);
-                const uint32_t h = (i < 2 ? sc.x : sc.y) >> (16 * (i & 1));
-                const float s0 = scale8(h, base), s1 = scale8(h >> 8, base), f0 = xe[c + i][t0], f1 = xe[c + i][t1];
-                o[0] = fmaf(a[0] * s0, f0, o[0]), o[1] = fmaf(a[1] * s0, f1, o[1]), o[2] = fmaf(a[2] * s1, f0, o[2]), o[3] = fmaf(a[3] * s1, f1, o[3]);
+                for (int j = 0; j < 4; ++j) mma1(r, (u[j] & 0x00ff00ffu) | 0x64006400u, ((u[j] >> 8) & 0x00ff00ffu) | 0x64006400u, d[j]);
+                o[p][0] = fmaf(r[0] * s0, m.x, o[p][0]), o[p][1] = fmaf(r[1] * s0, m.y, o[p][1]), o[p][2] = fmaf(r[2] * s1, m.x, o[p][2]), o[p][3] = fmaf(r[3] * s1, m.y, o[p][3]);
             }
         }
     }
     if (part)
 #pragma unroll
-        for (int i = 0; i < 4; ++i) red[wid / S * (S - 1) + part - 1][lane][i] = o[i];
+        for (int i = 0; i < P * 4; ++i) red[part - 1][lane][i] = o[i >> 2][i & 3];
     __syncthreads();
     if (part) return;
 #pragma unroll
     for (int p = 0; p < S - 1; ++p)
 #pragma unroll
-        for (int i = 0; i < 4; ++i) o[i] += red[wid / S * (S - 1) + p][lane][i];
+        for (int i = 0; i < P * 4; ++i) o[i >> 2][i & 3] += red[p][lane][i];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int t = 2 * q + (i & 1), r = band * 16 + g + (i >> 1) * 8;
-        if (t < T && r < rows) y[(size_t) t * rows + r] = round ? bf(o[i]) : o[i];
+    for (int i = 0; i < P * 4; ++i) {
+        const int u = (i >> 2) * 8 + 2 * q + (i & 1), r = band * 16 + g + ((i >> 1) & 1) * 8;
+        if (u < t && r < a.rows) a.y[(size_t) u * a.rows + r] = a.round ? bf(o[i >> 2][i & 3]) : o[i >> 2][i & 3];
     }
 #endif
 }
-// For more rows than fit `mv8_k`'s shared memory (NM50): their activations are put in order once, in VRAM, and one read of the matrix serves P panels of eight rows. Same sums in
-// the same order as `mv8_k`, so the same bits. o: [panel][group][row of the panel][q] 16 bytes, e: [panel][group][q] 1 / scale of rows 2 q, 2 q + 1 and their starts: -zero times their sums.
-// sq, if any: [panel][group][q] sums of their squares.
+// Inputs of the output layer, and of 8-bit products whose maker did not pack them, as in8.cuh says. sq, if any: [panel][group][row of the panel] sums of their squares.
 __global__ void __launch_bounds__(256) prep8_k(const float* __restrict__ x, uint4* __restrict__ o, float* __restrict__ e, float* __restrict__ sq, float zero, int k, int t) {
     const int r = blockIdx.x, G = k / 32, q = threadIdx.x & 3, p = r / 8, i = r % 8;
     for (int g = threadIdx.x >> 2; g < G; g += 64) {
@@ -470,77 +449,11 @@ __global__ void __launch_bounds__(256) prep8_k(const float* __restrict__ x, uint
         if (q == 0) sq[(size_t) (p * G + g) * 8 + i] = s;
     }
 }
-template <int P, int S>
-__global__ void __launch_bounds__(2 * S * 32) mv8w_k(const uint4* __restrict__ w, const uint16_t* __restrict__ s, const uint4* __restrict__ x, const float4* __restrict__ e, float* __restrict__ y, int rows, int k, int t, uint32_t base, int round) {
-#if TC
-    __shared__ float red[2 * (S - 1)][32][P * 4];
-    constexpr int A = 4;   // groups asked for ahead
-    const int id = threadIdx.x, lane = id & 31, wid = id >> 5, G = k / 32, q = lane & 3, band = blockIdx.x * 2 + wid / S, part = wid % S, g = lane >> 2;
-    float o[P][4] = {};
-    if (band * 16 < rows) {
-        const int from = part * (G / S), to = from + G / S;
-        const uint4* wp = w + (size_t) band * G * 32 + lane;
-        const uint16_t* sp = s + (size_t) band * 8 * G + g * G;
-        uint4 wn[A], xn[P][A];
-        float4 en[P][A];
-        uint2 sn = *(const uint2*) (sp + from);
-        auto ask = [&](int c) {
-#pragma unroll
-            for (int i = 0; i < A; ++i) {
-                wn[i] = wp[(size_t) (c + i) * 32];
-#pragma unroll
-                for (int p = 0; p < P; ++p) xn[p][i] = x[(size_t) (p * G + c + i) * 32 + lane], en[p][i] = e[(size_t) (p * G + c + i) * 4 + q];
-            }
-        };
-        ask(from);
-        for (int c = from; c < to; c += A) {
-            uint4 wc[A], xc[P][A];
-            float4 ec[P][A];
-            const uint2 sc = sn;
-#pragma unroll
-            for (int i = 0; i < A; ++i) {
-                wc[i] = wn[i];
-#pragma unroll
-                for (int p = 0; p < P; ++p) xc[p][i] = xn[p][i], ec[p][i] = en[p][i];
-            }
-            if (c + A < to) ask(c + A), sn = *(const uint2*) (sp + c + A);
-#pragma unroll
-            for (int i = 0; i < A; ++i) {
-                const uint32_t v[4] = {wc[i].x, wc[i].y, wc[i].z, wc[i].w}, h = (i < 2 ? sc.x : sc.y) >> (16 * (i & 1));
-                const float s0 = scale8(h, base), s1 = scale8(h >> 8, base);
-#pragma unroll
-                for (int p = 0; p < P; ++p) {
-                    const uint32_t b[4] = {xc[p][i].x, xc[p][i].y, xc[p][i].z, xc[p][i].w};
-                    const float4 f = ec[p][i];
-                    float a[4] = {f.z, f.w, f.z, f.w};
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) mma1(a, (v[j] & 0x00ff00ffu) | 0x64006400u, ((v[j] >> 8) & 0x00ff00ffu) | 0x64006400u, b[j]);
-                    o[p][0] = fmaf(a[0] * s0, f.x, o[p][0]), o[p][1] = fmaf(a[1] * s0, f.y, o[p][1]), o[p][2] = fmaf(a[2] * s1, f.x, o[p][2]), o[p][3] = fmaf(a[3] * s1, f.y, o[p][3]);
-                }
-            }
-        }
-    }
-    if (part)
-#pragma unroll
-        for (int i = 0; i < P * 4; ++i) red[wid / S * (S - 1) + part - 1][lane][i] = o[i >> 2][i & 3];
-    __syncthreads();
-    if (part) return;
-#pragma unroll
-    for (int p = 0; p < S - 1; ++p)
-#pragma unroll
-        for (int i = 0; i < P * 4; ++i) o[i >> 2][i & 3] += red[wid / S * (S - 1) + p][lane][i];
-#pragma unroll
-    for (int i = 0; i < P * 4; ++i) {
-        const int u = (i >> 2) * 8 + 2 * q + (i & 1), r = band * 16 + g + ((i >> 1) & 1) * 8;
-        if (u < t && r < rows) y[(size_t) u * rows + r] = round ? bf(o[i >> 2][i & 3]) : o[i >> 2][i & 3];
-    }
-#endif
-}
-// The output layer in two passes (NM36): the 8-bit matrix lies there as two planes, the upper four bits of every byte and the lower four. This kernel is `mv8_k` on the upper
+// The output layer in two passes (NM36): the 8-bit matrix lies there as two planes, the upper four bits of every byte and the lower four. This kernel is a product with 8-bit weights on the upper
 // plane alone, half the bytes: v = 16 hi + lo - 128 counts as 16 hi + 7.5 - 128. What is missing, sum (lo - 7.5) x scale, behaves like noise with the deviation
 // sqrt(16^2 / 12 sum over groups of scale^2 |x|^2) (measured on the model: at most 5.7 of those in 67 million values); wide = SIGMAS of them. most[t] = the largest
 // y - wide of the row, as a sortable integer: only values with y + wide >= most can be the largest, and `refine_k` computes those exactly.
-// Planes: [band][group][lane] 8 bytes; a byte of the first word holds word 0's nibble (high) and word 1's (low) of `mv8_k`'s layout, of the second words 2 and 3.
+// Planes: [band][group][lane] 8 bytes; a byte of the first word holds word 0's nibble (high) and word 1's (low) of `pack8`'s layout, of the second words 2 and 3.
 constexpr float SIGMAS = 10.f;
 __device__ __forceinline__ int sortable(float v) { const int b = __float_as_int(v); return b < 0 ? b ^ 0x7fffffff : b; }
 template <int T>
@@ -653,7 +566,7 @@ __global__ void __launch_bounds__(256) mv4_k(const uint2* __restrict__ w, const 
     }
 #endif
 }
-// `mv4_k` for five to eight rows, as `mv8w_k` is `mv8_k` for many: the same bits.
+// `mv4_k` for five to eight rows, whose inputs are packed first (in8.cuh): the same bits.
 __global__ void __launch_bounds__(256) mv4w_k(const uint2* __restrict__ w, const uint16_t* __restrict__ s, const uint4* __restrict__ x, const float4* __restrict__ e, const float2* __restrict__ sq, float* __restrict__ y, float* __restrict__ wide,
                                               int* most, int* low, int rows, int T, uint32_t base) {
 #if TC
@@ -754,6 +667,18 @@ __global__ void __launch_bounds__(256) kth_k(const int* __restrict__ low, int n,
         __syncthreads();
     }
     if (id == 0) most[blockIdx.x] = (int) (cur ^ 0x80000000u);
+}
+// A row's codes are whole bytes of words it shares with the row eight further, so rows can be written side by side.
+__global__ void __launch_bounds__(256) head_copy_k(uint8_t* hi, uint8_t* lo, uint8_t* s, int* names, const int* at) {
+    constexpr int G = 3072 / 32;
+    const int from = at[3 * blockIdx.x], to = at[3 * blockIdx.x + 1], a = from % 16 / 8, b = to % 16 / 8;
+    for (int i = threadIdx.x; i < G * 8; i += 256) {
+        // word i % 8 of group i / 8, in both planes
+        const size_t x = ((((size_t) (from / 16) * G + i / 8) * 32 + from % 8 * 4) * 2 + i % 8) * 4, y = ((((size_t) (to / 16) * G + i / 8) * 32 + to % 8 * 4) * 2 + i % 8) * 4;
+        hi[y + b] = hi[x + a], hi[y + b + 2] = hi[x + a + 2], lo[y + b] = lo[x + a], lo[y + b + 2] = lo[x + a + 2];
+        if (i < G) s[(((size_t) (to / 16) * 8 + to % 8) * G + i) * 2 + b] = s[(((size_t) (from / 16) * 8 + from % 8) * G + i) * 2 + a];
+    }
+    if (threadIdx.x == 0) names[to] = at[3 * blockIdx.x + 2];
 }
 __global__ void __launch_bounds__(256) refine_k(const uint2* __restrict__ lo, const uint16_t* __restrict__ s, const float* __restrict__ x, float* __restrict__ y, const float* __restrict__ wide,
                                                 const int* __restrict__ most, int rows, int T, uint32_t base, int all) {
@@ -996,39 +921,32 @@ __global__ void __launch_bounds__(1024) select3_k(const float* __restrict__ scor
 extern "C" {
 int nemo_matvec(const uint32_t* w, const uint8_t* sc, const float* x, float* y, int rows, int k, int t, int round, void* s);
 int nemo_has_tc() { return wm_cc() >= 75; }
-// x at 8 bytes, k a multiple of 256
-int nemo_matvec8(const uint32_t* w, const uint8_t* sc, const float* x, float* y, int rows, int k, int t, uint32_t base, int round, void* s) {
-    if (k % 256 || k > 6144 || (size_t) x % 8) return (int) cudaErrorInvalidValue;
-    const int most = k > 3072 ? 3 : 4;   // shared memory
-    for (int r = 0; r < t;) {
-        const int n = min(most, t - r);
-        const float* xr = x + (size_t) r * k;
-        float* yr = y + (size_t) r * rows;
-#define MV8S(T, S, K) mv8_k<T, S, K><<<blocks(rows, 32), 64 * S, 0, AT(s)>>>((const uint4*) w, (const uint16_t*) sc, xr, yr, rows, k, base, round)
-#define MV8(T, K) (k % 512 ? MV8S(T, 2, K) : MV8S(T, 4, K))
-        if (k > 3072) n == 1 ? MV8(1, 6144) : n == 2 ? MV8(2, 6144) : MV8(3, 6144);
-        else n == 1 ? MV8(1, 3072) : n == 2 ? MV8(2, 3072) : n == 3 ? MV8(3, 3072) : MV8(4, 3072);
-#undef MV8
-#undef MV8S
-        r += n;
-    }
+// inputs for nemo_mul8 out of plain ones; x at 8 bytes
+int nemo_pack8(const float* x, uint32_t* p, int k, int t, void* s) {
+    if (k % 256 || (size_t) x % 8) return (int) cudaErrorInvalidValue;
+    prep8_k<<<t, 256, 0, AT(s)>>>(x, (uint4*) p, in8_sums(p, k, t), nullptr, 1152.f, k, t);
     return (int) cudaGetLastError();
 }
-// as nemo_matvec8, up to 16 rows from one read of the matrix; tmp: 16 bytes aligned, t rounded up to 8 times k / 2 words, then as many times k / 8
-int nemo_matvec8w(const uint32_t* w, const uint8_t* sc, const float* x, float* y, int rows, int k, int t, uint32_t base, int round, uint32_t* tmp, void* s) {
-    if (k % 256 || (size_t) x % 8 || t > 16) return (int) cudaErrorInvalidValue;
-    const int n = (t + 7) / 8 * 8;
-    float* e = (float*) (tmp + (size_t) n * (k / 2));
-    prep8_k<<<n, 256, 0, AT(s)>>>(x, (uint4*) tmp, e, nullptr, 1152.f, k, t);
-#define MV8W(P, S) mv8w_k<P, S><<<blocks(rows, 32), 64 * S, 0, AT(s)>>>((const uint4*) w, (const uint16_t*) sc, (const uint4*) tmp, (const float4*) e, y, rows, k, t, base, round)
-    if (k % 512) n == 8 ? MV8W(1, 2) : MV8W(2, 2);
-    else n == 8 ? MV8W(1, 4) : MV8W(2, 4);
-#undef MV8W
+// t <= 16 rows of packed inputs through one matrix, or through two at once (rows2 > 0)
+int nemo_mul8(const uint32_t* w, const uint8_t* sc, float* y, int rows, uint32_t base, int round, const uint32_t* w2, const uint8_t* sc2, float* y2, int rows2, uint32_t base2, int round2,
+              uint32_t* p, int k, int t, void* s) {
+    if (k % 256 || t < 1 || t > 16) return (int) cudaErrorInvalidValue;
+    const By8 a = {(const uint4*) w, (const uint16_t*) sc, y, rows, base, round}, b = {(const uint4*) w2, (const uint16_t*) sc2, y2, rows2, base2, round2};
+    const float4* e = (const float4*) in8_sums(p, k, t);
+    const int n = blocks(rows, 16) + blocks(rows2, 16);
+    if (t <= 4) mul8_k<12, 1, true><<<n, 384, 0, AT(s)>>>(a, b, (const uint4*) p, e, k, t);
+    else if (t <= 8) mul8_k<12, 1, false><<<n, 384, 0, AT(s)>>>(a, b, (const uint4*) p, e, k, t);
+    else mul8_k<8, 2, false><<<n, 256, 0, AT(s)>>>(a, b, (const uint4*) p, e, k, t);
     return (int) cudaGetLastError();
 }
-// `mv8_k`'s product in two passes, up to eight rows of 3072 at a time; `lo` words behind w: the lower plane. y: the largest value of each row and all that came near it are exact.
+// The output layer's product in two passes, up to eight rows of 3072 at a time; `lo` words behind w: the lower plane. y: the largest value of each row and all that came near it are exact.
+// at [n][3]: row `from` of the output layer copied over row `to`, which is token names[to]
+int nemo_head_copy(uint32_t* w, size_t lo, uint8_t* sc, int* names, const int* at, int n, void* s) {
+    if (n > 0) head_copy_k<<<n, 256, 0, AT(s)>>>((uint8_t*) w, (uint8_t*) (w + lo), sc, names, at);
+    return (int) cudaGetLastError();
+}
 int nemo_head(const uint32_t* w, size_t lo, const uint8_t* sc, const float* x, float* y, float* wide, int* most, int rows, int t, uint32_t base, int top, uint32_t* tmp, void* s) {
-    // top: 0 = every logit exact, 1 = the largest, k = the k largest. most: 8 values, for k > 1 BARS a row behind them. tmp, for t > 4: as nemo_matvec8w's
+    // top: 0 = every logit exact, 1 = the largest, k = the k largest. most: 8 values, for k > 1 BARS a row behind them. tmp, for t > 4: packed inputs
     if ((size_t) x % 8 || top < 0 || (top > 1 && blocks(rows, 32) > BARS)) return (int) cudaErrorInvalidValue;
     int* low = top > 1 ? most + 8 : nullptr;
     const uint2* hi = (const uint2*) w;

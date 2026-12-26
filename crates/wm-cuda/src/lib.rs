@@ -10,7 +10,7 @@ mod sys {
     use super::*;
     extern "C" {
         pub fn cudaSetDevice(d: c_int) -> c_int;
-        pub fn cudaStreamCreate(s: *mut *mut c_void) -> c_int;
+        pub fn cudaStreamCreateWithPriority(s: *mut *mut c_void, flags: u32, priority: c_int) -> c_int;
         pub fn cudaStreamSynchronize(s: *mut c_void) -> c_int;
         pub fn cudaStreamBeginCapture(s: *mut c_void, mode: c_int) -> c_int;
         pub fn cudaStreamEndCapture(s: *mut c_void, g: *mut *mut c_void) -> c_int;
@@ -366,6 +366,22 @@ pub fn set_side(on: bool) {
     }
 }
 
+thread_local!(static FRONT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+static FRONT_STREAMS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// This thread launches on a third stream of each device, whose kernels go before those of all others after `main_first`. Only for kernels without scratch of their own.
+pub fn set_front(on: bool) {
+    FRONT.with(|c| c.set(on));
+}
+
+/// The priority of all streams but the side ones made from now on, and of their kernels in graphs captured from now on; 0 unless `main_first`.
+static FIRST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// Kernels of the side streams (`set_side`) get only the room the others leave. To be called before any stream is made; `WM_FIRST=0`: no difference.
+pub fn main_first() {
+    if std::env::var("WM_FIRST").as_deref() != Ok("0") {
+        FIRST.store(-1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The stream every wrapper launches on: one blocking stream per device (created on first use; it orders with the
 /// legacy default stream, so synchronous copies stay correct), which unlike the legacy stream can be captured into a
 /// CUDA graph. `WM_LEGACY_STREAM=1` uses the legacy default stream instead.
@@ -375,14 +391,16 @@ pub fn cur_stream() -> *mut c_void {
         return std::ptr::null_mut();
     }
     let d = CUR_DEV.with(|c| c.get()) as usize;
-    let mut v = if SIDE.with(|c| c.get()) { SIDE_STREAMS.lock().unwrap() } else { STREAMS.lock().unwrap() };
+    let (front, side) = (FRONT.with(|c| c.get()), SIDE.with(|c| c.get()));
+    let mut v = if front { &FRONT_STREAMS } else if side { &SIDE_STREAMS } else { &STREAMS }.lock().unwrap();
     if v.len() <= d {
         v.resize(d + 1, 0);
     }
     if v[d] == 0 {
         let mut st = std::ptr::null_mut();
+        let first = FIRST.load(std::sync::atomic::Ordering::Relaxed) * if front { 2 } else { !side as i32 };
         // SAFETY: creates a stream on the current device (set_device has made d current on this thread).
-        unsafe { sys::cudaStreamCreate(&mut st) };
+        unsafe { sys::cudaStreamCreateWithPriority(&mut st, 0, first) };
         v[d] = st as usize;
     }
     v[d] as *mut c_void
@@ -464,7 +482,9 @@ pub fn capture_end() -> Result<Graph> {
     let mut g = std::ptr::null_mut();
     ck(unsafe { sys::cudaStreamEndCapture(cur_stream(), &mut g) })?;
     let mut exec = std::ptr::null_mut();
-    ck(unsafe { sys::cudaGraphInstantiate(&mut exec, g, 0) })?;
+    // 8 = cudaGraphInstantiateFlagUseNodePriority: a captured kernel has its stream's
+    let flags = if FIRST.load(std::sync::atomic::Ordering::Relaxed) != 0 { 8 } else { 0 };
+    ck(unsafe { sys::cudaGraphInstantiate(&mut exec, g, flags) })?;
     Ok(Graph { exec, g })
 }
 impl Graph {
@@ -864,7 +884,7 @@ impl Event {
 /// while the process runs prompts; cheap.
 pub fn stream_new() -> Result<*mut c_void> {
     let mut st = std::ptr::null_mut();
-    ck(unsafe { sys::cudaStreamCreate(&mut st) })?;
+    ck(unsafe { sys::cudaStreamCreateWithPriority(&mut st, 0, FIRST.load(std::sync::atomic::Ordering::Relaxed)) })?;
     Ok(st)
 }
 /// Streams of their own on the current device, created once: 0 = `PipeXchg` uploads (T019), 1 = prompt staging (T020).

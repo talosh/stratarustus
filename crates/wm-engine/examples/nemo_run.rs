@@ -1,7 +1,7 @@
 //! NemoChonk on two cards: checks each block against the CPU reference (`--check N`: the first N tokens of the first prompt), then answers every prompt greedily,
 //! once per card size (`--cards 24576,16384`, MiB; the model is loaded once), and prints speed, share of experts in VRAM and the reply's tokens.
 //! nemo_run [--devs 0,1] [--check N] [--gen N] [--ctx N] [--cards MIB,..] [--rounds N] [--drafts N,..] [--uses FILE] --ids 1,2,3 [--ids ..] SHARD.gguf... [DRAFTER.gguf]
-//! `--tier HL:GAIN:SPARE[:GATE]` (repeatable): the same with each of these settings of the expert tier.
+//! `--tier HL:GAIN:SPARE[:FIRST[:GATE]]` (repeatable): the same with each of these settings of the expert tier.
 //! `--chunk N`: prompts are read N tokens at a time (all but the last token) when they have more than 256, not in windows; `--agree N`: the first N tokens of the first prompt read both ways, and what follows compared.
 //! `--read N,..`: only reads every prompt in chunks of each size, `--rounds` times, prompt after prompt, on cards of `--cards` (first value).
 //! `--sweep 'A=1 B=2,A=3'`: with `--read`, every read once under each of these environments.
@@ -211,12 +211,14 @@ fn main() -> Result<(), String> {
                     }
                     let copied = copier.as_mut().map_or(vec![], |c| c.next(&copy_sizes()));
                     let (given, d) = if !copied.is_empty() { (1, 0) } else if n < 2 { (1, drafts[0] as usize) } else { (n as usize, 0) };
+                    let began = Instant::now();
                     let w = en.window(&mut st, &[&ids[at..at + given], &copied].concat(), Ask { drafts: d, best: true, ..Ask::default() })?;
+                    let took = began.elapsed().as_secs_f64() * 1e3;
                     // WM_DRAFTS=1: one token at a time, with what the drafter would have said there
                     let single = std::env::var("WM_DRAFTS").is_ok();
                     let keep = if single { 1 } else { given + (given..w.rows).take_while(|&i| w.tokens[i] == ids[at + i]).count() };
                     if single {
-                        println!("draft {at} {} {:?} {:?}", w.rows, &st.sure()[..d], (0..d).map(|i| (w.tokens[1 + i] == ids[at + 1 + i]) as u8).collect::<Vec<_>>());
+                        println!("draft {at} {} {:?} {:?}", w.rows, &st.sure()[..w.rows - 1], &w.tokens[1..]);
                     }
                     st.keep(keep);
                     if let Some(c) = &mut copier {
@@ -224,7 +226,7 @@ fn main() -> Result<(), String> {
                         c.push(&ids[at + 1..][..keep]);
                     }
                     if std::env::var("WM_YIELD").is_ok() {
-                        println!("yield {at} {} {keep}", w.rows);
+                        println!("yield {at} {} {keep} {took:.2} {} {}", w.rows, w.passes, copied.len());
                     }
                     if k >= 8 {
                         (wins, toks) = (wins + 1, toks + keep);
@@ -254,7 +256,7 @@ fn main() -> Result<(), String> {
         }
         let sets = if tiers.is_empty() { vec![None] } else { tiers.iter().map(Some).collect() };
         for (r, &d, set, (least, most)) in (0..rounds).flat_map(|r| drafts.iter().map(move |d| (r, d))).flat_map(|(r, d)| sets.iter().map(move |s| (r, d, *s))).flat_map(|(r, d, s)| copy.iter().map(move |&n| (r, d, s, n))) {
-            if let Some(v) = set { en.tune(v[0], v[1], v[2] as usize) }
+            if let Some(v) = set { en.tune(v[0], v[1], v[2] as usize, v.get(3).copied().unwrap_or(4.0)) }
             let (mut tok, mut sec, mut wins) = (0, 0.0, 0usize);
             // WM_NEMO_SAMPLE=T:K:P: replies drawn at temperature T from the K most likely tokens, cut at P; "-": greedy; several with / between them: one a round, in turn
             let how = std::env::var("WM_NEMO_SAMPLE").unwrap_or("-".into());
@@ -267,7 +269,7 @@ fn main() -> Result<(), String> {
             for (p, ids) in prompts.iter().enumerate() {
                 let mut st = en.new_state(ctx)?;
                 st.follow &= d > 0;
-                if let Some(g) = set.and_then(|v| v.get(3)) { st.gate = *g as f32 }
+                if let Some(g) = set.and_then(|v| v.get(4)) { st.cuts[0] = *g as f32 }
                 let (mut next, t) = (0, Instant::now());
                 let mut ids = &ids[..];
                 // for a few tokens the slots lent and refilled cost the reply more than the chunk saves

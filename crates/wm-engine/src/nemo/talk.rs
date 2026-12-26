@@ -83,7 +83,7 @@ impl Nemo<'_> {
             self.on(c)?;
             let s = &mut st.side[c];
             // SAFETY: buffers of the state, large enough for a row; no window runs
-            unsafe { self.cards[c].head.run(s.fin.as_ptr().add(r * DIM), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), VOCAB / 2, 1, 0, s.wide_x.as_mut_ptr()).map_err(e)? };
+            unsafe { self.cards[c].head.run(s.fin.as_ptr().add(r * DIM), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), self.cards[c].head.extra(), VOCAB / 2, 1, 0, s.wide_x.as_mut_ptr()).map_err(e)? };
             cu::copy_d2h_async(&s.head_h, 0, &s.head, VOCAB / 2).map_err(e)?;
         }
         for c in 0..2 {
@@ -182,7 +182,7 @@ impl Nemo<'_> {
             return Ok(());
         }
         let (side, loan) = self.sides(st.cap)?;
-        (st.side, st.loan) = (side, Some(loan));
+        (st.side, st.loan, st.marks) = (side, Some(loan), 0);
         let list = [Self::held(st, 0), Self::held(st, 1)];
         let aside = st.aside.take().unwrap();
         std::thread::scope(|t| {

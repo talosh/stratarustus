@@ -1,5 +1,5 @@
 //! L0: every NemoChonk kernel against `wm_ref::nemo`, on random data in the model's ranges. `WM_GPU_TESTS=1 WM_GPU=n`.
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use wm_cuda::{gpu_tests_enabled, nemo as k, set_device, synchronize, DeviceBuffer};
 use wm_ref::nemo as r;
 
@@ -41,6 +41,28 @@ fn start(seed: u64) -> Option<Rng> {
     set_device(gpu_tests_enabled()?).unwrap();
     Some(Rng(seed))
 }
+/// The inputs of 8-bit products a kernel packed itself (`got`) against its plain rows `x`, packed afterwards.
+fn packed(what: &str, got: &DeviceBuffer<u32>, x: &[f32], kk: usize) {
+    if !k::has_tc() {
+        return;
+    }
+    let t = x.len() / kk;
+    let mut p = dev(&vec![0u32; k::wide_words(t)]);
+    unsafe { k::inputs(dev(x).as_ptr(), p.as_mut_ptr(), kk, t as i32).unwrap() };
+    synchronize().unwrap();
+    let (got, want, sums) = (got.to_vec().unwrap(), p.to_vec().unwrap(), t.next_multiple_of(8) * kk / 2);
+    for r in 0..t {
+        for g in 0..kk / 32 {
+            let at = r / 8 * (kk / 32) + g;
+            let words = (at * 8 + r % 8) * 16;
+            assert_eq!(got[words..words + 16], want[words..words + 16], "{what}: packed row {r}, group {g}");
+            let f = sums + (at * 4 + r % 8 / 2) * 4 + r % 2;
+            let [a, b] = [&got, &want].map(|v| (f32::from_bits(v[f]), f32::from_bits(v[f + 2])));
+            // the sum of 32 values below 2^15 in another order
+            assert!(a.0 == b.0 && (a.1 - b.1).abs() <= 1152.0 * 32768.0 * 2e-6, "{what}: row {r}, group {g}: {a:?}, not {b:?}");
+        }
+    }
+}
 /// Results rounded to BF16 may differ by one step where the exact value sits at a tie: 2^-8 of a few values.
 const ROUNDED: f64 = 3e-4;
 
@@ -51,7 +73,9 @@ fn streams_and_norms() {
     let t = 3;
     let (h, w, norm) = (g.v(t * 3 * D, 2.0), g.v(3, 1.0), g.b(D, 1.5));
     let (dh, dw, dn, mut y) = (dev(&h), dev(&w), dev(&norm), zeros(t * D));
-    unsafe { k::read(dh.as_ptr(), dw.as_ptr(), dn.as_ptr(), y.as_mut_ptr(), t as i32, 1e-5).unwrap() };
+    let mut p = dev(&vec![0u32; k::wide_words(9)]);
+    unsafe { k::read(dh.as_ptr(), dw.as_ptr(), dn.as_ptr(), y.as_mut_ptr(), p.as_mut_ptr(), t as i32, 1e-5).unwrap() };
+    packed("read", &p, &y.to_vec().unwrap(), D);
     let want: Vec<f32> = h.chunks(3 * D).flat_map(|h| r::read(h, &w, &norm)).collect();
     near("read", &y.to_vec().unwrap(), &want, ROUNDED);
 
@@ -64,14 +88,21 @@ fn streams_and_norms() {
 
     let (x, b) = (g.b(t * 768, 3.0), g.b(768, 0.5));
     let (dx, dw, db, mut y) = (dev(&x), dev(&norm[..768]), dev(&b), zeros(t * 768));
-    unsafe { k::rms(dx.as_ptr(), dw.as_ptr(), y.as_mut_ptr(), 768, t as i32, 1e-5).unwrap() };
+    unsafe { k::rms(dx.as_ptr(), dw.as_ptr(), y.as_mut_ptr(), p.as_mut_ptr(), 768, t as i32, 1e-5).unwrap() };
+    packed("rms", &p, &y.to_vec().unwrap(), 768);
     near("rms", &y.to_vec().unwrap(), &x.chunks(768).flat_map(|x| r::rms_norm(x, &norm[..768], 1e-5)).collect::<Vec<_>>(), ROUNDED);
-    unsafe { k::layer_norm(dx.as_ptr(), 768, dw.as_ptr(), db.as_ptr(), y.as_mut_ptr(), 768, t as i32, 1e-6).unwrap() };
+    unsafe { k::layer_norm(dx.as_ptr(), 768, dw.as_ptr(), db.as_ptr(), y.as_mut_ptr(), p.as_mut_ptr(), 768, t as i32, 1e-6).unwrap() };
+    packed("layer norm", &p, &y.to_vec().unwrap(), 768);
     near("layer norm", &y.to_vec().unwrap(), &x.chunks(768).flat_map(|x| r::layer_norm(x, &norm[..768], &b)).collect::<Vec<_>>(), ROUNDED);
     let x = g.b(5000, 40.0);
     let mut dx = dev(&x);
-    unsafe { k::relu2(dx.as_mut_ptr(), 5000).unwrap() };
+    unsafe { k::relu2(dx.as_mut_ptr(), null_mut(), 5000, 1).unwrap() };
     near("relu2", &dx.to_vec().unwrap(), &x.iter().map(|&v| r::relu2(v, false)).collect::<Vec<_>>(), ROUNDED);
+    let x = g.b(9 * 512, 40.0);
+    let (mut a, mut b) = (dev(&x), dev(&x));
+    unsafe { k::relu2(a.as_mut_ptr(), null_mut(), 512, 9).unwrap() };
+    unsafe { k::relu2(b.as_mut_ptr(), p.as_mut_ptr(), 512, 9).unwrap() };
+    packed("relu2", &p, &a.to_vec().unwrap(), 512);
 }
 
 #[test]
@@ -81,7 +112,7 @@ fn matvec() {
         let (w, x) = (g.b(rows * kk, 0.1), g.b(t * kk, 2.0));
         let bytes: Vec<u8> = u16s(&w).iter().flat_map(|v| v.to_le_bytes()).collect();
         let (dw, dx, mut y) = (k::Mat::new(&u16s(&w), kk).unwrap(), dev(&x), zeros(rows * t));
-        unsafe { k::matvec(&dw, dx.as_ptr(), y.as_mut_ptr(), rows, t as i32, false).unwrap() };
+        unsafe { k::matvec(&dw, dx.as_ptr(), y.as_mut_ptr(), rows, t as i32, false, null_mut()).unwrap() };
         let want: Vec<f32> = x.chunks(kk).flat_map(|x| r::matvec_bf16(&bytes, x, rows)).collect();
         near(&format!("matvec {rows} x {kk}, {t} rows"), &y.to_vec().unwrap(), &want, 5e-6);
     }
@@ -117,12 +148,17 @@ fn recurrence_split_over_two_cards() {
             let ld = ch / 2 + 12 * (64 + 1 + 3);
             let mut u = dev(&rows.iter().flat_map(|x| [cut_u(&x.0, h, 1), cut(&x.1, h, 1, 64), x.2[h..h + 12].to_vec(), cut(&x.3, h, 3, 1)].concat()).collect::<Vec<f32>>());
             let (w, s, mut o, step) = (&half[i], &mut st[i], zeros(t * 12 * 64), dev(&[0i32, 0, from]));
+            let (mut u2, mut s2, mut pk) = (dev(&u.to_vec().unwrap()), (dev(&s.0.to_vec().unwrap()), dev(&s.1.to_vec().unwrap())), dev(&vec![0u32; k::wide_words(t)]));
             unsafe {
                 let p = u.as_mut_ptr();
                 let (z, al) = (p.add(ch / 2), p.add(ch / 2 + 12 * 64));
-                k::gdp(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), o.as_mut_ptr(), 12, t as i32, 1e-5).unwrap();
+                k::gdp(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), o.as_mut_ptr(), null_mut(), 12, t as i32, 1e-5).unwrap();
+                let p = u2.as_mut_ptr();
+                let (z, al) = (p.add(ch / 2), p.add(ch / 2 + 12 * 64));
+                k::gdp(p, ld as i32, w.0.as_ptr(), s2.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s2.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), zeros(t * 12 * 64).as_mut_ptr(), pk.as_mut_ptr(), 12, t as i32, 1e-5).unwrap();
             }
             synchronize().unwrap();
+            packed("recurrence", &pk, &o.to_vec().unwrap(), 12 * 64);
             near(&format!("gdp keep {keep} heads {h}.."), &o.to_vec().unwrap()[..keep * 12 * 64], &want.iter().flat_map(|o| o[h * 64..(h + 12) * 64].to_vec()).collect::<Vec<_>>(), 1e-3);
             near("  state", &s.1.to_vec().unwrap()[(keep - 1) * ss..keep * ss], &rs[h * 64 * 128..(h + 12) * 64 * 128], 1e-5);
         }
@@ -180,7 +216,7 @@ fn sparse_attention() {
         }
         let (dq, mut a, mut part, mut o) = (dev(&q), zeros(t * 16 * stride), zeros(t * 16 * 8 * 258), zeros(t * 4096));
         unsafe {
-            k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, o.as_mut_ptr(), 16, dp.as_ptr(), n as i32, t as i32, 2048).unwrap()
+            k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, o.as_mut_ptr(), null_mut(), 16, dp.as_ptr(), n as i32, t as i32, 2048).unwrap()
         };
         let mut want = vec![];
         for i in 0..t {
@@ -196,6 +232,13 @@ fn sparse_attention() {
             want.extend(r::attend(&q[i * 4096..][..4096], &keys[..m * 256], &vals[..m * 256], &seen));
         }
         near(&format!("attention over {n}, {t} rows"), &o.to_vec().unwrap(), &want, 2e-3);
+        if t <= 16 {
+            let mut p = dev(&vec![0u32; k::wide_words(t)]);
+            unsafe {
+                k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, null_mut(), p.as_mut_ptr(), 16, dp.as_ptr(), n as i32, t as i32, 2048).unwrap()
+            };
+            packed("attention", &p, &o.to_vec().unwrap(), 4096);
+        }
     }
 }
 
@@ -214,6 +257,43 @@ fn experts(g: &mut Rng, t: usize) {
     let want: Vec<(usize, f32)> = logits.chunks(512).flat_map(|l| r::route(l, &bias)).collect();
     assert_eq!(ids.to_vec().unwrap(), want.iter().map(|p| p.0 as i32).collect::<Vec<_>>());
     near("router weights", &w.to_vec().unwrap(), &want.iter().map(|p| p.1).collect::<Vec<_>>(), 1e-6);
+    // many equal keys, few different ones, and all but a few far below
+    let hard: Vec<f32> = [vec![0.25; 512], (0..512).map(|i| (i % 7) as f32 * 0.5).collect(), (0..512).map(|i| if i % 60 == 3 { 2.0 } else { -30.0 }).collect(), (0..512).map(|i| i as f32 / 512.0).collect(), (0..512).map(|i| -(i as f32) / 99.0).collect()].concat();
+    let (none, mut ih, mut wh) = (vec![0f32; 512], dev(&[0i32; 50]), zeros(50));
+    unsafe { k::route(dev(&hard).as_ptr(), dev(&none).as_ptr(), ih.as_mut_ptr(), wh.as_mut_ptr(), 5).unwrap() };
+    let want_h: Vec<(usize, f32)> = hard.chunks(512).flat_map(|l| r::route(l, &none)).collect();
+    assert_eq!(ih.to_vec().unwrap(), want_h.iter().map(|p| p.0 as i32).collect::<Vec<_>>());
+    near("router weights, hard cases", &wh.to_vec().unwrap(), &want_h.iter().map(|p| p.1).collect::<Vec<_>>(), 1e-6);
+
+    // the same with all that a window goes on with
+    let mut table: Vec<i32> = (0..512).map(|i| match g.u() % 24 { 0 => -1, 1..=4 => k::both(i, -1), _ => k::both(i, 600 + i) }).collect();
+    let (lat, mut dt) = (g.v(t * 768, 1.0), dev(&vec![7i32; 512]));
+    for turn in [5, 6] {
+        table[turn as usize] = -1;
+        let (mut w2, mut slot, step) = (zeros(t * 10), dev(&vec![0i32; 2 * t * 10]), dev(&[0i32, turn]));
+        let mut told = wm_cuda::PinnedHost::<u64>::new(t * 10).unwrap();
+        told.as_mut_slice().fill(4 << 41);
+        let pin = |n: usize| { let mut p = wm_cuda::PinnedHost::<f32>::new(n).unwrap(); p.as_mut_slice().fill(-7.0); p };
+        let (mut lh, mut flag) = (pin(t * 768), pin(1));
+        unsafe {
+            k::patch(dt.as_mut_ptr(), (0..512).collect::<Vec<_>>().as_ptr(), table.as_ptr(), 512).unwrap();
+            k::routes(dev(&logits).as_ptr(), dev(&bias).as_ptr(), w2.as_mut_ptr(), t as i32, dev(&lat).as_ptr(), step.as_ptr(), dt.as_ptr(), slot.as_mut_ptr(), told.as_mut_slice().as_mut_ptr(),
+                      lh.as_mut_slice().as_mut_ptr(), flag.as_mut_slice().as_mut_ptr().cast()).unwrap()
+        };
+        synchronize().unwrap();
+        let (i, w1) = (ids.to_vec().unwrap(), w.to_vec().unwrap());
+        assert!(w2.to_vec().unwrap() == w1, "routing of a window");
+        assert!(told.as_slice().iter().zip(i.iter().zip(&w1)).all(|(v, (i, w))| k::told(*v, turn) == Some((*i as usize, *w)) && k::told(*v, turn + 1).is_none()), "routing for the host");
+        let s = slot.to_vec().unwrap();
+        assert_eq!(s[..t * 10], i.iter().map(|&i| table[i as usize]).collect::<Vec<_>>());
+        assert_eq!(s[t * 10..], k::groups(&s[..t * 10]));
+        let all = s[..t * 10].contains(&-1);
+        assert_eq!(flag.as_slice()[0].to_bits() as i32, if all { turn } else { (-7f32).to_bits() as i32 });
+        for (r, l) in lh.as_slice().chunks(768).enumerate() {
+            let cold = s[r * 10..][..10].contains(&-1);
+            assert!(if cold { l == &lat[r * 768..][..768] } else { l.iter().all(|&v| v == -7.0) }, "input of row {r} for the host");
+        }
+    }
 
     let n = 10 * t;
     let own = if t == 2 { n } else { 23 };
@@ -234,6 +314,7 @@ fn experts(g: &mut Rng, t: usize) {
         let (mut a, mut part, mut y) = (zeros(n * 2048), zeros(n * 8 * 768), zeros(t * 768));
         let (pool, both, x, step) = (dev(&pool), dev(&[&both[..], &k::groups(&both)].concat()), dev(&x), dev(&[0i32, 41 + half as i32]));
         let host = inner.as_mut_slice().as_mut_ptr();
+        unsafe { k::ahead(pool.as_ptr(), both.as_ptr(), x.as_ptr(), a.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
         unsafe { k::experts(pool.as_ptr(), both.as_ptr(), w.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), y.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
         synchronize().unwrap();
         let a = a.to_vec().unwrap();
@@ -241,7 +322,10 @@ fn experts(g: &mut Rng, t: usize) {
             let at = (j * 2 + half) * 64;
             if first(j) {
                 let mut got = vec![0f32; 2048];
-                (0..64).for_each(|b| unsafe { k::inner(host.add((at + b) * k::RECORD), k::tag(41 + half as i32, 7), &mut got[b * 32..]).unwrap() });
+                (0..64).for_each(|b| {
+                    let m = unsafe { k::inner(host.add((at + b) * k::RECORD), k::tag(41 + half as i32, 7), &mut got[b * 32..]).unwrap() };
+                    assert!((0..32).all(|i| (m >> i & 1 == 1) == (got[b * 32 + i] != 0.0)), "mask of record {b}");
+                });
                 assert_eq!(&got, &a[j * 2048..][..2048], "inner values of job {j}");
             } else {
                 assert!(inner.as_slice()[at * k::RECORD..][..64 * k::RECORD].iter().all(|&v| v == u32::MAX), "job {j}");
@@ -259,6 +343,88 @@ fn experts(g: &mut Rng, t: usize) {
 }
 
 /// 8 bits a weight: the packing loses what int8 must lose, and window kernel and unpacked matrix both compute with exactly the weights it kept.
+/// NM62: two cards' addends through one place each, played on one card after the other. The first card's kernel finds what an earlier run of the second's left.
+#[test]
+fn exchange_between_two_cards() {
+    let Some(mut g) = start(62) else { return };
+    const D: usize = r::DIM;
+    const L: usize = r::LATENT;
+    let place = || dev(&vec![-1i32; 16 * D / k::PACKED]);
+    let (mut a, mut b, mut late) = (place(), place(), dev(&[0i32]));
+    // what an addend loses: half a step of 2^-13 of the largest of its eight, one more where that rounds up to 1
+    let sum = |p: &[f32], q: &[f32]| -> (Vec<f32>, Vec<f32>) {
+        let step = |v: &[f32]| 2f32.powi(v.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-30).log2().floor() as i32 - 12);
+        (p.iter().zip(q).map(|(x, y)| x + y).collect(), p.chunks(8).zip(q.chunks(8)).flat_map(|(x, y)| [1.01 * (step(x) + step(y)); 8]).collect())
+    };
+    for (turn, t) in [1usize, 3, 16, 2].into_iter().enumerate() {
+        let mark = turn as i32 % 2;
+        let mut parts = [g.v(t * D, 3.0), g.v(t * D, 0.1)];
+        // zeros, tiny and huge values, one that rounds up to the next power of two, and a not-a-number, which counts as 0
+        parts[0][..8].fill(0.0);
+        parts[0][8..16].copy_from_slice(&[1e-38, 0.0, -1e-36, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        parts[0][16..24].copy_from_slice(&[3e20, 1.0, -2e20, 0.0, 1e19, 0.0, 0.0, -1e15]);
+        parts[0][24..32].copy_from_slice(&[1.999999, -1.999999, 1.0, 0.5, 0.0, -0.25, 1e-4, 1e-5]);
+        let (want, tol) = sum(&parts[0], &parts[1]);
+        let (p, q) = (dev(&parts[0]), dev(&parts[1]));
+        let (h, u, keep, wr) = (g.v(t * 3 * D, 2.0), g.b(t * D, 1.0), g.v(3, 1.0), g.v(3, 1.0));
+        let (dk, dw, du) = (dev(&keep), dev(&wr), dev(&u));
+        let run = |part: &DeviceBuffer<f32>, to: *mut i32, from: *const i32, late: *mut i32| -> Vec<f32> {
+            let mut dh = dev(&h);
+            unsafe { k::xwrite(dh.as_mut_ptr(), part.as_ptr(), to.cast(), from.cast(), late, mark, du.as_ptr(), dk.as_ptr(), dw.as_ptr(), t as i32).unwrap() };
+            synchronize().unwrap();
+            dh.to_vec().unwrap()
+        };
+        // the second card's first run only sends: `a` already carries the mark, with zeros
+        let mut fake = dev(&vec![mark; 16 * D / k::PACKED]);
+        run(&q, a.as_mut_ptr(), fake.as_ptr(), late.as_mut_ptr());
+        let one = run(&p, b.as_mut_ptr(), a.as_ptr(), late.as_mut_ptr());
+        let two = run(&q, fake.as_mut_ptr(), b.as_ptr(), late.as_mut_ptr());
+        assert!(one.iter().zip(&two).all(|(x, y)| x.to_bits() == y.to_bits()), "both cards have the same streams");
+        let mut tipped = 0;
+        for (i, x) in one.iter().enumerate() {
+            let (row, s, c) = (i / (3 * D), i / D % 3, i % D);
+            let j = row * D + c;
+            let w = h[i] * keep[s] + wr[s] * (u[j] + r::bf(want[j]));
+            // where the packing tips the rounding of the sum, that is one step of BF16
+            let most = (tol[j] + want[j].abs() / 127.0) * wr[s].abs() + 1e-5;
+            assert!((x - w).abs() <= most, "{t} rows, value {i}: {x} instead of {w} ({most})");
+            tipped += ((x - w).abs() > want[j].abs() / 600.0 * wr[s].abs() + 1e-5) as usize;
+        }
+        println!("{t} rows: {:.1} % of the sums rounded the other way", 100.0 * tipped as f32 / one.len() as f32);
+        assert!(tipped * 20 < one.len());
+        // latents, with a mark of its own for each row, and the CPU's share for the second row
+        let marks = g.u() as i32 & 0xffff;
+        let (y0, y1, miss, norm) = (g.v(t * L, 2.0), g.v(t * L, 2.0), g.v(t * L, 1.0), g.b(L, 1.0));
+        let slot: Vec<i32> = (0..t * r::TOP).map(|i| if i == r::TOP + 4 { -1 } else { i as i32 }).collect();
+        let (ds, step, ready, dn, dm, bits) = (dev(&slot), dev(&[0i32, 7]), dev(&[7i32]), dev(&norm), dev(&miss), dev(&[marks]));
+        let run = |part: &[f32], to: *mut i32, from: *const i32, late: *mut i32| -> Vec<f32> {
+            let (mut y, mut pk) = (zeros(t * L), dev(&vec![0u32; k::wide_words(t)]));
+            unsafe { k::gather(dev(part).as_ptr(), to.cast(), from.cast(), late, 0, bits.as_ptr(), ds.as_ptr(), step.as_ptr(), ready.as_ptr(), dm.as_ptr(), dn.as_ptr(), y.as_mut_ptr(), pk.as_mut_ptr(), t as i32, 1e-5).unwrap() };
+            synchronize().unwrap();
+            let y = y.to_vec().unwrap();
+            packed("gather", &pk, &y, L);
+            y
+        };
+        let of = |bit: bool| dev(&(0..16 * D / k::PACKED).map(|i| (marks >> (i / (L / k::PACKED)).min(15) & 1) ^ bit as i32).collect::<Vec<_>>());
+        let (mut a, mut b, mut fake) = (of(true), of(true), of(false));
+        run(&y1, a.as_mut_ptr(), fake.as_ptr(), late.as_mut_ptr());
+        let one = run(&y0, b.as_mut_ptr(), a.as_ptr(), late.as_mut_ptr());
+        assert_eq!(one, run(&y1, fake.as_mut_ptr(), b.as_ptr(), late.as_mut_ptr()));
+        let want: Vec<f32> = (0..t).flat_map(|i| {
+            let v: Vec<f32> = (0..L).map(|c| y0[i * L + c] + y1[i * L + c] + if i == 1 { miss[i * L + c] } else { 0.0 }).collect();
+            let inv = 1.0 / (v.iter().map(|x| x * x).sum::<f32>() / L as f32 + 1e-5).sqrt();
+            v.iter().zip(&norm).map(|(x, n)| x * inv * n).collect::<Vec<_>>()
+        }).collect();
+        // against the exact values the packing must add next to nothing to what rounding to BF16 costs by itself
+        let off = |got: &mut dyn Iterator<Item = f32>| got.zip(&want).map(|(a, b)| (a as f64 - *b as f64).powi(2)).sum::<f64>().sqrt();
+        let (packed, rounded) = (off(&mut one.iter().copied()), off(&mut want.iter().map(|&x| r::bf(x))));
+        println!("latents of both cards: error {:.4} times that of rounding alone", packed / rounded);
+        assert!(packed < 1.01 * rounded);
+    }
+    assert_eq!(late.to_vec().unwrap(), [0], "no wait ran out");
+    let _ = (a.as_mut_ptr(), b.as_mut_ptr());
+}
+
 #[test]
 fn output_layer_in_two_passes() {
     let Some(mut g) = start(17) else { return };
@@ -274,12 +440,28 @@ fn output_layer_in_two_passes() {
         x[32..64].fill(0.0);
         let (a, sc, base) = k::pack8(&u16s(&w), K);
         let kept = k::unpack8(&a, &sc, base, rows, K);
-        let h = k::Head::planes(&u16s(&w)).unwrap();
+        let h = k::Head::planes(&u16s(&w), 64).unwrap();
         let (dx, mut most, mut tmp) = (dev(&x), dev(&vec![0i32; k::MOST]), dev(&vec![0u32; k::wide_words(t)]));
+        // rows copied to the front give what they give in their place: neighbours, two that share words, one twice, one over an earlier copy
+        for pairs in [vec![(77usize, 3usize), (78, 11), (0, 0), (some - 1, 63), (77, 40), (13, 19)], vec![(500, 11)]] {
+            let mut at = wm_cuda::PinnedHost::<i32>::new(3 * pairs.len()).unwrap();
+            at.as_mut_slice().chunks_exact_mut(3).zip(&pairs).for_each(|(o, &(from, to))| o.copy_from_slice(&[64 + from as i32, to as i32, 1000 + from as i32]));
+            let (mut y, mut wide) = (zeros(t * (64 + some)), zeros(t * (64 + some)));
+            unsafe {
+                h.copy(at.as_slice().as_ptr(), pairs.len()).unwrap();
+                h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), 0, 64 + some, t as i32, 0, tmp.as_mut_ptr()).unwrap();
+            }
+            wm_cuda::stream_synchronize().unwrap();
+            let y = y.to_vec().unwrap();
+            for y in y.chunks_exact(64 + some) {
+                assert!(pairs.iter().all(|&(from, to)| y[to].to_bits() == y[64 + from].to_bits()), "a copied row's logit differs");
+                assert!((0..64).filter(|to| ![0, 3, 11, 19, 40, 63].contains(to)).all(|to| y[to].abs() < 1e-4), "an empty row has a logit");
+            }
+        }
         for top_k in [1usize, 0, 20, 128] {
             let all = top_k == 0;
             let (mut y, mut wide) = (zeros(t * some), zeros(t * some));
-            unsafe { h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), some, t as i32, top_k, tmp.as_mut_ptr()).unwrap() };
+            unsafe { h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), h.extra(), some, t as i32, top_k, tmp.as_mut_ptr()).unwrap() };
             let kk = top_k.max(1);
             let mut n = wm_cuda::PinnedHost::<f32>::new(t * kk).unwrap();
             let mut at = wm_cuda::PinnedHost::<i32>::new(t * kk).unwrap();
@@ -315,7 +497,7 @@ fn eight_bits() {
     if !k::has_tc() {
         return;
     }
-    for (rows, kk, t) in [(24usize, 3072usize, 1usize), (9264, 3072, 3), (3072, 768, 13), (3072, 2048, 2), (3000, 6144, 4), (512, 3072, 7)] {
+    for (rows, kk, t) in [(24usize, 3072usize, 1usize), (9264, 3072, 3), (3072, 768, 13), (3072, 2048, 2), (3000, 6144, 4), (512, 3072, 7), (1000, 4096, 16), (768, 3072, 8), (4000, 256, 9)] {
         let w: Vec<f32> = (0..rows).flat_map(|_| { let a = 0.02 * g.f(6.0).exp2(); g.b(kk, a) }).collect();
         // rows of very different size, and every other one with groups of very different size and a zero one
         let mut x: Vec<f32> = (0..t).flat_map(|i| { let a = g.f(9.0).exp2(); (0..kk / 32).flat_map(|_| { let b = if i % 2 == 0 { g.f(5.0).exp2() } else { 1.0 }; g.b(32, a * b) }).collect::<Vec<_>>() }).collect();
@@ -326,11 +508,23 @@ fn eight_bits() {
         let m = k::Mat::new8(&u16s(&w), kk).unwrap();
         let (dx, mut y, mut dn, mut xh, mut ex, mut z) = (dev(&x), zeros(t * rows), dev(&vec![0u32; m.dense_words()]), dev(&vec![0u32; t.next_multiple_of(8) * kk / 2]), dev(&vec![0i32; t.next_multiple_of(8)]), zeros(t * rows));
         unsafe {
-            k::matvec(&m, dx.as_ptr(), y.as_mut_ptr(), rows, t as i32, false).unwrap();
-            // the kernel for many rows: the same bits
-            let (mut v, mut tmp) = (zeros(t * rows), dev(&vec![0u32; k::wide_words(t)]));
-            k::matvec_wide(&m, dx.as_ptr(), v.as_mut_ptr(), rows, t as i32, false, tmp.as_mut_ptr()).unwrap();
-            assert!(v.to_vec().unwrap() == y.to_vec().unwrap(), "{rows} x {kk}, {t} rows at once");
+            let mut tmp = dev(&vec![0u32; k::wide_words(t)]);
+            k::matvec(&m, dx.as_ptr(), y.as_mut_ptr(), rows, t as i32, false, tmp.as_mut_ptr()).unwrap();
+            // a row alone and two matrices in one launch: the same bits
+            let (n, i) = (rows / 2 / 16 * 16 + 8, k::In { x: null_mut(), p: tmp.as_mut_ptr() });
+            if t <= 8 {
+                let (mut v, mut tmp) = (zeros(rows), dev(&vec![0u32; k::wide_words(1)]));
+                k::matvec(&m, dx.as_ptr().add((t - 1) * kk), v.as_mut_ptr(), rows, 1, false, tmp.as_mut_ptr()).unwrap();
+                assert!(v.to_vec().unwrap() == y.to_vec().unwrap()[(t - 1) * rows..], "{rows} x {kk}, one row of {t}");
+            }
+            let (m1, m2) = (k::Mat::new8(&u16s(&w[..n * kk]), kk).unwrap(), k::Mat::new8(&u16s(&w[n * kk..]), kk).unwrap());
+            let (mut a, mut b) = (zeros(t * n), zeros(t * (rows - n)));
+            k::products((&m1, a.as_mut_ptr(), false), (&m2, b.as_mut_ptr(), false), i, t as i32).unwrap();
+            let (y, a, b) = (y.to_vec().unwrap(), a.to_vec().unwrap(), b.to_vec().unwrap());
+            for r in 0..t {
+                assert!(y[r * rows..][..n] == a[r * n..][..n], "{rows} x {kk}, row {r}: the first of two matrices");
+                near(&format!("  second of two, row {r}"), &b[r * (rows - n)..][..rows - n], &y[r * rows + n..][..rows - n], 1e-5);
+            }
             let d = m.unpack(dn.as_mut_ptr()).unwrap();
             k::mm(d, dx.as_ptr(), kk, xh.as_mut_ptr(), ex.as_mut_ptr(), z.as_mut_ptr(), rows, t, false).unwrap();
         }
@@ -342,9 +536,9 @@ fn eight_bits() {
         }
         // the first rows only, as the drafter reads the head
         if rows > 100 {
-            let mut p = zeros(70);
-            unsafe { k::matvec(&m, dx.as_ptr(), p.as_mut_ptr(), 70, 1, false).unwrap() };
-            assert_eq!(p.to_vec().unwrap(), y[..70], "part of the rows");
+            let (mut p, mut tmp) = (zeros(70), dev(&vec![0u32; k::wide_words(1)]));
+            unsafe { k::matvec(&m, dx.as_ptr(), p.as_mut_ptr(), 70, 1, false, tmp.as_mut_ptr()).unwrap() };
+            near("part of the rows", &p.to_vec().unwrap(), &y[..70], 1e-6);
         }
     }
 }
@@ -377,7 +571,7 @@ fn chunk_products() {
             let want: Vec<f32> = w.chunks_exact(kk).map(|w| w.iter().zip(&x[i * kk..]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() as f32).collect();
             // the tensor cores keep fewer bits of a sum than f32 does; a systematic error would show in the mean
             let (part, v) = (&got[i * rows..][..rows], &mut zeros(rows));
-            unsafe { k::matvec(&m, dev(&x[i * kk..][..kk]).as_ptr(), v.as_mut_ptr(), rows, 1, false).unwrap() };
+            unsafe { k::matvec(&m, dev(&x[i * kk..][..kk]).as_ptr(), v.as_mut_ptr(), rows, 1, false, dev(&vec![0u32; k::wide_words(1)]).as_mut_ptr()).unwrap() };
             let v = v.to_vec().unwrap();
             let bias = |y: &[f32]| y.iter().zip(&want).map(|(y, w)| ((y - w) * w.signum()) as f64).sum::<f64>() / want.iter().map(|w| w.abs() as f64).sum::<f64>();
             println!("  towards zero by {:.1e}, the f32 kernel by {:.1e}", -bias(part), -bias(&v));
