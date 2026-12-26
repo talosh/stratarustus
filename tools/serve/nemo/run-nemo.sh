@@ -8,11 +8,13 @@ P=/home/agent/stratarustus-nemo; V=$P/terminal/serve
 # reply: at 10 a third of all reading, 1.1 s a request (UR5K-25); the conversation grows 10 % faster at 2
 # ORPHAN_S=60: the job of a conversation left alone makes room for another one's after a minute (300 s: an old conversation held it for ten)
 export STRATA_SEAMLESS_PREWARM=1 STRATA_SEAMLESS_DROP_RATIO=2 STRATA_SEAMLESS_ORPHAN_S=60 STRATA_SEAMLESS_RETAIN=12288
-# When: a compaction starts at 116K of 192K and has 49K tokens of room before it must switch early (URGENT), 60K before a request waits for it (HOLD)
-export STRATA_SEAMLESS_START=118784 STRATA_SEAMLESS_URGENT=167936 STRATA_SEAMLESS_HOLD=0.91
+# When: a compaction starts at 116K of 192K and has 60K tokens of room before a request waits for it (HOLD); from URGENT on the new
+# conversation is still read beside the replies (FINISH; else the next request reads the rest itself: 40, 20, 48 and 24 s on 2026-12-26, UR5K-29)
+export STRATA_SEAMLESS_START=118784 STRATA_SEAMLESS_URGENT=167936 STRATA_SEAMLESS_HOLD=0.91 STRATA_SEAMLESS_FINISH=1
 # How fast: what is left is counted by phase with Nemo's rates in tokens per second of the engine's time (writing: 59-92 t/s at half the engine; reading:
-# a piece of 2,048 in 1.6 s, of 1,024 in 1.06); a job's own writing rate replaces the first once it is known
-export STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.25 STRATA_SEAMLESS_PACE_MAX=0.6 STRATA_SEAMLESS_PACE_PHASES=1 STRATA_SEAMLESS_GEN_TPS=80 STRATA_SEAMLESS_PF_TPS=1200
+# a piece of 2,048 in 1.6 s, of 1,024 in 1.06); a job's own writing rate replaces the first once it is known.
+# The background has at least 45 % of a reply's time: with 25 a burst of reading (33K tokens in 45 s) overtook the job (`bench/serve/seam_schedule.py`, UR5K-30)
+export STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.45 STRATA_SEAMLESS_PACE_MAX=0.75 STRATA_SEAMLESS_PACE_PHASES=1 STRATA_SEAMLESS_GEN_TPS=80 STRATA_SEAMLESS_PF_TPS=1200
 # What: the first memory is written whole (prompt v2), later ones by their changes (EDIT); no tidying pass then. MEMORY=8192: up to 12,288 tokens; with half
 # of it the model had to cut a third of the memory at once and dropped facts and decisions (UR5K-15). LIVE=1: the changes are asked for in the conversation the engine
 # holds, so that only the question is read (5K-16K tokens, not 37K-57K); a second try is made from records, as before (UR5K-26)

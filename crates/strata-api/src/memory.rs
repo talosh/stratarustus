@@ -533,23 +533,44 @@ fn numbers(t: &str) -> Vec<usize> {
     out
 }
 
-/// The changes a model wrote, and how many lines are none. A list under an ADD, or under a section's name, is more entries for that section: an update that wrote
-/// everything new that way was taken for one change, a cut-off one, and 100 messages were lost (2026-12-26 06:40).
-fn changes(text: &str) -> (Vec<Change>, usize) {
-    let (mut out, mut odd, mut open, mut begun, mut place): (Vec<Change>, _, _, _, Option<usize>) = (vec![], 0, false, false, None);
-    for line in text.lines().map(str::trim) {
+/// What a line of an update is.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Line {
+    Empty,
+    /// a section's name: what is listed under it is new there
+    Place,
+    Change,
+    /// more of the change before it
+    More,
+    Odd,
+}
+
+/// Reads an update line by line.
+#[derive(Default)]
+struct Reader {
+    list: Vec<Change>,
+    odd: usize,
+    open: bool,
+    begun: bool,
+    place: Option<usize>,
+}
+
+impl Reader {
+    fn line(&mut self, line: &str) -> Line {
         let l = line.trim_start_matches(['-', '*', '`', '>', ' ']);
+        // "3. DROP 7": the number of a list
+        let l = l.split_once(['.', ')']).filter(|(n, t)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) && names_change(t.trim_start())).map_or(l, |(_, t)| t.trim_start());
         let (word, rest) = l.split_once([' ', '\t']).unwrap_or((l, ""));
         let rest = rest.trim();
         let word = word.trim_end_matches([':', '*']);
-        begun |= matches!(word, "DROP" | "SET" | "ADD");
+        self.begun |= names_change(l);
         let made = match word {
             "DROP" => {
-                place = None;
+                self.place = None;
                 Some(numbers(rest)).filter(|n| !n.is_empty()).map(Change::Drop)
             }
             "SET" => {
-                place = None;
+                self.place = None;
                 let t = rest.trim_start_matches(['[', '#', '<']);
                 let digits = t.bytes().take_while(u8::is_ascii_digit).count();
                 let new = t[digits..].trim_start_matches([']', '>', ':', '.', ')', ' ']).trim_start_matches("- ");
@@ -560,43 +581,125 @@ fn changes(text: &str) -> (Vec<Change>, usize) {
                 let new = new.trim_start_matches(['*', ' ']).trim_start_matches("- ");
                 let k = kind(name).or_else(|| kind(rest));
                 // a section nobody knows: better among the facts than lost
-                place = Some(k.unwrap_or(4));
+                self.place = Some(k.unwrap_or(4));
                 if new.is_empty() && k.is_some() {
-                    open = false;
-                    continue;
+                    self.open = false;
+                    return Line::Place;
                 }
                 (!new.is_empty()).then(|| k.map_or_else(|| Change::Add(4, rest.to_string()), |k| Change::Add(k, new.to_string())))
             }
-            _ => {
-                let item = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).map(str::trim).filter(|t| !t.is_empty());
-                // a heading: "## Facts and numbers", "**Facts**", "Facts:". A text that starts with one is a whole memory, not changes to one
-                if let Some(k) = kind(line).filter(|_| begun && item.is_none() && line.len() < 60 && (line.starts_with(['#', '*']) || line.ends_with(':'))) {
-                    (place, open) = (Some(k), false);
-                    continue;
-                }
-                match (place, item, out.last_mut()) {
-                    (Some(k), Some(t), _) => {
-                        out.push(Change::Add(k, t.to_string()));
-                        open = true;
-                    }
-                    // the text of a change that goes on
-                    (_, _, Some(Change::Set(_, t) | Change::Add(_, t))) if open && !line.is_empty() => {
-                        t.push_str("\n  ");
-                        t.push_str(line);
-                    }
-                    _ => {
-                        open = false;
-                        odd += (!line.is_empty() && !l.is_empty()) as usize;
-                    }
-                }
-                continue;
-            }
+            _ => return self.other(line, l),
         };
-        open = !matches!(made, None | Some(Change::Drop(_)));
-        odd += made.is_none() as usize;
-        out.extend(made);
+        self.open = !matches!(made, None | Some(Change::Drop(_)));
+        self.odd += made.is_none() as usize;
+        let what = if made.is_some() { Line::Change } else { Line::Odd };
+        self.list.extend(made);
+        what
     }
-    (out, odd)
+
+    fn other(&mut self, line: &str, l: &str) -> Line {
+        let item = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).map(str::trim).filter(|t| !t.is_empty());
+        // a heading: "## Facts and numbers", "**Facts**", "Facts:". A text that starts with one is a whole memory, not changes to one
+        if let Some(k) = kind(line).filter(|_| self.begun && item.is_none() && line.len() < 60 && (line.starts_with(['#', '*']) || line.ends_with(':'))) {
+            (self.place, self.open) = (Some(k), false);
+            return Line::Place;
+        }
+        match (self.place, item, self.list.last_mut()) {
+            (Some(k), Some(t), _) => {
+                self.list.push(Change::Add(k, t.to_string()));
+                self.open = true;
+                Line::Change
+            }
+            // the text of a change that goes on
+            (_, _, Some(Change::Set(_, t) | Change::Add(_, t))) if self.open && !line.is_empty() => {
+                t.push_str("\n  ");
+                t.push_str(line);
+                Line::More
+            }
+            _ => {
+                self.open = false;
+                let empty = line.is_empty() || l.is_empty();
+                self.odd += !empty as usize;
+                if empty { Line::Empty } else { Line::Odd }
+            }
+        }
+    }
+}
+
+/// Does a line begin with one of the three words?
+fn names_change(l: &str) -> bool {
+    matches!(l.split([' ', '\t']).next().unwrap_or("").trim_end_matches([':', '*']), "DROP" | "SET" | "ADD")
+}
+
+/// The changes a model wrote, and how many lines are none. A list under an ADD, or under a section's name, is more entries for that section: an update that wrote
+/// everything new that way was taken for one change, a cut-off one, and 100 messages were lost (2026-12-26 06:40).
+fn changes(text: &str) -> (Vec<Change>, usize) {
+    let mut r = Reader::default();
+    for line in text.lines().map(str::trim) {
+        r.line(line);
+    }
+    (r.list, r.odd)
+}
+
+/// How an update by changes stopped being one.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Stray {
+    /// it thinks aloud: `ALOUD` words that are no change
+    Aloud,
+    /// it writes entries back as they are: `SAME` in a row
+    Same,
+}
+const ALOUD: usize = 60;
+const SAME: usize = 3;
+
+/// UR5K-28: an update looked at while it is being written: has it gone astray, and the length of the part before that. Twice on 2026-12-26: 3,073 words of thinking
+/// in place of a list (212 s, refused), and 22 of 31 new texts that were the old ones (half of its 6,144 tokens). `both`: look for the second as well.
+pub fn astray(shown: &str, text: &str, both: bool) -> Option<(Stray, usize)> {
+    let old: Vec<String> = entries(shown, &[]).into_iter().filter(|e| e.1 && !says_none(&e.2)).map(|e| bare(&e.2).0).collect();
+    let mut r = Reader::default();
+    // `good`: the end of the last line that did something; `half`: a DROP that may belong to a SET of the same entry, and its end
+    let (mut at, mut good, mut words, mut same) = (0, 0, 0, 0);
+    let mut half: Option<(usize, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        at += line.len();
+        let t = line.trim();
+        if !line.ends_with('\n') {
+            // being written: it counts when it is no change so far
+            let n = t.split_whitespace().count();
+            if n > 1 && !t.starts_with(['-', '*']) && !names_change(t.trim_start_matches(['`', '>', ' '])) {
+                words += if r.open { n / 2 } else { n };
+            }
+        } else {
+            let what = r.line(t);
+            let set = match r.list.last() {
+                Some(Change::Set(n, new)) if what == Line::Change => Some((*n, old.get(n.wrapping_sub(1)).is_some_and(|o| *o == bare(new).0))),
+                _ => None,
+            };
+            if what != Line::Empty {
+                if let Some((_, end)) = half.take().filter(|h| set.is_none_or(|s| s.0 != h.0)) {
+                    (good, words, same) = (end, 0, 0); // that one was taken out
+                }
+            }
+            match (what, set) {
+                (Line::Empty, _) => {}
+                (Line::Odd, _) => words += t.split_whitespace().count(),
+                // an entry may have lines under it, not a page
+                (Line::More, _) => words += t.split_whitespace().count() / 2,
+                (_, Some((_, true))) => same += 1,
+                _ => match r.list.last() {
+                    Some(Change::Drop(v)) if what == Line::Change && v.len() == 1 => half = Some((v[0], at)),
+                    _ => (good, words, same) = (at, 0, 0),
+                },
+            }
+        }
+        if words >= ALOUD {
+            return Some((Stray::Aloud, good));
+        }
+        if both && same >= SAME {
+            return Some((Stray::Same, good));
+        }
+    }
+    None
 }
 
 impl Changes {
@@ -827,6 +930,32 @@ mod tests {
     fn turn(id: &str, args: &str, result: &str) -> [Value; 2] {
         [json!({"role": "assistant", "content": "", "tool_calls": [{"id": id, "function": {"name": "scan", "arguments": args}}]}),
          json!({"role": "tool", "tool_call_id": id, "content": result})]
+    }
+
+    #[test]
+    fn an_update_that_goes_astray_is_seen_while_it_is_written() {
+        let shown = "## Standing instructions\n- Count twice.\n## Facts and numbers\n- One [m1].\n- Two.\n- Three.\n- Four.\n## Pending actions and open questions\n- Five.";
+        let aloud = "I need to go through the records and see what is new in them. ".repeat(6);
+        let good = "DROP 2\nADD Facts: Six.\n";
+        // from the start, while its first line is being written; after good changes, which stay; as more of an entry
+        assert_eq!(astray(shown, &aloud, false), Some((Stray::Aloud, 0)));
+        assert_eq!(astray(shown, &format!("{good}\n{aloud}\n"), false), Some((Stray::Aloud, good.len())));
+        assert_eq!(astray(shown, &format!("{good}{aloud}{aloud}"), false), Some((Stray::Aloud, good.len())));
+        // a remark, a long entry, a list under a section
+        let long = "seven ".repeat(90);
+        let list = format!("ADD Tools:\n- {long}\n- {long}\n");
+        for fine in [format!("Here are the changes, one a line.\n\n{good}"), format!("ADD Facts: {long}"), format!("SET 3: {long}\nDROP 4"), list, format!("1. DROP 2\n2. SET 3: {long}\n3. ADD Facts: {long}\n")] {
+            assert_eq!(astray(shown, &fine, true), None, "{fine}");
+        }
+        // entries as they were, with their DROP or without, whatever records they cite
+        let same = "DROP 3\nSET 3: Two.\nSET 4: Three [m9].\n\nDROP 5\nSET 5: Four.\n";
+        assert_eq!(astray(shown, &format!("{good}{same}"), true), Some((Stray::Same, good.len())));
+        assert_eq!(astray(shown, &format!("{good}{same}"), false), None);
+        // not when something is done between them
+        assert_eq!(astray(shown, "SET 3: Two.\nSET 4: Three.\nDROP 2\nSET 5: Four.\nSET 6: Five.", true), None);
+        assert_eq!(astray(shown, "SET 3: Two.\nSET 4: Three.\nDROP 5\nSET 5: Four and a half.\nSET 6: Five.\n", true), None);
+        // the numbers of a list are no part of a change
+        assert_eq!(changes("1. DROP 2\n2) SET 3: Two and a half.\n3. of them"), (vec![Change::Drop(vec![2]), Change::Set(3, "Two and a half.\n  3. of them".into())], 0));
     }
 
     #[test]

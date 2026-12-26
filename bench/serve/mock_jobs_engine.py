@@ -18,7 +18,8 @@ be compared byte for byte. It does no model work:
   JSTAT                                    JS running=<n>
   JSHARE <x>                               remembered (and recorded)
 
-The jobs finish at once: the point is the lines, not the timing. $MOCK_JOB_DELAY (seconds) delays JDONE, to let a request meet a job that runs.
+The jobs finish at once: the point is the lines, not the timing. $MOCK_JOB_DELAY (seconds) delays JDONE, to let a request meet a job that runs;
+$MOCK_TOKEN_S (seconds) passes between two JT lines, to let the server stop a job while it writes.
 """
 import json
 import os
@@ -71,6 +72,7 @@ def main():
     memories = env_ids("MOCK_MEMORIES", None)       # a list of token-id lists, one per memory job in turn (the last repeats)
     n_mem, rest = [0], [[]]
     delay = float(os.environ.get("MOCK_JOB_DELAY", "0"))
+    pause = float(os.environ.get("MOCK_TOKEN_S", "0"))
     say("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=mock.strata layers=40 vocab=248320 chunk=256 session_reuse=1 "
         "tier=A vram_ranks=256 host_ranks=0 spec=off images=0 loop=0 vram_experts=10240 host_experts=0 embed_host=0")
     say(f"READY {ctx} stop")
@@ -151,6 +153,8 @@ def main():
                         break
                     say(f"JT {jid} {tok}")
                     made += 1
+                    if pause:
+                        cancelled.wait(pause)
                 finish = "cancel" if cancelled.is_set() else "length" if rest[0] else "stop"
                 say(f"JDONE {jid} {made} {len(ids)} {(time.monotonic() - t0) * 1000:.0f} {finish}")
             else:

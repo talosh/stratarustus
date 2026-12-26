@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""UR5K-26: the changes to a memory are asked for in the conversation itself. Drives one server on the engine mock (`mock_jobs_engine.py`).
+"""UR5K-26, 28, 29: the changes to a memory are asked for in the conversation itself. Drives one server on the engine mock (`mock_jobs_engine.py`).
 
   1. the second compaction (the first writes a memory): its job must begin with the very prompt that was sent last, end with the question and no thought, and ban
      thoughts and tool calls; the memory made of the answer stands in the next prompt
   2. the answer is no list of changes: the next job must be made from records, and its answer is used
+  3. the answer thinks aloud, or writes entries back as they were: the job is stopped, and the next one goes on from what was good, behind the newest prompt
+  4. a request longer than URGENT meets a job that reads the new conversation: with FINISH the job goes on, without it the next request switches over
 
   seam_live_check.py --prod <folder with terminal/ and pack/tokenizer> --rust <strata-api> --work <empty folder> [--port 8098]
 """
@@ -46,14 +48,14 @@ def talk(n):
     return m + [{"role": "user", "content": text("q", n)}]
 
 
-def run(name, memories):
+def run(name, memories, meet=False, **more):
     work = f"{a.work}/{name}"
     os.makedirs(work + "/seamless")
     json.dump([[ord("o"), ord("k"), 248046]], open(work + "/script.json", "w"))
     env = {**os.environ, "STRATA_API_KEY": "test-only-key", "STRATA_API_TOKENIZER": T, "STRATA_SEAMLESS_DIR": work + "/seamless", "MOCK_RECORD": work + "/gens.log",
            "MOCK_SCRIPT": work + "/script.json", "MOCK_MEMORIES": json.dumps([enc(m) for m in memories]), "STRATA_SEAMLESS": "opt-in", "STRATA_SEAMLESS_START": "4000",
            "STRATA_SEAMLESS_RETAIN": "600", "STRATA_SEAMLESS_MEMORY": "1000", "STRATA_SEAMLESS_MIN_GAP_S": "0", "STRATA_SEAMLESS_IDLE_WAIT_S": "20",
-           "STRATA_SEAMLESS_EDIT": "1", "STRATA_SEAMLESS_PIN": "1", "STRATA_SEAMLESS_LIVE": "1"}
+           "STRATA_SEAMLESS_EDIT": "1", "STRATA_SEAMLESS_PIN": "1", "STRATA_SEAMLESS_LIVE": "1", **more}
     p = subprocess.Popen([a.rust, f"127.0.0.1:{a.port}", "mock", "--", "python3", os.path.dirname(os.path.abspath(__file__)) + "/mock_jobs_engine.py", "--serve", "--max-ctx", "147456"],
                          env=env, stdout=open(work + "/server.log", "w"), stderr=subprocess.STDOUT)
 
@@ -66,8 +68,9 @@ def run(name, memories):
     def ask(n):
         call("/v1/chat/completions", {"messages": talk(n), "reasoning_effort": "high", "max_tokens": 8})
         for _ in range(400):
-            if not (call("/v1/seamless").get("job") or {}).get("state"):
-                return
+            state = (call("/v1/seamless").get("job") or {}).get("state")
+            if not state or meet and state == "REBUILDING":
+                return state
             time.sleep(0.05)
         raise SystemExit(f"{name}: a job never ended")
     try:
@@ -77,7 +80,10 @@ def run(name, memories):
             except OSError:
                 time.sleep(0.1)
         for n in range(16, 60, 2):
-            ask(n)
+            if ask(n):
+                call("/v1/chat/completions", {"messages": talk(n + 1), "reasoning_effort": "high", "max_tokens": 8})
+                time.sleep(3)
+                return open(work + "/server.log").read(), None
             if sum(l.startswith("JOB ") and " gen " in l for l in open(work + "/gens.log")) >= len(memories):
                 break
         ask(n + 1)
@@ -102,7 +108,7 @@ job, before = L[jobs[1]], [l for l in L[:jobs[1]] if l.startswith("GEN ")][-1]
 text = tok.decode(ids(job)[-900:])
 same = next((i for i, (x, y) in enumerate(zip(ids(before), ids(job))) if x != y), len(ids(before)))
 check("the job begins with the prompt sent last", same >= len(ids(before)) - 6, f"{same} of {len(ids(before))} tokens, {len(ids(job)) - same} behind them")
-check("it ends with the question and no thought", text.rstrip().endswith("<think></think>") and "Write the changes now." in text, repr(text[-70:]))
+check("it ends with the question and no thought", text.endswith("<think></think>Changes to the memory:\n") and "Write the changes now." in text, repr(text[-70:]))
 check("thoughts and tool calls are banned", job.split("logit_bias=")[-1].split()[0].count(":-100") == 2)
 last = tok.decode(ids([l for l in L if l.startswith("GEN ")][-1]))
 check("the next prompt has the changed memory", "Shelf 4 holds 52 crates" in last and "Shelf 5 is next" in last and "Shelf 1 holds" not in last and "Shelf 3 holds" in last)
@@ -114,4 +120,23 @@ jobs = [l for l in L if l.startswith("JOB ") and " gen " in l]
 check("an answer that is no list: the next job is made from records", len(jobs) == 3 and "logit_bias" in jobs[1] and "logit_bias" not in jobs[2] and "<history>" in tok.decode(ids(jobs[2])))
 last = tok.decode(ids([l for l in L if l.startswith("GEN ")][-1]))
 check("and its answer is used", "Shelf 4 holds 52 crates" in last)
+
+ALOUD = "I need to go through the messages one by one and see which entries they change, and then think about what to write for each of them. " * 8
+SAME = "DROP 3\nSET 4: Shelf 2 holds 26 crates at 10:05Z.\nDROP 5\nSET 5: Shelf 3 holds 39 crates at 10:10Z.\nSET 6: list /data/shelves.txt\nSET 7: Use the long form.\n" + "SET 8: Moved crates are tagged.\n" * 9
+for name, first, kept, then in (("aloud", ALOUD, "", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nDROP 3\nSET 9: Shelf 5 is next, after check 12."),
+                                ("same", SAME, "DROP 3\n", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nSET 9: Shelf 5 is next, after check 12.")):
+    L, ids = run(name, [MEMORY, first, then], MOCK_TOKEN_S="0.01")
+    jobs = [i for i, l in enumerate(L) if l.startswith("JOB ") and " gen " in l]
+    job, before = L[jobs[2]], [l for l in L[:jobs[2]] if l.startswith("GEN ")][-1]
+    same = next((i for i, (x, y) in enumerate(zip(ids(before), ids(job))) if x != y), len(ids(before)))
+    stopped = [l.split()[1] for l in L[jobs[1]:jobs[2]] if l.startswith("JSTOP ")]
+    check(f"{name}: the job is stopped, the next one goes on from what was good", stopped == [L[jobs[1]].split()[1]] and tok.decode(ids(job)[-60:]).endswith("Changes to the memory:\n" + kept + "ADD"), repr(tok.decode(ids(job)[-12:])))
+    check(f"{name}: in the conversation, behind its newest prompt", "logit_bias" in job and same >= len(ids(before)) - 6, f"{len(ids(job)) - same} tokens to read")
+    last = tok.decode(ids([l for l in L if l.startswith("GEN ")][-1]))
+    check(f"{name}: both parts are in the memory", "Shelf 4 holds 52 crates" in last and "Shelf 5 is next" in last and "Shelf 1 holds" not in last and "Shelf 2 holds" in last and "go through the messages" not in last)
+
+for finish in "10":
+    log, _ = run("finish" + finish, [MEMORY], meet=True, MOCK_JOB_DELAY="1.5", STRATA_SEAMLESS_URGENT="4100", STRATA_SEAMLESS_FINISH=finish, STRATA_SEAMLESS_PACE="1", STRATA_SEAMLESS_PACE_PHASES="1")
+    urgent, whole = " urgent at " in log, "DONE in" in log and "the next request reads what the background has not" not in log
+    check("a long request meets the reading: " + ("it goes on to its end" if finish == "1" else "the next request switches over (without FINISH)"), (not urgent and whole) if finish == "1" else (urgent and not whole))
 sys.exit(not all(ok))
