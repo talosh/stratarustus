@@ -1721,7 +1721,12 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         s.bg.cfg.sessions
     ));
     s.out.line(&format!("READY {max_ctx} stop"));
+    let mut saved = Instant::now();
     while !s.quit {
+        if saved.elapsed().as_secs() >= 300 {
+            save_uses(&uses_at, &s.en);
+            saved = Instant::now();
+        }
         // SC-2: while the foreground is idle, background jobs run until a line arrives
         let idle = if s.pending.is_empty() { s.bg_idle() } else { None };
         let line = match idle {
@@ -1752,10 +1757,18 @@ pub fn serve(args: &[String]) -> Result<(), String> {
             _ => s.out.line(&format!("ERR unknown command {}", l.split_whitespace().next().unwrap_or(""))),
         }
     }
-    if let (Some(p), AnyEngine::Nemo(en)) = (uses_at, &s.en) {
-        std::fs::write(&p, en.uses().iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{p}: {e}"))?;
-    }
+    save_uses(&uses_at, &s.en);
     Ok(())
+}
+/// UR5K-13: which experts NemoChonk used, for the next start (`WM_NEMO_USES`). Also every few minutes: a service is ended by a signal, not by `QUIT`.
+fn save_uses(at: &Option<String>, en: &AnyEngine) {
+    if let (Some(p), AnyEngine::Nemo(en)) = (at, en) {
+        let part = format!("{p}.part");
+        let bytes: Vec<u8> = en.uses().iter().flat_map(|v| v.to_le_bytes()).collect();
+        if let Err(e) = std::fs::write(&part, bytes).and_then(|()| std::fs::rename(&part, p)) {
+            eprintln!("[strata-wm] {p}: {e}");
+        }
+    }
 }
 
 #[cfg(test)]

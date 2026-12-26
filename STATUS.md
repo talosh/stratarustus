@@ -12,10 +12,18 @@ Upstream on the same file and cards: 29-35 t/s, prompts 88-119 (NC4). Sampling w
 ## RTX 5000 machine: NemoChonk on trial since 2026-12-26 02:44 (owner-directed)
 
 - Live on :8080 as `mistral_nemo` ("Mistral Nemo"), llama-ctl profile `nemo` (unit `strata-nemo.service`, install `/home/agent/stratarustus-nemo`, copies in `tools/serve/nemo`), UD-Q8_K_XL + its drafter
-  on the cache SSD. **Back to Qwen4: `sudo llama-ctl use rc2-144k`.** Built from 2182929 for sm_61 + sm_75; load 195 s cold, 78 s from the page cache; 7,216 of 14,848 experts in VRAM; 15.8 of 16 GB a card used.
-- Quick checks, one run each (unverified as speed claims): `api_check.py` all good; replies 78-132 t/s; new prompts of 3.9K / 18.9K / 80K tokens in 2.8 / 14.5 / 81.5 s, the planted number found in each; embeddings on the CPU work.
-- **Not checked here: a compaction** (test stopped to go live), a full context, pictures (none). `trainctl` does not know the profile: it neither stops nor restarts this service for a training job.
-- The Qwen4 install has the new server too (thinking levels, `display_name`; id now `qwen4`), its engine is unchanged; not yet run with the real model. Undo: `*.bak-before-names`.
+  on the cache SSD. **Back to Qwen4: `sudo llama-ctl use rc2-144k`; its settings and files are unchanged.** `trainctl` does not know the profile.
+- **Since 05:20:27: context 192K** (196,608), origin's NM49 to NM56 and UR5K-13 to 17: a conversation takes card memory as it grows; a rebuilt one starts from a copy; compactions write changes instead of
+  the whole memory; Nemo has its own marks and pace (`run-nemo.sh`). Off 05:06:47-05:19:26 for the check, 35 s more for one setting. Start 35 s instead of 197: the packed experts stay in `/dev/shm`
+  (46.2 GiB of RAM; `llama-ctl` deletes them when the profile changes; delete them by hand when the model or the packing changes).
+- Checked (`bench/runs/ur5k13`, one run): copied and grown conversations give a fresh read's tokens (20 of 20 each); new text at 1,383-1,433 t/s; two real compaction jobs in 54 and 65 s alone. **Not checked:** a
+  conversation near 192K, a whole compaction through the server with the new settings.
+- **Before, 02:47-05:06:** compactions #3 to #5 took 462, 628 and 953 s, requests waited 5 to 210 s for one, and #6 had a request waiting when the service was stopped after 11 minutes. Memories had
+  grown to 10K tokens because the tidying pass never ran and each was written whole at about 28 t/s. Twice the log showed other load: at 04:42-04:46 replies fell to 4-11 t/s with about 11 batch jobs on the CPU.
+- **Next log review:** `the memory is updated with` (entries dropped), `the changes cannot be used`, `pace: need`, `a request is waiting`, `starts with .. tokens of the foreground`; time per compaction, waits
+  over 10 s, prompt at the switch against 167,936, free card memory (74 MiB at least in the check).
+- chatus learns the context size only when it starts (its own summary would begin at 135K): restart it after a change. The server now sends `X-Strata-Context` with each chat reply; a prompt for its session was given to the owner.
+- Undo: `llama-ctl use off`, the `.bak-3` files in `bin/` and `run-nemo.sh.bak-3`, `/usr/local/bin/llama-ctl.bak-20261226-192k`, `llama-ctl use nemo`.
 
 ## In production (since 2026-12-20 06:00, owner-directed)
 

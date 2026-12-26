@@ -90,6 +90,16 @@ fn trim_from(memory: &str, budget: usize, sections: &[&str], keep: usize, part: 
     (blocks.into_iter().map(|b| b.2).collect::<Vec<_>>().join("\n"), gone)
 }
 
+/// Seconds of the engine a job still needs, phase by phase: `read` tokens of its prompt, a memory of about `expect` tokens of which `written` are there after
+/// `write_s` seconds, and `rebuild` tokens of the new conversation. One rate for all of it made the writing look many times slower than it was after a long
+/// prompt, and the share went to its limit in every compaction (2026-12-26).
+fn phase_need(read: usize, expect: usize, written: usize, write_s: f64, rebuild: usize, gen_tps: f64, pf_tps: f64) -> f64 {
+    let gen = if write_s > 10.0 && written > 50 { (written as f64 / write_s).clamp(gen_tps / 4.0, gen_tps * 4.0) } else { gen_tps };
+    // a memory that is longer than expected is nearly done
+    let left = if expect == 0 { 0 } else { expect.max(written + expect / 8) - written };
+    (read + rebuild) as f64 / pf_tps + left as f64 / gen
+}
+
 fn memory_jid(n: u64, j: &Job) -> String {
     format!("sc{n}s{}{}", if j.passes > 0 { j.passes.to_string() } else { String::new() }, "r".repeat(j.retries as usize))
 }
@@ -374,6 +384,8 @@ pub struct Config {
     pub pace_at: f64,
     pub pace_min: f64,
     pub pace_max: f64,
+    /// UR5K-16, `STRATA_SEAMLESS_PACE_PHASES=1`: what is left is counted by phase, see `phase_need`
+    pub phases: bool,
     pub gen_tps: f64,
     pub pf_tps: f64,
     pub hold: usize,
@@ -409,6 +421,7 @@ impl Config {
             pace_at: env_f64("STRATA_SEAMLESS_PACE_AT", 0.7),
             pace_min: env_f64("STRATA_SEAMLESS_PACE_MIN", 0.2),
             pace_max: env_f64("STRATA_SEAMLESS_PACE_MAX", 0.75),
+            phases: env_flag("STRATA_SEAMLESS_PACE_PHASES"),
             gen_tps: env_f64("STRATA_SEAMLESS_GEN_TPS", 70.0),
             pf_tps: env_f64("STRATA_SEAMLESS_PF_TPS", 1100.0),
             hold: (ctx as f64 * env_f64("STRATA_SEAMLESS_HOLD", 0.85)) as usize,
@@ -508,6 +521,8 @@ pub struct Job {
     /// UR5K-15: what the update changed; and that changes could not be used, so the memory is written whole
     changes: Option<memory::Changes>,
     whole: bool,
+    /// share seconds since the running memory began to be written
+    write_s: f64,
 }
 
 #[derive(Default)]
@@ -805,6 +820,7 @@ impl Seamless {
             carried: 0,
             changes: None,
             whole: false,
+            write_s: 0.0,
         });
         log(&format!(
             "#{n} planned: prompt {n_tokens} tokens, {total} messages, summarise view[{first}:{b}] (originals [..{b_orig}]), keep {} messages",
@@ -1017,6 +1033,10 @@ impl Seamless {
         j.tokens.clear();
         j.extends = 0;
         j.t_pass = Instant::now();
+        j.write_s = 0.0;
+        if cfg.phases {
+            (j.fed, j.total) = (0, 0);
+        }
         let seed = g.n + 1000 * j.retries as u64;
         let ids_text: Vec<String> = ids.iter().map(u32::to_string).collect();
         self.send(
@@ -1080,6 +1100,9 @@ impl Seamless {
         j.jid = Some(format!("sc{}p0", g.n));
         j.state = JobState::Rebuilding;
         j.t_state = Instant::now();
+        if self.machine.cfg.phases {
+            (j.fed, j.total) = (0, ids.len());
+        }
         let ids_text: Vec<String> = ids.iter().map(u32::to_string).collect();
         self.send(g, format!("JOB {} prefill {}", j.jid.as_ref().unwrap(), ids_text.join(",")));
         log(&format!(
@@ -1419,7 +1442,8 @@ impl Seamless {
                     return self.fail(g, j, &format!("the memory lacks its sections ({heads} of 5, {} chars)", mem.chars().count()));
                 }
                 let back = points_back(&mem, &j.prev);
-                if !back.is_empty() && j.retries == 0 {
+                // an update by changes keeps what it does not name: such a phrase loses nothing there (UR5K-15: in one of two real updates, "previously found")
+                if !back.is_empty() && j.retries == 0 && j.changes.is_none() {
                     // once: a second memory is taken as it is
                     j.retries = 1;
                     self.journal("rewrite", &j, g.n, json!({"why": format!("the memory points back to the one it replaces: {back}"), "memory": mem}));
@@ -1531,6 +1555,9 @@ impl Seamless {
         if let Some(mut j) = g.job.take() {
             if j.state != JobState::Planned {
                 j.bg_s += dt * share;
+                if !j.tokens.is_empty() {
+                    j.write_s += dt * share;
+                }
                 if cfg.pace {
                     want = self.paced(g, &mut j, t);
                 } else {
@@ -1558,13 +1585,24 @@ impl Seamless {
         if g.pace_set.is_some_and(|p| t.duration_since(p).as_secs_f64() < 15.0) && g.share != cfg.share_base {
             return g.share;
         }
-        // changes to a memory are about a third of a whole one
-        let mem_est = if self.edits(j).is_some() { cfg.mem_tokens / 3 } else { cfg.mem_tokens }.max(j.tokens.len()) as f64;
+        // changes to a memory are about half of a whole one (3,869 to 5,026 tokens in four real updates of 10K-token memories)
+        let expect = if self.edits(j).is_some() { cfg.mem_tokens / 2 } else { cfg.mem_tokens };
+        let mem_est = expect.max(j.tokens.len()) as f64;
         let shadow = if j.total > 0 { j.total } else if g.last_shadow > 0 { g.last_shadow } else { (j.n_view as f64 * 0.8) as usize } as f64;
         let (c_mem, c_pf) = (mem_est / cfg.gen_tps, shadow / cfg.pf_tps);
         let done = if matches!(j.state, JobState::Compacting | JobState::Curating) { j.tokens.len() as f64 / cfg.gen_tps } else { c_mem + j.fed as f64 / cfg.pf_tps };
         let rate = if j.bg_s > 10.0 && done > 0.0 { done / j.bg_s } else { 1.0 };
-        let need = (c_mem + c_pf - done).max(0.0) / rate.max(0.05);
+        let need = if cfg.phases {
+            // the new conversation: the memory, the newest messages and what has come since; its beginning is copied (UR5K-14)
+            let coming = cfg.retain + cfg.mem_tokens * 3 / 2 + j.now.min(cfg.ctx).saturating_sub(j.n_view);
+            match j.state {
+                JobState::Rebuilding => phase_need(j.total.saturating_sub(j.fed), 0, 0, 0.0, 0, cfg.gen_tps, cfg.pf_tps),
+                _ if j.tokens.is_empty() => phase_need(j.asked.len().saturating_sub(j.fed), expect, 0, 0.0, coming, cfg.gen_tps, cfg.pf_tps),
+                _ => phase_need(0, expect, j.tokens.len(), j.write_s, coming, cfg.gen_tps, cfg.pf_tps),
+            }
+        } else {
+            (c_mem + c_pf - done).max(0.0) / rate.max(0.05)
+        };
         let age = t.duration_since(j.t0).as_secs_f64();
         let growth = if age > 60.0 && j.now > j.n_view { (j.now - j.n_view) as f64 / age } else { g.last_growth };
         j.growth = growth.max(1.0);
@@ -1684,6 +1722,19 @@ mod tests {
         assert_eq!(unended(&set(&["sc2p0", "sc1p0"]), &set(&[])), ["sc1p0", "sc2p0"]);
         assert_eq!(unended(&set(&["sc2p0", "sc1p0"]), &set(&["sc1p0"])), ["sc2p0"]);
         assert!(unended(&set(&["sc2p0"]), &set(&["sc2p0"])).is_empty());
+    }
+
+    #[test]
+    fn what_a_job_still_needs_is_counted_by_phase() {
+        let need = |read, written, write_s, rebuild| phase_need(read, 1500, written, write_s, rebuild, 30.0, 900.0).round();
+        assert_eq!(need(36000, 0, 0.0, 27000), 120.0); // 40 s to read, 50 to write, 30 to read again
+        assert_eq!(need(0, 20, 1.0, 27000), 79.0);
+        // its own rate once there is some of it, within bounds
+        assert_eq!(need(0, 300, 20.0, 0), 80.0);
+        assert_eq!(need(0, 60, 1000.0, 0), 192.0);
+        // longer than expected: nearly done
+        assert_eq!(need(0, 3000, 100.0, 27000), 36.0);
+        assert_eq!(phase_need(9000, 0, 0, 0.0, 0, 30.0, 900.0), 10.0);
     }
 
     #[test]

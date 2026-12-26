@@ -3,14 +3,24 @@
 # The API key is read from /etc/agentctl/bonsai.env, as run-rc2.sh does.
 set -eu
 P=/home/agent/stratarustus-nemo; V=$P/terminal/serve
+# Nemo's own balance (UR5K-13 to 16, 2026-12-26). Qwen4 keeps its settings in stratarustus-q6-rc2/run-rc2.sh; nothing here applies to it.
 # DROP_RATIO=10: an old thought with more than ten times its length behind it stays until a compaction; dropping it had the newest tool results
-# read again after each reply (15K-40K tokens, 18-58 s; 2026-12-26)
+# read again after each reply (15K-40K tokens, 18-58 s)
 # ORPHAN_S=60: the job of a conversation left alone makes room for another one's after a minute (300 s: an old conversation held it for ten)
-export STRATA_SEAMLESS_PREWARM=1 STRATA_SEAMLESS_DROP_RATIO=10 STRATA_SEAMLESS_ORPHAN_S=60 STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.25 STRATA_SEAMLESS_START=65536 STRATA_SEAMLESS_RETAIN=12288
-export STRATA_SEAMLESS_PROMPT_FILE=$V/seamless_memory_v2.md STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=5
+export STRATA_SEAMLESS_PREWARM=1 STRATA_SEAMLESS_DROP_RATIO=10 STRATA_SEAMLESS_ORPHAN_S=60 STRATA_SEAMLESS_RETAIN=12288
+# When: a compaction starts at 116K of 192K and has 49K tokens of room before it must switch early (URGENT), 60K before a request waits for it (HOLD)
+export STRATA_SEAMLESS_START=118784 STRATA_SEAMLESS_URGENT=167936 STRATA_SEAMLESS_HOLD=0.91
+# How fast: what is left is counted by phase with Nemo's rates in tokens per second of the engine's time (writing: 59-92 t/s at half the engine; reading:
+# a piece of 1,024 in 1.06 s); a job's own writing rate replaces the first once it is known
+export STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.25 STRATA_SEAMLESS_PACE_MAX=0.6 STRATA_SEAMLESS_PACE_PHASES=1 STRATA_SEAMLESS_GEN_TPS=80 STRATA_SEAMLESS_PF_TPS=900
+# What: the first memory is written whole (prompt v2), later ones by their changes (EDIT); no tidying pass then. MEMORY=8192: up to 12,288 tokens; with half
+# of it the model had to cut a third of the memory at once and dropped facts and decisions (UR5K-15)
+export STRATA_SEAMLESS_MEMORY=8192 STRATA_SEAMLESS_PROMPT_FILE=$V/seamless_memory_v2.md STRATA_SEAMLESS_EDIT=1 STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=0
+# The background reads its prompts in chunks between the foreground's tokens, not in windows of 8 tokens
+export WM_BG_WIN_ROWS=0 WM_BG_CHUNK=1024
 key=$(awk -F= '$1=="CODER_API_KEY"{print $2; exit}' /etc/agentctl/bonsai.env)
 [ -n "$key" ] || { echo "run-nemo: no CODER_API_KEY in /etc/agentctl/bonsai.env" >&2; exit 1; }
 export STRATA_API_KEY="$key" HOME="$P/serve/home" XDG_CONFIG_HOME="$P/serve/home/.config" CUDA_DEVICE_ORDER=PCI_BUS_ID
 export STRATA_API_PYTHON=/home/agent/strata-0229/terminal/.venv/bin/python
 cd "$P/terminal"
-exec "$P/bin/strata-api" --config "$P/serve/nemo-144k.json" --port "${1:-8080}"
+exec "$P/bin/strata-api" --config "$P/serve/nemo-192k.json" --port "${1:-8080}"

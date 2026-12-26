@@ -510,7 +510,10 @@ async fn match_route(api: Api, request: Request<Incoming>, method: Method, path:
         (&Method::POST, "/v1/chat/completions" | "/chat/completions") => {
             let (headers, body) = read_body(&api, request).await?;
             let watched = api.watch(&path, &body);
-            Ok(watched(chat::handle(api.clone(), headers, body).await.unwrap_or_else(ApiError::response)))
+            let mut response = chat::handle(api.clone(), headers, body).await.unwrap_or_else(ApiError::response);
+            // the size may change with a restart, and a client that asked for it once goes on with the old one: chatus would compact at 135K of 192K
+            response.headers_mut().insert("X-Strata-Context", api.reported_context().into());
+            Ok(watched(response))
         }
         (&Method::POST, "/v1/messages") => {
             let (_, body) = read_body(&api, request).await?;
