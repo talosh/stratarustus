@@ -245,7 +245,21 @@ pub fn strip_thoughts(messages: &[Value], lo: usize, hi: usize) -> Vec<Value> {
 }
 
 /// `trim_thoughts`: `messages` with the thinking of its `keep` newest thinking replies only (0: as they are).
-pub fn trim_thoughts(messages: &[Value], keep: usize) -> Vec<Value> {
+/// `ratio` (STRATA_SEAMLESS_DROP_RATIO, 0: off): leaving a thought out has everything behind it read again. One with more than `ratio` times its own
+/// length behind it, up to the reply that made it old, stays until a compaction. That depends on those messages only, so it never changes later.
+pub fn trim_thoughts(messages: &[Value], keep: usize, ratio: usize) -> Vec<Value> {
+    if keep > 0 && ratio > 0 {
+        let at = thoughts(messages);
+        let mut out = messages.to_vec();
+        for (i, last) in at.iter().zip(at.iter().skip(keep)) {
+            let thought: usize = ["reasoning_content", "reasoning"].iter().filter_map(|k| messages[*i].get(k)?.as_str()).map(str::len).sum();
+            let behind: usize = messages[*i..=*last].iter().map(|m| text_of(m).len()).sum();
+            if behind <= ratio * thought {
+                out[*i] = without_thinking(&out[*i]);
+            }
+        }
+        return out;
+    }
     let at = strip_point(messages, keep);
     if at > 0 {
         strip_thoughts(messages, 0, at)
@@ -254,12 +268,13 @@ pub fn trim_thoughts(messages: &[Value], keep: usize) -> Vec<Value> {
     }
 }
 
-/// `stable_part`: the messages before the oldest one that still holds a thought (all of them when `keep` is 0).
+/// `stable_part`: the messages before the oldest one whose thought may still be left out, one of the `keep` newest (all of them when `keep` is 0).
 pub fn stable_part(messages: Vec<Value>, keep: usize) -> Vec<Value> {
     if keep == 0 {
         return messages;
     }
-    match thoughts(&messages).first() {
+    let at = thoughts(&messages);
+    match at.get(at.len().saturating_sub(keep)) {
         Some(&at) => messages[..at].to_vec(),
         None => messages,
     }
@@ -357,6 +372,7 @@ pub struct Config {
     pub max_s: f64,
     pub orphan_s: f64,
     pub keep_thoughts: usize,
+    pub drop_ratio: usize,
     pub idle_wait: f64,
     /// `STRATA_SEAMLESS_PREWARM`: older thoughts are left out of every request, and the next prompt is read ahead after each reply
     pub prewarm: bool,
@@ -391,6 +407,7 @@ impl Config {
             max_s: env_usize("STRATA_SEAMLESS_MAX_S", 900) as f64,
             orphan_s: env_usize("STRATA_SEAMLESS_ORPHAN_S", 300) as f64,
             keep_thoughts: env_usize("STRATA_SEAMLESS_KEEP_THOUGHTS", 2),
+            drop_ratio: env_usize("STRATA_SEAMLESS_DROP_RATIO", 0),
             idle_wait: env_usize("STRATA_SEAMLESS_IDLE_WAIT_S", 20) as f64,
             prewarm: env_flag("STRATA_SEAMLESS_PREWARM"),
             prompt,
@@ -866,9 +883,13 @@ impl Seamless {
     pub fn view_kept(&self, h: &History, keep: usize) -> Result<crate::seamless::View, crate::seamless::BaseLost> {
         let mut view = self.view(h)?;
         if self.prewarm() {
-            view.messages = trim_thoughts(&view.messages, keep);
+            view.messages = self.trimmed(&view.messages, keep);
         }
         Ok(view)
+    }
+
+    pub fn trimmed(&self, messages: &[Value], keep: usize) -> Vec<Value> {
+        trim_thoughts(messages, keep, self.machine.cfg.drop_ratio)
     }
 
     pub fn keep_default(&self) -> usize {
@@ -1080,7 +1101,7 @@ impl Seamless {
         let mut out = j.repl.clone().unwrap_or_default();
         out.extend(tail[j.b_orig.min(tail.len())..].iter().cloned());
         if self.prewarm() {
-            out = trim_thoughts(&out, j.keep);
+            out = self.trimmed(&out, j.keep);
         }
         out
     }
@@ -1525,10 +1546,33 @@ mod tests {
         assert_eq!(strip_point(&m, 2), 3);
         assert_eq!(strip_point(&m, 0), 0);
         assert_eq!(strip_point(&m, 5), 0);
-        let t = trim_thoughts(&m, 2);
+        let t = trim_thoughts(&m, 2, 0);
         assert!(t[1].get("reasoning_content").is_none() && t[3].get("reasoning_content").is_some());
-        assert_eq!(stable_part(m.clone(), 2).len(), 1);
+        assert_eq!(stable_part(t, 2).len(), 3);
+        assert_eq!(stable_part(m.clone(), 5).len(), 1);
         assert_eq!(stable_part(m.clone(), 0).len(), 5);
+    }
+
+    #[test]
+    fn a_thought_with_much_behind_it_stays() {
+        let reply = |i: usize| json!({"role": "assistant", "content": "ok", "reasoning_content": "t".repeat(100 + i)});
+        let result = |n: usize| json!({"role": "tool", "content": "x".repeat(n)});
+        let all = [json!({"role": "user", "content": "go"}), reply(0), result(300), reply(1), result(5000), reply(2), result(200), reply(3), result(200), reply(4)];
+        let has = |m: &[Value]| m.iter().map(|m| m.get("reasoning_content").is_some()).collect::<Vec<_>>();
+        let mut before: Vec<Value> = vec![];
+        // turn by turn, as the requests come: what was sent before is only changed behind the last long result
+        for n in [2, 4, 6, 8, 10] {
+            let now = trim_thoughts(&all[..n], 1, 10);
+            let same = now.iter().zip(&before).take_while(|(a, b)| a == b).count();
+            assert!(same >= [0, 1, 4, 5, 7][n / 2 - 1], "{n}: {same}");
+            before = now;
+        }
+        assert_eq!(has(&before), [false, false, false, true, false, false, false, false, false, true]);
+        assert_eq!(stable_part(before.clone(), 1).len(), 9);
+        assert_eq!(trim_thoughts(&before, 1, 10), before);
+        assert_eq!(has(&trim_thoughts(&all, 1, 0)).iter().filter(|t| **t).count(), 1);
+        // with two kept, the long result counts for both thoughts before it
+        assert_eq!(has(&trim_thoughts(&all, 2, 10)), [false, true, false, true, false, false, false, true, false, true]);
     }
 
     #[test]

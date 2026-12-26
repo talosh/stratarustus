@@ -1609,7 +1609,7 @@ impl Ahead {
                     Some(id) => json!({"role": "tool", "tool_call_id": id, "content": text}),
                     None => json!({"role": "user", "content": text}),
                 });
-                let messages = crate::jobs::trim_thoughts(&messages, f.keep);
+                let messages = f.seam.trimmed(&messages, f.keep);
                 let typed: Vec<Message> = serde_json::from_value(Value::Array(messages)).map_err(|e| format!("unsupported message: {e}"))?;
                 let prompt = prompt::render(&encode_with, &typed, &tools, effort, true).map_err(|e| e.to_string())?;
                 Ok::<_, String>((encode_with.encode(&prompt.text, &prompt.plain), prompt.images))
