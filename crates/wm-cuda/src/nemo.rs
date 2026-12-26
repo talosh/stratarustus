@@ -27,6 +27,8 @@ mod sys {
         pub fn nemo_unpack(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, top: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_rows(x: *const f32, ld: c_int, xh: *mut u32, ex: *mut i32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_mm(w: *const u32, xh: *const u32, ex: *const i32, y: *mut f32, ldy: c_int, rows: c_int, k: c_int, t: c_int, wex: c_int, round: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_pick_words(bound: c_int, t: c_int) -> usize;
+        pub fn nemo_pick(q: *const f32, w: *const f32, keys: *const u16, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, most: c_int, tmp: *mut u32, s: *mut c_void) -> c_int;
         pub fn nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_chunk_experts(
             pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, n64: c_int,
@@ -375,6 +377,13 @@ pub const SELECT_KEYS: f32 = 32.0;
 pub const fn select_words(t: usize) -> usize {
     // tiles of two rows, 512 words each, and 4 words a row
     if t < 2 { 528 } else { t.next_power_of_two() * 264 }
+}
+/// The most positions `pick` can choose from.
+pub const PICK_BOUND: usize = 262144;
+/// Words of `tmp` for `pick`: near enough in proportion to the rows.
+pub fn pick_words(bound: usize, t: usize) -> usize {
+    // SAFETY: only computes
+    unsafe { sys::nemo_pick_words(bound as c_int, t as c_int) }
 }
 /// Words of `more` for `select_tc`.
 pub const fn list_words(t: usize) -> usize {
@@ -758,6 +767,9 @@ wrap! {
     /// The same on the tensor cores, for keys below `SELECT_KEYS`: `score` t x (bound rounded up to 4), `tmp` `select_words(t)`; `more`: null, or `list_words(t)` for the choice from
     /// lists (NM79; the same keys).
     select_tc = nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, more: *mut u32);
+    /// The same keys as from `select_tc`, for up to thousands of rows at once and without keeping scores (NM93): 2,048 of at most `PICK_BOUND` positions, `bound` > 2,048.
+    /// `tmp`: `pick_words`; `most`: 0, or in tests a limit for the lists, which sends rows to the slow way.
+    pick = nemo_pick(q: *const f32, w: *const f32, keys: *const u16, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, most: c_int, tmp: *mut u32);
     select = nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int);
     attn = nemo_attn(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int);
     /// The same on the tensor cores (NM78), for |keys| < 65504 / 2^`ke` and |values| < 65504 / 2^`ve`; `part`: [t][nh][parts][258], a part for every 128 keys of a row.

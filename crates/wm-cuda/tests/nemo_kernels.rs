@@ -357,6 +357,54 @@ fn keys_from_lists() {
             got.push(sel.to_vec().unwrap());
         }
         assert!(got[0] == got[1], "{n} keys, {t} rows, kind {kind}");
+        // without scores; `most` 1: nearly every row takes the slow way
+        for most in [0, 1] {
+            if n <= k::PICK_BOUND {
+                assert!(picks(&dq, &dw, &di, &dp, n, t, most) == got[0], "pick, {n} keys, {t} rows, kind {kind}, lists of at most {most}");
+            }
+        }
+    }
+}
+fn picks(q: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, keys: &DeviceBuffer<u16>, pos: &DeviceBuffer<i32>, n: usize, t: usize, most: i32) -> Vec<i32> {
+    // what lies in the working memory before must not matter
+    let (mut sel, mut tmp) = (dev(&vec![-1i32; t * 2048]), dev(&vec![0x7fc1_2345u32; k::pick_words(n, t)]));
+    unsafe { k::pick(q.as_ptr(), w.as_ptr(), keys.as_ptr(), sel.as_mut_ptr(), pos.as_ptr(), n as i32, t as i32, most, tmp.as_mut_ptr()).unwrap() };
+    synchronize().unwrap();
+    sel.to_vec().unwrap()
+}
+// the choice for many rows at once: what 32 at a time choose, also where the first ones see no more than 2,048 positions
+#[test]
+fn keys_of_many_rows() {
+    let Some(mut g) = start(12) else { return };
+    if !k::has_tc() {
+        return;
+    }
+    const DEEP: usize = 70000;
+    let ik = g.b((DEEP + 1024) * 128, 1.0);
+    let di = dev(&u16s(&ik));
+    let mut score = zeros(32 * (DEEP + 1024 + 3));
+    for (first, t) in [(0usize, 1024usize), (1500, 1024), (2030, 40), (2047, 1), (2048, 9), (4000, 17), (6100, 256), (12200, 255), (20001, 1000), (65500, 100), (DEEP, 33)] {
+        let (iq, iw): (Vec<f32>, Vec<f32>) = (g.b(t * 512, 1.0), g.b(t * 4, 1.0).iter().map(|x| x.abs()).collect());
+        let (dq, dw, n) = (dev(&iq), dev(&iw), first + t);
+        if n <= 2048 {
+            continue;
+        }
+        let got = picks(&dq, &dw, &di, &dev(&[first as i32]), n, t, 0);
+        let mut other = 0;
+        for a in (0..t).step_by(32) {
+            let r = 32.min(t - a);
+            let bound = first + a + r;
+            if bound > 2048 {
+                let (mut sel, mut tmp, mut more) = (dev(&vec![-1i32; r * 2048]), dev(&vec![0u32; k::select_words(r)]), dev(&vec![0u32; k::list_words(r)]));
+                let at = dev(&[(first + a) as i32]);
+                unsafe { k::select_tc(dq.as_ptr().add(a * 512), dw.as_ptr().add(a * 4), di.as_ptr(), score.as_mut_ptr(), sel.as_mut_ptr(), at.as_ptr(), bound as i32, r as i32, 2048, tmp.as_mut_ptr(), more.as_mut_ptr()).unwrap() };
+                synchronize().unwrap();
+                let want = sel.to_vec().unwrap();
+                other += (0..r).filter(|i| first + a + i + 1 > 2048 && want[i * 2048..][..2048] != got[(a + i) * 2048..][..2048]).count();
+            }
+        }
+        println!("{t} rows from {first} on: {other} choose otherwise");
+        assert_eq!(other, 0);
     }
 }
 

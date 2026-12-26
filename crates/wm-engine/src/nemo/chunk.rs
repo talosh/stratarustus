@@ -78,8 +78,9 @@ impl Area {
     }
 }
 impl Desk {
-    /// Lays the buffers for chunks of `n` tokens in runs of `run` out from `base` on; the bytes they take. `alone`: some attention takes its rows one by one.
-    fn new(base: usize, n: usize, run: usize, cap: usize, rooms: [usize; 5], alone: bool) -> (Desk, usize) {
+    /// Lays the buffers for chunks of `n` tokens in runs of `run` out from `base` on; the bytes they take. `alone`: some attention takes its rows one by one; `scored`: or keeps
+    /// the scores of its keys.
+    fn new(base: usize, n: usize, run: usize, cap: usize, rooms: [usize; 5], alone: bool, scored: bool) -> (Desk, usize) {
         let a = &mut Area { base, at: 0 };
         let d = Desk {
             h: a.take(n * STREAMS * DIM),
@@ -99,13 +100,13 @@ impl Desk {
             lat_h: a.take(n * LATENT / 2),
             lat_ex: a.take(n),
             out: a.take(n * TOP * LATENT),
-            inner: a.take(ACT.max(n) * FF / 2),
+            inner: a.take(inner_words(n)),
             r: a.take(run * DIM),
             kv: a.take(run * (2 * AD + ID)),
             iq: a.take(run * IHEADS * ID),
             iw: a.take(run * IHEADS),
-            score: a.take(ROWS * (cap.max(DSA_TOPK) + 3)),
-            aw: a.take(ROWS * NA * DSA_TOPK),
+            score: a.take(if scored { ROWS * (cap.max(DSA_TOPK) + 3) } else { 0 }),
+            aw: a.take(if alone || scored { ROWS * NA * DSA_TOPK } else { 0 }),
             ap: a.take(if alone { ROWS * NA * PARTS * (AD + 2) } else { 0 }),
             tok: a.take(n + WIN),
             step: a.take(3 * steps(n, run)),
@@ -130,6 +131,14 @@ impl Desk {
         // SAFETY: `far` has room for both
         unsafe { self.own(p).add(run * WIDE) }
     }
+}
+/// Room for the experts' inner values of a chunk of `n` tokens; before a layer's experts the choice of keys works there.
+fn inner_words(n: usize) -> usize {
+    ACT.max(n) * FF / 2
+}
+/// How many of `t` rows with up to `bound` positions `k::pick` takes at once in `words` words.
+fn picked(bound: usize, t: usize, words: usize) -> usize {
+    if k::pick_words(bound, t) <= words { t } else { (words / k::pick_words(bound, ROWS)).max(1) * ROWS }
 }
 /// Words of a row on its way: at most DIM values of 16 bits and its exponent.
 const WIDE: usize = DIM / 2 + 1;
@@ -323,6 +332,9 @@ struct Reader<'a> {
     /// experts of the next MoE layer that are on their way already, and their slots
     ahead: Vec<(usize, usize, usize)>,
     guess: bool,
+    /// the choice of keys goes many rows at a time (`k::pick`; WM_NEMO_PICK=0: `k::select_tc`), in that many words of `inner`
+    picks: bool,
+    words: usize,
     /// an expert is copied ahead if that many uses are to be expected
     least: f32,
     /// missing experts with at most `few` uses are the CPU's
@@ -397,12 +409,14 @@ impl<'a> Nemo<'a> {
         let (run, rooms) = (run_of(n), self.rooms());
         let mut tier = self.tier.lock().unwrap();
         let alone = self.cards.iter().flat_map(|c| &c.blocks).any(|b| matches!(b.mix, Mix::Dsa { fit: None, .. }));
-        let bytes = Desk::new(0, n, run, st.cap, rooms, alone).1;
+        let picks = st.cap <= k::PICK_BOUND && k::pick_words(st.cap, ROWS) <= inner_words(n) && std::env::var("WM_NEMO_PICK").as_deref() != Ok("0");
+        let scored = !picks || self.cards.iter().flat_map(|c| &c.blocks).any(|b| matches!(b.mix, Mix::Dsa { tc: false, .. }));
+        let bytes = Desk::new(0, n, run, st.cap, rooms, alone, scored).1;
         let slots = bytes.div_ceil(SLOT) + BATCHES * BATCH;
         let loan = tier.lend(slots)?;
         let first = loan.at.0;
         let r = (|| {
-            let desk = [0, 1].map(|c| Desk::new(self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2), n, run, st.cap, rooms, alone).0);
+            let desk = [0, 1].map(|c| Desk::new(self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2), n, run, st.cap, rooms, alone, scored).0);
             let marks = |c: usize| -> R<Marks> {
                 self.on(c)?;
                 let ev = || Event::new().map_err(e);
@@ -427,7 +441,7 @@ impl<'a> Nemo<'a> {
                 cu::aux_stream(k).map_err(e)
             };
             let solve = k::has_tc() && std::env::var("WM_NEMO_GDP").as_deref() != Ok("0");
-            let mut rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
+            let mut rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], picks, words: inner_words(n), guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
             // tests: with WM_SMS=48 WM_NEMO_SLOTS=7503 two RTX 6000s are close to two RTX 5000s
             let _ballast = [0, 1].map(|c| self.on(c).and_then(|_| k::Ballast::wanted().map_err(e)));
             for t in toks.chunks(n) {
@@ -829,11 +843,24 @@ impl Reader<'_> {
                 let (keys, vals, ik) = st.side[c].dsa[b].as_ref().unwrap();
                 // the run's choices lie where the last matrix's addends go afterwards, the lists made of them where a recurrence has its results
                 let chosen = d.r.cast::<i32>();
-                for a in (0..t).step_by(ROWS) {
-                    let (n, step, sel) = (ROWS.min(t - a), d.step.add(3 * (by_rows + (s + a) / ROWS)) as *const i32, chosen.add(a * top));
+                let at = |a: usize| d.step.add(3 * (by_rows + (s + a) / ROWS)) as *const i32;
+                let picks = self.picks && *tc;
+                if picks && pos + s + t > top {
+                    let most = picked(pos + s + t, t, self.words);
+                    for a in (0..t).step_by(most) {
+                        let n = most.min(t - a);
+                        let bound = pos + s + a + n;
+                        if bound > top {
+                            k::pick(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), chosen.add(a * top), at(a), bound as i32, n as i32, 0, d.inner).map_err(e)?;
+                        }
+                    }
+                }
+                for a in (0..if picks && fit.is_some() { 0 } else { t }).step_by(ROWS) {
+                    let (n, step, sel) = (ROWS.min(t - a), at(a), chosen.add(a * top));
                     let bound = pos + s + a + n;
                     let sparse = bound > top;
-                    if sparse && *tc {
+                    if picks {
+                    } else if sparse && *tc {
                         k::select_tc(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), d.score, sel, step, bound as i32, n as i32, top as i32, d.xh, lists(d.aw)).map_err(e)?;
                     } else if sparse {
                         k::select(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), d.score, bound as i32, sel, step, bound as i32, n as i32, top as i32).map_err(e)?;
