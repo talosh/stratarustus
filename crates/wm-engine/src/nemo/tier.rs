@@ -18,6 +18,8 @@ const HALF: usize = k::slot_bytes(FF) / 2;
 const CODES: usize = 4096 * (LATENT / 2);
 /// Copies under way at a time.
 const FLIGHT: usize = 128;
+/// Copies a window starts for slots that were lent.
+const REFILL: usize = 12;
 
 /// What the copying thread works with.
 pub struct Mover {
@@ -53,6 +55,8 @@ pub struct Tier {
     /// half in a place; usize::MAX: empty, or a copy is under way
     owner: Vec<usize>,
     empty: Vec<usize>,
+    /// halves to bring back into slots that were lent, the hottest last
+    refill: Vec<usize>,
     /// how many places to keep empty
     spare: usize,
     /// what W1 is worth, in W2s
@@ -146,7 +150,7 @@ impl Tier {
         let mut t = Tier {
             mv, jobs: Some(jobs), thread: Some(thread), cpu: Pool::new(var("WM_NEMO_THREADS", cores as f64) as usize), vram, slot, n, place: vec![-1; 2 * n], first, cold: vec![],
             owner: vec![usize::MAX; 2 * slots],
-            empty: vec![], spare: var("WM_NEMO_SPARE", 48.0) as usize, floor: 0.0,
+            empty: vec![], refill: vec![], spare: var("WM_NEMO_SPARE", 48.0) as usize, floor: 0.0,
             // what steady use at the known rate would have left
             heat: uses.iter().map(|u| (u / tokens.max(1.0)) as f64 * hl / std::f64::consts::LN_2).collect(), uses, tokens, unit: 1.0,
             hl, gain: var("WM_NEMO_GAIN", 3.0), flying: vec![], ids: (0..FLIGHT).collect(), copies: 0,
@@ -208,6 +212,7 @@ impl Tier {
     /// `give_back` must follow before the next.
     pub fn lend(&mut self, n: usize) -> R<usize> {
         self.cold.clear();
+        self.refill.clear();
         while !self.flying.is_empty() {
             self.arrivals()?;
         }
@@ -245,7 +250,8 @@ impl Tier {
         }
         Ok(first)
     }
-    /// The lent slots are free again: what is worth most goes there, and into the places of residents that are worth less by more than `gain`.
+    /// The lent slots are free again: what is worth most goes there, and into the places of residents that are worth less by more than `gain`. As many copies as can be
+    /// under way start now, the others beside the next windows (NM44).
     pub fn give_back(&mut self, n: usize) -> R<()> {
         self.cold.clear();
         for c in 0..2 {
@@ -255,26 +261,40 @@ impl Tier {
         }
         let all = self.owner.len();
         self.empty.extend(all - 2 * n..all);
-        let mut cold: Vec<(f64, usize)> = self.owner.iter().enumerate().filter(|o| *o.1 != usize::MAX).map(|(s, &x)| (self.worth(x), s)).collect();
-        cold.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         // W2 counts here as if its W1 were in VRAM: that one is worth more and comes before it
         let mut hot: Vec<(f64, usize)> = (0..2 * self.n).filter(|&h| self.place[h] < 0).map(|h| (if h < self.n { self.worth(h) } else { self.heat[h - self.n] }, h)).collect();
-        hot.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        for (h, x) in hot {
-            let s = if self.empty.len() > self.spare {
-                self.empty.pop().unwrap()
-            } else if cold.last().is_some_and(|c| h - c.0 > self.gain * self.unit) {
-                let s = cold.pop().unwrap().1;
-                self.put_at(self.owner[s], -1);
-                self.owner[s] = usize::MAX;
-                s
-            } else {
+        let most = (4 * n + self.empty.len()).min(hot.len());
+        if most < hot.len() {
+            hot.select_nth_unstable_by(most, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            hot.truncate(most);
+        }
+        hot.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+        self.refill = hot.into_iter().map(|h| h.1).collect();
+        self.rank();
+        self.fill(FLIGHT)
+    }
+    /// Starts up to `n` copies of `refill`.
+    fn fill(&mut self, n: usize) -> R<()> {
+        for _ in 0..n {
+            let Some(&h) = self.refill.last() else { break };
+            if self.ids.is_empty() {
                 break;
-            };
-            while self.ids.is_empty() {
-                self.arrivals()?;
             }
-            self.send(x, s);
+            self.refill.pop();
+            if self.place[h] >= 0 || self.flying.iter().any(|f| f.0 == h) {
+                continue;
+            }
+            let worth = if h < self.n { self.worth(h) } else { self.heat[h - self.n] };
+            if self.empty.len() <= self.spare {
+                // the places are full again: only what is worth more than the least valuable resident goes on
+                let floor = self.cold.first().map_or(self.floor, |c| c.0 as f64);
+                if worth - floor <= self.gain * self.unit || self.empty.is_empty() {
+                    self.refill.clear();
+                    break;
+                }
+            }
+            let s = self.empty.pop().unwrap();
+            self.send(h, s);
         }
         Ok(())
     }
@@ -334,7 +354,7 @@ impl Tier {
             self.empty.push(s);
         }
         self.floor = v.get(n).map_or(self.floor, |v| v.0 as f64);
-        Ok(())
+        self.fill(REFILL)
     }
     /// Finds the least valuable residents for the next `tick`: 0.2 ms that the CPU has while the cards finish a window. Its uses must be counted.
     pub fn rank(&mut self) {

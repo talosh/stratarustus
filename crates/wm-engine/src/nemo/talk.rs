@@ -4,7 +4,7 @@ use super::*;
 use crate::{TopRow, TpCheckpoint};
 
 /// Prompts of fewer tokens go through windows: lending and refilling the slots a chunk needs costs more.
-const SHORT: usize = 256;
+const SHORT: usize = 64;
 /// Tokens read at a time.
 const CHUNK: usize = 4096;
 

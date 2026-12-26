@@ -245,6 +245,9 @@ struct Reader<'a> {
     fly: std::collections::VecDeque<(usize, usize, usize)>,
     /// what runs on their way consist of: addends (none), or inputs for the other card's half of the last matrix, unpacked on each card
     other: Option<[Dense; 2]>,
+    /// chunks of at least this many tokens exchange inputs: unpacking the other card's halves takes 0.1 s a chunk whatever its length (NM44)
+    long: usize,
+    share: bool,
     side: [*mut std::ffi::c_void; 2],
     side_in: [*mut std::ffi::c_void; 2],
     /// staging batches begun so far; batch b uses part b % BATCHES of the ring
@@ -256,6 +259,8 @@ struct Reader<'a> {
     least: f32,
     /// missing experts with at most `few` uses are the CPU's
     few: usize,
+    /// microseconds: the CPU's for an expert, for each of its rows, PCIe's for a half
+    cost: [f64; 3],
     /// its uses in this layer: where they stand in `uses`, how many
     mine: (usize, usize),
     down: *mut std::ffi::c_void,
@@ -298,13 +303,17 @@ impl<'a> Nemo<'a> {
             let host = Host { ids: host(n * TOP)?, uses: host(layers * n * TOP)?, items: host(layers * (n * TOP / 32 + EXPERTS))?, ints: host(3 * steps(n) + n + WIN)?, lat: host(n * LATENT)?, out: host(CPU * LATENT)?,
                 part: (!self.peer).then(|| host(2 * PLACES * SUB * (DIM + 1))).transpose()?, y: (!self.peer).then(|| host(2 * n * LATENT)).transpose()? };
             let var = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+            let mut cost = [40.0, 30.0, 140.0];
+            if let Ok(v) = std::env::var("WM_NEMO_COST") {
+                v.split(':').zip(&mut cost).for_each(|(v, c)| *c = v.parse().unwrap_or(*c));
+            }
             self.on(0)?;
             let down = cu::aux_stream(1).map_err(e)?;
             let side = |c: usize, k: usize| -> R<_> {
                 self.on(c)?;
                 cu::aux_stream(k).map_err(e)
             };
-            let mut rd = Reader { fly: Default::default(), other: None, side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
+            let mut rd = Reader { fly: Default::default(), other: None, cost, long: var("WM_NEMO_HALVES", 768), share: false, side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
             for t in toks.chunks(n) {
                 // SAFETY: the buffers lie in the lent slots and in `st`, both held until the streams are drained below
                 let r = unsafe { rd.chunk(st, &mut tier, t, n) };
@@ -354,7 +363,7 @@ impl Reader<'_> {
     }
     /// Both cards unpack the other one's half of a last matrix; from now on inputs travel. Nothing may be on its way.
     unsafe fn halves(&mut self, m: [&Mat; 2]) -> R<()> {
-        if self.host.part.is_some() {
+        if self.share && self.host.part.is_some() {
             let mut o = vec![];
             for c in 0..2 {
                 self.en.on(c)?;
@@ -421,6 +430,7 @@ impl Reader<'_> {
     /// `toks` through the model; `n`: rows the working memory is laid out for.
     unsafe fn chunk(&mut self, st: &mut State, tier: &mut tier::Tier, toks: &[u32], n: usize) -> R<()> {
         let (en, len, pos, kept) = (self.en, toks.len(), st.pos, st.kept.unwrap());
+        self.share = len >= self.long;
         let subs: Vec<(usize, usize)> = (0..len).step_by(SUB).map(|s| (s, SUB.min(len - s))).collect();
         let (by_rows, by_sub) = (0, n.div_ceil(ROWS));
         let old = by_sub + n.div_ceil(SUB);
@@ -677,7 +687,15 @@ impl Reader<'_> {
         if self.few > 0 {
             miss.sort_by_key(|&x| (count[x], x));
             let mut left = CPU;
-            let n = miss.iter().take_while(|&&x| count[x] <= self.few && left.checked_sub(count[x]).map(|l| left = l).is_some()).count();
+            // as many as keep it busy no longer than PCIe is with the rest (NM45): both work beside the block's mixer
+            let halves = |x: usize| tier.staged(layer * EXPERTS + x, self.stage, 0).1.len() as f64;
+            let (mut cpu, mut link) = (0.0, miss.iter().map(|&x| halves(x)).sum::<f64>() * self.cost[2]);
+            let n = miss.iter().take_while(|&&x| {
+                cpu += self.cost[0] + self.cost[1] * count[x] as f64;
+                let more = if self.cost[2] > 0.0 { cpu <= link } else { count[x] <= self.few };
+                link -= halves(x) * self.cost[2];
+                more && left.checked_sub(count[x]).map(|l| left = l).is_some()
+            }).count();
             own = miss.drain(..n).collect::<Vec<usize>>();
             miss.sort_unstable();
         }
@@ -712,12 +730,14 @@ impl Reader<'_> {
         if !own.is_empty() {
             self.marks[0].lat.synchronize().map_err(e)?;
             let (x0, y0) = (self.host.lat.as_slice().as_ptr(), self.host.out.as_mut_slice().as_mut_ptr());
-            let job = |&x: &usize| bulk::Job {
+            // the largest first; at most USERS rows a job
+            let (from, uses, tier) = (self.mine.0, &uses[..], &*tier);
+            let job = |&x: &usize| uses[first[x]..][..count[x]].chunks(bulk::USERS).enumerate().map(|(i, l)| bulk::Job {
                 w: tier.ram(layer * EXPERTS + x),
-                x: uses[first[x]..][..count[x]].iter().map(|&u| x0.add(u as usize / TOP * LATENT)).collect(),
-                y: y0.add((first[x] - self.mine.0) * LATENT),
-            };
-            self.cpu.start(own.iter().rev().map(job).collect());
+                x: l.iter().map(|&u| x0.add(u as usize / TOP * LATENT)).collect(),
+                y: y0.add((first[x] + i * bulk::USERS - from) * LATENT),
+            }).collect::<Vec<_>>();
+            self.cpu.start(own.iter().rev().flat_map(job).collect());
             self.stat.cpu += own.len();
             self.stat.cpu_rows += self.mine.1;
         }
