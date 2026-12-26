@@ -23,6 +23,9 @@ pub struct Opts {
     /// UR5K-21, `STRATA_SEAMLESS_LEAVE_OUT=memory`: blocks between these tags in the user's messages are not summarised. chatus puts notes of its own store into
     /// `<memory>`; the model took them for new standing instructions (16 of 22 in one update), which nothing can drop again.
     pub leave_out: Vec<String>,
+    /// UR5K-33, `STRATA_SEAMLESS_NOTICES=[Event,[Scheduled message`: how messages begin that the client sends in the user's role by itself, behind a time stamp and the
+    /// blocks of `leave_out`. chatus has events, scheduled messages and the prompt of each cycle: 16 versions of that prompt became standing instructions in one update.
+    pub notices: Vec<String>,
     /// UR5K-26, `STRATA_SEAMLESS_LIVE=1` (with `STRATA_SEAMLESS_EDIT=1`): the prompt that asks for the changes in the conversation itself, behind its newest message.
     /// The engine holds all that comes before it, so only the question is read, not 37K-57K tokens of records.
     pub live: Option<String>,
@@ -31,6 +34,7 @@ pub struct Opts {
 impl Opts {
     pub fn from_env() -> Opts {
         let prompt = std::env::var_os("STRATA_SEAMLESS_CURATE_PROMPT_FILE").and_then(|f| std::fs::read_to_string(f).ok());
+        let list = |k: &str| std::env::var(k).unwrap_or_default().split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect();
         Opts {
             mask: env_usize("STRATA_SEAMLESS_MASK", 0),
             mask_keep: env_usize("STRATA_SEAMLESS_MASK_KEEP", 3),
@@ -38,7 +42,8 @@ impl Opts {
             curate_every: env_usize("STRATA_SEAMLESS_CURATE_EVERY", 0),
             curate_prompt: prompt.unwrap_or_else(|| include_str!("../../../tools/seamless/server/seamless_curate.md").to_string()),
             edit: env_flag("STRATA_SEAMLESS_EDIT").then(|| include_str!("../../../tools/seamless/server/seamless_memory_edit.md").to_string()),
-            leave_out: std::env::var("STRATA_SEAMLESS_LEAVE_OUT").unwrap_or_default().split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect(),
+            leave_out: list("STRATA_SEAMLESS_LEAVE_OUT"),
+            notices: list("STRATA_SEAMLESS_NOTICES"),
             live: env_flag("STRATA_SEAMLESS_LIVE").then(|| include_str!("../../../tools/seamless/server/seamless_memory_live.md").to_string()),
         }
     }
@@ -61,13 +66,18 @@ const REST: [&str; 4] = ["## Objectives", "## Tool calls", "## Pending", "## Ide
 
 /// The previous memory as it goes into the prompt. With a tidying pass, trimming is the last resort, a quarter over the budget; it then takes from
 /// the background sections first and, where that is not enough, from all but the standing instructions, so that the next memory can always be written whole.
-pub fn fit(o: &Opts, memory: &str, budget: usize) -> (String, usize) {
+/// `tight`: to nine tenths of the budget, for an update that went wrong. Told that the memory is too long, the model dropped all of it and wrote the old entries again
+/// until it was cut off, twice in a row (UR5K-33); it is not told so again.
+pub fn fit(o: &Opts, memory: &str, budget: usize, tight: bool) -> (String, usize) {
     if !o.on() {
         return trim_memory(memory, budget);
     }
-    let at = budget * 5 / 4;
+    let at = if tight { budget * 9 / 10 } else { budget * 5 / 4 };
     let (m, c) = trim_sections(memory, at, &[LEFT_OVER], 8);
     if o.edit.is_some() {
+        // what `keep` brought back goes when there is no room any more
+        let (m, k) = without_older(&m, at.min(budget));
+        let c = c + k;
         // the log of finished calls goes first, oldest first: taken last, it had grown to a quarter of the memory while facts and decisions went (2026-12-26)
         let (m, t) = trim_oldest(&m, at, &["## Tool calls"], 12);
         let (m, a) = trim_sections(&m, at, &["## Identifiers", "## Facts", "## Decisions", "## Hypotheses", "## Preferences", "## Uncertainty"], 8);
@@ -77,6 +87,20 @@ pub fn fit(o: &Opts, memory: &str, budget: usize) -> (String, usize) {
     let (m, a) = trim_memory(&m, at);
     let (m, b) = trim_sections(&m, at, &REST, 8);
     (m, a + b + c)
+}
+
+/// `memory` with at most `budget` words, if leaving out entries marked `OLDER` is enough for that, the first ones first; and how many went.
+fn without_older(memory: &str, budget: usize) -> (String, usize) {
+    let (mut over, mut gone) = (words(memory).saturating_sub(budget), 0);
+    let left = entries(memory, &[]).into_iter().filter(|(_, is_entry, t)| {
+        let go = over > 0 && *is_entry && t.trim_start_matches("- ").starts_with(OLDER);
+        if go {
+            (over, gone) = (over.saturating_sub(words(t)), gone + 1);
+        }
+        !go
+    });
+    let left = left.map(|e| e.2).collect::<Vec<_>>().join("\n");
+    (left, gone)
 }
 
 /// The section of an `emergency` memory that holds shortened records. The next compaction folds it into the others: `complete` does not carry it on.
@@ -109,7 +133,7 @@ pub fn emergency(o: &Opts, previous: &str, recs: &[String], budget: usize) -> St
         }
     }
     let kept: Vec<String> = take.into_iter().flatten().map(|t| format!("- {t}")).collect();
-    let mut out = fit(o, previous, budget).0;
+    let mut out = fit(o, previous, budget, false).0;
     if !kept.is_empty() {
         out = format!("{}\n{LEFT_OVER} (no summary could be written here: {} of the {} records that left the view, shortened)\n{}", out.trim_end(), kept.len(), recs.len(), kept.join("\n"));
     }
@@ -223,10 +247,25 @@ pub fn records(messages: &[Value], first: usize, o: &Opts) -> (Vec<String>, usiz
                 text = format!("(result of {name} {}: {n} characters, left out here; it starts: {})", cut(args, 200), cut(&text, 240));
                 gone += 1;
             }
-            format!("[m{}] {}: {text}", first + i, role(m))
+            let who = if role(m) == "user" && notice(&text, o) { "notice" } else { role(m) };
+            format!("[m{}] {who}: {text}", first + i)
         })
         .collect();
     (out, gone)
+}
+
+const NOTES: &str = "(notes the client added from its own store: left out here)";
+/// Whether the client wrote this message of the user's role by itself (`Opts::notices`): how it begins behind a time stamp and what stands for a block left out.
+fn notice(text: &str, o: &Opts) -> bool {
+    let mut t = text.trim_start();
+    while !o.notices.iter().any(|n| t.starts_with(n.as_str())) {
+        let stamp = t.strip_prefix('[').and_then(|r| r.split_once(']')).filter(|(s, _)| s.len() < 40 && s.contains(':') && s.contains(|c: char| c.is_ascii_digit()));
+        match stamp.map(|s| s.1).or_else(|| t.strip_prefix(NOTES)) {
+            Some(rest) => t = rest.trim_start(),
+            None => return false,
+        }
+    }
+    true
 }
 
 /// `text` without the blocks from a line `<tag>` to a line `</tag>`; a short remark stands where one was.
@@ -238,7 +277,7 @@ fn without_blocks(text: &str, tag: &str) -> String {
             None if line.trim() == open => skipped = Some(vec![line]),
             None => out.push(line),
             Some(_) if line.trim() == close => {
-                out.push("(notes the client added from its own store: left out here)");
+                out.push(NOTES);
                 skipped = None;
             }
             Some(s) => s.push(line),
@@ -253,7 +292,7 @@ pub fn merge_body(prompt: &str, previous: &str, budget: usize, o: &Opts, recs: &
     let prev = if previous.is_empty() {
         String::new()
     } else {
-        format!("\nThe previous working memory (update it; keep what still holds):\n<previous>\n{}\n</previous>\n", fit(o, previous, budget).0)
+        format!("\nThe previous working memory (update it; keep what still holds):\n<previous>\n{}\n</previous>\n", fit(o, previous, budget, false).0)
     };
     prompt.replace("{previous}", &prev).replace("{budget}", &budget.to_string()).replace("{history}", &recs.join("\n\n"))
 }
@@ -296,7 +335,7 @@ fn entries(memory: &str, heads: &[&str]) -> Vec<(bool, bool, String)> {
     out
 }
 
-/// An entry without its dash, its [m..] citations and extra spaces; and the citations.
+/// An entry without its dash, its [m..] citations, bold marks and extra spaces; and the citations.
 fn bare(entry: &str) -> (String, HashSet<String>) {
     let (mut text, mut ids) = (String::new(), HashSet::new());
     let mut rest = entry.trim_start_matches("- ");
@@ -312,7 +351,7 @@ fn bare(entry: &str) -> (String, HashSet<String>) {
         rest = &rest[i + k + 1..];
     }
     text.push_str(rest);
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = text.replace("**", "").split_whitespace().collect::<Vec<_>>().join(" ");
     (flat.trim_end_matches(['.', ' ']).to_string(), ids)
 }
 
@@ -330,17 +369,30 @@ pub fn pin(memory: &str, previous: &str, heads: &[&str]) -> (String, Vec<String>
 /// said it, and a new one that the user did not say becomes a decision, which can be dropped again. Returns how many did.
 pub fn pin_said(memory: &str, previous: &str, said: &[HashSet<String>]) -> (String, Vec<String>, usize) {
     let (memory, back) = pin_by(memory, previous, &STANDING, &|new, old| by_user(new, old, said));
+    let (memory, moved) = users_only(&memory, previous, said, &[]);
+    (memory, back, moved)
+}
+
+/// `memory` without new standing instructions that are not the user's: neither the words of a message of theirs (`said`) nor with the id of a record of theirs or of the
+/// system's (`recs`). They become decisions, which can be dropped again, of several versions of one text the last (UR5K-33); returns how many there were.
+pub fn users_only(memory: &str, previous: &str, said: &[HashSet<String>], recs: &[String]) -> (String, usize) {
+    let ids: HashSet<&str> = recs.iter().filter_map(|r| r.strip_prefix("[m")?.split_once("] ")).filter(|(_, t)| t.starts_with("user:") || t.starts_with("system:")).map(|r| r.0).collect();
     let old: Vec<String> = entries(previous, &STANDING).into_iter().filter(|e| e.0 && e.1).map(|e| e.2).collect();
     let near = |new: &str| old.iter().map(|o| (alike(new, o), o)).max_by(|a, b| a.0.total_cmp(&b.0)).filter(|n| n.0 >= 0.5).map_or("", |n| n.1.as_str());
     let (mut lines, mut moved) = (vec![], vec![]);
-    for (inside, is_entry, t) in entries(&memory, &STANDING) {
+    for (inside, is_entry, t) in entries(memory, &STANDING) {
         let new = inside && is_entry && !says_none(&t) && !withdrawn(&t) && !old.iter().any(|o| bare(&t).0.contains(&bare(o).0));
-        if new && !by_user(&t, near(&t), said) { moved.push(t) } else { lines.push(t) }
+        if new && !by_user(&t, near(&t), said) && !bare(&t).1.iter().any(|id| ids.contains(id.as_str())) { moved.push(t) } else { lines.push(t) }
     }
     if moved.is_empty() {
-        return (memory, back, 0);
+        return (memory.to_string(), 0);
     }
     let n = moved.len();
+    for i in (0..n).rev() {
+        if moved[i + 1..].iter().any(|m| alike(m, &moved[i]) >= 0.55) {
+            moved.remove(i);
+        }
+    }
     let head = |l: &String| l.starts_with("## ") && kind(l) == Some(DECISIONS);
     let at = lines.iter().position(head).unwrap_or_else(|| {
         lines.push(SECTIONS[DECISIONS].1.to_string());
@@ -350,7 +402,7 @@ pub fn pin_said(memory: &str, previous: &str, said: &[HashSet<String>]) -> (Stri
         lines.remove(at + 1);
     }
     lines.splice(at + 1..at + 1, moved);
-    (lines.join("\n"), back, n)
+    (lines.join("\n"), n)
 }
 
 fn word_set(t: &str) -> HashSet<String> {
@@ -366,9 +418,10 @@ fn by_user(new: &str, old: &str, said: &[HashSet<String>]) -> bool {
     let added = &word_set(&bare(new).0) - &word_set(&bare(old).0);
     !added.is_empty() && said.iter().any(|m| added.intersection(m).count() * 4 >= added.len() * 3)
 }
-/// The words of each message the user wrote in `messages`, without the client's own notes (`leave_out`).
+/// The words of each message the user wrote in `messages`, without the client's own notes (`leave_out`, `notices`).
 pub fn said(messages: &[Value], o: &Opts) -> Vec<HashSet<String>> {
-    messages.iter().filter(|m| role(m) == "user").map(|m| word_set(&o.leave_out.iter().fold(text_of(m), |t, tag| without_blocks(&t, tag)))).collect()
+    let texts = messages.iter().filter(|m| role(m) == "user").map(|m| o.leave_out.iter().fold(text_of(m), |t, tag| without_blocks(&t, tag)));
+    texts.filter(|t| !notice(t, o)).map(|t| word_set(&t)).collect()
 }
 /// How the question names the first message that stays in view.
 pub fn cut_label(m: &Value) -> String {
@@ -444,6 +497,7 @@ const SECTIONS: [(&str, &str); 8] = [
     ("decision", "## Decisions and lessons"),
     ("hypothes", "## Hypotheses (active) and rejected ideas"),
 ];
+const FACTS: usize = 4;
 const DECISIONS: usize = 6;
 fn kind(name: &str) -> Option<usize> {
     let name = name.trim_start_matches(['#', ' ', '*', '<', '[']).to_lowercase();
@@ -515,6 +569,8 @@ pub struct Changes {
     /// entries that can be dropped and are not marked as older; how many of them were (`thin`)
     pub fresh: usize,
     pub lost: usize,
+    /// texts that the memory did not have
+    pub new: usize,
 }
 
 /// `4, 7, 12-15` at the start of a text; what follows (a reason) does not count.
@@ -650,16 +706,21 @@ pub enum Stray {
     Same,
     /// it counts on past the last entry: `SAME` numbers that name none
     Past,
+    /// it drops (nearly) all there is, one number after the other, or adds `SAME` entries in a row that are there: it writes the memory again
+    Copy,
 }
 const ALOUD: usize = 60;
 const SAME: usize = 3;
 
 /// UR5K-28: an update looked at while it is being written: has it gone astray, and the length of the part before that. Seen on 2026-12-26: 3,073 words of thinking
 /// in place of a list (212 s, refused); DROP 39, DROP 40 and so on to DROP 1459 for 75 entries (237 s, refused); 22 of 31 new texts that were the old ones (half of
-/// its 6,144 tokens). `all`: look for the last kind as well.
+/// its 6,144 tokens). `all`: look for the last kind as well. And UR5K-33: DROP 1 to DROP 99 of 99 entries, then the old ones again until it was cut off; no update that
+/// was one dropped more than 64 % of the entries in one run.
 pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
     let old: Vec<String> = entries(shown, &[]).into_iter().filter(|e| e.1 && !says_none(&e.2)).map(|e| bare(&e.2).0).collect();
     let mut r = Reader::default();
+    // `solid`: the end of the last new text; `copies`: entries added since then that are there; `drops`: entries the run of DROPs has named
+    let (mut solid, mut copies, mut drops) = (0, 0, 0);
     // `good`: the end of the last line that did something; `half`: a DROP that may belong to a SET of the same entry, and its end
     let (mut at, mut good, mut words, mut same) = (0, 0, 0, 0);
     let mut half: Option<(usize, usize)> = None;
@@ -678,6 +739,10 @@ pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
             if past >= SAME {
                 return Some((Stray::Past, run.map_or(from, |r| r.0)));
             }
+            drops = if follows { drops } else { 0 } + named.iter().filter(|&&n| n > 0 && n <= old.len()).count();
+            if old.len() >= 20 && drops * 10 >= old.len() * 9 {
+                return Some((Stray::Copy, solid));
+            }
         } else if !t.is_empty() {
             (run, past) = (None, 0);
         }
@@ -693,6 +758,15 @@ pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
                 Some(Change::Set(n, new)) if what == Line::Change => Some((*n, old.get(n.wrapping_sub(1)).is_some_and(|o| *o == bare(new).0))),
                 _ => None,
             };
+            let copy = what == Line::Change && matches!(r.list.last(), Some(Change::Add(_, new)) if old.contains(&bare(new).0));
+            if copy {
+                copies += 1;
+                if copies >= SAME {
+                    return Some((Stray::Copy, solid));
+                }
+            } else if what == Line::Change && !matches!((set, r.list.last()), (Some((_, true)), _) | (_, Some(Change::Drop(_)))) {
+                (solid, copies) = (at, 0);
+            }
             if what != Line::Empty {
                 if let Some((_, end)) = half.take().filter(|h| set.is_none_or(|s| s.0 != h.0)) {
                     (good, words, same) = (end, 0, 0); // that one was taken out
@@ -704,6 +778,7 @@ pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
                 // an entry may have lines under it, not a page
                 (Line::More, _) => words += t.split_whitespace().count() / 2,
                 (_, Some((_, true))) => same += 1,
+                _ if copy => {}
                 _ => match r.list.last() {
                     Some(Change::Drop(v)) if what == Line::Change && v.len() == 1 => half = Some((v[0], at)),
                     _ => (good, words, same) = (at, 0, 0),
@@ -725,9 +800,9 @@ impl Changes {
     /// of the others: finished orders, old prices, closed rounds, with one long entry for several (UR5K-23, 2026-12-26 13:20 and 13:30).
     ///
     /// Or one that says next to nothing about a long stretch (UR5K-31): "DROP 87" and no more for 136 `messages` was taken, and they were gone. The updates around it
-    /// wrote 11 to 65 entries for 79 to 168 messages.
+    /// wrote 11 to 65 entries for 79 to 168 messages. Entries of before that it wrote again are nothing new (UR5K-33: 64 of the 65 it had for 80 messages).
     pub fn thin(&self, messages: usize) -> Option<String> {
-        let new = self.added + self.set;
+        let new = self.new;
         if new < (if messages < 8 { 0 } else if messages < 40 { 1 } else { 3 }) {
             return Some(format!("it writes {} about {messages} messages", if new == 0 { "nothing".into() } else { format!("{new} entries") }));
         }
@@ -767,43 +842,65 @@ fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes), St
     let fresh: HashSet<usize> = at.iter().copied().filter(|&i| !lines[i].0 && !lines[i].2.trim_start_matches("- ").starts_with(OLDER)).collect();
     let mut section = None;
     let of: Vec<Option<usize>> = lines.iter().map(|l| { if l.2.starts_with("## ") { section = kind(&l.2) }; section }).collect();
+    // An entry is known by its text, the number only says where (UR5K-32): a model drops the last entries and writes them again under numbers after the end, or moves
+    // the whole list on by a few to make room. What stood there word for word stays where it was, whatever number it is given, and so does the entry that has that number.
+    let was: HashMap<String, usize> = at.iter().map(|&i| (bare(&lines[i].2).0, i)).collect();
+    let told = |n: usize, t: &str| was.get(&bare(t).0).copied().filter(|k| at.get(n.wrapping_sub(1)) != Some(k));
+    // the same for an entry added to the section it is in: dropped or not, it stays
+    let there = |k: usize, t: &str| was.get(&bare(t).0).copied().filter(|&i| of[i] == Some(k));
+    let again: HashSet<usize> = list
+        .iter()
+        .filter_map(|c| match c {
+            Change::Set(n, t) => told(*n, t),
+            Change::Add(k, t) => there(*k, t),
+            Change::Drop(_) => None,
+        })
+        .collect();
     let mut c = Changes { before: at.len(), odd, ..Default::default() };
     let mut gone = HashSet::new();
     let mut add: Vec<(usize, String)> = vec![];
     let mut touched = HashSet::new();
+    // where something new goes that has a number nobody has: beside the entry most like it, or the last one named so, else to the facts, as for a section nobody knows
+    let mut near = FACTS;
     for change in list {
         match change {
-            Change::Drop(v) => {
-                for i in v.into_iter().filter_map(|n| at.get(n.wrapping_sub(1))) {
-                    if !lines[*i].0 && gone.insert(*i) {
-                        c.dropped += 1;
-                    }
+            Change::Drop(v) => gone.extend(v.into_iter().filter_map(|n| at.get(n.wrapping_sub(1)))),
+            Change::Set(n, t) => match (at.get(n.wrapping_sub(1)).copied(), told(n, &t)) {
+                (_, Some(k)) => {
+                    near = of[k].unwrap_or(near);
+                    touched.insert(of[k]);
                 }
-            }
-            Change::Set(n, t) => match at.get(n.wrapping_sub(1)) {
-                Some(&i) => {
+                (Some(i), None) if !again.contains(&i) => {
+                    c.new += !was.contains_key(&bare(&t).0) as usize;
                     lines[i].2 = format!("- {t}");
-                    c.dropped -= gone.remove(&i) as usize;
+                    gone.remove(&i);
                     c.set += 1;
                     touched.insert(of[i]);
                 }
-                // it counted on after the last entry, with something new: five such lines were thrown away (UR5K-31). Facts, as for a section nobody knows
-                None => add.push((4, t)),
+                (i, None) => {
+                    let like = || at.iter().filter(|i| !again.contains(i)).map(|&i| (alike(&lines[i].2, &t), i)).filter(|x| x.0 >= 0.5).max_by(|a, b| a.0.total_cmp(&b.0));
+                    let k = i.or_else(|| Some(like()?.1)).and_then(|i| of[i]).unwrap_or(near);
+                    touched.insert(Some(k));
+                    add.push((k, t));
+                }
             },
             Change::Add(k, t) => {
                 touched.insert(Some(k));
-                add.push((k, t));
+                if there(k, &t).is_none() {
+                    add.push((k, t));
+                }
             }
         }
     }
+    gone.retain(|i| !again.contains(i) && !lines[*i].0);
     if was_cut {
         // it drops first and writes the new entries after that: a section it did not come to keeps what it had
         gone.retain(|&i| touched.contains(&of[i]));
-        c.dropped = gone.len();
         if touched.is_empty() {
             return Err("it was cut off before it wrote anything new".into());
         }
     }
+    c.dropped = gone.len();
     (c.fresh, c.lost) = (fresh.len(), gone.intersection(&fresh).count());
     // a heading with the lines under it
     let mut parts: Vec<(Option<usize>, Vec<(bool, String)>)> = vec![(None, vec![])];
@@ -821,6 +918,7 @@ fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes), St
             continue;
         }
         c.added += 1;
+        c.new += !was.contains_key(&bare(&t).0) as usize;
         let i = parts.iter().position(|p| p.0 == Some(k)).unwrap_or_else(|| {
             let i = parts.iter().position(|p| p.0.is_some_and(|x| x > k)).unwrap_or(parts.len());
             parts.insert(i, (Some(k), vec![(false, SECTIONS[k].1.to_string())]));
@@ -901,7 +999,7 @@ pub fn step(line: &str) -> Result<Value, String> {
     Ok(match s("op") {
         "merge" => {
             let (recs, masked) = records(v["messages"].as_array().ok_or("messages")?, n("first"), &o);
-            json!({"body": merge_body(&crate::seamless::memory_prompt(), s("previous"), n("budget"), &o, &recs), "masked": masked, "trimmed": fit(&o, s("previous"), n("budget")).1})
+            json!({"body": merge_body(&crate::seamless::memory_prompt(), s("previous"), n("budget"), &o, &recs), "masked": masked, "trimmed": fit(&o, s("previous"), n("budget"), false).1})
         }
         "merged" => {
             let mem = crate::jobs::clean_summary(s("memory"));
@@ -912,11 +1010,11 @@ pub fn step(line: &str) -> Result<Value, String> {
         }
         "edit" => {
             let (recs, masked) = records(v["messages"].as_array().ok_or("messages")?, n("first"), &o);
-            let (shown, trimmed) = fit(&o, s("previous"), n("budget"));
+            let (shown, trimmed) = fit(&o, s("previous"), n("budget"), v["tight"] == true);
             json!({"body": edit_body(o.edit.as_deref().ok_or("STRATA_SEAMLESS_EDIT=1")?, &shown, n("budget"), &recs), "shown": shown, "masked": masked, "trimmed": trimmed})
         }
         "live" => {
-            let (shown, trimmed) = fit(&o, s("previous"), n("budget"));
+            let (shown, trimmed) = fit(&o, s("previous"), n("budget"), v["tight"] == true);
             let p = o.live.as_deref().ok_or("STRATA_SEAMLESS_LIVE=1")?.replace("{cut}", &cut_label(&v["kept"]));
             json!({"body": edit_body(&p, &shown, n("budget"), &[]), "shown": shown, "trimmed": trimmed})
         }
@@ -1001,6 +1099,14 @@ mod tests {
         assert_eq!(astray(shown, &format!("{good}DROP {}", count(4, 9, ", ")), false), Some((Stray::Past, good.len())));
         assert_eq!(astray(shown, &format!("DROP 2\nDROP {}\n", count(4, 9, "\nDROP ")), false), Some((Stray::Past, 7)));
         assert_eq!(astray(shown, "DROP 3\nDROP 4\nDROP 5\nDROP 6\nDROP 7\nADD Facts: Six.\nDROP 8\n", false), None);
+        // the whole memory again: every entry dropped, one after the other, or entries added that are there; what came before the last new text stays (UR5K-33)
+        let many = format!("## Facts and numbers\n{}", (1..=30).map(|i| format!("- fact {i} [m{i}]\n")).collect::<String>());
+        let copies = |a: usize, b: usize| (a..=b).map(|i| format!("ADD Facts: **fact** {i}\n")).collect::<String>();
+        assert_eq!(astray(&many, &format!("DROP {}\n", count(1, 30, "\nDROP ")), false), Some((Stray::Copy, 0)));
+        assert_eq!(astray(&many, &format!("{good}DROP 1-30\n"), false), Some((Stray::Copy, good.len())));
+        assert_eq!(astray(&many, &format!("DROP 1-26\nADD Facts: Six.\n{}", copies(1, 2)), false), None);
+        assert_eq!(astray(&many, &format!("{good}DROP 1-20\n{}", copies(1, 3)), false), Some((Stray::Copy, good.len())));
+        assert_eq!(astray(&many, &format!("{}{good}{}{good}", copies(1, 2), copies(3, 4)), false), None);
         // the numbers of a list are no part of a change
         assert_eq!(changes("1. DROP 2\n2) SET 3: Two and a half.\n3. of them"), (vec![Change::Drop(vec![2]), Change::Set(3, "Two and a half.\n  3. of them".into())], 0));
     }
@@ -1025,6 +1131,21 @@ mod tests {
         assert_eq!(records(&[said.clone()], 7, &o).0[0], "[m7] user: [12:00]\n(notes the client added from its own store: left out here)\n\nWater the <memory> pot");
         assert!(records(&[said], 7, &Opts::default()).0[0].contains("never open door 7"));
         assert_eq!(without_blocks("a\n<memory>\nb", "memory"), "a\n<memory>\nb");
+        // what the client sends in the user's role by itself is a notice, and no words of the user's (UR5K-33)
+        let o = Opts { notices: vec!["[Event".into(), "[Continuous operation".into()], ..o };
+        let m: Vec<Value> = [
+            "[Sat 2026-12-26 23:01 UTC] [Event \u{b7} scan \u{b7} done]\nscan 12 ended",
+            "[Sat 2026-12-26 23:02 UTC]\n<memory>\nNotes: x\n</memory>\n\n[Continuous operation \"Pots\"]\nWater them",
+            "[Sat 2026-12-26 23:03 UTC]\n<memory>\nNotes: x\n</memory>\n\nnever open door 7",
+            "[Sat 2026-12-26 23:04 UTC] the [Event was late",
+        ]
+        .iter()
+        .map(|t| json!({"role": "user", "content": t}))
+        .collect();
+        let who = |o: &Opts| records(&m, 1, o).0.iter().map(|r| r.split(": ").next().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(who(&o), ["[m1] notice", "[m2] notice", "[m3] user", "[m4] user"]);
+        assert_eq!(super::said(&m, &o).len(), 2);
+        assert_eq!(who(&Opts::default())[0], "[m1] user");
     }
 
     #[test]
@@ -1064,6 +1185,15 @@ mod tests {
         assert!(!super::said(&[user("hello\n<memory>\ncheck the disk space every morning\n</memory>")], &o)[0].contains("disk"));
         // an update that touches nothing there leaves it as it is
         assert_eq!(pin_said(old, old, &[]), (old.to_string(), vec![], 0));
+        // from records: with the id of a record of the user's or in their words; of versions of one notice the last stays, as a decision (UR5K-33)
+        let recs: Vec<String> = ["[m1] notice: x", "[m2] user: y", "[m3] tool: user: z", "[m4] notice: x"].map(String::from).to_vec();
+        let cycle = |n: usize, id: usize| format!("- Go on with the pots until the user says stop, cycle {n}, weigh each and write it down [m{id}]");
+        let new = format!("{}\n{}\n- Lamps off at night [m2]\n- Pots go on the shelf [m3]", cycle(1, 1), cycle(2, 4));
+        let old = "## Standing instructions\n- Never open door 7 [m2]\n## Facts\n- pot 3 weighs 401 g";
+        let mem = old.replace("\n## Facts", &format!("\n{new}\n## Facts"));
+        let (m, moved) = users_only(&mem, old, &[], &recs);
+        assert_eq!(moved, 3, "{mem}");
+        assert!(m.contains("- Lamps off at night [m2]") && !m.contains("cycle 1,") && m.contains(&format!("## Decisions and lessons\n{}\n- Pots go", cycle(2, 4))), "{m}");
     }
 
     #[test]
@@ -1102,9 +1232,9 @@ mod tests {
         let many = |n: usize, w: &str| (0..n).map(|i| format!("- {w} {i} {}", "x ".repeat(30))).collect::<Vec<_>>().join("\n");
         let mem = format!("## Objectives\n{}\n## Standing instructions\n{}\n## Pending actions\n{}\n## Tool calls\n- a", many(51, "goal"), many(13, "rule"), many(37, "todo"));
         assert_eq!(trim_memory(&mem, 1980).1, 0);
-        let (m, gone) = fit(&o, &mem, 1980);
+        let (m, gone) = fit(&o, &mem, 1980, false);
         assert!(gone > 0 && words(&m) <= 1980 * 5 / 4 && m.matches("- rule").count() == 13 && m.contains("- goal 0 ") && m.contains("- goal 50 ") && m.contains("- todo 36 "));
-        assert_eq!(fit(&Opts::default(), &mem, 1980), trim_memory(&mem, 1980));
+        assert_eq!(fit(&Opts::default(), &mem, 1980, true), trim_memory(&mem, 1980));
     }
 
     #[test]
@@ -1159,7 +1289,7 @@ mod tests {
         let text = "DROP 3, 6\nSET 5: pot 3 weighs 402 g at 11:40Z [m12]\n- ADD Tools: weighed pot 3: 402 g [m12]\nADD Decisions: - water pot 3 daily,\nit dries in a day [m13]\nADD Hypotheses: the scale drifts [m14]\nSET 2: Door 7 may be opened";
         let (out, c) = apply(mem, text, false).unwrap();
         assert_eq!(out, "## Objectives (goals)\n- keep the plant green [m1]\n## Standing instructions (user)\n- Door 7 may be opened\n## Pending actions and open questions\n- wait for the delivery\n  of soil [m6]\n\n## Tool calls\n- weighed pot 3: 402 g [m12]\n## Facts and numbers\n- pot 3 weighs 402 g at 11:40Z [m12]\n## Decisions and lessons\n- water pot 3 daily,\n  it dries in a day [m13]\n## Hypotheses (active) and rejected ideas\n- the scale drifts [m14]");
-        assert_eq!(c, Changes { before: 6, dropped: 2, set: 2, added: 3, odd: 0, kept: 0, fresh: 5, lost: 2 });
+        assert_eq!(c, Changes { before: 6, dropped: 2, set: 2, added: 3, odd: 0, kept: 0, fresh: 5, lost: 2, new: 5 });
         // nobody changed that rule: no newer record is named
         assert!(pin(&out, mem, &STANDING).0.contains("- Never open door 7 [m2]"));
         // a rule cannot be dropped; numbers nobody has, a range, a reason behind the numbers
@@ -1168,6 +1298,19 @@ mod tests {
         // a new text for one of those is a new entry, unless it is known
         assert_eq!((c.dropped, c.set, c.added, c.odd), (2, 0, 2, 0));
         assert!(out.contains("- the lamp is off [m8]\n- x\n- y [m41]") || out.contains("\n- x\n- y [m41]"), "{out}");
+        // an entry is its text, not its number (UR5K-32): dropped and written again after the end; the list moved on by one to make room; a gap closed. New ones go beside them
+        let list = "## Tool calls\n- a ran [m1]\n- b ran\n## Facts and numbers\n- c is 3\n- d is 4\n## Decisions and lessons\n- never e\n- always f";
+        for (text, want, n) in [
+            ("DROP 2, 4-6\nSET 7: b ran\nSET 8: d is 5 [m9]\nSET 9: never e [m1]\nSET 10: always g\nSET 11: always f", "- a ran [m1]\n- b ran\n## Facts and numbers\n- c is 3\n- d is 5 [m9]\n## Decisions and lessons\n- never e\n- always f\n- always g", (1, 0, 2)),
+            ("SET 3: c is 2 [m9]\nSET 4: c is 3\nSET 5: d is 4\nSET 6: never e\nSET 7: always f", "- a ran [m1]\n- b ran\n## Facts and numbers\n- c is 3\n- d is 4\n- c is 2 [m9]\n## Decisions and lessons\n- never e\n- always f", (0, 0, 1)),
+            ("SET 2: c is 3\nSET 3: d is 4\nSET 4: never e\nSET 5: always f\nDROP 6", "- a ran [m1]\n- b ran\n## Facts and numbers\n- c is 3\n- d is 4\n## Decisions and lessons\n- never e\n- always f", (0, 0, 0)),
+            ("SET 2: b ran twice\nSET 5: never e\nSET 6: never e", "- a ran [m1]\n- b ran twice\n## Facts and numbers\n- c is 3\n- d is 4\n## Decisions and lessons\n- never e\n- always f", (0, 1, 0)),
+        ] {
+            let (out, c) = apply(list, text, false).unwrap();
+            assert_eq!((out.as_str(), (c.dropped, c.set, c.added)), (format!("## Tool calls\n{want}").as_str(), n), "{text}");
+        }
+        // moved on and cut off: what it did not come to stays
+        assert_eq!(apply(list, "SET 3: c is 2 [m9]\nSET 4: c is 3\nSET 5: d is 4\nSET 6: nev", true).unwrap().0, list.replace("- d is 4", "- d is 4\n- c is 2 [m9]"));
         // cut off in the middle of a change: that one does not count
         assert!(!apply(mem, "DROP 6\nADD Facts: pot 9 weighs 88 g [m30]\nADD Facts: the lamp was replaced at 1", true).unwrap().0.contains("replaced"));
         assert!(apply(mem, "DROP 6\nADD Facts: the lamp was replaced at 1", true).is_err());
@@ -1186,6 +1329,12 @@ mod tests {
             assert!(update(&long, text, false, true, messages).is_ok());
         }
         assert!(update(&long, &format!("{two}\nADD Tools: scan 12 done [m52]"), false, false, 136).is_ok());
+        // what was there is nothing new, however it is written (UR5K-33); none of it is lost
+        let copy = format!("DROP 1-40\n{}ADD Tools: scan 12 done [m52]\nADD Facts: fact 3", (0..30).map(|i| format!("ADD Facts: fact {i}\n")).collect::<String>());
+        assert_eq!(update(&long, &copy, true, false, 80).unwrap_err(), "it writes 1 entries about 80 messages");
+        let (m, c) = update(&long, &copy, true, true, 80).unwrap();
+        assert_eq!((c.dropped, c.set, c.added, c.new), (10, 0, 1, 1));
+        assert!(m.starts_with("## Tool calls\n- scan 12 done [m52]\n## Facts\n- fact 0\n") && m.contains("- fact 29"));
     }
 
     #[test]
@@ -1193,12 +1342,19 @@ mod tests {
         let o = Opts { pin: true, edit: Some(String::new()), ..Opts::default() };
         let many = |n: usize, w: &str| (0..n).map(|i| format!("- {w} {i} {}", "x ".repeat(20))).collect::<Vec<_>>().join("\n");
         let mem = format!("## Standing instructions\n{}\n## Pending actions\n{}\n## Tool calls\n{}\n## Facts\n{}\n## Decisions\n{}", many(6, "rule"), many(8, "todo"), many(40, "call"), many(12, "fact"), many(9, "why"));
-        let (m, gone) = fit(&o, &mem, 1100);
+        let (m, gone) = fit(&o, &mem, 1100, false);
         assert!(gone > 0 && words(&m) <= 1375 && m.matches("- fact").count() == 12 && m.matches("- why").count() == 9 && m.matches("- rule").count() == 6);
         assert!(!m.contains("- call 0 ") && m.contains("- call 39 "));
         // still too long: twelve calls stay, then the background sections shrink
-        let (m, _) = fit(&o, &mem, 800);
+        let (m, _) = fit(&o, &mem, 800, false);
         assert!(m.matches("- call").count() == 12 && m.matches("- fact").count() < 12 && m.matches("- todo").count() == 8 && words(&m) <= 1000);
+        // after an update that went wrong it is not too long any more; what came back marked as older goes as soon as there is no room (UR5K-33)
+        let (m, _) = fit(&o, &mem, 1000, true);
+        assert!(words(&m) <= 900 && m.matches("- rule").count() == 6);
+        let mem = mem.replace("- fact 3 ", &format!("- {OLDER}fact 3 ")).replace("- why 7 ", &format!("- {OLDER}why 7 "));
+        let n = words(&mem);
+        assert_eq!((fit(&o, &mem, n, false).1, fit(&o, &mem, n - 1, false).1, fit(&o, &mem, n - 40, false).1), (0, 1, 2));
+        assert!(!fit(&o, &mem, n - 1, false).0.contains("fact 3 ") && fit(&o, &mem, n - 1, false).0.contains("why 7 "));
     }
 
     #[test]

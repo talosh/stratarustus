@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""UR5K-26, 28, 29, 31: the changes to a memory are asked for in the conversation itself. Drives one server on the engine mock (`mock_jobs_engine.py`).
+"""UR5K-26, 28, 29, 31, 33: the changes to a memory are asked for in the conversation itself. Drives one server on the engine mock (`mock_jobs_engine.py`).
 
   1. the second compaction (the first writes a memory): its job must begin with the very prompt that was sent last, end with the question and no thought, and ban
      thoughts and tool calls; the memory made of the answer stands in the next prompt
@@ -7,11 +7,13 @@
   3. the answer thinks aloud, writes entries back as they were, or counts on past the last entry: the job is stopped, and the next one goes on from what was good, behind the newest prompt
   4. the answer drops an entry and writes nothing: asked once more. It meets its length limit: it goes on where it stopped, and its last entry is in the memory;
      when it cannot go on, what there was is used
-  5. a request longer than URGENT meets a job that reads the new conversation: with FINISH the job goes on, without it the next request switches over
+  5. asked from records (without LIVE), a memory over its limit: the answer drops all entries and writes them again. The job is stopped, and the next one is asked about
+     a memory within the limit; messages the client wrote by itself are marked as notices, and a new standing instruction out of one is a decision
+  6. a request longer than URGENT meets a job that reads the new conversation: with FINISH the job goes on, without it the next request switches over
 
   seam_live_check.py --prod <folder with terminal/ and pack/tokenizer> --rust <strata-api> --work <empty folder> [--port 8098]
 """
-import argparse, json, os, subprocess, sys, time, urllib.request
+import argparse, json, os, re, subprocess, sys, time, urllib.request
 ap = argparse.ArgumentParser()
 for k in ("prod", "rust", "work"):
     ap.add_argument("--" + k, required=True)
@@ -42,8 +44,11 @@ CHANGES = "DROP 3\nSET 9: Shelf 5 is next, after check 12.\nADD Facts: Shelf 4 h
 WHOLE = "I am going on with the audit now. Let me look at the next shelf."
 
 
+EVENT = ""
+
+
 def talk(n):
-    text = lambda who, i: f"{who} {i}: the survey of shelf {i % 7} found {i * 13 % 97} crates, tagged {who}-{i}, moved after check {i * 7 % 31}. " * 7
+    text = lambda who, i: (EVENT if who == "q" and i % 2 else "") + f"{who} {i}: the survey of shelf {i % 7} found {i * 13 % 97} crates, tagged {who}-{i}, moved after check {i * 7 % 31}. " * 7
     m = [{"role": "system", "content": "You are an archive assistant."}]
     for i in range(n):
         m += [{"role": "user", "content": text("q", i)}, {"role": "assistant", "content": text("a", i)}]
@@ -155,6 +160,27 @@ for bad in "01":
         check("and nothing of it is missing", all(f"Shelf {i} holds {i * 13} crates" in last for i in range(10, 48)) and "Count the blue crates first" in last and "Shelf 1 holds" not in last)
     else:
         check("when it cannot go on, what there was is used", len(jobs) == 3 and "Shelf 20 holds 260 crates" in last and "Count the blue crates first" not in last and "Shelf 2 holds" in last)
+
+EVENT = "[Sat 2026-12-26 23:01 UTC] [Event \u00b7 shelves]\n"
+SHELVES = [f"- Shelf {i} holds {i * 13} crates at 10:{i:02d}Z, counted twice by two people, with the long form and a tag on every crate that was moved since the last count." for i in range(10, 40)]
+BIG = MEMORY.replace("- Shelf 1 holds", "\n".join(SHELVES) + "\n- Shelf 1 holds")
+OLD = [l[2:] for l in BIG.split("\n") if l.startswith("- ")]
+COPY = "".join(f"DROP {i}\n" for i in range(1, len(OLD) + 1)) + "".join(f"ADD Facts: {t}\n" for t in OLD)
+THEN = " Facts: Shelf 44 holds 572 crates at 11:00Z.\nADD Facts: Shelf 45 holds 585 crates at 11:01Z.\nADD Decisions: Count the blue crates first.\nADD Standing: Paint every shelf green [m%d].\nADD Standing: Close door 7 at night [m%d]."
+L, ids = run("copy", [BIG, COPY, THEN % (4, 2)], MOCK_TOKEN_S="0.004", STRATA_SEAMLESS_LIVE="0", STRATA_SEAMLESS_NOTICES="[Event,[Scheduled message")
+jobs = [i for i, l in enumerate(L) if l.startswith("JOB ") and " gen " in l]
+one, two = tok.decode(ids(L[jobs[1]])), tok.decode(ids(L[jobs[2]]))
+stopped = [l.split()[1] for l in L[jobs[1]:jobs[2]] if l.startswith("JSTOP ")]
+check("copy: the job is stopped, the next one begins with something new", len(jobs) == 3 and stopped == [L[jobs[1]].split()[1]] and two.endswith("Changes to the memory:\nADD"), repr(two[-28:]))
+size = lambda t: t[t.index("Size: the memory has"):].split("\n")[0]
+check("copy: it is asked about a memory within its limit", "too long" in size(one) and "There is room for" in size(two) and one.count("] Shelf ") > two.count("] Shelf ") >= 8, size(one)[21:62] + " -> " + size(two)[21:62])
+who = lambda t: {m[1]: m[2] for m in re.finditer(r"(?m)^\[m(\d+)\] (\w+): ", t)}
+check("copy: what the client wrote is a notice", who(two).get("2") == "notice" and who(two).get("4") == "user" and "assistant" in who(two).values(), str(list(who(two).items())[:5]))
+last = tok.decode(ids([l for l in L if l.startswith("GEN ")][-1]))
+part = lambda t: last[:last.find(t)].rsplit("## ", 1)[-1].split("\n")[0] if t in last else None
+check("copy: the update is in the memory, a notice is no standing instruction", part("Shelf 45 holds 585") == "Facts and numbers" and part("Paint every shelf green") == "Standing instructions" and part("Close door 7") == "Decisions and lessons",
+      str([part(t) for t in ("Shelf 45 holds 585", "Paint every shelf green", "Close door 7")]))
+EVENT = ""
 
 for finish in "10":
     log, _ = run("finish" + finish, [MEMORY], meet=True, MOCK_JOB_DELAY="1.5", STRATA_SEAMLESS_URGENT="4100", STRATA_SEAMLESS_FINISH=finish, STRATA_SEAMLESS_PACE="1", STRATA_SEAMLESS_PACE_PHASES="1")

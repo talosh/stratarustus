@@ -536,6 +536,8 @@ pub struct Job {
     /// UR5K-28: how the running update went astray, with what is kept of it; times that happened; what the running one goes on from; how much of it was looked at
     stray: Option<(memory::Stray, String)>,
     strays: u32,
+    /// the memory is shown without what is over its budget, after an update that went wrong
+    tight: bool,
     begun: String,
     looked: usize,
     /// the length of the conversation up to which its new form is being read
@@ -865,6 +867,7 @@ impl Seamless {
             newest: if cfg.memory.live.is_some() { view.to_vec() } else { vec![] },
             stray: None,
             strays: 0,
+            tight: false,
             begun: String::new(),
             looked: 0,
             read_to: n_tokens,
@@ -1015,6 +1018,19 @@ impl Seamless {
         memory::budget(&cfg.memory, cfg.mem_tokens, memory::words(like), if cfg.memory.on() { self.encode_plain(like) } else { 0 })
     }
 
+    /// The previous memory as this pass shows it, and how many entries it left out.
+    fn shown(&self, j: &Job) -> (String, usize) {
+        memory::fit(&self.machine.cfg.memory, &j.prev, self.budget(&j.prev), j.tight)
+    }
+
+    /// The next try of an update that went wrong is about a memory that is not too long (UR5K-33). True when it is another one than before: numbers written so far name
+    /// other entries there.
+    fn tighten(&self, j: &mut Job) -> bool {
+        let before = self.shown(j).0;
+        j.tight |= memory::words(&before) > self.budget(&j.prev);
+        self.shown(j).0 != before
+    }
+
     /// UR5K-15: the prompt for changes, when this job's memory is updated that way: there is one worth it, and changes did not fail before.
     fn edits(&self, j: &Job) -> Option<&str> {
         self.machine.cfg.memory.edit.as_deref().filter(|_| !j.whole && memory::count(&j.prev) >= 8)
@@ -1024,7 +1040,7 @@ impl Seamless {
         let cfg = &self.machine.cfg;
         let budget = self.budget(&j.prev);
         let (body, begin) = match self.edits(j) {
-            Some(p) => (memory::edit_body(p, &memory::fit(&cfg.memory, &j.prev, budget).0, budget, recs), BEGIN),
+            Some(p) => (memory::edit_body(p, &self.shown(j).0, budget, recs), BEGIN),
             None => (memory::merge_body(&cfg.prompt, &j.prev, budget, &cfg.memory, recs), ""),
         };
         self.encode_prompt_with(&[json!({"role": "user", "content": body})], &[], crate::dialect::current().lowest(), begin)
@@ -1039,7 +1055,7 @@ impl Seamless {
     /// request (it keeps those of the last few), so it reads the question and little else.
     fn live_ids(&self, j: &Job, question: &str) -> Result<Vec<u32>, String> {
         let budget = self.budget(&j.prev);
-        let shown = memory::fit(&self.machine.cfg.memory, &j.prev, budget).0;
+        let shown = self.shown(j).0;
         let question = question.replace("{cut}", &memory::cut_label(&j.base[j.b_view]));
         let mut messages = j.newest.clone();
         messages.push(json!({"role": "user", "content": memory::edit_body(&question, &shown, budget, &[])}));
@@ -1144,7 +1160,7 @@ impl Seamless {
         } else {
             log(&format!("#{} COMPACTING: {} from {} prompt tokens{part}", g.n, if self.edits(j).is_some() { "changes to the memory" } else { "memory" }, ids.len()));
         }
-        let gone = memory::fit(&cfg.memory, &j.prev, self.budget(&j.prev)).1;
+        let gone = self.shown(j).1;
         if j.masked > 0 && j.passes == 0 && j.retries == 0 && j.strays == 0 && !j.live {
             log(&format!("#{} {} long tool results left out of the summary prompt", g.n, j.masked));
         }
@@ -1487,7 +1503,7 @@ impl Seamless {
             JobState::Compacting if j.done.is_none() && j.stray.is_none() && j.strays < MAX_STRAYS && j.tokens.len() >= j.looked + 32 && self.edits(&j).is_some() => {
                 j.looked = j.tokens.len();
                 let text = self.decode(&j.tokens);
-                let shown = memory::fit(&cfg.memory, &j.prev, self.budget(&j.prev)).0;
+                let shown = self.shown(&j).0;
                 // an entry written back costs less than reading a prompt of records again
                 if let (Some((how, end)), Some(jid)) = (memory::astray(&shown, &text, j.live), &j.jid) {
                     self.send(g, format!("JSTOP {jid}"));
@@ -1500,8 +1516,11 @@ impl Seamless {
                 let done = j.done.clone().unwrap();
                 let last = done.split_whitespace().last().unwrap_or("");
                 // it may have ended by itself before it could be stopped: then that is the update
-                if let Some((how, text)) = j.stray.take().filter(|_| last == "cancel") {
+                if let Some((how, mut text)) = j.stray.take().filter(|_| last == "cancel") {
                     j.strays += 1;
+                    if self.tighten(&mut j) {
+                        text.clear();
+                    }
                     log(&format!(
                         "#{} the update {} after {} tokens: stopped, going on from its first {} words",
                         g.n,
@@ -1509,6 +1528,7 @@ impl Seamless {
                             memory::Stray::Aloud => "thinks aloud",
                             memory::Stray::Same => "writes entries back as they were",
                             memory::Stray::Past => "counts on past the last entry",
+                            memory::Stray::Copy => "writes the whole memory again",
                         },
                         j.tokens.len(),
                         memory::words(&text)
@@ -1544,7 +1564,7 @@ impl Seamless {
                 let was_cut = last == "length" || short;
                 if editing {
                     let budget = self.budget(&j.prev);
-                    let shown = memory::fit(&cfg.memory, &j.prev, budget).0;
+                    let shown = self.shown(&j).0;
                     match memory::update(&shown, &mem, was_cut, j.retries > 0, j.upto.saturating_sub(j.pos)) {
                         Ok((m, mut c)) => {
                             let (m, kept) = memory::keep(&m, &shown, budget);
@@ -1574,6 +1594,7 @@ impl Seamless {
                             j.whole = j.retries > 0;
                             j.retries += 1;
                             j.begun.clear();
+                            self.tighten(&mut j);
                             log(&format!("#{} the changes cannot be used ({why}): {}", g.n, if j.whole { "writing the whole memory" } else { "once more" }));
                             return match self.summary_send(g, &mut j) {
                                 Ok(()) => g.job = Some(j),
@@ -1607,16 +1628,18 @@ impl Seamless {
                     };
                 }
                 let mem = if cfg.memory.pin {
-                    let (mem, back) = if j.live {
-                        let said = memory::said(&j.base[(j.prot + 1).min(j.base.len())..], &cfg.memory);
-                        let (mem, back, moved) = memory::pin_said(&mem, &j.prev, &said);
-                        if moved > 0 {
-                            log(&format!("#{} {moved} new standing instructions are not the user's words: kept as decisions", g.n));
-                        }
-                        (mem, back)
+                    let said = memory::said(&j.base[(j.prot + 1).min(j.base.len())..], &cfg.memory);
+                    let (mem, back, moved) = if j.live {
+                        memory::pin_said(&mem, &j.prev, &said)
                     } else {
-                        memory::pin(&mem, &j.prev, &memory::STANDING)
+                        let (mem, back) = memory::pin(&mem, &j.prev, &memory::STANDING);
+                        // a memory written whole says itself what it holds to; an update by changes only adds
+                        let (mem, moved) = if j.changes.is_some() { memory::users_only(&mem, &j.prev, &said, &j.recs) } else { (mem, 0) };
+                        (mem, back, moved)
                     };
+                    if moved > 0 {
+                        log(&format!("#{} {moved} new standing instructions are not the user's words: kept as decisions", g.n));
+                    }
                     if !back.is_empty() {
                         log(&format!("#{} {} standing instructions were lost or reworded: put back", g.n, back.len()));
                         j.restored.extend(back);
