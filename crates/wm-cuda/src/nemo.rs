@@ -48,6 +48,7 @@ mod sys {
             u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
             norm: *const f32, tmp: *mut f32, o: *mut f32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
         ) -> c_int;
+        pub fn wm_ballast(stop: *const c_int, m: *const c_void, bytes: u32, sms: c_int, cycles: c_int, sink: *mut c_void, s: *mut c_void) -> c_int;
         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int, s: *mut c_void) -> c_int;
@@ -367,6 +368,33 @@ pub const fn list_words(t: usize) -> usize {
 /// Words of `tmp` for `gdp_tc`: a group's matrices by head, and three rows of its inputs before every 64.
 pub const fn gdp_tmp(t: usize, nh: usize) -> usize {
     nh * (t.div_ceil(8) * 1120 + t.div_ceil(64) * 3 * 704)
+}
+/// Tests only (kernels/ballast.cu): makes the current card measure like a smaller one until dropped. Needs CUDA_MODULE_LOADING=EAGER: loading a kernel waits for those that run.
+/// So do freeing memory and copies without a stream, which must not happen meanwhile.
+pub struct Ballast {
+    stop: super::PinnedHost<i32>,
+    _m: super::DeviceBuffer<u32>,
+}
+impl Ballast {
+    /// What WM_BALLAST=SMS:GBPS says to take away; 24:224 leaves an RTX 5000 of an RTX 6000.
+    pub fn wanted() -> Result<Option<Ballast>> {
+        let Ok(v) = std::env::var("WM_BALLAST") else { return Ok(None) };
+        let (sms, gbps) = v.split_once(':').and_then(|(a, b)| Some((a.parse::<i32>().ok()?, b.parse::<f64>().ok()?))).expect("WM_BALLAST=SMS:GBPS");
+        let mut stop = super::PinnedHost::new(1)?;
+        stop.as_mut_slice()[0] = 0;
+        let mut m = super::DeviceBuffer::<u32>::new((64 << 20) / 4 + 1024)?;
+        // 16 bytes a thread each time; at about 1.8 GHz
+        let cycles = (sms as f64 * 16384.0 / gbps * 1.8) as i32;
+        ck(unsafe { sys::wm_ballast(stop.as_slice().as_ptr(), m.as_ptr().cast(), 64 << 20, sms, cycles, m.as_mut_ptr().add((64 << 20) / 4).cast(), super::stream_new()?) })?;
+        Ok(Some(Ballast { stop, _m: m }))
+    }
+}
+impl Drop for Ballast {
+    fn drop(&mut self) {
+        // SAFETY: the kernel reads it as volatile and ends soon after
+        unsafe { self.stop.as_mut_slice().as_mut_ptr().write_volatile(1) };
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 /// Whether the current card has the tensor cores `mm` needs.
 pub fn has_tc() -> bool {

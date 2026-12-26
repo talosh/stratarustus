@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <random>
 #include <cstring>
+#include "bal.cuh"
 extern "C" int nemo_amerge(const float*, float*, uint32_t*, int, int, int, void*) { return 0; }   // lives in nemo.cu, not needed here
 constexpr int FF = 2048, T = 4096;
 constexpr size_t CODES = (size_t) FF * 384, INFO = (size_t) FF * 8 + 768, W1 = 2 * (CODES + INFO), EXPERT = 2 * W1;
@@ -43,23 +44,26 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> h(T * 384); std::normal_distribution<float> nd(0.f, 9000.f); auto hf = [](float x) { __half h = __float2half_rn(x); uint16_t u; memcpy(&u, &h, 2); return (uint32_t) u; }; for (auto& v : h) { const uint32_t a = hf(nd(rng)), b = hf(nd(rng)); v = a | b << 16; } std::vector<int> ex(T); for (auto& e : ex) e = -14 + (int) (rng() % 3); up(lat, h), up(dex, ex);
     cudaMalloc(&inner, (size_t) (T + 4096) * FF * 2), cudaMalloc(&o0, (size_t) T * 10 * 768 * 4), cudaMalloc(&o1, (size_t) T * 10 * 768 * 4);
     cudaEvent_t a, b, m; cudaEventCreate(&a), cudaEventCreate(&b), cudaEventCreate(&m);
+    cudaStream_t ps; cudaStreamCreate(&ps); Bal bal;
     const char* name[] = {"as launched", "up 4", "up 8", "down 4", "down 8"};
-#define DIR(U, W, C) expert_k<U, W><<<dim3((U ? FF : LAT) / (32 * W), C.n), W * 32>>>(pool, d32 + C.first, du, C.base, lat, dex, inner, o1, FF)
+#define DIR(U, W, C) expert_k<U, W><<<dim3((U ? FF : LAT) / (32 * W), C.n), W * 32, 0, ps>>>(pool, d32 + C.first, du, C.base, lat, dex, inner, o1, FF)
     for (int V = 0; V < 5; ++V) {
         std::vector<float> ms;
         cudaMemset(o1, 0, (size_t) T * 10 * 768 * 4);
+        bal.start();
         for (int r = 0; r < 9; ++r) {
-            cudaEventRecord(a);
+            cudaEventRecord(a, ps);
             for (size_t i = 0; i < calls.size(); ++i) {
                 const Call c = calls[i];
-                if (V == 0) nemo_chunk_experts(pool, d32 + c.first, du, c.base, lat, dex, inner, o0, FF, c.n, 0);
+                if (V == 0) nemo_chunk_experts(pool, d32 + c.first, du, c.base, lat, dex, inner, o0, FF, c.n, ps);
                 if (V == 1) DIR(true, 4, c);
                 if (V == 2) DIR(true, 8, c);
                 if (V == 3) DIR(false, 4, c);
                 if (V == 4) DIR(false, 8, c);
             }
-            cudaEventRecord(b), cudaEventSynchronize(b); float t; cudaEventElapsedTime(&t, a, b); ms.push_back(t);
+            cudaEventRecord(b, ps), cudaEventSynchronize(b); float t; cudaEventElapsedTime(&t, a, b); ms.push_back(t);
         }
+        bal.stop();
         std::sort(ms.begin(), ms.end());
         printf("%-18s %7.2f ms a layer, 28 layers %6.0f ms; %s\n", name[V], ms[4], ms[4] * 28, cudaGetErrorString(cudaGetLastError()));
     }
