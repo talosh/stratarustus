@@ -69,7 +69,7 @@ mod sys {
             ye: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, slot: *const i32, step: *const i32, ready: *const i32, miss: *const f32, norm: *const f32, y: *mut f32, p: *mut u32, t: c_int, eps: f32,
             s: *mut c_void,
         ) -> c_int;
-        pub fn nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, next: *const super::Next, n: c_int, t: c_int, eps: f32, s: *mut c_void) -> c_int;
     }
 }
 
@@ -562,6 +562,16 @@ pub fn pack_expert(w1: &[u8], w2: &[u8], r0: usize, ff: usize, out: &mut [u8]) {
     info[list + 8..][..4].copy_from_slice(&(n as u32).to_le_bytes());
 }
 
+/// A product's input that `xwrite` makes: weights of the streams, norm, and where it goes, as for `read`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Next {
+    pub w: *const f32,
+    pub norm: *const f32,
+    pub y: *mut f32,
+    pub p: *mut u32,
+}
+
 macro_rules! wrap {
     ($($(#[$m:meta])* $name:ident = $sys:ident($($a:ident: $t:ty),*);)*) => {$(
         $(#[$m])*
@@ -627,8 +637,8 @@ wrap! {
     /// Both cards' experts and the CPU's, normalised. `tx` / `rx`: the other card's and this card's exchange place, `PACKED` of the values' words (`kernels/xpack.cuh`). A place's
     /// `mark`s are 0 and 1 in turn, its memory starts with every bit set; with `marks` each row has its own, that bit of the word on the card.
     gather = nemo_gather(ye: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, slot: *const i32, step: *const i32, ready: *const i32, miss: *const f32, norm: *const f32, y: *mut f32, p: *mut u32, t: c_int, eps: f32);
-    /// The two cards' addends, summed, rounded and (plus `u` unless null) added to the streams.
-    xwrite = nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, t: c_int);
+    /// The two cards' addends, summed, rounded and (plus `u` unless null) added to the streams; then what `read` would make of those for each of the `n` <= 2 of `next`.
+    xwrite = nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, next: *const Next, n: c_int, t: c_int, eps: f32);
     /// Ten experts a row (at most 4 rows) from the pool, weighted and summed (`part`: [t][10][8][768]). `slot`: see `both`; negative: left out (its share is zero), and if
     /// its W1 is there the inner values go to `host` ([jobs][`RECORDS`][`RECORD`] page-locked words, see [`inner`]). Null: nothing of that.
     experts = nemo_experts(pool: *const u8, slot: *const i32, w: *const f32, x: *const f32, a: *mut f32, part: *mut f32, y: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int, call: c_int);

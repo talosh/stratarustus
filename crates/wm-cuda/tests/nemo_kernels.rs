@@ -127,7 +127,6 @@ fn recurrence_split_over_two_cards() {
     let a: Vec<f32> = (0..NH).map(|_| -(g.f(1.0).abs() * 2.0 + 0.05)).collect();
     let (dt, norm) = (g.v(NH, 2.0), g.b(NH * 64, 1.2));
     let c = r::GdpConst { conv: &conv, a: &a, dt: &dt, norm: &norm };
-    let t = 4;
     let (mut rc, mut rs) = (vec![0f32; 3 * ch], vec![0f32; NH * 64 * 128]);
     // a card's heads h0 .. h0 + 12 out of [parts][24][n]
     let cut = |v: &[f32], h0: usize, parts: usize, n: usize| -> Vec<f32> { (0..parts).flat_map(|p| v[(p * NH + h0) * n..(p * NH + h0 + 12) * n].to_vec()).collect() };
@@ -138,10 +137,10 @@ fn recurrence_split_over_two_cards() {
     };
     let half: Vec<_> = [0, 12].iter().map(|&h| (dev(&cut_u(&conv, h, 4)), dev(&a[h..h + 12]), dev(&dt[h..h + 12]), dev(&norm[h * 64..(h + 12) * 64]))).collect();
     let (cs, ss) = (3 * ch / 2, 12 * 64 * 128);
-    let mut st: Vec<_> = (0..2).map(|_| (zeros(t * cs), zeros(t * ss))).collect();
-    // windows of 4 rows of which `keep` count: the next one starts from the bank of the last row kept
+    let mut st: Vec<_> = (0..2).map(|_| (zeros(16 * cs), zeros(16 * ss))).collect();
+    // windows of `t` rows of which `keep` count: the next one starts from the bank of the last row kept
     let mut from = 0;
-    for keep in [4usize, 2, 1, 3] {
+    for (t, keep) in [(4usize, 4usize), (4, 2), (1, 1), (3, 3), (16, 11), (6, 5), (9, 9), (4, 3)] {
         let rows: Vec<_> = (0..t).map(|_| (g.b(ch, 1.5), g.b(NH * 64, 2.0), g.b(NH, 2.0), g.b(NH * 3, 2.0))).collect();
         let want: Vec<Vec<f32>> = rows[..keep].iter().map(|(u, z, al, be)| r::gdp_core(&c, u.clone(), z, al, be, &mut rc, &mut rs)).collect();
         for (i, h) in [0usize, 12].into_iter().enumerate() {
@@ -159,7 +158,7 @@ fn recurrence_split_over_two_cards() {
             }
             synchronize().unwrap();
             packed("recurrence", &pk, &o.to_vec().unwrap(), 12 * 64);
-            near(&format!("gdp keep {keep} heads {h}.."), &o.to_vec().unwrap()[..keep * 12 * 64], &want.iter().flat_map(|o| o[h * 64..(h + 12) * 64].to_vec()).collect::<Vec<_>>(), 1e-3);
+            near(&format!("gdp {t} rows, keep {keep}, heads {h}.."), &o.to_vec().unwrap()[..keep * 12 * 64], &want.iter().flat_map(|o| o[h * 64..(h + 12) * 64].to_vec()).collect::<Vec<_>>(), 1e-3);
             near("  state", &s.1.to_vec().unwrap()[(keep - 1) * ss..keep * ss], &rs[h * 64 * 128..(h + 12) * 64 * 128], 1e-5);
         }
         from = keep as i32 - 1;
@@ -382,11 +381,35 @@ fn exchange_between_two_cards() {
         let (p, q) = (dev(&parts[0]), dev(&parts[1]));
         let (h, u, keep, wr) = (g.v(t * 3 * D, 2.0), g.b(t * D, 1.0), g.v(3, 1.0), g.v(3, 1.0));
         let (dk, dw, du) = (dev(&keep), dev(&wr), dev(&u));
+        // what it makes for the next products: as `read` would, but for the order in which the squares are summed
+        let next: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)> = (0..2).map(|_| (dev(&g.v(3, 1.0)), dev(&g.b(D, 1.0)))).collect();
         let run = |part: &DeviceBuffer<f32>, to: *mut i32, from: *const i32, late: *mut i32| -> Vec<f32> {
-            let mut dh = dev(&h);
-            unsafe { k::xwrite(dh.as_mut_ptr(), part.as_ptr(), to.cast(), from.cast(), late, mark, du.as_ptr(), dk.as_ptr(), dw.as_ptr(), t as i32).unwrap() };
-            synchronize().unwrap();
-            dh.to_vec().unwrap()
+            let bufs = || -> Vec<(DeviceBuffer<f32>, DeviceBuffer<u32>)> { (0..2).map(|_| (dev(&vec![0f32; t * D]), dev(&vec![0u32; k::wide_words(t)]))).collect() };
+            let mut out = vec![];
+            for n in 0..3 {
+                let (mut dh, mut a, mut b) = (dev(&h), bufs(), bufs());
+                let v: Vec<k::Next> = next.iter().zip(&mut a).map(|(w, o)| k::Next { w: w.0.as_ptr(), norm: w.1.as_ptr(), y: o.0.as_mut_ptr(), p: o.1.as_mut_ptr() }).collect();
+                unsafe { k::xwrite(dh.as_mut_ptr(), part.as_ptr(), to.cast(), from.cast(), late, mark, du.as_ptr(), dk.as_ptr(), dw.as_ptr(), v.as_ptr(), n, t as i32, 1e-5).unwrap() };
+                for (w, o) in next.iter().zip(&mut b) {
+                    unsafe { k::read(dh.as_ptr(), w.0.as_ptr(), w.1.as_ptr(), o.0.as_mut_ptr(), o.1.as_mut_ptr(), t as i32, 1e-5).unwrap() };
+                }
+                synchronize().unwrap();
+                for (x, y) in a.iter().zip(&b).take(n as usize) {
+                    let (p, q) = (x.0.to_vec().unwrap(), y.0.to_vec().unwrap());
+                    let off = p.iter().zip(&q).filter(|(p, q)| p != q).count();
+                    assert!(off * 100 < p.len() && p.iter().zip(&q).all(|(p, q)| (p - q).abs() <= q.abs() / 100.0), "{t} rows, {off} values off");
+                    if off == 0 {
+                        // the values, then scales and sums of 32 values each, which are added up in another order too
+                        let (p, q, n) = (x.1.to_vec().unwrap(), y.1.to_vec().unwrap(), t.next_multiple_of(8) * D / 2);
+                        let near = |(p, q): (&u32, &u32)| (f32::from_bits(*p) - f32::from_bits(*q)).abs() <= f32::from_bits(*q).abs() * 1e-4 + 1.0;
+                        assert!(p[..n] == q[..n] && p[n..].iter().zip(&q[n..]).all(near), "packed inputs of {t} rows");
+                    }
+                }
+                let now = dh.to_vec().unwrap();
+                assert!(n == 0 || now == out, "the streams do not depend on who reads them");
+                out = now;
+            }
+            out
         };
         // the second card's first run only sends: `a` already carries the mark, with zeros
         let mut fake = dev(&vec![mark; 16 * D / k::PACKED]);

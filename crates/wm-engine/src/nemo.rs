@@ -485,6 +485,7 @@ struct Side {
     /// the same two for the experts' branch
     xm: Fb,
     wide_m: DeviceBuffer<u32>,
+    wide_q: DeviceBuffer<u32>,
     u: Fb,
     o: Fb,
     part: Fb,
@@ -686,6 +687,7 @@ fn lay(cd: &Card, peer: bool, cap: usize, a: &Arena) -> R<Side> {
         wide_x: a.of(0u32, k::wide_words(WIN))?,
         xm: a.f(WIN * DIM)?,
         wide_m: a.of(0u32, k::wide_words(WIN))?,
+        wide_q: a.of(0u32, k::wide_words(WIN))?,
         u: a.f(WIN * (CH + NH * (DV + 1 + HH)).max(NA * AD).max(12288 / 2))?,
         o: a.f(WIN * (NH * DV).max(NA * AD))?,
         part: a.f(WIN * DIM)?,
@@ -1212,6 +1214,17 @@ impl<'a> Pass<'a> {
         let rx = unsafe { [st.side[0].rx.ptr().add(at), st.side[1].rx.ptr().add(at)] };
         Pass { en, c, table, bound: bound as i32, rx: rx[c], tx: rx[1 - c], late: mp(&st.late, 0), drafter: pass.is_some(), turn: [0; 2], call: pass.unwrap_or(DRAFTS) }
     }
+    /// What reads the streams as block `b` starts: its experts, its mixer; behind the last one the output layer. The exchange before makes these inputs (`k::xwrite`).
+    fn starts(&self, st: &mut State, b: usize) -> Vec<k::Next> {
+        let (cd, s) = (&self.en.cards[self.c], &mut st.side[self.c]);
+        let next = |w: &Fb, norm: &Fb, i: k::In| k::Next { w: w.as_ptr(), norm: norm.as_ptr(), y: i.x, p: i.p };
+        let Some(bl) = cd.blocks.get(b) else {
+            return vec![next(&cd.head_read, &cd.head_norm, k::In { x: s.fin.as_mut_ptr(), p: null_mut() })];
+        };
+        let moe = bl.ffn.as_ref().and_then(|f| f.moe.as_ref()).map(|q| next(&q.read, &q.pre, self.to(s.xm.as_mut_ptr(), s.wide_m.as_mut_ptr(), false)));
+        let mix = next(&bl.conn.read, &bl.norm, self.to(s.x.as_mut_ptr(), s.wide_x.as_mut_ptr(), matches!(bl.mix, Mix::Dsa { .. })));
+        moe.into_iter().chain([mix]).collect()
+    }
     /// The next exchange of sums (or, with `lat`, of latents): its places and its mark.
     fn place(&mut self, lat: bool) -> (*mut f32, *mut f32, i32) {
         let n = self.turn[lat as usize];
@@ -1231,7 +1244,6 @@ impl<'a> Pass<'a> {
     unsafe fn experts(&self, st: &mut State, q: &Moe, layer: usize, step: *const i32, t: i32) -> cu::Result<()> {
         let (s, i) = (&mut st.side[self.c], self.call);
         let fork = self.en.fork && cu::capturing();
-        k::products((&q.gate, s.logit.as_mut_ptr(), false), (&q.down, s.lat.as_mut_ptr(), true), self.to(s.xm.as_mut_ptr(), s.wide_m.as_mut_ptr(), false), t)?;
         if fork {
             s.fork[0].record()?;
         }
@@ -1242,6 +1254,7 @@ impl<'a> Pass<'a> {
                 cu::set_front(true);
                 s.fork[0].wait()?;
             }
+            k::products((&q.gate, s.logit.as_mut_ptr(), false), (&q.down, s.lat.as_mut_ptr(), true), self.to(s.xm.as_mut_ptr(), s.wide_m.as_mut_ptr(), false), t)?;
             let told = if self.c == 0 { mp(&st.told, i * WIN * TOP) } else { null_mut() };
             k::routes(s.logit.as_ptr(), q.bias.as_ptr(), s.w.as_mut_ptr(), t, s.lat.as_ptr(), step, self.table.add(layer * EXPERTS), s.slot.as_mut_ptr(), told, mp(&st.lat_h, i * WIN * LATENT), mp(&st.fed, i))?;
             if fork {
@@ -1304,8 +1317,8 @@ impl<'a> Pass<'a> {
                 k::put(o.x, ID as i32, ik.as_mut_ptr(), step, ID as i32, t)?;
                 let sparse = self.bound > top;
                 if sparse {
-                    // `i.p` is needed once more; the experts' inputs have served
-                    let wide = s.wide_m.as_mut_ptr();
+                    // `i.p` is needed once more, and the experts may still read theirs
+                    let wide = s.wide_q.as_mut_ptr();
                     let n = self.to(iqb, wide, false);
                     k::layer_norm(i.x, D, qn[0].as_ptr(), qn[1].as_ptr(), n.x, n.p, D, t, LN_EPS)?;
                     k::product(iq, n, u, IHEADS * ID, t, true)?;
@@ -1392,29 +1405,30 @@ impl<'a> Pass<'a> {
         let s = &mut st.side[c];
         let (h, part) = (s.h.as_mut_ptr(), s.part.as_mut_ptr());
         let (x, wide) = (s.x.as_mut_ptr(), s.wide_x.as_mut_ptr());
-        let (i, m, both) = (self.to(x, wide, false), self.to(s.xm.as_mut_ptr(), s.wide_m.as_mut_ptr(), false), self.to(x, wide, true));
+        let (i, both) = (self.to(x, wide, false), self.to(x, wide, true));
         k::embed(ints.add(TOKENS), en.emb.as_slice().as_ptr(), h, STREAMS as i32, t).map_err(e)?;
+        for n in self.starts(st, 0) {
+            k::read(h, n.w, n.norm, n.y, n.p, t, EPS).map_err(e)?;
+        }
         let mut layer = 0;
         for (b, bl) in cd.blocks.iter().enumerate() {
             let moe = bl.ffn.as_ref().and_then(|f| f.moe.as_ref());
             if let Some(q) = moe {
-                k::read(h, q.read.as_ptr(), q.pre.as_ptr(), m.x, m.p, t, EPS).map_err(e)?;
                 self.experts(st, q, layer, step, t).map_err(e)?;
             }
-            let i0 = if matches!(bl.mix, Mix::Dsa { .. }) { both } else { i };
-            k::read(h, bl.conn.read.as_ptr(), bl.norm.as_ptr(), i0.x, i0.p, t, EPS).map_err(e)?;
-            self.mixer(st, &bl.mix, b, i0, step, t).map_err(e)?;
+            self.mixer(st, &bl.mix, b, if matches!(bl.mix, Mix::Dsa { .. }) { both } else { i }, step, t).map_err(e)?;
             let (to, from, mark) = self.place(false);
-            k::xwrite(h, part, to, from, self.late, mark, null(), bl.conn.keep.as_ptr(), bl.conn.write.as_ptr(), t).map_err(e)?;
+            let then = bl.ffn.as_ref().map_or_else(|| self.starts(st, b + 1), |f| vec![k::Next { w: f.conn.read.as_ptr(), norm: f.norm.as_ptr(), y: i.x, p: i.p }]);
+            k::xwrite(h, part, to, from, self.late, mark, null(), bl.conn.keep.as_ptr(), bl.conn.write.as_ptr(), then.as_ptr(), then.len() as i32, t, EPS).map_err(e)?;
             if let Some(f) = &bl.ffn {
-                k::read(h, f.conn.read.as_ptr(), f.norm.as_ptr(), i.x, i.p, t, EPS).map_err(e)?;
                 self.ffn(&mut st.side[c], &f.up, &f.down, i, f.inter as i32, t).map_err(e)?;
                 if let Some(q) = moe {
                     self.gather(st, q, step, t).map_err(e)?;
                     layer += 1;
                 }
                 let (to, from, mark) = self.place(false);
-                k::xwrite(h, part, to, from, self.late, mark, if moe.is_some() { st.side[c].r.as_ptr() } else { null() }, f.conn.keep.as_ptr(), f.conn.write.as_ptr(), t).map_err(e)?;
+                let then = self.starts(st, b + 1);
+                k::xwrite(h, part, to, from, self.late, mark, if moe.is_some() { st.side[c].r.as_ptr() } else { null() }, f.conn.keep.as_ptr(), f.conn.write.as_ptr(), then.as_ptr(), then.len() as i32, t, EPS).map_err(e)?;
             }
             if taps {
                 let s = &mut st.side[c];
@@ -1422,7 +1436,6 @@ impl<'a> Pass<'a> {
             }
         }
         let s = &mut st.side[c];
-        k::read(h, cd.head_read.as_ptr(), cd.head_norm.as_ptr(), s.fin.as_mut_ptr(), null_mut(), t, EPS).map_err(e)?;
         if best || top > 0 {
             let half = (VOCAB / 2) as i32;
             let exact = if logits { 0 } else { top.max(1) };
