@@ -977,16 +977,17 @@ pub async fn complete(api: Api, mut request: Request, view: Vec<Value>, seam: Op
     // `Seamless.prepared`: plan a compaction from this prompt; a prompt that is nearly or entirely too long waits for the compaction of
     // its conversation and is prepared again from the result
     let n = prep.ids.len();
+    let landed;
     {
         let (s, h, v, had, t, e, keep) = (sc.seam.clone(), sc.history.clone(), view.clone(), sc.replaced, prep.tools.clone(), prep.effort, sc.keep);
-        let _ = tokio::task::spawn_blocking(move || s.observe(&h, &v, had, &t, e, n, keep)).await;
+        landed = tokio::task::spawn_blocking(move || s.observe(&h, &v, had, &t, e, n, keep)).await.unwrap_or(false);
     }
     lap("seamless observe", &mut clock);
-    if n < sc.seam.hold() && n < api.context() {
+    if !landed && n < sc.seam.hold() && n < api.context() {
         let header = Some((sc.replaced, sc.base_key.clone(), sc.seam.clone()));
         return Ok(finish(&api, request, tokenizer, stops, prep, header, follow(&sc), None).await?.expect("a response"));
     }
-    if request.stream && sc.seam.wait_begin(&sc.history).is_some() {
+    if !landed && request.stream && sc.seam.wait_begin(&sc.history).is_some() {
         // the stream is opened now, so that the client sees the wait; what comes after is written into it (errors as SSE error events)
         let (out, rx) = mpsc::channel(8);
         let _ = out.send(Some(": strata-seamless waiting 0".into())).await;

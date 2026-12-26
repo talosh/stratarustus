@@ -55,5 +55,6 @@ How to write an entry:
   before reading it.
 
 Size: the memory has {words} words and may have {budget}. {size}
+Write at most {most} words in all.
 
 Write the changes now.

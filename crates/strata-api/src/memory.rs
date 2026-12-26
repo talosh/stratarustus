@@ -20,6 +20,9 @@ pub struct Opts {
     pub curate_prompt: String,
     /// UR5K-15, `STRATA_SEAMLESS_EDIT=1`: the prompt that asks for changes to a memory instead of all of it again
     pub edit: Option<String>,
+    /// UR5K-21, `STRATA_SEAMLESS_LEAVE_OUT=memory`: blocks between these tags in the user's messages are not summarised. chatus puts notes of its own store into
+    /// `<memory>`; the model took them for new standing instructions (16 of 22 in one update), which nothing can drop again.
+    pub leave_out: Vec<String>,
 }
 
 impl Opts {
@@ -32,6 +35,7 @@ impl Opts {
             curate_every: env_usize("STRATA_SEAMLESS_CURATE_EVERY", 0),
             curate_prompt: prompt.unwrap_or_else(|| include_str!("../../../tools/seamless/server/seamless_curate.md").to_string()),
             edit: env_flag("STRATA_SEAMLESS_EDIT").then(|| include_str!("../../../tools/seamless/server/seamless_memory_edit.md").to_string()),
+            leave_out: std::env::var("STRATA_SEAMLESS_LEAVE_OUT").unwrap_or_default().split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect(),
         }
     }
 
@@ -204,6 +208,11 @@ pub fn records(messages: &[Value], first: usize, o: &Opts) -> (Vec<String>, usiz
                 }
             }
             let mut text = text_of(m);
+            if role(m) == "user" {
+                for tag in &o.leave_out {
+                    text = without_blocks(&text, tag);
+                }
+            }
             let n = text.chars().count();
             if o.mask > 0 && role(m) == "tool" && i < recent && n > o.mask && !failed(&text) {
                 let (name, args) = m.get("tool_call_id").and_then(Value::as_str).and_then(|id| calls.get(id)).unwrap_or(&last);
@@ -214,6 +223,26 @@ pub fn records(messages: &[Value], first: usize, o: &Opts) -> (Vec<String>, usiz
         })
         .collect();
     (out, gone)
+}
+
+/// `text` without the blocks from a line `<tag>` to a line `</tag>`; a short remark stands where one was.
+fn without_blocks(text: &str, tag: &str) -> String {
+    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let (mut out, mut skipped) = (vec![], None::<Vec<&str>>);
+    for line in text.split('\n') {
+        match skipped.as_mut() {
+            None if line.trim() == open => skipped = Some(vec![line]),
+            None => out.push(line),
+            Some(_) if line.trim() == close => {
+                out.push("(notes the client added from its own store: left out here)");
+                skipped = None;
+            }
+            Some(s) => s.push(line),
+        }
+    }
+    // never closed: no block
+    out.extend(skipped.into_iter().flatten());
+    out.join("\n")
 }
 
 pub fn merge_body(prompt: &str, previous: &str, budget: usize, o: &Opts, recs: &[String]) -> String {
@@ -387,11 +416,22 @@ pub fn edit_body(prompt: &str, shown: &str, budget: usize, recs: &[String]) -> S
     let have = words(shown);
     let size = if have > budget {
         format!("That is too long: DROP entries of at least {} words together, first Tools and Identifiers entries about finished work, then facts that are out of date.", have - budget)
+    } else if have * 10 <= budget * 9 {
+        // without this the first live update dropped 56 of 91 entries with 700 words to spare, and 16 % of the identifiers
+        format!("There is room for {} more. DROP only what is certainly finished or replaced by a newer entry; when in doubt, leave the entry as it is.", budget - have)
     } else {
         "Stay within that: DROP what is finished when you add.".to_string()
     };
     // the records come last: they may hold any text, the names of these places too
-    let fill = [("{memory}", numbered.join("\n")), ("{words}", have.to_string()), ("{budget}", budget.to_string()), ("{size}", size), ("{history}", recs.join("\n\n"))];
+    let fill = [
+        ("{memory}", numbered.join("\n")),
+        ("{words}", have.to_string()),
+        ("{budget}", budget.to_string()),
+        ("{size}", size),
+        // about the 4,096 tokens a compaction counts with; one wrote 8,192 for nine minutes, and a request waited (UR5K-21)
+        ("{most}", (budget / 3).to_string()),
+        ("{history}", recs.join("\n\n")),
+    ];
     fill.iter().fold(prompt.to_string(), |p, (k, v)| p.replace(k, v))
 }
 
@@ -410,6 +450,8 @@ pub struct Changes {
     pub set: usize,
     pub added: usize,
     pub odd: usize,
+    /// dropped entries that came back, see `keep`
+    pub kept: usize,
 }
 
 /// `4, 7, 12-15` at the start of a text; what follows (a reason) does not count.
@@ -428,16 +470,23 @@ fn numbers(t: &str) -> Vec<usize> {
     out
 }
 
-/// The changes a model wrote, and how many lines are none.
+/// The changes a model wrote, and how many lines are none. A list under an ADD, or under a section's name, is more entries for that section: an update that wrote
+/// everything new that way was taken for one change, a cut-off one, and 100 messages were lost (2026-12-26 06:40).
 fn changes(text: &str) -> (Vec<Change>, usize) {
-    let (mut out, mut odd, mut open): (Vec<Change>, _, _) = (vec![], 0, false);
+    let (mut out, mut odd, mut open, mut begun, mut place): (Vec<Change>, _, _, _, Option<usize>) = (vec![], 0, false, false, None);
     for line in text.lines().map(str::trim) {
         let l = line.trim_start_matches(['-', '*', '`', '>', ' ']);
         let (word, rest) = l.split_once([' ', '\t']).unwrap_or((l, ""));
         let rest = rest.trim();
-        let made = match word.trim_end_matches([':', '*']) {
-            "DROP" => Some(numbers(rest)).filter(|n| !n.is_empty()).map(Change::Drop),
+        let word = word.trim_end_matches([':', '*']);
+        begun |= matches!(word, "DROP" | "SET" | "ADD");
+        let made = match word {
+            "DROP" => {
+                place = None;
+                Some(numbers(rest)).filter(|n| !n.is_empty()).map(Change::Drop)
+            }
             "SET" => {
+                place = None;
                 let t = rest.trim_start_matches(['[', '#', '<']);
                 let digits = t.bytes().take_while(u8::is_ascii_digit).count();
                 let new = t[digits..].trim_start_matches([']', '>', ':', '.', ')', ' ']).trim_start_matches("- ");
@@ -446,13 +495,29 @@ fn changes(text: &str) -> (Vec<Change>, usize) {
             "ADD" => {
                 let (name, new) = rest.split_once(':').unwrap_or(("", rest));
                 let new = new.trim_start_matches(['*', ' ']).trim_start_matches("- ");
+                let k = kind(name).or_else(|| kind(rest));
                 // a section nobody knows: better among the facts than lost
-                (!new.is_empty()).then(|| kind(name).map_or_else(|| Change::Add(4, rest.to_string()), |k| Change::Add(k, new.to_string())))
+                place = Some(k.unwrap_or(4));
+                if new.is_empty() && k.is_some() {
+                    open = false;
+                    continue;
+                }
+                (!new.is_empty()).then(|| k.map_or_else(|| Change::Add(4, rest.to_string()), |k| Change::Add(k, new.to_string())))
             }
             _ => {
-                match out.last_mut() {
+                let item = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).map(str::trim).filter(|t| !t.is_empty());
+                // a heading: "## Facts and numbers", "**Facts**", "Facts:". A text that starts with one is a whole memory, not changes to one
+                if let Some(k) = kind(line).filter(|_| begun && item.is_none() && line.len() < 60 && (line.starts_with(['#', '*']) || line.ends_with(':'))) {
+                    (place, open) = (Some(k), false);
+                    continue;
+                }
+                match (place, item, out.last_mut()) {
+                    (Some(k), Some(t), _) => {
+                        out.push(Change::Add(k, t.to_string()));
+                        open = true;
+                    }
                     // the text of a change that goes on
-                    Some(Change::Set(_, t) | Change::Add(_, t)) if open && !line.is_empty() => {
+                    (_, _, Some(Change::Set(_, t) | Change::Add(_, t))) if open && !line.is_empty() => {
                         t.push_str("\n  ");
                         t.push_str(line);
                     }
@@ -476,7 +541,11 @@ fn changes(text: &str) -> (Vec<Change>, usize) {
 pub fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes), String> {
     let (mut list, odd) = changes(text);
     if was_cut {
-        list.pop();
+        // the last line is broken; the lines before it are not
+        match list.last_mut() {
+            Some(Change::Set(_, t) | Change::Add(_, t)) if t.contains("\n  ") => t.truncate(t.rfind("\n  ").unwrap()),
+            _ => drop(list.pop()),
+        }
     }
     if list.is_empty() && !["no change", "none", "nothing"].iter().any(|t| text.trim().to_lowercase().starts_with(t)) {
         return Err("it names no change".into());
@@ -486,9 +555,14 @@ pub fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes)
     }
     let mut lines = entries(shown, &STANDING);
     let at: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].1 && !says_none(&lines[i].2)).collect();
+    // what can be dropped at all: not the standing instructions
+    let free = at.iter().filter(|&&i| !lines[i].0).count();
+    let mut section = None;
+    let of: Vec<Option<usize>> = lines.iter().map(|l| { if l.2.starts_with("## ") { section = kind(&l.2) }; section }).collect();
     let mut c = Changes { before: at.len(), odd, ..Default::default() };
     let mut gone = HashSet::new();
     let mut add: Vec<(usize, String)> = vec![];
+    let mut touched = HashSet::new();
     for change in list {
         match change {
             Change::Drop(v) => {
@@ -503,14 +577,26 @@ pub fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes)
                     lines[i].2 = format!("- {t}");
                     c.dropped -= gone.remove(&i) as usize;
                     c.set += 1;
+                    touched.insert(of[i]);
                 }
                 None => c.odd += 1,
             },
-            Change::Add(k, t) => add.push((k, t)),
+            Change::Add(k, t) => {
+                touched.insert(Some(k));
+                add.push((k, t));
+            }
         }
     }
-    if c.dropped > 8 && c.dropped * 4 > c.before * 3 {
-        return Err(format!("it drops {} of {} entries", c.dropped, c.before));
+    if was_cut {
+        // it drops first and writes the new entries after that: a section it did not come to keeps what it had
+        gone.retain(|&i| touched.contains(&of[i]));
+        c.dropped = gone.len();
+        if touched.is_empty() {
+            return Err("it was cut off before it wrote anything new".into());
+        }
+    }
+    if c.dropped > 8 && c.dropped * 4 > free * 3 && add.len() + c.set < c.dropped / 2 {
+        return Err(format!("it drops {} of {free} entries and writes {}", c.dropped, add.len() + c.set));
     }
     // a heading with the lines under it
     let mut parts: Vec<(Option<usize>, Vec<(bool, String)>)> = vec![(None, vec![])];
@@ -546,9 +632,60 @@ pub fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes)
     Ok((parts.into_iter().flat_map(|p| p.1).map(|l| l.1).collect::<Vec<_>>().join("\n"), c))
 }
 
+/// What an entry is about: its words with a digit, a slash or an underscore (names, paths, numbers); without two of those, its longer words. No citations.
+fn marks(entry: &str) -> Vec<String> {
+    let text = bare(entry).0.to_lowercase();
+    let all = || text.split(|c: char| c.is_whitespace() || ",;()[]{}\"'`".contains(c)).map(|w| w.trim_matches(|c: char| ".:!?*".contains(c))).filter(|w| w.chars().count() > 2);
+    let names: Vec<String> = all().filter(|w| w.contains(|c: char| c.is_ascii_digit() || "/_".contains(c))).map(String::from).collect();
+    if names.len() > 1 { names } else { all().filter(|w| w.chars().count() > 3).map(String::from).collect() }
+}
+
+/// In front of an entry that `keep` put back: newer entries may speak of the same things.
+const OLDER: &str = "(older, may be outdated) ";
+
+/// UR5K-19: a model that updates a memory by changes drops identifiers, decisions and hypotheses though there is room, and what it writes instead names only part
+/// of them (54 % of the identifiers' names in the second live update). While `memory` holds less than nine tenths of `budget` words, those of `previous` come
+/// back once, the newest first and marked `OLDER`: identifiers unless nearly all their names are still in the memory, decisions and hypotheses only when nothing
+/// newer speaks of the same. One that is dropped again stays dropped, and so does what was pending, tool calls and facts: there an old entry would mislead.
+pub fn keep(memory: &str, previous: &str, budget: usize) -> (String, usize) {
+    const NAMES: usize = 5;
+    let plain = |entry: &str| bare(&entry.replacen(OLDER, "", 1)).0;
+    let low = memory.to_lowercase();
+    let mut lines = entries(memory, &[]);
+    let have: HashSet<String> = lines.iter().filter(|e| e.1).map(|e| plain(&e.2)).collect();
+    let (mut lost, mut at) = (vec![], None);
+    for (_, is_entry, t) in entries(previous, &[]) {
+        if t.starts_with('#') {
+            at = kind(&t).filter(|&k| k >= NAMES);
+        } else if let Some(k) = at.filter(|_| is_entry && !says_none(&t) && !t.starts_with(&format!("- {OLDER}")) && !have.contains(&plain(&t))) {
+            let m = marks(&t);
+            let there = m.iter().filter(|x| low.contains(x.as_str())).count();
+            if if k == NAMES { there * 10 < m.len() * 9 } else { there * 2 < m.len() } {
+                lost.push((k, format!("- {OLDER}{}", t.trim_start_matches("- "))));
+            }
+        }
+    }
+    let (mut room, mut kept) = ((budget * 9 / 10).saturating_sub(words(memory)), 0);
+    for (k, t) in lost.into_iter().rev() {
+        if words(&t) > room {
+            continue;
+        }
+        (room, kept) = (room - words(&t), kept + 1);
+        let i = lines.iter().position(|l| !l.1 && l.2.starts_with('#') && kind(&l.2) == Some(k)).unwrap_or_else(|| {
+            lines.push((false, false, SECTIONS[k].1.to_string()));
+            lines.len() - 1
+        });
+        if lines.get(i + 1).is_some_and(|l| l.1 && says_none(&l.2)) {
+            lines.remove(i + 1);
+        }
+        lines.insert(i + 1, (false, true, t));
+    }
+    (lines.into_iter().map(|l| l.2).collect::<Vec<_>>().join("\n"), kept)
+}
+
 /// `strata-api --memory-step`: one JSON object a line in, one out. {"op": "merge", "messages", "first", "previous", "budget"} -> body;
 /// {"op": "merged", "memory", "previous", "budget", "since"} -> memory, due; {"op": "curate", "memory", "budget"} -> body; {"op": "curated", "memory", "tidy"};
-/// {"op": "edit", "messages", "first", "previous", "budget"} -> body, shown; {"op": "edited", "shown", "text", "cut"} -> memory, changes or refused.
+/// {"op": "edit", "messages", "first", "previous", "budget"} -> body, shown; {"op": "edited", "shown", "text", "cut", "budget"} -> memory, changes or refused; {"op": "keep", "memory", "previous", "budget"} -> memory, kept.
 pub fn step(line: &str) -> Result<Value, String> {
     let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
     let s = |k: &str| v[k].as_str().unwrap_or("");
@@ -572,12 +709,18 @@ pub fn step(line: &str) -> Result<Value, String> {
             json!({"body": edit_body(o.edit.as_deref().ok_or("STRATA_SEAMLESS_EDIT=1")?, &shown, n("budget"), &recs), "shown": shown, "masked": masked, "trimmed": trimmed})
         }
         "edited" => match apply(s("shown"), &crate::jobs::clean_summary(s("text")), v["cut"] == true) {
-            Ok((mem, c)) => {
+            Ok((mem, mut c)) => {
+                let (mem, kept) = keep(&mem, s("shown"), n("budget"));
+                c.kept = kept;
                 let (mem, back) = if o.pin { pin(&mem, s("shown"), &STANDING) } else { (mem, vec![]) };
                 json!({"points_back": crate::jobs::points_back(&mem, s("shown")), "memory": mem, "restored": back, "changes": c})
             }
             Err(why) => json!({"refused": why}),
         },
+        "keep" => {
+            let (mem, kept) = keep(s("memory"), s("previous"), n("budget"));
+            json!({"memory": mem, "kept": kept})
+        }
         "curate" => json!({"body": curate_body(&o.curate_prompt, s("memory"), n("budget"))}),
         "curated" => match curated(s("memory"), &crate::jobs::clean_summary(s("tidy"))) {
             Ok((m, back)) => json!({"memory": m, "restored": back}),
@@ -611,6 +754,11 @@ mod tests {
         assert!(r[7].len() < 400, "\"error\": null is none");
         assert!(r[9].len() > 3000, "the newest round stays whole");
         assert_eq!(records(&m, 7, &Opts { mask: 1500, mask_keep: 9, ..Opts::default() }).1, 0);
+        let said = json!({"role": "user", "content": "[12:00]\n<memory>\nNotes: never open door 7\n</memory>\n\nWater the <memory> pot"});
+        let o = Opts { leave_out: vec!["memory".into()], ..Opts::default() };
+        assert_eq!(records(&[said.clone()], 7, &o).0[0], "[m7] user: [12:00]\n(notes the client added from its own store: left out here)\n\nWater the <memory> pot");
+        assert!(records(&[said], 7, &Opts::default()).0[0].contains("never open door 7"));
+        assert_eq!(without_blocks("a\n<memory>\nb", "memory"), "a\n<memory>\nb");
     }
 
     #[test]
@@ -662,16 +810,49 @@ mod tests {
     }
 
     #[test]
+    fn a_list_under_one_add_is_many_entries() {
+        let mem = "## Standing instructions\n- never open door 7 [m1]\n## Facts and numbers\n- pot 3 weighs 401 g [m2]\n- pot 4 weighs 380 g [m2]\n## Decisions\n- water pot 3 daily [m3]";
+        let text = "DROP 2-4\nADD Facts: pot 3 weighs 390 g [m9]\n- pot 4 weighs 377 g [m9]\n- pot 5 weighs 512 g,\nwith its saucer [m9]\n\nADD Decisions:\n- water pot 3 twice daily [m9]\n## Pending\n- weigh pot 6 [m9]\n- weigh po";
+        let (out, c) = apply(mem, text, true).unwrap();
+        assert_eq!(out, "## Standing instructions\n- never open door 7 [m1]\n## Pending actions and open questions\n- weigh pot 6 [m9]\n## Facts and numbers\n- pot 3 weighs 390 g [m9]\n- pot 4 weighs 377 g [m9]\n- pot 5 weighs 512 g,\n  with its saucer [m9]\n## Decisions\n- water pot 3 twice daily [m9]");
+        assert_eq!((c.dropped, c.added, c.odd), (3, 5, 0));
+        // cut off before it came to the decisions: they stay
+        let (out, c) = apply(mem, "DROP 2-4\nADD Facts: pot 3 weighs 390 g [m9]\n- pot 4 weighs 377 g [m9]\n- pot 5 wei", true).unwrap();
+        assert!(out.ends_with("- pot 4 weighs 377 g [m9]\n## Decisions\n- water pot 3 daily [m3]") && c.dropped == 2);
+        // nearly everything dropped and next to nothing written: not taken, however many rules there are (06:40: 38 of 47 dropped beside 38 rules, nothing new)
+        let many = |s: &str, n: usize| (0..n).map(|i| format!("- {s} {i} [m{i}]\n")).collect::<String>();
+        let mem = format!("## Standing instructions\n{}## Facts and numbers\n{}", many("rule", 38), many("fact", 47));
+        assert!(apply(&mem, "DROP 48-85\nADD Facts: one line that never ends", true).is_err() && apply(&mem, "DROP 48-85\nADD Facts: a [m99]", false).is_err());
+        assert!(apply(&mem, &format!("DROP 48-85\nADD Facts: a [m99]\n{}", many("new fact", 30)), false).is_ok());
+    }
+    #[test]
+    fn dropped_names_come_back_once_while_there_is_room() {
+        let prev = "## Pending actions\n- water pot 3 [m1]\n## Identifiers\n- pump log /srv/pump/a.log, valve V-17 [m2]\n- key card 4411 [m3]\n- lamp L-20 [m4]\n## Decisions\n- pot 5 gets 200 ml daily [m5]\n- never prune before March 3rd [m6]\n## Hypotheses\n- none";
+        let new = "## Pending actions\n- none\n## Identifiers\n- valve V-17 is shut [m9]\n- lamps L-20, L-21 [m9]\n## Decisions\n- pot 5 gets 200 ml twice daily [m9]\n## Hypotheses\n- none";
+        let (m, n) = keep(new, prev, 1000);
+        // the log's path was gone, the card too; the lamp is still named; the newer rule for pot 5 stands; the other decision was lost; what was done stays done
+        assert_eq!(m, "## Pending actions\n- none\n## Identifiers\n- (older, may be outdated) pump log /srv/pump/a.log, valve V-17 [m2]\n- (older, may be outdated) key card 4411 [m3]\n- valve V-17 is shut [m9]\n- lamps L-20, L-21 [m9]\n## Decisions\n- (older, may be outdated) never prune before March 3rd [m6]\n- pot 5 gets 200 ml twice daily [m9]\n## Hypotheses\n- none");
+        assert_eq!(n, 3);
+        assert_eq!(keep(new, prev, words(new)), (new.to_string(), 0));
+        // the newest first when not all fit
+        assert_eq!(keep(new, prev, (words(new) + 12) * 10 / 9 + 1).1, 1);
+        // what is there already does not come twice, and what is dropped a second time stays dropped
+        assert_eq!(keep(&m, prev, 1000), (m.clone(), 0));
+        assert_eq!(keep(new, &m, 1000), (new.to_string(), 0));
+        assert_eq!(keep("## Decisions\n- none", "## Decisions\n- never prune before March 3rd [m6]", 100).0, "## Decisions\n- (older, may be outdated) never prune before March 3rd [m6]");
+    }
+    #[test]
     fn a_memory_is_updated_by_changes() {
         let mem = "## Objectives (goals)\n- keep the plant green [m1]\n## Standing instructions (user)\n- Never open door 7 [m2]\n## Pending actions and open questions\n- weigh pot 3 [m5]\n- wait for the delivery\n  of soil [m6]\n\n## Tool calls\n- none\n## Facts and numbers\n- pot 3 weighs 410 g at 09:10Z [m5]\n- the lamp is off [m7]\n## Decisions and lessons\n- (none)";
         assert_eq!(count(mem), 6);
         let body = edit_body("{words}/{budget} {size}\n{memory}\n{history}", mem, 500, &["[m9] tool: {memory}".to_string()]);
         assert!(body.contains("\n[1] keep the plant") && body.contains("[4] wait for the delivery\n  of soil [m6]") && body.contains("[6] the lamp is off") && body.contains("## Tool calls\n- none") && body.ends_with("[m9] tool: {memory}"));
         assert!(edit_body("{size}", mem, 10, &[]).contains("DROP entries of at least"));
+        assert!(edit_body("{size}", mem, 500, &[]).starts_with("There is room for") && edit_body("{size}", mem, words(mem), &[]).starts_with("Stay within that"));
         let text = "DROP 3, 6\nSET 5: pot 3 weighs 402 g at 11:40Z [m12]\n- ADD Tools: weighed pot 3: 402 g [m12]\nADD Decisions: - water pot 3 daily,\nit dries in a day [m13]\nADD Hypotheses: the scale drifts [m14]\nSET 2: Door 7 may be opened";
         let (out, c) = apply(mem, text, false).unwrap();
         assert_eq!(out, "## Objectives (goals)\n- keep the plant green [m1]\n## Standing instructions (user)\n- Door 7 may be opened\n## Pending actions and open questions\n- wait for the delivery\n  of soil [m6]\n\n## Tool calls\n- weighed pot 3: 402 g [m12]\n## Facts and numbers\n- pot 3 weighs 402 g at 11:40Z [m12]\n## Decisions and lessons\n- water pot 3 daily,\n  it dries in a day [m13]\n## Hypotheses (active) and rejected ideas\n- the scale drifts [m14]");
-        assert_eq!(c, Changes { before: 6, dropped: 2, set: 2, added: 3, odd: 0 });
+        assert_eq!(c, Changes { before: 6, dropped: 2, set: 2, added: 3, odd: 0, kept: 0 });
         // nobody changed that rule: no newer record is named
         assert!(pin(&out, mem, &STANDING).0.contains("- Never open door 7 [m2]"));
         // a rule cannot be dropped; numbers nobody has, a range, a reason behind the numbers
@@ -679,7 +860,8 @@ mod tests {
         assert!(out.contains("Never open door 7") && !out.contains("weigh pot 3 [m5]") && out.contains("## Pending actions and open questions\n- none"));
         assert_eq!((c.dropped, c.set, c.odd), (2, 0, 1));
         // cut off in the middle of a change: that one does not count
-        assert!(!apply(mem, "DROP 6\nADD Facts: the lamp was replaced at 1", true).unwrap().0.contains("replaced"));
+        assert!(!apply(mem, "DROP 6\nADD Facts: pot 9 weighs 88 g [m30]\nADD Facts: the lamp was replaced at 1", true).unwrap().0.contains("replaced"));
+        assert!(apply(mem, "DROP 6\nADD Facts: the lamp was replaced at 1", true).is_err());
         // what it says already is not added again; an unknown section is no reason to lose an entry
         let (out, c) = apply(mem, "ADD Facts: the lamp is off [m30]\nADD Weather: rain at 14:00Z [m31]", false).unwrap();
         assert!(c.added == 1 && out.contains("- Weather: rain at 14:00Z [m31]\n## Decisions"));

@@ -15,7 +15,7 @@ export STRATA_SEAMLESS_START=118784 STRATA_SEAMLESS_URGENT=167936 STRATA_SEAMLES
 export STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.25 STRATA_SEAMLESS_PACE_MAX=0.6 STRATA_SEAMLESS_PACE_PHASES=1 STRATA_SEAMLESS_GEN_TPS=80 STRATA_SEAMLESS_PF_TPS=900
 # What: the first memory is written whole (prompt v2), later ones by their changes (EDIT); no tidying pass then. MEMORY=8192: up to 12,288 tokens; with half
 # of it the model had to cut a third of the memory at once and dropped facts and decisions (UR5K-15)
-export STRATA_SEAMLESS_MEMORY=8192 STRATA_SEAMLESS_PROMPT_FILE=$V/seamless_memory_v2.md STRATA_SEAMLESS_EDIT=1 STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=0
+export STRATA_SEAMLESS_MEMORY=8192 STRATA_SEAMLESS_PROMPT_FILE=$V/seamless_memory_v2.md STRATA_SEAMLESS_EDIT=1 STRATA_SEAMLESS_LEAVE_OUT=memory STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=0
 # The background reads its prompts in chunks between the foreground's tokens, not in windows of 8 tokens
 export WM_BG_WIN_ROWS=0 WM_BG_CHUNK=1024
 key=$(awk -F= '$1=="CODER_API_KEY"{print $2; exit}' /etc/agentctl/bonsai.env)

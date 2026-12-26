@@ -54,10 +54,10 @@ const NA: usize = AHEADS / 2;
 const FF: usize = INTER / 2;
 const CH: usize = NH * (DK + HH * DK + HH * DV);
 const PARTS: usize = 8;
-/// MiB per card left free after loading, for what is made later: captured graphs, events (WM_NEMO_MARGIN_MIB). On two RTX 5000 about 195 were taken within an hour, with
-/// windows of 4 rows. A conversation's memory is not part of it: its slots are counted by `state_slots`.
+/// MiB per card left free after loading, for what is made later: captured graphs, events (WM_NEMO_MARGIN_MIB). On two RTX 5000 186 were taken within half an hour, with
+/// windows of up to 16 rows and a compaction beside (320 left 36 free, 2026-12-26). A conversation's memory is not part of it: its slots are counted by `state_slots`.
 fn margin() -> usize {
-    std::env::var("WM_NEMO_MARGIN_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(320) << 20
+    std::env::var("WM_NEMO_MARGIN_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(448) << 20
 }
 /// WM_NEMO_GROW=0: every conversation takes the room of the longest one at once.
 fn grows() -> bool {
@@ -987,7 +987,16 @@ impl<'a> Nemo<'a> {
         let t1 = Instant::now();
         if !st.graphs.iter().any(|g| g.0 == key) {
             st.graphs.retain(|g| g.0.bound == bound);
-            let g = [self.capture(st, 0, key, tier.table())?, self.capture(st, 1, key, tier.table())?];
+            let both = |st: &mut State| -> R<[Graph; 2]> { Ok([self.capture(st, 0, key, tier.table())?, self.capture(st, 1, key, tier.table())?]) };
+            let g = match both(st) {
+                Err(m) if !st.graphs.is_empty() => {
+                    // UR5K-18: the cards are full. The conversation's other graphs give their memory back; they are captured again when they are needed
+                    eprintln!("[nemo] {m}: {} captured windows dropped to make room", st.graphs.len());
+                    st.graphs.clear();
+                    both(st)?
+                }
+                g => g?,
+            };
             st.graphs.push((key, g));
         }
         let t2 = Instant::now();

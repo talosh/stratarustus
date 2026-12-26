@@ -710,10 +710,11 @@ impl Seamless {
 
     /// `observe`: after a request was prepared, plan a compaction when the view is long enough.
     /// `replaced`: how many messages the compaction in `view` stands for (0: none).
+    /// True: a compaction has landed that this very request should be made from.
     #[allow(clippy::too_many_arguments)]
-    pub fn observe(&self, orig: &Arc<History>, view: &[Value], replaced: usize, tools: &Arc<Vec<Value>>, effort: &'static str, n_tokens: usize, keep: usize) {
+    pub fn observe(&self, orig: &Arc<History>, view: &[Value], replaced: usize, tools: &Arc<Vec<Value>>, effort: &'static str, n_tokens: usize, keep: usize) -> bool {
         if self.env().is_none() || self.machine.cfg.mode == "off" {
-            return;
+            return false;
         }
         let cfg = &self.machine.cfg;
         let mut g = self.machine.inner.lock().unwrap();
@@ -724,14 +725,27 @@ impl Seamless {
                 j.seen = Instant::now();
                 j.now = n_tokens;
                 j.keep = keep;
-                let urgent = n_tokens >= cfg.urgent && j.repl.is_some() && j.state == JobState::Rebuilding;
+                // UR5K-20: the thinking level and the tools stand before the conversation in the prompt. What is read with the old ones is of no use after a change
+                // (2026-12-26: 130,964 tokens read again for the change, 63,602 more when the compaction landed); this request reads everything again, so it
+                // reads the short conversation as soon as there is one.
+                let changed = j.effort != effort || j.tools != *tools;
+                if changed {
+                    (j.effort, j.tools) = (effort, tools.clone());
+                }
+                let written = j.repl.is_some() && j.state == JobState::Rebuilding;
+                if changed && written {
+                    log(&format!("#{} the thinking level or the tools changed: this request switches over", g.n));
+                    self.commit(&mut g, j, false, true);
+                    return true;
+                }
+                let urgent = n_tokens >= cfg.urgent && written;
                 if urgent {
                     log(&format!("#{} urgent at {n_tokens} tokens: switching now with what the background has read", g.n));
                     self.commit(&mut g, j, false, true);
                 } else {
                     g.job = Some(j);
                 }
-                return;
+                return false;
             }
             let tail = orig_from(&j.latest, j.b_orig);
             if !marks(&orig_from(orig, 0)).is_disjoint(&marks(&tail)) {
@@ -740,18 +754,18 @@ impl Seamless {
                 self.cancel(&mut g, j, &format!("nothing from its conversation for {silent:.0} s and another one needs the slot"));
             } else {
                 g.job = Some(j); // another conversation: this one's job goes on
-                return;
+                return false;
             }
         }
         let recent = g.last_end.is_some_and(|t| t.elapsed().as_secs_f64() < cfg.min_gap);
         if n_tokens < cfg.start || (recent && n_tokens < cfg.urgent.min(cfg.start + cfg.retain)) {
-            return;
+            return false;
         }
         // UP5K-4: a compaction landed while this request was being prepared: its view, and its length, are the old ones. A job planned
         // from it would push the prepared session out of the engine just before the next request adopts it (12 times in 37 hours).
         if self.replaced_now(orig) != replaced {
             log(&format!("no new job: a compaction landed while this prompt of {n_tokens} tokens was made; the next request switches over"));
-            return;
+            return false;
         }
         let mut prot = 0;
         while prot < view.len() && matches!(role(&view[prot]), "system" | "developer") {
@@ -759,11 +773,11 @@ impl Seamless {
         }
         let has_mem = view.len() > prot && py_text(view[prot].get("content").unwrap_or(&Value::Null)).starts_with(&MEMORY_INTRO[..40]);
         let first = if has_mem { prot + 1 } else { prot };
-        let Some(b) = self.boundary(view, first) else { return };
+        let Some(b) = self.boundary(view, first) else { return false };
         let total = orig_len(orig);
-        let Some(b_orig) = (b + total).checked_sub(view.len()) else { return };
+        let Some(b_orig) = (b + total).checked_sub(view.len()) else { return false };
         if b_orig == 0 || b_orig > total {
-            return;
+            return false;
         }
         g.n += 1;
         let n = g.n;
@@ -826,6 +840,7 @@ impl Seamless {
             "#{n} planned: prompt {n_tokens} tokens, {total} messages, summarise view[{first}:{b}] (originals [..{b_orig}]), keep {} messages",
             view.len() - b
         ));
+        false
     }
 
     /// `_boundary`: the first message kept verbatim, leaving about the newest `retain` tokens (at least the last exchange).
@@ -1043,7 +1058,7 @@ impl Seamless {
             g,
             format!(
                 "JOB {jid} gen {} temperature=0.6 top_p=0.95 top_k=20 seed={seed} {}",
-                if self.edits(j).is_some() { cfg.mem_tokens } else { (cfg.mem_tokens as f64 * 1.5) as usize },
+                if self.edits(j).is_some() { cfg.mem_tokens * 3 / 4 } else { (cfg.mem_tokens as f64 * 1.5) as usize },
                 ids_text.join(",")
             ),
         );
@@ -1398,15 +1413,19 @@ impl Seamless {
                 let mut mem = clean_summary(&self.decode(&j.tokens));
                 let was_cut = last == "length";
                 if editing {
-                    let shown = memory::fit(&cfg.memory, &j.prev, self.budget(&j.prev)).0;
+                    let budget = self.budget(&j.prev);
+                    let shown = memory::fit(&cfg.memory, &j.prev, budget).0;
                     match memory::apply(&shown, &mem, was_cut) {
-                        Ok((m, c)) => {
+                        Ok((m, mut c)) => {
+                            let (m, kept) = memory::keep(&m, &shown, budget);
+                            c.kept = kept;
                             log(&format!(
-                                "#{} the memory is updated with {} tokens: {} entries, {} dropped, {} changed, {} added{}{}; {} -> {} words",
+                                "#{} the memory is updated with {} tokens: {} entries, {} dropped, {} of them kept, {} changed, {} added{}{}; {} -> {} words",
                                 g.n,
                                 j.tokens.len(),
                                 c.before,
                                 c.dropped,
+                                c.kept,
                                 c.set,
                                 c.added,
                                 if c.odd > 0 { format!(", {} lines not understood", c.odd) } else { String::new() },
@@ -1414,15 +1433,19 @@ impl Seamless {
                                 memory::words(&shown),
                                 memory::words(&m)
                             ));
+                            if was_cut || c.odd > 0 {
+                                // to see what it wrote
+                                self.journal("changes", &j, g.n, json!({"text": mem, "cut": was_cut}));
+                            }
                             j.changes = Some(c);
                             mem = m;
                         }
                         Err(why) => {
-                            // written whole, as before; that one is taken as it is
+                            // once more with another seed; then written whole, and that one is taken as it is
                             self.journal("rewrite", &j, g.n, json!({"why": format!("the changes cannot be used: {why}"), "memory": mem}));
-                            log(&format!("#{} the changes cannot be used ({why}): writing the whole memory", g.n));
-                            j.whole = true;
+                            j.whole = j.retries > 0;
                             j.retries += 1;
+                            log(&format!("#{} the changes cannot be used ({why}): {}", g.n, if j.whole { "writing the whole memory" } else { "once more" }));
                             return match self.summary_send(g, &mut j) {
                                 Ok(()) => g.job = Some(j),
                                 Err(e) => self.fail(g, j, &e),

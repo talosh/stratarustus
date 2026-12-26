@@ -20,6 +20,8 @@ Upstream on the same file and cards: 29-35 t/s, prompts 88-119 (NC4). Sampling w
   conversation near 192K, a whole compaction through the server with the new settings.
 - **Before, 02:47-05:06:** compactions #3 to #5 took 462, 628 and 953 s, requests waited 5 to 210 s for one, and #6 had a request waiting when the service was stopped after 11 minutes. Memories had
   grown to 10K tokens because the tidying pass never ran and each was written whole at about 28 t/s. Twice the log showed other load: at 04:42-04:46 replies fell to 4-11 t/s with about 11 batch jobs on the CPU.
+- **2026-12-26 05:43-06:52, seven compactions live:** no request waited for the first four; replies 88 t/s (median) without one, 40 beside. Memories by changes lose too much (UR5K-15, 19, 21, 22: the sixth kept
+  8-45 % of its references), and a changed thinking level cost two whole re-reads (UR5K-20). **Fixed in the tree, tested, not in service:** server `760f6a9205e0`, engine `61094e5d3de0` (UR5K-18).
 - **Next log review:** `the memory is updated with` (entries dropped), `the changes cannot be used`, `pace: need`, `a request is waiting`, `starts with .. tokens of the foreground`; time per compaction, waits
   over 10 s, prompt at the switch against 167,936, free card memory (74 MiB at least in the check).
 - chatus learns the context size only when it starts (its own summary would begin at 135K): restart it after a change. The server now sends `X-Strata-Context` with each chat reply; a prompt for its session was given to the owner.
