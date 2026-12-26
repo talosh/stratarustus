@@ -141,6 +141,10 @@ unsafe fn behind(x: *mut u32, k: usize, t: usize) -> Rows {
 pub(super) fn narrow(m: &Mat) -> bool {
     m.k <= DIM
 }
+/// Whether each card computes both halves of a feed-forward layer's way up, so that only the results of mixers and experts are exchanged (NM91).
+pub(super) fn twice() -> bool {
+    std::env::var("WM_NEMO_TWICE").as_deref() != Ok("0")
+}
 /// (position, 0, bank) of every `ROWS` rows, of every run, and of what the drafter has to catch up on.
 fn steps(n: usize, run: usize) -> usize {
     n.div_ceil(ROWS) + n.div_ceil(run) + 1
@@ -305,6 +309,7 @@ struct Reader<'a> {
     /// chunks of at least this many tokens exchange inputs: unpacking the other card's halves takes 0.1 s a chunk whatever its length (NM44)
     long: usize,
     share: bool,
+    twice: bool,
     side: [*mut std::ffi::c_void; 2],
     side_in: [*mut std::ffi::c_void; 2],
     /// staging batches begun so far; batch b uses part b % BATCHES of the ring
@@ -355,7 +360,7 @@ impl<'a> Nemo<'a> {
                     most(3, &[&f.down]);
                 }
                 if let Some(q) = &f.moe {
-                    most(2, &[&f.up, &f.down, &q.up]);
+                    most(2, &[&f.up, &f.down, &q.up, &f.up]);
                     most(4, &[&q.gate, &q.down]);
                 }
             }
@@ -416,7 +421,7 @@ impl<'a> Nemo<'a> {
                 cu::aux_stream(k).map_err(e)
             };
             let solve = k::has_tc() && std::env::var("WM_NEMO_GDP").as_deref() != Ok("0");
-            let mut rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
+            let mut rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
             // tests: with WM_SMS=48 WM_NEMO_SLOTS=7503 two RTX 6000s are close to two RTX 5000s
             let _ballast = [0, 1].map(|c| self.on(c).and_then(|_| k::Ballast::wanted().map_err(e)));
             for t in toks.chunks(n) {
@@ -517,9 +522,20 @@ impl Reader<'_> {
         self.fly.push_back(Flight { what, b, p, s, t });
         Ok(())
     }
-    /// The oldest run on its way arrives: into the streams, and the next phase's rows leave them. False: there was none.
+    /// The oldest run on its way arrives. False: there was none.
     unsafe fn land(&mut self) -> R<bool> {
-        let Some(Flight { what, b, p, s, t }) = self.fly.pop_front() else { return Ok(false) };
+        let Some(f) = self.fly.pop_front() else { return Ok(false) };
+        for c in 0..2 {
+            self.en.on(c)?;
+            // its own copy must have been made too before the source is written again
+            self.marks[c].sent[f.p].wait().map_err(e)?;
+            if self.host.part.is_some() { &self.marks[c].got[f.p] } else { &self.marks[1 - c].sent[f.p] }.wait().map_err(e)?;
+        }
+        self.arrive(f)?;
+        Ok(true)
+    }
+    /// Both cards' parts of a run go into the streams, and the next phase's rows leave them.
+    unsafe fn arrive(&mut self, Flight { what, b, p, s, t }: Flight) -> R<()> {
         let en = self.en;
         // block b's last word on these rows: the next one can begin, and choose their experts
         let f = en.cards[0].blocks[b].ffn.as_ref();
@@ -530,11 +546,6 @@ impl Reader<'_> {
         };
         for c in 0..2 {
             en.on(c)?;
-            // its own copy must have been made too before the source is written again
-            self.marks[c].sent[p].wait().map_err(e)?;
-            let own = &self.marks[c];
-            let (here, done) = if self.host.part.is_some() { (&own.got[p], &own.summed[p]) } else { (&self.marks[1 - c].sent[p], &own.free[p]) };
-            here.wait().map_err(e)?;
             let (d, bl) = (&self.desk[c], &en.cards[c].blocks[b]);
             // card 0's, card 1's: both cards do the same with them and get the same bits
             let mut from = [d.own(p), d.theirs(p, self.run)];
@@ -558,7 +569,8 @@ impl Reader<'_> {
             } else {
                 k::add_rows(behind(from[0], DIM, t), behind(from[1], DIM, t), now.x, t).map_err(e)?;
             }
-            done.record().map_err(e)?;
+            // its place may be written again
+            if self.host.part.is_some() { &self.marks[c].summed[p] } else { &self.marks[c].free[p] }.record().map_err(e)?;
             let (conn, looks) = match (what, &bl.ffn) {
                 (What::Mix, Some(f)) => (&bl.conn, vec![Look { read: f.conn.read.as_ptr(), norm: f.norm.as_ptr(), to: now }]),
                 (What::Mix, None) => (&bl.conn, self.next(c, b + 1, s)),
@@ -571,7 +583,7 @@ impl Reader<'_> {
         if last && self.chooses(b + 1) {
             self.route(b + 1, s, t)?;
         }
-        Ok(true)
+        Ok(())
     }
     /// Whether block `b` has experts.
     fn chooses(&self, b: usize) -> bool {
@@ -692,8 +704,30 @@ impl Reader<'_> {
         }
         self.halves(What::Ffn, [&f[0].down, &f[1].down], [m[0][1], m[1][1]])?;
         let wide = self.both[What::Ffn as usize].is_none();
+        // the other card's half of the way up: an exchange would stand in line with the experts that are still on their way
+        let mut other = vec![];
+        for c in (0..2).filter(|_| self.twice && !wide) {
+            self.en.on(c)?;
+            let behind = f[c].up.dense_words() + f[c].down.dense_words() + f[c].moe.as_ref().map_or(0, |q| q.up.dense_words());
+            other.push(f[1 - c].up.unpack_shared(self.desk[c].room[2].add(behind)).map_err(e)?);
+        }
         for &(s, t) in subs {
             self.before(What::Ffn, b, s)?;
+            if !other.is_empty() {
+                let p = self.place;
+                for c in 0..2 {
+                    self.en.on(c)?;
+                    let d = &self.desk[c];
+                    k::mul16(&[(m[c][0], d.rows(s))], d.own(p), t, true).map_err(e)?;
+                    k::mul16(&[(other[c], d.rows(s))], d.theirs(p, self.run), t, true).map_err(e)?;
+                }
+                self.arrive(Flight { what: What::Ffn, b, p, s, t })?;
+                if let Some(p) = &mut plan {
+                    let ahead = p.next;
+                    self.call(p, ahead)?;
+                }
+                continue;
+            }
             for c in 0..2 {
                 self.en.on(c)?;
                 let d = &self.desk[c];
