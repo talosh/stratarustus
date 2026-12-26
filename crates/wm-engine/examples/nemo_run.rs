@@ -250,6 +250,7 @@ fn main() -> Result<(), String> {
                     wm_cuda::profiler(true);
                 }
                 let (t, from, mut wins) = (Instant::now(), at, 0);
+                st.time = [0.0; 6];
                 while at < from + reply {
                     let copied = copier.next(&copy_sizes());
                     let w = en.window(&mut st, &[&ids[at..at + 1], &copied].concat(), Ask { drafts: if copied.is_empty() { drafts[0] as usize } else { 0 }, best: true, ..Ask::default() })?;
@@ -260,11 +261,12 @@ fn main() -> Result<(), String> {
                     (at, wins) = (at + keep, wins + 1);
                 }
                 let a = t.elapsed().as_secs_f64() * 1e3;
+                let made = st.time[5] * 1e3;
                 let s = en.read(&mut st, &ids[at..at + add], 32768)?;
                 copier.push(&ids[at + 1..][..add]);
                 let b = t.elapsed().as_secs_f64() * 1e3 - a;
                 line.push(format!("{add}:{b:.0}:{:.1}", a / wins as f64));
-                println!("  step {i}: {} tokens in {wins} windows of {:.2} ms, {add} read in {b:.0} ms; {s:.2?}", at - from, a / wins as f64);
+                println!("  step {i}: {} tokens in {wins} windows of {:.2} ms, {made:.0} ms of it capturing; {add} read in {b:.0} ms; {s:.2?}", at - from, a / wins as f64);
                 (at, all) = (at + add, [all[0] + a, all[1] + b]);
             }
             if std::env::var("WM_PROFILE").is_ok() {

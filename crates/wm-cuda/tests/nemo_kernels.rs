@@ -334,29 +334,32 @@ fn keys_from_lists() {
     if !k::has_tc() {
         return;
     }
-    for (n, t, kind) in [(12288usize, 3usize, 0), (20001, 32, 0), (100000, 3, 0), (100000, 3, 1), (100000, 16, 2), (130000, 2, 3), (200000, 1, 0), (199999, 2, 0), (262144, 2, 0), (270000, 2, 0)] {
+    // and with room for more keys than there are (NM103)
+    for (n, t, kind) in [(2049usize, 1usize, 0), (2050, 5, 0), (3000, 2, 0), (4099, 6, 2), (9001, 4, 0), (12288, 3, 0), (20001, 32, 0), (100000, 3, 0), (100000, 3, 1), (100000, 16, 2), (130000, 2, 3), (200000, 1, 0), (199999, 2, 0), (262144, 2, 0), (270000, 2, 0)] {
         // keys that go up and down along the text, as in one; kind 1: scores below zero, 2: many equal ones, 3: all the same
+        let room = (n + 4096).next_multiple_of(16384);
         let mut ik = g.b(n * 128, 1.0);
         for (p, r) in ik.chunks_mut(128).enumerate() {
             let f = 1.0 + ((p / 700) % 7) as f32 * 0.25;
             r.iter_mut().for_each(|x| *x = if kind == 3 { 1.0 } else if kind == 2 { (*x > 0.0) as i32 as f32 * f } else { f32::from_bits((*x * f).to_bits() & 0xffff_0000) });
         }
+        ik.resize((n + 15) * 128, f32::MAX);
         let iq = if kind >= 2 { (0..t * 512).map(|i| (i % 128 < 5) as i32 as f32).collect() } else { g.b(t * 512, 1.0) };
         let iw: Vec<f32> = g.b(t * 4, 1.0).iter().map(|x| if kind == 1 { -x.abs() } else { x.abs() }).collect();
         let (dq, dw, di, dp) = (dev(&iq), dev(&iw), dev(&u16s(&ik)), dev(&[(n - t) as i32]));
         let mut got = vec![];
-        for listed in [false, true] {
-            let (mut score, mut sel) = (zeros(t * (n + 3)), dev(&vec![-1i32; t * 2048]));
+        for (listed, bound) in [(false, n), (true, n), (true, room), (false, room)] {
+            let (mut score, mut sel) = (zeros(t * (bound + 3)), dev(&vec![-1i32; t * 2048]));
             let (mut tmp, mut more) = (dev(&vec![0u32; k::select_words(t)]), dev(&vec![0u32; k::list_words(t)]));
-            unsafe { k::select_tc(dq.as_ptr(), dw.as_ptr(), di.as_ptr(), score.as_mut_ptr(), sel.as_mut_ptr(), dp.as_ptr(), n as i32, t as i32, 2048, tmp.as_mut_ptr(), if listed { more.as_mut_ptr() } else { null_mut() }).unwrap() };
+            unsafe { k::select_tc(dq.as_ptr(), dw.as_ptr(), di.as_ptr(), score.as_mut_ptr(), sel.as_mut_ptr(), dp.as_ptr(), bound as i32, t as i32, 2048, tmp.as_mut_ptr(), if listed { more.as_mut_ptr() } else { null_mut() }).unwrap() };
             synchronize().unwrap();
             if listed {
                 let m = more.to_vec().unwrap();
-                println!("lists of {n} keys, {t} rows, kind {kind}: {:?}", &m[t * (2 * 6144 + 2)..][..t.min(8)]);
+                println!("lists of {n} keys, room for {bound}, {t} rows, kind {kind}: {:?}", &m[t * (2 * 6144 + 2)..][..t.min(8)]);
             }
             got.push(sel.to_vec().unwrap());
         }
-        assert!(got[0] == got[1], "{n} keys, {t} rows, kind {kind}");
+        assert!(got.iter().all(|g| *g == got[0]), "{n} keys, {t} rows, kind {kind}");
         // without scores; `most` 1: nearly every row takes the slow way
         for most in [0, 1] {
             if n <= k::PICK_BOUND {

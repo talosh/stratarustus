@@ -75,6 +75,9 @@ fn margin() -> usize {
 fn step_by() -> usize {
     std::env::var("WM_NEMO_GROW").ok().and_then(|v| v.parse().ok()).unwrap_or(16384)
 }
+fn coarse() -> bool {
+    std::env::var("WM_NEMO_FINE").map_or(true, |v| v != "1")
+}
 /// The room to give a conversation that is to hold `tokens` and may come to hold `most`.
 fn roomy(tokens: usize, most: usize) -> usize {
     match step_by() {
@@ -1149,7 +1152,8 @@ impl<'a> Nemo<'a> {
         let fill = CATCH[(most == 0) as usize].iter().copied().find(|&n| n >= pairs).filter(|&n| pairs > 0 && st.pos - pairs + n <= st.cap).unwrap_or(pairs);
         st.pairs = pairs;
         let n = (st.pos + given.len() + most).max(st.pos - pairs + fill);
-        let bound = if n <= DSA_TOPK { n.next_multiple_of(1024) } else { n.next_multiple_of(4096) }.min(st.cap.max(n));
+        // the kernels stop at the last token; the graphs last until the conversation's memory moves (NM103)
+        let bound = if n <= DSA_TOPK { n.next_multiple_of(1024).min(st.cap.max(n)) } else if coarse() { st.cap.max(n) } else { n.next_multiple_of(4096).min(st.cap.max(n)) };
         st.seq = st.seq % i32::MAX + 1;
         let v = st.ints.as_mut_slice();
         v[..3].copy_from_slice(&[st.pos as i32, st.seq, kept.max(1) as i32 - 1]);
