@@ -54,6 +54,8 @@ struct Desk {
     lat_ex: *mut i32,
     out: *mut f32,
     inner: *mut u32,
+    /// inner values for the CPU
+    part: *mut u32,
     r: *mut f32,
     kv: *mut f32,
     iq: *mut f32,
@@ -101,6 +103,7 @@ impl Desk {
             lat_ex: a.take(n),
             out: a.take(n * TOP * LATENT),
             inner: a.take(inner_words(n)),
+            part: a.take(split(n) * FF / 2),
             r: a.take(run * DIM),
             kv: a.take(run * (2 * AD + ID)),
             iq: a.take(run * IHEADS * ID),
@@ -131,6 +134,10 @@ impl Desk {
         // SAFETY: `far` has room for both
         unsafe { self.own(p).add(run * WIDE) }
     }
+}
+/// Uses in a layer that the CPU can get inner values for from the cards, in a chunk of `n` tokens. WM_NEMO_SPLIT=0: none.
+fn split(n: usize) -> usize {
+    if k::has_tc() && std::env::var("WM_NEMO_SPLIT").as_deref() != Ok("0") { CPU.min(n * TOP) } else { 0 }
 }
 /// Room for the experts' inner values of a chunk of `n` tokens; before a layer's experts the choice of keys works there.
 fn inner_words(n: usize) -> usize {
@@ -166,6 +173,8 @@ struct Host {
     /// the CPU's inputs and its outputs, a row a use
     lat: PinnedHost<f32>,
     out: PinnedHost<f32>,
+    /// by card, inner values of experts whose W1 it has: [use][FF], f16 times 64
+    inner: [PinnedHost<u16>; 2],
     /// without a direct link: what is on its way, [card that sent it][place][run][WIDE]
     part: Option<PinnedHost<f32>>,
 }
@@ -179,6 +188,42 @@ struct Marks {
     summed: [Event; PLACES],
     routed: Event,
     lat: Event,
+    /// inner values for the CPU: computed / delivered
+    inner: [Event; 2],
+}
+/// What a prompt needs besides its slots, kept from one to the next: 25 ms to make and to drop (NM96).
+pub(super) struct Kit {
+    /// rows of a chunk and of a run there is room for
+    n: usize,
+    run: usize,
+    marks: [Marks; 2],
+    copies: Stager,
+    /// staging batches begun so far; batch b uses part b % BATCHES of the ring
+    batch: usize,
+    /// before `host`: its threads end before their buffers
+    cpu: bulk::Bulk,
+    host: Host,
+}
+// SAFETY: events and page-locked memory may be used from any thread; one prompt at a time has it
+unsafe impl Send for Kit {}
+impl Kit {
+    fn new(en: &Nemo, tier: &tier::Tier, n: usize, run: usize) -> R<Kit> {
+        let marks = |c: usize| -> R<Marks> {
+            en.on(c)?;
+            let ev = || Event::new().map_err(e);
+            let evs = || -> R<[Event; PLACES]> { Ok([ev()?, ev()?, ev()?, ev()?]) };
+            Ok(Marks { made: evs()?, sent: evs()?, free: evs()?, got: evs()?, summed: evs()?, routed: ev()?, lat: ev()?, inner: [ev()?, ev()?] })
+        };
+        fn host<T: Copy>(n: usize) -> R<PinnedHost<T>> {
+            PinnedHost::new(n).map_err(e)
+        }
+        let layers = en.layers();
+        let part = split(n) * FF;
+        let host = Host { ids: host(n * TOP)?, uses: host(layers * n * TOP)?, items: host(layers * items_of(n))?, ints: host(3 * steps(n, run) + n + WIN)?, lat: host(CPU * LATENT)?, out: host(CPU * LATENT)?,
+            inner: [host(part)?, host(part)?], part: (!en.peer).then(|| host(2 * PLACES * run * WIDE)).transpose()? };
+        let threads = std::env::var("WM_NEMO_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+        Ok(Kit { n, run, marks: [marks(0)?, marks(1)?], copies: Stager::new(en, tier)?, batch: 0, cpu: bulk::Bulk::new(threads), host })
+    }
 }
 /// What is on its way between the cards: the addends (or inputs) of a mixer's or a feed-forward layer's last matrix, the experts' sums.
 #[derive(Clone, Copy, PartialEq)]
@@ -230,6 +275,8 @@ unsafe impl Sync for Ring {}
 type Batch = (usize, Vec<(usize, usize)>);
 struct Stager {
     ring: Arc<Ring>,
+    /// the last batch sent, plus one
+    sent: AtomicUsize,
     jobs: Vec<Sender<Batch>>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -255,12 +302,19 @@ impl Stager {
                 }
             }));
         }
-        Ok(Stager { ring, jobs, threads })
+        Ok(Stager { ring, sent: AtomicUsize::new(0), jobs, threads })
     }
     /// Copies batch `b` as soon as the cards are done with what was in its place: all uses of batch `b - BATCHES` have been launched. Batches come in order.
     fn send(&self, b: usize, list: &[(usize, usize)]) {
         // the threads end only after `jobs` is dropped
         self.jobs.iter().for_each(|j| j.send((b, list.to_vec())).unwrap());
+        self.sent.store(b + 1, Relaxed);
+    }
+    /// Until the threads have launched all they were sent, also what turned out not to be needed: the slots may go to others then, once the tier's streams are through.
+    fn drain(&self) {
+        while self.ring.issued.iter().any(|i| i.load(Acquire) < self.sent.load(Relaxed)) {
+            std::hint::spin_loop();
+        }
     }
     /// The current stream, card `c`'s, waits for batch `b`.
     fn wait(&self, c: usize, b: usize) -> R<()> {
@@ -295,17 +349,15 @@ pub struct Read {
     pub cpu_wait: f64,
     /// experts copied for 1, 2, 3-4, 5-8, 9-16, 17-32 and more rows
     pub rows: [usize; 7],
+    /// of the missing ones, those whose W1 was in VRAM: computed by the CPU, copied
+    pub halves: [usize; 2],
 }
 struct Reader<'a> {
     /// the recurrence on the tensor cores (NM85)
     solve: bool,
     en: &'a Nemo<'a>,
     desk: [Desk; 2],
-    marks: [Marks; 2],
-    copies: Stager,
-    /// before `host`: its threads end before their buffers
-    cpu: bulk::Bulk,
-    host: Host,
+    kit: Kit,
     /// first staging place (two a slot)
     stage: usize,
     place: usize,
@@ -327,8 +379,6 @@ struct Reader<'a> {
     twice: bool,
     side: [*mut std::ffi::c_void; 2],
     side_in: [*mut std::ffi::c_void; 2],
-    /// staging batches begun so far; batch b uses part b % BATCHES of the ring
-    batch: usize,
     /// experts of the next MoE layer that are on their way already, and their slots
     ahead: Vec<(usize, usize, usize)>,
     guess: bool,
@@ -339,11 +389,12 @@ struct Reader<'a> {
     least: f32,
     /// missing experts with at most `few` uses are the CPU's
     few: usize,
-    /// microseconds: the CPU's for an expert, for each of its rows, PCIe's for a half
-    cost: [f64; 3],
+    /// microseconds: the CPU's for an expert, for each of its rows, PCIe's for a half; the CPU's for a W2 alone, for each of its rows
+    cost: [f64; 5],
     /// its uses in this layer: where they stand in `uses`, how many
     mine: (usize, usize),
-    down: *mut std::ffi::c_void,
+    down: [*mut std::ffi::c_void; 2],
+    split: bool,
     stat: Read,
 }
 unsafe fn copy<T>(dst: *mut T, src: *const T, n: usize) -> R<()> {
@@ -433,43 +484,44 @@ impl<'a> Nemo<'a> {
         let n = chunk.min(toks.len()).next_multiple_of(ROWS);
         let (run, slots) = (run_of(n), self.loan(st, n));
         let mut tier = self.tier.lock().unwrap();
-        let loan = tier.lend(slots)?;
+        let loan = tier.lend(slots, false)?;
         let first = loan.at.0;
         let r = (|| {
             let [(d0, _, picks), (d1, ..)] = [0, 1].map(|c| self.plan_desk(st, n, self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2)));
             let desk = [d0, d1];
-            let marks = |c: usize| -> R<Marks> {
-                self.on(c)?;
-                let ev = || Event::new().map_err(e);
-                let evs = || -> R<[Event; PLACES]> { Ok([ev()?, ev()?, ev()?, ev()?]) };
-                Ok(Marks { made: evs()?, sent: evs()?, free: evs()?, got: evs()?, summed: evs()?, routed: ev()?, lat: ev()? })
+            let kit = match self.kit.lock().unwrap().take() {
+                Some(k) if k.n >= n && k.run >= run => k,
+                k => {
+                    let (n, run) = k.as_ref().map_or((n, run), |k| (n.max(k.n), run.max(k.run)));
+                    drop(k);
+                    Kit::new(self, &tier, n, run)?
+                }
             };
-            fn host<T: Copy>(n: usize) -> R<PinnedHost<T>> {
-                PinnedHost::new(n).map_err(e)
+            // what other streams put into the slots comes behind the experts that have to leave them
+            for c in 0..2 {
+                self.on(c)?;
+                let m = &kit.marks[c];
+                kit.copies.ring.used[c].iter().chain(&m.summed).chain(&m.free).try_for_each(|u| u.record()).map_err(e)?;
             }
-            let layers = self.layers();
-            let host = Host { ids: host(n * TOP)?, uses: host(layers * n * TOP)?, items: host(layers * items_of(n))?, ints: host(3 * steps(n, run) + n + WIN)?, lat: host(CPU * LATENT)?, out: host(CPU * LATENT)?,
-                part: (!self.peer).then(|| host(2 * PLACES * run * WIDE)).transpose()? };
             let var = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-            let mut cost = [40.0, 30.0, 140.0];
+            let mut cost = [40.0, 20.0, 190.0, 4.0, 7.0];
             if let Ok(v) = std::env::var("WM_NEMO_COST") {
                 v.split(':').zip(&mut cost).for_each(|(v, c)| *c = v.parse().unwrap_or(*c));
             }
-            self.on(0)?;
-            let down = cu::aux_stream(2).map_err(e)?;
             let side = |c: usize, k: usize| -> R<_> {
                 self.on(c)?;
                 cu::aux_stream(k).map_err(e)
             };
             let solve = k::has_tc() && std::env::var("WM_NEMO_GDP").as_deref() != Ok("0");
-            let mut rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, marks: [marks(0)?, marks(1)?], copies: Stager::new(self, &tier)?, host, stage: first, place: 0, batch: 0, ahead: vec![], picks, words: inner_words(n), guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), cpu: bulk::Bulk::new(var("WM_NEMO_THREADS", 12)), mine: (0, 0), down, stat: Read::default() };
+            let mut rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, kit, stage: first, place: 0, ahead: vec![], picks, words: inner_words(n), guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), mine: (0, 0), down: [side(0, 2)?, side(1, 2)?], split: split(n) > 0, stat: Read::default() };
             // tests: with WM_SMS=48 WM_NEMO_SLOTS=7503 two RTX 6000s are close to two RTX 5000s
-            let _ballast = [0, 1].map(|c| self.on(c).and_then(|_| k::Ballast::wanted().map_err(e)));
+            let _weights = self.weigh(1 << 30)?;
             let mut done = 0;
             for t in toks.chunks(n) {
                 let mut go = |b: usize| tell.as_mut().is_none_or(|f| f(done + t.len() * b / BLOCKS));
                 // SAFETY: the buffers lie in the lent slots and in `st`, both held until the streams are drained below
                 let r = unsafe { rd.chunk(st, &mut tier, t, n, &mut go) };
+                rd.kit.copies.drain();
                 for c in 0..2 {
                     self.on(c)?;
                     cu::stream_synchronize().map_err(e)?;
@@ -483,6 +535,8 @@ impl<'a> Nemo<'a> {
                 st.last = vec![t[t.len() - 1]];
                 st.kept = Some(1);
             }
+            // not after an error: something may still be on its way
+            *self.kit.lock().unwrap() = Some(rd.kit);
             Ok((done, rd.stat))
         })();
         drop(loan);
@@ -494,7 +548,7 @@ impl Reader<'_> {
     /// Where what card `c` sends goes: into the other card, or, without a link, to page-locked memory. From there a kernel of the other card fetches it: a copy would
     /// stand in line behind the experts' (NM38).
     fn way(&self, c: usize, p: usize) -> *mut u32 {
-        self.host.part.as_ref().map_or(self.desk[1 - c].theirs(p, self.run), |h| mp(h, (PLACES * c + p) * self.run * WIDE).cast())
+        self.kit.host.part.as_ref().map_or(self.desk[1 - c].theirs(p, self.run), |h| mp(h, (PLACES * c + p) * self.run * WIDE).cast())
     }
     /// A mixer's last matrix `m` on card `c`: what `send` takes of its inputs `x`.
     unsafe fn last(&self, c: usize, m: Dense, x: *const f32, t: usize) -> R<()> {
@@ -514,7 +568,7 @@ impl Reader<'_> {
     /// Both cards unpack the other one's half of a last matrix as well, if inputs are to travel; `own`: theirs. Nothing of this phase may be on its way.
     unsafe fn halves(&mut self, what: What, m: [&Mat; 2], own: [Dense; 2]) -> R<()> {
         let mut o = vec![];
-        for c in (0..2).filter(|_| self.share && self.host.part.is_some() && narrow(m[0])) {
+        for c in (0..2).filter(|_| self.share && self.kit.host.part.is_some() && narrow(m[0])) {
             self.en.on(c)?;
             let mut h = own;
             h[1 - c] = m[1 - c].unpack_shared(self.desk[c].room[2 * what as usize + 1]).map_err(e)?;
@@ -550,16 +604,16 @@ impl Reader<'_> {
         for c in 0..2 {
             self.en.on(c)?;
             let (side, d) = (self.side[c], &self.desk[c]);
-            self.marks[c].made[p].record().map_err(e)?;
-            self.marks[c].made[p].wait_on(side).map_err(e)?;
-            self.marks[1 - c].free[p].wait_on(side).map_err(e)?;
+            self.kit.marks[c].made[p].record().map_err(e)?;
+            self.kit.marks[c].made[p].wait_on(side).map_err(e)?;
+            self.kit.marks[1 - c].free[p].wait_on(side).map_err(e)?;
             cu::copy_on(side, self.way(c, p).cast(), d.own(p).cast(), words(c) * 4).map_err(e)?;
-            self.marks[c].sent[p].record_on(side).map_err(e)?;
+            self.kit.marks[c].sent[p].record_on(side).map_err(e)?;
         }
-        for c in (0..2).filter(|_| self.host.part.is_some()) {
+        for c in (0..2).filter(|_| self.kit.host.part.is_some()) {
             self.en.on(c)?;
-            let (side, own, d) = (self.side_in[c], &self.marks[c], &self.desk[c]);
-            self.marks[1 - c].sent[p].wait_on(side).map_err(e)?;
+            let (side, own, d) = (self.side_in[c], &self.kit.marks[c], &self.desk[c]);
+            self.kit.marks[1 - c].sent[p].wait_on(side).map_err(e)?;
             own.summed[p].wait_on(side).map_err(e)?;
             k::fetch(d.theirs(p, self.run).cast(), self.way(1 - c, p).cast(), words(1 - c), side).map_err(e)?;
             own.free[p].record_on(side).map_err(e)?;
@@ -574,8 +628,8 @@ impl Reader<'_> {
         for c in 0..2 {
             self.en.on(c)?;
             // its own copy must have been made too before the source is written again
-            self.marks[c].sent[f.p].wait().map_err(e)?;
-            if self.host.part.is_some() { &self.marks[c].got[f.p] } else { &self.marks[1 - c].sent[f.p] }.wait().map_err(e)?;
+            self.kit.marks[c].sent[f.p].wait().map_err(e)?;
+            if self.kit.host.part.is_some() { &self.kit.marks[c].got[f.p] } else { &self.kit.marks[1 - c].sent[f.p] }.wait().map_err(e)?;
         }
         self.arrive(f)?;
         Ok(true)
@@ -616,7 +670,7 @@ impl Reader<'_> {
                 k::add_rows(behind(from[0], DIM, t), behind(from[1], DIM, t), now.x, t).map_err(e)?;
             }
             // its place may be written again
-            if self.host.part.is_some() { &self.marks[c].summed[p] } else { &self.marks[c].free[p] }.record().map_err(e)?;
+            if self.kit.host.part.is_some() { &self.kit.marks[c].summed[p] } else { &self.kit.marks[c].free[p] }.record().map_err(e)?;
             let (conn, looks) = match (what, &bl.ffn) {
                 (What::Mix, Some(f)) => (&bl.conn, vec![Look { read: f.conn.read.as_ptr(), norm: f.norm.as_ptr(), to: now }]),
                 (What::Mix, None) => (&bl.conn, self.next(c, b + 1, s)),
@@ -652,8 +706,8 @@ impl Reader<'_> {
             k::route(d.logit, q.bias.as_ptr(), d.ids.add(s * TOP), d.w.add(s * TOP), t as i32).map_err(e)?;
             k::lat(d.lat, d.lat_h.add(s * LATENT / 2), d.lat_ex.add(s), t as i32).map_err(e)?;
             if c == 0 && s + t == self.len {
-                copy(mp(&self.host.ids, 0), d.ids, self.len * TOP)?;
-                self.marks[0].routed.record().map_err(e)?;
+                copy(mp(&self.kit.host.ids, 0), d.ids, self.len * TOP)?;
+                self.kit.marks[0].routed.record().map_err(e)?;
             }
         }
         Ok(())
@@ -680,7 +734,7 @@ impl Reader<'_> {
         let old = by_sub + n.div_ceil(run);
         // the tokens, then what the last window's hidden states are paired with
         let pairs = if st.follow && en.cards[0].draft.is_some() { kept } else { 0 };
-        let v = self.host.ints.as_mut_slice();
+        let v = self.kit.host.ints.as_mut_slice();
         for i in 0..n.div_ceil(ROWS) {
             v[3 * (by_rows + i)..][..3].copy_from_slice(&[(pos + i * ROWS) as i32, 0, 0]);
         }
@@ -696,8 +750,8 @@ impl Reader<'_> {
         for c in 0..2 {
             en.on(c)?;
             let d = &self.desk[c];
-            copy(d.step, mp(&self.host.ints, 0), at)?;
-            copy(d.tok, mp(&self.host.ints, at), n + WIN)?;
+            copy(d.step, mp(&self.kit.host.ints, 0), at)?;
+            copy(d.tok, mp(&self.kit.host.ints, at), n + WIN)?;
             k::embed(d.tok, en.emb.as_slice().as_ptr(), d.h, STREAMS as i32, len as i32).map_err(e)?;
         }
         // the chunk leaves its states in bank 0; if it starts from there, a copy lets it be given up
@@ -727,8 +781,8 @@ impl Reader<'_> {
                     let (mut p, jobs) = self.plan(tier, layer, len, n)?;
                     while self.call(&mut p, 0)? {}
                     if !jobs.is_empty() {
-                        self.marks[0].lat.synchronize().map_err(e)?;
-                        self.cpu.start(jobs);
+                        self.kit.marks[0].lat.synchronize().map_err(e)?;
+                        self.kit.cpu.start(jobs);
                     }
                     plan = Some(p);
                 }
@@ -738,7 +792,7 @@ impl Reader<'_> {
                     while self.call(&mut p, usize::MAX)? {
                         self.land()?;
                     }
-                    self.batch = p.next + p.copies.len();
+                    self.kit.batch = p.next + p.copies.len();
                     layer += 1;
                     if layer < en.layers() {
                         self.prefetch(tier, layer, len)?;
@@ -944,9 +998,9 @@ impl Reader<'_> {
         }
         let list = tier.likely(layer, len, self.least, BATCHES * BATCH);
         for (i, l) in list.chunks(BATCH).enumerate() {
-            let b = self.batch + i;
+            let b = self.kit.batch + i;
             let slot = |j: usize| b % BATCHES * BATCH + j;
-            self.copies.send(b, &l.iter().enumerate().flat_map(|(j, &x)| tier.staged(layer * EXPERTS + x, self.stage, slot(j)).1).collect::<Vec<_>>());
+            self.kit.copies.send(b, &l.iter().enumerate().flat_map(|(j, &x)| tier.staged(layer * EXPERTS + x, self.stage, slot(j)).1).collect::<Vec<_>>());
             self.ahead.extend(l.iter().enumerate().map(|(j, &x)| (x, slot(j), b)));
         }
         self.stat.ahead += list.len();
@@ -955,9 +1009,9 @@ impl Reader<'_> {
     /// Which experts of MoE layer `layer` the chunk needs, once the cards have chosen, and who computes them: calls for the cards, jobs for the CPU, whose inputs are on their way.
     unsafe fn plan(&mut self, tier: &mut tier::Tier, layer: usize, len: usize, n: usize) -> R<(Plan, Vec<bulk::Job>)> {
         let t0 = Instant::now();
-        self.marks[0].routed.synchronize().map_err(e)?;
+        self.kit.marks[0].routed.synchronize().map_err(e)?;
         let t1 = Instant::now();
-        let ids = &self.host.ids.as_slice()[..len * TOP];
+        let ids = &self.kit.host.ids.as_slice()[..len * TOP];
         tier.learn(layer, ids);
         // uses by expert: those in VRAM first
         let mut count = [0usize; EXPERTS + 1];
@@ -967,7 +1021,7 @@ impl Reader<'_> {
         let mut miss = vec![];
         let mut early = [None; EXPERTS];
         self.ahead.iter().for_each(|&(x, s, b)| early[x] = Some((s, b)));
-        let next = self.ahead.last().map_or(self.batch, |a| a.2 + 1);
+        let next = self.ahead.last().map_or(self.kit.batch, |a| a.2 + 1);
         for x in (0..EXPERTS).filter(|&x| count[x] > 0) {
             match (tier.slot(layer * EXPERTS + x), early[x]) {
                 (s, _) if s >= 0 => order.push((x, 0, None)),
@@ -975,23 +1029,31 @@ impl Reader<'_> {
                 _ => {}
             }
         }
-        // the CPU's: those with the fewest uses
-        let mut own = vec![];
+        // the CPU's: those that cost it least for what they save PCIe
+        let (mut own, stage) = (vec![], self.stage);
+        // the cards have W1: they compute the inner values, the CPU only reads W2's active columns
+        let half = |x: usize| self.split && tier.up(layer * EXPERTS + x).is_some();
         if self.few > 0 {
-            miss.sort_by_key(|&x| (count[x], x));
+            let [whole, row, copy, part, part_row] = self.cost;
+            let cpu = |x: usize| if half(x) { part + part_row * count[x] as f64 } else { whole + row * count[x] as f64 };
+            let link = |x: usize| tier.staged(layer * EXPERTS + x, stage, 0).1.len() as f64 * copy;
+            miss.sort_by(|&a, &b| if copy > 0.0 { (cpu(a) * link(b)).total_cmp(&(cpu(b) * link(a))) } else { count[a].cmp(&count[b]) }.then(a.cmp(&b)));
             let mut left = CPU;
             // as many as keep it busy no longer than PCIe is with the rest (NM45): both work beside the block's mixer
-            let halves = |x: usize| tier.staged(layer * EXPERTS + x, self.stage, 0).1.len() as f64;
-            let (mut cpu, mut link) = (0.0, miss.iter().map(|&x| halves(x)).sum::<f64>() * self.cost[2]);
+            let (mut spent, mut rest) = (0.0, miss.iter().map(|&x| link(x)).sum::<f64>());
             let n = miss.iter().take_while(|&&x| {
-                cpu += self.cost[0] + self.cost[1] * count[x] as f64;
-                let more = if self.cost[2] > 0.0 { cpu <= link } else { count[x] <= self.few };
-                link -= halves(x) * self.cost[2];
+                spent += cpu(x);
+                let more = if copy > 0.0 { spent <= rest } else { count[x] <= self.few };
+                rest -= link(x);
                 more && left.checked_sub(count[x]).map(|l| left = l).is_some()
             }).count();
             own = miss.drain(..n).collect::<Vec<usize>>();
             miss.sort_unstable();
+            // whole ones first: the others wait for the cards
+            own.sort_by_key(|&x| (half(x), count[x], x));
         }
+        let parts_at = own.partition_point(|&x| !half(x));
+        self.stat.halves = [self.stat.halves[0] + own.len() - parts_at, self.stat.halves[1] + miss.iter().filter(|&&x| tier.up(layer * EXPERTS + x).is_some()).count()];
         let staged = self.ahead.iter().filter(|a| count[a.0] > 0).count();
         order.extend(self.ahead.iter().filter(|a| count[a.0] > 0).map(|&(x, s, b)| (x, s, Some(b))));
         order.extend(miss.iter().enumerate().map(|(j, &x)| (x, (next + j / BATCH) % BATCHES * BATCH + j % BATCH, Some(next + j / BATCH))));
@@ -1014,32 +1076,40 @@ impl Reader<'_> {
         }
         self.mine.1 = sum - self.mine.0;
         let (cap_u, cap_i) = (n * TOP, items_of(n));
-        let uses = &mut self.host.uses.as_mut_slice()[layer * cap_u..][..len * TOP];
+        let uses = &mut self.kit.host.uses.as_mut_slice()[layer * cap_u..][..len * TOP];
         let mut at = first;
         for (u, &x) in ids.iter().enumerate() {
             uses[at[x as usize]] = u as i32;
             at[x as usize] += 1;
         }
         let mut jobs = vec![];
-        if !own.is_empty() {
+        // uses of whole experts, then those of W2s alone
+        let (at, whole) = (self.mine.0, own[..parts_at].iter().map(|&x| count[x]).sum::<usize>());
+        let y0 = self.kit.host.out.as_mut_slice().as_mut_ptr();
+        // the largest first; at most USERS rows a job
+        let deal = |x: usize| (first[x] - at..first[x] - at + count[x]).step_by(bulk::USERS).map(move |r| r..(first[x] - at + count[x]).min(r + bulk::USERS));
+        if whole > 0 {
             self.en.on(0)?;
-            let (at, d) = (self.mine.0, &self.desk[0]);
-            k::hand(d.lat_h, d.lat_ex, uses[at..].as_ptr(), mp(&self.host.lat, 0), self.mine.1, self.down).map_err(e)?;
-            self.marks[0].lat.record_on(self.down).map_err(e)?;
-            let (x0, y0) = (self.host.lat.as_slice().as_ptr(), self.host.out.as_mut_slice().as_mut_ptr());
-            // the largest first; at most USERS rows a job
-            for &x in own.iter().rev() {
-                for r in (first[x] - at..first[x] - at + count[x]).step_by(bulk::USERS) {
-                    let end = (first[x] - at + count[x]).min(r + bulk::USERS);
-                    jobs.push(bulk::Job { w: tier.ram(layer * EXPERTS + x), x: (r..end).map(|r| x0.add(r * LATENT)).collect(), y: y0.add(r * LATENT) });
-                }
+            let d = &self.desk[0];
+            k::hand(d.lat_h, d.lat_ex, uses[at..].as_ptr(), mp(&self.kit.host.lat, 0), whole, self.down[0]).map_err(e)?;
+            self.kit.marks[0].lat.record_on(self.down[0]).map_err(e)?;
+            let x0 = self.kit.host.lat.as_slice().as_ptr();
+            for &x in own[..parts_at].iter().rev() {
+                jobs.extend(deal(x).map(|r| bulk::Job { w: tier.ram(layer * EXPERTS + x), y: y0.add(r.start * LATENT), x: bulk::Given::Latents(r.map(|r| x0.add(r * LATENT)).collect()) }));
             }
-            self.stat.cpu += own.len();
-            self.stat.cpu_rows += self.mine.1;
         }
+        if parts_at < own.len() {
+            let gate = bulk::Gate::new([0, 1].map(|c| &self.kit.marks[c].inner[1]));
+            let h = [0, 1].map(|c| self.kit.host.inner[c].as_slice().as_ptr());
+            for &x in own[parts_at..].iter().rev() {
+                jobs.extend(deal(x).map(|r| bulk::Job { w: tier.ram(layer * EXPERTS + x), y: y0.add(r.start * LATENT), x: bulk::Given::Inner(r.len(), h.map(|h| h.add((r.start - whole) * FF)), gate.clone()) }));
+            }
+        }
+        self.stat.cpu += own.len();
+        self.stat.cpu_rows += self.mine.1;
         // calls: runs of items with at most ACT uses
         let (mut calls, mut ni): (Vec<Call>, usize) = (vec![], 0);
-        let items = &mut self.host.items.as_mut_slice()[layer * cap_i..][..cap_i];
+        let items = &mut self.kit.host.items.as_mut_slice()[layer * cap_i..][..cap_i];
         let (mut parts, uses_of): (Vec<(std::ops::Range<usize>, usize)>, _) = (vec![], |i: usize| count[order[i].0]);
         for i in 0..order.len() {
             match parts.last_mut() {
@@ -1065,11 +1135,26 @@ impl Reader<'_> {
             let n64 = if 5 * held >= 3 * 64 * n64 { put(64) - end } else { 0 };
             calls.push(Call { items: start..end, n64, base: first[order[r.start].0], batch: order[r.start].2 });
         }
+        let inner = ni;
+        for &x in &own[parts_at..] {
+            for u in (0..count[x]).step_by(32) {
+                items[ni] = Item { up: tier.up(layer * EXPERTS + x).unwrap(), down: 0, first: (first[x] + u) as i32, n: 32.min(count[x] - u) as i32 };
+                ni += 1;
+            }
+        }
         for c in 0..2 {
             self.en.on(c)?;
             let d = &self.desk[c];
-            k::pull(d.uses, mp(&self.host.uses, layer * cap_u), (len * TOP) as i32).map_err(e)?;
-            k::pull(d.items.cast(), mp(&self.host.items, layer * cap_i).cast(), (ni * std::mem::size_of::<Item>() / 4) as i32).map_err(e)?;
+            k::pull(d.uses, mp(&self.kit.host.uses, layer * cap_u), (len * TOP) as i32).map_err(e)?;
+            k::pull(d.items.cast(), mp(&self.kit.host.items, layer * cap_i).cast(), (ni * std::mem::size_of::<Item>() / 4) as i32).map_err(e)?;
+            if ni > inner {
+                k::chunk_inner(self.en.pool[c] as *const u8, d.items.add(inner), d.uses, (at + whole) as i32, d.lat_h, d.lat_ex, d.part, (ni - inner) as i32).map_err(e)?;
+                let [made, there] = &self.kit.marks[c].inner;
+                made.record().map_err(e)?;
+                made.wait_on(self.down[c]).map_err(e)?;
+                cu::copy_on(self.down[c], mp(&self.kit.host.inner[c], 0).cast(), d.part.cast(), (self.mine.1 - whole) * FF * 2).map_err(e)?;
+                there.record_on(self.down[c]).map_err(e)?;
+            }
         }
         self.stat.wait += (t1 - t0).as_secs_f64();
         self.stat.plan += t1.elapsed().as_secs_f64();
@@ -1079,19 +1164,19 @@ impl Reader<'_> {
     unsafe fn call(&mut self, p: &mut Plan, end: usize) -> R<bool> {
         let Some(call) = p.calls.get(p.at).filter(|c| c.batch.is_none_or(|b| b < end)) else { return Ok(false) };
         // a batch may take the place of one whose calls are all launched
-        while p.sent < p.copies.len() && p.next + p.sent < call.batch.unwrap_or(self.batch) + BATCHES {
-            self.copies.send(p.next + p.sent, &p.copies[p.sent]);
+        while p.sent < p.copies.len() && p.next + p.sent < call.batch.unwrap_or(self.kit.batch) + BATCHES {
+            self.kit.copies.send(p.next + p.sent, &p.copies[p.sent]);
             p.sent += 1;
         }
         for c in 0..2 {
             self.en.on(c)?;
             let d = &self.desk[c];
             if let Some(b) = call.batch {
-                self.copies.wait(c, b)?;
+                self.kit.copies.wait(c, b)?;
             }
             k::chunk_experts(self.en.pool[c] as *const u8, d.items.add(call.items.start), d.uses, call.base as i32, d.lat_h, d.lat_ex, d.inner, d.out, FF as i32, call.items.len() as i32, call.n64 as i32).map_err(e)?;
             if let Some(b) = call.batch.filter(|_| p.calls.get(p.at + 1).is_none_or(|n| n.batch != call.batch)) {
-                self.copies.ring.used[c][b % BATCHES].record().map_err(e)?;
+                self.kit.copies.ring.used[c][b % BATCHES].record().map_err(e)?;
             }
         }
         p.at += 1;
@@ -1105,12 +1190,12 @@ impl Reader<'_> {
             return Ok(());
         }
         let t = Instant::now();
-        self.cpu.finish();
+        self.kit.cpu.finish();
         self.stat.cpu_wait += t.elapsed().as_secs_f64();
         for c in 0..2 {
             self.en.on(c)?;
             let d = &self.desk[c];
-            k::place(d.out, d.uses.add(at), if c == 0 { self.host.out.as_slice().as_ptr() } else { null() }, n as i32).map_err(e)?;
+            k::place(d.out, d.uses.add(at), if c == 0 { self.kit.host.out.as_slice().as_ptr() } else { null() }, n as i32).map_err(e)?;
         }
         Ok(())
     }

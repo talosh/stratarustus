@@ -3,8 +3,10 @@
 //! nemo_run [--devs 0,1] [--check N] [--gen N] [--ctx N] [--cards MIB,..] [--rounds N] [--drafts N,..] [--uses FILE] --ids 1,2,3 [--ids ..] SHARD.gguf... [DRAFTER.gguf]
 //! `--tier HL:GAIN:SPARE[:FIRST[:GATE]]` (repeatable): the same with each of these settings of the expert tier.
 //! `--chunk N`: prompts are read N tokens at a time (all but the last token) when they have more than 256, not in windows; `--agree N`: the first N tokens of the first prompt read both ways, and what follows compared.
-//! `--read N,..`: only reads every prompt in chunks of each size, `--rounds` times, prompt after prompt, on cards of `--cards` (first value).
+//! `--read N,..` (each time with the experts as after loading): only reads every prompt in chunks of each size, `--rounds` times, prompt after prompt, on cards of `--cards` (first value).
 //! `--turn N,..`: with `--read`, prompts of these lengths from the first text, and the 128 tokens that follow there as the reply: milliseconds until each part is there.
+//! `--steps ADD:REPLY,..`: a session behind the first text's first `--turn` tokens (16,384): each step takes the text's next REPLY tokens as a reply, in windows with drafts
+//! and copies, and then reads the next ADD ones, as a tool's result.
 //! `--sweep 'A=1 B=2,A=3'`: with `--read`, every read once under each of these environments.
 //! `--trace FILE`: the routing of every window of the replies, as lines "kept rows expert ..".
 //! `--check` feeds windows with wrong tokens behind the right ones and drops those. `--drafts`: answers once with each number of drafted tokens a window.
@@ -58,6 +60,7 @@ fn main() -> Result<(), String> {
     let mut sweep = vec![String::new()];
     let mut copy = vec![(0usize, 0usize)];
     let (mut after, mut rows, mut turn) = (vec![], vec![0u32], vec![]);
+    let mut steps: Vec<(usize, usize)> = vec![];
     let (mut cards, mut rounds, mut uses, mut drafts) = (vec![], 1, None, vec![0]);
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
@@ -72,6 +75,7 @@ fn main() -> Result<(), String> {
             "--sweep" => sweep = a.next().ok_or("--sweep SETTINGS")?.split(',').map(String::from).collect(),
             "--read" => read = list(a.next())?,
             "--turn" => turn = list(a.next())?,
+            "--steps" => steps = a.next().ok_or("--steps: 256:96,..")?.split(',').filter_map(|v| v.split_once(':')).filter_map(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).collect(),
             "--tier" => tiers.push(a.next().ok_or("--tier")?.split(':').map(|v| v.parse().map_err(|e| format!("--tier: {e}"))).collect::<Result<_, _>>()?),
             "--trace" => trace = a.next(),
             "--uses" => uses = a.next(),
@@ -191,7 +195,7 @@ fn main() -> Result<(), String> {
             } else if how == 1 {
                 // chunks that are given up half way: the first one, one behind a chunk, one behind a window
                 let (a, b) = (body.len() / 3, body.len() / 3 + 5);
-                let mut stop = |st: &mut _, part: &[u32]| -> Result<(), String> {
+                let stop = |st: &mut _, part: &[u32]| -> Result<(), String> {
                     let mut heard = vec![];
                     let got = en.read_until(st, part, part.len(), Some(&mut |k| { heard.push(k); k < part.len() / 2 }))?.0;
                     println!("given up at {heard:?} of {}, {got} read", part.len());
@@ -232,11 +236,50 @@ fn main() -> Result<(), String> {
             }
         }
     }
+    if !steps.is_empty() {
+        for (r, set) in (0..rounds).flat_map(|r| sweep.iter().map(move |s| (r, s))) {
+            set.split_whitespace().filter_map(|v| v.split_once('=')).for_each(|(k, v)| std::env::set_var(k, v));
+            en.restart(&known)?;
+            let (ids, mut st) = (&prompts[0], en.new_state(ctx)?);
+            let mut at = turn.first().map_or(16384, |&n| n as usize);
+            en.read(&mut st, &ids[..at], 32768)?;
+            let mut copier = Copier::new(&ids[..=at], COST);
+            let (mut all, mut line) = ([0.0; 2], vec![]);
+            for (i, &(add, reply)) in steps.iter().enumerate() {
+                if i == 1 && std::env::var("WM_PROFILE").is_ok() {
+                    wm_cuda::profiler(true);
+                }
+                let (t, from, mut wins) = (Instant::now(), at, 0);
+                while at < from + reply {
+                    let copied = copier.next(&copy_sizes());
+                    let w = en.window(&mut st, &[&ids[at..at + 1], &copied].concat(), Ask { drafts: if copied.is_empty() { drafts[0] as usize } else { 0 }, best: true, ..Ask::default() })?;
+                    let keep = 1 + (1..w.rows).take_while(|&i| w.tokens[i] == ids[at + i]).count();
+                    st.keep(keep);
+                    copier.learn(keep - 1);
+                    copier.push(&ids[at + 1..][..keep]);
+                    (at, wins) = (at + keep, wins + 1);
+                }
+                let a = t.elapsed().as_secs_f64() * 1e3;
+                let s = en.read(&mut st, &ids[at..at + add], 32768)?;
+                copier.push(&ids[at + 1..][..add]);
+                let b = t.elapsed().as_secs_f64() * 1e3 - a;
+                line.push(format!("{add}:{b:.0}:{:.1}", a / wins as f64));
+                println!("  step {i}: {} tokens in {wins} windows of {:.2} ms, {add} read in {b:.0} ms; {s:.2?}", at - from, a / wins as f64);
+                (at, all) = (at + add, [all[0] + a, all[1] + b]);
+            }
+            if std::env::var("WM_PROFILE").is_ok() {
+                wm_cuda::profiler(false);
+            }
+            println!("round {r} session [{set}] replies {:.0} ms, additions {:.0} ms: {}", all[0], all[1], line.join(" "));
+        }
+        return Ok(());
+    }
     if !turn.is_empty() {
         const MARKS: [usize; 5] = [1, 8, 32, 64, 128];
         for (r, &n, &len) in (0..rounds).flat_map(|r| turn.iter().flat_map(|n| read.iter().map(move |l| (n, l))).map(move |(n, l)| (r, n, l))) {
             for set in &sweep {
                 set.split_whitespace().filter_map(|v| v.split_once('=')).for_each(|(k, v)| std::env::set_var(k, v));
+                en.restart(&known)?;
                 let (ids, mut st) = (&prompts[0], en.new_state(ctx)?);
                 let (t, mut at, mut told) = (Instant::now(), n as usize, vec![]);
                 let ms = || t.elapsed().as_secs_f64() * 1e3;
@@ -261,6 +304,7 @@ fn main() -> Result<(), String> {
             for (p, ids) in prompts.iter().enumerate() {
                 for set in &sweep {
                     set.split_whitespace().filter_map(|v| v.split_once('=')).for_each(|(k, v)| std::env::set_var(k, v));
+                    en.restart(&known)?;
                     let mut st = en.new_state(ctx)?;
                     let t = Instant::now();
                     // WM_PARTS=N[,M..]: pieces of these many tokens, the last one's again to the end, each timed

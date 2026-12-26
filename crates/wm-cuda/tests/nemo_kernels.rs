@@ -824,6 +824,11 @@ fn chunk_experts() {
             for _ in 0..10 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, n64).unwrap() }
             synchronize().unwrap();
             assert!(by32 == out.to_vec().unwrap(), "outputs by 32 and by 64 uses");
+            // the inner values alone, for the CPU
+            let mut alone = dev(&vec![7u32; t * 10 * ff / 2]);
+            k::chunk_inner(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), alone.as_mut_ptr(), ni).unwrap();
+            synchronize().unwrap();
+            assert!(alone.to_vec().unwrap() == a.to_vec().unwrap(), "inner values alone");
             println!("{} uses in {ni} items: {:.1} us an item", uses.len(), q.elapsed().as_secs_f64() * 1e5 / ni as f64);
             k::mix(out.as_ptr(), dw.as_ptr(), y.as_mut_ptr(), ye.as_mut_ptr(), t as i32).unwrap();
             synchronize().unwrap();
@@ -860,6 +865,24 @@ fn chunk_experts() {
     let at = |r: usize, c: usize| ((r / 8 * 24 + c / 32) * 32 + r % 8 * 4 + c % 8 / 2) * 4 + c % 32 / 8;
     let got: Vec<f32> = (0..t * 768).map(|i| { let (r, c) = (i / 768, i % 768); half_value((rows[0].0[at(r, c)] >> (16 * (c % 2))) as u16) * (rows[0].1[r] as f32).exp2() }).collect();
     near("their sum, normalised", &got, &sum.chunks(768).flat_map(|x| r::rms_norm(x, &norm, 1e-5)).collect::<Vec<_>>(), ROUNDED);
+}
+/// Half slots that change places inside the pool.
+#[test]
+fn halves_move() {
+    let Some(mut g) = start(8) else { return };
+    let (ff, n) = (2048usize, 40usize);
+    let half = k::slot_bytes(ff) / 2;
+    let mut want: Vec<u8> = (0..n * half).map(|_| g.u() as u8).collect();
+    let mut pool = dev(&want);
+    // the odd ones into the even ones
+    let mut pairs = PinnedHost::<i32>::new(n).unwrap();
+    for (i, p) in pairs.as_mut_slice().chunks_exact_mut(2).enumerate() {
+        p.copy_from_slice(&[2 * i as i32 + 1, 2 * ((i * 7) % (n / 2)) as i32]);
+        want.copy_within((2 * i + 1) * half..(2 * i + 2) * half, 2 * ((i * 7) % (n / 2)) * half);
+    }
+    unsafe { k::shift(pool.as_mut_ptr(), pairs.as_slice().as_ptr(), n as i32 / 2, ff as i32).unwrap() };
+    synchronize().unwrap();
+    assert!(pool.to_vec().unwrap() == want);
 }
 /// An f16's value.
 fn half_value(h: u16) -> f32 {

@@ -12,7 +12,7 @@ use chonk_cpu::exps;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{mpsc, Arc};
-use wm_cuda::{self as cu, nemo as k, DeviceBuffer, Event, LockedRam};
+use wm_cuda::{self as cu, nemo as k, DeviceBuffer, Event, LockedRam, PinnedHost};
 
 /// Bytes of a place: a card's part of W1 or W2, its codes and what `exps` has behind them.
 const HALF: usize = k::slot_bytes(FF) / 2;
@@ -71,6 +71,8 @@ pub struct Tier {
     /// half in a place; usize::MAX: empty, or a copy is under way
     owner: Vec<usize>,
     empty: Vec<usize>,
+    /// what the last loan moved, (from, to)
+    pairs: PinnedHost<i32>,
     /// places lent; those of dropped loans
     lent: Vec<(usize, usize)>,
     back: Back,
@@ -98,6 +100,26 @@ pub struct Tier {
 }
 fn var(n: &str, d: f64) -> f64 {
     std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+}
+/// Tokens and uses per expert from such a file; nothing: zeros. One from before the drafter's layer was added knows nothing of that.
+fn known(uses: &[f32], n: usize) -> (f32, Vec<f32>) {
+    if uses.len() > 1 && uses.len() <= n + 1 && (n + 1 - uses.len()) % EXPERTS == 0 && uses[0] > 0.0 {
+        (uses[0], uses[1..].iter().copied().chain(std::iter::repeat(uses[0] * TOP as f32 / EXPERTS as f32)).take(n).collect())
+    } else {
+        (0.0, vec![0.0; n])
+    }
+}
+/// The halves by what they are worth; where uses are unknown whole experts, the first ones of every layer.
+fn order(uses: &[f32], first: f64) -> Vec<usize> {
+    let n = uses.len();
+    let worth = |h: usize| if h < n { uses[h] * first as f32 } else { uses[h - n] };
+    let mut order: Vec<usize> = (0..2 * n).collect();
+    order.sort_by(|&a, &b| worth(b).total_cmp(&worth(a)).then((a % n % EXPERTS, a % n, a).cmp(&(b % n % EXPERTS, b % n, b))));
+    order
+}
+/// What steady use at that rate would have left.
+fn heat(uses: &[f32], tokens: f32, hl: f64) -> Vec<f64> {
+    uses.iter().map(|u| (u / tokens.max(1.0)) as f64 * hl / std::f64::consts::LN_2).collect()
 }
 impl Tier {
     /// Packs all experts of the blocks `moe` into RAM and `slots` of them into VRAM: the most used ones by `uses` (tokens, then uses per expert; empty: unknown).
@@ -166,21 +188,15 @@ impl Tier {
         let thread = std::thread::spawn(move || todo.iter().for_each(|c| m.copy(c)));
         let cores = std::thread::available_parallelism().map_or(12, |v| v.get() / 2).max(1);
         let (hl, first) = (var("WM_NEMO_HL", 256.0), var("WM_NEMO_FIRST", 4.0));
-        // a file from before the drafter's layer was added knows nothing of that one
-        let known = uses.len() > 1 && uses.len() <= n + 1 && (n + 1 - uses.len()) % EXPERTS == 0 && uses[0] > 0.0;
-        let (tokens, uses) = if known { (uses[0], uses[1..].iter().copied().chain(std::iter::repeat(uses[0] * TOP as f32 / EXPERTS as f32)).take(n).collect()) } else { (0.0, vec![0.0; n]) };
-        // unknown: whole experts, the first ones of every layer
-        let worth = |h: usize| if h < n { uses[h] * first as f32 } else { uses[h - n] };
-        let mut order: Vec<usize> = (0..2 * n).collect();
-        order.sort_by(|&a, &b| worth(b).total_cmp(&worth(a)).then((a % n % EXPERTS, a % n, a).cmp(&(b % n % EXPERTS, b % n, b))));
+        let (tokens, uses) = known(uses, n);
+        let order = order(&uses, first);
         // SAFETY: the pool goes before `mv`'s memory does: it only reads during calls, which borrow the tier
         let cpu = unsafe { Pool::over(var("WM_NEMO_THREADS", cores as f64) as usize, mv.ram.as_slice().as_ptr(), n) };
         let mut t = Tier {
             mv, jobs: Some(jobs), thread: Some(thread), cpu, vram, slot: vec![-1; n], changed: vec![], n, place: vec![-1; 2 * n], first, cold: vec![],
-            owner: vec![usize::MAX; 2 * (slots + extra)],
+            owner: vec![usize::MAX; 2 * (slots + extra)], pairs: PinnedHost::new(4 * (slots + extra)).map_err(e)?,
             empty: (2 * slots..2 * (slots + extra)).collect(), lent: vec![], back: Default::default(), refill: vec![], spare: var("WM_NEMO_SPARE", 48.0) as usize, floor: 0.0,
-            // what steady use at the known rate would have left
-            heat: uses.iter().map(|u| (u / tokens.max(1.0)) as f64 * hl / std::f64::consts::LN_2).collect(), uses, tokens, unit: 1.0,
+            heat: heat(&uses, tokens, hl), uses, tokens, unit: 1.0,
             hl, gain: var("WM_NEMO_GAIN", 3.0), flying: vec![], ids: (0..FLIGHT).collect(), copies: 0,
         };
         for (s, &x) in order[..2 * slots].iter().enumerate() {
@@ -222,6 +238,46 @@ impl Tier {
         (self.hl, self.gain, self.spare, self.first) = (hl, gain, spare, first);
         self.cold.clear();
     }
+    /// Back to what `load` leaves with these uses and settings, so that runs compared in one process begin alike. Between tokens, with nothing lent.
+    pub fn restart(&mut self, uses: &[f32]) -> R<()> {
+        (self.hl, self.first, self.gain) = (var("WM_NEMO_HL", 256.0), var("WM_NEMO_FIRST", 4.0), var("WM_NEMO_GAIN", 3.0));
+        self.reclaim()?;
+        self.refill.clear();
+        while !self.flying.is_empty() {
+            self.arrivals()?;
+        }
+        if !self.lent.is_empty() {
+            return Err("slots are lent".into());
+        }
+        let (tokens, uses) = known(uses, self.n);
+        let mut want = order(&uses, self.first);
+        want.truncate(self.owner.len());
+        (self.heat, self.uses, self.tokens, self.unit) = (heat(&uses, tokens, self.hl), uses, tokens, 1.0);
+        let mut stays = vec![false; 2 * self.n];
+        want.iter().for_each(|&h| stays[h] = true);
+        for s in 0..self.owner.len() {
+            let h = self.owner[s];
+            if h != usize::MAX && !stays[h] {
+                self.put_at(h, -1);
+                self.owner[s] = usize::MAX;
+                self.empty.push(s);
+            }
+        }
+        for h in want {
+            if self.place[h] < 0 {
+                while self.ids.is_empty() {
+                    self.arrivals()?;
+                }
+                let s = self.empty.pop().unwrap();
+                self.send(h, s);
+            }
+        }
+        while !self.flying.is_empty() {
+            self.arrivals()?;
+        }
+        self.rank();
+        Ok(())
+    }
     /// Gives up the slots from `n` on (to measure a smaller card without loading again). Between tokens.
     pub fn limit(&mut self, n: usize) -> R<()> {
         self.reclaim()?;
@@ -251,8 +307,8 @@ impl Tier {
         if h < self.n { self.heat[h] * self.first } else if self.place[h - self.n] < 0 { 0.0 } else { self.heat[h - self.n] }
     }
     /// Lends the last `n` slots, on both cards; what is in them and worth more than what is elsewhere moves there. Returns the first place. Between windows;
-    /// `give_back` must follow before the next.
-    pub fn lend(&mut self, n: usize) -> R<Loan> {
+    /// `give_back` must follow before the next. Without `wait` the moves are only launched on the cards' current streams: work on others has to come behind those.
+    pub fn lend(&mut self, n: usize, wait: bool) -> R<Loan> {
         self.reclaim()?;
         self.cold.clear();
         self.refill.clear();
@@ -274,12 +330,24 @@ impl Tier {
         let first = end.checked_sub(2 * n).ok_or(format!("no {n} slots side by side"))?;
         let mine = first..end;
         self.empty.retain(|s| !mine.contains(s));
-        let hot = |t: &Tier, inside: bool| -> Vec<(f64, usize)> {
-            let mut v: Vec<_> = (0..t.owner.len()).filter(|&s| t.owner[s] != usize::MAX && mine.contains(&s) == inside).map(|s| (t.worth(t.owner[s]), s)).collect();
-            v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            v
+        let of = |t: &Tier, inside: bool| -> Vec<(f64, usize)> {
+            (0..t.owner.len()).filter(|&s| t.owner[s] != usize::MAX && mine.contains(&s) == inside).map(|s| (t.worth(t.owner[s]), s)).collect()
         };
-        let (mut rest, moving) = (hot(self, false), hot(self, true));
+        let by = |a: &(f64, usize), b: &(f64, usize)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+        // the hottest first in both; of the others no more than could have to go
+        let (mut rest, mut moving) = (of(self, false), of(self, true));
+        moving.sort_unstable_by(by);
+        let stay = rest.len().saturating_sub(moving.len());
+        if stay > 0 && !moving.is_empty() {
+            rest.select_nth_unstable_by(stay, by);
+        }
+        rest.drain(..stay);
+        rest.sort_unstable_by(by);
+        // the last list has been read
+        for d in self.mv.devs {
+            cu::set_device(d).and_then(|_| cu::stream_synchronize()).map_err(e)?;
+        }
+        let mut n_moved = 0;
         for (h, s) in moving {
             let x = std::mem::replace(&mut self.owner[s], usize::MAX);
             self.put_at(x, -1);
@@ -292,17 +360,20 @@ impl Tier {
                 }
                 None => continue,
             };
-            for c in 0..2 {
-                cu::set_device(self.mv.devs[c]).map_err(e)?;
-                // SAFETY: two places of the pool, no window runs
-                unsafe { cu::copy_raw((self.mv.vram[c] + to * HALF) as *mut c_void, (self.mv.vram[c] + s * HALF) as *const c_void, HALF).map_err(e)? };
-            }
+            self.pairs.as_mut_slice()[2 * n_moved..][..2].copy_from_slice(&[s as i32, to as i32]);
+            n_moved += 1;
             self.owner[to] = x;
             self.put_at(x, to as i32);
         }
         for c in 0..2 {
             cu::set_device(self.mv.devs[c]).map_err(e)?;
-            cu::stream_synchronize().map_err(e)?;
+            if n_moved > 0 {
+                // SAFETY: places of the pool, no window runs; the list stays as it is until the next loan
+                unsafe { k::shift(self.mv.vram[c] as *mut u8, self.pairs.as_slice().as_ptr(), n_moved as i32, FF as i32).map_err(e)? };
+            }
+            if wait {
+                cu::stream_synchronize().map_err(e)?;
+            }
         }
         self.lent.push((first, 2 * n));
         Ok(Loan { at: (first, 2 * n), back: self.back.clone() })
@@ -481,6 +552,10 @@ impl Tier {
             let s = self.empty.pop().unwrap();
             self.send(h, s);
         }
+    }
+    /// Where W1 of expert `x` is, if it is in VRAM.
+    pub fn up(&self, x: usize) -> Option<i32> {
+        Some(self.place[x]).filter(|&p| p >= 0)
     }
     /// Where a chunk finds expert `x` with what is missing of it in slot `s` of the lent ones that start at place `stage`; what has to be copied there.
     pub fn staged(&self, x: usize, stage: usize, s: usize) -> ((i32, i32), Vec<(usize, usize)>) {

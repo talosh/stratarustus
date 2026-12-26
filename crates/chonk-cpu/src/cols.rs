@@ -121,6 +121,28 @@ impl Plan {
             self.push(active(&a[g * 32..][..32]));
         }
     }
+    /// The next groups from f16 values times 64, as the cards leave inner values (none is negative): into `a` those of groups that have any that is not zero.
+    ///
+    /// # Safety
+    /// `h` holds as many values as `a`, whole groups.
+    pub unsafe fn spread(&mut self, h: *const u16, a: &mut [f32]) {
+        assert!(a.len() % 32 == 0 && self.to + a.len() / 32 <= GROUPS);
+        let (zero, scale) = (_mm_setzero_si128(), _mm_castsi128_ps(_mm_set1_epi32((106 + 127) << 23)));
+        for (g, a) in a.chunks_exact_mut(32).enumerate() {
+            let v: [__m128i; 4] = std::array::from_fn(|i| _mm_loadu_si128(h.add(32 * g + 8 * i).cast()));
+            let some = |a: __m128i, b: __m128i| _mm_movemask_epi8(_mm_packs_epi16(_mm_cmpgt_epi16(a, zero), _mm_cmpgt_epi16(b, zero))) as u32;
+            let mask = some(v[0], v[1]) | some(v[2], v[3]) << 16;
+            if mask != 0 {
+                for (i, v) in v.into_iter().enumerate() {
+                    // the bits of an f16 as those of a float 2^112 times smaller
+                    let f = |w: __m128i| _mm_mul_ps(_mm_castsi128_ps(_mm_slli_epi32::<13>(w)), scale);
+                    _mm_storeu_ps(a.as_mut_ptr().add(8 * i), f(_mm_unpacklo_epi16(v, zero)));
+                    _mm_storeu_ps(a.as_mut_ptr().add(8 * i + 4), f(_mm_unpackhi_epi16(v, zero)));
+                }
+            }
+            self.push(mask);
+        }
+    }
     /// Columns in all.
     pub fn columns(&self) -> usize {
         self.at[self.to - self.from] as usize
@@ -300,6 +322,28 @@ mod tests {
             let e = if q > 0.0 { (d / q).sqrt() } else { d };
             println!("keep {keep} %: {n} columns, relative L2 {e:.2e}");
             assert!(e < 5e-5, "{e}");
+        }
+    }
+    /// Values from the cards: every f16 from zero to the largest comes out exactly, and the plan has the columns that are not zero.
+    #[test]
+    fn values_as_the_cards_leave_them() {
+        let mut p = Plan::new();
+        for from in (0..0x7c00u32).step_by(COLS / 2) {
+            let h: Vec<u16> = (0..COLS as u32 / 2).map(|i| if i / 32 % 3 == 1 || i % 5 == 0 { 0 } else { (from + i).min(0x7bff) as u16 }).collect();
+            let mut a = [-1f32; COLS];
+            p.start(0);
+            let (a0, a1) = a.split_at_mut(COLS / 2);
+            unsafe {
+                p.spread(h.as_ptr(), a0);
+                p.spread(h.as_ptr(), a1);
+            }
+            let some: Vec<u16> = (0..COLS as u16).filter(|&c| h[c as usize % (COLS / 2)] != 0).collect();
+            assert!(p.columns() == some.len() && p.line[..some.len()] == some);
+            for &c in &some {
+                let v = h[c as usize % (COLS / 2)] as u32;
+                let want = if v < 0x400 { v as f32 / 16_777_216.0 } else { f32::from_bits((v << 13) + (112 << 23)) } / 64.0;
+                assert_eq!(a[c as usize], want, "{v:#x}");
+            }
         }
     }
 }

@@ -856,6 +856,16 @@ __global__ void place_k(float* __restrict__ out, const int* __restrict__ uses, c
     float* o = out + (size_t) uses[blockIdx.x] * LAT;
     for (int i = threadIdx.x; i < LAT; i += 256) o[i] = v ? v[(size_t) blockIdx.x * LAT + i] : 0.f;
 }
+// Half slots of the pool: what is in pairs[i].x goes to pairs[i].y; no half is named twice. `pairs`: page-locked host memory
+constexpr int MOVERS = 4;   // blocks a half
+__global__ void __launch_bounds__(256) move_k(uint4* __restrict__ pool, const int2* __restrict__ pairs, int quads) {
+    __shared__ int2 sh;
+    if (threadIdx.x == 0) sh = pairs[blockIdx.y];
+    __syncthreads();
+    const uint4* from = pool + (size_t) sh.x * quads;
+    uint4* to = pool + (size_t) sh.y * quads;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < quads; i += 256 * MOVERS) to[i] = from[i];
+}
 // Eight bits a weight: int8 with a scale per 32 weights of a row, for the tensor cores. The byte u = v + 128 is put into the mantissa of an f16: bits 0x6400 | u are
 // 1152 + v exactly, and the accumulator starts at -1152 times the sum of the group's activations.
 // w: [band of 16 rows][group of 32 columns][lane] 16 bytes. Lane 4 g + q, word j: rows g, g + 8 at column 8 j + 2 q, then both at the next column.
@@ -1831,8 +1841,17 @@ int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, 
     else outer32_k<<<dim3(LAT / 128, n), 128, 0, AT(s)>>>(pool, it, uses, base, a, out, ff);
     return (int) cudaGetLastError();
 }
+// only a, for uses whose W2 the host multiplies
+int nemo_chunk_inner(const uint8_t* pool, const void* items, const int* uses, int base, const uint32_t* lat, const int* ex, uint32_t* a, int n, void* s) {
+    inner_k<<<dim3(8, n), 256, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a);
+    return (int) cudaGetLastError();
+}
 int nemo_place(float* out, const int* uses, const float* v, int n, void* s) {
     place_k<<<n, 256, 0, AT(s)>>>(out, uses, v);
+    return (int) cudaGetLastError();
+}
+int nemo_move(uint8_t* pool, const int* pairs, int n, int ff, void* s) {
+    move_k<<<dim3(MOVERS, n), 256, 0, AT(s)>>>((uint4*) pool, (const int2*) pairs, (int) (half_bytes(ff) / 16));
     return (int) cudaGetLastError();
 }
 int nemo_mix(const float* out, const float* w, uint32_t* h, int* ex, int t, void* s) {

@@ -10,7 +10,7 @@
 //!
 //! A window's rows are all computed; `State::keep` says how many count. The recurrences have a bank of states per row and go on from the last kept row's, cache entries
 //! behind the kept rows are written over: nothing is copied back. The drafter (the model's extra block) reads pairs (hidden state of token i, token i + 1).
-mod bulk;
+pub mod bulk;
 mod chunk;
 mod names;
 pub mod pool;
@@ -155,6 +155,8 @@ struct Card {
     head: k::Head,
 }
 pub struct Nemo<'a> {
+    /// what reading prompts keeps; the first field, since its threads use the tier's memory
+    kit: Mutex<Option<chunk::Kit>>,
     _files: &'a [GgufFile],
     /// the token embeddings, read by the cards
     emb: PinnedHost<u16>,
@@ -174,6 +176,8 @@ pub struct Nemo<'a> {
     pub slots: usize,
     /// a window's experts are a branch of its graph
     fork: bool,
+    /// tests: see `k::Ballast`
+    ballast: [Option<k::Ballast>; 2],
 }
 
 /// Launches the second card's graphs from a thread of its own.
@@ -823,7 +827,9 @@ impl<'a> Nemo<'a> {
         emb.as_mut_slice().iter_mut().zip(raw.chunks_exact(2)).for_each(|(o, b)| *o = u16::from_le_bytes([b[0], b[1]]));
         Card::share(&cards, devs, peer)?;
         let names = Mutex::new(names::Names::new(cards[0].head.extra())?);
-        Ok(Nemo { _files: files, names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, slots, fork: cu::turing("WM_NEMO_FORK") })
+        let ballast = |c: usize| { cu::set_device(devs[c]).map_err(e)?; k::Ballast::wanted().map_err(e) };
+        let ballast = [ballast(0)?, ballast(1)?];
+        Ok(Nemo { _files: files, ballast, kit: Mutex::new(None), names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, slots, fork: cu::turing("WM_NEMO_FORK") })
     }
     /// Loads everything but the experts again, after a setting that changes the matrices. Needs room for a second copy; conversations from before must be gone.
     pub fn reload(&mut self) -> R<()> {
@@ -841,7 +847,7 @@ impl<'a> Nemo<'a> {
     }
     /// Memory for a conversation, from the experts' slots: empty, as `new_state` leaves it.
     fn sides(&self, cap: usize) -> R<([Side; 2], tier::Loan)> {
-        let loan = self.tier.lock().unwrap().lend(self.state_slots(cap)?)?;
+        let loan = self.tier.lock().unwrap().lend(self.state_slots(cap)?, true)?;
         let bytes = loan.at.1 * (k::slot_bytes(FF) / 2);
         let side = |c: usize| -> R<Side> {
             cu::set_device(self.devs[c]).map_err(e)?;
@@ -916,6 +922,10 @@ impl<'a> Nemo<'a> {
     pub fn uses(&self) -> Vec<f32> {
         self.tier.lock().unwrap().uses()
     }
+    /// Comparisons: the experts as after loading with these uses. No conversation may be there.
+    pub fn restart(&self, uses: &[f32]) -> R<()> {
+        self.tier.lock().unwrap().restart(uses)
+    }
     pub fn tune(&self, hl: f64, gain: f64, spare: usize, first: f64) {
         self.tier.lock().unwrap().tune(hl, gain, spare, first)
     }
@@ -942,6 +952,11 @@ impl<'a> Nemo<'a> {
     /// Room for this many tokens was left when loading.
     pub fn cap(&self) -> usize {
         self.cap
+    }
+    /// Tests: what makes both cards measure like smaller ones, until dropped or for `ms`.
+    fn weigh(&self, ms: i64) -> R<[Option<k::Weight<'_>>; 2]> {
+        let on = |c: usize| self.ballast[c].as_ref().map(|b| self.on(c).and_then(|_| b.hold(ms).map_err(e))).transpose();
+        Ok([on(0)?, on(1)?])
     }
     /// The model's MoE layers, without the drafter's.
     fn layers(&self) -> usize {
@@ -1157,6 +1172,7 @@ impl<'a> Nemo<'a> {
         let (mut tokens, mut passes) = (given.to_vec(), 0);
         let mut names = self.names.lock().unwrap();
         names.see(given);
+        let weights = self.weigh(100)?;
         let ran = (|| {
             if most > 0 {
                 for c in 0..2 {
@@ -1193,6 +1209,7 @@ impl<'a> Nemo<'a> {
             self.on(c)?;
             cu::stream_synchronize().map_err(e)?;
         }
+        drop(weights);
         while let Some(j) = st.unread.pop() {
             st.inner_h.as_mut_slice()[j * k::RECORDS * k::RECORD..][..k::RECORDS * k::RECORD].fill(!0);
         }

@@ -34,7 +34,9 @@ mod sys {
             pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, n64: c_int,
             s: *mut c_void,
         ) -> c_int;
+        pub fn nemo_chunk_inner(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_place(out: *mut f32, uses: *const i32, v: *const f32, n: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_move(pool: *mut u8, pairs: *const i32, n: c_int, ff: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_mix(out: *const f32, w: *const f32, h: *mut u32, ex: *mut i32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_sums(a: *const u32, ax: *const i32, b: *const u32, bx: *const i32, norm: *const f32, xh: *mut u32, ex: *mut i32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_hand(lat: *const u32, ex: *const i32, uses: *const i32, host: *mut f32, n: c_int, s: *mut c_void) -> c_int;
@@ -62,7 +64,7 @@ mod sys {
         pub fn nemo_both(a: *const u32, ax: *const i32, b: *const u32, bx: *const i32, o: *mut u32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_rms16(x: *const f32, packed: c_int, norm: *const f32, o: *mut u32, ex: *mut i32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_ln_rows(x: *const u32, ex: *const i32, w: *const f32, b: *const f32, o: *mut u32, oex: *mut i32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
-        pub fn wm_ballast(stop: *const c_int, m: *const c_void, bytes: u32, sms: c_int, cycles: c_int, sink: *mut c_void, s: *mut c_void) -> c_int;
+        pub fn wm_ballast(stop: *const c_int, mine: c_int, m: *const c_void, bytes: u32, sms: c_int, cycles: c_int, most: i64, sink: *mut c_void, s: *mut c_void) -> c_int;
         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int, s: *mut c_void) -> c_int;
@@ -393,30 +395,48 @@ pub const fn list_words(t: usize) -> usize {
 pub const fn gdp_tmp(t: usize, nh: usize) -> usize {
     nh * (t.div_ceil(8) * 1120 + t.div_ceil(64) * 3 * 704)
 }
-/// Tests only (kernels/ballast.cu): makes the current card measure like a smaller one until dropped. Needs CUDA_MODULE_LOADING=EAGER: loading a kernel waits for those that run.
+/// Tests only (kernels/ballast.cu): makes a card measure like a smaller one while a `Weight` is held. Needs CUDA_MODULE_LOADING=EAGER: loading a kernel waits for those that run.
 /// So do freeing memory and copies without a stream, which must not happen meanwhile.
 pub struct Ballast {
     stop: super::PinnedHost<i32>,
-    _m: super::DeviceBuffer<u32>,
+    m: super::DeviceBuffer<u32>,
+    stream: *mut c_void,
+    sms: i32,
+    cycles: i32,
+    runs: std::sync::atomic::AtomicI32,
 }
+// SAFETY: the stream is only launched on, the buffers only read by the kernel
+unsafe impl Send for Ballast {}
+unsafe impl Sync for Ballast {}
+/// Ends the kernel when dropped.
+pub struct Weight<'a>(&'a Ballast, i32);
 impl Ballast {
-    /// What WM_BALLAST=SMS:GBPS says to take away; 24:224 leaves an RTX 5000 of an RTX 6000.
+    /// For the current card, what WM_BALLAST=SMS:GBPS says to take away; 24:224 leaves an RTX 5000 of an RTX 6000.
     pub fn wanted() -> Result<Option<Ballast>> {
         let Ok(v) = std::env::var("WM_BALLAST") else { return Ok(None) };
         let (sms, gbps) = v.split_once(':').and_then(|(a, b)| Some((a.parse::<i32>().ok()?, b.parse::<f64>().ok()?))).expect("WM_BALLAST=SMS:GBPS");
         let mut stop = super::PinnedHost::new(1)?;
         stop.as_mut_slice()[0] = 0;
-        let mut m = super::DeviceBuffer::<u32>::new((64 << 20) / 4 + 1024)?;
         // 16 bytes a thread each time; at about 1.8 GHz
         let cycles = (sms as f64 * 16384.0 / gbps * 1.8) as i32;
-        ck(unsafe { sys::wm_ballast(stop.as_slice().as_ptr(), m.as_ptr().cast(), 64 << 20, sms, cycles, m.as_mut_ptr().add((64 << 20) / 4).cast(), super::stream_new()?) })?;
-        Ok(Some(Ballast { stop, _m: m }))
+        Ok(Some(Ballast { stop, m: super::DeviceBuffer::new((64 << 20) / 4 + 1024)?, stream: super::stream_new()?, sms, cycles, runs: Default::default() }))
+    }
+    /// For at most `ms`, since much of what makes and ends graphs waits for every kernel. The card is the current one.
+    pub fn hold(&self, ms: i64) -> Result<Weight<'_>> {
+        let (mine, m) = (self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, self.m.as_ptr());
+        // SAFETY: `self` outlives the kernel: `Weight` ends it, `drop` waits
+        ck(unsafe { sys::wm_ballast(self.stop.as_slice().as_ptr(), mine, m.cast(), 64 << 20, self.sms, self.cycles, ms * 1_800_000, m.add((64 << 20) / 4) as *mut c_void, self.stream) })?;
+        Ok(Weight(self, mine))
+    }
+}
+impl Drop for Weight<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the kernel reads it as volatile and ends soon after
+        unsafe { (self.0.stop.as_slice().as_ptr() as *mut i32).write_volatile(self.1) };
     }
 }
 impl Drop for Ballast {
     fn drop(&mut self) {
-        // SAFETY: the kernel reads it as volatile and ends soon after
-        unsafe { self.stop.as_mut_slice().as_mut_ptr().write_volatile(1) };
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
@@ -737,8 +757,12 @@ wrap! {
     /// `n` items of up to 32 uses, behind them `n64` with the same uses by up to 64 (0: none; they pay from about 60 % full on, NM92); `uses`: row * 10 + place in its routing;
     /// `a`: the items' uses x ff / 2 words, uses[base] has its first row; out [t * 10][768].
     chunk_experts = nemo_chunk_experts(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, n64: c_int);
+    /// The first half of `chunk_experts`, for uses whose W2 the host multiplies (NM95): a [use - base][2048], a card's half of the inner values as f16 times 64. Tensor cores only.
+    chunk_inner = nemo_chunk_inner(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, n: c_int);
     /// Outputs of uses that the host has computed: out [uses[i]][768] = v [i][768], `v` page-locked host memory; null: zero.
     place = nemo_place(out: *mut f32, uses: *const i32, v: *const f32, n: c_int);
+    /// Copies half slots of `ff` inner rows inside the pool: `n` pairs (from, to) in page-locked host memory; no half may be in there twice.
+    shift = nemo_move(pool: *mut u8, pairs: *const i32, n: c_int, ff: c_int);
     /// Each row's experts, weighted and summed, in f16: h [t][384], ex [t].
     mix = nemo_mix(out: *const f32, w: *const f32, h: *mut u32, ex: *mut i32, t: c_int);
     /// Two cards' `mix`, added and normalised, as rows for `mul` with k = 768.
