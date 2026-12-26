@@ -648,21 +648,39 @@ pub enum Stray {
     Aloud,
     /// it writes entries back as they are: `SAME` in a row
     Same,
+    /// it counts on past the last entry: `SAME` numbers that name none
+    Past,
 }
 const ALOUD: usize = 60;
 const SAME: usize = 3;
 
-/// UR5K-28: an update looked at while it is being written: has it gone astray, and the length of the part before that. Twice on 2026-12-26: 3,073 words of thinking
-/// in place of a list (212 s, refused), and 22 of 31 new texts that were the old ones (half of its 6,144 tokens). `both`: look for the second as well.
-pub fn astray(shown: &str, text: &str, both: bool) -> Option<(Stray, usize)> {
+/// UR5K-28: an update looked at while it is being written: has it gone astray, and the length of the part before that. Seen on 2026-12-26: 3,073 words of thinking
+/// in place of a list (212 s, refused); DROP 39, DROP 40 and so on to DROP 1459 for 75 entries (237 s, refused); 22 of 31 new texts that were the old ones (half of
+/// its 6,144 tokens). `all`: look for the last kind as well.
+pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
     let old: Vec<String> = entries(shown, &[]).into_iter().filter(|e| e.1 && !says_none(&e.2)).map(|e| bare(&e.2).0).collect();
     let mut r = Reader::default();
     // `good`: the end of the last line that did something; `half`: a DROP that may belong to a SET of the same entry, and its end
     let (mut at, mut good, mut words, mut same) = (0, 0, 0, 0);
     let mut half: Option<(usize, usize)> = None;
+    // `run`: where the DROPs at the end began, with their last number
+    let (mut run, mut past): (Option<(usize, usize)>, usize) = (None, 0);
     for line in text.split_inclusive('\n') {
+        let from = at;
         at += line.len();
         let t = line.trim();
+        if let Some(rest) = t.trim_start_matches(['-', '*', '`', ' ']).strip_prefix("DROP ") {
+            let named = numbers(rest);
+            past += named.iter().filter(|&&n| n > old.len()).count();
+            // one after the other they are one run: what it dropped on its way to the end was not chosen either
+            let follows = run.is_some_and(|(_, last)| named.first() == Some(&(last + 1)));
+            run = named.last().map(|&n| (if follows { run.unwrap().0 } else { from }, n));
+            if past >= SAME {
+                return Some((Stray::Past, run.map_or(from, |r| r.0)));
+            }
+        } else if !t.is_empty() {
+            (run, past) = (None, 0);
+        }
         if !line.ends_with('\n') {
             // being written: it counts when it is no change so far
             let n = t.split_whitespace().count();
@@ -695,7 +713,7 @@ pub fn astray(shown: &str, text: &str, both: bool) -> Option<(Stray, usize)> {
         if words >= ALOUD {
             return Some((Stray::Aloud, good));
         }
-        if both && same >= SAME {
+        if all && same >= SAME {
             return Some((Stray::Same, good));
         }
     }
@@ -932,6 +950,21 @@ mod tests {
          json!({"role": "tool", "tool_call_id": id, "content": result})]
     }
 
+    /// Real updates that went wrong: $ASTRAY_TEXTS, a JSON list of {"n", "shown", "text"}; how much of each was written before it is seen.
+    #[test]
+    #[ignore]
+    fn real_updates_that_went_astray() {
+        let list: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(std::env::var("ASTRAY_TEXTS").unwrap()).unwrap()).unwrap();
+        for x in list.as_array().unwrap() {
+            let (shown, text) = (x["shown"].as_str().unwrap(), x["text"].as_str().unwrap());
+            for all in [false, true] {
+                let seen = text.char_indices().step_by(120).map(|(i, _)| i).chain([text.len()]).find_map(|n| astray(shown, &text[..n], all).map(|a| (n, a)));
+                let part = |n: usize| text[..n].split_whitespace().count();
+                println!("#{} {} words, all {all}: {}", x["n"], part(text.len()), seen.map_or("fine".into(), |(n, (how, good))| format!("{how:?} seen after {} words, {} of them kept", part(n), part(good))));
+            }
+        }
+    }
+
     #[test]
     fn an_update_that_goes_astray_is_seen_while_it_is_written() {
         let shown = "## Standing instructions\n- Count twice.\n## Facts and numbers\n- One [m1].\n- Two.\n- Three.\n- Four.\n## Pending actions and open questions\n- Five.";
@@ -954,6 +987,12 @@ mod tests {
         // not when something is done between them
         assert_eq!(astray(shown, "SET 3: Two.\nSET 4: Three.\nDROP 2\nSET 5: Four.\nSET 6: Five.", true), None);
         assert_eq!(astray(shown, "SET 3: Two.\nSET 4: Three.\nDROP 5\nSET 5: Four and a half.\nSET 6: Five.\n", true), None);
+        // counting on past the last entry, a line each or all in one: the run goes as a whole; one wrong number, or a run that ends, is fine
+        let count = |a: usize, b: usize, by: &str| (a..=b).map(|n| n.to_string()).collect::<Vec<_>>().join(by);
+        assert_eq!(astray(shown, &format!("{good}DROP {}", count(4, 9, "\nDROP ")), false), Some((Stray::Past, good.len())));
+        assert_eq!(astray(shown, &format!("{good}DROP {}", count(4, 9, ", ")), false), Some((Stray::Past, good.len())));
+        assert_eq!(astray(shown, &format!("DROP 2\nDROP {}\n", count(4, 9, "\nDROP ")), false), Some((Stray::Past, 7)));
+        assert_eq!(astray(shown, "DROP 3\nDROP 4\nDROP 5\nDROP 6\nDROP 7\nADD Facts: Six.\nDROP 8\n", false), None);
         // the numbers of a list are no part of a change
         assert_eq!(changes("1. DROP 2\n2) SET 3: Two and a half.\n3. of them"), (vec![Change::Drop(vec![2]), Change::Set(3, "Two and a half.\n  3. of them".into())], 0));
     }

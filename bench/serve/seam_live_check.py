@@ -4,7 +4,7 @@
   1. the second compaction (the first writes a memory): its job must begin with the very prompt that was sent last, end with the question and no thought, and ban
      thoughts and tool calls; the memory made of the answer stands in the next prompt
   2. the answer is no list of changes: the next job must be made from records, and its answer is used
-  3. the answer thinks aloud, or writes entries back as they were: the job is stopped, and the next one goes on from what was good, behind the newest prompt
+  3. the answer thinks aloud, writes entries back as they were, or counts on past the last entry: the job is stopped, and the next one goes on from what was good, behind the newest prompt
   4. a request longer than URGENT meets a job that reads the new conversation: with FINISH the job goes on, without it the next request switches over
 
   seam_live_check.py --prod <folder with terminal/ and pack/tokenizer> --rust <strata-api> --work <empty folder> [--port 8098]
@@ -123,7 +123,9 @@ check("and its answer is used", "Shelf 4 holds 52 crates" in last)
 
 ALOUD = "I need to go through the messages one by one and see which entries they change, and then think about what to write for each of them. " * 8
 SAME = "DROP 3\nSET 4: Shelf 2 holds 26 crates at 10:05Z.\nDROP 5\nSET 5: Shelf 3 holds 39 crates at 10:10Z.\nSET 6: list /data/shelves.txt\nSET 7: Use the long form.\n" + "SET 8: Moved crates are tagged.\n" * 9
-for name, first, kept, then in (("aloud", ALOUD, "", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nDROP 3\nSET 9: Shelf 5 is next, after check 12."),
+PAST = "".join(f"DROP {i}\n" for i in range(3, 400))
+for name, first, kept, then in (("past", PAST, "", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nDROP 3\nSET 9: Shelf 5 is next, after check 12."),
+                                ("aloud", ALOUD, "", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nDROP 3\nSET 9: Shelf 5 is next, after check 12."),
                                 ("same", SAME, "DROP 3\n", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nSET 9: Shelf 5 is next, after check 12.")):
     L, ids = run(name, [MEMORY, first, then], MOCK_TOKEN_S="0.01")
     jobs = [i for i, l in enumerate(L) if l.startswith("JOB ") and " gen " in l]

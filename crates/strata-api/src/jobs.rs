@@ -1499,7 +1499,11 @@ impl Seamless {
                     log(&format!(
                         "#{} the update {} after {} tokens: stopped, going on from its first {} words",
                         g.n,
-                        if how == memory::Stray::Aloud { "thinks aloud" } else { "writes entries back as they were" },
+                        match how {
+                            memory::Stray::Aloud => "thinks aloud",
+                            memory::Stray::Same => "writes entries back as they were",
+                            memory::Stray::Past => "counts on past the last entry",
+                        },
                         j.tokens.len(),
                         memory::words(&text)
                     ));
