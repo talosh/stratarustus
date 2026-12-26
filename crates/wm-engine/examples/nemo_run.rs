@@ -212,7 +212,12 @@ fn main() -> Result<(), String> {
                     let copied = copier.as_mut().map_or(vec![], |c| c.next(&copy_sizes()));
                     let (given, d) = if !copied.is_empty() { (1, 0) } else if n < 2 { (1, drafts[0] as usize) } else { (n as usize, 0) };
                     let w = en.window(&mut st, &[&ids[at..at + given], &copied].concat(), Ask { drafts: d, best: true, ..Ask::default() })?;
-                    let keep = given + (given..w.rows).take_while(|&i| w.tokens[i] == ids[at + i]).count();
+                    // WM_DRAFTS=1: one token at a time, with what the drafter would have said there
+                    let single = std::env::var("WM_DRAFTS").is_ok();
+                    let keep = if single { 1 } else { given + (given..w.rows).take_while(|&i| w.tokens[i] == ids[at + i]).count() };
+                    if single {
+                        println!("draft {at} {} {:?} {:?}", w.rows, &st.sure()[..d], (0..d).map(|i| (w.tokens[1 + i] == ids[at + 1 + i]) as u8).collect::<Vec<_>>());
+                    }
                     st.keep(keep);
                     if let Some(c) = &mut copier {
                         c.learn(keep - 1);

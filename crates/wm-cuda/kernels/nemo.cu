@@ -948,7 +948,7 @@ int nemo_pull(int* dst, const int* host, int n, void* s) {
 }
 int nemo_fetch(float* dst, const float* host, int n, void* s) {
     if (n % 4) return (int) cudaErrorInvalidValue;
-    fetch_k<<<min(64, blocks(n / 4, 256)), 256, 0, AT(s)>>>((uint4*) dst, (const uint4*) host, n / 4);
+    fetch_k<<<min(8, blocks(n / 4, 256)), 256, 0, AT(s)>>>((uint4*) dst, (const uint4*) host, n / 4);
     return (int) cudaGetLastError();
 }
 int nemo_put(const float* x, int ld, uint16_t* cache, const int* pos, int width, int t, void* s) {

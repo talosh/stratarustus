@@ -134,6 +134,8 @@ pub struct Nemo<'a> {
     /// the slot pools on the cards
     pool: [usize; 2],
     pub slots: usize,
+    /// a window's experts are a branch of its graph
+    fork: bool,
 }
 
 /// Launches the second card's graphs from a thread of its own.
@@ -425,6 +427,8 @@ impl Rx {
 }
 /// One card's part of a conversation: recurrence states (a bank per row) and attention caches, and the buffers a window passes through.
 struct Side {
+    /// the experts' branch of a window's graph starts and ends here
+    fork: [cu::Event; 2],
     gdp: Vec<Option<(Fb, Fb)>>,
     /// the blocks', then the drafter's
     dsa: Vec<Option<(Cache, Cache, Cache)>>,
@@ -520,6 +524,12 @@ pub struct Window {
     pub logits: Vec<f32>,
     /// per row: logits and tokens, largest first
     pub top: Vec<Vec<(f32, u32)>>,
+}
+impl State {
+    /// How sure the drafter was of each draft of the last window.
+    pub fn sure(&self) -> &[f32] {
+        self.prob_h.as_slice()
+    }
 }
 impl Window {
     /// Of the drafts behind `given` tokens, those the model would have chosen itself.
@@ -624,6 +634,7 @@ fn lay(cd: &Card, peer: bool, cap: usize, a: &Arena) -> R<Side> {
     let gdp = |b: &Block| matches!(b.mix, Mix::Gdp { .. });
     let cache = || -> R<Option<(Cache, Cache, Cache)>> { Ok(Some((a.of(0u16, cap * AD)?, a.of(0u16, cap * AD)?, a.of(0u16, cap * ID)?))) };
     Ok(Side {
+        fork: [cu::Event::new().map_err(e)?, cu::Event::new().map_err(e)?],
         gdp: cd.blocks.iter().map(|b| if gdp(b) { Ok(Some((a.f(WIN * 3 * CH)?, a.f(WIN * NH * DV * DK)?))) } else { Ok(None) }).collect::<R<_>>()?,
         dsa: cd.blocks.iter().map(|b| if gdp(b) { Ok(None) } else { cache() }).chain(cd.draft.iter().map(|_| cache())).collect::<R<_>>()?,
         step: a.of(0, INTS)?,
@@ -732,7 +743,7 @@ impl<'a> Nemo<'a> {
                 }
             }
         }
-        Ok(Nemo { _files: files, emb, devs, cap, peer, cards, moe, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, slots })
+        Ok(Nemo { _files: files, emb, devs, cap, peer, cards, moe, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, slots, fork: cu::turing("WM_NEMO_FORK") })
     }
     /// Loads everything but the experts again, after a setting that changes the matrices. Needs room for a second copy; conversations from before must be gone.
     pub fn reload(&mut self) -> R<()> {
@@ -1071,7 +1082,23 @@ impl<'a> Pass<'a> {
         k::matvec_wide(&q.down, s.x.as_ptr(), s.lat.as_mut_ptr(), LATENT, t, true, wide)?;
         k::route(s.logit.as_ptr(), q.bias.as_ptr(), s.ids.as_mut_ptr(), s.w.as_mut_ptr(), t)?;
         k::lookup(s.ids.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), step, self.table.add(layer * EXPERTS), s.slot.as_mut_ptr(), t, (self.c == 0) as i32, mp(&st.ids_h, i * WIN * TOP), mp(&st.w_h, i * WIN * TOP), mp(&st.lat_h, i * WIN * LATENT), mp(&st.told, i))?;
-        k::experts(self.en.pool[self.c] as *const u8, s.slot.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), s.ye.as_mut_ptr(), FF as i32, t, step, mp(&st.inner_h, 0), self.c as i32, i as i32)
+        // the experts need nothing of what follows until `gather`, and it nothing of theirs: as a branch of their own they run while the cards exchange addends (NM59)
+        let fork = self.en.fork && cu::capturing();
+        if fork {
+            s.fork[0].record()?;
+            cu::set_side(true);
+        }
+        let r = (|| {
+            if fork {
+                s.fork[0].wait()?;
+            }
+            k::experts(self.en.pool[self.c] as *const u8, s.slot.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), s.ye.as_mut_ptr(), FF as i32, t, step, mp(&st.inner_h, 0), self.c as i32, i as i32)?;
+            if fork { s.fork[1].record() } else { Ok(()) }
+        })();
+        if fork {
+            cu::set_side(false);
+        }
+        r
     }
     /// The experts' sum, back at full width, in `r`.
     unsafe fn gather(&mut self, st: &mut State, q: &Moe, step: *const i32, t: i32) -> cu::Result<()> {
@@ -1079,6 +1106,9 @@ impl<'a> Pass<'a> {
         self.call += 1;
         let s = &mut st.side[self.c];
         let wide = s.wide_x.as_mut_ptr();
+        if self.en.fork && cu::capturing() {
+            s.fork[1].wait()?;
+        }
         k::gather(s.ye.as_ptr(), to, from, self.late, s.slot.as_ptr(), step, mp(&st.ready, i), mp(&st.miss_h, i * WIN * LATENT), q.norm.as_ptr(), s.yn.as_mut_ptr(), t, EPS)?;
         k::matvec_wide(&q.up, s.yn.as_ptr(), s.r.as_mut_ptr(), DIM, t, true, wide)
     }
