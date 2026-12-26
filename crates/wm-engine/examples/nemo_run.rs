@@ -63,7 +63,8 @@ fn main() -> Result<(), String> {
         let list = |v: Option<String>| -> Result<Vec<u32>, String> { v.ok_or(x.clone())?.split(',').map(|v| v.trim().parse::<u32>().map_err(|e| format!("{x}: {e}"))).collect() };
         match x.as_str() {
             "--check" | "--gen" | "--ctx" | "--rounds" | "--chunk" | "--agree" => *(match x.as_str() { "--check" => &mut check, "--gen" => &mut gen, "--ctx" => &mut ctx, "--chunk" => &mut chunk, "--agree" => &mut agree, _ => &mut rounds }) = list(a.next())?[0] as usize,
-            "--ids" => prompts.push(list(a.next())?),
+            // the tokens, or @file: an argument holds 128 KB
+            "--ids" => prompts.push(list(a.next().map(|v| v.strip_prefix('@').map_or(v.clone(), |f| std::fs::read_to_string(f).unwrap().trim().to_string())))?),
             "--devs" => { let v = list(a.next())?; devs = [v[0] as i32, v[1] as i32] }
             "--cards" => cards = list(a.next())?,
             "--drafts" => drafts = list(a.next())?,
@@ -171,6 +172,16 @@ fn main() -> Result<(), String> {
                     set.split_whitespace().filter_map(|v| v.split_once('=')).for_each(|(k, v)| std::env::set_var(k, v));
                     let mut st = en.new_state(ctx)?;
                     let t = Instant::now();
+                    // WM_PARTS=N: N tokens at a time, each part timed
+                    if let Some(m) = std::env::var("WM_PARTS").ok().and_then(|v| v.parse::<usize>().ok()) {
+                        for (i, part) in ids[..ids.len() - 1].chunks(m).enumerate() {
+                            let t = Instant::now();
+                            en.read(&mut st, part, n as usize)?;
+                            println!("  from {}: {} tokens at {:.0} t/s", i * m, part.len(), part.len() as f64 / t.elapsed().as_secs_f64());
+                        }
+                        println!("round {r} prompt {p} [{set}]: {} tokens at {:.0} t/s", ids.len() - 1, (ids.len() - 1) as f64 / t.elapsed().as_secs_f64());
+                        continue;
+                    }
                     let s = en.read(&mut st, &ids[..ids.len() - 1], n as usize)?;
                     println!("round {r} chunks of {n} prompt {p} [{set}]: {} tokens at {:.0} t/s; {s:.2?}", ids.len() - 1, (ids.len() - 1) as f64 / t.elapsed().as_secs_f64());
                 }

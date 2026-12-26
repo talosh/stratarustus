@@ -153,7 +153,7 @@ fn recurrence_split_over_two_cards() {
 #[test]
 fn sparse_attention() {
     let Some(mut g) = start(4) else { return };
-    for (n, t) in [(5usize, 1usize), (300, 2), (2100, 3), (9000, 4), (40000, 1)] {
+    for (n, t) in [(5usize, 1usize), (300, 2), (2100, 3), (9000, 4), (40000, 1), (6003, 13), (20001, 32)] {
         let (keys, vals, ik) = (g.b(n * 256, 1.0), g.b(n * 256, 1.0), g.b(n * 128, 1.0));
         let (q, iq, iw) = (g.b(t * 4096, 1.0), g.b(t * 512, 1.0), g.b(t * 4, 1.0));
         let (pos, stride) = (n - t, n.max(2048));
@@ -166,6 +166,18 @@ fn sparse_attention() {
             synchronize().unwrap();
         }
         let got = sel.to_vec().unwrap();
+        if sparse && k::has_tc() {
+            let (mut score, mut sel, mut tmp) = (zeros(t * (stride + 3)), dev(&vec![-1i32; t * 2048]), dev(&vec![0u32; k::select_words(t)]));
+            unsafe { k::select_tc(dev(&iq).as_ptr(), dev(&iw).as_ptr(), di.as_ptr(), score.as_mut_ptr(), sel.as_mut_ptr(), dp.as_ptr(), n as i32, t as i32, 2048, tmp.as_mut_ptr()).unwrap() };
+            synchronize().unwrap();
+            for (r, (a, b)) in got.chunks(2048).zip(sel.to_vec().unwrap().chunks(2048)).enumerate() {
+                assert!(b.windows(2).all(|w| w[0] < w[1]) && b[0] >= 0 && b[2047] <= (pos + r) as i32, "row {r}: positions ascend, none after its own");
+                let b: std::collections::BTreeSet<_> = b.iter().collect();
+                let missing = a.iter().filter(|p| !b.contains(p)).count();
+                println!("tensor cores, select {n} row {r}: {missing} of 2048 differ");
+                assert!(missing <= 1);
+            }
+        }
         let (dq, mut a, mut part, mut o) = (dev(&q), zeros(t * 16 * stride), zeros(t * 16 * 8 * 258), zeros(t * 4096));
         unsafe {
             k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, o.as_mut_ptr(), 16, dp.as_ptr(), n as i32, t as i32, 2048).unwrap()

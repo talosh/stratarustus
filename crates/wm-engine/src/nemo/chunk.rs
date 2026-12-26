@@ -104,7 +104,7 @@ impl Desk {
             kv: a.take(SUB * (2 * AD + ID)),
             iq: a.take(SUB * IHEADS * ID),
             iw: a.take(SUB * IHEADS),
-            score: a.take(ROWS * cap.max(DSA_TOPK)),
+            score: a.take(ROWS * (cap.max(DSA_TOPK) + 3)),
             sel: a.take(ROWS * DSA_TOPK),
             aw: a.take(ROWS * NA * DSA_TOPK),
             ap: a.take(ROWS * NA * PARTS * (AD + 2)),
@@ -619,7 +619,7 @@ impl Reader<'_> {
             for c in 0..2 {
                 self.en.on(c)?;
                 let [q, kv, out, iq, iw] = m[c];
-                let Mix::Dsa { kn, qn, .. } = &bl[c].mix else { unreachable!() };
+                let Mix::Dsa { kn, qn, tc, .. } = &bl[c].mix else { unreachable!() };
                 let d = &self.desk[c];
                 k::read(d.h.add(s * STREAMS * DIM), bl[c].conn.read.as_ptr(), bl[c].norm.as_ptr(), d.x, t as i32, EPS).map_err(e)?;
                 self.caches(st, c, b, kv, kn, d.x, d.step.add(3 * (by_sub + i)), t)?;
@@ -634,7 +634,9 @@ impl Reader<'_> {
                     let (n, step) = (ROWS.min(t - a), d.step.add(3 * (by_rows + (s + a) / ROWS)) as *const i32);
                     let bound = pos + s + a + n;
                     let sparse = bound > top;
-                    if sparse {
+                    if sparse && *tc {
+                        k::select_tc(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), d.score, d.sel, step, bound as i32, n as i32, top as i32, d.xh).map_err(e)?;
+                    } else if sparse {
                         k::select(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), d.score, bound as i32, d.sel, step, bound as i32, n as i32, top as i32).map_err(e)?;
                     }
                     k::attn(d.u.add(a * NA * AD), keys.as_ptr(), vals.as_ptr(), if sparse { d.sel } else { null() }, d.aw, top as i32, d.ap, PARTS as i32, d.o.add(a * NA * AD), NA as i32, step, bound as i32, n as i32, top as i32).map_err(e)?;
