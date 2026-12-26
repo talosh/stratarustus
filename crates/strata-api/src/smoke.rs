@@ -333,6 +333,7 @@ async fn chat_with_seamless_whole_and_tail_give_the_same_prompt() {
     assert!(whole.starts_with("HTTP/1.1 200"), "{whole}");
     let lower = whole.to_lowercase();
     assert!(lower.contains(&format!("x-strata-seamless: compacted; replaced=20; prompt=")) && lower.contains(&format!("base={key}")), "{whole}");
+    assert!(lower.contains(&format!("x-strata-context: {}\r\n", api.reported_context())), "{whole}");
     let tail = chat(&api, opt_in, serde_json::json!({"model": "smoke", "messages": history[20..], "max_tokens": 4, "strata_base": {"key": key, "k": 20}})).await;
     assert!(tail.starts_with("HTTP/1.1 200"), "{tail}");
     let header = |r: &str| r.lines().find(|l| l.to_lowercase().starts_with("x-strata-seamless")).unwrap().to_lowercase();

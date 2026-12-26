@@ -260,6 +260,10 @@ impl Engine {
             }
         }
         context.store(0, Ordering::Release);
+        // NemoChonk writes down which experts it used when it is asked to end; killed, it started with the wrong ones in VRAM every time (UR5K-13)
+        if crate::nemo::served() && timeout(STOP_TIMEOUT, self.input.write_all(b"STOP\nQUIT\n")).await.is_ok_and(|r| r.is_ok()) {
+            let _ = timeout(STOP_TIMEOUT, self.child.wait()).await;
+        }
         if let Err(error) = self.child.kill().await {
             eprintln!("could not terminate engine: {error}");
         }

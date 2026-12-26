@@ -221,12 +221,15 @@ fn main() -> Result<(), String> {
                     set.split_whitespace().filter_map(|v| v.split_once('=')).for_each(|(k, v)| std::env::set_var(k, v));
                     let mut st = en.new_state(ctx)?;
                     let t = Instant::now();
-                    // WM_PARTS=N: N tokens at a time, each part timed
-                    if let Some(m) = std::env::var("WM_PARTS").ok().and_then(|v| v.parse::<usize>().ok()) {
-                        for (i, part) in ids[..ids.len() - 1].chunks(m).enumerate() {
+                    // WM_PARTS=N[,M..]: pieces of these many tokens, the last one's again to the end, each timed
+                    if let Some(m) = std::env::var("WM_PARTS").ok().map(|v| v.split(',').filter_map(|x| x.parse::<usize>().ok()).collect::<Vec<_>>()).filter(|m| !m.is_empty()) {
+                        let (mut at, mut i) = (0, 0);
+                        while at < ids.len() - 1 {
+                            let part = &ids[at..(at + m[i.min(m.len() - 1)]).min(ids.len() - 1)];
                             let t = Instant::now();
                             en.read(&mut st, part, n as usize)?;
-                            println!("  from {}: {} tokens at {:.0} t/s", i * m, part.len(), part.len() as f64 / t.elapsed().as_secs_f64());
+                            println!("  from {at}: {} tokens in {:.0} ms, {:.0} t/s", part.len(), t.elapsed().as_secs_f64() * 1e3, part.len() as f64 / t.elapsed().as_secs_f64());
+                            (at, i) = (at + part.len(), i + 1);
                         }
                         println!("round {r} prompt {p} [{set}]: {} tokens at {:.0} t/s", ids.len() - 1, (ids.len() - 1) as f64 / t.elapsed().as_secs_f64());
                         continue;
@@ -260,6 +263,10 @@ fn main() -> Result<(), String> {
                     }
                     let copied = copier.as_mut().map_or(vec![], |c| c.next(&copy_sizes()));
                     let (given, d) = if !copied.is_empty() { (1, 0) } else if n < 2 { (1, drafts[0] as usize) } else { (n as usize, 0) };
+                    // WM_PROFILE=1: only the windows from the 100th on, for nsys --capture-range=cudaProfilerApi
+                    if k == 100 && std::env::var("WM_PROFILE").is_ok() {
+                        wm_cuda::profiler(true);
+                    }
                     let began = Instant::now();
                     let w = en.window(&mut st, &[&ids[at..at + given], &copied].concat(), Ask { drafts: d, best: true, ..Ask::default() })?;
                     let took = began.elapsed().as_secs_f64() * 1e3;
@@ -282,6 +289,9 @@ fn main() -> Result<(), String> {
                         right += (0..keep).filter(|&i| w.best[i] == ids[at + i + 1]).count();
                     }
                     (at, k) = (at + keep, k + 1);
+                }
+                if std::env::var("WM_PROFILE").is_ok() {
+                    wm_cuda::profiler(false);
                 }
                 sec += t.elapsed().as_secs_f64();
                 each.push(format!("{:.1}", (at - from as usize) as f64 / all.elapsed().as_secs_f64()));

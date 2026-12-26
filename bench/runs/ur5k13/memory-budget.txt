@@ -1,0 +1,6 @@
+  35.6 READY
+  35.6 loaded free MiB per card ['222', '222']
+  53.7 job e1: ['5026', '29467', '53531', 'stop'], prompt 24442 read in 22.6 s, 5026 tokens written at 162.6 t/s
+ 118.8 job e2: ['4614', '48060', '64804', 'stop'], prompt 43447 read in 35.5 s, 4614 tokens written at 157.3 t/s
+ 118.8 end free MiB per card ['124', '124']
+ 122.4 engine ended 0

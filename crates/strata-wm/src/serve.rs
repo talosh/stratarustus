@@ -1143,6 +1143,9 @@ impl Server<'_> {
                 r = self.fresh_state();
             }
         }
+        if let Some(st) = self.st.as_mut() {
+            self.en.fit(st, n)?;
+        }
         let start = self.resident.len();
         if start > 0 {
             self.out.line(&format!("RESUME {start}"));
@@ -1358,7 +1361,7 @@ impl Server<'_> {
             // SC-2: a background slice between decode steps, within its share of the time. SC144-11: the state is
             // back in `self.st` meanwhile, so a job that needs memory can demote its promoted KV (it decodes on from
             // paged KV; demotion drops the captured graphs). `WM_BG_FG_DEMOTE=0`: as before (refused mid-reply).
-            if bg_fg_demote() {
+            if bg_fg_demote() || lang().nemo {
                 self.st = Some(st);
                 self.bg_between(mark.elapsed().as_secs_f64());
                 st = self.st.take().ok_or("the foreground state went away during a background slice")?;
@@ -1718,7 +1721,12 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         s.bg.cfg.sessions
     ));
     s.out.line(&format!("READY {max_ctx} stop"));
+    let mut saved = Instant::now();
     while !s.quit {
+        if saved.elapsed().as_secs() >= 300 {
+            save_uses(&uses_at, &s.en);
+            saved = Instant::now();
+        }
         // SC-2: while the foreground is idle, background jobs run until a line arrives
         let idle = if s.pending.is_empty() { s.bg_idle() } else { None };
         let line = match idle {
@@ -1749,10 +1757,18 @@ pub fn serve(args: &[String]) -> Result<(), String> {
             _ => s.out.line(&format!("ERR unknown command {}", l.split_whitespace().next().unwrap_or(""))),
         }
     }
-    if let (Some(p), AnyEngine::Nemo(en)) = (uses_at, &s.en) {
-        std::fs::write(&p, en.uses().iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| format!("{p}: {e}"))?;
-    }
+    save_uses(&uses_at, &s.en);
     Ok(())
+}
+/// UR5K-13: which experts NemoChonk used, for the next start (`WM_NEMO_USES`). Also every few minutes: a service is ended by a signal, not by `QUIT`.
+fn save_uses(at: &Option<String>, en: &AnyEngine) {
+    if let (Some(p), AnyEngine::Nemo(en)) = (at, en) {
+        let part = format!("{p}.part");
+        let bytes: Vec<u8> = en.uses().iter().flat_map(|v| v.to_le_bytes()).collect();
+        if let Err(e) = std::fs::write(&part, bytes).and_then(|()| std::fs::rename(&part, p)) {
+            eprintln!("[strata-wm] {p}: {e}");
+        }
+    }
 }
 
 #[cfg(test)]

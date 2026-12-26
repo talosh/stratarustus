@@ -1,0 +1,31 @@
+ 197.1 READY
+ 197.2 loaded free MiB per card ['222', '222']
+  13.8 19,000 tokens, only read           prompt 19000 from 0 in 13.7 s (1383 t/s), 0 tokens at 0.0 t/s, drafts 0/0, longest gap 0 ms
+  28.5 rebuild: JACK ['1', '11586', '28000'] end ['0', '27999', '14619', 'length'] 14.6 s
+  29.8 taken over, 20 tokens              prompt 28063 from 27999 in 0.7 s (89 t/s), 20 tokens at 33.5 t/s, drafts 11/14, longest gap 94 ms
+  34.0 alone                              prompt 28266 from 28082 in 0.6 s (334 t/s), 300 tokens at 82.7 t/s, drafts 123/252, longest gap 58 ms
+  37.6 alone                              prompt 28749 from 28565 in 0.5 s (398 t/s), 300 tokens at 97.2 t/s, drafts 139/278, longest gap 52 ms
+  37.6 after replies free MiB per card ['98', '98']
+  39.4   pieces (8, 512, 40)   reply 177.8 t/s, longest gap 126 ms, job reads 106 t/s
+  41.0   pieces (16, 512, 40)  reply 197.4 t/s, longest gap 142 ms, job reads 121 t/s
+  42.8   pieces (0, 512, 40)   reply 166.2 t/s, longest gap 759 ms, job reads 0 t/s
+  45.0   pieces (0, 1024, 40)  reply 135.5 t/s, longest gap 1058 ms, job reads 0 t/s
+  46.1   pieces (0, 1024, 40)  reply 372.3 t/s, longest gap 47 ms, job reads 0 t/s
+  47.9   pieces (0, 512, 40)   reply 169.3 t/s, longest gap 749 ms, job reads 0 t/s
+  49.5   pieces (16, 512, 40)  reply 212.1 t/s, longest gap 113 ms, job reads 152 t/s
+  51.1   pieces (8, 512, 40)   reply 183.5 t/s, longest gap 108 ms, job reads 138 t/s
+  85.8   gap 40   reply 125.8 t/s, job writes 91.9 t/s
+  88.0   gap 160  reply 150.8 t/s, job writes 62.0 t/s
+  89.6   gap 40   reply 189.9 t/s, job writes 58.9 t/s
+  91.3   gap 160  reply 185.0 t/s, job writes 83.7 t/s
+ 113.5 after the job free MiB per card ['74', '74']
+ 113.5 job e1 ['3869', '43607', '75743', 'stop'] reading 45.8 s, 3869 tokens written in 29.9 s
+ 114.5 grown conversation, 20 tokens      prompt 34068 from 33884 in 0.6 s (316 t/s), 20 tokens at 52.6 t/s, drafts 12/12, longest gap 68 ms
+ 135.0 first text read afresh             prompt 28063 from 0 in 19.6 s (1433 t/s), 20 tokens at 46.4 t/s, drafts 11/14, longest gap 61 ms
+ 135.0 copied against fresh: mean difference 0.0021 over 192 values, same tokens 20 of 20
+ 141.4 second text read on from there     prompt 34068 from 28082 in 6.0 s (1000 t/s), 20 tokens at 51.2 t/s, drafts 12/12, longest gap 64 ms
+ 141.4 grown against fresh: mean difference 0.0001 over 188 values, same tokens 20 of 20
+ 141.4 after fresh reads free MiB per card ['74', '74']
+ 195.4 job e2 alone: ['4096', '32818', '53412', 'length'], reading 25.5 s, writing 4096 tokens at 146.8 t/s
+ 195.4 end free MiB per card ['74', '74']
+ 199.4 engine ended 0

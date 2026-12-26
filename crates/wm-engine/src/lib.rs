@@ -918,6 +918,20 @@ impl<'a> AnyEngine<'a> {
             _ => Err("no background sessions with this engine".into()),
         }
     }
+    /// NemoChonk: a hint that the state will hold `tokens` tokens, so that its memory grows once (UR5K-13). Others: their memory is set when they are made.
+    pub fn fit(&self, st: &mut AnyState, tokens: usize) -> R<()> {
+        match (self, st) {
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.fit(s, tokens),
+            _ => Ok(()),
+        }
+    }
+    /// NemoChonk: the empty state `st` takes over what `from` read up to its checkpoint `ck`, on the cards (UR5K-14). False: this engine cannot.
+    pub fn seed(&self, st: &mut AnyState, from: &mut AnyState, ck: &TpCheckpoint) -> R<bool> {
+        match (self, st, from) {
+            (AnyEngine::Nemo(en), AnyState::Nemo(s), AnyState::Nemo(f)) => en.seed(s, f, ck).map(|_| true),
+            _ => Ok(false),
+        }
+    }
     /// SC-1: give back what the state rebuilds on demand (H2; a no-op otherwise).
     pub fn trim(&self, st: &mut AnyState) {
         if let (AnyEngine::Tp(en), AnyState::Tp(s)) = (self, st) {

@@ -66,13 +66,22 @@ const NA: usize = AHEADS / 2;
 const FF: usize = INTER / 2;
 const CH: usize = NH * (DK + HH * DK + HH * DV);
 const PARTS: usize = 8;
-/// Bytes per card kept free after loading for a conversation of `cap` tokens (its caches, the recurrence banks, scratch) unless `WM_NEMO_SLOTS` names the slots.
-fn reserve(cap: usize) -> usize {
-    (320 << 20) + cap * (9 * (2 * AD + ID) * 2 + WIN * 4)
+/// MiB per card left free after loading, for what is made later: captured graphs, events (WM_NEMO_MARGIN_MIB). On two RTX 5000 186 were taken within half an hour, with
+/// windows of up to 16 rows and a compaction beside (320 left 36 free, 2026-12-26). A conversation's memory is not part of it: its slots are counted by `state_slots`.
+fn margin() -> usize {
+    std::env::var("WM_NEMO_MARGIN_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(448) << 20
 }
-
-/// Tokens by which the memory of a conversation grows (`Nemo::grow`); WM_NEMO_GROW: others.
-const GROW: usize = 16384;
+/// Tokens a conversation's memory grows by (`Nemo::grow`; WM_NEMO_GROW: others, 0: it takes the room of the longest one at once).
+fn step_by() -> usize {
+    std::env::var("WM_NEMO_GROW").ok().and_then(|v| v.parse().ok()).unwrap_or(16384)
+}
+/// The room to give a conversation that is to hold `tokens` and may come to hold `most`.
+fn roomy(tokens: usize, most: usize) -> usize {
+    match step_by() {
+        0 => most,
+        by => (tokens + by / 4).next_multiple_of(by).min(most),
+    }
+}
 
 type Fb = DeviceBuffer<f32>;
 type Cache = DeviceBuffer<u16>;
@@ -144,8 +153,6 @@ pub struct Nemo<'a> {
     emb: PinnedHost<u16>,
     devs: [i32; 2],
     cap: usize,
-    /// tokens by which the memory of a conversation grows
-    by: usize,
     peer: bool,
     cards: [Card; 2],
     /// block of each MoE layer
@@ -607,9 +614,9 @@ pub struct State {
     draft_h: PinnedHost<i32>,
     /// how sure the drafter was of each draft
     prob_h: PinnedHost<f32>,
+    /// tokens there is room for now, and the most there may ever be (`grow`)
     cap: usize,
-    /// tokens its memory holds so far (`grow`)
-    room: usize,
+    most: usize,
     pub pos: usize,
     seq: i32,
     /// rows of the last window; how many of them count (`None`: not said yet)
@@ -761,22 +768,23 @@ impl<'a> Nemo<'a> {
             moe.push(DRAFTER);
         }
         let sb = k::slot_bytes(FF);
+        // the longest conversation's memory lies behind the experts; what it does not need yet holds experts too
+        let extra = state_slots(&cards, peer, cap)?;
         let mut slots = moe.len() * EXPERTS;
         // WM_NEMO_CARD_MIB: as if the cards had this much memory
         let card = std::env::var("WM_NEMO_CARD_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map(|v| v << 20);
         for d in devs {
             cu::set_device(d).map_err(e)?;
             let (free, total) = cu::mem_info();
-            slots = slots.min(free.saturating_sub(card.map_or(0, |c| total.saturating_sub(c)) + reserve(cap)) / sb);
+            slots = slots.min((free.saturating_sub(card.map_or(0, |c| total.saturating_sub(c)) + margin()) / sb).saturating_sub(extra));
         }
         if let Some(n) = std::env::var("WM_NEMO_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()) {
             slots = slots.min(n);
         }
         // the first conversation's memory lies behind the experts, who have the use of it until it is that long
-        let by = std::env::var("WM_NEMO_GROW").ok().and_then(|v| v.parse().ok()).unwrap_or(GROW).max(WIN);
-        let (all, first) = (state_slots(&cards, peer, cap)?, state_slots(&cards, peer, by.min(cap))?);
-        let start = (slots + all - first).min(moe.len() * EXPERTS);
-        let mut tier = tier::Tier::load(&s, &moe, devs, start, slots + all - start, uses)?;
+        let first = state_slots(&cards, peer, roomy(0, cap))?;
+        let start = (slots + extra - first).min(moe.len() * EXPERTS);
+        let mut tier = tier::Tier::load(&s, &moe, devs, start, slots + extra - start, uses)?;
         let mut on = |c: usize| { cu::set_device(devs[c]).map_err(e)?; dev(tier.table()) };
         let tables = [on(0)?, on(1)?];
         let pool = [tier.vram[0].as_ptr() as usize, tier.vram[1].as_ptr() as usize];
@@ -788,7 +796,7 @@ impl<'a> Nemo<'a> {
         emb.as_mut_slice().iter_mut().zip(raw.chunks_exact(2)).for_each(|(o, b)| *o = u16::from_le_bytes([b[0], b[1]]));
         Card::share(&cards, devs, peer)?;
         let names = Mutex::new(names::Names::new(cards[0].head.extra())?);
-        Ok(Nemo { _files: files, names, emb, devs, cap, by, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, slots, fork: cu::turing("WM_NEMO_FORK") })
+        Ok(Nemo { _files: files, names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, slots, fork: cu::turing("WM_NEMO_FORK") })
     }
     /// Loads everything but the experts again, after a setting that changes the matrices. Needs room for a second copy; conversations from before must be gone.
     pub fn reload(&mut self) -> R<()> {
@@ -800,7 +808,7 @@ impl<'a> Nemo<'a> {
     pub fn describe(&self) -> String {
         format!("NemoChonk on cards {:?}, {}; {} of {} experts in VRAM", self.devs, if self.peer { "NVLink" } else { "exchange through the host" }, self.slots, self.moe.len() * EXPERTS)
     }
-    /// Slots a conversation of `cap` tokens takes on each card.
+    /// Slots a conversation with room for `cap` tokens takes on each card.
     pub fn state_slots(&self, cap: usize) -> R<usize> {
         state_slots(&self.cards, self.peer, cap)
     }
@@ -820,10 +828,10 @@ impl<'a> Nemo<'a> {
         let two = [side(0)?, side(1)?];
         Ok((two, loan))
     }
-    /// An empty conversation of up to `cap` tokens.
-    pub fn new_state(&self, cap: usize) -> R<State> {
-        let room = self.by.min(cap);
-        let (side, loan) = self.sides(room)?;
+    /// An empty conversation of up to `most` tokens. It takes room for few and grows (`grow`): what it does not need holds experts.
+    pub fn new_state(&self, most: usize) -> R<State> {
+        let cap = roomy(0, most);
+        let (side, loan) = self.sides(cap)?;
         let flags = |n: usize| -> R<PinnedHost<i32>> {
             let mut h = PinnedHost::new(n).map_err(e)?;
             h.as_mut_slice().fill(0);
@@ -862,7 +870,7 @@ impl<'a> Nemo<'a> {
             alive: 0,
             cuts: std::env::var("WM_NEMO_CUTS").ok().and_then(|v| { let v: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect(); v.try_into().ok() }).unwrap_or(CUTS),
             cap,
-            room,
+            most,
             pos: 0,
             seq: 0,
             last: vec![],
@@ -896,7 +904,8 @@ impl<'a> Nemo<'a> {
             self.on(c)?;
             let (free, total) = cu::mem_info();
             // free now + this pool = free before it was made
-            n = n.min((free + (self.slots + self.state_slots(self.cap)?) * k::slot_bytes(FF)).saturating_sub(total.saturating_sub(mib << 20) + reserve(self.cap)) / k::slot_bytes(FF));
+            let extra = self.state_slots(self.cap)?;
+            n = n.min(((free + (self.slots + extra) * k::slot_bytes(FF)).saturating_sub(total.saturating_sub(mib << 20) + margin()) / k::slot_bytes(FF)).saturating_sub(extra));
         }
         Ok(n)
     }
@@ -1003,8 +1012,18 @@ impl<'a> Nemo<'a> {
         }
         if !st.graphs.iter().any(|g| g.0 == key) {
             st.graphs.retain(|g| g.0.bound() == key.bound());
-            let g = [self.capture(st, 0, key)?, self.capture(st, 1, key)?];
+            let both = |st: &mut State| -> R<[Graph; 2]> { Ok([self.capture(st, 0, key)?, self.capture(st, 1, key)?]) };
+            let g = match both(st) {
+                Err(m) if !st.graphs.is_empty() => {
+                    // UR5K-18: the cards are full. The conversation's other graphs give their memory back; they are captured again when they are needed
+                    eprintln!("[nemo] {m}: {} captured windows dropped to make room", st.graphs.len());
+                    st.graphs.clear();
+                    both(st)?
+                }
+                g => g?,
+            };
             st.graphs.push((key, g));
+            cu::mem_log(&format!("{} graphs, {key:?}", st.graphs.len()), &self.devs);
         }
         let t1 = Instant::now();
         let g = &st.graphs.iter().find(|g| g.0 == key).unwrap().1;
@@ -1070,7 +1089,7 @@ impl<'a> Nemo<'a> {
     pub fn window(&self, st: &mut State, given: &[u32], ask: Ask) -> R<Window> {
         self.unpark(st)?;
         let kept = st.kept.ok_or("the last window's rows were not kept or dropped")?;
-        self.grow(st, (st.pos + WIN).min(st.cap))?;
+        self.grow(st, st.pos + WIN)?;
         if given.is_empty() || given.len() > WIN || st.pos + given.len() > st.cap || given.iter().any(|&t| t as usize >= VOCAB) {
             return Err(format!("{} tokens at position {} of {}", given.len(), st.pos, st.cap));
         }
@@ -1088,7 +1107,7 @@ impl<'a> Nemo<'a> {
         let fill = CATCH[(most == 0) as usize].iter().copied().find(|&n| n >= pairs).filter(|&n| pairs > 0 && st.pos - pairs + n <= st.cap).unwrap_or(pairs);
         st.pairs = pairs;
         let n = (st.pos + given.len() + most).max(st.pos - pairs + fill);
-        let bound = if n <= DSA_TOPK { n.next_multiple_of(1024) } else { n.next_multiple_of(4096) }.min(st.room.max(n));
+        let bound = if n <= DSA_TOPK { n.next_multiple_of(1024) } else { n.next_multiple_of(4096) }.min(st.cap.max(n));
         st.seq = st.seq % i32::MAX + 1;
         let v = st.ints.as_mut_slice();
         v[..3].copy_from_slice(&[st.pos as i32, st.seq, kept.max(1) as i32 - 1]);
@@ -1324,7 +1343,7 @@ impl<'a> Pass<'a> {
     }
     /// Block `b`'s mixer on `i` (attention needs the plain rows too); the card's addend in `part`.
     unsafe fn mixer(&self, st: &mut State, mix: &Mix, b: usize, i: k::In, step: *const i32, t: i32) -> cu::Result<()> {
-        let stride = st.room.max(DSA_TOPK) as i32;
+        let stride = st.cap.max(DSA_TOPK) as i32;
         let s = &mut st.side[self.c];
         let (u, part) = (s.u.as_mut_ptr(), s.part.as_mut_ptr());
         let o = self.to(s.o.as_mut_ptr(), s.wide_x.as_mut_ptr(), true);
