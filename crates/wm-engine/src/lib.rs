@@ -1214,6 +1214,13 @@ impl<'a> AnyEngine<'a> {
             _ => self.prefill(st, tokens, next).map(|_| tokens.len()),
         }
     }
+    /// The piece that the last `prefill_until` or `prefill_progress` gave up, once: its tokens, the blocks it had come through. NemoChonk only.
+    pub fn given_up(&self, st: &mut AnyState) -> Option<(usize, usize)> {
+        match st {
+            AnyState::Nemo(s) => s.given_up.take(),
+            _ => None,
+        }
+    }
     pub fn prefill(&self, st: &mut AnyState, tokens: &[u32], next: u32) -> R<()> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) if en.chunked_prefill_on() => en.prefill_chunks(s, tokens, next),

@@ -690,6 +690,8 @@ pub struct State {
     pub cuts: [f32; 2],
     /// let the drafter follow the conversation
     pub follow: bool,
+    /// the last piece of a prompt that was given up: its tokens, the blocks it had come through
+    pub given_up: Option<(usize, usize)>,
     /// experts used / of those computed on the CPU
     pub used: [usize; 3],
     /// seconds spent launching, waiting for routings, computing experts, waiting for the end of windows, on the tier, capturing graphs
@@ -728,6 +730,7 @@ impl Drop for Records {
         self.1.wait();
     }
 }
+const NO_EXPERT: &str = "a card computed with a slot that holds no expert: its copy had not arrived, or something wrote over it";
 fn atom(p: &PinnedHost<i32>, i: usize) -> &AtomicI32 {
     // SAFETY: i is checked by the slice; the cards access the word with plain 32-bit loads and stores
     unsafe { AtomicI32::from_ptr(p.as_slice()[i..].as_ptr() as *mut i32) }
@@ -962,6 +965,7 @@ impl<'a> Nemo<'a> {
             last: vec![],
             kept: Some(0),
             follow: self.cards[0].draft.is_some(),
+            given_up: None,
             used: [0; 3],
             time: [0.0; 6],
             trace: None,
@@ -1324,6 +1328,7 @@ impl<'a> Nemo<'a> {
         // what a card gave up waiting for comes before what the host missed: from there on both cards run through and write over what the host still reads
         let late = match atom(&st.late, 0).load(Acquire) {
             0 => None,
+            k::NO_EXPERT => return Err(NO_EXPERT.into()),
             1 => Some("for the other card's values".into()),
             2 => Some("for the CPU's part of an expert".into()),
             n => Some(format!("for its own experts in MoE call {}", n - 16)),
@@ -1469,7 +1474,7 @@ impl<'a> Pass<'a> {
                 cu::set_side(true);
                 s.fork[2].wait()?;
             }
-            k::experts(self.en.pool[self.c] as *const u8, s.slot.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), FF as i32, t, step, inner, self.c as i32, i as i32)?;
+            k::experts(self.en.pool[self.c] as *const u8, s.slot.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), FF as i32, t, step, inner, self.c as i32, i as i32, self.late)?;
             k::weigh(s.ep.as_ptr(), s.slot.as_ptr(), s.w.as_ptr(), s.ye.as_mut_ptr(), t, to, mark, self.marks(step))
         })();
         let r = r.and_then(|_| {

@@ -916,7 +916,7 @@ __global__ void __launch_bounds__(256) w1_k(bool ahead, const uint8_t* __restric
 // part [jobs][W2P][768] = one of W2P runs of columns times the inner values. Four in five of those are zero, their columns are not read. A thread has 8 rows, a word a column. It asks for
 // Q columns at once (NM105): a run's ~45 active ones then take four times the memory's latency; four of one group of 32 at a time took 16 times.
 constexpr int W2P = 8;
-__global__ void __launch_bounds__(96) w2_k(const uint8_t* __restrict__ pool, size_t half, const int* __restrict__ slot, const float* __restrict__ a, float* __restrict__ part, int ff) {
+__global__ void __launch_bounds__(96) w2_k(const uint8_t* __restrict__ pool, size_t half, const int* __restrict__ slot, const float* __restrict__ a, float* __restrict__ part, int ff, int* late) {
     constexpr int Q = 12;
     __shared__ float as[256];
     __shared__ uint32_t mask[8];
@@ -931,7 +931,8 @@ __global__ void __launch_bounds__(96) w2_k(const uint8_t* __restrict__ pool, siz
     if (at < 0) return;
     const uint8_t* e = pool + half * (at >> 16);
     const uint32_t* w = (const uint32_t*) (e + (size_t) c0 * (LAT / 2)) + l;
-    const Steps ex(e + (size_t) ff * (LAT / 2), ff);
+    Steps ex(e + (size_t) ff * (LAT / 2), ff);
+    ex.open(ff, late);
     const uint32_t odd = ex.odd(c0 / 32);
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
@@ -1291,11 +1292,11 @@ int nemo_patch(int* table, const int* at, const int* v, int n, void* s) {
     return (int) cudaGetLastError();
 }
 // part [t][10][8][768]
-int nemo_experts(const uint8_t* pool, const int* slot, const float* x, float* a, float* part, int ff, int t, const int* step, void* host, int card, int call, void* s) {
+int nemo_experts(const uint8_t* pool, const int* slot, const float* x, float* a, float* part, int ff, int t, const int* step, void* host, int card, int call, int* late, void* s) {
     const size_t half = half_bytes(ff);
     if (ff % 1024 || ff > 2048 || t * TOP > 256) return (int) cudaErrorInvalidValue;
     w1_k<<<dim3(ff / 32, TOP * t), 256, 0, AT(s)>>>(false, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
-    w2_k<<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff);
+    w2_k<<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff, late);
     return (int) cudaGetLastError();
 }
 // ... and their sum; `mark`: the exchange's; or with `marks` (on the card) each row's own bit of that word

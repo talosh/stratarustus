@@ -544,6 +544,8 @@ fn experts(g: &mut Rng, t: usize) {
     let mut inner = wm_cuda::PinnedHost::<u32>::new(n * k::RECORDS * k::RECORD).unwrap();
     inner.as_mut_slice().fill(u32::MAX);
     let mut sum = vec![0f32; t * 768];
+    let mut late = wm_cuda::PinnedHost::<i32>::new(1).unwrap();
+    late.as_mut_slice()[0] = 0;
     for half in 0..2 {
         let mut pool = vec![0u8; own * sb];
         (0..own).filter(|&j| slot[j] >= 0).for_each(|j| k::pack_expert(&ex[j].0, &ex[j].1, half * 2048, 2048, &mut pool[slot[j] as usize * sb..][..sb]));
@@ -551,7 +553,7 @@ fn experts(g: &mut Rng, t: usize) {
         let (pool, both, x, step) = (dev(&pool), dev(&[&both[..], &k::groups(&both)].concat()), dev(&x), dev(&[0i32, 41 + half as i32]));
         let host = inner.as_mut_slice().as_mut_ptr();
         unsafe { k::ahead(pool.as_ptr(), both.as_ptr(), x.as_ptr(), a.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
-        unsafe { k::experts(pool.as_ptr(), both.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
+        unsafe { k::experts(pool.as_ptr(), both.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7, late.as_mut_slice().as_mut_ptr()).unwrap() };
         unsafe { k::weigh(part.as_ptr(), both.as_ptr(), w.as_ptr(), y.as_mut_ptr(), t as i32, null_mut(), 0, std::ptr::null()).unwrap() };
         synchronize().unwrap();
         let a = a.to_vec().unwrap();
@@ -569,6 +571,14 @@ fn experts(g: &mut Rng, t: usize) {
             }
         }
         sum.iter_mut().zip(y.to_vec().unwrap()).for_each(|(s, y)| *s += y);
+        assert_eq!(late.as_slice()[0], 0);
+        // a slot without an expert is reported, not followed (UR5K-40)
+        let mut wrong = pool.to_vec().unwrap();
+        far_blocks(&mut wrong, slot[0] as usize, 0xdead_beef);
+        let wrong = dev(&wrong);
+        unsafe { k::experts(wrong.as_ptr(), both.as_ptr(), x.as_ptr(), dev(&vec![0f32; n * 2048]).as_mut_ptr(), part.as_mut_ptr(), 2048, t as i32, step.as_ptr(), null_mut(), half as i32, 7, late.as_mut_slice().as_mut_ptr()).unwrap() };
+        synchronize().unwrap();
+        assert_eq!(std::mem::take(&mut late.as_mut_slice()[0]), k::NO_EXPERT);
     }
     let mut want_y = vec![0f32; t * 768];
     for j in (0..n).filter(|&j| both[j] >= 0) {
@@ -724,7 +734,7 @@ fn others_start_beside_what_waits() {
             set_front(false);
             set_side(true);
             there.wait()?;
-            k::experts(pool.as_ptr(), slot.as_ptr(), lat.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), FF as i32, t, step, null_mut(), 0, CALL)?;
+            k::experts(pool.as_ptr(), slot.as_ptr(), lat.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), FF as i32, t, step, null_mut(), 0, CALL, null_mut())?;
             mark("W1 and W2")?;
             k::weigh(part.as_ptr(), slot.as_ptr(), w.as_ptr(), ye.as_mut_ptr(), t, to.as_mut_ptr().cast(), 0, marks.as_ptr())?;
             mark("the sum")?;
@@ -1023,9 +1033,18 @@ fn chunk_products() {
     }
 }
 
+/// Slot `s` of a pool says its W2 has `n` blocks with scales of their own; 1,020 fit (`exps::ROOM`).
+fn far_blocks(pool: &mut [u8], s: usize, n: u32) {
+    let half = k::slot_bytes(2048) / 2;
+    pool[(2 * s + 1) * half + 2048 * 384 + 768 + 64 * 192 + 8..][..4].copy_from_slice(&n.to_le_bytes());
+}
+
 #[test]
 fn chunk_experts() {
     let Some(mut g) = start(7) else { return };
+    let mut late = wm_cuda::PinnedHost::<i32>::new(1).unwrap();
+    late.as_mut_slice()[0] = 0;
+    let word = late.as_mut_slice().as_mut_ptr();
     if !k::has_tc() {
         return;
     }
@@ -1055,13 +1074,23 @@ fn chunk_experts() {
         let (mut lh, mut e, mut a, mut out, mut y, mut ye) = (dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]), dev(&vec![0u32; t * 10 * ff / 2]), zeros(t * 10 * 768), dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]));
         unsafe {
             k::lat(dx.as_ptr(), lh.as_mut_ptr(), e.as_mut_ptr(), t as i32).unwrap();
-            for _ in 0..2 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, 0).unwrap() }
+            for _ in 0..2 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, 0, word).unwrap() }
             synchronize().unwrap();
             let by32 = out.to_vec().unwrap();
             let q = std::time::Instant::now();
-            for _ in 0..10 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, n64).unwrap() }
+            for _ in 0..10 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, n64, word).unwrap() }
             synchronize().unwrap();
             assert!(by32 == out.to_vec().unwrap(), "outputs by 32 and by 64 uses");
+            assert_eq!(late.as_slice()[0], 0);
+            // a slot without an expert is reported, not followed (UR5K-40)
+            for (big, room) in [(0, 1021), (n64, u32::MAX)] {
+                let mut wrong = pool.clone();
+                far_blocks(&mut wrong, 3, room);
+                let (wrong, mut spoilt) = (dev(&wrong), zeros(t * 10 * 768));
+                k::chunk_experts(wrong.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), spoilt.as_mut_ptr(), ff as i32, ni, big, word).unwrap();
+                synchronize().unwrap();
+                assert_eq!(std::mem::take(&mut late.as_mut_slice()[0]), k::NO_EXPERT);
+            }
             // the inner values alone, for the CPU
             let mut alone = dev(&vec![7u32; t * 10 * ff / 2]);
             k::chunk_inner(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), alone.as_mut_ptr(), ni).unwrap();

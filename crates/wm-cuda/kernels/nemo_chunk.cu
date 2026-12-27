@@ -603,13 +603,14 @@ __global__ void __launch_bounds__(256, 2) inner_k(const uint8_t* __restrict__ po
 }
 // out [uses[i]][768] = W2 a of up to 64 uses: a block has 256 rows, a step 32 columns. Lane 4 g + q has columns 8 q .. 8 q + 7, and of each the two bytes that hold rows 2 g + j (low nibbles)
 // and 16 + 2 g + j (high ones)
-__global__ void __launch_bounds__(256, 2) outer_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ a, float* __restrict__ out, int ff) {
+__global__ void __launch_bounds__(256, 2) outer_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ a, float* __restrict__ out, int ff, int* late) {
 #if TC
     __shared__ uint4 bs[2][8][32];   // [turn][8 uses][lane]
     const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3, r0 = (blockIdx.x * 8 + wid) * 32, steps = ff / 32;
     const Item it = items[blockIdx.y];
     const uint8_t* e = pool + half_bytes(ff) * it.down;
-    const Steps far(e + (size_t) ff * (LAT / 2), ff);
+    Steps far(e + (size_t) ff * (LAT / 2), ff);
+    far.open(ff, late);
     const uint32_t odd[2] = {far.odd(0), far.odd(32)};
     const int u = id >> 2, qa = id & 3;   // activations: this thread's use and quarter of a step
     const uint4* xp = (const uint4*) (a + (size_t) (it.first - base + u) * (ff / 2)) + qa;
@@ -643,7 +644,7 @@ __global__ void __launch_bounds__(256, 2) outer_k(const uint8_t* __restrict__ po
             if (odd[s >> 5] >> (s & 31) & 1u) {   // rows whose scale is further off than two bits can say: by products, as before
                 uint32_t f[4] = {near2(m & 3u), near2(m >> 2 & 3u), near2(m >> 8 & 3u), near2(m >> 10 & 3u)};
 #pragma unroll 1
-                for (uint32_t i = 0; i < far.list[2]; ++i) {
+                for (uint32_t i = 0; i < far.n; ++i) {
                     const uint32_t v = far.list[4 + i], r = v & 1023u;
                     if ((v >> 10 & 63u) == s && r / 32 * 32 == r0 && (r & 14u) == 2 * g) f[(r >> 3 & 2u) + (r & 1u)] = far2(v >> 16);
                 }
@@ -684,7 +685,7 @@ __global__ void __launch_bounds__(256, 2) outer_k(const uint8_t* __restrict__ po
 #endif
 }
 // The same for up to 32 uses, faster when items of 64 would be far from full: a block has 128 rows, a step 64 columns
-__global__ void __launch_bounds__(128) outer32_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ a, float* __restrict__ out, int ff) {
+__global__ void __launch_bounds__(128) outer32_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ a, float* __restrict__ out, int ff, int* late) {
 #if TC
     __shared__ uint4 bs[2][4][2][32];   // [turn][8 uses][32 columns][lane]
     __shared__ int us[NT];
@@ -692,7 +693,8 @@ __global__ void __launch_bounds__(128) outer32_k(const uint8_t* __restrict__ poo
     const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3, r0 = (blockIdx.x * 4 + wid) * 32, np = (it.n + 7) >> 3, steps = ff / 64;
     const uint8_t* e = pool + half_bytes(ff) * it.down;
     if (id < NT) us[id] = id < it.n ? uses[it.first + id] : -1;
-    const Steps far(e + (size_t) ff * (LAT / 2), ff);
+    Steps far(e + (size_t) ff * (LAT / 2), ff);
+    far.open(ff, late);
     uint32_t top[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) top[i] = far.top[r0 + (i >> 1) * 16 + 2 * g + (i & 1)];
@@ -741,7 +743,7 @@ __global__ void __launch_bounds__(128) outer32_k(const uint8_t* __restrict__ poo
             const int k = 2 * s + h;
             if (odd[k >> 5] >> (k & 31) & 1u)
 #pragma unroll 1
-                for (uint32_t i = 0; i < far.list[2]; ++i) {
+                for (uint32_t i = 0; i < far.n; ++i) {
                     const uint32_t v = far.list[4 + i], r = v & 1023u;
                     if ((v >> 10 & 63u) == k && r / 32 * 32 == r0 && (r & 14u) == 2 * g) f[(r >> 3 & 2u) + (r & 1u)] = far2(v >> 16);
                 }
@@ -1919,12 +1921,12 @@ int nemo_lat(const float* x, uint32_t* h, int* ex, int t, void* s) {
     return (int) cudaGetLastError();
 }
 // items [n], each with up to 32 uses, then the same uses in items [n64] of up to 64 (0: there are none); a: (uses of these items) x ff / 2 words, uses[base] is its first row; out [t * 10][768]
-int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, int base, const uint32_t* lat, const int* ex, uint32_t* a, float* out, int ff, int n, int n64, void* s) {
+int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, int base, const uint32_t* lat, const int* ex, uint32_t* a, float* out, int ff, int n, int n64, int* late, void* s) {
     if (ff != 2048) return (int) cudaErrorInvalidValue;
     const Item* it = (const Item*) items;
     inner_k<<<dim3(ff / 256, n), 256, 0, AT(s)>>>(pool, it, uses, base, lat, ex, a);
-    if (n64) outer_k<<<dim3(LAT / 256, n64), 256, 0, AT(s)>>>(pool, it + n, uses, base, a, out, ff);
-    else outer32_k<<<dim3(LAT / 128, n), 128, 0, AT(s)>>>(pool, it, uses, base, a, out, ff);
+    if (n64) outer_k<<<dim3(LAT / 256, n64), 256, 0, AT(s)>>>(pool, it + n, uses, base, a, out, ff, late);
+    else outer32_k<<<dim3(LAT / 128, n), 128, 0, AT(s)>>>(pool, it, uses, base, a, out, ff, late);
     return (int) cudaGetLastError();
 }
 // only a, for uses whose W2 the host multiplies

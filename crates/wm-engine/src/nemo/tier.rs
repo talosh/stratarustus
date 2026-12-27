@@ -88,6 +88,8 @@ pub struct Tier {
     heat: Vec<f64>,
     /// all uses and tokens so far, for the next start
     uses: Vec<f32>,
+    /// both as they were before the chunk under way, `hold`
+    held: (Vec<f64>, Vec<f32>),
     tokens: f32,
     unit: f64,
     hl: f64,
@@ -197,7 +199,7 @@ impl Tier {
             mv, jobs: Some(jobs), thread: Some(thread), cpu, vram, slot: vec![-1; n], changed: vec![], n, place: vec![-1; 2 * n], first, cold: vec![],
             owner: vec![usize::MAX; 2 * (slots + extra)], pairs: PinnedHost::new(4 * (slots + extra)).map_err(e)?,
             empty: (2 * slots..2 * (slots + extra)).collect(), lent: vec![], back: Default::default(), refill: vec![], spare: var("WM_NEMO_SPARE", 48.0) as usize, floor: 0.0,
-            heat: heat(&uses, tokens, hl), uses, tokens, unit: 1.0,
+            heat: heat(&uses, tokens, hl), uses, held: Default::default(), tokens, unit: 1.0,
             hl, gain: var("WM_NEMO_GAIN", 3.0), flying: vec![], ids: (0..FLIGHT).collect(), copies: 0,
         };
         for (s, &x) in order[..2 * slots].iter().enumerate() {
@@ -437,6 +439,20 @@ impl Tier {
             self.send(h, s);
         }
         Ok(())
+    }
+    /// A chunk begins: `release` takes back what `learn` counts from now on.
+    pub fn hold(&mut self) {
+        self.held.0.clone_from(&self.heat);
+        self.held.1.clone_from(&self.uses);
+    }
+    /// The chunk was given up. Its rows count more the later they come, which only `pass` sets right, and only the layers it came to have them: kept, they would fill VRAM with
+    /// those layers' experts (NM124). WM_NEMO_HOLD=0: they are kept.
+    pub fn release(&mut self) {
+        if cu::on("WM_NEMO_HOLD") {
+            std::mem::swap(&mut self.heat, &mut self.held.0);
+            std::mem::swap(&mut self.uses, &mut self.held.1);
+            self.cold.clear();
+        }
     }
     /// Uses of MoE layer `layer` by the rows of a chunk, ten a row; `pass` ends the chunk.
     pub fn learn(&mut self, layer: usize, ids: &[i32]) {

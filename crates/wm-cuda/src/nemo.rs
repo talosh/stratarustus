@@ -34,7 +34,7 @@ mod sys {
         pub fn nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_chunk_experts(
             pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, n64: c_int,
-            s: *mut c_void,
+            late: *mut i32, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_chunk_inner(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_place(out: *mut f32, uses: *const i32, v: *const f32, n: c_int, s: *mut c_void) -> c_int;
@@ -88,7 +88,7 @@ mod sys {
             ve: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_experts(pool: *const u8, slot: *const i32, x: *const f32, a: *mut f32, part: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int, call: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_experts(pool: *const u8, slot: *const i32, x: *const f32, a: *mut f32, part: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int, call: c_int, late: *mut i32, s: *mut c_void) -> c_int;
         pub fn nemo_weigh(part: *const f32, slot: *const i32, w: *const f32, y: *mut f32, t: c_int, tx: *mut f32, mark: c_int, marks: *const i32, s: *mut c_void) -> c_int;
         pub fn nemo_routes(
             logits: *const f32, bias: *const f32, w: *mut f32, t: c_int, lat: *const f32, step: *const i32, table: *const i32, slot: *mut i32, told: *mut u64, lat_h: *mut f32, flag: *mut i32,
@@ -638,6 +638,8 @@ pub const fn tag(seq: i32, call: usize) -> u16 {
 pub unsafe fn here(rec: *const u32, tag: u16) -> bool {
     rec.cast::<u16>().add(2).read_volatile() == tag
 }
+/// What kernels write to `late`, a word in page-locked host memory, when a slot they compute with holds no expert: its list of far blocks is longer than there is room for (UR5K-40).
+pub const NO_EXPERT: i32 = 3;
 /// The 32 inner values of a record that `experts` writes under `tag`, once they are there, and which are not zero; what was read is emptied. None: they did not come within seconds.
 /// Records that are not read must be emptied (all words !0) before the cards write there again.
 ///
@@ -782,8 +784,8 @@ wrap! {
     /// The experts' input for `chunk_experts`: h [t][384], ex [t].
     lat = nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, t: c_int);
     /// `n` items of up to 32 uses, behind them `n64` with the same uses by up to 64 (0: none; they pay from about 60 % full on, NM92); `uses`: row * 10 + place in its routing;
-    /// `a`: the items' uses x ff / 2 words, uses[base] has its first row; out [t * 10][768].
-    chunk_experts = nemo_chunk_experts(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, n64: c_int);
+    /// `a`: the items' uses x ff / 2 words, uses[base] has its first row; out [t * 10][768]. `late`: see `NO_EXPERT`.
+    chunk_experts = nemo_chunk_experts(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, n64: c_int, late: *mut i32);
     /// The first half of `chunk_experts`, for uses whose W2 the host multiplies (NM95): a [use - base][2048], a card's half of the inner values as f16 times 64. Tensor cores only.
     chunk_inner = nemo_chunk_inner(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, n: c_int);
     /// Outputs of uses that the host has computed: out [uses[i]][768] = v [i][768], `v` page-locked host memory; null: zero.
@@ -850,8 +852,8 @@ wrap! {
     /// The two cards' addends, summed, rounded and (plus `u` unless null) added to the streams; then what `read` would make of those for each of the `n` <= 2 of `next`.
     xwrite = nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, next: *const Next, n: c_int, t: c_int, eps: f32, gate: *const i32, step: *const i32, call: c_int);
     /// Ten experts a row (at most 16 rows) from the pool, `part`: [t][10][8][768]. `slot`: see `both`; negative: left out (its share is zero), and if its W1 is there the inner
-    /// values go to `host` ([jobs][`RECORDS`][`RECORD`] page-locked words, see [`inner`]). Null: nothing of that.
-    experts = nemo_experts(pool: *const u8, slot: *const i32, x: *const f32, a: *mut f32, part: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int, call: c_int);
+    /// values go to `host` ([jobs][`RECORDS`][`RECORD`] page-locked words, see [`inner`]). Null: nothing of that. `late`: see `NO_EXPERT`.
+    experts = nemo_experts(pool: *const u8, slot: *const i32, x: *const f32, a: *mut f32, part: *mut f32, ff: c_int, t: c_int, step: *const i32, host: *mut u32, card: c_int, call: c_int, late: *mut i32);
     /// What `experts` left in `part`, weighted and summed. With `tx` the sum also goes to the other card, and `gather` is called without.
     weigh = nemo_weigh(part: *const f32, slot: *const i32, w: *const f32, y: *mut f32, t: c_int, tx: *mut f32, mark: c_int, marks: *const i32);
 }

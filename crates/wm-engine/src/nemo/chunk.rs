@@ -177,6 +177,8 @@ struct Host {
     inner: [PinnedHost<u16>; 2],
     /// without a direct link: what is on its way, [card that sent it][place][run][WIDE]
     part: Option<PinnedHost<f32>>,
+    /// `k::NO_EXPERT` from a kernel
+    late: PinnedHost<i32>,
 }
 struct Marks {
     /// by place: what this card sends is computed / has been sent; what the other card sent may be overwritten there
@@ -198,9 +200,6 @@ pub(super) struct Kit {
     run: usize,
     marks: [Marks; 2],
     copies: Stager,
-    /// staging batches begun so far; batch b uses part b % BATCHES of the ring. A number is never used twice while this lives (NM96: from one prompt to the next), also when a chunk
-    /// is given up: `Stager::wait` and `drain` know a batch by it (UR5K-40)
-    batch: usize,
     /// before `host`: its threads end before their buffers
     cpu: bulk::Bulk,
     host: Host,
@@ -221,9 +220,9 @@ impl Kit {
         let layers = en.layers();
         let part = split(n) * FF;
         let host = Host { ids: host(n * TOP)?, uses: host(layers * n * TOP)?, items: host(layers * items_of(n))?, ints: host(3 * steps(n, run) + n + WIN)?, lat: host(CPU * LATENT)?, out: host(CPU * LATENT)?,
-            inner: [host(part)?, host(part)?], part: (!en.peer).then(|| host(2 * PLACES * run * WIDE)).transpose()? };
+            inner: [host(part)?, host(part)?], part: (!en.peer).then(|| host(2 * PLACES * run * WIDE)).transpose()?, late: host(1)? };
         let threads = std::env::var("WM_NEMO_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
-        Ok(Kit { n, run, marks: [marks(0)?, marks(1)?], copies: Stager::new(en, tier)?, batch: 0, cpu: bulk::Bulk::new(threads), host })
+        Ok(Kit { n, run, marks: [marks(0)?, marks(1)?], copies: Stager::new(en, tier)?, cpu: bulk::Bulk::new(threads), host })
     }
 }
 /// What is on its way between the cards: the addends (or inputs) of a mixer's or a feed-forward layer's last matrix, the experts' sums.
@@ -242,11 +241,13 @@ struct Flight {
     s: usize,
     t: usize,
 }
-/// A layer's experts: calls in their order (a missing expert has the slot of its staging batch), and the copies that have still to be asked for, from batch `next` on.
+/// A layer's experts: calls in their order (a missing expert has the slot of its staging batch), and the copies that have still to be asked for, from batch `next` on. `first`: the first
+/// batch of this layer, which may have been sent ahead.
 struct Plan {
     calls: Vec<Call>,
     at: usize,
     copies: Vec<Vec<(usize, usize)>>,
+    first: usize,
     next: usize,
     sent: usize,
 }
@@ -305,8 +306,14 @@ impl Stager {
         }
         Ok(Stager { ring, sent: AtomicUsize::new(0), jobs, threads })
     }
-    /// Copies batch `b` as soon as the cards are done with what was in its place: all uses of batch `b - BATCHES` have been launched. Batches come in order.
-    fn send(&self, b: usize, list: &[(usize, usize)]) {
+    /// The number that the next batch gets: batch b uses part b % BATCHES of the ring. Only `send` counts on, so no number comes twice while the threads live, which know a batch by it:
+    /// they outlive a prompt (NM96) and chunks that are given up with batches on their way (UR5K-40).
+    fn next(&self) -> usize {
+        self.sent.load(Relaxed)
+    }
+    /// Copies the next batch as soon as the cards are done with what was in its place: all uses of the one `BATCHES` before it have been launched.
+    fn send(&self, list: &[(usize, usize)]) {
+        let b = self.next();
         // the threads end only after `jobs` is dropped
         self.jobs.iter().for_each(|j| j.send((b, list.to_vec())).unwrap());
         self.sent.store(b + 1, Relaxed);
@@ -517,19 +524,27 @@ impl<'a> Nemo<'a> {
             let mut rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, kit, stage: first, place: 0, ahead: vec![], picks, words: inner_words(n), guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), mine: (0, 0), down: [side(0, 2)?, side(1, 2)?], split: split(n) > 0, stat: Read::default() };
             // tests: with WM_SMS=48 WM_NEMO_SLOTS=7503 two RTX 6000s are close to two RTX 5000s
             let _weights = self.weigh(1 << 30)?;
-            let mut done = 0;
+            atom(&rd.kit.host.late, 0).store(0, Relaxed);
+            let (mut done, mut block) = (0, 0);
             for t in toks.chunks(n) {
-                let mut go = |b: usize| tell.as_mut().is_none_or(|f| f(done + t.len() * b / BLOCKS));
+                let mut go = |b: usize| {
+                    block = b;
+                    tell.as_mut().is_none_or(|f| f(done + t.len() * b / BLOCKS))
+                };
+                tier.hold();
                 // SAFETY: the buffers lie in the lent slots and in `st`, both held until the streams are drained below
                 let r = unsafe { rd.chunk(st, &mut tier, t, n, &mut go) };
                 rd.kit.copies.drain();
-                // a chunk that was given up has sent batches for a layer it never came to: with their numbers used again, `wait` would take the new ones for arrived (UR5K-40)
-                rd.kit.batch = rd.kit.copies.sent.load(Relaxed);
                 for c in 0..2 {
                     self.on(c)?;
                     cu::stream_synchronize().map_err(e)?;
                 }
-                if !r? {
+                let whole = r.and_then(|w| rd.sound().map(|_| w));
+                if !matches!(whole, Ok(true)) {
+                    tier.release();
+                }
+                if !whole? {
+                    st.given_up = Some((t.len(), block));
                     break;
                 }
                 done += t.len();
@@ -795,7 +810,7 @@ impl Reader<'_> {
                     while self.call(&mut p, usize::MAX)? {
                         self.land()?;
                     }
-                    self.kit.batch = p.next + p.copies.len();
+                    debug_assert!(p.sent == p.copies.len());
                     layer += 1;
                     if layer < en.layers() {
                         self.prefetch(tier, layer, len)?;
@@ -804,6 +819,7 @@ impl Reader<'_> {
                     self.sums(b, &subs)?;
                 }
             }
+            self.sound()?;
             if b + 1 < BLOCKS && !go(b + 1) {
                 while self.land()? {}
                 if kept < 2 {
@@ -817,6 +833,10 @@ impl Reader<'_> {
         while self.land()? {}
         self.finish(st, &subs, len, pairs, n, by_sub, old)?;
         Ok(true)
+    }
+    /// An error if a kernel has met a slot without an expert so far.
+    fn sound(&self) -> R<()> {
+        if atom(&self.kit.host.late, 0).load(Acquire) == 0 { Ok(()) } else { Err(NO_EXPERT.into()) }
     }
     /// The feed-forward layer of block `b`; it needs nothing of the experts, so those that have been copied ahead go between its runs.
     unsafe fn feed_forward(&mut self, b: usize, f: [&Ffn; 2], subs: &[(usize, usize)], mut plan: Option<&mut Plan>) -> R<()> {
@@ -1000,10 +1020,10 @@ impl Reader<'_> {
             return Ok(());
         }
         let list = tier.likely(layer, len, self.least, BATCHES * BATCH);
-        for (i, l) in list.chunks(BATCH).enumerate() {
-            let b = self.kit.batch + i;
+        for l in list.chunks(BATCH) {
+            let b = self.kit.copies.next();
             let slot = |j: usize| b % BATCHES * BATCH + j;
-            self.kit.copies.send(b, &l.iter().enumerate().flat_map(|(j, &x)| tier.staged(layer * EXPERTS + x, self.stage, slot(j)).1).collect::<Vec<_>>());
+            self.kit.copies.send(&l.iter().enumerate().flat_map(|(j, &x)| tier.staged(layer * EXPERTS + x, self.stage, slot(j)).1).collect::<Vec<_>>());
             self.ahead.extend(l.iter().enumerate().map(|(j, &x)| (x, slot(j), b)));
         }
         self.stat.ahead += list.len();
@@ -1024,7 +1044,7 @@ impl Reader<'_> {
         let mut miss = vec![];
         let mut early = [None; EXPERTS];
         self.ahead.iter().for_each(|&(x, s, b)| early[x] = Some((s, b)));
-        let next = self.ahead.last().map_or(self.kit.batch, |a| a.2 + 1);
+        let next = self.kit.copies.next();
         for x in (0..EXPERTS).filter(|&x| count[x] > 0) {
             match (tier.slot(layer * EXPERTS + x), early[x]) {
                 (s, _) if s >= 0 => order.push((x, 0, None)),
@@ -1161,14 +1181,15 @@ impl Reader<'_> {
         }
         self.stat.wait += (t1 - t0).as_secs_f64();
         self.stat.plan += t1.elapsed().as_secs_f64();
-        Ok((Plan { calls, at: 0, copies, next, sent: 0 }, jobs))
+        Ok((Plan { calls, at: 0, copies, first: self.ahead.first().map_or(next, |a| a.2), next, sent: 0 }, jobs))
     }
     /// Launches the next call of `p` if it is for experts in VRAM or of a staging batch below `end`. False: it is not, or there is none.
     unsafe fn call(&mut self, p: &mut Plan, end: usize) -> R<bool> {
         let Some(call) = p.calls.get(p.at).filter(|c| c.batch.is_none_or(|b| b < end)) else { return Ok(false) };
         // a batch may take the place of one whose calls are all launched
-        while p.sent < p.copies.len() && p.next + p.sent < call.batch.unwrap_or(self.kit.batch) + BATCHES {
-            self.kit.copies.send(p.next + p.sent, &p.copies[p.sent]);
+        while p.sent < p.copies.len() && p.next + p.sent < call.batch.unwrap_or(p.first) + BATCHES {
+            debug_assert!(self.kit.copies.next() == p.next + p.sent);
+            self.kit.copies.send(&p.copies[p.sent]);
             p.sent += 1;
         }
         for c in 0..2 {
@@ -1177,7 +1198,7 @@ impl Reader<'_> {
             if let Some(b) = call.batch {
                 self.kit.copies.wait(c, b)?;
             }
-            k::chunk_experts(self.en.pool[c] as *const u8, d.items.add(call.items.start), d.uses, call.base as i32, d.lat_h, d.lat_ex, d.inner, d.out, FF as i32, call.items.len() as i32, call.n64 as i32).map_err(e)?;
+            k::chunk_experts(self.en.pool[c] as *const u8, d.items.add(call.items.start), d.uses, call.base as i32, d.lat_h, d.lat_ex, d.inner, d.out, FF as i32, call.items.len() as i32, call.n64 as i32, mp(&self.kit.host.late, 0)).map_err(e)?;
             if let Some(b) = call.batch.filter(|_| p.calls.get(p.at + 1).is_none_or(|n| n.batch != call.batch)) {
                 self.kit.copies.ring.used[c][b % BATCHES].record().map_err(e)?;
             }

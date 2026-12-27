@@ -1242,6 +1242,9 @@ impl Server<'_> {
             })?;
             self.resident.extend_from_slice(&q.ids[a..a + got]);
             fed = a + got;
+            if let Some((t, blocks)) = en.given_up(&mut st) {
+                eprintln!("[serve] a piece of {t} tokens at {fed} given up after {blocks} blocks");
+            }
             if take_ck && fed == b && !cancelled {
                 let t_c = Instant::now();
                 if let Some(c) = self.en.checkpoint(&mut st)? {

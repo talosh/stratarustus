@@ -753,6 +753,9 @@ impl Server<'_> {
                     // a request, or the end of this very job; other lines about jobs wait
                     let mut stop = || poll(rx, pending, quit) || pending.iter().any(|l| !is_job_line(l) || l.trim().strip_prefix("JSTOP ").is_some_and(|v| v.trim() == job.id));
                     let got = en.prefill_until(&mut sess.st, &job.ids[fed..b], job.ids[b], &mut stop)?;
+                    if let Some((t, blocks)) = en.given_up(&mut sess.st) {
+                        eprintln!("[bg] job {}: a piece of {t} tokens at {} given up after {blocks} blocks", job.id, fed + got);
+                    }
                     bg.piece = if fed + got < b { (most / 2).max(1024) } else { most.saturating_mul(2) };
                     fed + got
                 }
