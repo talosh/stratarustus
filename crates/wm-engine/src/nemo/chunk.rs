@@ -995,7 +995,7 @@ impl Reader<'_> {
                     }
                     if fit.is_none() {
                         let (q, o, sel) = (d.u.add(a * NA * AD), d.o.add(a * NA * AD), if sparse { sel } else { null() });
-                        k::attn(q, keys.as_ptr(), vals.as_ptr(), sel, d.aw, top as i32, d.ap, PARTS as i32, o, null_mut(), NA as i32, step, bound as i32, n as i32, top as i32).map_err(e)?;
+                        k::attn(q, keys.as_ptr(), vals.as_ptr(), sel, d.aw, top as i32, d.ap, PARTS as i32, o, null_mut(), NA as i32, step, bound as i32, 0, n as i32, top as i32).map_err(e)?;
                     }
                 }
                 let &Some((ke, ve)) = fit else {

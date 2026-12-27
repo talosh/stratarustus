@@ -15,6 +15,30 @@ pub enum Want {
     All,
 }
 
+/// A window's tokens, each row's best token or likely ones.
+pub type Told = (Vec<u32>, Vec<u32>, Vec<TopRow>);
+/// One conversation's part in a window of two: its given tokens, drafts behind the only one, what to tell of each row, who chooses the drafts.
+pub struct Wish<'s, 'c, S> {
+    pub st: &'s mut S,
+    pub given: &'s [u32],
+    pub drafts: usize,
+    pub want: Want,
+    pub by: Option<Choose<'c>>,
+}
+fn asked(drafts: usize, want: Want) -> Ask {
+    let (top, within) = if let Want::Top(k, w) = want { (k, w) } else { (0, 0.0) };
+    Ask { drafts, best: want == Want::Best, logits: want == Want::All, top, within }
+}
+fn told(w: Window, want: Want) -> Told {
+    let rows = match want {
+        Want::Best => vec![],
+        Want::Top(k, _) => w.top.into_iter().map(|mut t| { t.truncate(k); TopRow::Top(t) }).collect(),
+        Want::All => w.logits.chunks_exact(VOCAB).take(w.rows).map(|r| TopRow::Full(r.to_vec())).collect(),
+    };
+    let mut toks = w.tokens;
+    toks.truncate(w.rows);
+    (toks, w.best, rows)
+}
 /// The next piece of `left` tokens, of at most `most`: as few pieces as can be, of about the same length, since a short one costs nearly as much as one of 8,192. What is left behind it
 /// is no shorter than `SHORT`.
 fn piece(left: usize, most: usize) -> usize {
@@ -90,17 +114,17 @@ impl Nemo<'_> {
     }
     /// A window of `given` tokens with up to `drafts` of the drafter's behind the only one; its tokens, each row's best token or likely ones. `State::keep` must follow.
     /// `by`: chooses the drafts.
-    pub fn step(&self, st: &mut State, given: &[u32], drafts: usize, want: Want, by: Option<Choose>) -> R<(Vec<u32>, Vec<u32>, Vec<TopRow>)> {
-        let (top, within) = if let Want::Top(k, w) = want { (k, w) } else { (0, 0.0) };
-        let w = self.window_by(st, given, Ask { drafts, best: want == Want::Best, logits: want == Want::All, top, within }, by)?;
-        let rows = match want {
-            Want::Best => vec![],
-            Want::Top(k, _) => w.top.into_iter().map(|mut t| { t.truncate(k); TopRow::Top(t) }).collect(),
-            Want::All => w.logits.chunks_exact(VOCAB).take(w.rows).map(|r| TopRow::Full(r.to_vec())).collect(),
-        };
-        let mut toks = w.tokens;
-        toks.truncate(w.rows);
-        Ok((toks, w.best, rows))
+    pub fn step(&self, st: &mut State, given: &[u32], drafts: usize, want: Want, by: Option<Choose>) -> R<Told> {
+        Ok(told(self.window_by(st, given, asked(drafts, want), by)?, want))
+    }
+    /// The same for two conversations in one window (`windows`).
+    pub fn steps(&self, a: Wish<'_, '_, State>, b: Wish<'_, '_, State>) -> R<[Told; 2]> {
+        fn turn<'s, 'c>(w: Wish<'s, 'c, State>) -> (Want, Turn<'s, 'c>) {
+            (w.want, Turn { st: w.st, given: w.given, ask: asked(w.drafts, w.want), by: w.by })
+        }
+        let ((wa, a), (wb, b)) = (turn(a), turn(b));
+        let (x, y) = self.windows(a, Some(b))?;
+        Ok([told(x, wa), told(y.unwrap(), wb)])
     }
     /// All logits of row `r` of the last window.
     pub fn logits_row(&self, st: &mut State, r: usize) -> R<Vec<f32>> {

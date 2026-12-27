@@ -44,7 +44,7 @@ mod sys {
         pub fn nemo_hand(lat: *const u32, ex: *const i32, uses: *const i32, host: *mut f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_gdp(
             u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
-            norm: *const f32, o: *mut f32, p: *mut u32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
+            norm: *const f32, o: *mut f32, p: *mut u32, nh: c_int, first: c_int, t: c_int, eps: f32, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_pull(dst: *mut i32, host: *const i32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_gdp_chunk(
@@ -69,7 +69,7 @@ mod sys {
         pub fn wm_ballast(stop: *const c_int, mine: c_int, m: *const c_void, bytes: u32, sms: c_int, cycles: c_int, most: i64, sink: *mut c_void, count: *mut c_int, here: *mut c_int, s: *mut c_void) -> c_int;
         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_enter(u: *const f32, ld: c_int, keys: *mut u16, vals: *mut u16, ik: *mut u16, kw: *const f32, kb: *const f32, x: *const f32, qw: *const f32, qb: *const f32, iw: *const u16, y: *mut f32,
-                          p: *mut u32, hw: *mut f32, pos: *const i32, t: c_int, choose: c_int, eps: f32, s: *mut c_void) -> c_int;
+                          p: *mut u32, hw: *mut f32, pos: *const i32, first: c_int, t: c_int, choose: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int, gate: *const i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_open(gate: *mut i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
@@ -77,14 +77,14 @@ mod sys {
         pub fn nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, more: *mut u32, s: *mut c_void) -> c_int;
         pub fn nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_attn(
-            q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int,
+            q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, first: c_int, t: c_int,
             k: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_attn_run(
             q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, list: *mut u32, nu: *mut i32, o: *mut u32, oex: *mut i32, pos: c_int, t: c_int, k: c_int, ke: c_int, ve: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_attn_tc(
-            q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int, ke: c_int,
+            q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, first: c_int, t: c_int, k: c_int, ke: c_int,
             ve: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int, s: *mut c_void) -> c_int;
@@ -799,8 +799,9 @@ wrap! {
     sums = nemo_sums(a: *const u32, ax: *const i32, b: *const u32, bx: *const i32, norm: *const f32, xh: *mut u32, ex: *mut i32, t: c_int, eps: f32);
     /// Convolution, recurrence and output norm for the card's `nh` heads. u, alpha, beta and gate are parts of the same rows of `ld` values. The banks hold the states
     /// after each row of the last window; this one starts from row `step[2]`'s. `o` is scratch when the result goes to `p`.
+    /// `first` here and below: the output row of `o`, `y` and `p` that the first input row makes; with `p` at most 8 rows in all then.
     gdp = nemo_gdp(u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32,
-                   gate: *const f32, norm: *const f32, o: *mut f32, p: *mut u32, nh: c_int, t: c_int, eps: f32);
+                   gate: *const f32, norm: *const f32, o: *mut f32, p: *mut u32, nh: c_int, first: c_int, t: c_int, eps: f32);
     /// `n` words from page-locked host memory without the copy engine, whose queue may be full of experts.
     pull = nemo_pull(dst: *mut i32, host: *const i32, n: c_int);
     /// `gdp` for many rows: only the state after the last one is kept, as row 0 of the banks. aux [t][nh][12] is scratch, rows of `u` start at multiples of 16 bytes, `u` is overwritten.
@@ -814,7 +815,7 @@ wrap! {
     /// The rows' own keys, values and indexer keys (u: 256, 256 and 128 values, rows `ld` apart; the last normalised with `kw`, `kb`) into the caches at `*pos`; with `choose` != 0 also what
     /// the choice of the keys starts from: `x` [t][3072] normalised with `qw`, `qb` to `y` and `p` (see [`In`]), and the indexer's head weights hw [t][4] = iw x, `iw` [3072][4] in BF16.
     enter = nemo_enter(u: *const f32, ld: c_int, keys: *mut u16, vals: *mut u16, ik: *mut u16, kw: *const f32, kb: *const f32, x: *const f32, qw: *const f32, qb: *const f32, iw: *const u16, y: *mut f32,
-                       p: *mut u32, hw: *mut f32, pos: *const i32, t: c_int, choose: c_int, eps: f32);
+                       p: *mut u32, hw: *mut f32, pos: *const i32, first: c_int, t: c_int, choose: c_int, eps: f32);
     /// Embeddings of `tok` from the host's BF16 table, each `copies` times.
     embed = nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int);
     /// The drafter's residual: r (0 when `first`) + both cards' addends (+ `u` unless null). The exchange as in `gather`.
@@ -832,9 +833,9 @@ wrap! {
     /// `tmp`: `pick_words`; `most`: 0, or in tests a limit for the lists, which sends rows to the slow way.
     pick = nemo_pick(q: *const f32, w: *const f32, keys: *const u16, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, most: c_int, tmp: *mut u32);
     select = nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int);
-    attn = nemo_attn(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int);
+    attn = nemo_attn(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, first: c_int, t: c_int, k: c_int);
     /// The same on the tensor cores (NM78), for |keys| < 65504 / 2^`ke` and |values| < 65504 / 2^`ve`; `part`: [t][nh][parts][258], a part for every 128 keys of a row.
-    attn_tc = nemo_attn_tc(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, t: c_int, k: c_int, ke: c_int, ve: c_int);
+    attn_tc = nemo_attn_tc(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, first: c_int, t: c_int, k: c_int, ke: c_int, ve: c_int);
     /// Attention of a run of rows from position `pos` on, 8 heads each, over the keys they chose, on the tensor cores (NM89); limits as for `attn_tc`. `sel` [t][k]: a row's choice, for rows that see
     /// more than `k` positions (the others take all, theirs are not read). `o`, `oex`: rows of 2,048 values as `rows` leaves them. Working memory, t rounded up to 8: `list` [t][k], `nu` [t / 4].
     attn_run = nemo_attn_run(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, list: *mut u32, nu: *mut i32, o: *mut u32, oex: *mut i32, pos: c_int, t: c_int, k: c_int, ke: c_int, ve: c_int);

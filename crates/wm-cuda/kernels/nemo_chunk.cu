@@ -2004,9 +2004,9 @@ int nemo_hand(const uint32_t* lat, const int* ex, const int* uses, float* host, 
 }
 // As nemo_select, on the tensor cores: the k best of all keys up to each of t <= 32 rows' own. `score` [t][bound rounded up to 4], `tmp` (t rounded up to a power of two) x 264 words.
 // The caller vouches for keys below 2^(16 - KS) = 32.
-int nemo_amerge(const float* part, float* o, uint32_t* p, int parts, int nh, int t, void* s);
+int nemo_amerge(const float* part, float* o, uint32_t* p, int parts, int nh, int first, int t, void* s);
 // `nemo_attn` on the tensor cores: |keys| < 65504 / 2^ke, |values| < 65504 / 2^ve; `part` [t][nh][parts][258], parts >= the keys of a row / 128
-int nemo_attn_tc(const float* q, const uint16_t* keys, const uint16_t* vals, const int* sel, float* part, int parts, float* o, uint32_t* p, int nh, const int* pos, int bound, int t, int k, int ke, int ve,
+int nemo_attn_tc(const float* q, const uint16_t* keys, const uint16_t* vals, const int* sel, float* part, int parts, float* o, uint32_t* p, int nh, const int* pos, int bound, int first, int t, int k, int ke, int ve,
                  void* s) {
     const int n = sel ? k : bound, np = blocks(n, AK);
     if (np > parts || nh > AH || t < 1 || ke < -30 || ke > 60 || ve < -30 || ve > 60) return (int) cudaErrorInvalidValue;
@@ -2014,7 +2014,7 @@ int nemo_attn_tc(const float* q, const uint16_t* keys, const uint16_t* vals, con
     const float ks = ldexpf(0.0625f, -ke), vs = ldexpf(1.f / 16384.f, -ve);
     if (nh <= 8) attn_tc_k<1><<<dim3(t, np), 256, 0, AT(s)>>>(q, keys, vals, sel, part, nh, pos, k, np, both(ke), both(ve), ks, vs);
     else attn_tc_k<2><<<dim3(t, np), 256, 0, AT(s)>>>(q, keys, vals, sel, part, nh, pos, k, np, both(ke), both(ve), ks, vs);
-    return nemo_amerge(part, o, p, np, nh, t, s);
+    return nemo_amerge(part, o, p, np, nh, first, t, s);
 }
 // `more`: nullptr, or [t] times (2 LIST + 3) words: the choice from lists.
 int nemo_select_tc(const float* q, const float* w, const uint16_t* keys, float* score, int* sel, const int* pos, int bound, int t, int k, uint32_t* tmp, uint32_t* more, void* s) {

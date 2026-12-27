@@ -1096,6 +1096,15 @@ impl<'a> AnyEngine<'a> {
             _ => Err("this engine drafts between windows".into()),
         }
     }
+    /// NM126: a window of two conversations at once, of at most `nemo::JOINT` rows, left pending for both.
+    pub fn windows_drafting(&self, a: nemo::Wish<'_, '_, AnyState>, b: nemo::Wish<'_, '_, AnyState>) -> R<[nemo::Told; 2]> {
+        match (self, a.st, b.st) {
+            (AnyEngine::Nemo(en), AnyState::Nemo(x), AnyState::Nemo(y)) => {
+                en.steps(nemo::Wish { st: x, given: a.given, drafts: a.drafts, want: a.want, by: a.by }, nemo::Wish { st: y, given: b.given, drafts: b.drafts, want: b.want, by: b.by })
+            }
+            _ => Err("this engine takes one conversation a window".into()),
+        }
+    }
     /// E078: whether the engine has the MTP drafter (`WM_MTP`, H2 only).
     pub fn has_mtp(&self) -> bool {
         matches!(self, AnyEngine::Tp(en) if en.has_mtp())

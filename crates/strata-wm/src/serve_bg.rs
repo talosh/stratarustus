@@ -73,6 +73,26 @@ pub(super) enum Work {
     Gen { q: Req, seq: Vec<u32>, cur: Option<u32>, made: usize, rng: Rng, nd: Drafts, copier: Option<wm_engine::copy::Copier> },
 }
 
+/// What a job wrote with a window `win`: its session holds the rows that count, the job its new tokens; why it ends, if it does.
+fn wrote(held: &mut Vec<u32>, win: &[u32], toks: &[u32], (q, seq, cur, made, copier): (&Req, &mut Vec<u32>, &mut Option<u32>, &mut usize, &mut Option<wm_engine::copy::Copier>), max_ctx: usize) -> Option<&'static str> {
+    let keep = toks.len();
+    held.extend_from_slice(&win[..keep]);
+    seq.extend_from_slice(toks);
+    if let Some(c) = copier {
+        c.learn(keep - 1);
+        c.push(toks);
+    }
+    let tok = *toks.last().unwrap();
+    *cur = Some(tok);
+    *made += keep;
+    if lang().eos.contains(&tok) {
+        Some("stop")
+    } else if *made >= q.max_new || held.len() + 2 > max_ctx {
+        Some("length")
+    } else {
+        None
+    }
+}
 pub(super) struct Job {
     pub id: String,
     pub ids: Vec<u32>,
@@ -88,6 +108,9 @@ pub(super) struct Job {
 pub(super) struct Cfg {
     /// share of wall time background slices may take while the foreground decodes (0: none; idle time is always used)
     pub share: f64,
+    /// NM126, NemoChonk: a job that writes takes part in the foreground's windows (`WM_BG_JOINT=0`: slices of its own); with so many drafts
+    pub joint: bool,
+    pub joint_drafts: usize,
     /// background generation drafts and verifies like the foreground's
     pub spec: bool,
     /// prompt rows per background slice while the foreground decodes
@@ -140,6 +163,8 @@ impl Cfg {
         let num = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
         Cfg {
             share: num("WM_BG_SHARE", 0.25).clamp(0.0, 0.9),
+            joint: std::env::var("WM_BG_JOINT").as_deref() != Ok("0"),
+            joint_drafts: num("WM_BG_JOINT_DRAFTS", 2.0) as usize,
             // T050: speculative decoding for background jobs; on after Pascal (`WM_BG_SPEC=0` / `1`: never / always)
             spec: std::env::var("WM_BG_SPEC").ok().map_or(wm_engine::after_pascal(), |v| v != "0"),
             // T064: sm_70+ feeds a job in 512-row slices while the foreground decodes (4.2x the rows per decode tax of the
@@ -196,6 +221,8 @@ pub(super) struct Bg {
     pub bg_s: f64,
     /// counters for JS
     pub slices: u64,
+    /// windows shared with the foreground
+    pub joint: u64,
     pub adopted: u64,
     pub failed: u64,
     /// SC144-7: the reserve last given to the engine (bytes)
@@ -210,7 +237,7 @@ pub(super) struct Bg {
 
 impl Bg {
     pub fn new() -> Self {
-        Bg { cfg: Cfg::from_env(), pool: vec![], jobs: VecDeque::new(), next_sess: 1, mode: Mode::FullSpeed, fg_s: 0.0, bg_s: 0.0, slices: 0, adopted: 0, failed: 0, reserve_set: 0, piece: usize::MAX, last_fg: Instant::now(), reserve_until: None }
+        Bg { cfg: Cfg::from_env(), pool: vec![], jobs: VecDeque::new(), next_sess: 1, mode: Mode::FullSpeed, fg_s: 0.0, bg_s: 0.0, slices: 0, joint: 0, adopted: 0, failed: 0, reserve_set: 0, piece: usize::MAX, last_fg: Instant::now(), reserve_until: None }
     }
     fn sess_mut(&mut self, id: u64) -> Option<&mut Sess> {
         self.pool.iter_mut().find(|s| s.id == id)
@@ -402,7 +429,7 @@ impl Server<'_> {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "JS mode={} fg={} pool={} jobs={} share={} chunk={} free={free} slices={} adopted={} failed={}",
+            "JS mode={} fg={} pool={} jobs={} share={} chunk={} free={free} slices={} adopted={} failed={} joint={}",
             self.bg.label().name(),
             self.resident.len(),
             if pool.is_empty() { "-".into() } else { pool },
@@ -411,7 +438,8 @@ impl Server<'_> {
             self.bg.cfg.chunk,
             self.bg.slices,
             self.bg.adopted,
-            self.bg.failed
+            self.bg.failed,
+            self.bg.joint
         )
     }
 
@@ -829,22 +857,8 @@ impl Server<'_> {
             spec.window(en, st, &mut win, own, seq, &nd.qd, rng, &mut Lenient::default(), &mut None, &mut [0f64; 4])?.0
         };
         let keep = toks.len(); // the state holds win[..keep]
-        sess.held.extend_from_slice(&win[..keep]);
-        seq.extend_from_slice(&toks);
-        if let Some(c) = copier {
-            c.learn(keep - 1);
-            c.push(&toks);
-        }
         let tok = *toks.last().unwrap();
-        *cur = Some(tok);
-        *made += keep;
-        let end = if lang().eos.contains(&tok) {
-            Some("stop")
-        } else if *made >= q.max_new || sess.held.len() + 2 > self.max_ctx {
-            Some("length")
-        } else {
-            None
-        };
+        let end = wrote(&mut sess.held, &win, &toks, (q, seq, cur, made, copier), self.max_ctx);
         if end.is_none() && lim.depth > 0 && !inside {
             let w: &[u32] = if drafts.is_empty() { &[] } else { &win };
             nd.next(en, st, w, if drafts.is_empty() { 0 } else { keep }, tok, lim, dq.as_ref(), rng)?;
@@ -857,6 +871,51 @@ impl Server<'_> {
             self.bg_finish(j, fin);
         }
         Ok(())
+    }
+
+    /// Whether the job in front writes and may do so in the foreground's windows (NM126).
+    pub(super) fn bg_joins(&self) -> bool {
+        let (b, topk) = (&self.bg, std::env::var("WM_GPU_TOPK").as_deref() != Ok("0"));
+        b.cfg.joint && b.cfg.share > 0.0 && self.en.drafts_inside() && b.jobs.front().is_some_and(|j| match &j.work {
+            Work::Gen { q, cur: Some(_), .. } => q.logprobs < 0 && (q.fast() || topk) && b.pool.iter().any(|s| s.id == j.sess),
+            _ => false,
+        })
+    }
+    /// One window for the foreground's `fg` and the job in front; the foreground's tokens. None: there is no job that could join.
+    pub(super) fn bg_joint(&mut self, fg: Half) -> Result<Option<Vec<u32>>, String> {
+        if !self.bg_joins() {
+            return Ok(None);
+        }
+        let en = &self.en;
+        let bg = &mut self.bg;
+        let job = bg.jobs.front_mut().unwrap();
+        let sess = bg.pool.iter_mut().find(|s| s.id == job.sess).unwrap();
+        sess.used = Instant::now();
+        let Work::Gen { q, seq, cur, made, rng, copier, .. } = &mut job.work else { return Ok(None) };
+        let (fast, (_, dr)) = (q.fast(), drafts_as(q, true));
+        let room = (q.max_new - *made).min(self.max_ctx.saturating_sub(sess.held.len() + 2)).max(1);
+        let rows = wm_engine::nemo::JOINT - fg.win.len() - fg.own;
+        let depth = if bg.cfg.spec { Limits::of(q, false, self.depth, self.chain_min).depth } else { 0 };
+        let mut win = vec![cur.unwrap()];
+        if depth > 0 {
+            if copier.is_none() {
+                *copier = en.copier(seq);
+            }
+            let sizes: Vec<usize> = [3, 4, 6].into_iter().filter(|&n| n <= rows.min(room)).collect();
+            win.extend(copier.as_mut().map_or(vec![], |c| c.next(&sizes)));
+        }
+        let own = if win.len() == 1 { (room - 1).min(depth).min(bg.cfg.joint_drafts) } else { 0 };
+        let spec = Spec { q, fast, dev_top: !fast, lp: false, lenient: q.lenient.unwrap_or(0.0).clamp(0.0, 1.0) as f64, draft_temp: 0.0, draws: dr.as_ref() };
+        let [mine, toks] = Spec::joint(en, fg, Half { spec: &spec, st: &mut sess.st, win: &mut win, own, seq, rng, ln: &mut Lenient::default() })?;
+        let end = wrote(&mut sess.held, &win, &toks, (q, seq, cur, made, copier), self.max_ctx);
+        bg.joint += 1;
+        let lines: Vec<String> = toks.iter().map(|t| format!("JT {} {t}", job.id)).collect();
+        self.out.lines(&lines);
+        if let Some(fin) = end {
+            let j = self.bg.jobs.pop_front().unwrap();
+            self.bg_finish(j, fin);
+        }
+        Ok(Some(mine))
     }
 
     /// A foreground request begins: the busy-time counters restart (T065: with `carry`, the background's overshoot of the

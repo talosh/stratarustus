@@ -221,10 +221,10 @@ __device__ __forceinline__ float dot4(float4 a, float4 b) { return fmaf(a.x, b.x
 // u [T][ld]: q [nh][128], k [3][nh][128], v [3][nh][64], then gate [nh][64], alpha [nh], beta [3][nh], which have pointers of their own. Banks hold what the next window may start
 // from, after each row: cbank [rows][3][c] the convolution's three past inputs, oldest first, bank [rows][nh][64][128] the state. This one starts from what row step[2] of the last
 // one left; a thread has read its part of that before it writes. A block is a head, a warp 8 of its 64 state rows, a lane 4 of the 128 columns. A token takes one round of sums over
-// the columns, as in gdp_prep_k, whose unit vectors are here the plain ones with their lengths in the factors.
+// the columns, as in gdp_prep_k, whose unit vectors are here the plain ones with their lengths in the factors. Its first output row is row `first` of o or p (NM126).
 __global__ void __launch_bounds__(256) gdp_k(const float* __restrict__ u, int ld, const float* __restrict__ taps, float* __restrict__ cbank, const float* __restrict__ al, const float* __restrict__ be,
                                              const float* __restrict__ aw, const float* __restrict__ dt, float* __restrict__ bank, const int* __restrict__ step, const float* __restrict__ gate,
-                                             const float* __restrict__ norm, float* __restrict__ o, uint32_t* p, int nh, int t, float eps) {
+                                             const float* __restrict__ norm, float* __restrict__ o, uint32_t* p, int nh, int first, int t, float eps) {
     constexpr int G = 4, VEC = 4 * DK;   // tokens at a time; a head's channels of q and k
     __shared__ float4 X[G][4][DK / 4], C[8][8];
     __shared__ float V[G][HH][DV], F[G][16], O[G][DV], Q[G][2];
@@ -325,8 +325,8 @@ __global__ void __launch_bounds__(256) gdp_k(const float* __restrict__ u, int ld
         __syncthreads();
         if (mine < n) {
             const float v = bf(q * rsqrtf((Q[mine][0] + Q[mine][1]) / DV + eps) * on);
-            if (p) in8_put<1>(p, in8_sums(p, nh * DV, t), nh * DV, i + mine, oc / 32, &v);
-            else o[(size_t) (i + mine) * nh * DV + oc] = v;
+            if (p) in8_put<1>(p, in8_sums(p, nh * DV, first + t), nh * DV, first + i + mine, oc / 32, &v);
+            else o[(size_t) (first + i + mine) * nh * DV + oc] = v;
         }
         __syncthreads();
     }
@@ -470,7 +470,7 @@ __global__ void __launch_bounds__(256) put_k(const float* __restrict__ x, int ld
 // x [T][3072] normalised as in layer_norm_k; 2: hw [T][4], its heads' weights iw x, iw [3072][4] as BF16.
 struct Enter {
     const float* u; int ld; uint16_t *keys, *vals, *ik; const float *kw, *kb;
-    const float *x, *qw, *qb; const uint16_t* iw; float* y; uint32_t* p; float* hw; const int* at;
+    const float *x, *qw, *qb; const uint16_t* iw; float* y; uint32_t* p; float* hw; const int* at; int first;   // the row of y and p that row 0 goes to
 };
 __global__ void __launch_bounds__(256) enter_k(Enter e, int t, float eps) {
     __shared__ float sh[32];
@@ -501,8 +501,8 @@ __global__ void __launch_bounds__(256) enter_k(Enter e, int t, float eps) {
 #pragma unroll
         for (int j = 0; j < PER; ++j) {
             const float o = bf((v[j] - m) * inv * w[j] + b[j]);
-            if (e.y) e.y[(size_t) r * N + i + 256 * j] = o;
-            if (e.p) in8_put<1>(e.p, in8_sums(e.p, N, t), N, r, 8 * j + wid, &o);
+            if (e.y) e.y[(size_t) (e.first + r) * N + i + 256 * j] = o;
+            if (e.p) in8_put<1>(e.p, in8_sums(e.p, N, e.first + t), N, e.first + r, 8 * j + wid, &o);
         }
         return;
     }
@@ -665,7 +665,7 @@ __global__ void __launch_bounds__(256) avalue_k(const float* __restrict__ a, con
     o[d] = s;
     if (d == 0) o[AD] = m, o[AD + 1] = w;
 }
-__global__ void __launch_bounds__(256) amerge_k(const float* __restrict__ part, float* __restrict__ o, uint32_t* q, int parts, int nh, int t) {
+__global__ void __launch_bounds__(256) amerge_k(const float* __restrict__ part, float* __restrict__ o, uint32_t* q, int parts, int nh, int first, int t) {
     const int h = blockIdx.x, d = threadIdx.x;
     const float* p = part + (size_t) h * parts * PART;
     float m = -INFINITY, s = 0.f, w = 0.f;
@@ -677,8 +677,8 @@ __global__ void __launch_bounds__(256) amerge_k(const float* __restrict__ part, 
         s = fmaf(p[c * PART + d], e, s), w = fmaf(n, e, w);
     }
     const float v = bf(s / w);
-    if (q) in8_put<1>(q, in8_sums(q, nh * AD, t), nh * AD, h / nh, (h % nh * AD + d) / 32, &v);
-    else o[(size_t) h * AD + d] = v;
+    if (q) in8_put<1>(q, in8_sums(q, nh * AD, first + t), nh * AD, first + h / nh, (h % nh * AD + d) / 32, &v);
+    else o[(size_t) (first * nh + h) * AD + d] = v;
 }
 
 // ---- experts. For job i of `jobs` whose expert's W1 is at ids[i] (0xffff: none here): the up to four jobs w1_k does there at once, a byte each (255: none), or ~0 if an earlier
@@ -1209,8 +1209,9 @@ int nemo_matvec(const uint32_t* w, const uint8_t* sc, const float* x, float* y, 
     return (int) cudaGetLastError();
 }
 int nemo_gdp(float* u, int ld, const float* conv, float* cbank, const float* alpha, const float* beta, const float* a, const float* dt, float* sbank, const int* step, const float* gate,
-             const float* norm, float* o, uint32_t* p, int nh, int t, float eps, void* s) {
-    gdp_k<<<nh, 256, 0, AT(s)>>>(u, ld, conv, cbank, alpha, beta, a, dt, sbank, step, gate, norm, o, p, nh, t, eps);
+             const float* norm, float* o, uint32_t* p, int nh, int first, int t, float eps, void* s) {
+    if (p && first && first + t > 8) return (int) cudaErrorInvalidValue;   // `in8_sums` moves
+    gdp_k<<<nh, 256, 0, AT(s)>>>(u, ld, conv, cbank, alpha, beta, a, dt, sbank, step, gate, norm, o, p, nh, first, t, eps);
     return (int) cudaGetLastError();
 }
 int nemo_gdp_norm(float* o, const float* gate, int ld, const float* norm, int nh, int t, float eps, void* s) {
@@ -1242,8 +1243,9 @@ int nemo_put(const float* x, int ld, uint16_t* cache, const int* pos, int width,
 }
 // `choose`: more positions than are chosen, so what the choice needs is made too
 int nemo_enter(const float* u, int ld, uint16_t* keys, uint16_t* vals, uint16_t* ik, const float* kw, const float* kb, const float* x, const float* qw, const float* qb, const uint16_t* iw, float* y,
-               uint32_t* p, float* hw, const int* pos, int t, int choose, float eps, void* s) {
-    enter_k<<<dim3(t, choose ? 3 : 1), 256, 0, AT(s)>>>(Enter{u, ld, keys, vals, ik, kw, kb, x, qw, qb, iw, y, p, hw, pos}, t, eps);
+               uint32_t* p, float* hw, const int* pos, int first, int t, int choose, float eps, void* s) {
+    if (p && first && first + t > 8) return (int) cudaErrorInvalidValue;
+    enter_k<<<dim3(t, choose ? 3 : 1), 256, 0, AT(s)>>>(Enter{u, ld, keys, vals, ik, kw, kb, x, qw, qb, iw, y, p, hw, pos, first}, t, eps);
     return (int) cudaGetLastError();
 }
 // positions seen by rows pos .. pos + t - 1 (all of them while there are at most k); pos + t <= bound; score [t][stride], sel [t][k]
@@ -1255,18 +1257,18 @@ int nemo_select(const float* q, const float* w, const uint16_t* keys, float* sco
 }
 // sel null: every position up to the row's own. a [t][nh][stride], part [t nh][parts][258]
 // the parts of `t` rows' heads put together: `amerge_k`
-int nemo_amerge(const float* part, float* o, uint32_t* p, int parts, int nh, int t, void* s) {
-    amerge_k<<<nh * t, 256, 0, AT(s)>>>(part, o, p, parts, nh, t);
+int nemo_amerge(const float* part, float* o, uint32_t* p, int parts, int nh, int first, int t, void* s) {
+    if (p && first && first + t > 8) return (int) cudaErrorInvalidValue;
+    amerge_k<<<nh * t, 256, 0, AT(s)>>>(part, o, p, parts, nh, first, t);
     return (int) cudaGetLastError();
 }
 int nemo_attn(const float* q, const uint16_t* keys, const uint16_t* vals, const int* sel, float* a, int stride, float* part, int parts, float* o, uint32_t* p, int nh, const int* pos, int bound,
-              int t, int k, void* s) {
+              int first, int t, int k, void* s) {
     const int n = sel ? k : bound;
     if (stride < n) return (int) cudaErrorInvalidValue;
     ascore_k<<<dim3(blocks(n, 32), t), 256, 0, AT(s)>>>(q, keys, sel, a, nh, stride, pos, k);
     avalue_k<<<dim3(parts, nh * t), 256, 0, AT(s)>>>(a, vals, sel, part, nh, stride, pos, k, parts);
-    amerge_k<<<nh * t, 256, 0, AT(s)>>>(part, o, p, parts, nh, t);
-    return (int) cudaGetLastError();
+    return nemo_amerge(part, o, p, parts, nh, first, t, s);
 }
 int nemo_route(const float* logits, const float* bias, int* ids, float* w, int t, void* s) {
     route_k<4><<<blocks(t, 4), 256, 0, AT(s)>>>(logits, bias, ids, w, t, Follow{});

@@ -151,10 +151,10 @@ fn recurrence_split_over_two_cards() {
             unsafe {
                 let p = u.as_mut_ptr();
                 let (z, al) = (p.add(ch / 2), p.add(ch / 2 + 12 * 64));
-                k::gdp(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), o.as_mut_ptr(), null_mut(), 12, t as i32, 1e-5).unwrap();
+                k::gdp(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), o.as_mut_ptr(), null_mut(), 12, 0, t as i32, 1e-5).unwrap();
                 let p = u2.as_mut_ptr();
                 let (z, al) = (p.add(ch / 2), p.add(ch / 2 + 12 * 64));
-                k::gdp(p, ld as i32, w.0.as_ptr(), s2.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s2.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), zeros(t * 12 * 64).as_mut_ptr(), pk.as_mut_ptr(), 12, t as i32, 1e-5).unwrap();
+                k::gdp(p, ld as i32, w.0.as_ptr(), s2.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s2.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), zeros(t * 12 * 64).as_mut_ptr(), pk.as_mut_ptr(), 12, 0, t as i32, 1e-5).unwrap();
             }
             synchronize().unwrap();
             packed("recurrence", &pk, &o.to_vec().unwrap(), 12 * 64);
@@ -231,7 +231,7 @@ fn sparse_attention() {
         }
         let (dq, mut a, mut part, mut o) = (dev(&q), zeros(t * 16 * stride), zeros(t * 16 * 8 * 258), zeros(t * 4096));
         unsafe {
-            k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, o.as_mut_ptr(), null_mut(), 16, dp.as_ptr(), n as i32, t as i32, 2048).unwrap()
+            k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, o.as_mut_ptr(), null_mut(), 16, dp.as_ptr(), n as i32, 0, t as i32, 2048).unwrap()
         };
         let mut want = vec![];
         for i in 0..t {
@@ -254,7 +254,7 @@ fn sparse_attention() {
                 let q12: Vec<f32> = q.chunks(4096).flat_map(|r| r[..nh * 256].to_vec()).collect();
                 let (mut o2, mut part) = (zeros(t * nh * 256), zeros(t * nh * 16 * 258));
                 unsafe {
-                    k::attn_tc(dev(&q12).as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, part.as_mut_ptr(), 16, o2.as_mut_ptr(), null_mut(), nh as i32, dp.as_ptr(), n as i32, t as i32, 2048, fit(&keys), fit(&vals)).unwrap()
+                    k::attn_tc(dev(&q12).as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, part.as_mut_ptr(), 16, o2.as_mut_ptr(), null_mut(), nh as i32, dp.as_ptr(), n as i32, 0, t as i32, 2048, fit(&keys), fit(&vals)).unwrap()
                 };
                 let old: Vec<f32> = o.to_vec().unwrap().chunks(4096).flat_map(|r| r[..nh * 256].to_vec()).collect();
                 let new = o2.to_vec().unwrap();
@@ -267,10 +267,90 @@ fn sparse_attention() {
         if t <= 16 {
             let mut p = dev(&vec![0u32; k::wide_words(t)]);
             unsafe {
-                k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, null_mut(), p.as_mut_ptr(), 16, dp.as_ptr(), n as i32, t as i32, 2048).unwrap()
+                k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, null_mut(), p.as_mut_ptr(), 16, dp.as_ptr(), n as i32, 0, t as i32, 2048).unwrap()
             };
             packed("attention", &p, &o.to_vec().unwrap(), 4096);
         }
+    }
+}
+
+// rows of two conversations in one window (NM126): the second part's results land behind the first's. As the second part goes on where the first ends, both have to give the bits of one run
+#[test]
+fn parts_of_a_window() {
+    let Some(mut g) = start(31) else { return };
+    const NH: usize = 12;
+    let ch = NH * (4 * 128 + 3 * 64);
+    let ld = ch + NH * (64 + 1 + 3);
+    let (taps, aw, dt, gn) = (dev(&g.b(ch * 4, 0.7)), dev(&g.b(NH, -0.05).iter().map(|x| -x.abs()).collect::<Vec<_>>()), dev(&g.b(NH, 0.5)), dev(&g.b(NH * 64, 1.0)));
+    let (q, keys, vals) = (dev(&g.b(8 * 4096, 0.3)), g.b(3000 * 256, 1.0), g.b(3000 * 256, 1.0));
+    let (dk, dv) = (dev(&u16s(&keys)), dev(&u16s(&vals)));
+    let u = g.b(8 * ld, 1.5);
+    let (cb, sb) = (g.b(3 * ch, 1.0), g.b(NH * 64 * 128, 0.1));
+    const N: usize = 3072;
+    let (iu, x) = (dev(&g.b(8 * 640, 1.0)), dev(&g.b(8 * N, 1.0)));
+    let [kw, kb] = [g.b(128, 1.0), g.b(128, 0.2)].map(|v| dev(&v));
+    let [qw, qb] = [g.b(N, 1.0), g.b(N, 0.2)].map(|v| dev(&v));
+    let iw = dev(&u16s(&g.b(4 * N, 0.1)));
+    let fit = |v: &[f32]| (65504.0 / v.iter().fold(0f32, |m, x| m.max(x.abs()))).log2().floor() as i32;
+    for t in [2usize, 5, 8] {
+        let run = |cut: usize, packed: bool| {
+            let parts: Vec<(usize, usize)> = [(0, cut), (cut, t - cut)].into_iter().filter(|p| p.1 > 0).collect();
+            let mut out: Vec<Vec<u32>> = vec![];
+            let words = || dev(&vec![0u32; k::wide_words(8)]);
+            // the recurrence: banks after every row, the first at row 0
+            let (mut du, mut bank, mut state) = (dev(&u), zeros(9 * 3 * ch), zeros(9 * NH * 64 * 128));
+            bank.copy_from(&[&cb[..], &vec![0.0; 8 * 3 * ch]].concat()).unwrap();
+            state.copy_from(&[&sb[..], &vec![0.0; 8 * NH * 64 * 128]].concat()).unwrap();
+            let (mut o, mut p) = (zeros(8 * NH * 64), words());
+            let mut part = zeros(8 * 16 * 24 * 258);
+            let (mut o2, mut p2) = (zeros(8 * 4096), words());
+            let (mut ck, mut cv, mut ci) = (dev(&vec![0u16; 200 * 256]), dev(&vec![0u16; 200 * 256]), dev(&vec![0u16; 200 * 128]));
+            let (mut y, mut p3, mut hw) = (zeros(8 * N), words(), zeros(8 * 4));
+            for &(first, n) in &parts {
+                // the second part starts from the bank behind the first's last row
+                let step = dev(&[0i32, 0, first.max(1) as i32 - 1]);
+                let (at, near) = (dev(&[2500 + first as i32]), dev(&[100 + first as i32]));
+                let none = |b: bool| b == packed;
+                unsafe {
+                    let v = du.as_mut_ptr().add(first * ld);
+                    let (z, al) = (v.add(ch), v.add(ch + NH * 64));
+                    k::gdp(v, ld as i32, taps.as_ptr(), bank.as_mut_ptr(), al, al.add(NH), aw.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step.as_ptr(), z, gn.as_ptr(), o.as_mut_ptr(), if none(true) { p.as_mut_ptr() } else { null_mut() }, NH as i32, first as i32, n as i32, 1e-5).unwrap();
+                    let v = q.as_ptr().add(first * 4096);
+                    let (o2, p2) = (if packed { null_mut() } else { o2.as_mut_ptr() }, if packed { p2.as_mut_ptr() } else { null_mut() });
+                    if k::has_tc() {
+                        k::attn_tc(v, dk.as_ptr(), dv.as_ptr(), null(), part.as_mut_ptr(), 24, o2, p2, 16, at.as_ptr(), 2600, first as i32, n as i32, 2048, fit(&keys), fit(&vals)).unwrap();
+                    } else {
+                        let mut a = zeros(8 * 16 * 2624);
+                        k::attn(v, dk.as_ptr(), dv.as_ptr(), null(), a.as_mut_ptr(), 2624, part.as_mut_ptr(), 8, o2, p2, 16, at.as_ptr(), 2600, first as i32, n as i32, 2048).unwrap();
+                        synchronize().unwrap();
+                    }
+                    k::enter(iu.as_ptr().add(first * 640), 640, ck.as_mut_ptr(), cv.as_mut_ptr(), ci.as_mut_ptr(), kw.as_ptr(), kb.as_ptr(), x.as_ptr().add(first * N), qw.as_ptr(), qb.as_ptr(), iw.as_ptr(),
+                             if packed { null_mut() } else { y.as_mut_ptr() }, if packed { p3.as_mut_ptr() } else { null_mut() }, hw.as_mut_ptr().add(4 * first), near.as_ptr(), first as i32, n as i32, 1, 1e-6).unwrap();
+                }
+                synchronize().unwrap();
+            }
+            let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            if !packed {
+                out.push(bits(o.to_vec().unwrap()));
+            }
+            out.extend([p.to_vec().unwrap(), bits(o2.to_vec().unwrap()), p2.to_vec().unwrap(), bits(y.to_vec().unwrap()), p3.to_vec().unwrap(), bits(hw.to_vec().unwrap())]);
+            out.push([ck.to_vec().unwrap(), cv.to_vec().unwrap(), ci.to_vec().unwrap()].concat().into_iter().map(u32::from).collect());
+            // the state after the last row, wherever the part's banks put it
+            let last = parts.last().unwrap().1 - 1;
+            out.push(bits(state.to_vec().unwrap()[last * NH * 64 * 128..][..NH * 64 * 128].to_vec()));
+            out.push(bits(bank.to_vec().unwrap()[last * 3 * ch..][..3 * ch].to_vec()));
+            out
+        };
+        for packed in [false, true] {
+            let whole = run(t, packed);
+            assert!(whole.iter().map(|v| v.iter().filter(|x| **x != 0).count()).sum::<usize>() > 100_000, "something was computed");
+            for cut in 1..t {
+                for (i, (a, b)) in whole.iter().zip(&run(cut, packed)).enumerate() {
+                    assert!(a == b, "{t} rows cut at {cut}, packed {packed}: result {i} has other bits");
+                }
+            }
+        }
+        println!("{t} rows in two parts: the bits of one run");
     }
 }
 
@@ -294,7 +374,7 @@ fn rows_enter_the_caches() {
             unsafe {
                 let (pu, tt, l) = (u.as_ptr(), t as i32, ld as i32);
                 if new {
-                    k::enter(pu, l, keys.as_mut_ptr(), vals.as_mut_ptr(), ik.as_mut_ptr(), kw.as_ptr(), kb.as_ptr(), x.as_ptr(), qw.as_ptr(), qb.as_ptr(), iwx.as_ptr(), y.as_mut_ptr(), p.as_mut_ptr(), hw.as_mut_ptr(), at.as_ptr(), tt,
+                    k::enter(pu, l, keys.as_mut_ptr(), vals.as_mut_ptr(), ik.as_mut_ptr(), kw.as_ptr(), kb.as_ptr(), x.as_ptr(), qw.as_ptr(), qb.as_ptr(), iwx.as_ptr(), y.as_mut_ptr(), p.as_mut_ptr(), hw.as_mut_ptr(), at.as_ptr(), 0, tt,
                              choose as i32, 1e-6).unwrap();
                 } else {
                     k::put(pu, l, keys.as_mut_ptr(), at.as_ptr(), 256, tt).unwrap();
