@@ -29,13 +29,13 @@ Upstream on the same file and cards: 29-35 t/s, prompts 88-119 (NC4). Sampling w
   refused; a request waited 72 s for the third.
 - **Since 13:50:14 also server `52d42bddebee` (UR5K-23) and `STRATA_SEAMLESS_DROP_RATIO=2` (UR5K-25):** a request waits 2.1 s on average (4.2 before), a step of the agent takes 12 s (19; 16 s from 20:45 to 23:00, UR5K-34). 71 compactions to 23:48
   in 180-603 s; 25 were overtaken by bursts of reading or lost their update, and ended early: 70 s of waits an hour, the longest 118 s (#32) and 97 s (#71), two updates refused each.
-  **#35 and #67 recorded nothing: the agent's memory has gaps from 18:19 to 18:26 and from 23:02 to 23:08 (136 and 80 messages; UR5K-31, 33); #57 (21:36) lost 13 entries (UR5K-32).
+  **#35, #67 and #102 recorded next to nothing: the agent's memory has gaps from 18:19 to 18:26, 23:02 to 23:08 and on 27 December 03:51 to 03:59 (136, 80 and 135 messages; UR5K-31, 33, 37); #57 (21:36) lost 13 entries (UR5K-32).
   Since #66 (23:05) chatus's own messages stand among the standing instructions, which nothing can drop: at 03:10 on 27 December 102 entries, 6,000 words, more than the 4,915 of a whole memory; facts and decisions last one
   or two compactions (UR5K-36).** On 27 December at 01:43 a parked conversation was read again after a memory extraction: 70 s (UR5K-35). Every 3 hours chatus extracts memories (requests of 27,650, 2,649 and
   959 tokens at 16:17): the agent stood still for 41 s. One wait of 59 s at 13:57: a changed thinking level reads the whole conversation again. Back: the
   `.bak-5` files.
-- **Built, not in service:** engine `22e22daf0466`: a parked conversation also comes back for a prompt of its own length (UR5K-35). Server `1ecd5e0fde91`: only the user's words become standing instructions
-  (UR5K-36), an update that copies the memory is stopped, chatus's own messages are notices (UR5K-33), an entry is known by its text
+- **Built, not in service:** engine `22e22daf0466`: a parked conversation also comes back for a prompt of its own length (UR5K-35). Server `c1f95a48fee5`: only the user's words become standing instructions
+  (UR5K-36), an entry that does not end is stopped (UR5K-37), an update that copies the memory is stopped, chatus's own messages are notices (UR5K-33), an entry is known by its text
   (UR5K-32), updates that lose what is new are asked for again or go on (UR5K-31), reading goes on above URGENT (UR5K-29), updates that go astray are stopped (UR5K-28), a larger share for the background (UR5K-30), pieces of 2,048 tokens (UR5K-27),
   the changes asked for in the conversation the engine holds (UR5K-26). The last two wait for a test with the real model (6 minutes on the cards); the others need a restart of the service (about 40 s) and leave
   7 to 11 s of waits an hour in the replay of real requests (UR5K-30).

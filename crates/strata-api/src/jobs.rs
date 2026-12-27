@@ -1529,6 +1529,7 @@ impl Seamless {
                             memory::Stray::Same => "writes entries back as they were",
                             memory::Stray::Past => "counts on past the last entry",
                             memory::Stray::Copy => "writes the whole memory again",
+                            memory::Stray::Stuck => "does not get out of an entry",
                         },
                         j.tokens.len(),
                         memory::words(&text)

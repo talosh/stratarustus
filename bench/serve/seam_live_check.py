@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""UR5K-26, 28, 29, 31, 33: the changes to a memory are asked for in the conversation itself. Drives one server on the engine mock (`mock_jobs_engine.py`).
+"""UR5K-26, 28, 29, 31, 33, 36, 37: the changes to a memory are asked for in the conversation itself. Drives one server on the engine mock (`mock_jobs_engine.py`).
 
   1. the second compaction (the first writes a memory): its job must begin with the very prompt that was sent last, end with the question and no thought, and ban
      thoughts and tool calls; the memory made of the answer stands in the next prompt
@@ -132,9 +132,11 @@ check("and its answer is used", "Shelf 4 holds 52 crates" in last)
 ALOUD = "I need to go through the messages one by one and see which entries they change, and then think about what to write for each of them. " * 8
 SAME = "DROP 3\nSET 4: Shelf 2 holds 26 crates at 10:05Z.\nDROP 5\nSET 5: Shelf 3 holds 39 crates at 10:10Z.\nSET 6: list /data/shelves.txt\nSET 7: Use the long form.\n" + "SET 8: Moved crates are tagged.\n" * 9
 PAST = "".join(f"DROP {i}\n" for i in range(3, 400))
+STUCK = "DROP 3\nSET 9: Shelves by hour: " + "0, " * 600
 for name, first, kept, then in (("past", PAST, "", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nDROP 3\nSET 9: Shelf 5 is next, after check 12."),
                                 ("aloud", ALOUD, "", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nDROP 3\nSET 9: Shelf 5 is next, after check 12."),
-                                ("same", SAME, "DROP 3\n", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nSET 9: Shelf 5 is next, after check 12.")):
+                                ("same", SAME, "DROP 3\n", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nSET 9: Shelf 5 is next, after check 12."),
+                                ("stuck", STUCK, "DROP 3\n", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nSET 9: Shelf 5 is next, after check 12.")):
     L, ids = run(name, [MEMORY, first, then], MOCK_TOKEN_S="0.01")
     jobs = [i for i, l in enumerate(L) if l.startswith("JOB ") and " gen " in l]
     job, before = L[jobs[2]], [l for l in L[:jobs[2]] if l.startswith("GEN ")][-1]
@@ -143,7 +145,7 @@ for name, first, kept, then in (("past", PAST, "", " Facts: Shelf 4 holds 52 cra
     check(f"{name}: the job is stopped, the next one goes on from what was good", stopped == [L[jobs[1]].split()[1]] and tok.decode(ids(job)[-60:]).endswith("Changes to the memory:\n" + kept + "ADD"), repr(tok.decode(ids(job)[-12:])))
     check(f"{name}: in the conversation, behind its newest prompt", "logit_bias" in job and same >= len(ids(before)) - 6, f"{len(ids(job)) - same} tokens to read")
     last = tok.decode(ids([l for l in L if l.startswith("GEN ")][-1]))
-    check(f"{name}: both parts are in the memory", "Shelf 4 holds 52 crates" in last and "Shelf 5 is next" in last and "Shelf 1 holds" not in last and "Shelf 2 holds" in last and "go through the messages" not in last)
+    check(f"{name}: both parts are in the memory", "Shelf 4 holds 52 crates" in last and "Shelf 5 is next" in last and "Shelf 1 holds" not in last and "Shelf 2 holds" in last and "go through the messages" not in last and "by hour" not in last)
 
 L, ids = run("nothing", [MEMORY, "DROP 3", CHANGES])
 jobs = [l for l in L if l.startswith("JOB ") and " gen " in l]

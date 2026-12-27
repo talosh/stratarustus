@@ -717,14 +717,23 @@ pub enum Stray {
     Past,
     /// it drops (nearly) all there is, one number after the other, or adds `SAME` entries in a row that are there: it writes the memory again
     Copy,
+    /// it does not get out of an entry: more than `LONG` words, or the same few over and over
+    Stuck,
 }
 const ALOUD: usize = 60;
 const SAME: usize = 3;
+const LONG: usize = 400;
+
+/// Whether the last 48 whole words of `text` repeat with a period of at most 12.
+fn loops(text: &str) -> bool {
+    let end: Vec<&str> = text.split_whitespace().rev().skip(1).take(48).collect();
+    end.len() == 48 && (1..=12).any(|p| (p..48).all(|i| end[i] == end[i - p]))
+}
 
 /// UR5K-28: an update looked at while it is being written: has it gone astray, and the length of the part before that. Seen on 2026-12-26: 3,073 words of thinking
 /// in place of a list (212 s, refused); DROP 39, DROP 40 and so on to DROP 1459 for 75 entries (237 s, refused); 22 of 31 new texts that were the old ones (half of
 /// its 6,144 tokens). `all`: look for the last kind as well. And UR5K-33: DROP 1 to DROP 99 of 99 entries, then the old ones again until it was cut off; no update that
-/// was one dropped more than 64 % of the entries in one run.
+/// was one dropped more than 64 % of the entries in one run. And UR5K-37: one entry of 1,617 words, one piece 1,514 times over; no good one had more than 291.
 pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
     let old: Vec<String> = entries(shown, &[]).into_iter().filter(|e| e.1 && !says_none(&e.2)).map(|e| bare(&e.2).0).collect();
     let mut r = Reader::default();
@@ -735,10 +744,24 @@ pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
     let mut half: Option<(usize, usize)> = None;
     // `run`: where the DROPs at the end began, with their last number
     let (mut run, mut past): (Option<(usize, usize)>, usize) = (None, 0);
+    // the words of the newest entry with the lines under it, and `good` before it
+    let (mut long, mut before) = (0, 0);
     for line in text.split_inclusive('\n') {
         let from = at;
         at += line.len();
         let t = line.trim();
+        if !t.is_empty() {
+            let more = r.open && !t.starts_with(['-', '*']) && !names_change(t.trim_start_matches(['`', '>', ' ']));
+            if !more {
+                // a DROP right before it stands, unless it belongs to a SET of the same entry
+                let set = t.trim_start_matches(['-', '*', '`', '>', ' ']).strip_prefix("SET ").map(numbers).unwrap_or_default();
+                (long, before) = (0, half.filter(|h| !set.contains(&h.0)).map_or(good, |h| h.1));
+            }
+            long += t.split_whitespace().count();
+            if long > LONG {
+                return Some((Stray::Stuck, before));
+            }
+        }
         if let Some(rest) = t.trim_start_matches(['-', '*', '`', ' ']).strip_prefix("DROP ") {
             let named = numbers(rest);
             past += named.iter().filter(|&&n| n > old.len()).count();
@@ -801,7 +824,7 @@ pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
             return Some((Stray::Same, good));
         }
     }
-    None
+    loops(text).then_some((Stray::Stuck, before))
 }
 
 impl Changes {
@@ -1096,7 +1119,8 @@ mod tests {
         assert_eq!(astray(shown, &format!("{good}\n{aloud}\n"), false), Some((Stray::Aloud, good.len())));
         assert_eq!(astray(shown, &format!("{good}{aloud}{aloud}"), false), Some((Stray::Aloud, good.len())));
         // a remark, a long entry, a list under a section
-        let long = "seven ".repeat(90);
+        let many_words = |n: usize| (1..=n).map(|i| format!("w{i} ")).collect::<String>();
+        let long = many_words(90);
         let list = format!("ADD Tools:\n- {long}\n- {long}\n");
         for fine in [format!("Here are the changes, one a line.\n\n{good}"), format!("ADD Facts: {long}"), format!("SET 3: {long}\nDROP 4"), list, format!("1. DROP 2\n2. SET 3: {long}\n3. ADD Facts: {long}\n")] {
             assert_eq!(astray(shown, &fine, true), None, "{fine}");
@@ -1122,6 +1146,16 @@ mod tests {
         assert_eq!(astray(&many, &format!("DROP 1-26\nADD Facts: Six.\n{}", copies(1, 2)), false), None);
         assert_eq!(astray(&many, &format!("{good}DROP 1-20\n{}", copies(1, 3)), false), Some((Stray::Copy, good.len())));
         assert_eq!(astray(&many, &format!("{}{good}{}{good}", copies(1, 2), copies(3, 4)), false), None);
+        // an entry that does not end (UR5K-37): the same few words over and over, or far more than any entry needs; what came before it stays
+        for stuck in [format!("SET 3: by hour: {}", "0, ".repeat(60)), format!("ADD Facts: Six {}", "and so on, ".repeat(20)), format!("ADD Facts: {}", many_words(420)), format!("SET 3: {}\nDROP 4\n", many_words(420))] {
+            assert_eq!(astray(shown, &format!("{good}{stuck}"), false), Some((Stray::Stuck, good.len())), "{stuck}");
+        }
+        let zeros = "0, ".repeat(60);
+        assert_eq!(astray(shown, &format!("{good}DROP 4\nSET 3: {zeros}"), false), Some((Stray::Stuck, good.len() + 7)));
+        assert_eq!(astray(shown, &format!("{good}DROP 3\nSET 3: {zeros}"), false), Some((Stray::Stuck, good.len())));
+        for fine in [format!("ADD Facts: {}", many_words(380)), format!("SET 3: by hour: {}", (0..60).map(|i| format!("{}, ", i * i % 23)).collect::<String>()), format!("ADD Facts: {}\n", "0, ".repeat(30))] {
+            assert_eq!(astray(shown, &format!("{good}{fine}"), false), None, "{fine}");
+        }
         // the numbers of a list are no part of a change
         assert_eq!(changes("1. DROP 2\n2) SET 3: Two and a half.\n3. of them"), (vec![Change::Drop(vec![2]), Change::Set(3, "Two and a half.\n  3. of them".into())], 0));
     }
