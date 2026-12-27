@@ -18,8 +18,9 @@ export STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.45 STRATA_SEAMLESS_PACE
 # What: the first memory is written whole (prompt v2), later ones by their changes (EDIT); no tidying pass then. MEMORY=8192: up to 12,288 tokens; with half
 # of it the model had to cut a third of the memory at once and dropped facts and decisions (UR5K-15). LIVE=1 would ask for the changes in the conversation the engine
 # holds, so that only the question is read (5K-16K tokens, not 37K-57K): off, on the cards the model then wrote 5-7 new entries where it writes 18-39 from records (UR5K-26)
+# LESSONS=80: decisions and hypotheses that the model drops again and again stay while the memory is less than 80 % full (UR5K-42: 27 instead of 9 after 22 updates)
 # NOTICES: how messages begin that chatus sends in the user's role by itself (981 of 993 in one chat); none of them is a standing instruction (UR5K-33)
-export STRATA_SEAMLESS_MEMORY=8192 STRATA_SEAMLESS_PROMPT_FILE=$V/seamless_memory_v2.md STRATA_SEAMLESS_EDIT=1 STRATA_SEAMLESS_LIVE=0 STRATA_SEAMLESS_LEAVE_OUT=memory STRATA_SEAMLESS_NOTICES="[Event,[Scheduled message,[Continuous operation" STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=0
+export STRATA_SEAMLESS_MEMORY=8192 STRATA_SEAMLESS_PROMPT_FILE=$V/seamless_memory_v2.md STRATA_SEAMLESS_EDIT=1 STRATA_SEAMLESS_LIVE=0 STRATA_SEAMLESS_LEAVE_OUT=memory STRATA_SEAMLESS_NOTICES="[Event,[Scheduled message,[Continuous operation" STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=0 STRATA_SEAMLESS_LESSONS=80
 # The background reads its prompts in chunks between the foreground's tokens, not in windows of 8 tokens. Reading is three quarters of a compaction's engine time, and a chunk
 # copies the experts it lacks once: the longer, the cheaper (UR5K-41); a request or the end of the reply makes the engine drop one within a tenth of a second
 export WM_BG_WIN_ROWS=0 WM_BG_CHUNK=16384
