@@ -31,6 +31,7 @@ fn main() -> Result<(), String> {
         let t = Instant::now();
         let mut lq = vec![];
         for i in 0..own { lq.push(row(&mut q, other[head + i])?); }
+        println!("alone: of a window: launch, routings, experts, end, tier, capture {:.2?} ms", q.time.map(|v| 1e3 * v / own as f64));
         println!("alone: {long} tokens in {read:.2} s, {own} windows of one token in {:.2} s", t.elapsed().as_secs_f64());
         alone.push((row(&mut p, ids[head + long])?, lq));
     }
@@ -40,10 +41,19 @@ fn main() -> Result<(), String> {
     println!("alone, cut otherwise: the piece {:.4} apart, same token {}; the other, twice: at most {:.4} apart, {:.4} on average, {} of {} tokens the same", base.0, base.1,
         two.iter().fold(0.0, |m, x| x.0.max(m)), mean(&two.iter().map(|x| x.0).collect::<Vec<_>>()), two.iter().filter(|x| x.1).count(), two.len());
     // round 0: as the server does it; 1: another prompt is read in between as well, which borrows slots and moves experts; 2: the piece is dropped half way and read afresh
-    for round in 0..3 {
+    // SWEEP="A=1,B=2 C=3": only round 0, once by each setting, twice in turn
+    let sweep: Vec<String> = std::env::var("SWEEP").map_or(vec![], |v| v.split(',').map(String::from).collect());
+    let sets: Vec<Option<&String>> = if sweep.is_empty() { vec![None; 3] } else { sweep.iter().chain(sweep.iter().rev()).map(Some).collect() };
+    for (n, set) in sets.into_iter().enumerate() {
+        let round = if set.is_some() { 0 } else { n };
+        if let Some(s) = set {
+            println!("== {s}");
+            s.split_whitespace().filter_map(|v| v.split_once('=')).for_each(|(k, v)| std::env::set_var(k, v));
+        }
         let (mut p, mut q) = (start(&ids[..head])?, start(&other[..head])?);
         let (mut i, mut blocks, mut worst, mut same, mut longest, mut ds) = (0, 0, 0f64, 0, 0f64, vec![]);
-        let (t, mut own_s) = (Instant::now(), 0.0);
+        let (t, mut own_s, mut by) = (Instant::now(), 0.0, vec![0f64; wins]);
+        q.time = [0.0; 6];
         while en.read_part(&mut p, &ids[head..head + long], &mut || true)?.is_none() {
             blocks += 1;
             let t = Instant::now();
@@ -55,10 +65,11 @@ fn main() -> Result<(), String> {
                 en.settle(&mut p)?;
                 println!("dropped: {:?}", p.given_up.take());
             }
-            for _ in 0..wins.min(own - i) {
+            for at in 0..wins.min(own - i) {
                 let t = Instant::now();
                 let l = row(&mut q, other[head + i])?;
                 longest = longest.max(t.elapsed().as_secs_f64());
+                by[at] += t.elapsed().as_secs_f64();
                 let (d, s) = far(&l, &alone[0].1[i]);
                 ds.push(d);
                 (worst, same, i) = (worst.max(d), same + s as usize, i + 1);
@@ -67,6 +78,7 @@ fn main() -> Result<(), String> {
         }
         let l = row(&mut p, ids[head + long])?;
         let (d, s) = far(&l, &alone[0].0);
+        println!("round {round}: ms of the windows after a stop, the first first: {:.1?}; of one: launch, routings, experts, end, tier, capture {:.2?}", by.iter().map(|v| 1e3 * v / blocks.max(1) as f64).collect::<Vec<_>>(), q.time.map(|v| 1e3 * v / i.max(1) as f64));
         println!("round {round}: {blocks} stops, {:.2} s in all, {own_s:.2} of them the other's {i} windows (longest {:.0} ms); the piece {d:.4} apart, same token {s}; the other at most {worst:.4} apart, {:.4} on average, {same} of {i} tokens the same", t.elapsed().as_secs_f64(), 1e3 * longest, mean(&ds));
     }
     Ok(())

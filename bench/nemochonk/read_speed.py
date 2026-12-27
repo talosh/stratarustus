@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """A sampled reply beside a job that reads (a compaction): how fast is the reply, how long does it stand still, when is the job through? (NM127)
-read_speed.py SERVER IDS_FILE SETTINGS [ROUNDS] [REPLIES]    SETTINGS "A=1,A=2 B=3": each a start of its own, taken in turn (A B B A ..); environment as for giveup.sh"""
+read_speed.py SERVER IDS_FILE SETTINGS [ROUNDS] [REPLIES]    SETTINGS "A=1,A=2 B=3": each a start of its own, taken in turn (A B B A ..); environment as for giveup.sh; ERR=FILE keeps what the last engine said (WM_BG_TRACE=1: each slice)"""
 import glob, os, queue, re, subprocess, sys, tempfile, threading, time
 exe, ids, sets = sys.argv[1], [int(x) for x in re.findall(r"\d+", open(sys.argv[2]).read())], sys.argv[3].split(","); R, K = [int(x) for x in sys.argv[4:]] + [2, 4][len(sys.argv) - 4:]
 M = os.environ["MODELS"]; FG, BG = int(os.environ.get("FG", 12000)), int(os.environ.get("BG", 40000)); res = {s: [] for s in sets}
 KEYS = "temperature=1.0 top_k=64 top_p=1.0 min_p=0.005"
 def run(s):
-    U = tempfile.NamedTemporaryFile(); U.write(open(os.environ["WM_NEMO_USES"], "rb").read()); U.flush(); Q, J = queue.Queue(), queue.Queue(); err = tempfile.TemporaryFile("w+")
+    U = tempfile.NamedTemporaryFile(); U.write(open(os.environ["WM_NEMO_USES"], "rb").read()); U.flush(); Q, J = queue.Queue(), queue.Queue(); err = open(os.environ["ERR"], "w+") if "ERR" in os.environ else tempfile.TemporaryFile("w+")
     env = dict(os.environ, WM_NEMO_USES=U.name, **dict(x.split("=") for x in s.split()))
     p = subprocess.Popen([exe, "--serve", "--no-embed", "--max-context", "65536", "--model-name", "nemochonk"] + sorted(glob.glob(M + "/NemoChonk*.gguf")) + glob.glob(M + "/mtp-NemoChonk*.gguf"),
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True, env=env, bufsize=1)
@@ -33,7 +33,7 @@ def run(s):
             if w[0] in ("JDONE", "JERR"): break
         if w[0] == "JERR": err.seek(0); raise SystemExit(" ".join(w) + "\n" + err.read()[-2000:])
         gaps = sorted(y - x for x, y in zip(at, at[1:]))
-        if len(at) > 150: v.append((len(at) / (at[-1] - at[0]), 1e3 * gaps[-1], at[0] - g, z - t, fed / (at[-1] - t)))
-    send("QUIT"); p.wait(30); res[s] += v; print("%-44s reply t/s, longest gap ms, first token s, job done s, read t/s meanwhile: %s" % (s, " | ".join("%.0f %.0f %.2f %.1f %.0f" % x for x in v)), flush=True)
+        if len(at) > 150: v.append((len(at) / (at[-1] - at[0]), 1e3 * gaps[-1], at[0] - g, z - t, fed / (at[-1] - t), 1e3 * (at[-1] - at[0]) / max(1, len(at) - 1 - int(d[6]))))
+    send("QUIT"); p.wait(30); res[s] += v; print("%-44s reply t/s, longest gap ms, first token s, job done s, read t/s meanwhile, ms a window with all pauses: %s" % (s, " | ".join("%.0f %.0f %.2f %.1f %.0f %.2f" % x for x in v)), flush=True)
 for i in range(R): [run(s) for s in (sets if i % 2 == 0 else sets[::-1])]
-for s, v in res.items(): print("== %-41s mean of %d: reply %.1f t/s, longest gap %.0f ms, first token %.2f s, job done after %.1f s, read meanwhile %.0f t/s" % (s, len(v), *(sum(x[k] for x in v) / max(1, len(v)) for k in range(5))))
+for s, v in res.items(): print("== %-41s mean of %d: reply %.1f t/s, longest gap %.0f ms, first token %.2f s, job done after %.1f s, read meanwhile %.0f t/s, %.2f ms a window with all pauses" % (s, len(v), *(sum(x[k] for x in v) / max(1, len(v)) for k in range(6))))

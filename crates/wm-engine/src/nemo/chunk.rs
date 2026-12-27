@@ -24,6 +24,11 @@ const ROWS: usize = 32;
 const PLACES: usize = 4;
 const ACT: usize = 4096;
 const BATCHES: usize = 12;
+/// Parts of the staging ring for a chunk of `n` tokens. The slots it borrows cost the experts that leave them, and they have to come back afterwards: a short chunk needs few
+/// (NM130; `WM_NEMO_RING`: for chunks of up to 512 tokens).
+fn parts(n: usize) -> usize {
+    if n > 512 { BATCHES } else { std::env::var("WM_NEMO_RING").ok().and_then(|v| v.parse().ok()).unwrap_or(6).clamp(2, BATCHES) }
+}
 const BATCH: usize = 16;
 /// Uses the CPU computes in a layer at most.
 const CPU: usize = 1024;
@@ -270,6 +275,8 @@ struct Ring {
     /// batches whose copies and `here` have been issued
     issued: [AtomicUsize; 2],
     failed: AtomicBool,
+    /// how many parts are in use: changes only between pieces, when nothing is on its way and every event stands for all the slots' earlier uses
+    parts: AtomicUsize,
 }
 // SAFETY: events may be used from any thread; who records and who waits is ordered by the channel and by `issued`
 unsafe impl Send for Ring {}
@@ -288,7 +295,7 @@ impl Stager {
             en.on(c)?;
             (0..BATCHES).map(|_| Event::new().map_err(e)).collect()
         };
-        let ring = Arc::new(Ring { here: [evs(0)?, evs(1)?], used: [evs(0)?, evs(1)?], issued: Default::default(), failed: AtomicBool::new(false) });
+        let ring = Arc::new(Ring { here: [evs(0)?, evs(1)?], used: [evs(0)?, evs(1)?], issued: Default::default(), failed: AtomicBool::new(false), parts: AtomicUsize::new(BATCHES) });
         let (mut jobs, mut threads) = (vec![], vec![]);
         for c in 0..2 {
             let (tx, rx) = channel::<Batch>();
@@ -296,7 +303,8 @@ impl Stager {
             jobs.push(tx);
             threads.push(std::thread::spawn(move || {
                 for (b, list) in rx {
-                    if let Err(m) = mv.batch(c, &list, &ring.used[c][b % BATCHES], &ring.here[c][b % BATCHES]) {
+                    let at = b % ring.parts.load(Acquire);
+                    if let Err(m) = mv.batch(c, &list, &ring.used[c][at], &ring.here[c][at]) {
                         eprintln!("[nemo] staging experts: {m}");
                         ring.failed.store(true, Release);
                     }
@@ -306,12 +314,15 @@ impl Stager {
         }
         Ok(Stager { ring, sent: AtomicUsize::new(0), jobs, threads })
     }
-    /// The number that the next batch gets: batch b uses part b % BATCHES of the ring. Only `send` counts on, so no number comes twice while the threads live, which know a batch by it:
+    /// The number that the next batch gets: batch b uses part b % `parts` of the ring. Only `send` counts on, so no number comes twice while the threads live, which know a batch by it:
     /// they outlive a prompt (NM96) and chunks that are given up with batches on their way (UR5K-40).
     fn next(&self) -> usize {
         self.sent.load(Relaxed)
     }
-    /// Copies the next batch as soon as the cards are done with what was in its place: all uses of the one `BATCHES` before it have been launched.
+    fn parts(&self) -> usize {
+        self.ring.parts.load(Acquire)
+    }
+    /// Copies the next batch as soon as the cards are done with what was in its place: all uses of the one `parts` before it have been launched.
     fn send(&self, list: &[(usize, usize)]) {
         let b = self.next();
         // the threads end only after `jobs` is dropped
@@ -332,7 +343,7 @@ impl Stager {
         if self.ring.failed.load(Acquire) {
             return Err("copying an expert into VRAM failed".into());
         }
-        self.ring.here[c][b % BATCHES].wait().map_err(e)
+        self.ring.here[c][b % self.parts()].wait().map_err(e)
     }
 }
 impl Drop for Stager {
@@ -384,6 +395,8 @@ pub struct Piece {
     toks: Vec<u32>,
     /// it has waited between blocks
     waited: bool,
+    /// it has, since the last block
+    paused: bool,
     /// `Tier::gone` when experts were last copied ahead
     gone: usize,
     devs: [i32; 2],
@@ -450,6 +463,9 @@ struct Reader<'a> {
     /// experts of the next MoE layer that are on their way already, and their slots
     ahead: Vec<(usize, usize, usize)>,
     guess: bool,
+    /// the copies for the next MoE layer start with the next block; the layer they are for
+    later: bool,
+    due: Option<usize>,
     /// the choice of keys goes many rows at a time (`k::pick`; WM_NEMO_PICK=0: `k::select_tc`), in that many words of `inner`
     picks: bool,
     words: usize,
@@ -522,7 +538,7 @@ impl<'a> Nemo<'a> {
     }
     /// Slots that chunks of `n` tokens borrow, on each card.
     fn loan(&self, st: &State, n: usize) -> usize {
-        self.plan_desk(st, n, 0).1.div_ceil(SLOT) + BATCHES * BATCH
+        self.plan_desk(st, n, 0).1.div_ceil(SLOT) + parts(n) * BATCH
     }
     /// How many tokens of a prompt to read at once: a chunk copies the experts it lacks once, so the fewer chunks the better, but its memory comes from the experts, which keep
     /// at least half of what they have (NM94). WM_NEMO_CHUNK=N: at most N.
@@ -550,9 +566,11 @@ impl<'a> Nemo<'a> {
         }
         self.unpark(st)?;
         self.names.lock().unwrap().see(toks);
-        // tests: with WM_SMS=48 WM_NEMO_SLOTS=7503 two RTX 6000s are close to two RTX 5000s
-        let _weights = self.weigh(1 << 30)?;
+        let t0 = Instant::now();
         let mut p = self.open(st, chunk.min(toks.len()).next_multiple_of(ROWS))?;
+        // tests: with WM_SMS=48 WM_NEMO_SLOTS=7503 two RTX 6000s are close to two RTX 5000s. Never while a kit goes or comes: freeing page-locked memory waits for every kernel
+        let opened = t0.elapsed();
+        let weights = self.weigh(1 << 30)?;
         let mut done = 0;
         for t in toks.chunks(p.n) {
             while !self.go_on(st, &mut p, t)? {
@@ -560,12 +578,19 @@ impl<'a> Nemo<'a> {
                 if !tell.as_mut().is_none_or(|f| f(done + t.len() * b / BLOCKS)) {
                     self.undo(st, &mut p)?;
                     st.given_up = Some((t.len(), b));
+                    drop(weights);
                     return Ok((done, self.close(p)?));
                 }
             }
             done += t.len();
         }
-        Ok((done, self.close(p)?))
+        drop(weights);
+        let read = t0.elapsed();
+        let stat = self.close(p)?;
+        if std::env::var("WM_NEMO_TELL").is_ok() {
+            eprintln!("[nemo] {} tokens at {}: borrowed after {:.1?}, read after {read:.1?}, given back after {:.1?}; {stat:.2?}", toks.len(), st.pos, opened, t0.elapsed());
+        }
+        Ok((done, stat))
     }
     /// Reads `toks` as one piece, or goes on with it, until it is read (its tokens) or `stop` says so after a block (`None`). Then the piece waits in the conversation: the same call goes on,
     /// anything else done with this conversation drops it. Other conversations may do whatever they like in between.
@@ -586,19 +611,22 @@ impl<'a> Nemo<'a> {
                 p
             }
         };
-        let _weights = self.weigh(1 << 30)?;
+        let weights = self.weigh(1 << 30)?;
         loop {
             if self.go_on(st, &mut p, toks)? {
+                drop(weights);
                 self.close(p)?;
                 return Ok(Some(toks.len()));
             }
             if stop() {
-                // what comes next has the cards to itself, and its time is its own
+                // what comes next has the cards to itself, and its time is its own (WM_NEMO_ALONE_AFTER=0: it starts behind what is still launched)
                 for c in 0..2 {
-                    self.on(c)?;
-                    cu::stream_synchronize().map_err(e)?;
+                    if cu::on("WM_NEMO_ALONE_AFTER") {
+                        self.on(c)?;
+                        cu::stream_synchronize().map_err(e)?;
+                    }
                 }
-                p.waited = true;
+                (p.waited, p.paused) = (true, true);
                 st.piece = Some(Box::new(p));
                 return Ok(None);
             }
@@ -618,12 +646,12 @@ impl<'a> Nemo<'a> {
     }
     /// Memory and threads for chunks of `n` tokens.
     fn open(&self, st: &State, n: usize) -> R<Piece> {
-        let (run, slots) = (run_of(n), self.loan(st, n));
+        let (run, slots, parts) = (run_of(n), self.loan(st, n), parts(n));
         let mut tier = self.tier.lock().unwrap();
         let loan = tier.lend(slots, false)?;
         let first = loan.at.0;
         let rd = (|| {
-        let [(d0, _, picks), (d1, ..)] = [0, 1].map(|c| self.plan_desk(st, n, self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2)));
+        let [(d0, _, picks), (d1, ..)] = [0, 1].map(|c| self.plan_desk(st, n, self.pool[c] + (first + 2 * parts * BATCH) * (SLOT / 2)));
         let desk = [d0, d1];
         let kit = {
             let mut kits = self.kit.lock().unwrap();
@@ -639,6 +667,8 @@ impl<'a> Nemo<'a> {
                 }
             }
         };
+        kit.copies.drain();
+        kit.copies.ring.parts.store(parts, Release);
         // what other streams put into the slots comes behind the experts that have to leave them
         for c in 0..2 {
             self.on(c)?;
@@ -655,14 +685,14 @@ impl<'a> Nemo<'a> {
             cu::aux_stream(k).map_err(e)
         };
         let solve = k::has_tc() && std::env::var("WM_NEMO_GDP").as_deref() != Ok("0");
-        let rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self.forever(), desk, kit, stage: first, place: 0, ahead: vec![], picks, words: inner_words(n), guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), mine: (0, 0), down: [side(0, 2)?, side(1, 2)?], split: split(n) > 0, stat: Read::default() };
+        let rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self.forever(), desk, kit, stage: first, place: 0, ahead: vec![], picks, words: inner_words(n), later: false, due: None, guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), mine: (0, 0), down: [side(0, 2)?, side(1, 2)?], split: split(n) > 0, stat: Read::default() };
             atom(&rd.kit.host.late, 0).store(0, Relaxed);
             Ok(rd)
         })();
         match rd {
             Ok(rd) => {
                 tier.busy.fetch_add(1, AcqRel);
-                Ok(Piece { rd: Some(rd), n, at: None, toks: vec![], waited: false, gone: tier.gone, devs: self.devs, busy: tier.busy.clone(), _loan: loan })
+                Ok(Piece { rd: Some(rd), n, at: None, toks: vec![], waited: false, paused: false, gone: tier.gone, devs: self.devs, busy: tier.busy.clone(), _loan: loan })
             }
             Err(m) => {
                 drop(loan);
@@ -685,6 +715,11 @@ impl<'a> Nemo<'a> {
                 rd.ahead.clear();
             }
             let u = p.at.as_mut().unwrap();
+            // where it has just waited it will wait again: the reply's window would stand in line behind copies for the next block (NM132; WM_NEMO_LATER=0: it does)
+            rd.later = std::mem::take(&mut p.paused) && cu::on("WM_NEMO_LATER");
+            if let Some(layer) = rd.due.take() {
+                rd.prefetch(&tier, layer, toks.len())?;
+            }
             rd.block(st, &tier, u, p.n)?;
             p.gone = tier.gone;
             if u.b < BLOCKS {
@@ -990,7 +1025,12 @@ impl Reader<'_> {
                 debug_assert!(p.sent == p.copies.len());
                 u.layer += 1;
                 if u.layer < en.layers() {
-                    self.prefetch(tier, u.layer, len)?;
+                    if self.later {
+                        self.ahead.clear();
+                        self.due = Some(u.layer);
+                    } else {
+                        self.prefetch(tier, u.layer, len)?;
+                    }
                 }
                 self.few(len)?;
                 self.sums(b, &subs)?;
@@ -1187,10 +1227,10 @@ impl Reader<'_> {
         if !self.guess {
             return Ok(());
         }
-        let list = tier.likely(layer, len, self.least, BATCHES * BATCH);
+        let list = tier.likely(layer, len, self.least, self.kit.copies.parts() * BATCH);
         for l in list.chunks(BATCH) {
             let b = self.kit.copies.next();
-            let slot = |j: usize| b % BATCHES * BATCH + j;
+            let slot = |j: usize| b % self.kit.copies.parts() * BATCH + j;
             self.kit.copies.send(&l.iter().enumerate().flat_map(|(j, &x)| tier.staged(layer * EXPERTS + x, self.stage, slot(j)).1).collect::<Vec<_>>());
             self.ahead.extend(l.iter().enumerate().map(|(j, &x)| (x, slot(j), b)));
         }
@@ -1249,7 +1289,7 @@ impl Reader<'_> {
         self.stat.halves = [self.stat.halves[0] + own.len() - parts_at, self.stat.halves[1] + miss.iter().filter(|&&x| tier.up(layer * EXPERTS + x).is_some()).count()];
         let staged = self.ahead.iter().filter(|a| count[a.0] > 0).count();
         order.extend(self.ahead.iter().filter(|a| count[a.0] > 0).map(|&(x, s, b)| (x, s, Some(b))));
-        order.extend(miss.iter().enumerate().map(|(j, &x)| (x, (next + j / BATCH) % BATCHES * BATCH + j % BATCH, Some(next + j / BATCH))));
+        order.extend(miss.iter().enumerate().map(|(j, &x)| (x, (next + j / BATCH) % self.kit.copies.parts() * BATCH + j % BATCH, Some(next + j / BATCH))));
         let copies: Vec<Vec<(usize, usize)>> = order[order.len() - miss.len()..].chunks(BATCH).map(|l| l.iter().flat_map(|o| tier.staged(layer * EXPERTS + o.0, self.stage, o.1).1).collect()).collect();
         self.stat.experts += order.len();
         self.stat.copied += miss.len() + staged;
@@ -1357,7 +1397,7 @@ impl Reader<'_> {
     unsafe fn call(&mut self, p: &mut Plan, end: usize) -> R<bool> {
         let Some(call) = p.calls.get(p.at).filter(|c| c.batch.is_none_or(|b| b < end)) else { return Ok(false) };
         // a batch may take the place of one whose calls are all launched
-        while p.sent < p.copies.len() && p.next + p.sent < call.batch.unwrap_or(p.first) + BATCHES {
+        while p.sent < p.copies.len() && p.next + p.sent < call.batch.unwrap_or(p.first) + self.kit.copies.parts() {
             debug_assert!(self.kit.copies.next() == p.next + p.sent);
             self.kit.copies.send(&p.copies[p.sent]);
             p.sent += 1;
@@ -1370,7 +1410,7 @@ impl Reader<'_> {
             }
             k::chunk_experts(self.en.pool[c] as *const u8, d.items.add(call.items.start), d.uses, call.base as i32, d.lat_h, d.lat_ex, d.inner, d.out, FF as i32, call.items.len() as i32, call.n64 as i32, mp(&self.kit.host.late, 0)).map_err(e)?;
             if let Some(b) = call.batch.filter(|_| p.calls.get(p.at + 1).is_none_or(|n| n.batch != call.batch)) {
-                self.kit.copies.ring.used[c][b % BATCHES].record().map_err(e)?;
+                self.kit.copies.ring.used[c][b % self.kit.copies.parts()].record().map_err(e)?;
             }
         }
         p.at += 1;

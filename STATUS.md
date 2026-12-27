@@ -5,7 +5,10 @@
 **2026-12-27, a compaction's reading waits for the reply (NM127, on `nemo-engine`; contains UR5K-41 to UR5K-43):**
 - **A background piece waits after any of the model's 40 blocks**, so the reply goes on in between: longest pause 0.14 to 0.16 s instead of 1.2 (pieces of 4,096) or up to 3.5 (16,384), and a request no longer throws a piece away.
   `WM_BG_LONG` (16384): the length of such pieces, 0: as before; then `WM_BG_CHUNK` counts again beside a reply. `WM_NEMO_HOLD` is gone.
-- **It reads twice as much in the same time, so it needs a smaller share:** at 0.25 to 0.33 the reply is as fast as before or faster and the job done sooner; at 0.5 the reply is slower. Single runs, not yet in turns, not yet on RTX 5000s.
+- **Measured as RTX 5000s, in turns, against what is in service there** (pieces of 16,384 in one go, share 0.45): longest pause 3.85 -> 0.20 s, sampled reply 64 -> 77 t/s, a job of 40,000 tokens done after 16.5 -> 16.1 s,
+  with a **share of 0.25** (0.33: 69 t/s, 0.45: 58). `WM_BG_LONG=8192`: pauses of 0.06 instead of 0.1 s, reading costs 14 % more.
+- **The reply does not stand in line behind the piece's copies any more (NM132):** first window after a pause 27 -> 14 ms, reply and piece together -8 % (as RTX 5000s 43 -> 23 ms at the longest, -2 %).
+- **Short additions borrow fewer slots (NM130):** addition and reply together -1.2 to -1.7 %.
 - Checked: unit tests (engine 14, server 25), prompts in chunks as in windows, repeated windows the same to the bit, `nemo_pause`, reference 29 of 30 tokens, `serve_check.py`, interrupted pieces (`giveup.sh`) alone and beside 24 threads, Qwen4 10 of 10, no AVX; the kernels are those of 13af298.
   `bg_check.py`: one of its comparisons failed in the first run, not in the second, and not in 24 conversations of `afterjob.py` made to provoke it (NM127).
 

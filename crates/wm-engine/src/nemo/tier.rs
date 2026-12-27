@@ -485,7 +485,8 @@ impl Tier {
         }
         self.tokens += rows as f32;
         self.arrivals()?;
-        if self.busy.load(Acquire) > 0 {
+        // WM_NEMO_STAY=0: what a reply needs may replace others beside a waiting piece too
+        if self.busy.load(Acquire) > 0 && cu::on("WM_NEMO_STAY") {
             // only empty places are filled
             return self.fill(REFILL);
         }
