@@ -54,6 +54,7 @@ impl Nemo<'_> {
     }
     /// Empties the conversation; what it had grown by goes back to the experts.
     pub fn reset(&self, st: &mut State) -> R<()> {
+        self.settle(st)?;
         let cap = roomy(0, st.most);
         if st.cap > cap || st.aside.is_some() {
             st.graphs.clear();
@@ -111,6 +112,17 @@ impl Nemo<'_> {
             }
         }
         Ok(done)
+    }
+    /// Reads the next piece of `toks`, at most `most` tokens, until `stop` says so after a block: the tokens read, 0 if the piece waits (`read_part`; the same call goes on with it).
+    pub fn feed_part(&self, st: &mut State, toks: &[u32], most: usize, stop: &mut dyn FnMut() -> bool) -> R<usize> {
+        if toks.len() < SHORT || !self.reads_chunks() {
+            return self.feed(st, toks, &mut |_| true);
+        }
+        let n = match st.reading() {
+            Some((n, _)) if n <= toks.len() => n,
+            _ => piece(toks.len(), most.min(self.longest(st))),
+        };
+        Ok(self.read_part(st, &toks[..n], stop)?.unwrap_or(0))
     }
     /// A window of `given` tokens with up to `drafts` of the drafter's behind the only one; its tokens, each row's best token or likely ones. `State::keep` must follow.
     /// `by`: chooses the drafts.
@@ -195,6 +207,7 @@ impl Nemo<'_> {
     }
     /// Moves the conversation to RAM and gives its slots back to the experts; whatever comes next brings it back. False: too little RAM.
     pub fn park(&self, st: &mut State) -> R<bool> {
+        self.settle(st)?;
         if st.aside.is_some() {
             return Ok(true);
         }
@@ -230,6 +243,7 @@ impl Nemo<'_> {
         Ok(true)
     }
     pub(super) fn unpark(&self, st: &mut State) -> R<()> {
+        self.settle(st)?;
         if st.aside.is_none() {
             return Ok(());
         }
@@ -263,6 +277,7 @@ impl Nemo<'_> {
         self.resize(st, roomy(tokens, st.most))
     }
     fn resize(&self, st: &mut State, cap: usize) -> R<()> {
+        self.settle(st)?;
         if st.aside.is_some() {
             // laid out when it comes back
             st.cap = cap;

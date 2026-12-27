@@ -30,7 +30,7 @@ use wm_core::gguf::{GgufFile, TensorInfo};
 use wm_cuda::{self as cu, nemo::{self as k, Mat}, DeviceBuffer, Graph, PinnedHost};
 use wm_ref::nemo::{self as rf, AD, AHEADS, DIM, DK, DSA_TOPK, DV, EXPERTS, HEADS, HH, ID, IHEADS, INTER, LATENT, STREAMS, TOP, VOCAB};
 
-const BLOCKS: usize = 40;
+pub(crate) const BLOCKS: usize = 40;
 /// Rows of a window at most, drafts among them; the kernels take up to 16.
 pub const WIN: usize = 16;
 /// For windows with drafts copied from the text (`copy::Copier`): how many rows, and what they cost in ms (2x 16 GB without NVLink, `nemo_run --after .. --rows 0,4,8,16`).
@@ -167,7 +167,7 @@ struct Card {
 }
 pub struct Nemo<'a> {
     /// what reading prompts keeps; the first field, since its threads use the tier's memory
-    kit: Mutex<Option<chunk::Kit>>,
+    kit: Mutex<Vec<chunk::Kit>>,
     _files: &'a [GgufFile],
     /// the token embeddings, read by the cards
     emb: PinnedHost<u16>,
@@ -663,6 +663,8 @@ impl Window {
     }
 }
 pub struct State {
+    /// a piece of a prompt that waits between two blocks (`read_part`); first, because it uses what follows until it is dropped
+    piece: Option<Box<chunk::Piece>>,
     /// dropped before the buffers they use
     graphs: Vec<(Key, [Graph; 2])>,
     /// views into the loan
@@ -718,6 +720,10 @@ pub struct State {
 }
 impl State {
     /// The first `n` rows of the last window count, the rest never happened.
+    /// The piece that waits: its tokens, the blocks done.
+    pub fn reading(&self) -> Option<(usize, usize)> {
+        self.piece.as_ref().map(|p| p.done())
+    }
     pub fn keep(&mut self, n: usize) {
         assert!(self.kept.is_none() && n >= 1 && n <= self.alive, "keep {n} of {} rows", self.alive);
         self.kept = Some(n);
@@ -902,7 +908,7 @@ impl<'a> Nemo<'a> {
         let names = Mutex::new(names::Names::new(cards[0].head.extra())?);
         let ballast = |c: usize| { cu::set_device(devs[c]).map_err(e)?; k::Ballast::wanted().map_err(e) };
         let ballast = [ballast(0)?, ballast(1)?];
-        Ok(Nemo { _files: files, ballast, kit: Mutex::new(None), names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, quiet, slots, fork: cu::turing("WM_NEMO_FORK") })
+        Ok(Nemo { _files: files, ballast, kit: Mutex::new(vec![]), names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, quiet, slots, fork: cu::turing("WM_NEMO_FORK") })
     }
     /// Loads everything but the experts again, after a setting that changes the matrices. Needs room for a second copy; conversations from before must be gone.
     pub fn reload(&mut self) -> R<()> {
@@ -946,6 +952,7 @@ impl<'a> Nemo<'a> {
         let m = self.moe.len() + DRAFTS;
         let host = |n: usize| PinnedHost::new(n).map_err(e);
         Ok(State {
+            piece: None,
             graphs: vec![],
             side,
             loan: Some(loan),

@@ -360,6 +360,66 @@ pub struct Read {
     /// of the missing ones, those whose W1 was in VRAM: computed by the CPU, copied
     pub halves: [usize; 2],
 }
+/// A chunk under way: the next block and MoE layer, and what `begin` has laid out.
+struct Under {
+    b: usize,
+    layer: usize,
+    subs: Vec<(usize, usize)>,
+    by_rows: usize,
+    by_sub: usize,
+    old: usize,
+    pairs: usize,
+    kept: usize,
+    learnt: tier::Learnt,
+}
+/// A piece of a prompt that is being read, chunk by chunk and block by block (NM127). Between two blocks windows of other conversations may run: its memory is its own, and the experts
+/// that are in VRAM stay there meanwhile.
+pub struct Piece {
+    /// `None` once its kit is back with the engine
+    rd: Option<Reader<'static>>,
+    /// rows of a chunk
+    n: usize,
+    at: Option<Under>,
+    /// the tokens, when it waits in its conversation (`Nemo::read_part`)
+    toks: Vec<u32>,
+    /// it has waited between blocks
+    waited: bool,
+    /// `Tier::gone` when experts were last copied ahead
+    gone: usize,
+    devs: [i32; 2],
+    busy: Arc<AtomicUsize>,
+    /// goes back after everything on its way has arrived (`drop`)
+    _loan: tier::Loan,
+}
+// SAFETY: as for `Kit`; the pointers are places in the loan and the cards' streams
+unsafe impl Send for Piece {}
+impl Piece {
+    /// Its tokens, the blocks that are done.
+    pub fn done(&self) -> (usize, usize) {
+        (self.toks.len(), self.at.as_ref().map_or(0, |u| u.b))
+    }
+    /// Until nothing of it is on its way any more, on any stream.
+    fn still(&self) -> R<()> {
+        let Some(rd) = &self.rd else { return Ok(()) };
+        rd.kit.copies.drain();
+        for c in 0..2 {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            for s in [rd.side[c], rd.side_in[c], rd.down[c]] {
+                Event::new().and_then(|v| v.record_on(s).and_then(|_| v.synchronize())).map_err(e)?;
+            }
+            cu::stream_synchronize().map_err(e)?;
+        }
+        Ok(())
+    }
+}
+impl Drop for Piece {
+    fn drop(&mut self) {
+        if let Err(m) = self.still() {
+            eprintln!("[nemo] ending a piece of a prompt: {m}");
+        }
+        self.busy.fetch_sub(1, AcqRel);
+    }
+}
 struct Reader<'a> {
     /// the recurrence on the tensor cores (NM85)
     solve: bool,
@@ -478,6 +538,7 @@ impl<'a> Nemo<'a> {
     /// The same with a word after every block: `tell(tokens)`, how far it has come by the blocks done; false: the chunk under way is dropped, and the conversation goes on from
     /// where that began. Returns the tokens read.
     pub fn read_until(&self, st: &mut State, toks: &[u32], chunk: usize, mut tell: Option<&mut dyn FnMut(usize) -> bool>) -> R<(usize, Read)> {
+        self.settle(st)?;
         if st.kept.is_some() {
             self.grow(st, st.pos + toks.len() + 1)?;
         }
@@ -489,77 +550,190 @@ impl<'a> Nemo<'a> {
         }
         self.unpark(st)?;
         self.names.lock().unwrap().see(toks);
-        let n = chunk.min(toks.len()).next_multiple_of(ROWS);
-        let (run, slots) = (run_of(n), self.loan(st, n));
-        let mut tier = self.tier.lock().unwrap();
-        let loan = tier.lend(slots, false)?;
-        let first = loan.at.0;
-        let r = (|| {
-            let [(d0, _, picks), (d1, ..)] = [0, 1].map(|c| self.plan_desk(st, n, self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2)));
-            let desk = [d0, d1];
-            let kit = match self.kit.lock().unwrap().take() {
-                Some(k) if k.n >= n && k.run >= run => k,
-                k => {
-                    let (n, run) = k.as_ref().map_or((n, run), |k| (n.max(k.n), run.max(k.run)));
-                    drop(k);
-                    Kit::new(self, &tier, n, run)?
+        // tests: with WM_SMS=48 WM_NEMO_SLOTS=7503 two RTX 6000s are close to two RTX 5000s
+        let _weights = self.weigh(1 << 30)?;
+        let mut p = self.open(st, chunk.min(toks.len()).next_multiple_of(ROWS))?;
+        let mut done = 0;
+        for t in toks.chunks(p.n) {
+            while !self.go_on(st, &mut p, t)? {
+                let b = p.at.as_ref().map_or(0, |u| u.b);
+                if !tell.as_mut().is_none_or(|f| f(done + t.len() * b / BLOCKS)) {
+                    self.undo(st, &mut p)?;
+                    st.given_up = Some((t.len(), b));
+                    return Ok((done, self.close(p)?));
                 }
-            };
-            // what other streams put into the slots comes behind the experts that have to leave them
-            for c in 0..2 {
-                self.on(c)?;
-                let m = &kit.marks[c];
-                kit.copies.ring.used[c].iter().chain(&m.summed).chain(&m.free).try_for_each(|u| u.record()).map_err(e)?;
             }
-            let var = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-            let mut cost = [40.0, 20.0, 190.0, 4.0, 7.0];
-            if let Ok(v) = std::env::var("WM_NEMO_COST") {
-                v.split(':').zip(&mut cost).for_each(|(v, c)| *c = v.parse().unwrap_or(*c));
+            done += t.len();
+        }
+        Ok((done, self.close(p)?))
+    }
+    /// Reads `toks` as one piece, or goes on with it, until it is read (its tokens) or `stop` says so after a block (`None`). Then the piece waits in the conversation: the same call goes on,
+    /// anything else done with this conversation drops it. Other conversations may do whatever they like in between.
+    pub fn read_part(&self, st: &mut State, toks: &[u32], stop: &mut dyn FnMut() -> bool) -> R<Option<usize>> {
+        let mut p = match st.piece.take() {
+            Some(p) if p.toks == toks => *p,
+            p => {
+                st.piece = p;
+                self.settle(st)?;
+                self.unpark(st)?;
+                self.grow(st, st.pos + toks.len() + WIN)?;
+                if st.kept.is_none() || toks.is_empty() || st.pos + toks.len() >= st.cap || toks.iter().any(|&t| t as usize >= VOCAB) {
+                    return Err(format!("{} tokens at position {} of {}", toks.len(), st.pos, st.cap));
+                }
+                self.names.lock().unwrap().see(toks);
+                let mut p = self.open(st, toks.len().next_multiple_of(ROWS))?;
+                p.toks = toks.to_vec();
+                p
             }
-            let side = |c: usize, k: usize| -> R<_> {
-                self.on(c)?;
-                cu::aux_stream(k).map_err(e)
-            };
-            let solve = k::has_tc() && std::env::var("WM_NEMO_GDP").as_deref() != Ok("0");
-            let mut rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self, desk, kit, stage: first, place: 0, ahead: vec![], picks, words: inner_words(n), guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), mine: (0, 0), down: [side(0, 2)?, side(1, 2)?], split: split(n) > 0, stat: Read::default() };
-            // tests: with WM_SMS=48 WM_NEMO_SLOTS=7503 two RTX 6000s are close to two RTX 5000s
-            let _weights = self.weigh(1 << 30)?;
-            atom(&rd.kit.host.late, 0).store(0, Relaxed);
-            let (mut done, mut block) = (0, 0);
-            for t in toks.chunks(n) {
-                let mut go = |b: usize| {
-                    block = b;
-                    tell.as_mut().is_none_or(|f| f(done + t.len() * b / BLOCKS))
-                };
-                tier.hold();
-                // SAFETY: the buffers lie in the lent slots and in `st`, both held until the streams are drained below
-                let r = unsafe { rd.chunk(st, &mut tier, t, n, &mut go) };
-                rd.kit.copies.drain();
+        };
+        let _weights = self.weigh(1 << 30)?;
+        loop {
+            if self.go_on(st, &mut p, toks)? {
+                self.close(p)?;
+                return Ok(Some(toks.len()));
+            }
+            if stop() {
+                // what comes next has the cards to itself, and its time is its own
                 for c in 0..2 {
                     self.on(c)?;
                     cu::stream_synchronize().map_err(e)?;
                 }
-                let whole = r.and_then(|w| rd.sound().map(|_| w));
-                if !matches!(whole, Ok(true)) {
-                    tier.release();
-                }
-                if !whole? {
-                    st.given_up = Some((t.len(), block));
-                    break;
-                }
-                done += t.len();
-                tier.pass(t.len());
-                st.pos += t.len();
-                st.last = vec![t[t.len() - 1]];
-                st.kept = Some(1);
+                p.waited = true;
+                st.piece = Some(Box::new(p));
+                return Ok(None);
             }
-            // not after an error: something may still be on its way
-            *self.kit.lock().unwrap() = Some(rd.kit);
-            Ok((done, rd.stat))
+        }
+    }
+    /// Drops a piece that waits in `st`, which is then as before it.
+    pub fn settle(&self, st: &mut State) -> R<()> {
+        let Some(mut p) = st.piece.take() else { return Ok(()) };
+        self.undo(st, &mut p)?;
+        st.given_up = Some(p.done());
+        self.close(*p).map(|_| ())
+    }
+    /// The engine for a piece to keep: `go_on` and `undo` set it anew before anything uses it, so it may move in between.
+    fn forever(&self) -> &'static Nemo<'static> {
+        // SAFETY: see above
+        unsafe { std::mem::transmute::<&Nemo<'_>, &'static Nemo<'static>>(self) }
+    }
+    /// Memory and threads for chunks of `n` tokens.
+    fn open(&self, st: &State, n: usize) -> R<Piece> {
+        let (run, slots) = (run_of(n), self.loan(st, n));
+        let mut tier = self.tier.lock().unwrap();
+        let loan = tier.lend(slots, false)?;
+        let first = loan.at.0;
+        let rd = (|| {
+        let [(d0, _, picks), (d1, ..)] = [0, 1].map(|c| self.plan_desk(st, n, self.pool[c] + (first + 2 * BATCHES * BATCH) * (SLOT / 2)));
+        let desk = [d0, d1];
+        let kit = {
+            let mut kits = self.kit.lock().unwrap();
+            // the smallest that will do; else the last one makes room for a larger one
+            kits.sort_by_key(|k| k.n);
+            match kits.iter().position(|k| k.n >= n && k.run >= run) {
+                Some(i) => kits.remove(i),
+                None => {
+                    let k = kits.pop();
+                    let (n, run) = k.as_ref().map_or((n, run), |k| (n.max(k.n), run.max(k.run)));
+                    drop(k);
+                    Kit::new(self, &tier, n, run)?
+                }
+            }
+        };
+        // what other streams put into the slots comes behind the experts that have to leave them
+        for c in 0..2 {
+            self.on(c)?;
+            let m = &kit.marks[c];
+            kit.copies.ring.used[c].iter().chain(&m.summed).chain(&m.free).try_for_each(|u| u.record()).map_err(e)?;
+        }
+        let var = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let mut cost = [40.0, 20.0, 190.0, 4.0, 7.0];
+        if let Ok(v) = std::env::var("WM_NEMO_COST") {
+            v.split(':').zip(&mut cost).for_each(|(v, c)| *c = v.parse().unwrap_or(*c));
+        }
+        let side = |c: usize, k: usize| -> R<_> {
+            self.on(c)?;
+            cu::aux_stream(k).map_err(e)
+        };
+        let solve = k::has_tc() && std::env::var("WM_NEMO_GDP").as_deref() != Ok("0");
+        let rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self.forever(), desk, kit, stage: first, place: 0, ahead: vec![], picks, words: inner_words(n), guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), mine: (0, 0), down: [side(0, 2)?, side(1, 2)?], split: split(n) > 0, stat: Read::default() };
+            atom(&rd.kit.host.late, 0).store(0, Relaxed);
+            Ok(rd)
         })();
-        drop(loan);
-        tier.reclaim()?;
-        r
+        match rd {
+            Ok(rd) => {
+                tier.busy.fetch_add(1, AcqRel);
+                Ok(Piece { rd: Some(rd), n, at: None, toks: vec![], waited: false, gone: tier.gone, devs: self.devs, busy: tier.busy.clone(), _loan: loan })
+            }
+            Err(m) => {
+                drop(loan);
+                tier.reclaim()?;
+                Err(m)
+            }
+        }
+    }
+    /// The next block of the chunk `toks` (at first also what comes before it, at last what comes after it). True: the chunk is read.
+    fn go_on(&self, st: &mut State, p: &mut Piece, toks: &[u32]) -> R<bool> {
+        let mut tier = self.tier.lock().unwrap();
+        let rd = p.rd.as_mut().unwrap();
+        rd.en = self.forever();
+        // SAFETY: the buffers lie in the lent slots and in `st`, both held until the streams are drained
+        unsafe {
+            if p.at.is_none() {
+                p.at = Some(rd.begin(st, &tier, toks, p.n)?);
+            } else if p.gone != tier.gone {
+                // a half that was in VRAM when its other half was copied ahead may be gone
+                rd.ahead.clear();
+            }
+            let u = p.at.as_mut().unwrap();
+            rd.block(st, &tier, u, p.n)?;
+            p.gone = tier.gone;
+            if u.b < BLOCKS {
+                return Ok(false);
+            }
+            while rd.land()? {}
+            rd.finish(st, &u.subs, toks.len(), u.pairs, p.n, u.by_sub, u.old)?;
+        }
+        rd.kit.copies.drain();
+        for c in 0..2 {
+            self.on(c)?;
+            cu::stream_synchronize().map_err(e)?;
+        }
+        rd.sound()?;
+        // WM_NEMO_BESIDE=0: a piece that waited counts like any other
+        tier.pass(toks.len(), &p.at.take().unwrap().learnt, p.waited && cu::on("WM_NEMO_BESIDE"));
+        st.pos += toks.len();
+        st.last = vec![toks[toks.len() - 1]];
+        st.kept = Some(1);
+        Ok(true)
+    }
+    /// The conversation as before the chunk under way.
+    fn undo(&self, st: &mut State, p: &mut Piece) -> R<()> {
+        let (Some(rd), Some(u)) = (p.rd.as_mut(), p.at.as_ref()) else { return Ok(()) };
+        rd.en = self.forever();
+        // SAFETY: as in `go_on`
+        unsafe {
+            while rd.land()? {}
+            if u.kept < 2 {
+                rd.banks(st, 1, 0)?;
+            }
+        }
+        Ok(())
+    }
+    /// The piece ends and its kit goes back.
+    fn close(&self, mut p: Piece) -> R<Read> {
+        p.still()?;
+        let Reader { kit, stat, .. } = p.rd.take().unwrap();
+        let mut kits = self.kit.lock().unwrap();
+        kits.push(kit);
+        // one for a long piece, one for what comes between its blocks
+        if kits.len() > 2 {
+            kits.sort_by_key(|k| k.n);
+            kits.remove(0);
+        }
+        drop(kits);
+        drop(p);
+        self.tier.lock().unwrap().reclaim()?;
+        Ok(stat)
     }
 }
 impl Reader<'_> {
@@ -742,9 +916,8 @@ impl Reader<'_> {
         }
         Ok(())
     }
-    /// `toks` through the model; `n`: rows the working memory is laid out for. `go` hears after each block how many are done; false: the conversation is again as before, and so
-    /// is what this returns.
-    unsafe fn chunk(&mut self, st: &mut State, tier: &mut tier::Tier, toks: &[u32], n: usize, go: &mut dyn FnMut(usize) -> bool) -> R<bool> {
+    /// The chunk `toks` starts: its tokens, their first streams, the choice of the first block's experts. `n`: rows the working memory is laid out for.
+    unsafe fn begin(&mut self, st: &mut State, tier: &tier::Tier, toks: &[u32], n: usize) -> R<Under> {
         let (en, len, pos, kept, run) = (self.en, toks.len(), st.pos, st.kept.unwrap(), self.run);
         (self.len, self.share) = (len, len >= self.long);
         let subs: Vec<(usize, usize)> = (0..len).step_by(run).map(|s| (s, run.min(len - s))).collect();
@@ -786,53 +959,48 @@ impl Reader<'_> {
                 self.route(0, s, t)?;
             }
         }
-        let mut layer = 0;
-        for b in 0..BLOCKS {
-            let bl = [&en.cards[0].blocks[b], &en.cards[1].blocks[b]];
-            match &bl[0].mix {
-                Mix::Gdp { .. } => self.recurrence(st, b, bl, &subs, by_sub)?,
-                Mix::Dsa { .. } => self.attention(st, b, bl, &subs, pos, by_sub, by_rows)?,
-            }
-            if let (Some(f0), Some(f1)) = (&bl[0].ffn, &bl[1].ffn) {
-                let mut plan = None;
-                if f0.moe.is_some() {
-                    let (mut p, jobs) = self.plan(tier, layer, len, n)?;
-                    while self.call(&mut p, 0)? {}
-                    if !jobs.is_empty() {
-                        self.kit.marks[0].lat.synchronize().map_err(e)?;
-                        self.kit.cpu.start(jobs);
-                    }
-                    plan = Some(p);
-                }
-                self.feed_forward(b, [f0, f1], &subs, plan.as_mut())?;
-                if let Some(mut p) = plan {
-                    // what the feed-forward layer has on its way arrives behind experts
-                    while self.call(&mut p, usize::MAX)? {
-                        self.land()?;
-                    }
-                    debug_assert!(p.sent == p.copies.len());
-                    layer += 1;
-                    if layer < en.layers() {
-                        self.prefetch(tier, layer, len)?;
-                    }
-                    self.few(len)?;
-                    self.sums(b, &subs)?;
-                }
-            }
-            self.sound()?;
-            if b + 1 < BLOCKS && !go(b + 1) {
-                while self.land()? {}
-                if kept < 2 {
-                    self.banks(st, 1, 0)?;
-                }
-                return Ok(false);
-            }
-            // the sooner the next block's experts are known, the sooner they can be on their way
-            while self.chooses(b + 1) && self.land()? {}
+        Ok(Under { b: 0, layer: 0, subs, by_rows, by_sub, old, pairs, kept, learnt: tier.learnt() })
+    }
+    /// Its next block.
+    unsafe fn block(&mut self, st: &mut State, tier: &tier::Tier, u: &mut Under, n: usize) -> R<()> {
+        let (en, len, pos, b, by_rows, by_sub) = (self.en, self.len, st.pos, u.b, u.by_rows, u.by_sub);
+        let subs = &u.subs;
+        let bl = [&en.cards[0].blocks[b], &en.cards[1].blocks[b]];
+        match &bl[0].mix {
+            Mix::Gdp { .. } => self.recurrence(st, b, bl, &subs, by_sub)?,
+            Mix::Dsa { .. } => self.attention(st, b, bl, &subs, pos, by_sub, by_rows)?,
         }
-        while self.land()? {}
-        self.finish(st, &subs, len, pairs, n, by_sub, old)?;
-        Ok(true)
+        if let (Some(f0), Some(f1)) = (&bl[0].ffn, &bl[1].ffn) {
+            let mut plan = None;
+            if f0.moe.is_some() {
+                let (mut p, jobs) = self.plan(tier, &mut u.learnt, u.layer, len, n)?;
+                while self.call(&mut p, 0)? {}
+                if !jobs.is_empty() {
+                    self.kit.marks[0].lat.synchronize().map_err(e)?;
+                    self.kit.cpu.start(jobs);
+                }
+                plan = Some(p);
+            }
+            self.feed_forward(b, [f0, f1], &subs, plan.as_mut())?;
+            if let Some(mut p) = plan {
+                // what the feed-forward layer has on its way arrives behind experts
+                while self.call(&mut p, usize::MAX)? {
+                    self.land()?;
+                }
+                debug_assert!(p.sent == p.copies.len());
+                u.layer += 1;
+                if u.layer < en.layers() {
+                    self.prefetch(tier, u.layer, len)?;
+                }
+                self.few(len)?;
+                self.sums(b, &subs)?;
+            }
+        }
+        self.sound()?;
+        // the sooner the next block's experts are known, the sooner they can be on their way
+        while self.chooses(b + 1) && self.land()? {}
+        u.b += 1;
+        Ok(())
     }
     /// An error if a kernel has met a slot without an expert so far.
     fn sound(&self) -> R<()> {
@@ -1030,12 +1198,14 @@ impl Reader<'_> {
         Ok(())
     }
     /// Which experts of MoE layer `layer` the chunk needs, once the cards have chosen, and who computes them: calls for the cards, jobs for the CPU, whose inputs are on their way.
-    unsafe fn plan(&mut self, tier: &mut tier::Tier, layer: usize, len: usize, n: usize) -> R<(Plan, Vec<bulk::Job>)> {
+    unsafe fn plan(&mut self, tier: &tier::Tier, learnt: &mut tier::Learnt, layer: usize, len: usize, n: usize) -> R<(Plan, Vec<bulk::Job>)> {
         let t0 = Instant::now();
         self.kit.marks[0].routed.synchronize().map_err(e)?;
         let t1 = Instant::now();
         let ids = &self.kit.host.ids.as_slice()[..len * TOP];
-        tier.learn(layer, ids);
+        learnt.add(layer, ids);
+        // some may have come into VRAM since, for a window between the blocks
+        self.ahead.retain(|a| tier.slot(layer * EXPERTS + a.0) < 0);
         // uses by expert: those in VRAM first
         let mut count = [0usize; EXPERTS + 1];
         ids.iter().for_each(|&x| count[x as usize] += 1);

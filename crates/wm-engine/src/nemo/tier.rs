@@ -88,8 +88,10 @@ pub struct Tier {
     heat: Vec<f64>,
     /// all uses and tokens so far, for the next start
     uses: Vec<f32>,
-    /// both as they were before the chunk under way, `hold`
-    held: (Vec<f64>, Vec<f32>),
+    /// chunks under way: while there are any, no resident gives up its place, which what has been copied ahead for them counts on
+    pub busy: Arc<std::sync::atomic::AtomicUsize>,
+    /// how often a half has lost its place all the same (a loan)
+    pub gone: usize,
     tokens: f32,
     unit: f64,
     hl: f64,
@@ -199,7 +201,7 @@ impl Tier {
             mv, jobs: Some(jobs), thread: Some(thread), cpu, vram, slot: vec![-1; n], changed: vec![], n, place: vec![-1; 2 * n], first, cold: vec![],
             owner: vec![usize::MAX; 2 * (slots + extra)], pairs: PinnedHost::new(4 * (slots + extra)).map_err(e)?,
             empty: (2 * slots..2 * (slots + extra)).collect(), lent: vec![], back: Default::default(), refill: vec![], spare: var("WM_NEMO_SPARE", 48.0) as usize, floor: 0.0,
-            heat: heat(&uses, tokens, hl), uses, held: Default::default(), tokens, unit: 1.0,
+            heat: heat(&uses, tokens, hl), uses, busy: Default::default(), gone: 0, tokens, unit: 1.0,
             hl, gain: var("WM_NEMO_GAIN", 3.0), flying: vec![], ids: (0..FLIGHT).collect(), copies: 0,
         };
         for (s, &x) in order[..2 * slots].iter().enumerate() {
@@ -302,6 +304,7 @@ impl Tier {
     }
     fn put_at(&mut self, h: usize, place: i32) {
         self.place[h] = place;
+        self.gone += (place < 0) as usize;
         let x = h % self.n;
         self.slot[x] = k::both(self.place[x], self.place[self.n + x]);
         self.changed.push(x as i32);
@@ -440,39 +443,24 @@ impl Tier {
         }
         Ok(())
     }
-    /// A chunk begins: `release` takes back what `learn` counts from now on.
-    pub fn hold(&mut self) {
-        self.held.0.clone_from(&self.heat);
-        self.held.1.clone_from(&self.uses);
-    }
-    /// The chunk was given up. Its rows count more the later they come, which only `pass` sets right, and only the layers it came to have them: kept, they would fill VRAM with
-    /// those layers' experts (NM124). WM_NEMO_HOLD=0: they are kept.
-    pub fn release(&mut self) {
-        if cu::on("WM_NEMO_HOLD") {
-            std::mem::swap(&mut self.heat, &mut self.held.0);
-            std::mem::swap(&mut self.uses, &mut self.held.1);
-            self.cold.clear();
-        }
-    }
-    /// Uses of MoE layer `layer` by the rows of a chunk, ten a row; `pass` ends the chunk.
-    pub fn learn(&mut self, layer: usize, ids: &[i32]) {
-        let step = 2f64.powf(1.0 / self.hl);
-        let mut w = self.unit;
-        for row in ids.chunks_exact(TOP) {
-            w *= step;
-            for &x in row {
-                self.heat[layer * EXPERTS + x as usize] += w;
-                self.uses[layer * EXPERTS + x as usize] += 1.0;
-            }
-        }
-    }
-    /// `rows` tokens have been read.
-    pub fn pass(&mut self, rows: usize) {
+    /// `rows` tokens have been read; what they used. Only now: of a chunk that is given up nothing counts, and while one is interrupted by windows its layers' uses must not stand
+    /// beside those of the layers it has not come to (NM125, NM127).
+    /// `beside`: windows of other conversations ran meanwhile. What those need stays the measure for who has a place in VRAM; else a piece's thousands of rows would outweigh them.
+    pub fn pass(&mut self, rows: usize, l: &Learnt, beside: bool) {
         self.cold.clear();
         self.tokens += rows as f32;
+        if beside {
+            self.uses.iter_mut().zip(&l.uses).for_each(|(u, n)| *u += n);
+            return;
+        }
         let unit = self.unit * 2f64.powf(rows as f64 / self.hl);
-        self.heat.iter_mut().for_each(|h| *h /= unit);
+        self.heat.iter_mut().zip(&l.heat).for_each(|(h, n)| *h = *h / unit + n);
+        self.uses.iter_mut().zip(&l.uses).for_each(|(u, n)| *u += n);
         self.unit = 1.0;
+    }
+    /// An empty count for a chunk.
+    pub fn learnt(&self) -> Learnt {
+        Learnt { heat: vec![0.0; self.heat.len()], uses: vec![0.0; self.uses.len()], step: 2f64.powf(1.0 / self.hl) }
     }
     /// Experts of MoE layer `layer` not wholly in VRAM that `rows` tokens will use at least `least` times, by all uses so far; the likeliest first, at most `n`.
     pub fn likely(&self, layer: usize, rows: usize, least: f32, n: usize) -> Vec<usize> {
@@ -497,6 +485,10 @@ impl Tier {
         }
         self.tokens += rows as f32;
         self.arrivals()?;
+        if self.busy.load(Acquire) > 0 {
+            // only empty places are filled
+            return self.fill(REFILL);
+        }
         // the least valuable residents make room for what this window will copy
         let n = self.spare.saturating_sub(self.empty.len() + self.flying.len());
         if self.cold.len() <= n {
@@ -593,6 +585,25 @@ impl Tier {
         self.flying.push((x, s, id));
         // the thread ends only after `jobs` is dropped
         self.jobs.as_ref().unwrap().send(Copy { half: x, place: s, id }).unwrap();
+    }
+}
+/// What a chunk under way has used.
+pub struct Learnt {
+    heat: Vec<f64>,
+    uses: Vec<f32>,
+    step: f64,
+}
+impl Learnt {
+    /// Uses of MoE layer `layer` by all rows of the chunk, ten a row; the last row counts 1.
+    pub fn add(&mut self, layer: usize, ids: &[i32]) {
+        let mut w = 1.0;
+        for row in ids.chunks_exact(TOP).rev() {
+            for &x in row {
+                self.heat[layer * EXPERTS + x as usize] += w;
+                self.uses[layer * EXPERTS + x as usize] += 1.0;
+            }
+            w /= self.step;
+        }
     }
 }
 impl Drop for Tier {

@@ -1224,6 +1224,28 @@ impl<'a> AnyEngine<'a> {
             _ => self.prefill(st, tokens, next).map(|_| tokens.len()),
         }
     }
+    /// NemoChonk (NM127): the next piece of `tokens`, at most `most`, until `stop` says so after a block. Returns the tokens read; 0: the piece waits in the conversation, the same call goes on.
+    /// `None`: another engine.
+    pub fn prefill_part(&self, st: &mut AnyState, tokens: &[u32], most: usize, stop: &mut dyn FnMut() -> bool) -> R<Option<usize>> {
+        match (self, st) {
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.feed_part(s, tokens, most, stop).map(Some),
+            _ => Ok(None),
+        }
+    }
+    /// The piece that waits there: its tokens, how many of them the blocks done stand for.
+    pub fn reading(&self, st: &AnyState) -> Option<(usize, usize)> {
+        match st {
+            AnyState::Nemo(s) => s.reading().map(|(n, b)| (n, n * b / nemo::BLOCKS)),
+            _ => None,
+        }
+    }
+    /// Drops such a piece.
+    pub fn settle(&self, st: &mut AnyState) -> R<()> {
+        match (self, st) {
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.settle(s),
+            _ => Ok(()),
+        }
+    }
     /// The piece that the last `prefill_until` or `prefill_progress` gave up, once: its tokens, the blocks it had come through. NemoChonk only.
     pub fn given_up(&self, st: &mut AnyState) -> Option<(usize, usize)> {
         match st {

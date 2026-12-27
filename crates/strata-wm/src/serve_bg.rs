@@ -111,6 +111,9 @@ pub(super) struct Cfg {
     /// NM126, NemoChonk: a job that writes takes part in the foreground's windows (`WM_BG_JOINT=0`: slices of its own); with so many drafts
     pub joint: bool,
     pub joint_drafts: usize,
+    /// NM127, NemoChonk: beside a reply a prompt is read in pieces of up to so many tokens that wait after any block, and one that a request interrupts goes on later (`WM_BG_LONG=0`:
+    /// pieces of `chunk` tokens in one go, and an interrupted one is dropped)
+    pub long: usize,
     /// background generation drafts and verifies like the foreground's
     pub spec: bool,
     /// prompt rows per background slice while the foreground decodes
@@ -165,6 +168,7 @@ impl Cfg {
             share: num("WM_BG_SHARE", 0.25).clamp(0.0, 0.9),
             joint: std::env::var("WM_BG_JOINT").as_deref() != Ok("0"),
             joint_drafts: num("WM_BG_JOINT_DRAFTS", 2.0) as usize,
+            long: num("WM_BG_LONG", 16384.0) as usize,
             // T050: speculative decoding for background jobs; on after Pascal (`WM_BG_SPEC=0` / `1`: never / always)
             spec: std::env::var("WM_BG_SPEC").ok().map_or(wm_engine::after_pascal(), |v| v != "0"),
             // T064: sm_70+ feeds a job in 512-row slices while the foreground decodes (4.2x the rows per decode tax of the
@@ -663,6 +667,12 @@ impl Server<'_> {
     }
 
     fn bg_finish(&mut self, j: Job, fin: &str) {
+        if let Some(s) = self.bg.pool.iter_mut().find(|s| s.id == j.sess) {
+            if let Err(m) = self.en.settle(&mut s.st) {
+                eprintln!("[bg] session {} dropped: {m}", j.sess);
+                self.bg.pool.retain(|s| s.id != j.sess);
+            }
+        }
         let (made, held) = match (&j.work, self.bg.sess_mut(j.sess)) {
             (Work::Gen { made, .. }, s) => (*made, s.map_or(0, |s| s.held.len())),
             (Work::Prefill { .. }, s) => (0, s.map_or(0, |s| s.held.len())),
@@ -767,12 +777,26 @@ impl Server<'_> {
         // the prompt: all but its last token
         if fed + 1 < n {
             // between foreground tokens: decode's windows where the session allows them (resident KV), else a chunk
-            let win = if asked || !use_win { None } else { en.short_window(&sess.st) };
+            // a piece that can wait after a block needs neither (and a window would drop it)
+            let win = if asked || !use_win || bg.cfg.long > 0 && lang().nemo { None } else { en.short_window(&sess.st) };
             let b = match win {
                 Some(w) => {
                     let b = (fed + win_n).min(n - 1);
                     en.feed_rows(&mut sess.st, &job.ids[fed..b], job.ids[b], w)?;
                     b
+                }
+                None if !asked && bg.cfg.long > 0 && lang().nemo => {
+                    let (rx, pending, quit) = (&self.rx, &mut self.pending, &mut self.quit);
+                    // beside a reply after every block; else for a request, or the end of this very job
+                    let mut stop = || !idle || poll(rx, pending, quit) || pending.iter().any(|l| !is_job_line(l) || l.trim().strip_prefix("JSTOP ").is_some_and(|v| v.trim() == job.id));
+                    let most = if idle { chunk } else { bg.cfg.long };
+                    let got = en.prefill_part(&mut sess.st, &job.ids[fed..n - 1], most, &mut stop)?.unwrap_or(0);
+                    if got == 0 {
+                        let at = fed + en.reading(&sess.st).map_or(0, |r| r.1);
+                        self.out.line(&format!("JP {} {at} {n} {:.0}", job.id, job.t0.elapsed().as_secs_f64() * 1e3));
+                        return Ok(());
+                    }
+                    fed + got
                 }
                 None if idle && lang().nemo => {
                     let most = chunk.min(bg.piece);
@@ -921,6 +945,12 @@ impl Server<'_> {
     /// A foreground request begins: the busy-time counters restart (T065: with `carry`, the background's overshoot of the
     /// share so far, at most a second, is the new request's starting debt).
     pub(super) fn bg_new_request(&mut self) {
+        // a job that gets nothing beside a reply must not keep the experts' slots meanwhile
+        if self.bg.cfg.share <= 0.0 {
+            for s in &mut self.bg.pool {
+                let _ = self.en.settle(&mut s.st);
+            }
+        }
         let b = &mut self.bg;
         let ratio = b.cfg.share / (1.0 - b.cfg.share);
         b.bg_s = if b.cfg.carry { (b.bg_s - ratio * b.fg_s).clamp(0.0, 1.0) } else { 0.0 };
@@ -996,9 +1026,29 @@ impl Server<'_> {
             eprintln!("[bg] fault injection: adopt refused; the foreground goes on as before");
             return None;
         }
-        // a job on that session stops at its last complete slice (its held tokens are exact)
+        // a job on that session stops at its last complete slice (its held tokens are exact); a piece that waits there is finished first if the prompt has all of it
+        let mut held = held;
         if let Some(i) = self.bg.jobs.iter().position(|j| j.sess == sid) {
             let j = self.bg.jobs.remove(i).unwrap();
+            if let Some(s) = self.bg.pool.iter_mut().find(|s| s.id == sid) {
+                let at = s.held.len();
+                match self.en.reading(&s.st) {
+                    Some((t, _)) if at == held && at + t < prompt.len() && common(prompt, &j.ids) >= at + t => match self.en.prefill_part(&mut s.st, &j.ids[at..at + t], t, &mut || false) {
+                        Ok(got) => {
+                            s.held.extend_from_slice(&j.ids[at..at + got.unwrap_or(0)]);
+                            held = s.held.len();
+                        }
+                        Err(m) => {
+                            eprintln!("[bg] session {sid} dropped: {m}");
+                            self.bg_finish(j, "cancel");
+                            self.bg.pool.retain(|s| s.id != sid);
+                            return None;
+                        }
+                    },
+                    Some(_) => _ = self.en.settle(&mut s.st),
+                    None => {}
+                }
+            }
             self.bg_finish(j, "cancel");
         }
         if self.en.sync().is_err() {
