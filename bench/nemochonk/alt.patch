@@ -1,0 +1,86 @@
+diff --git a/crates/wm-engine/src/nemo.rs b/crates/wm-engine/src/nemo.rs
+index 769d594..9d8f984 100644
+--- a/crates/wm-engine/src/nemo.rs
++++ b/crates/wm-engine/src/nemo.rs
+@@ -667,7 +667,7 @@ pub struct State {
+     /// a piece of a prompt that waits between two blocks (`read_part`); first, because it uses what follows until it is dropped
+     piece: Option<Box<chunk::Piece>>,
+     /// dropped before the buffers they use
+-    graphs: Vec<(Key, [Graph; 2])>,
++    graphs: Vec<(Key, [Graph; 2], i32)>,
+     /// views into the loan
+     side: [Side; 2],
+     loan: Option<tier::Loan>,
+@@ -1175,7 +1175,9 @@ impl<'a> Nemo<'a> {
+                 unsafe { k::patch(self.tables[c].as_ptr() as *mut i32, new.0.as_ptr(), new.1.as_ptr(), new.0.len() as i32).map_err(e)? };
+             }
+         }
+-        if !st.graphs.iter().any(|g| g.0 == key) {
++        let mode = if std::env::var("WM_ALT").is_ok() { st.seq % 3 } else { 0 };
++        if !st.graphs.iter().any(|g| g.0 == key && g.2 == mode) {
++            MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
+             st.graphs.retain(|g| g.0.bound() == key.bound() && (g.0.guest().is_none() || key.guest().is_none() || g.0.guest() == key.guest()));
+             let both = |st: &mut State| -> R<[Graph; 2]> { Ok([self.capture(st, 0, key, guest)?, self.capture(st, 1, key, guest)?]) };
+             let g = match both(st) {
+@@ -1187,11 +1189,11 @@ impl<'a> Nemo<'a> {
+                 }
+                 g => g?,
+             };
+-            st.graphs.push((key, g));
++            st.graphs.push((key, g, mode));
+             cu::mem_log(&format!("{} graphs, {key:?}", st.graphs.len()), &self.devs);
+         }
+         let t1 = Instant::now();
+-        let g = &st.graphs.iter().find(|g| g.0 == key).unwrap().1;
++        let g = &st.graphs.iter().find(|g| g.0 == key && g.2 == mode).unwrap().1;
+         // the cards wait for each other from the start
+         self.second.go(&g[1]);
+         self.on(0)?;
+@@ -1495,6 +1497,23 @@ impl<'a> Nemo<'a> {
+             }
+         };
+         let second = y.zip(ask).map(|(y, ask)| window(y, ask, rows));
++        if std::env::var("WM_ALT").is_ok() {
++            static M: std::sync::Mutex<([(f64, usize, usize, f64); 3], f64)> = std::sync::Mutex::new(([(0.0, 0, 0, 0.0); 3], 0.0));
++            let mut m = M.lock().unwrap();
++            let same = m.1 == st.time[5].floor_ms();
++            m.1 = st.time[5].floor_ms();
++            if same {
++                let v = &mut m.0[(st.seq % 3) as usize];
++                let d = t0.elapsed().as_secs_f64() * 1e3;
++                *v = (v.0 + d, v.1 + 1, v.2 + rows, v.3 + d * d);
++            }
++            if st.seq % 300 == 0 {
++                for (i, v) in m.0.iter().enumerate() {
++                    let n = v.1.max(1) as f64;
++                    eprintln!("[alt] {}: {:.3} ms a window +- {:.3}, {} windows of {:.2} rows, at {}", ["as it is", "search twice", "search 8 times"][i], v.0 / n, ((v.3 / n - (v.0 / n).powi(2)) / n).sqrt(), v.1, v.2 as f64 / n, st.pos);
++                }
++            }
++        }
+         Ok((window(x, a.ask, 0), second))
+     }
+ }
+@@ -1724,7 +1743,7 @@ impl<'a> Pass<'a> {
+                     let sel = if p.bound > top {
+                         let iqb = iqb.add(p.first * IHEADS * ID);
+                         if *tc {
+-                            k::select_tc(iqb, p.iw, ik, p.score, p.sel, p.step, p.bound, p.t, top, p.tmp, lists(p.aw))?;
++                            for _ in 0..[1, 2, 8][MODE.load(std::sync::atomic::Ordering::Relaxed) as usize] { k::select_tc(iqb, p.iw, ik, p.score, p.sel, p.step, p.bound, p.t, top, p.tmp, lists(p.aw))?; }
+                         } else {
+                             k::select(iqb, p.iw, ik, p.score, p.stride, p.sel, p.step, p.bound, p.t, top)?;
+                         }
+@@ -1892,3 +1911,14 @@ impl<'a> Pass<'a> {
+         Ok(())
+     }
+ }
++
++trait Floor {
++    fn floor_ms(&self) -> f64;
++}
++impl Floor for f64 {
++    fn floor_ms(&self) -> f64 {
++        (self * 1e3).floor()
++    }
++}
++
++static MODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);

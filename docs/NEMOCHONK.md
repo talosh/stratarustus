@@ -97,9 +97,10 @@ A window of three rows takes 8.4 ms on RTX 6000s (about 13 as two RTX 5000s; fig
 | Step | Expected | Quality |
 |---|---|---|
 | A drafter trained for several steps, and one without routed experts of its own (NM116) | 3-6 %, up to 15 % together | same: drafts are only proposals |
+| A faster search for keys deep in a conversation (halved over both cards, or fewer bytes a key) | up to 6 % at 100K (NM146) | same |
 | Main matrices in 7 or 6 bits | at most 3 or 5 % (NM142) | lossy (NM119); not built |
 
-Not worth it: both conversations' drafters side by side in a shared window (NM145), the search for keys halved over the cards (NM146), whole experts over PCIe in replies (280 us against ~130 on the CPU), direct PCIe access between the cards (HARDWARE.md: 2000x slower on this chipset), tighter packing of the experts (NM18), fetching by predicted routing (NM27).
+Not worth it: both conversations' drafters side by side in a shared window (NM145), whole experts over PCIe in replies (280 us against ~130 on the CPU), direct PCIe access between the cards (HARDWARE.md: 2000x slower on this chipset), tighter packing of the experts (NM18), fetching by predicted routing (NM27).
 
 ## Compaction rules (state 2026-12-25)
 
