@@ -18,7 +18,8 @@ export STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.45 STRATA_SEAMLESS_PACE
 # What: the first memory is written whole (prompt v2), later ones by their changes (EDIT); no tidying pass then. MEMORY=8192: up to 12,288 tokens; with half
 # of it the model had to cut a third of the memory at once and dropped facts and decisions (UR5K-15). LIVE=1: the changes are asked for in the conversation the engine
 # holds, so that only the question is read (5K-16K tokens, not 37K-57K); a second try is made from records, as before (UR5K-26)
-export STRATA_SEAMLESS_MEMORY=8192 STRATA_SEAMLESS_PROMPT_FILE=$V/seamless_memory_v2.md STRATA_SEAMLESS_EDIT=1 STRATA_SEAMLESS_LIVE=1 STRATA_SEAMLESS_LEAVE_OUT=memory STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=0
+# NOTICES: how messages begin that chatus sends in the user's role by itself (981 of 993 in one chat); none of them is a standing instruction (UR5K-33)
+export STRATA_SEAMLESS_MEMORY=8192 STRATA_SEAMLESS_PROMPT_FILE=$V/seamless_memory_v2.md STRATA_SEAMLESS_EDIT=1 STRATA_SEAMLESS_LIVE=1 STRATA_SEAMLESS_LEAVE_OUT=memory STRATA_SEAMLESS_NOTICES="[Event,[Scheduled message,[Continuous operation" STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=0
 # The background reads its prompts in chunks between the foreground's tokens, not in windows of 8 tokens; 2,048 cost a third less a token than 1,024 (UR5K-27)
 export WM_BG_WIN_ROWS=0 WM_BG_CHUNK=2048
 key=$(awk -F= '$1=="CODER_API_KEY"{print $2; exit}' /etc/agentctl/bonsai.env)
