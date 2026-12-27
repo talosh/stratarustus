@@ -27,22 +27,9 @@ __device__ __forceinline__ void through(const Gate& g, int* late) {
         }
     __threadfence();
 }
-// BF16 values as floats have 16 bits to spare: a product can write the number of the window and the call into each (`nemo_mul8`), and whoever waits for them sees which are there
-__device__ __forceinline__ uint32_t tag(const int* step, int call) { return ((uint32_t) (step[1] * 64 + call) & 0x7fffu) | 0x8000u; }
-// four values behind a gate; one with `step` but not `at`: they carry tags
-__device__ __forceinline__ float4 gated(const float* p, const Gate& g, int* late) {
-    int4 v = xload4(p);
-    if (g.step && !g.at) {
-        const uint32_t w = tag(g.step, g.call);
-        for (int n = 1; (((uint32_t) v.x ^ w) | ((uint32_t) v.y ^ w) | ((uint32_t) v.z ^ w) | ((uint32_t) v.w ^ w)) & 0xffffu; ++n) {
-            if ((n & 4095) == 0 && (n >= XTRIES || *(volatile int*) late)) {
-                *late = 1;
-                break;
-            }
-            v = xload4(p);
-        }
-        v.x &= 0xffff0000, v.y &= 0xffff0000, v.z &= 0xffff0000, v.w &= 0xffff0000;
-    }
+// four values behind a gate, past the L1
+__device__ __forceinline__ float4 gated(const float* p) {
+    const int4 v = xload4(p);
     return make_float4(__int_as_float(v.x), __int_as_float(v.y), __int_as_float(v.z), __int_as_float(v.w));
 }
 // What the next product reads, as read_k makes it
@@ -52,15 +39,15 @@ struct Next {
     uint32_t* p;
 };
 // What one row's block does (384 threads). v = bf(own addend + the other card's); streams[r] = streams[r] keep[r] + write[r] (u + v), u may be null; what follows reads the streams at
-// once (NM73): N inputs. Whatever else a thread needs it fetches while the other card's part is on its way. The own addend: `own`: packed, each eight values as soon as they carry
-// `mark` (NM106), else at `part`; X = false: `part` has the sums (swap_k). sh [12 max(N, 1)]: shared memory.
-template <int N, bool X>
+// once (NM73): N inputs. Whatever else a thread needs it fetches while the other card's part is on its way. The own addend is at `part`, or with `own` it comes there packed: each
+// eight values go on to the other card as soon as they carry `mark` (NM106). sh [12 max(N, 1)]: shared memory.
+template <int N>
 __device__ __forceinline__ void xwrite_row(int row, float* sh, float* __restrict__ h, const float* __restrict__ part, const int4* own, int4* tx, const int4* rx, int* late, int mark,
                                            const float* __restrict__ u, const float* __restrict__ keep, const float* __restrict__ wr, Next n0, Next n1, int t, float eps, Gate gate) {
     constexpr int M = N ? N : 1, H = 3072, S = 3;
     const int i0 = threadIdx.x, j = row * 384 + i0;
     int4 mine = make_int4(0, 0, 0, 0);
-    if (X && !own) mine = xsend(part + 8 * j, tx + j, mark);
+    if (!own) mine = xsend(part + 8 * j, tx + j, mark);
     const Next to[2] = {n0, n1};
     float4* p = (float4*) (h + (size_t) row * S * H + 8 * i0);
     float4 v[S][2], add[2], c[M][2];
@@ -77,20 +64,15 @@ __device__ __forceinline__ void xwrite_row(int row, float* sh, float* __restrict
         for (int n = 0; n < N; ++n) c[n][q] = ((const float4*) (to[n].norm + 8 * i0))[q];
     }
     float d[8], s[S][8];
-    if (X && own) {
+    if (own) {
         mine = xawait(own + j, mark, late);
         __syncwarp();   // so that the warp's 512 bytes go in one store
         __asm__ volatile("st.volatile.global.v4.b32 [%0], {%1, %2, %3, %4};" :: "l"(tx + j), "r"(mine.x), "r"(mine.y), "r"(mine.z), "r"(mine.w));
     }
-    if (X) xsums(mine, rx + j, mark, late, d);
-    else
-#pragma unroll
-        for (int i = 0; i < 8; ++i) d[i] = part[8 * j + i];
+    xsums(mine, rx + j, mark, late, d);
     through(gate, late);
 #pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        add[q] = u ? gated(u + 8 * j + 4 * q, gate, late) : make_float4(0.f, 0.f, 0.f, 0.f);
-    }
+    for (int q = 0; q < 2; ++q) add[q] = u ? gated(u + 8 * j + 4 * q) : make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
     for (int q = 0; q < 2; ++q) {
         float* e = d + 4 * q;

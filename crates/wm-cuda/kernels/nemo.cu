@@ -852,62 +852,11 @@ __global__ void __launch_bounds__(256) w1_k(bool ahead, const uint8_t* __restric
         xstore4((float*) (o + p), *(const float4*) &rec[l][p]);
     }
 }
-// part [jobs][W2P][768] = one of W2P runs of columns times the inner values. Four in five of those are zero, their columns are not read. A thread has 8 rows, a word a column.
+// part [jobs][W2P][768] = one of W2P runs of columns times the inner values. Four in five of those are zero, their columns are not read. A thread has 8 rows, a word a column. It asks for
+// Q columns at once (NM105): a run's ~45 active ones then take four times the memory's latency; four of one group of 32 at a time took 16 times.
 constexpr int W2P = 8;
 __global__ void __launch_bounds__(96) w2_k(const uint8_t* __restrict__ pool, size_t half, const int* __restrict__ slot, const float* __restrict__ a, float* __restrict__ part, int ff) {
-    __shared__ float as[4096 / W2P];
-    __shared__ uint32_t mask[4096 / W2P / 32];
-    const int j = blockIdx.y, l = threadIdx.x, run = ff / W2P, c0 = blockIdx.x * run;
-    if (slot[j] < 0) return;
-    for (int g = l >> 5; g < run / 32; g += 3) {
-        const int i = g * 32 + (l & 31);
-        const float v = a[(size_t) j * ff + c0 + i];
-        as[i] = v;
-        const uint32_t m = __ballot_sync(0xffffffffu, v != 0.f);
-        if ((l & 31) == 0) mask[g] = m;
-    }
-    __syncthreads();
-    const uint8_t* e = pool + half * (slot[j] >> 16);
-    const uint32_t* w = (const uint32_t*) (e + (size_t) c0 * (LAT / 2)) + l;
-    const Steps ex(e + (size_t) ff * (LAT / 2), ff);
-    const uint32_t odd = ex.odd(c0 / 32);
-    const int r0 = l / 4 * 32 + l % 4 * 4;   // rows r0 .. r0 + 3 in the low nibbles, r0 + 16 .. in the high ones
-    float s[8] = {};
-    for (int g = 0; g < run / 32; ++g) {
-        uint32_t m = mask[g];
-        if (!m) continue;
-        uint32_t d[8];
-        ex.get(c0 / 32 + g, l, odd >> g & 1u, d);
-        float f[8] = {};
-        while (m) {
-            // four columns are asked for before the first is used
-            int c[4], n = 0;
-            uint32_t v[4];
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                c[q] = -1, v[q] = 0;
-                if (m) c[q] = g * 32 + __ffs(m) - 1, m &= m - 1, v[q] = w[(size_t) c[q] * (LAT / 8)], ++n;
-            }
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                if (q >= n) break;
-                const float x = as[c[q]] * UP96;
-                f[0] = fmaf(code<0>(v[q]), x, f[0]), f[1] = fmaf(code<8>(v[q]), x, f[1]), f[2] = fmaf(code<16>(v[q]), x, f[2]), f[3] = fmaf(code<24>(v[q]), x, f[3]);
-                f[4] = fmaf(code<4>(v[q]), x, f[4]), f[5] = fmaf(code<12>(v[q]), x, f[5]), f[6] = fmaf(code<20>(v[q]), x, f[6]), f[7] = fmaf(code<28>(v[q]), x, f[7]);
-            }
-        }
-#pragma unroll
-        for (int b = 0; b < 8; ++b) s[b] = fmaf(f[b], below(d[b]), s[b]);
-    }
-    const uint32_t t0 = *(const uint32_t*) (ex.top + r0), t1 = *(const uint32_t*) (ex.top + r0 + 16);
-    float* o = part + ((size_t) j * W2P + blockIdx.x) * LAT + r0;
-#pragma unroll
-    for (int b = 0; b < 4; ++b) o[b] = s[b] * scale30(t0 >> 8 * b & 255u), o[16 + b] = s[4 + b] * scale30(t1 >> 8 * b & 255u);
-}
-// The same sums in the same order, but a thread asks for Q columns at once instead of four of one group: a run's ~45 active columns then take four times the memory's latency, not 16
-// times. For runs of up to 256 columns.
-template <int Q>
-__global__ void __launch_bounds__(96) w2q_k(const uint8_t* __restrict__ pool, size_t half, const int* __restrict__ slot, const float* __restrict__ a, float* __restrict__ part, int ff) {
+    constexpr int Q = 12;
     __shared__ float as[256];
     __shared__ uint32_t mask[8];
     __shared__ uint16_t dist[8][96];
@@ -947,7 +896,7 @@ __global__ void __launch_bounds__(96) w2q_k(const uint8_t* __restrict__ pool, si
         n += __popc(mask[g]);
     }
     __syncthreads();
-    const int r0 = l / 4 * 32 + l % 4 * 4;   // rows as in w2_k
+    const int r0 = l / 4 * 32 + l % 4 * 4;   // rows r0 .. r0 + 3 in the low nibbles, r0 + 16 .. in the high ones
     float s[8] = {}, f[8] = {};
     int g = -1;
     const auto fold = [&]() {
@@ -1044,24 +993,15 @@ __global__ void __launch_bounds__(96) gather_k(const float* __restrict__ ye, int
     }
     if (p) in8_put<8>(p, in8_sums(p, LAT, t), LAT, row, threadIdx.x / 4, v);
 }
-// part = bf(part + the other card's), beside other kernels: what comes next finds the sums in VRAM. One block a row.
-__global__ void __launch_bounds__(384) swap_k(float* __restrict__ part, int4* tx, const int4* rx, int* late, int mark, const int* marks) {
-    const int j = blockIdx.x * 384 + threadIdx.x;
-    if (marks) mark = *marks >> blockIdx.x & 1;
-    float d[8];
-    xsums(xsend(part + 8 * j, tx + j, mark), rx + j, mark, late, d);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) part[8 * j + i] = bf(d[i]);
-}
 // Within a graph a kernel that waits for one of another stream starts 8 to 15 us after that one's end; within a stream it is 2 (NM104). So the experts' branch says in the card's
 // memory that its sums are ready (`open_k`), and the kernel that needs them, long started, looks there. What it reads then goes past the L1.
 __global__ void open_k(int* gate, const int* step, int call) { *(volatile int*) gate = step[1] * 64 + call; }
 // `xwrite_row`, a block a row
-template <int N, bool X>
+template <int N>
 __global__ void __launch_bounds__(384) xwrite_k(float* __restrict__ h, const float* __restrict__ part, int4* tx, const int4* rx, int* late, int mark, const float* __restrict__ u,
                                                 const float* __restrict__ keep, const float* __restrict__ wr, Next n0, Next n1, int t, float eps, Gate gate) {
     __shared__ float sh[12 * (N ? N : 1)];
-    xwrite_row<N, X>(blockIdx.x, sh, h, part, nullptr, tx, rx, late, mark, u, keep, wr, n0, n1, t, eps, gate);
+    xwrite_row<N>(blockIdx.x, sh, h, part, nullptr, tx, rx, late, mark, u, keep, wr, n0, n1, t, eps, gate);
 }
 // The tokens' embeddings out of the host's table (BF16 [vocab][3072]), each `copies` times: y [t][copies][3072]
 __global__ void __launch_bounds__(256) embed_k(const int* __restrict__ tok, const uint16_t* table, float* __restrict__ y, int copies) {
@@ -1075,17 +1015,17 @@ __global__ void __launch_bounds__(256) embed_k(const int* __restrict__ tok, cons
         }
     }
 }
-// The drafter's one stream: r = bf((first ? 0 : r) + bf(u + bf(both cards' addends))), u may be null; without `tx`: `part` has the sums (swap_k)
+// The drafter's one stream: r = bf((first ? 0 : r) + bf(u + bf(both cards' addends))), u may be null
 __global__ void __launch_bounds__(128) xadd_k(float* __restrict__ r, const float* __restrict__ part, int4* tx, const int4* rx, int* late, const int* marks, const float* __restrict__ u, int first, Gate gate) {
     const int j = blockIdx.x * 128 + threadIdx.x, mark = *marks >> blockIdx.x / 3 & 1;
     float d[8];
-    if (tx) xsums(xsend(part + 8 * j, tx + j, mark), rx + j, mark, late, d);
+    xsums(xsend(part + 8 * j, tx + j, mark), rx + j, mark, late, d);
     through(gate, late);
     float4 a[2] = {};
-    if (u) a[0] = gated(u + 8 * j, gate, late), a[1] = gated(u + 8 * j + 4, gate, late);
+    if (u) a[0] = gated(u + 8 * j), a[1] = gated(u + 8 * j + 4);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        d[i] = tx ? bf(d[i]) : part[8 * j + i];
+        d[i] = bf(d[i]);
         if (u) d[i] = bf(((const float*) &a[i / 4])[i % 4] + d[i]);
         r[8 * j + i] = first ? d[i] : bf(r[8 * j + i] + d[i]);
     }
@@ -1276,14 +1216,9 @@ int nemo_patch(int* table, const int* at, const int* v, int n, void* s) {
 // part [t][10][8][768]
 int nemo_experts(const uint8_t* pool, const int* slot, const float* x, float* a, float* part, int ff, int t, const int* step, void* host, int card, int call, void* s) {
     const size_t half = half_bytes(ff);
-    if (ff % 1024 || ff > 4096 || t * TOP > 256) return (int) cudaErrorInvalidValue;
-    const auto env = [](const char* n) { const char* v = getenv(n); return v ? atoi(v) : 0; };
-    w1_k<<<dim3(ff / 32, TOP * t), 256, (size_t) env("WM_PAD_W1"), AT(s)>>>(false, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
-    const int q = ff / W2P <= 256 ? env("WM_W2Q") : 0;
-    if (q == 8) w2q_k<8><<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff);
-    else if (q == 12) w2q_k<12><<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff);
-    else if (q == 16) w2q_k<16><<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff);
-    else w2_k<<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff);
+    if (ff % 1024 || ff > 2048 || t * TOP > 256) return (int) cudaErrorInvalidValue;
+    w1_k<<<dim3(ff / 32, TOP * t), 256, 0, AT(s)>>>(false, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
+    w2_k<<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff);
     return (int) cudaGetLastError();
 }
 // ... and their sum; `mark`: the exchange's; or with `marks` (on the card) each row's own bit of that word
@@ -1302,18 +1237,13 @@ int nemo_gather(const float* ye, float* tx, const float* rx, int* late, int mark
     gather_k<<<t, LAT / 8, 0, AT(s)>>>(ye, (int4*) tx, (const int4*) rx, late, mark, marks, slot, step, ready, miss, norm, y, p, t, eps);
     return (int) cudaGetLastError();
 }
-int nemo_swap(float* part, float* tx, const float* rx, int* late, int mark, const int* marks, int t, void* s) {
-    swap_k<<<t, 384, 0, AT(s)>>>(part, (int4*) tx, (const int4*) rx, late, mark, marks);
-    return (int) cudaGetLastError();
-}
-// `next`: the n <= 2 inputs that are read next; without `tx`: nemo_swap has been there
+// `next`: the n <= 2 inputs that are read next
 int nemo_xwrite(float* h, const float* part, float* tx, const float* rx, int* late, int mark, const float* u, const float* keep, const float* wr, const void* next, int n, int t, float eps, const int* gate, const int* step, int call,
                 void* s) {
     if (n < 0 || n > 2) return (int) cudaErrorInvalidValue;
     const Next a = n > 0 ? ((const Next*) next)[0] : Next{}, b = n > 1 ? ((const Next*) next)[1] : Next{};
-#define XW(N, X) xwrite_k<N, X><<<t, 384, 0, AT(s)>>>(h, part, (int4*) tx, (const int4*) rx, late, mark, u, keep, wr, a, b, t, eps, Gate{gate, step, call})
-    if (tx) n == 0 ? XW(0, true) : n == 1 ? XW(1, true) : XW(2, true);
-    else n == 0 ? XW(0, false) : n == 1 ? XW(1, false) : XW(2, false);
+#define XW(N) xwrite_k<N><<<t, 384, 0, AT(s)>>>(h, part, (int4*) tx, (const int4*) rx, late, mark, u, keep, wr, a, b, t, eps, Gate{gate, step, call})
+    n == 0 ? XW(0) : n == 1 ? XW(1) : XW(2);
 #undef XW
     return (int) cudaGetLastError();
 }

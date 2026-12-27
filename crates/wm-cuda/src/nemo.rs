@@ -20,7 +20,7 @@ mod sys {
                          keep: *const f32, wr: *const f32, next: *const Next, n: c_int, eps: f32, gate: *const c_int, step: *const c_int, call: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_mul8(
             w: *const u32, sc: *const u8, y: *mut f32, rows: c_int, base: u32, round: c_int, w2: *const u32, sc2: *const u8, y2: *mut f32, rows2: c_int, base2: u32, round2: c_int, p: *const u32,
-            k: c_int, t: c_int, step: *const c_int, call: c_int, s: *mut c_void,
+            k: c_int, t: c_int, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_fetch(dst: *mut f32, host: *const f32, n: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_head_copy(w: *mut u32, lo: usize, sc: *mut u8, names: *mut i32, at: *const i32, n: c_int, s: *mut c_void) -> c_int;
@@ -100,7 +100,6 @@ mod sys {
             ye: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, slot: *const i32, step: *const i32, ready: *const i32, miss: *const f32, norm: *const f32, y: *mut f32, p: *mut u32, t: c_int, eps: f32,
             s: *mut c_void,
         ) -> c_int;
-        pub fn nemo_swap(part: *mut f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, next: *const super::Next, n: c_int, t: c_int, eps: f32, gate: *const i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
     }
 }
@@ -318,24 +317,16 @@ pub struct In {
 /// # Safety
 /// Live buffers of the current device of the sizes above; `t` <= 16 for 8-bit matrices.
 pub unsafe fn product(m: &Mat, i: In, y: *mut f32, rows: usize, t: c_int, round: bool) -> Result<()> {
-    product_tagged(m, i, y, rows, t, round, (std::ptr::null(), 0))
-}
-/// ... of an 8-bit matrix with tags in its rounded results, which a kernel that waits for them looks for: the window's number from `tags.0[1]` and the call.
-///
-/// # Safety
-/// As for `product`.
-pub unsafe fn product_tagged(m: &Mat, i: In, y: *mut f32, rows: usize, t: c_int, round: bool, tags: (*const c_int, c_int)) -> Result<()> {
     assert!(rows <= m.rows);
     let (w, sc, rows, k) = (m.w.as_ptr(), m.sc.as_ptr(), rows as c_int, m.k as c_int);
     match m.form {
         Form::Twelve(_) => {
             assert!(!i.x.is_null(), "a 12-bit matrix needs plain inputs");
-            assert!(tags.0.is_null());
             ck(sys::nemo_matvec(w, sc, i.x, y, rows, k, t, round as c_int, cur_stream()))
         }
         Form::Eight(base) => {
             assert!(!i.p.is_null(), "an 8-bit matrix needs packed inputs");
-            ck(sys::nemo_mul8(w, sc, y, rows, base, round as c_int, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), 0, 0, 0, i.p, k, t, tags.0, tags.1, cur_stream()))
+            ck(sys::nemo_mul8(w, sc, y, rows, base, round as c_int, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), 0, 0, 0, i.p, k, t, cur_stream()))
         }
     }
 }
@@ -359,7 +350,7 @@ pub unsafe fn products(a: (&Mat, *mut f32, bool), b: (&Mat, *mut f32, bool), i: 
         assert!(!i.p.is_null() && a.0.k == b.0.k);
         let r = |m: &Mat| (m.w.as_ptr(), m.sc.as_ptr(), m.rows as c_int);
         let ((w, sc, rows), (w2, sc2, rows2)) = (r(a.0), r(b.0));
-        return ck(sys::nemo_mul8(w, sc, a.1, rows, u, a.2 as c_int, w2, sc2, b.1, rows2, v, b.2 as c_int, i.p, a.0.k as c_int, t, std::ptr::null(), 0, cur_stream()));
+        return ck(sys::nemo_mul8(w, sc, a.1, rows, u, a.2 as c_int, w2, sc2, b.1, rows2, v, b.2 as c_int, i.p, a.0.k as c_int, t, cur_stream()));
     }
     product(a.0, i, a.1, a.0.rows, t, a.2)?;
     product(b.0, i, b.1, b.0.rows, t, b.2)
@@ -832,8 +823,6 @@ wrap! {
     /// Both cards' experts and the CPU's, normalised. `tx` / `rx`: the other card's and this card's exchange place, `PACKED` of the values' words (`kernels/xpack.cuh`). A place's
     /// `mark`s are 0 and 1 in turn, its memory starts with every bit set; with `marks` each row has its own, that bit of the word on the card.
     gather = nemo_gather(ye: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, slot: *const i32, step: *const i32, ready: *const i32, miss: *const f32, norm: *const f32, y: *mut f32, p: *mut u32, t: c_int, eps: f32);
-    /// part = both cards' addends, summed and rounded: `xwrite` and `xadd` without `tx` go on from there.
-    swap = nemo_swap(part: *mut f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, marks: *const i32, t: c_int);
     /// The two cards' addends, summed, rounded and (plus `u` unless null) added to the streams; then what `read` would make of those for each of the `n` <= 2 of `next`.
     xwrite = nemo_xwrite(h: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, mark: c_int, u: *const f32, keep: *const f32, wr: *const f32, next: *const Next, n: c_int, t: c_int, eps: f32, gate: *const i32, step: *const i32, call: c_int);
     /// Ten experts a row (at most 16 rows) from the pool, `part`: [t][10][8][768]. `slot`: see `both`; negative: left out (its share is zero), and if its W1 is there the inner

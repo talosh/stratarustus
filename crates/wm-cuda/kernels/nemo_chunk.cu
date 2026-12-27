@@ -892,9 +892,9 @@ struct By8 {
     int round;
 };
 // The sums of 16 rows (`band` of a) with up to 8 P rows of inputs, in the block's first warp (true there): o [panel][4], lane 4 g + q: rows g and g + 8 of the band, inputs 2 q and
-// 2 q + 1 of the panel. red [S - 1][32][4 P]: shared memory. S warps share the columns. `none` = 0, which the compiler does not know (ONE).
-template <int S, int P, bool FEW, bool ONE>
-__device__ __forceinline__ bool mul8_sums(const By8& a, int band, float (*red)[32][P * 4], const uint4* __restrict__ x, const float4* __restrict__ e, int k, uint32_t none, float (&o)[P][4]) {
+// 2 q + 1 of the panel. red [S - 1][32][4 P]: shared memory. S warps share the columns.
+template <int S, int P, bool FEW>
+__device__ __forceinline__ bool mul8_sums(const By8& a, int band, float (*red)[32][P * 4], const uint4* __restrict__ x, const float4* __restrict__ e, int k, float (&o)[P][4]) {
 #pragma unroll
     for (int i = 0; i < P * 4; ++i) o[i >> 2][i & 3] = 0.f;
 #if TC
@@ -906,22 +906,19 @@ __device__ __forceinline__ bool mul8_sums(const By8& a, int band, float (*red)[3
     for (int c = from; c < to; c += 2) {
         uint4 v[2], b[P][2];
         float4 f[P][2];
-        const auto ask = [&](int i) {
-            // `none` is 0, which the compiler does not know: the second group is asked for once the first is there
-            v[i] = w[(size_t) (c + i) * 32 + (ONE && i ? v[0].x & none : 0u)];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            v[i] = w[(size_t) (c + i) * 32];
 #pragma unroll
             for (int p = 0; p < P; ++p) {
                 b[p][i] = make_uint4(0, 0, 0, 0);
                 if (!FEW || g < 4) b[p][i] = x[(size_t) (p * G + c + i) * 32 + lane];
                 f[p][i] = e[(size_t) (p * G + c + i) * 4 + q];
             }
-        };
-        ask(0);
-        if (!ONE) ask(1);
+        }
         const uint32_t h = *(const uint32_t*) (s + c);
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            if (ONE && i) ask(1);
             const uint32_t u[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
             const float s0 = scale8(h >> 16 * i, a.base), s1 = scale8(h >> (16 * i + 8), a.base);
 #pragma unroll
@@ -949,19 +946,18 @@ __device__ __forceinline__ bool mul8_sums(const By8& a, int band, float (*red)[3
     return false;
 #endif
 }
-template <int S, int P, bool FEW, bool ONE = false>
-__global__ void __launch_bounds__(S * 32) mul8_k(By8 a, By8 second, const uint4* __restrict__ x, const float4* __restrict__ e, int k, int t, uint32_t none, const int* step, int call) {
+template <int S, int P, bool FEW>
+__global__ void __launch_bounds__(S * 32) mul8_k(By8 a, By8 second, const uint4* __restrict__ x, const float4* __restrict__ e, int k, int t) {
     __shared__ float red[S - 1][32][P * 4];
     int band = blockIdx.x;
     if (band * 16 >= a.rows) band -= (a.rows + 15) / 16, a = second;
-    const uint32_t mark = step ? tag(step, call) : 0u;
     float o[P][4];
-    if (!mul8_sums<S, P, FEW, ONE>(a, band, red, x, e, k, none, o)) return;
+    if (!mul8_sums<S, P, FEW>(a, band, red, x, e, k, o)) return;
     const int q = threadIdx.x & 3, g = threadIdx.x >> 2;
 #pragma unroll
     for (int i = 0; i < P * 4; ++i) {
         const int u = (i >> 2) * 8 + 2 * q + (i & 1), r = band * 16 + g + ((i >> 1) & 1) * 8;
-        if (u < t && r < a.rows) a.y[(size_t) u * a.rows + r] = a.round ? __uint_as_float(__float_as_uint(bf(o[i >> 2][i & 3])) | mark) : o[i >> 2][i & 3];
+        if (u < t && r < a.rows) a.y[(size_t) u * a.rows + r] = a.round ? bf(o[i >> 2][i & 3]) : o[i >> 2][i & 3];
     }
 }
 // The product that ends a mixer or a feed-forward, with the exchange of its addend and all that follows it (NM106): blocks 0 .. t - 1 have a row each (`xwrite_row`), the others
@@ -980,15 +976,15 @@ struct Close {
     float eps;
 };
 template <int N, bool FEW>
-__global__ void __launch_bounds__(384, 2) mulx_k(By8 a, const uint4* __restrict__ x, const float4* __restrict__ e, int k, int t, uint32_t none, Close c) {
+__global__ void __launch_bounds__(384, 2) mulx_k(By8 a, const uint4* __restrict__ x, const float4* __restrict__ e, int k, int t, Close c) {
     __shared__ float red[11][32][4];
     if ((int) blockIdx.x < t) {
-        xwrite_row<N, true>(blockIdx.x, &red[0][0][0], c.h, nullptr, c.own, c.tx, c.rx, c.late, c.mark, c.u, c.keep, c.wr, c.n0, c.n1, t, c.eps, c.gate);
+        xwrite_row<N>(blockIdx.x, &red[0][0][0], c.h, nullptr, c.own, c.tx, c.rx, c.late, c.mark, c.u, c.keep, c.wr, c.n0, c.n1, t, c.eps, c.gate);
         return;
     }
     const int band = blockIdx.x - t, q = threadIdx.x & 3, g = threadIdx.x >> 2;
     float o[1][4];
-    if (!mul8_sums<12, 1, FEW, false>(a, band, red, x, e, k, none, o)) return;
+    if (!mul8_sums<12, 1, FEW>(a, band, red, x, e, k, o)) return;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {   // as `xpack`; a value's eight neighbours are in lanes 4 apart
         const float v = o[0][i];
@@ -1821,22 +1817,24 @@ int nemo_pack8(const float* x, uint32_t* p, int k, int t, void* s) {
     prep8_k<<<t, 256, 0, AT(s)>>>(x, (uint4*) p, in8_sums(p, k, t), nullptr, 1152.f, k, t);
     return (int) cudaGetLastError();
 }
-// t <= 16 rows of packed inputs through one matrix, or through two at once (rows2 > 0); with `step` rounded values get tags (xwrite.cuh)
+// What a block of a big product asks for at once, 11 KB, already keeps an SM's share of the memory busy. More blocks add nothing but a queue in which every other kernel's reads wait
+// as well: 6 us each instead of 1.5 (NM105). So with up to eight rows a block takes so much of the SM's shared memory that no second one fits; smaller kernels still do.
+size_t alone() {
+    static const size_t n = [] { const char* v = getenv("WM_NEMO_ALONE"); return v && *v == '0' ? 0 : 28000; }();
+    return n;
+}
+// t <= 16 rows of packed inputs through one matrix, or through two at once (rows2 > 0)
 int nemo_mul8(const uint32_t* w, const uint8_t* sc, float* y, int rows, uint32_t base, int round, const uint32_t* w2, const uint8_t* sc2, float* y2, int rows2, uint32_t base2, int round2,
-              uint32_t* p, int k, int t, const int* step, int call, void* s) {
+              uint32_t* p, int k, int t, void* s) {
     if (k % 256 || t < 1 || t > 16) return (int) cudaErrorInvalidValue;
     const By8 a = {(const uint4*) w, (const uint16_t*) sc, y, rows, base, round}, b = {(const uint4*) w2, (const uint16_t*) sc2, y2, rows2, base2, round2};
     const float4* e = (const float4*) in8_sums(p, k, t);
     const int n = blocks(rows, 16) + blocks(rows2, 16);
-    const auto env = [](const char* n) { const char* v = getenv(n); return v ? atoi(v) : 0; };
-    const size_t sh = env(rows >= 8000 ? "WM_PAD_BIG" : rows2 ? "WM_PAD_ROUTER" : k == 768 ? "WM_PAD_UP" : "WM_PAD_REST");
-    if (env(rows >= 8000 ? "WM_ONE_BIG" : "WM_ONE_REST")) {
-        if (t <= 4) mul8_k<12, 1, true, true><<<n, 384, sh, AT(s)>>>(a, b, (const uint4*) p, e, k, t, 0u, step, call);
-        else if (t <= 8) mul8_k<12, 1, false, true><<<n, 384, sh, AT(s)>>>(a, b, (const uint4*) p, e, k, t, 0u, step, call);
-        else mul8_k<8, 2, false, true><<<n, 256, sh, AT(s)>>>(a, b, (const uint4*) p, e, k, t, 0u, step, call);
-    } else if (t <= 4) mul8_k<12, 1, true><<<n, 384, sh, AT(s)>>>(a, b, (const uint4*) p, e, k, t, 0u, step, call);
-    else if (t <= 8) mul8_k<12, 1, false><<<n, 384, sh, AT(s)>>>(a, b, (const uint4*) p, e, k, t, 0u, step, call);
-    else mul8_k<8, 2, false><<<n, 256, 0, AT(s)>>>(a, b, (const uint4*) p, e, k, t, 0u, step, call);
+    // a matrix of 768 columns is done before a queue builds up
+    const size_t sh = k > 768 ? alone() : 0;
+    if (t <= 4) mul8_k<12, 1, true><<<n, 384, sh, AT(s)>>>(a, b, (const uint4*) p, e, k, t);
+    else if (t <= 8) mul8_k<12, 1, false><<<n, 384, sh, AT(s)>>>(a, b, (const uint4*) p, e, k, t);
+    else mul8_k<8, 2, false><<<n, 256, 0, AT(s)>>>(a, b, (const uint4*) p, e, k, t);
     return (int) cudaGetLastError();
 }
 // nemo_mul8 of a matrix with 3072 rows, not rounded, and nemo_xwrite of its results in one launch; own: as tx, in this card's memory. t <= 8
@@ -1847,8 +1845,7 @@ int nemo_mulx(const uint32_t* w, const uint8_t* sc, uint32_t base, uint32_t* p, 
     const By8 a = {(const uint4*) w, (const uint16_t*) sc, nullptr, rows, base, 0};
     const Close c = {h, (int4*) own, (int4*) tx, (const int4*) rx, late, u, keep, wr, n > 0 ? ((const Next*) next)[0] : Next{}, n > 1 ? ((const Next*) next)[1] : Next{}, Gate{gate, step, call}, mark, eps};
     const float4* e = (const float4*) in8_sums(p, k, t);
-    static const size_t pad = getenv("WM_PAD_X") ? atoi(getenv("WM_PAD_X")) : 0;
-#define MX(N) t <= 4 ? mulx_k<N, true><<<t + rows / 16, 384, pad, AT(s)>>>(a, (const uint4*) p, e, k, t, 0u, c) : mulx_k<N, false><<<t + rows / 16, 384, pad, AT(s)>>>(a, (const uint4*) p, e, k, t, 0u, c)
+#define MX(N) t <= 4 ? mulx_k<N, true><<<t + rows / 16, 384, 0, AT(s)>>>(a, (const uint4*) p, e, k, t, c) : mulx_k<N, false><<<t + rows / 16, 384, 0, AT(s)>>>(a, (const uint4*) p, e, k, t, c)
     n == 0 ? MX(0) : n == 1 ? MX(1) : MX(2);
 #undef MX
     return (int) cudaGetLastError();

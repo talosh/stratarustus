@@ -513,7 +513,7 @@ impl Rx {
 /// One card's part of a conversation: recurrence states (a bank per row) and attention caches, and the buffers a window passes through.
 struct Side {
     /// the experts' branch of a window's graph starts and ends here
-    fork: [cu::Event; 6],
+    fork: [cu::Event; 4],
     /// says which call's experts are summed (`k::open`)
     gate: DeviceBuffer<i32>,
     gdp: Vec<Option<(Fb, Fb)>>,
@@ -725,7 +725,7 @@ fn lay(cd: &Card, peer: bool, cap: usize, a: &Arena) -> R<Side> {
     Ok(Side {
         fork: {
             let ev = || cu::Event::new().map_err(e);
-            [ev()?, ev()?, ev()?, ev()?, ev()?, ev()?]
+            [ev()?, ev()?, ev()?, ev()?]
         },
         gate: a.of(-1i32, 1)?,
         gdp: cd.blocks.iter().map(|b| if gdp(b) { Ok(Some((a.f(WIN * 3 * CH)?, a.f(WIN * NH * DV * DK)?))) } else { Ok(None) }).collect::<R<_>>()?,
@@ -983,8 +983,14 @@ impl<'a> Nemo<'a> {
                 Key::Model { bound, rows, best, logits, top, taps } => Pass::new(self, st, c, bound, table, None).body(st, rows, best, logits, top, taps),
             }
         };
-        // the front stream has to join before a capture ends
-        let r = r.and_then(|_| if self.fork { cu::set_front(true); let r = st.side[c].fork[3].record(); cu::set_front(false); r.and_then(|_| st.side[c].fork[3].wait()).and_then(|_| st.side[c].fork[1].wait()).map_err(e) } else { Ok(()) });
+        // every stream has to join before a capture ends
+        let join = |f: &[cu::Event; 4]| {
+            cu::set_front(true);
+            let r = f[3].record();
+            cu::set_front(false);
+            r.and_then(|_| f[3].wait()).and_then(|_| f[1].wait())
+        };
+        let r = r.and_then(|_| if self.fork { join(&st.side[c].fork).map_err(e) } else { Ok(()) });
         let g = cu::capture_end().map_err(e);
         r?;
         g
@@ -1316,8 +1322,7 @@ impl<'a> Pass<'a> {
     /// What the block's last kernel adds to its sums, `s.r`: where it sees that the experts' branch has made it; without one it is made here.
     unsafe fn joined(&mut self, st: &mut State, q: &Moe, step: *const i32, t: i32) -> cu::Result<(*const i32, *const i32, i32)> {
         if self.fork() {
-            let tail = std::env::var("WM_NEMO_TAIL").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
-            return Ok((if tail & 2 == 0 || !q.up.eight() { st.side[self.c].gate.as_ptr() } else { null() }, step, self.call as i32 - 1));
+            return Ok((st.side[self.c].gate.as_ptr(), step, self.call as i32 - 1));
         }
         self.gather(st, q, step, t)?;
         Ok(NONE)
@@ -1346,7 +1351,6 @@ impl<'a> Pass<'a> {
             s.fork[0].record()?;
         }
         let inner = mp(&st.inner_h, 0);
-        let tail = std::env::var("WM_NEMO_TAIL").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
         let r = (|| {
             // the CPU can start once it has the routing and its experts' inner values: that goes before all else
             if fork {
@@ -1366,13 +1370,6 @@ impl<'a> Pass<'a> {
                 s.fork[2].wait()?;
             }
             k::experts(self.en.pool[self.c] as *const u8, s.slot.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), FF as i32, t, step, inner, self.c as i32, i as i32)?;
-            if fork && tail & 1 != 0 {
-                // the rest are small kernels that the block's end waits for
-                s.fork[4].record()?;
-                cu::set_side(false);
-                cu::set_front(true);
-                s.fork[4].wait()?;
-            }
             k::weigh(s.ep.as_ptr(), s.slot.as_ptr(), s.w.as_ptr(), s.ye.as_mut_ptr(), t, to, mark, self.marks(step))
         })();
         let r = r.and_then(|_| {
@@ -1380,14 +1377,13 @@ impl<'a> Pass<'a> {
                 // on to what the block's last kernel adds, which looks at the gate (NM104)
                 self.gather(st, q, step, t)?;
                 let s = &mut st.side[self.c];
-                if tail & 2 == 0 || !q.up.eight() {
-                    k::open(s.gate.as_mut_ptr(), step, i as i32)?;
-                }
+                k::open(s.gate.as_mut_ptr(), step, i as i32)?;
                 s.fork[1].record()?;
             }
             Ok(())
         });
         if fork {
+            // after an error either may still be on
             cu::set_front(false);
             cu::set_side(false);
         }
@@ -1405,8 +1401,7 @@ impl<'a> Pass<'a> {
         // beside the main stream `wide_x` is not free; the experts have done with `wide_m`
         let y = self.to(s.yn.as_mut_ptr(), if self.fork() { s.wide_m.as_mut_ptr() } else { s.wide_x.as_mut_ptr() }, false);
         k::gather(s.ye.as_ptr(), null_mut(), from, self.late, mark, self.marks(step), s.slot.as_ptr(), step, mp(&st.ready, i), mp(&st.miss_h, i * WIN * LATENT), q.norm.as_ptr(), y.x, y.p, t, EPS)?;
-        let tail = std::env::var("WM_NEMO_TAIL").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
-        k::product_tagged(&q.up, y, s.r.as_mut_ptr(), DIM, t, true, if tail & 2 != 0 && self.fork() && q.up.eight() { (step, i as i32) } else { (null(), 0) })
+        k::product(&q.up, y, s.r.as_mut_ptr(), DIM, t, true)
     }
     /// Block `b`'s mixer on `i` (attention needs the plain rows too), but for the product that makes the card's addend.
     unsafe fn mixer<'m>(&self, st: &mut State, mix: &'m Mix, b: usize, i: k::In, step: *const i32, t: i32) -> cu::Result<(&'m Mat, k::In)> {
@@ -1468,7 +1463,7 @@ impl<'a> Pass<'a> {
         let (to, from, mark) = self.place(false);
         let s = &mut st.side[self.c];
         let (h, part, keep, write) = (s.h.as_mut_ptr(), s.part.as_mut_ptr(), conn.keep.as_ptr(), conn.write.as_ptr());
-        if m.eight() && t <= 8 && std::env::var("WM_NEMO_FUSE").map_or(true, |v| v != "0") {
+        if m.eight() && t <= 8 {
             let own = s.own.as_mut_ptr().cast::<f32>().add(to.offset_from(self.tx) as usize);
             return k::product_xwrite(m, i, own, h, to, from, self.late, mark, u, keep, write, then, t, EPS, gate.0, gate.1, gate.2);
         }
@@ -1538,7 +1533,7 @@ impl<'a> Pass<'a> {
         let ints = st.side[c].step.as_mut_ptr();
         let step = ints as *const i32;
         let s = &mut st.side[c];
-        let (h, part) = (s.h.as_mut_ptr(), s.part.as_mut_ptr());
+        let h = s.h.as_mut_ptr();
         let (x, wide) = (s.x.as_mut_ptr(), s.wide_x.as_mut_ptr());
         let (i, both) = (self.to(x, wide, false), self.to(x, wide, true));
         k::embed(ints.add(TOKENS), en.emb.as_slice().as_ptr(), h, STREAMS as i32, t).map_err(e)?;

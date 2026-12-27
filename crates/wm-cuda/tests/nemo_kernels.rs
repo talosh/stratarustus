@@ -501,19 +501,6 @@ fn experts(g: &mut Rng, t: usize) {
         unsafe { k::experts(pool.as_ptr(), both.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
         unsafe { k::weigh(part.as_ptr(), both.as_ptr(), w.as_ptr(), y.as_mut_ptr(), t as i32, null_mut(), 0, std::ptr::null()).unwrap() };
         synchronize().unwrap();
-        for q in ["8", "12", "16"] {
-            let (was, sums) = (part.to_vec().unwrap(), y.to_vec().unwrap());
-            std::env::set_var("WM_W2Q", q);
-            let (mut part, mut y) = (zeros(n * 8 * 768), zeros(t * 768));
-            unsafe { k::experts(pool.as_ptr(), both.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
-        unsafe { k::weigh(part.as_ptr(), both.as_ptr(), w.as_ptr(), y.as_mut_ptr(), t as i32, null_mut(), 0, std::ptr::null()).unwrap() };
-            synchronize().unwrap();
-            std::env::remove_var("WM_W2Q");
-            let now = part.to_vec().unwrap();
-            let differ = was.iter().zip(&now).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-            println!("chunk W2 with {q} columns at once: {differ} of {} parts differ, sums {}", was.len(), sums == y.to_vec().unwrap());
-            assert!(differ == 0);
-        }
         let a = a.to_vec().unwrap();
         for j in 0..n {
             let at = (j * 2 + half) * 64;
@@ -539,7 +526,6 @@ fn experts(g: &mut Rng, t: usize) {
     near("experts, both halves", &sum, &want_y, 1e-3);
 }
 
-/// 8 bits a weight: the packing loses what int8 must lose, and window kernel and unpacked matrix both compute with exactly the weights it kept.
 /// NM62: two cards' addends through one place each, played on one card after the other. The first card's kernel finds what an earlier run of the second's left.
 #[test]
 fn exchange_between_two_cards() {
@@ -644,6 +630,72 @@ fn exchange_between_two_cards() {
     }
     assert_eq!(late.to_vec().unwrap(), [0], "no wait ran out");
     let _ = (a.as_mut_ptr(), b.as_mut_ptr());
+}
+
+/// NM106: the last product of a mixer or feed-forward and its exchange in one launch leave the same bits as the two of their own, also where it writes the next product's inputs over its
+/// own and adds what another stream has made.
+#[test]
+fn product_and_exchange_at_once() {
+    let Some(mut g) = start(106) else { return };
+    if !k::has_tc() {
+        return;
+    }
+    const D: usize = r::DIM;
+    let place = || dev(&vec![-1i32; 16 * D / k::PACKED]);
+    for kk in [768usize, 2048] {
+        let ms: Vec<k::Mat> = (0..2).map(|_| k::Mat::new8(&u16s(&(0..D).flat_map(|_| { let a = 0.02 * g.f(4.0).exp2(); g.b(kk, a) }).collect::<Vec<_>>()), kk).unwrap()).collect();
+        // places of both ways, a buffer of each kind for both cards; `late` stays 0
+        let (mut air, mut own, mut late) = ([[place(), place()], [place(), place()]], [place(), place()], dev(&[0i32]));
+        // as in a window: a place is used an even number of times for the same rows, after which all of it has mark 1 as at the start
+        for (turn, t) in [1usize, 1, 3, 3, 8, 8, 2, 2, 5, 5].into_iter().enumerate() {
+            let mark = turn as i32 % 2;
+            let xs: Vec<DeviceBuffer<f32>> = (0..2).map(|_| dev(&g.b(t * kk, 1.0))).collect();
+            let (h, u) = (g.v(t * 3 * D, 2.0), dev(&g.b(t * D, 1.0)));
+            let (keep, wr) = (dev(&g.v(3, 1.0)), dev(&g.v(3, 1.0)));
+            let next: Vec<(DeviceBuffer<f32>, DeviceBuffer<f32>)> = (0..2).map(|_| (dev(&g.v(3, 1.0)), dev(&g.b(D, 1.0)))).collect();
+            let (mut gate, step) = (dev(&[0i32]), dev(&[0i32, 9 + turn as i32]));
+            unsafe { k::open(gate.as_mut_ptr(), step.as_ptr(), 3).unwrap() };
+            // card c's step, alone or at once: streams, and what the next products read
+            let mut run = |c: usize, fused: bool, to: *mut i32, from: *const i32| -> (Vec<f32>, Vec<Vec<f32>>, Vec<Vec<u32>>) {
+                let n = turn % 3;
+                let (mut dh, mut part) = (dev(&h), zeros(t * D));
+                let mut pk: Vec<DeviceBuffer<u32>> = (0..2).map(|_| dev(&vec![0u32; k::wide_words(t)])).collect();
+                let mut y: Vec<DeviceBuffer<f32>> = (0..2).map(|_| zeros(t * D)).collect();
+                unsafe {
+                    k::inputs(xs[c].as_ptr(), pk[0].as_mut_ptr(), kk, t as i32).unwrap();
+                    let i = k::In { x: null_mut(), p: pk[0].as_mut_ptr() };
+                    let v: Vec<k::Next> = (0..n).map(|j| k::Next { w: next[j].0.as_ptr(), norm: next[j].1.as_ptr(), y: y[j].as_mut_ptr(), p: pk[j].as_mut_ptr() }).collect();
+                    let (add, at) = if turn % 4 < 2 { (u.as_ptr(), gate.as_ptr()) } else { (null(), null()) };
+                    if fused {
+                        k::product_xwrite(&ms[c], i, own[c].as_mut_ptr().cast(), dh.as_mut_ptr(), to.cast(), from.cast(), late.as_mut_ptr(), mark, add, keep.as_ptr(), wr.as_ptr(), &v, t as i32, 1e-5, at, step.as_ptr(), 3).unwrap();
+                    } else {
+                        k::product(&ms[c], i, part.as_mut_ptr(), D, t as i32, false).unwrap();
+                        k::xwrite(dh.as_mut_ptr(), part.as_ptr(), to.cast(), from.cast(), late.as_mut_ptr(), mark, add, keep.as_ptr(), wr.as_ptr(), v.as_ptr(), n as i32, t as i32, 1e-5, at, step.as_ptr(), 3).unwrap();
+                    }
+                    synchronize().unwrap();
+                }
+                (dh.to_vec().unwrap(), y.iter().map(|y| y.to_vec().unwrap()).collect(), pk.iter().take(n).map(|p| p.to_vec().unwrap()).collect())
+            };
+            let mut outs = vec![];
+            for (kind, fused) in [false, true].into_iter().enumerate() {
+                let (a, b) = air[kind].split_at_mut(1);
+                // the first run of the second card only sends: what it finds are zeros with the mark
+                let mut fake = dev(&vec![mark; 16 * D / k::PACKED]);
+                let mut spare = place();
+                run(1, false, a[0].as_mut_ptr(), fake.as_ptr());
+                let one = run(0, fused, b[0].as_mut_ptr(), a[0].as_ptr());
+                // the second card's own turn: sends to a place nobody reads
+                let two = run(1, fused, spare.as_mut_ptr(), b[0].as_ptr());
+                let _ = fake.as_mut_ptr();
+                assert!(one.0 == two.0, "{t} rows of {kk}: both cards have the same streams");
+                outs.push((one, two, b[0].to_vec().unwrap()));
+            }
+            assert!(outs[0].0 .0.iter().zip(&h).any(|(a, b)| a != b));
+            assert!(outs[0].2 == outs[1].2, "{t} rows of {kk}: what goes to the other card");
+            assert!(outs[0].0 == outs[1].0 && outs[0].1 == outs[1].1, "{t} rows of {kk}: the results");
+        }
+        assert_eq!(late.to_vec().unwrap(), [0], "no wait ran out");
+    }
 }
 
 #[test]
