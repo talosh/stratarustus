@@ -374,6 +374,8 @@ pub struct Read {
 /// A chunk under way: the next block and MoE layer, and what `begin` has laid out.
 struct Under {
     b: usize,
+    /// block `b`'s mixer is through, its feed-forward layer is not
+    half: bool,
     layer: usize,
     subs: Vec<(usize, usize)>,
     by_rows: usize,
@@ -598,6 +600,7 @@ impl<'a> Nemo<'a> {
         let mut p = match st.piece.take() {
             Some(p) if p.toks == toks => *p,
             p => {
+                let t0 = Instant::now();
                 st.piece = p;
                 self.settle(st)?;
                 self.unpark(st)?;
@@ -606,7 +609,11 @@ impl<'a> Nemo<'a> {
                     return Err(format!("{} tokens at position {} of {}", toks.len(), st.pos, st.cap));
                 }
                 self.names.lock().unwrap().see(toks);
+                let grown = t0.elapsed();
                 let mut p = self.open(st, toks.len().next_multiple_of(ROWS))?;
+                if std::env::var("WM_NEMO_TELL").is_ok() {
+                    eprintln!("[nemo] a piece of {} tokens had room after {grown:.1?}, its slots after {:.1?}", toks.len(), t0.elapsed());
+                }
                 p.toks = toks.to_vec();
                 p
             }
@@ -710,6 +717,11 @@ impl<'a> Nemo<'a> {
         unsafe {
             if p.at.is_none() {
                 p.at = Some(rd.begin(st, &tier, toks, p.n)?);
+                // borrowing the slots and this take as long as half a block
+                if cu::on("WM_NEMO_HALF") {
+                    p.gone = tier.gone;
+                    return Ok(false);
+                }
             } else if p.gone != tier.gone {
                 // a half that was in VRAM when its other half was copied ahead may be gone
                 rd.ahead.clear();
@@ -994,17 +1006,25 @@ impl Reader<'_> {
                 self.route(0, s, t)?;
             }
         }
-        Ok(Under { b: 0, layer: 0, subs, by_rows, by_sub, old, pairs, kept, learnt: tier.learnt() })
+        Ok(Under { b: 0, half: false, layer: 0, subs, by_rows, by_sub, old, pairs, kept, learnt: tier.learnt() })
     }
     /// Its next block.
     unsafe fn block(&mut self, st: &mut State, tier: &tier::Tier, u: &mut Under, n: usize) -> R<()> {
         let (en, len, pos, b, by_rows, by_sub) = (self.en, self.len, st.pos, u.b, u.by_rows, u.by_sub);
         let subs = &u.subs;
         let bl = [&en.cards[0].blocks[b], &en.cards[1].blocks[b]];
-        match &bl[0].mix {
-            Mix::Gdp { .. } => self.recurrence(st, b, bl, &subs, by_sub)?,
-            Mix::Dsa { .. } => self.attention(st, b, bl, &subs, pos, by_sub, by_rows)?,
+        if !u.half {
+            match &bl[0].mix {
+                Mix::Gdp { .. } => self.recurrence(st, b, bl, &subs, by_sub)?,
+                Mix::Dsa { .. } => self.attention(st, b, bl, &subs, pos, by_sub, by_rows)?,
+            }
+            // a piece can also wait here, so a reply's pauses and a request's wait are half as long (NM133; WM_NEMO_HALF=0: only behind whole blocks)
+            if bl[0].ffn.is_some() && cu::on("WM_NEMO_HALF") {
+                u.half = true;
+                return self.sound();
+            }
         }
+        u.half = false;
         if let (Some(f0), Some(f1)) = (&bl[0].ffn, &bl[1].ffn) {
             let mut plan = None;
             if f0.moe.is_some() {

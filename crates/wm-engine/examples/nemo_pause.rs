@@ -54,7 +54,9 @@ fn main() -> Result<(), String> {
         let (mut i, mut blocks, mut worst, mut same, mut longest, mut ds) = (0, 0, 0f64, 0, 0f64, vec![]);
         let (t, mut own_s, mut by) = (Instant::now(), 0.0, vec![0f64; wins]);
         q.time = [0.0; 6];
+        let (mut slices, mut from) = (vec![], Instant::now());
         while en.read_part(&mut p, &ids[head..head + long], &mut || true)?.is_none() {
+            slices.push(1e3 * from.elapsed().as_secs_f64());
             blocks += 1;
             let t = Instant::now();
             if round == 1 && blocks == 13 {
@@ -75,7 +77,11 @@ fn main() -> Result<(), String> {
                 (worst, same, i) = (worst.max(d), same + s as usize, i + 1);
             }
             own_s += t.elapsed().as_secs_f64();
+            from = Instant::now();
         }
+        println!("round {round}: steps: {}", slices.iter().map(|x| format!("{x:.0}")).collect::<Vec<_>>().join(" "));
+        slices.sort_by(f64::total_cmp);
+        println!("round {round}: the piece's steps: {:.0} ms in the middle, {:.0} nine in ten, {:.0} the longest", slices[slices.len() / 2], slices[slices.len() * 9 / 10], slices[slices.len() - 1]);
         let l = row(&mut p, ids[head + long])?;
         let (d, s) = far(&l, &alone[0].0);
         println!("round {round}: ms of the windows after a stop, the first first: {:.1?}; of one: launch, routings, experts, end, tier, capture {:.2?}", by.iter().map(|v| 1e3 * v / blocks.max(1) as f64).collect::<Vec<_>>(), q.time.map(|v| 1e3 * v / i.max(1) as f64));

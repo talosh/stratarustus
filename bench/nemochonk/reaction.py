@@ -24,11 +24,12 @@ for s in sets:
     cur = ids[:12000]; cur = cur + gen(cur, 60)[0]; r = {0: [], 1: []}
     for i in range(2 * K):
         job = i % 2
-        if job: send("JOB j%d prefill %s" % (i, ",".join(map(str, ids[60000 + 1500 * i:][:30000])))); time.sleep(.8 + .037 * i)
-        cur = cur + ids[14000 + ADD * i:][:ADD]; o, first, read = gen(cur, 60); cur = cur + o; r[job].append((first, read))
+        if job: send("JOB j%d prefill %s" % (i, ",".join(map(str, ids[40000 + 1500 * i:][:int(os.environ.get("JOB", 30000))])))); time.sleep(float(os.environ.get("AFTER", .8)) + .037 * i)
+        cur = cur + [2, 3] + ids[14000 + ADD * i:][:ADD] + [4]  # a chat's turn: </s>[INST] .. [/INST], so that a checkpoint is taken in front of the answer
+        o, first, read = gen(cur, 60); cur = cur + o; r[job].append((first, read))
         if job:
             send("JSTOP j%d" % i)
             while J.get(timeout=30)[1][0] not in ("JDONE", "JERR"): pass
         time.sleep(.3)
-    send("QUIT"); p.wait(30)
-    print("%-28s first token after (median, all): alone %.0f ms (%s), prompt read in %.0f; while a job reads %.0f ms (%s), prompt read in %.0f" % (s, *(y for j in (0, 1) for y in (mid([x[0] for x in r[j]]), " ".join("%.0f" % x[0] for x in r[j]), mid([x[1] for x in r[j]])))), flush=True)
+    send("QUIT"); p.wait(30); err.seek(0); ck = [float(x) for x in re.findall(r"checkpoint at \d+ in ([\d.]+) ms", err.read())]
+    print("%-28s first token after (median, all): alone %.0f ms (%s), prompt read in %.0f; while a job reads %.0f ms (%s), prompt read in %.0f; %d checkpoints, %.1f ms each, %.1f the longest" % (s, *(y for j in (0, 1) for y in (mid([x[0] for x in r[j]]), " ".join("%.0f" % x[0] for x in r[j]), mid([x[1] for x in r[j]]))), len(ck), mid(ck or [0]), max(ck or [0])), flush=True)

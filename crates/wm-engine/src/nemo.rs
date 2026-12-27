@@ -906,6 +906,11 @@ impl<'a> Nemo<'a> {
         emb.as_mut_slice().iter_mut().zip(raw.chunks_exact(2)).for_each(|(o, b)| *o = u16::from_le_bytes([b[0], b[1]]));
         Card::share(&cards, devs, peer)?;
         let names = Mutex::new(names::Names::new(cards[0].head.extra())?);
+        if cu::on("WM_NEMO_SPARE") {
+            // a conversation keeps up to 7 checkpoints (`ckpt_evict`), and one more is made before one goes
+            let len = |c: usize| cards[c].blocks.iter().filter(|b| matches!(b.mix, Mix::Gdp { .. })).count() * (3 * CH + NH * DV * DK) + WIN * DIM;
+            crate::tp::stock_pins([len(0), len(1)], 8)?;
+        }
         let ballast = |c: usize| { cu::set_device(devs[c]).map_err(e)?; k::Ballast::wanted().map_err(e) };
         let ballast = [ballast(0)?, ballast(1)?];
         Ok(Nemo { _files: files, ballast, kit: Mutex::new(vec![]), names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, quiet, slots, fork: cu::turing("WM_NEMO_FORK") })

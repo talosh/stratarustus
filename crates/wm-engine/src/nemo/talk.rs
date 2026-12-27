@@ -175,27 +175,34 @@ impl Nemo<'_> {
     pub fn checkpoint(&self, st: &mut State) -> R<TpCheckpoint> {
         self.unpark(st)?;
         let kept = st.kept.filter(|&k| k > 0).ok_or("nothing to keep a checkpoint of")?;
-        let mut pin = vec![];
-        for c in 0..2 {
+        let t0 = std::time::Instant::now();
+        let banks = [0, 1].map(|c| Self::banks(st, c, kept));
+        let len = [0, 1].map(|c| banks[c].iter().map(|b| b.1).sum::<usize>());
+        // WM_NEMO_SPARE=0: always new memory, as before NM134
+        let mut pin = match cu::on("WM_NEMO_SPARE").then(|| crate::tp::spare_pin(len)).flatten() {
+            Some(p) => p,
+            None => [PinnedHost::<f32>::new(len[0]).map_err(e)?, PinnedHost::<f32>::new(len[1]).map_err(e)?],
+        };
+        let had = t0.elapsed();
+        for (c, b) in banks.iter().enumerate() {
             self.on(c)?;
-            let b = Self::banks(st, c, kept);
-            let mut h = PinnedHost::<f32>::new(b.iter().map(|b| b.1).sum()).map_err(e)?;
-            let mut at = h.as_mut_slice().as_mut_ptr();
-            for (p, n) in b {
-                // SAFETY: `h` has room for all of them and lives until the copies are done
+            let mut at = pin[c].as_mut_slice().as_mut_ptr();
+            for &(p, n) in b {
+                // SAFETY: `pin` has room for all of them and lives until the copies are done
                 unsafe {
                     cu::copy_raw(at.cast(), p.cast(), 4 * n).map_err(e)?;
                     at = at.add(n);
                 }
             }
-            pin.push(h);
         }
         for c in 0..2 {
             self.on(c)?;
             cu::stream_synchronize().map_err(e)?;
         }
-        let b = pin.pop().unwrap();
-        Ok(TpCheckpoint::of_nemo(st.pos, [pin.pop().unwrap(), b], st.last.clone(), kept))
+        if std::env::var("WM_NEMO_TELL").is_ok() {
+            eprintln!("[nemo] a checkpoint of {:.1} MB a card: memory after {had:.1?}, copied after {:.1?}", len[0] as f64 * 4e-6, t0.elapsed());
+        }
+        Ok(TpCheckpoint::of_nemo(st.pos, pin, st.last.clone(), kept))
     }
     /// (device address, bytes) of all a conversation at `pos` consists of on card `c`.
     fn held(st: &mut State, c: usize) -> Vec<(usize, usize)> {

@@ -189,7 +189,10 @@ impl TpCheckpoint {
         let pin = match &self.pin {
             None => None,
             Some([a, b]) => {
-                let (mut na, mut nb) = (cu::PinnedHost::<f32>::new(a.as_slice().len()).ok()?, cu::PinnedHost::<f32>::new(b.as_slice().len()).ok()?);
+                let [mut na, mut nb] = match self.nemo.as_ref().and_then(|_| spare_pin([a.as_slice().len(), b.as_slice().len()])) {
+                    Some(p) => p,
+                    None => [cu::PinnedHost::<f32>::new(a.as_slice().len()).ok()?, cu::PinnedHost::<f32>::new(b.as_slice().len()).ok()?],
+                };
                 na.as_mut_slice().copy_from_slice(a.as_slice());
                 nb.as_mut_slice().copy_from_slice(b.as_slice());
                 Some([na, nb])
@@ -203,10 +206,24 @@ struct CkPin([cu::PinnedHost<f32>; 2]);
 // SAFETY: pinned host memory belongs to the process, not to a thread; a pooled block has one owner and no pending copies
 unsafe impl Send for CkPin {}
 static CK_POOL: std::sync::Mutex<Vec<CkPin>> = std::sync::Mutex::new(vec![]);
+/// A dropped checkpoint's blocks of these lengths, for NemoChonk's next one (NM134). Both cards were waited for before it was dropped: `checkpoint` and `restore` end that way.
+pub(crate) fn spare_pin(len: [usize; 2]) -> Option<[cu::PinnedHost<f32>; 2]> {
+    let mut pool = CK_POOL.lock().ok()?;
+    let i = pool.iter().position(|p| [0, 1].iter().all(|&c| p.0[c].as_slice().len() == len[c]))?;
+    Some(pool.swap_remove(i).0)
+}
+/// Memory for `n` checkpoints of these lengths at once, so that no prompt waits for it (18 ms each).
+pub(crate) fn stock_pins(len: [usize; 2], n: usize) -> R<()> {
+    for _ in 0..n {
+        let p = CkPin([cu::PinnedHost::new(len[0]).map_err(e)?, cu::PinnedHost::new(len[1]).map_err(e)?]);
+        CK_POOL.lock().map_err(|_| "checkpoint pool")?.push(p);
+    }
+    Ok(())
+}
 impl Drop for TpCheckpoint {
     fn drop(&mut self) {
         if let (Some(p), Ok(mut pool)) = (self.pin.take(), CK_POOL.lock()) {
-            if pool.len() < 6 {
+            if pool.len() < if self.nemo.is_some() { 16 } else { 6 } {
                 pool.push(CkPin(p));
             }
         }
