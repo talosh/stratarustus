@@ -2,6 +2,13 @@
 
 ## NemoChonk (in `seamless` since 2026-12-26; not in production)
 
+**2026-12-27, a compaction's reading waits for the reply (NM127, on `nemo-engine`; contains UR5K-41 to UR5K-43):**
+- **A background piece waits after any of the model's 40 blocks**, so the reply goes on in between: longest pause 0.14 to 0.16 s instead of 1.2 (pieces of 4,096) or up to 3.5 (16,384), and a request no longer throws a piece away.
+  `WM_BG_LONG` (16384): the length of such pieces, 0: as before; then `WM_BG_CHUNK` counts again beside a reply. `WM_NEMO_HOLD` is gone.
+- **It reads twice as much in the same time, so it needs a smaller share:** at 0.25 to 0.33 the reply is as fast as before or faster and the job done sooner; at 0.5 the reply is slower. Single runs, not yet in turns, not yet on RTX 5000s.
+- Checked: unit tests (engine 14, server 25), prompts in chunks as in windows, repeated windows the same to the bit, `nemo_pause`, reference 29 of 30 tokens, `serve_check.py`, interrupted pieces (`giveup.sh`) alone and beside 24 threads, Qwen4 10 of 10, no AVX; the kernels are those of 13af298.
+  `bg_check.py`: one of its comparisons failed in the first run, not in the second, and not in 24 conversations of `afterjob.py` made to provoke it (NM127).
+
 **2026-12-27, replies beside a compaction (NM126, with NM118 and NM122; on `nemo-engine`, not in `seamless`):**
 - **A reply and a writing compaction share their windows** instead of taking turns: sampled reply 100.6 -> 143.7 t/s, the compaction's writing 110.0 -> 140.7 t/s (RTX 6000s at 16 GB a card, no NVLink); as RTX 5000s
   66.6 -> 99.7 and 69.5 -> 85.7. Same distributions. `WM_BG_JOINT=0`: as before; `WM_BG_JOINT_DRAFTS` (2): drafts for the compaction. While a compaction reads, it still works between the reply's windows (`WM_BG_SHARE`).
@@ -12,7 +19,7 @@
 - **`cuda error 700`:** the fault shows here too: the engine without UR5K-40 stops at the first addition behind an interrupted piece, this one reads 24 of 24, alone and beside 24 computing threads. The staging
   threads now give out their batch numbers themselves, so none can come twice. `bench/nemochonk/giveup.sh` belongs to the standard checks.
 - **Wrong data shows at once:** a slot without an expert ends the request with a message that says so, instead of a fault on the card 40 s later. The server logs each piece that is given up.
-- **Replies right behind an interrupted background piece:** +13 % over 160 tokens with long pieces, +6 % with pieces of 4,096 (`WM_NEMO_HOLD=0`: as before).
+- **Replies right behind an interrupted background piece:** +13 % over 160 tokens with long pieces, +6 % with pieces of 4,096.
 - The packed experts file stays valid.
 - Checked: kernel tests 19 of 19 on RTX 4000 and RTX 6000; unit tests (engine 13, CPU kernels 3, server 25, API server 72); both architectures build, no AVX; reference 29 of 30 tokens, logits off by 2.2e-2 as before; prompts in chunks as in windows; repeated windows the same to the bit; `serve_check.py`, `bg_check.py`, `api_check.py` all good; Qwen4's tokens 10 of 10 the same; `giveup.sh` CLEAN alone and beside 24 threads. Not run on RTX 5000s.
 

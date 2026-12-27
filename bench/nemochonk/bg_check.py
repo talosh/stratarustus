@@ -52,6 +52,7 @@ LONG, LB = ids("read4096a.ids")[:4000], ids("read4096b.ids")[:4000]
 def apart(a, b):  # mean difference of a probability while both replies are the same; two fresh reads: 0.004-0.005 (one pair's largest is 0.05-0.17)
     v = [abs(math.exp(a[1][i][t]) - math.exp(b[1][i][t])) for i in range(min(len(a[1]), len(b[1]))) if a[0][:i] == b[0][:i] for t in set(a[1][i]) & set(b[1][i])]
     return sum(v) / len(v)
+def places(a, b): return [sum(abs(math.exp(a[1][i][t]) - math.exp(b[1][i][t])) for t in set(a[1][i]) & set(b[1][i])) / max(1, len(set(a[1][i]) & set(b[1][i]))) for i in range(min(len(a[1]), len(b[1]))) if a[0][:i] == b[0][:i]]
 A = gen("a conversation", [1, 3] + LONG + [4], 200); gen("again", [1, 3] + LONG + [4], 400); s0 = stat()
 send("JOB sum gen 96 " + ",".join(map(str, P[0]))); G = done("sum"); check("a summary was written behind an idle conversation", bool(G) and len(G) == 96)
 F = gen("the conversation goes on", [1, 3] + LONG + [4] + A[0] + [2, 3] + P[1][-20:-1] + [4], 32); check("nothing of it was lost", F[2] >= 4000)
@@ -71,7 +72,10 @@ tail = P[2][-9:]; e1 = gen("the reply's conversation goes on", more + T3[0] + ta
 check(f"nothing was read again ({e1[2]} of {len(more + T3[0] + tail)}, {e2[2]} of {len(N2 + W + tail)})", e1[2] >= len(more) + 390 and e2[2] >= len(N2) + 190)
 for x in (LONG + LB + LONG[:900], LB + LONG + LB[:900], LONG[500:] + LB + LONG[:900], P[3]): gen("(another)", [1, 3] + x + [4], 8, say=False)
 e3 = gen("the first, read afresh", more + T3[0] + tail, 24, "logprobs=10"); e4 = gen("the second, read afresh", N2 + W + tail, 24, "logprobs=10")
-print(f"        probabilities apart: {apart(e1, e3):.4f} and {apart(e2, e4):.4f}"); check("both as if read afresh", e3[2] < 500 and e4[2] < 500 and max(apart(e1, e3), apart(e2, e4)) < 0.02)
+for x in (LONG + LB + LONG[:900], LB + LONG + LB[:900], LONG[500:] + LB + LONG[:900], P[3]): gen("(another)", [1, 3] + x + [4], 8, say=False)
+e5 = gen("the first, read afresh again", more + T3[0] + tail, 24, "logprobs=10")
+print("        places compared, by place:", *("; ".join("%s %d: %s" % (n, len(v), " ".join("%.3f" % x for x in v)) for n, v in (("after / fresh", places(e1, e3)), ("after / again", places(e1, e5)), ("fresh / again", places(e3, e5)))),))
+print(f"        probabilities apart: {apart(e1, e3):.4f} and {apart(e2, e4):.4f}; the first again {apart(e1, e5):.4f}, its fresh ones {apart(e3, e5):.4f}"); check("both as if read afresh", e3[2] < 500 and e4[2] < 500 and max(apart(e1, e3), apart(e2, e4)) < 0.02)
 big = [1, 3] + LONG + LB + LONG[:2000] + [4]; b1 = gen("10K conversation", big, 32); gen("an unrelated one: the first is parked", P[1], 64); stat()
 b2 = gen("back to the first", big + b1[0] + [2, 3] + P[1][-20:-1] + [4], 32); check(f"it came back from RAM ({b2[2]} of {len(big)})", b2[2] >= len(big)); stat()
 # NM94: a job reads one long piece, which a request makes it drop; then it goes on, and what it read is good

@@ -273,11 +273,12 @@ fn main() -> Result<(), String> {
                 }
                 let a = t.elapsed().as_secs_f64() * 1e3;
                 let made = st.time[5] * 1e3;
-                let s = en.read(&mut st, &ids[at..at + add], 32768)?;
+                // as a server feeds it: in windows or in chunks (`WM_NEMO_SHORT`)
+                en.feed(&mut st, &ids[at..at + add], &mut |_| true)?;
                 copier.push(&ids[at + 1..][..add]);
                 let b = t.elapsed().as_secs_f64() * 1e3 - a;
                 line.push(format!("{add}:{b:.0}:{:.1}", a / wins as f64));
-                println!("  step {i}: {} tokens in {wins} windows of {:.2} ms, {made:.0} ms of it capturing; {add} read in {b:.0} ms; {s:.2?}", at - from, a / wins as f64);
+                println!("  step {i}: {} tokens in {wins} windows of {:.2} ms, {made:.0} ms of it capturing; {add} read in {b:.0} ms", at - from, a / wins as f64);
                 (at, all) = (at + add, [all[0] + a, all[1] + b]);
             }
             if std::env::var("WM_PROFILE").is_ok() {

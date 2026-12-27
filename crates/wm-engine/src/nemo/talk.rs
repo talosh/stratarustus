@@ -5,6 +5,10 @@ use crate::{TopRow, TpCheckpoint};
 
 /// Prompts of fewer tokens go through windows: lending and refilling the slots a chunk needs costs more.
 const SHORT: usize = 64;
+/// `WM_NEMO_SHORT`: another limit, read each time so that one run can compare them.
+fn short() -> usize {
+    std::env::var("WM_NEMO_SHORT").ok().and_then(|v| v.parse().ok()).map_or(SHORT, |n: usize| n.max(1))
+}
 
 /// What a window should return for each row.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -44,7 +48,7 @@ fn told(w: Window, want: Want) -> Told {
 fn piece(left: usize, most: usize) -> usize {
     match left.div_ceil(most) {
         1 => left,
-        n => left.div_ceil(n).next_multiple_of(256).min(most).min(left - SHORT),
+        n => left.div_ceil(n).next_multiple_of(256).min(most).min(left - short()),
     }
 }
 
@@ -91,10 +95,10 @@ impl Nemo<'_> {
         let mut done = 0;
         self.unpark(st)?;
         self.grow(st, st.pos + toks.len() + WIN)?;
-        if toks.len() >= SHORT && self.reads_chunks() {
+        if toks.len() >= short() && self.reads_chunks() {
             // no piece so short that a chunk is not worth it
             let most = self.longest(st);
-            while toks.len() - done >= SHORT {
+            while toks.len() - done >= short() {
                 let n = piece(toks.len() - done, most);
                 let got = self.read_until(st, &toks[done..][..n], n, Some(&mut |k| cb(done + k, false)))?.0;
                 done += got;
@@ -115,7 +119,7 @@ impl Nemo<'_> {
     }
     /// Reads the next piece of `toks`, at most `most` tokens, until `stop` says so after a block: the tokens read, 0 if the piece waits (`read_part`; the same call goes on with it).
     pub fn feed_part(&self, st: &mut State, toks: &[u32], most: usize, stop: &mut dyn FnMut() -> bool) -> R<usize> {
-        if toks.len() < SHORT || !self.reads_chunks() {
+        if toks.len() < short() || !self.reads_chunks() {
             return self.feed(st, toks, &mut |_| true);
         }
         let n = match st.reading() {
