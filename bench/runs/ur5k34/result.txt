@@ -1,0 +1,16 @@
+alone
+  idle  0- 10 %:  17 replies, the threads wait 11.8 % of the time they want,  31.6 ms a window,  78.9 t/s
+  idle 10- 15 %:  12 replies, the threads wait  6.5 % of the time they want,  23.2 ms a window, 113.6 t/s
+  idle 15- 20 %:  17 replies, the threads wait  4.3 % of the time they want,  20.4 ms a window, 118.3 t/s
+  idle 20- 25 %:  32 replies, the threads wait  1.1 % of the time they want,  17.1 ms a window, 138.4 t/s
+  idle 25- 30 %:  37 replies, the threads wait  0.4 % of the time they want,  16.9 ms a window, 145.1 t/s
+  idle 30- 35 %:  27 replies, the threads wait  0.5 % of the time they want,  16.1 ms a window, 139.5 t/s
+  idle 35-100 %:  58 replies, the threads wait  0.3 % of the time they want,  17.6 ms a window, 140.7 t/s
+beside a compaction
+  idle  0- 10 %:  25 replies, the threads wait 12.1 % of the time they want,  62.1 ms a window,  43.8 t/s
+  idle 10- 15 %:  26 replies, the threads wait  6.7 % of the time they want,  61.3 ms a window,  42.4 t/s
+  idle 15- 20 %:  28 replies, the threads wait  3.2 % of the time they want,  46.3 ms a window,  55.3 t/s
+  idle 20- 25 %:  44 replies, the threads wait  0.7 % of the time they want,  34.4 ms a window,  70.0 t/s
+  idle 25- 30 %:  47 replies, the threads wait  0.3 % of the time they want,  37.6 ms a window,  67.9 t/s
+  idle 30- 35 %:  53 replies, the threads wait  0.3 % of the time they want,  44.3 ms a window,  57.0 t/s
+  idle 35-100 %:  21 replies, the threads wait  0.2 % of the time they want,  46.1 ms a window,  52.8 t/s
