@@ -37,10 +37,10 @@ Upstream on the same file and cards: 29-35 t/s, prompts 88-119 (NC4). Sampling w
 - **Since 13:11:43: engine `39e199d13766` (NM57 to NM77), server `760f6a9205e0` (UR5K-18 to 22)**; off for 4 min 40 s (L0 on both cards, packing 122 s, a lost memory update done again). Replies 90-130K deep 95 ->
   138 t/s, beside a compaction 43 -> 64 (UR5K-24, same conversation, not interleaved). The first three compactions took 450, 426 and 567 s because good updates were
   refused; a request waited 72 s for the third.
-- **Since 13:50:14 also server `52d42bddebee` (UR5K-23) and `STRATA_SEAMLESS_DROP_RATIO=2` (UR5K-25):** a request waits 2.1 s on average (4.2 before), a step of the agent takes 12 s (19; 16 s from 20:45 to 23:00, UR5K-34). 71 compactions to 23:48
+- **Since 13:50:14 also server `52d42bddebee` (UR5K-23) and `STRATA_SEAMLESS_DROP_RATIO=2` (UR5K-25):** a request waits 2.1 s on average (4.2 before), a step of the agent takes 12 s (19; 16 s from 20:45 to 23:00, UR5K-34: with under 10 % of the processors idle replies fall from 140 to 79 t/s, beside a compaction to 44). 71 compactions to 23:48
   in 180-603 s; 25 were overtaken by bursts of reading or lost their update, and ended early: 70 s of waits an hour, the longest 118 s (#32) and 97 s (#71), two updates refused each.
   **#35, #67 and #102 recorded next to nothing: the agent's memory has gaps from 18:19 to 18:26, 23:02 to 23:08 and on 27 December 03:51 to 03:59 (136, 80 and 135 messages; UR5K-31, 33, 37); #57 (21:36) lost 13 entries (UR5K-32).
-  Since #66 (23:05) chatus's own messages stand among the standing instructions, which nothing can drop: at 03:10 on 27 December 102 entries, 6,000 words, more than the 4,915 of a whole memory; facts and decisions last one
+  Since #66 (23:05) chatus's own messages stand among the standing instructions, which nothing can drop: at 07:07 on 27 December 123 entries, 7,010 words (03:10: 102, 6,000), more than the 4,915 of a whole memory; facts and decisions last one
   or two compactions (UR5K-36).** On 27 December at 01:43 a parked conversation was read again after a memory extraction: 70 s (UR5K-35). Every 3 hours chatus extracts memories (requests of 27,650, 2,649 and
   959 tokens at 16:17): the agent stood still for 41 s. One wait of 59 s at 13:57: a changed thinking level reads the whole conversation again. Back: the
   `.bak-5` files.

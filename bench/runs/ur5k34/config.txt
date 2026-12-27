@@ -1,0 +1,5 @@
+UR5K-34, what is measured: replies of production between 2026-12-27 05:16 and 07:09 UTC (the 500 newest requests the server lists; one conversation of 60K-170K tokens),
+against samples of the engine's threads every 10 s (23:09 to 07:09). Observed in service, not an A/B: other work differs between the bands, only the processors' idle share is sorted.
+engine 39e199d13766, server 52d42bddebee, profile nemo (tools/serve/nemo of 38c4c49, STRATA_SEAMLESS_DROP_RATIO=2, PACE 0.25-0.6, WM_BG_CHUNK=1024), NemoChonk Q8 K XL, context 196,608, T=1
+12 threads in the engine's pool, none bound to a processor; 2x Xeon X5680 (24 threads), 2x Quadro RTX 5000, Linux 6.8.0-155; cpu.weight 100 for system.slice (engine) and for user.slice (all else)
+bench/serve/cpu_wait.py replies <samples> <journal> replies.json > result.txt
