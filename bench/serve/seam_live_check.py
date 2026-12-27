@@ -8,7 +8,8 @@
   4. the answer drops an entry and writes nothing: asked once more. It meets its length limit: it goes on where it stopped, and its last entry is in the memory;
      when it cannot go on, what there was is used
   5. asked from records (without LIVE), a memory over its limit: the answer drops all entries and writes them again. The job is stopped, and the next one is asked about
-     a memory within the limit; messages the client wrote by itself are marked as notices, and a new standing instruction out of one is a decision
+     a memory within the limit; messages the client wrote by itself are marked as notices, and a new standing instruction out of one is a decision,
+     also when the memory is written whole after two answers that cannot be used
   6. a request longer than URGENT meets a job that reads the new conversation: with FINISH the job goes on, without it the next request switches over
 
   seam_live_check.py --prod <folder with terminal/ and pack/tokenizer> --rust <strata-api> --work <empty folder> [--port 8098]
@@ -180,6 +181,14 @@ last = tok.decode(ids([l for l in L if l.startswith("GEN ")][-1]))
 part = lambda t: last[:last.find(t)].rsplit("## ", 1)[-1].split("\n")[0] if t in last else None
 check("copy: the update is in the memory, a notice is no standing instruction", part("Shelf 45 holds 585") == "Facts and numbers" and part("Paint every shelf green") == "Standing instructions" and part("Close door 7") == "Decisions and lessons",
       str([part(t) for t in ("Shelf 45 holds 585", "Paint every shelf green", "Close door 7")]))
+
+# two answers that cannot be used: the memory is written whole, and what it adds to the standing instructions is held to the same rule (UR5K-36)
+head = re.search(r"(?m)^## Standing.*$", MEMORY)[0]
+WHOLE = MEMORY.replace(head, head + "\n- Paint every shelf green [m4]\n- Close door 7 at night [m2]")
+L, ids = run("whole", [MEMORY, "I cannot say.", "Nothing comes to mind.", WHOLE], STRATA_SEAMLESS_LIVE="0", STRATA_SEAMLESS_NOTICES="[Event,[Scheduled message")
+last = tok.decode(ids([l for l in L if l.startswith("GEN ")][-1]))
+check("whole: a notice is no standing instruction there either", part("Paint every shelf green") == "Standing instructions" and part("Close door 7") == "Decisions and lessons",
+      str([part(t) for t in ("Paint every shelf green", "Close door 7")]) + f" after {sum(l.startswith('JOB ') and ' gen ' in l for l in L)} jobs")
 EVENT = ""
 
 for finish in "10":

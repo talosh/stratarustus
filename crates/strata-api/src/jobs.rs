@@ -1629,16 +1629,15 @@ impl Seamless {
                 }
                 let mem = if cfg.memory.pin {
                     let said = memory::said(&j.base[(j.prot + 1).min(j.base.len())..], &cfg.memory);
-                    let (mem, back, moved) = if j.live {
-                        memory::pin_said(&mem, &j.prev, &said)
+                    // the first memory says itself what it holds to; in the conversation no record has a number
+                    let (mem, back, moved) = if cfg.memory.edit.is_some() && !j.prev.is_empty() {
+                        memory::pin_said(&mem, &j.prev, &said, if j.live { &[] } else { &j.recs })
                     } else {
                         let (mem, back) = memory::pin(&mem, &j.prev, &memory::STANDING);
-                        // a memory written whole says itself what it holds to; an update by changes only adds
-                        let (mem, moved) = if j.changes.is_some() { memory::users_only(&mem, &j.prev, &said, &j.recs) } else { (mem, 0) };
-                        (mem, back, moved)
+                        (mem, back, [0, 0])
                     };
-                    if moved > 0 {
-                        log(&format!("#{} {moved} new standing instructions are not the user's words: kept as decisions", g.n));
+                    if moved != [0, 0] {
+                        log(&format!("#{} new standing instructions: {} are not the user's words and became decisions, {} say again what stands there", g.n, moved[0], moved[1]));
                     }
                     if !back.is_empty() {
                         log(&format!("#{} {} standing instructions were lost or reworded: put back", g.n, back.len()));
