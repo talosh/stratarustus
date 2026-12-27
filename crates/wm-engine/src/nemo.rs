@@ -532,6 +532,8 @@ struct Side {
     u: Fb,
     o: Fb,
     part: Fb,
+    /// the window's addends on their way out of the kernels that make them, places as in `rx` (`k::product_xwrite`)
+    own: DeviceBuffer<i32>,
     rx: Rx,
     logit: Fb,
     w: Fb,
@@ -738,6 +740,7 @@ fn lay(cd: &Card, peer: bool, cap: usize, a: &Arena) -> R<Side> {
         u: a.f(WIN * (CH + NH * (DV + 1 + HH)).max(NA * AD).max(12288 / 2))?,
         o: a.f(WIN * (NH * DV).max(NA * AD))?,
         part: a.f(WIN * DIM)?,
+        own: a.of(-1i32, XSUMS * XSUM)?,
         rx: if peer {
             Rx::Card(a.of(-1, 2 * XCHG)?)
         } else {
@@ -1313,7 +1316,8 @@ impl<'a> Pass<'a> {
     /// What the block's last kernel adds to its sums, `s.r`: where it sees that the experts' branch has made it; without one it is made here.
     unsafe fn joined(&mut self, st: &mut State, q: &Moe, step: *const i32, t: i32) -> cu::Result<(*const i32, *const i32, i32)> {
         if self.fork() {
-            return Ok((st.side[self.c].gate.as_ptr(), step, self.call as i32 - 1));
+            let tail = std::env::var("WM_NEMO_TAIL").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+            return Ok((if tail & 2 == 0 || !q.up.eight() { st.side[self.c].gate.as_ptr() } else { null() }, step, self.call as i32 - 1));
         }
         self.gather(st, q, step, t)?;
         Ok(NONE)
@@ -1342,6 +1346,7 @@ impl<'a> Pass<'a> {
             s.fork[0].record()?;
         }
         let inner = mp(&st.inner_h, 0);
+        let tail = std::env::var("WM_NEMO_TAIL").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
         let r = (|| {
             // the CPU can start once it has the routing and its experts' inner values: that goes before all else
             if fork {
@@ -1360,14 +1365,24 @@ impl<'a> Pass<'a> {
                 cu::set_side(true);
                 s.fork[2].wait()?;
             }
-            k::experts(self.en.pool[self.c] as *const u8, s.slot.as_ptr(), s.w.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), s.ye.as_mut_ptr(), FF as i32, t, step, inner, self.c as i32, i as i32, to, mark, self.marks(step))
+            k::experts(self.en.pool[self.c] as *const u8, s.slot.as_ptr(), s.lat.as_ptr(), s.ea.as_mut_ptr(), s.ep.as_mut_ptr(), FF as i32, t, step, inner, self.c as i32, i as i32)?;
+            if fork && tail & 1 != 0 {
+                // the rest are small kernels that the block's end waits for
+                s.fork[4].record()?;
+                cu::set_side(false);
+                cu::set_front(true);
+                s.fork[4].wait()?;
+            }
+            k::weigh(s.ep.as_ptr(), s.slot.as_ptr(), s.w.as_ptr(), s.ye.as_mut_ptr(), t, to, mark, self.marks(step))
         })();
         let r = r.and_then(|_| {
             if fork {
                 // on to what the block's last kernel adds, which looks at the gate (NM104)
                 self.gather(st, q, step, t)?;
                 let s = &mut st.side[self.c];
-                k::open(s.gate.as_mut_ptr(), step, i as i32)?;
+                if tail & 2 == 0 || !q.up.eight() {
+                    k::open(s.gate.as_mut_ptr(), step, i as i32)?;
+                }
                 s.fork[1].record()?;
             }
             Ok(())
@@ -1390,13 +1405,14 @@ impl<'a> Pass<'a> {
         // beside the main stream `wide_x` is not free; the experts have done with `wide_m`
         let y = self.to(s.yn.as_mut_ptr(), if self.fork() { s.wide_m.as_mut_ptr() } else { s.wide_x.as_mut_ptr() }, false);
         k::gather(s.ye.as_ptr(), null_mut(), from, self.late, mark, self.marks(step), s.slot.as_ptr(), step, mp(&st.ready, i), mp(&st.miss_h, i * WIN * LATENT), q.norm.as_ptr(), y.x, y.p, t, EPS)?;
-        k::product(&q.up, y, s.r.as_mut_ptr(), DIM, t, true)
+        let tail = std::env::var("WM_NEMO_TAIL").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+        k::product_tagged(&q.up, y, s.r.as_mut_ptr(), DIM, t, true, if tail & 2 != 0 && self.fork() && q.up.eight() { (step, i as i32) } else { (null(), 0) })
     }
-    /// Block `b`'s mixer on `i` (attention needs the plain rows too); the card's addend in `part`.
-    unsafe fn mixer(&self, st: &mut State, mix: &Mix, b: usize, i: k::In, step: *const i32, t: i32) -> cu::Result<()> {
+    /// Block `b`'s mixer on `i` (attention needs the plain rows too), but for the product that makes the card's addend.
+    unsafe fn mixer<'m>(&self, st: &mut State, mix: &'m Mix, b: usize, i: k::In, step: *const i32, t: i32) -> cu::Result<(&'m Mat, k::In)> {
         let stride = st.cap.max(DSA_TOPK) as i32;
         let s = &mut st.side[self.c];
-        let (u, part) = (s.u.as_mut_ptr(), s.part.as_mut_ptr());
+        let u = s.u.as_mut_ptr();
         let o = self.to(s.o.as_mut_ptr(), s.wide_x.as_mut_ptr(), true);
         match mix {
             Mix::Gdp { inp, out, conv, a, dt, norm } => {
@@ -1405,7 +1421,7 @@ impl<'a> Pass<'a> {
                 k::product(inp, i, u, ld as usize, t, true)?;
                 let (gate, alpha) = (u.add(CH), u.add(CH + NH * DV));
                 k::gdp(u, ld, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step, gate, norm.as_ptr(), o.x, o.p, NH as i32, t, EPS)?;
-                k::product(out, o, part, DIM, t, false)
+                Ok((out, o))
             }
             Mix::Dsa { q, kv, out, iq, iw, kn, qn, tc, fit } => {
                 let (keys, vals, ik) = s.dsa[b].as_mut().unwrap();
@@ -1436,16 +1452,28 @@ impl<'a> Pass<'a> {
                 } else {
                     k::attn(u, keys.as_ptr(), vals.as_ptr(), sel, s.aw.as_mut_ptr(), top, s.ap.as_mut_ptr(), PARTS as i32, o.x, o.p, NA as i32, step, self.bound, t, top)?;
                 }
-                k::product(out, o, part, DIM, t, false)
+                Ok((out, o))
             }
         }
     }
-    /// The feed-forward matrices on `i`; the card's addend in `part`.
-    unsafe fn ffn(&self, s: &mut Side, up: &Mat, down: &Mat, i: k::In, n: i32, t: i32) -> cu::Result<()> {
+    /// The feed-forward matrices on `i`, but for the product that makes the card's addend.
+    unsafe fn ffn<'m>(&self, s: &mut Side, up: &Mat, down: &'m Mat, i: k::In, n: i32, t: i32) -> cu::Result<(&'m Mat, k::In)> {
         let u = self.to(s.u.as_mut_ptr(), s.wide_x.as_mut_ptr(), true);
         k::product(up, i, u.x, n as usize, t, true)?;
         k::relu2(u.x, u.p, n, t)?;
-        k::product(down, u, s.part.as_mut_ptr(), DIM, t, false)
+        Ok((down, u))
+    }
+    /// The last product of a mixer or feed-forward, its exchange, what that adds to the streams and what `then` reads. `u`: added too, once `gate` is open.
+    unsafe fn close(&mut self, st: &mut State, (m, i): (&Mat, k::In), conn: &Conn, u: *const f32, gate: (*const i32, *const i32, i32), then: &[k::Next], t: i32) -> cu::Result<()> {
+        let (to, from, mark) = self.place(false);
+        let s = &mut st.side[self.c];
+        let (h, part, keep, write) = (s.h.as_mut_ptr(), s.part.as_mut_ptr(), conn.keep.as_ptr(), conn.write.as_ptr());
+        if m.eight() && t <= 8 && std::env::var("WM_NEMO_FUSE").map_or(true, |v| v != "0") {
+            let own = s.own.as_mut_ptr().cast::<f32>().add(to.offset_from(self.tx) as usize);
+            return k::product_xwrite(m, i, own, h, to, from, self.late, mark, u, keep, write, then, t, EPS, gate.0, gate.1, gate.2);
+        }
+        k::product(m, i, part, DIM, t, false)?;
+        k::xwrite(h, part, to, from, self.late, mark, u, keep, write, then.as_ptr(), then.len() as i32, t, EPS, gate.0, gate.1, gate.2)
     }
     /// One run of the drafter over `t` pairs (hidden states `h`, tokens `tok`); with `next`, its choice after row `pick` goes there and to the host.
     unsafe fn draft(&mut self, st: &mut State, step: *const i32, tok: *const i32, h: *const f32, t: i32, pick: *const i32, next: Option<(*mut i32, (*mut i32, *mut f32))>) -> cu::Result<()> {
@@ -1467,11 +1495,13 @@ impl<'a> Pass<'a> {
         k::rms(dr, d.moe.pre.as_ptr(), m.x, m.p, D, t, EPS)?;
         self.experts(st, &d.moe, en.layers(), step, t)?;
         k::rms(dr, d.norm.as_ptr(), both.x, both.p, D, t, EPS)?;
-        self.mixer(st, &d.mix, BLOCKS, both, step, t)?;
+        let (m, o) = self.mixer(st, &d.mix, BLOCKS, both, step, t)?;
+        k::product(m, o, part, DIM, t, false)?;
         let (to, from, _) = self.place(false);
         k::xadd(dr, part, to, from, self.late, marks, null(), 0, t, null(), null(), 0)?;
         k::rms(dr, d.ffn_norm.as_ptr(), i.x, i.p, D, t, EPS)?;
-        self.ffn(&mut st.side[self.c], &d.up, &d.down, i, FF as i32, t)?;
+        let (m, o) = self.ffn(&mut st.side[self.c], &d.up, &d.down, i, FF as i32, t)?;
+        k::product(m, o, part, DIM, t, false)?;
         let gate = self.joined(st, &d.moe, step, t)?;
         let (to, from, _) = self.place(false);
         let s = &mut st.side[self.c];
@@ -1521,20 +1551,19 @@ impl<'a> Pass<'a> {
             if let Some(q) = moe {
                 self.experts(st, q, layer, step, t).map_err(e)?;
             }
-            self.mixer(st, &bl.mix, b, if matches!(bl.mix, Mix::Dsa { .. }) { both } else { i }, step, t).map_err(e)?;
-            let (to, from, mark) = self.place(false);
+            let last = self.mixer(st, &bl.mix, b, if matches!(bl.mix, Mix::Dsa { .. }) { both } else { i }, step, t).map_err(e)?;
             let then = bl.ffn.as_ref().map_or_else(|| self.starts(st, b + 1), |f| vec![k::Next { w: f.conn.read.as_ptr(), norm: f.norm.as_ptr(), y: i.x, p: i.p }]);
-            k::xwrite(h, part, to, from, self.late, mark, null(), bl.conn.keep.as_ptr(), bl.conn.write.as_ptr(), then.as_ptr(), then.len() as i32, t, EPS, null(), null(), 0).map_err(e)?;
+            self.close(st, last, &bl.conn, null(), NONE, &then, t).map_err(e)?;
             if let Some(f) = &bl.ffn {
-                self.ffn(&mut st.side[c], &f.up, &f.down, i, f.inter as i32, t).map_err(e)?;
+                let last = self.ffn(&mut st.side[c], &f.up, &f.down, i, f.inter as i32, t).map_err(e)?;
                 let mut gate = NONE;
                 if let Some(q) = moe {
                     gate = self.joined(st, q, step, t).map_err(e)?;
                     layer += 1;
                 }
-                let (to, from, mark) = self.place(false);
                 let then = self.starts(st, b + 1);
-                k::xwrite(h, part, to, from, self.late, mark, if moe.is_some() { st.side[c].r.as_ptr() } else { null() }, f.conn.keep.as_ptr(), f.conn.write.as_ptr(), then.as_ptr(), then.len() as i32, t, EPS, gate.0, gate.1, gate.2).map_err(e)?;
+                let u = if moe.is_some() { st.side[c].r.as_ptr() } else { null() };
+                self.close(st, last, &f.conn, u, gate, &then, t).map_err(e)?;
             }
             if taps {
                 let s = &mut st.side[c];

@@ -498,8 +498,22 @@ fn experts(g: &mut Rng, t: usize) {
         let (pool, both, x, step) = (dev(&pool), dev(&[&both[..], &k::groups(&both)].concat()), dev(&x), dev(&[0i32, 41 + half as i32]));
         let host = inner.as_mut_slice().as_mut_ptr();
         unsafe { k::ahead(pool.as_ptr(), both.as_ptr(), x.as_ptr(), a.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
-        unsafe { k::experts(pool.as_ptr(), both.as_ptr(), w.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), y.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7, null_mut(), 0, std::ptr::null()).unwrap() };
+        unsafe { k::experts(pool.as_ptr(), both.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
+        unsafe { k::weigh(part.as_ptr(), both.as_ptr(), w.as_ptr(), y.as_mut_ptr(), t as i32, null_mut(), 0, std::ptr::null()).unwrap() };
         synchronize().unwrap();
+        for q in ["8", "12", "16"] {
+            let (was, sums) = (part.to_vec().unwrap(), y.to_vec().unwrap());
+            std::env::set_var("WM_W2Q", q);
+            let (mut part, mut y) = (zeros(n * 8 * 768), zeros(t * 768));
+            unsafe { k::experts(pool.as_ptr(), both.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
+        unsafe { k::weigh(part.as_ptr(), both.as_ptr(), w.as_ptr(), y.as_mut_ptr(), t as i32, null_mut(), 0, std::ptr::null()).unwrap() };
+            synchronize().unwrap();
+            std::env::remove_var("WM_W2Q");
+            let now = part.to_vec().unwrap();
+            let differ = was.iter().zip(&now).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            println!("chunk W2 with {q} columns at once: {differ} of {} parts differ, sums {}", was.len(), sums == y.to_vec().unwrap());
+            assert!(differ == 0);
+        }
         let a = a.to_vec().unwrap();
         for j in 0..n {
             let at = (j * 2 + half) * 64;

@@ -5,8 +5,9 @@
 // Sums that cross blocks go through partial buffers in a fixed order, never through atomics: the same input gives the same bits.
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <cstdlib>
 #include "cc.cuh"
-#include "xpack.cuh"
+#include "xwrite.cuh"
 #include "in8.cuh"
 #include "ex2.cuh"
 
@@ -903,6 +904,83 @@ __global__ void __launch_bounds__(96) w2_k(const uint8_t* __restrict__ pool, siz
 #pragma unroll
     for (int b = 0; b < 4; ++b) o[b] = s[b] * scale30(t0 >> 8 * b & 255u), o[16 + b] = s[4 + b] * scale30(t1 >> 8 * b & 255u);
 }
+// The same sums in the same order, but a thread asks for Q columns at once instead of four of one group: a run's ~45 active columns then take four times the memory's latency, not 16
+// times. For runs of up to 256 columns.
+template <int Q>
+__global__ void __launch_bounds__(96) w2q_k(const uint8_t* __restrict__ pool, size_t half, const int* __restrict__ slot, const float* __restrict__ a, float* __restrict__ part, int ff) {
+    __shared__ float as[256];
+    __shared__ uint32_t mask[8];
+    __shared__ uint16_t dist[8][96];
+    __shared__ uint8_t col[256];
+    const int j = blockIdx.y, l = threadIdx.x, lane = l & 31, run = ff / W2P, G = run / 32, c0 = blockIdx.x * run;
+    const float* mine = a + (size_t) j * ff + c0;
+    const int at = slot[j];
+    float in[3];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) in[i] = (l >> 5) + 3 * i < G ? mine[((l >> 5) + 3 * i) * 32 + lane] : 0.f;
+    if (at < 0) return;
+    const uint8_t* e = pool + half * (at >> 16);
+    const uint32_t* w = (const uint32_t*) (e + (size_t) c0 * (LAT / 2)) + l;
+    const Steps ex(e + (size_t) ff * (LAT / 2), ff);
+    const uint32_t odd = ex.odd(c0 / 32);
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        const int g = (l >> 5) + 3 * i;
+        if (g >= G) break;
+        as[g * 32 + lane] = in[i];
+        const uint32_t m = __ballot_sync(0xffffffffu, in[i] != 0.f);
+        if (lane == 0) mask[g] = m;
+    }
+    {
+        uint32_t d[8];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) d[g] = g < G ? ex.step[(size_t) (c0 / 32 + g) * 96 + l] : 0u;
+#pragma unroll
+        for (int g = 0; g < 8; ++g) dist[g][l] = (uint16_t) d[g];
+    }
+    __syncthreads();
+    int n = 0;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) {
+        if (g >= G) break;
+        if (g % 3 == l >> 5 && (mask[g] >> lane & 1u)) col[n + __popc(mask[g] & ((1u << lane) - 1u))] = (uint8_t) (g * 32 + lane);
+        n += __popc(mask[g]);
+    }
+    __syncthreads();
+    const int r0 = l / 4 * 32 + l % 4 * 4;   // rows as in w2_k
+    float s[8] = {}, f[8] = {};
+    int g = -1;
+    const auto fold = [&]() {
+        if (g < 0) return;
+        const uint32_t v = dist[g][l];
+        uint32_t d[8];
+#pragma unroll
+        for (int b = 0; b < 8; ++b) d[b] = v >> 2 * b & 3u;
+        if (odd >> g & 1u) ex.patch(c0 / 32 + g, l, d);
+#pragma unroll
+        for (int b = 0; b < 8; ++b) s[b] = fmaf(f[b], below(d[b]), s[b]), f[b] = 0.f;
+    };
+#pragma unroll 1
+    for (int k = 0; k < n; k += Q) {
+        int c[Q];
+        uint32_t v[Q];
+#pragma unroll
+        for (int q = 0; q < Q; ++q) c[q] = k + q < n ? col[k + q] : 0, v[q] = k + q < n ? w[(size_t) c[q] * (LAT / 8)] : 0u;
+#pragma unroll
+        for (int q = 0; q < Q; ++q) {
+            if (k + q >= n) break;
+            if (c[q] >> 5 != g) fold(), g = c[q] >> 5;
+            const float x = as[c[q]] * UP96;
+            f[0] = fmaf(code<0>(v[q]), x, f[0]), f[1] = fmaf(code<8>(v[q]), x, f[1]), f[2] = fmaf(code<16>(v[q]), x, f[2]), f[3] = fmaf(code<24>(v[q]), x, f[3]);
+            f[4] = fmaf(code<4>(v[q]), x, f[4]), f[5] = fmaf(code<12>(v[q]), x, f[5]), f[6] = fmaf(code<20>(v[q]), x, f[6]), f[7] = fmaf(code<28>(v[q]), x, f[7]);
+        }
+    }
+    fold();
+    const uint32_t t0 = *(const uint32_t*) (ex.top + r0), t1 = *(const uint32_t*) (ex.top + r0 + 16);
+    float* o = part + ((size_t) j * W2P + blockIdx.x) * LAT + r0;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) o[b] = s[b] * scale30(t0 >> 8 * b & 255u), o[16 + b] = s[4 + b] * scale30(t1 >> 8 * b & 255u);
+}
 // y[t] = sum over the row's experts, in router order, of w part; with `tx` also to the other card, marked as `gather_k` says
 __global__ void __launch_bounds__(256) wsum_k(const float* __restrict__ part, const int* __restrict__ slot, const float* __restrict__ w, float* __restrict__ y, int t, int4* tx, int mark,
                                               const int* marks) {
@@ -977,101 +1055,13 @@ __global__ void __launch_bounds__(384) swap_k(float* __restrict__ part, int4* tx
 }
 // Within a graph a kernel that waits for one of another stream starts 8 to 15 us after that one's end; within a stream it is 2 (NM104). So the experts' branch says in the card's
 // memory that its sums are ready (`open_k`), and the kernel that needs them, long started, looks there. What it reads then goes past the L1.
-struct Gate {
-    const int *at, *step;
-    int call;
-};
 __global__ void open_k(int* gate, const int* step, int call) { *(volatile int*) gate = step[1] * 64 + call; }
-__device__ __forceinline__ void through(const Gate& g, int* late) {
-    if (!g.at) return;
-    const int want = g.step[1] * 64 + g.call;
-    for (int n = 1; *(const volatile int*) g.at != want; ++n)
-        if ((n & 4095) == 0 && (n >= XTRIES || *(volatile int*) late)) {
-            *late = 1;
-            break;
-        }
-    __threadfence();
-}
-// What the next product reads, as read_k makes it
-struct Next {
-    const float *w, *norm;
-    float* y;
-    uint32_t* p;
-};
-// v = bf(own addend + the other card's); streams[r] = streams[r] keep[r] + write[r] (u + v), u may be null. One block a row; what follows reads the streams at once (NM73): N inputs.
-// Whatever else a thread needs it fetches while the other card's part is on its way. X = false: `part` has the sums (swap_k).
+// `xwrite_row`, a block a row
 template <int N, bool X>
 __global__ void __launch_bounds__(384) xwrite_k(float* __restrict__ h, const float* __restrict__ part, int4* tx, const int4* rx, int* late, int mark, const float* __restrict__ u,
                                                 const float* __restrict__ keep, const float* __restrict__ wr, Next n0, Next n1, int t, float eps, Gate gate) {
-    __shared__ float sh[12][N ? N : 1];
-    constexpr int M = N ? N : 1;
-    const int row = blockIdx.x, i0 = threadIdx.x, j = row * 384 + i0;
-    int4 mine = make_int4(0, 0, 0, 0);
-    if (X) mine = xsend(part + 8 * j, tx + j, mark);
-    const Next to[2] = {n0, n1};
-    float4* p = (float4*) (h + (size_t) row * S * H + 8 * i0);
-    float4 v[S][2], add[2], c[M][2];
-    float k0[S], k1[S], w[M][S];
-#pragma unroll
-    for (int r = 0; r < S; ++r) {
-        v[r][0] = p[r * (H / 4)], v[r][1] = p[r * (H / 4) + 1], k0[r] = keep[r], k1[r] = wr[r];
-#pragma unroll
-        for (int n = 0; n < N; ++n) w[n][r] = to[n].w[r];
-    }
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-#pragma unroll
-        for (int n = 0; n < N; ++n) c[n][q] = ((const float4*) (to[n].norm + 8 * i0))[q];
-    }
-    float d[8], s[S][8];
-    if (X) xsums(mine, rx + j, mark, late, d);
-    else
-#pragma unroll
-        for (int i = 0; i < 8; ++i) d[i] = part[8 * j + i];
-    through(gate, late);
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        const int4 a = u ? xload4(u + 8 * j + 4 * q) : make_int4(0, 0, 0, 0);
-        add[q] = make_float4(__int_as_float(a.x), __int_as_float(a.y), __int_as_float(a.z), __int_as_float(a.w));
-    }
-#pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        float* e = d + 4 * q;
-        e[0] = bf(e[0]) + add[q].x, e[1] = bf(e[1]) + add[q].y, e[2] = bf(e[2]) + add[q].z, e[3] = bf(e[3]) + add[q].w;
-#pragma unroll
-        for (int r = 0; r < S; ++r) {
-            float* o = s[r] + 4 * q;
-            const float4 a = v[r][q];
-            o[0] = fmaf(a.x, k0[r], k1[r] * e[0]), o[1] = fmaf(a.y, k0[r], k1[r] * e[1]), o[2] = fmaf(a.z, k0[r], k1[r] * e[2]), o[3] = fmaf(a.w, k0[r], k1[r] * e[3]);
-            p[r * (H / 4) + q] = make_float4(o[0], o[1], o[2], o[3]);
-        }
-    }
-    if (!N) return;
-    float x[M][8];
-#pragma unroll
-    for (int n = 0; n < N; ++n) {
-        float q = 0.f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) x[n][i] = bf(fmaf(s[0][i], w[n][0], fmaf(s[1][i], w[n][1], s[2][i] * w[n][2]))), q += x[n][i] * x[n][i];
-        q = wsum(q);
-        if ((i0 & 31) == 0) sh[i0 >> 5][n] = q;
-    }
-    __syncthreads();
-#pragma unroll
-    for (int n = 0; n < N; ++n) {
-        float q = 0.f, o[8];
-#pragma unroll
-        for (int i = 0; i < 12; ++i) q += sh[i][n];
-        const float inv = rsqrtf(q / H + eps);
-        const float k[8] = {c[n][0].x, c[n][0].y, c[n][0].z, c[n][0].w, c[n][1].x, c[n][1].y, c[n][1].z, c[n][1].w};
-#pragma unroll
-        for (int i = 0; i < 8; ++i) o[i] = bf(x[n][i] * inv * k[i]);
-        if (to[n].y) {
-            float4* y = (float4*) (to[n].y + 8 * j);
-            y[0] = make_float4(o[0], o[1], o[2], o[3]), y[1] = make_float4(o[4], o[5], o[6], o[7]);
-        }
-        if (to[n].p) in8_put<8>(to[n].p, in8_sums(to[n].p, H, t), H, row, i0 / 4, o);
-    }
+    __shared__ float sh[12 * (N ? N : 1)];
+    xwrite_row<N, X>(blockIdx.x, sh, h, part, nullptr, tx, rx, late, mark, u, keep, wr, n0, n1, t, eps, gate);
 }
 // The tokens' embeddings out of the host's table (BF16 [vocab][3072]), each `copies` times: y [t][copies][3072]
 __global__ void __launch_bounds__(256) embed_k(const int* __restrict__ tok, const uint16_t* table, float* __restrict__ y, int copies) {
@@ -1091,10 +1081,12 @@ __global__ void __launch_bounds__(128) xadd_k(float* __restrict__ r, const float
     float d[8];
     if (tx) xsums(xsend(part + 8 * j, tx + j, mark), rx + j, mark, late, d);
     through(gate, late);
+    float4 a[2] = {};
+    if (u) a[0] = gated(u + 8 * j, gate, late), a[1] = gated(u + 8 * j + 4, gate, late);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         d[i] = tx ? bf(d[i]) : part[8 * j + i];
-        if (u) d[i] = bf(*(const volatile float*) (u + 8 * j + i) + d[i]);
+        if (u) d[i] = bf(((const float*) &a[i / 4])[i % 4] + d[i]);
         r[8 * j + i] = first ? d[i] : bf(r[8 * j + i] + d[i]);
     }
 }
@@ -1282,12 +1274,20 @@ int nemo_patch(int* table, const int* at, const int* v, int n, void* s) {
     return (int) cudaGetLastError();
 }
 // part [t][10][8][768]
-int nemo_experts(const uint8_t* pool, const int* slot, const float* w, const float* x, float* a, float* part, float* y, int ff, int t, const int* step, void* host, int card, int call, float* tx,
-                 int mark, const int* marks, void* s) {
+int nemo_experts(const uint8_t* pool, const int* slot, const float* x, float* a, float* part, int ff, int t, const int* step, void* host, int card, int call, void* s) {
     const size_t half = half_bytes(ff);
     if (ff % 1024 || ff > 4096 || t * TOP > 256) return (int) cudaErrorInvalidValue;
-    w1_k<<<dim3(ff / 32, TOP * t), 256, 0, AT(s)>>>(false, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
-    w2_k<<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff);
+    const auto env = [](const char* n) { const char* v = getenv(n); return v ? atoi(v) : 0; };
+    w1_k<<<dim3(ff / 32, TOP * t), 256, (size_t) env("WM_PAD_W1"), AT(s)>>>(false, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
+    const int q = ff / W2P <= 256 ? env("WM_W2Q") : 0;
+    if (q == 8) w2q_k<8><<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff);
+    else if (q == 12) w2q_k<12><<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff);
+    else if (q == 16) w2q_k<16><<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff);
+    else w2_k<<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff);
+    return (int) cudaGetLastError();
+}
+// ... and their sum; `mark`: the exchange's; or with `marks` (on the card) each row's own bit of that word
+int nemo_weigh(const float* part, const int* slot, const float* w, float* y, int t, float* tx, int mark, const int* marks, void* s) {
     wsum_k<<<blocks(t * LAT, 256), 256, 0, AT(s)>>>(part, slot, w, y, t, (int4*) tx, mark, marks);
     return (int) cudaGetLastError();
 }
@@ -1298,7 +1298,6 @@ int nemo_ahead(const uint8_t* pool, const int* slot, const float* x, float* a, i
     w1_k<<<dim3(ff / 32, AHEAD), 256, 0, AT(s)>>>(true, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
     return (int) cudaGetLastError();
 }
-// `mark`: the exchange's; or with `marks` (on the card) each row's own bit of that word
 int nemo_gather(const float* ye, float* tx, const float* rx, int* late, int mark, const int* marks, const int* slot, const int* step, const int* ready, const float* miss, const float* norm, float* y, uint32_t* p, int t, float eps, void* s) {
     gather_k<<<t, LAT / 8, 0, AT(s)>>>(ye, (int4*) tx, (const int4*) rx, late, mark, marks, slot, step, ready, miss, norm, y, p, t, eps);
     return (int) cudaGetLastError();

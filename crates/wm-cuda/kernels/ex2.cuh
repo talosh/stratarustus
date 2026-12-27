@@ -18,11 +18,13 @@ struct Steps {
         const uint32_t v = step[(size_t) g * 96 + l];
 #pragma unroll
         for (int b = 0; b < 8; ++b) d[b] = v >> 2 * b & 3u;
-        if (some)
+        if (some) patch(g, l, d);
+    }
+    __device__ __forceinline__ void patch(int g, int l, uint32_t* d) const {
 #pragma unroll 1
-            for (uint32_t i = 0; i < list[2]; ++i) {
-                const uint32_t x = list[4 + i];
-                if ((x >> 10 & 63u) == g && (x & 1023u) / 32 * 4 + (x & 15u) / 4 == l) d[(x & 3u) + (x >> 2 & 4u)] = x >> 16;
-            }
+        for (uint32_t i = 0; i < list[2]; ++i) {
+            const uint32_t x = list[4 + i];
+            if ((x >> 10 & 63u) == g && (x & 1023u) / 32 * 4 + (x & 15u) / 4 == l) d[(x & 3u) + (x >> 2 & 4u)] = x >> 16;
+        }
     }
 };
