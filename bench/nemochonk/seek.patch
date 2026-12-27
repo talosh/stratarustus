@@ -1,0 +1,394 @@
+diff --git a/crates/wm-cuda/kernels/nemo_chunk.cu b/crates/wm-cuda/kernels/nemo_chunk.cu
+index e271f3f..340bb49 100644
+--- a/crates/wm-cuda/kernels/nemo_chunk.cu
++++ b/crates/wm-cuda/kernels/nemo_chunk.cu
+@@ -1375,18 +1375,42 @@ struct Listed {
+     uint2* list;     // [rows][LIST]: position, score
+     int* cnt;        // [rows]
+ };
++// The search shared by both cards (NM148): each goes through every other 256 keys (`iscore_tc_k`, KIND 3) with the same bound, since both took the same sample.
++// `seek_k` sends the other card what this one listed and waits for the other's; both choose from the same list. In host memory, a row: a line with the number, then
++// the entries, each with position (18 bits) and the exchange's tag above the score's bits, in a word of 8 bytes (what is written together can arrive apart, and in any order). Where the lists do not do, which both see from the same
++// numbers, a row's scores are all made there.
++constexpr int HALF = 4096, SEEK = HALF / 2 + 8, SEEK_TURNS = 1023;   // entries a row and card, 16 bytes a row
++struct Swap {
++    long2* tx;
++    const long2* rx;
++    const int* turn;   // the tag: turn and place in it, 16 .. 16382; whoever counts the turns puts zeros into the memory before one comes again (every `SEEK_TURNS`)
++    int mark;
++    int* late;
++    int most;         // entries a card may list
++    const uint32_t* q;
++    const int* ex;
++    const float* w;
++    const uint16_t* keys;
++};
++__device__ __forceinline__ void put2(long2* p, long long a, long long b) { __asm__ volatile("st.volatile.global.v2.b64 [%0], {%1, %2};" :: "l"(p), "l"(a), "l"(b) : "memory"); }
++__device__ __forceinline__ long2 get2(const long2* p) {
++    long long a, b;
++    __asm__ volatile("ld.volatile.global.v2.b64 {%0, %1}, [%2];" : "=l"(a), "=l"(b) : "l"(p) : "memory");
++    return make_long2(a, b);
++}
++__device__ __forceinline__ long long tag_of(const Swap& x) { return (long long) ((unsigned long long) ((*x.turn % SEEK_TURNS + 1) * 16 + x.mark) << 50); }
+ // M: tiles of two rows; SP: panels of 16 keys a warp; KIND 0: the scores of all keys, 1: and the lists, 2: the sample's scores.
+ // The queries [rows][IH][128] become f16, each by its power of two, as [query / 8][step][lane]: the lane's (32 q + 2 step, g), (.. + 1, g). Each block of the kinds 0 and 2 does that
+ // itself (NM110), and the first one leaves them, with their powers, for kind 1.
+ template <int M, int SP, int KIND>
+-__global__ void __launch_bounds__(256) iscore_tc_k(const float* raw, uint32_t* q, int* ex, const float* __restrict__ w, const uint16_t* __restrict__ keys, float* __restrict__ score, int stride, const int* __restrict__ at, int rows, Listed li) {
++__global__ void __launch_bounds__(256) iscore_tc_k(const float* raw, uint32_t* q, int* ex, const float* __restrict__ w, const uint16_t* __restrict__ keys, float* __restrict__ score, int stride, const int* __restrict__ at, int rows, Listed li, int part = 0) {
+ #if TC
+     __shared__ __align__(16) uint32_t qs[M * 16 * 32];
+     __shared__ float ws[M * 8], ls[M * 2];
+     const int pos = *at, n = KIND == 2 ? SAMPLE : pos + rows, id = threadIdx.x, lane = id & 31, g = lane >> 2, c4 = lane & 3;
+-    const int first = blockIdx.x * (256 / 32) * SP * 16;
++    const int first = (KIND == 3 ? 2 * blockIdx.x + part : blockIdx.x) * (256 / 32) * SP * 16;
+     if (first >= n) return;
+-    if (KIND != 1) {
++    if (KIND == 0 || KIND == 2) {
+ #pragma unroll 1
+         for (int r = id >> 5; r < M * 8; r += 8) {
+             const float4 a = r < rows * IH ? ((const float4*) raw)[r * (ID / 4) + lane] : float4{};
+@@ -1412,7 +1436,7 @@ __global__ void __launch_bounds__(256) iscore_tc_k(const float* raw, uint32_t* q
+         for (int i = id; i < M * 16 * 32 / 4; i += 256) ((uint4*) qs)[i] = ((const uint4*) q)[i];
+         if (id < M * 8) ws[id] = id >= rows * IH ? 0.f : w[id] * 0.044194173824159216f * pow2(ex[id] - KS);
+     }
+-    if (KIND == 1 && id < 2 * M) ls[id] = id < rows ? li.lim[id].x : INFINITY;
++    if ((KIND == 1 || KIND == 3) && id < 2 * M) ls[id] = id < rows ? li.lim[id].x : INFINITY;
+     __syncthreads();
+     auto where = [&](int i) { return KIND == 2 ? (int) ((2u * i + 1) * (uint32_t) (pos + 1) / (2 * SAMPLE)) : i; };
+ #pragma unroll 1
+@@ -1435,12 +1459,12 @@ __global__ void __launch_bounds__(256) iscore_tc_k(const float* raw, uint32_t* q
+             float s0 = w0 * fmaxf(c[m][0], 0.f) + w1 * fmaxf(c[m][1], 0.f), s1 = w0 * fmaxf(c[m][2], 0.f) + w1 * fmaxf(c[m][3], 0.f);
+             s0 += __shfl_xor_sync(0xffffffffu, s0, 1), s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+             const int t = 2 * m + (c4 >> 1);
+-            if (!(c4 & 1) && t < rows) {
++            if (KIND != 3 && !(c4 & 1) && t < rows) {
+                 float* o = KIND == 2 ? li.samp + (size_t) t * SAMPLE + k0 + g : score + (size_t) t * stride + k0 + g;
+                 if (k0 + g < n) o[0] = s0;
+                 if (k0 + g + 8 < n) o[8] = s1;
+             }
+-            if (KIND == 1) {   // row t sees its own key and those before
++            if (KIND == 1 || KIND == 3) {   // row t sees its own key and those before
+                 const int last = pos + t;
+                 const uint32_t b0 = __ballot_sync(0xffffffffu, !(c4 & 1) && k0 + g <= last && s0 >= ls[t]), b1 = __ballot_sync(0xffffffffu, !(c4 & 1) && k0 + g + 8 <= last && s1 >= ls[t]);
+                 if (b0 | b1) {
+@@ -1735,9 +1759,9 @@ __device__ __forceinline__ bool from_list(const Listed& li, int t, int n, int m,
+     return true;
+ }
+ template <bool LISTS>
+-__global__ void __launch_bounds__(1024) select3_k(const float* __restrict__ score, int stride, int* __restrict__ sel, const int* __restrict__ at, int k, Listed li) {
++__device__ __forceinline__ void select3(const float* __restrict__ score, int stride, int* __restrict__ sel, const int* __restrict__ at, int k, Listed li, uint32_t* hist) {
+     const int pos = *at;
+-    __shared__ uint32_t hist[LISTS ? 2 * SC : SC], pre, rem, some, sub[256];
++    __shared__ uint32_t pre, rem, some, sub[256];
+     __shared__ int cnt[32], wide;
+     __shared__ uint32_t best[32];
+     const int t = blockIdx.x, n = pos + t + 1, id = threadIdx.x, lane = id & 31, wid = id >> 5;
+@@ -1837,6 +1861,83 @@ __global__ void __launch_bounds__(1024) select3_k(const float* __restrict__ scor
+         o += __popc(all), e += __popc(is);
+     }
+ }
++template <bool LISTS>
++__global__ void __launch_bounds__(1024) select3_k(const float* __restrict__ score, int stride, int* __restrict__ sel, const int* __restrict__ at, int k, Listed li) {
++    __shared__ uint32_t hist[LISTS ? 2 * SC : SC];
++    select3<LISTS>(score, stride, sel, at, k, li, hist);
++}
++// all scores of row t as `iscore_tc_k` makes them, 16 keys a warp at a time
++__device__ __forceinline__ void scores_of(const Swap& x, int t, int n, float* __restrict__ score) {
++#if TC
++    const int lane = threadIdx.x & 31, g = lane >> 2, c4 = lane & 3, m = t / 2;
++    const int h = t * IH + (c4 & 1) * 2;
++    const float w0 = x.w[h] * 0.044194173824159216f * pow2(x.ex[h] - KS), w1 = x.w[h + 1] * 0.044194173824159216f * pow2(x.ex[h + 1] - KS);
++    for (int k0 = (threadIdx.x >> 5) * 16; k0 < n; k0 += 512) {
++        const uint4 *a0 = (const uint4*) (x.keys + (size_t) (k0 + g) * ID + c4 * 32), *a1 = (const uint4*) (x.keys + (size_t) (k0 + g + 8) * ID + c4 * 32);
++        const uint4 u[4] = {a0[0], a0[1], a0[2], a0[3]}, v[4] = {a1[0], a1[1], a1[2], a1[3]};
++        float c[4] = {};
++#pragma unroll
++        for (int s = 0; s < 16; ++s) {
++            const uint4 y = u[s >> 2], z = v[s >> 2];
++            const uint32_t a = keys2((s & 3) == 0 ? y.x : (s & 3) == 1 ? y.y : (s & 3) == 2 ? y.z : y.w), b = keys2((s & 3) == 0 ? z.x : (s & 3) == 1 ? z.y : (s & 3) == 2 ? z.z : z.w);
++            mma(c, a, b, x.q[(m * 16 + s) * 32 + (c4 + g * 4)]);
++        }
++        // lanes q = 0, 1 have the tile's first row, 2, 3 its second
++        float s0 = w0 * fmaxf(c[0], 0.f) + w1 * fmaxf(c[1], 0.f), s1 = w0 * fmaxf(c[2], 0.f) + w1 * fmaxf(c[3], 0.f);
++        s0 += __shfl_xor_sync(0xffffffffu, s0, 1), s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
++        if (c4 == 2 * (t & 1)) {
++            if (k0 + g < n) score[k0 + g] = s0;
++            if (k0 + g + 8 < n) score[k0 + g + 8] = s1;
++        }
++    }
++#endif
++}
++__global__ void __launch_bounds__(1024) seek_k(float* __restrict__ score, int stride, int* __restrict__ sel, const int* __restrict__ at, int k, Listed li, Swap x) {
++    __shared__ uint32_t hist[2 * SC], some, best[32];
++    __shared__ int cnt[32], theirs, bad;
++    const int t = blockIdx.x, n = *at + t + 1, id = threadIdx.x, own = li.cnt[t];
++    const long long tag = tag_of(x);
++    constexpr long long TAG = (long long) (0x3fffull << 50);
++    if (n <= k) {
++        for (int i = id; i < n; i += 1024) sel[(size_t) t * k + i] = i;
++        return;
++    }
++    const long2* rx = x.rx + (size_t) t * SEEK;
++    uint2* list = li.list + (size_t) t * LIST;
++    long2* tx = x.tx + (size_t) t * SEEK;
++    if (id == 0) put2(tx, tag | own, tag | own), bad = 0;
++    for (int i = 2 * id; i < min(own, x.most); i += 2048)
++        put2(tx + 8 + i / 2, tag | (long long) list[i].x << 32 | list[i].y, i + 1 < own ? tag | (long long) list[i + 1].x << 32 | list[i + 1].y : 0);
++    // the number and, before it is known, the first 2,048 entries, seldom more than there are: one way to the host's memory and back where all is there already
++    long2 first = get2(rx + 8 + id), v = id == 0 ? get2(rx) : make_long2(0, 0);
++    long long since = 0;
++    if (id == 0) {
++        for (int j = 1; ((v.x ^ tag) | (v.y ^ tag)) & TAG; ++j) {
++            if (xover(j, since, x.late, 1)) { bad = 1; break; }
++            v = get2(rx);
++        }
++        theirs = (int) v.x;
++    }
++    __syncthreads();
++    const int m = own + theirs;
++    if (!bad && own <= x.most && theirs <= x.most && m >= k && m <= LIST && n <= 32 * 2 * SC) {
++        for (int i = 2 * id; i < theirs; i += 2048) {
++            long2 v = i < 2048 ? first : get2(rx + 8 + i / 2);
++            for (int j = 1; ((v.x ^ tag) | (i + 1 < theirs ? v.y ^ tag : 0)) & TAG; ++j) {
++                if (xover(j, since, x.late, 1)) { bad = 1, v = make_long2(0, 0); break; }
++                v = get2(rx + 8 + i / 2);
++            }
++            list[own + i] = make_uint2((uint32_t) (v.x >> 32) & 0x3ffff, (uint32_t) v.x);
++            if (i + 1 < theirs) list[own + i + 1] = make_uint2((uint32_t) (v.y >> 32) & 0x3ffff, (uint32_t) v.y);
++        }
++        __syncthreads();
++        if (!bad && from_list(li, t, n, m, k, sel + (size_t) t * k, hist, best, cnt, &some)) return;
++        __syncthreads();
++    }
++    scores_of(x, t, n, score + (size_t) t * stride);
++    __syncthreads();
++    select3<false>(score, stride, sel, at, k, li, hist);
++}
+ }  // namespace
+ 
+ extern "C" {
+@@ -2037,4 +2138,25 @@ int nemo_select_tc(const float* q, const float* w, const uint16_t* keys, float*
+     else select3_k<false><<<t, 1024, 0, AT(s)>>>(score, stride, sel, pos, k, li);
+     return (int) cudaGetLastError();
+ }
++// `nemo_select_tc` with lists on card `part` of two that do the same at the same time and choose the same: tx, rx: host memory, `nemo_seek_bytes` each; `most`: entries a card may list, 0: as many as
++// there is room for (tests)
++size_t nemo_seek_bytes(int t) { return (size_t) t * SEEK * 16; }
++int nemo_seek(const float* q, const float* w, const uint16_t* keys, float* score, int* sel, const int* pos, int bound, int t, int k, uint32_t* tmp, uint32_t* more, int part, void* tx, const void* rx, const int* turn,
++              int mark, int* late, int most, void* s) {
++    if (bound < 3 * SAMPLE || bound > 1 << 18 || t < 1 || t > 8 || !more || (part & ~1) || mark < 0 || mark > 14) return (int) cudaErrorInvalidValue;
++    constexpr int P = 2;
++    const int stride = (bound + 3) & ~3, m = t <= 2 ? 1 : t <= 4 ? 2 : 4, n = blocks(blocks(bound, 128 * P), 2);
++    int* ex = (int*) tmp + m * 512;
++    const Listed li = {score, (float2*) (more + (size_t) t * 2 * LIST), (uint2*) more, (int*) (more + (size_t) t * (2 * LIST + 2))};
++    const Swap x = {(long2*) tx, (const long2*) rx, turn, mark, late, most > 0 ? min(most, HALF) : HALF, tmp, ex, w, keys};
++#define S(M) case M: \
++        iscore_tc_k<M, 1, 2><<<blocks(SAMPLE, 128), 256, 0, AT(s)>>>(q, tmp, ex, w, keys, score, stride, pos, t, li); \
++        bound_k<<<t, 512, 0, AT(s)>>>(li.samp, li.lim, li.cnt, pos, k); \
++        iscore_tc_k<M, P, 3><<<n, 256, 0, AT(s)>>>(nullptr, tmp, ex, w, keys, score, stride, pos, t, li, part); \
++        break
++    switch (m) { S(1); S(2); S(4); }
++#undef S
++    seek_k<<<t, 1024, 0, AT(s)>>>(score, stride, sel, pos, k, li, x);
++    return (int) cudaGetLastError();
++}
+ }
+diff --git a/crates/wm-cuda/src/nemo.rs b/crates/wm-cuda/src/nemo.rs
+index d1f956c..e260ee5 100644
+--- a/crates/wm-cuda/src/nemo.rs
++++ b/crates/wm-cuda/src/nemo.rs
+@@ -74,6 +74,8 @@ mod sys {
+         pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int, gate: *const i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
+         pub fn nemo_open(gate: *mut i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
+         pub fn nemo_best(y: *const f32, n: c_int, tokens: *const i32, names: *const i32, extra: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, list: *mut f32, tag: *const i32, t: c_int, s: *mut c_void) -> c_int;
++        pub fn nemo_seek_bytes(t: c_int) -> usize;
++        pub fn nemo_seek(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, more: *mut u32, part: c_int, tx: *mut c_void, rx: *const c_void, turn: *const i32, mark: c_int, late: *mut i32, most: c_int, s: *mut c_void) -> c_int;
+         pub fn nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, more: *mut u32, s: *mut c_void) -> c_int;
+         pub fn nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, s: *mut c_void) -> c_int;
+         pub fn nemo_attn(
+@@ -400,6 +402,15 @@ pub fn pick_words(bound: usize, t: usize) -> usize {
+     // SAFETY: only computes
+     unsafe { sys::nemo_pick_words(bound as c_int, t as c_int) }
+ }
++/// So many turns of `seek` have different tags.
++pub const SEEK_TURNS: i32 = 1023;
++/// Conversations `seek` can take, in tokens of room.
++pub const SEEK_BOUND: std::ops::RangeInclusive<i32> = 12288..=1 << 18;
++/// Bytes a card writes for the other one in `seek`.
++pub fn seek_bytes(t: usize) -> usize {
++    // SAFETY: plain arithmetic
++    unsafe { sys::nemo_seek_bytes(t as c_int) }
++}
+ /// Words of `more` for `select_tc`.
+ pub const fn list_words(t: usize) -> usize {
+     t * (2 * 6144 + 3)
+@@ -829,6 +840,10 @@ wrap! {
+     /// The same on the tensor cores, for keys below `SELECT_KEYS`: `score` t x (bound rounded up to 4), `tmp` `select_words(t)`; `more`: null, or `list_words(t)` for the choice from
+     /// lists (NM79; the same keys).
+     select_tc = nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, more: *mut u32);
++    /// The same keys as from `select_tc` with lists, by two cards that share the search (NM148), each as `part` 0 or 1 at the same time with the same inputs, up to 8 rows, `bound` from 12,288 to
++    /// 262,144. `tx`, `rx`: host memory, `seek_bytes(t)` each, of zeros at first and again whenever `*turn` is a multiple of
++    /// [`SEEK_TURNS`]; `mark`: 0 to 14, another one for each search of a turn; `most`: 0, or in tests a limit for a card's lists.
++    seek = nemo_seek(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, more: *mut u32, part: c_int, tx: *mut c_void, rx: *const c_void, turn: *const i32, mark: c_int, late: *mut i32, most: c_int);
+     /// The same keys as from `select_tc`, for up to thousands of rows at once and without keeping scores (NM93): 2,048 of at most `PICK_BOUND` positions, `bound` > 2,048.
+     /// `tmp`: `pick_words`; `most`: 0, or in tests a limit for the lists, which sends rows to the slow way.
+     pick = nemo_pick(q: *const f32, w: *const f32, keys: *const u16, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, most: c_int, tmp: *mut u32);
+diff --git a/crates/wm-cuda/tests/nemo_kernels.rs b/crates/wm-cuda/tests/nemo_kernels.rs
+index 181fe15..c0f0f01 100644
+--- a/crates/wm-cuda/tests/nemo_kernels.rs
++++ b/crates/wm-cuda/tests/nemo_kernels.rs
+@@ -501,6 +501,58 @@ fn keys_from_lists() {
+         }
+     }
+ }
++/// NM148: two cards that share the search (here two streams of one) choose the keys `select_tc` chooses, also where the lists do not do.
++#[test]
++fn keys_from_both_cards() {
++    let Some(mut g) = start(148) else { return };
++    if !k::has_tc() {
++        return;
++    }
++    let bytes = k::seek_bytes(8);
++    let mut host: Vec<PinnedHost<u8>> = (0..2).map(|_| PinnedHost::new(bytes).unwrap()).collect();
++    host.iter_mut().for_each(|h| h.as_mut_slice().fill(0));
++    let (mut late, mut turn) = (PinnedHost::<i32>::new(1).unwrap(), 0);
++    late.as_mut_slice()[0] = 0;
++    for (n, t, kind) in [(12288usize, 1usize, 0), (12289, 2, 0), (12600, 8, 2), (20001, 5, 0), (65600, 3, 1), (100000, 1, 0), (100000, 2, 0), (100000, 4, 0), (100000, 8, 0), (100000, 3, 2), (130000, 2, 3), (199999, 1, 0), (262144, 1, 0)] {
++        let room = (n + 4096).next_multiple_of(16384).min(1 << 18);
++        let mut ik = g.b(n * 128, 1.0);
++        for (p, r) in ik.chunks_mut(128).enumerate() {
++            let f = 1.0 + ((p / 700) % 7) as f32 * 0.25;
++            r.iter_mut().for_each(|x| *x = if kind == 3 { 1.0 } else if kind == 2 { (*x > 0.0) as i32 as f32 * f } else { f32::from_bits((*x * f).to_bits() & 0xffff_0000) });
++        }
++        ik.resize((n + 15) * 128, f32::MAX);
++        let iq = if kind >= 2 { (0..t * 512).map(|i| (i % 128 < 5) as i32 as f32).collect() } else { g.b(t * 512, 1.0) };
++        let iw: Vec<f32> = g.b(t * 4, 1.0).iter().map(|x| if kind == 1 { -x.abs() } else { x.abs() }).collect();
++        let (dq, dw, di, dp) = (dev(&iq), dev(&iw), dev(&u16s(&ik)), dev(&[(n - t) as i32]));
++        let new = || (zeros(t * (room + 3)), dev(&vec![-1i32; t * 2048]), dev(&vec![0u32; k::select_words(t)]), dev(&vec![0u32; k::list_words(t)]));
++        let (mut score, mut want, mut tmp, mut more) = new();
++        unsafe { k::select_tc(dq.as_ptr(), dw.as_ptr(), di.as_ptr(), score.as_mut_ptr(), want.as_mut_ptr(), dp.as_ptr(), n as i32, t as i32, 2048, tmp.as_mut_ptr(), more.as_mut_ptr()).unwrap() };
++        synchronize().unwrap();
++        let want = want.to_vec().unwrap();
++        // a limit no list, few lists and all lists keep to
++        for (bound, most) in [(n, 0), (room, 0), (n, 1100), (n, 1)] {
++            turn += 1;
++            let tag = dev(&[turn]);
++            let mut sides = [new(), new()];
++            let h = [host[0].as_mut_slice().as_mut_ptr(), host[1].as_mut_slice().as_mut_ptr()];
++            for (c, (score, sel, tmp, more)) in sides.iter_mut().enumerate() {
++                set_side(c == 1);
++                unsafe { k::seek(dq.as_ptr(), dw.as_ptr(), di.as_ptr(), score.as_mut_ptr(), sel.as_mut_ptr(), dp.as_ptr(), bound as i32, t as i32, 2048, tmp.as_mut_ptr(), more.as_mut_ptr(), c as i32,
++                    h[c].cast(), h[1 - c].cast(), tag.as_ptr(), turn % 15, late.as_mut_slice().as_mut_ptr(), most).unwrap() };
++            }
++            set_side(true);
++            synchronize().unwrap();
++            set_side(false);
++            synchronize().unwrap();
++            assert_eq!(late.as_mut_slice()[0], 0, "a wait ran out");
++            let counts = |s: &DeviceBuffer<u32>| s.to_vec().unwrap()[t * (2 * 6144 + 2)..][..t].to_vec();
++            println!("{n} keys, room for {bound}, {t} rows, kind {kind}, at most {most}: lists {:?} {:?}", counts(&sides[0].3), counts(&sides[1].3));
++            for s in &sides {
++                assert!(s.1.to_vec().unwrap() == want, "{n} keys, room for {bound}, {t} rows, kind {kind}, at most {most}");
++            }
++        }
++    }
++}
+ fn picks(q: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, keys: &DeviceBuffer<u16>, pos: &DeviceBuffer<i32>, n: usize, t: usize, most: i32) -> Vec<i32> {
+     // what lies in the working memory before must not matter
+     let (mut sel, mut tmp) = (dev(&vec![-1i32; t * 2048]), dev(&vec![0x7fc1_2345u32; k::pick_words(n, t)]));
+diff --git a/crates/wm-engine/src/nemo.rs b/crates/wm-engine/src/nemo.rs
+index 769d594..c26e184 100644
+--- a/crates/wm-engine/src/nemo.rs
++++ b/crates/wm-engine/src/nemo.rs
+@@ -55,6 +55,13 @@ const XSUM: usize = WIN * DIM / k::PACKED;
+ const XLAT: usize = WIN * LATENT / k::PACKED;
+ const XBEST: usize = 4 * WIN;
+ const XCHG: usize = XSUMS * XSUM + 2 * XLAT + XBEST;
++/// Behind both: what a card finds in its half of the keys, for the other one (`k::seek`), one place a row of a window. All searches of a window take the same places: a card writes there again only
++/// behind an exchange of sums, which the other card sends after it has read them.
++const XSEEK: usize = (2 * XCHG).next_multiple_of(32);
++/// Whether the cards share the search for keys (NM148; WM_NEMO_SEEK=0: each goes through all of them).
++fn seeks() -> bool {
++    cu::on("WM_NEMO_SEEK")
++}
+ /// Which of the drafter's catch-up rows is the last real one.
+ const PICK: usize = TOKENS + WIN;
+ /// `Ask::within`, an f32.
+@@ -839,8 +846,10 @@ fn lay(cd: &Card, peer: bool, cap: usize, a: &Arena) -> R<Side> {
+         rx: if peer {
+             Rx::Card(a.of(-1, 2 * XCHG)?)
+         } else {
+-            let mut h = a.pin(2 * XCHG)?;
+-            h.as_mut_slice().fill(-1);
++            let mut h = a.pin(XSEEK + k::seek_bytes(WIN) / 4)?;
++            let n = XSEEK.min(h.as_slice().len());
++            h.as_mut_slice()[..n].fill(-1);
++            h.as_mut_slice()[n..].fill(0);
+             Rx::Host(h)
+         },
+         logit: a.f(WIN * EXPERTS)?,
+@@ -1319,6 +1328,14 @@ impl<'a> Nemo<'a> {
+         // the kernels stop at the last token; the graphs last until the conversation's memory moves (NM103)
+         let bound = if n <= DSA_TOPK { n.next_multiple_of(1024).min(st.cap.max(n)) } else if coarse() { st.cap.max(n) } else { n.next_multiple_of(4096).min(st.cap.max(n)) };
+         st.seq = st.seq % i32::MAX + 1;
++        if st.seq % k::SEEK_TURNS == 0 {
++            // the searches' tags start again; no window is on its way
++            for s in &mut st.side {
++                if let Rx::Host(h) = &mut s.rx {
++                    h.as_mut_slice()[XSEEK..].fill(0);
++                }
++            }
++        }
+         let v = st.ints.as_mut_slice();
+         v[..3].copy_from_slice(&[st.pos as i32, st.seq, kept.max(1) as i32 - 1]);
+         let mut marks = st.marks;
+@@ -1568,6 +1585,8 @@ struct Pass<'a> {
+     drafter: bool,
+     /// exchanges so far: of sums, of latents
+     turn: [usize; 2],
++    /// searches for keys so far
++    sought: usize,
+     /// MoE calls so far
+     call: usize,
+     /// the exchange of the latents that comes next, `place`
+@@ -1583,7 +1602,7 @@ impl<'a> Pass<'a> {
+         let at = if pass.is_some() { XCHG } else { 0 };
+         // SAFETY: each has room for the model's places and the drafter's
+         let rx = unsafe { [st.side[0].rx.ptr().add(at), st.side[1].rx.ptr().add(at)] };
+-        Pass { en, c, table, bound, rx: rx[c], tx: rx[1 - c], late: mp(&st.late, 0), drafter: pass.is_some(), turn: [0; 2], call: pass.unwrap_or(DRAFTS), lat: (null_mut(), null_mut(), 0) }
++        Pass { en, c, table, bound, rx: rx[c], tx: rx[1 - c], late: mp(&st.late, 0), drafter: pass.is_some(), turn: [0; 2], sought: 0, call: pass.unwrap_or(DRAFTS), lat: (null_mut(), null_mut(), 0) }
+     }
+     /// What reads the streams as block `b` starts: its experts, its mixer; behind the last one the output layer. The exchange before makes these inputs (`k::xwrite`).
+     fn starts(&self, st: &mut State, b: usize) -> Vec<k::Next> {
+@@ -1689,7 +1708,7 @@ impl<'a> Pass<'a> {
+         k::product(&q.up, y, s.r.as_mut_ptr(), DIM, t, true)
+     }
+     /// Block `b`'s mixer on `i` (attention needs the plain rows too), but for the product that makes the card's addend.
+-    unsafe fn mixer<'m>(&self, st: &mut State, mix: &'m Mix, b: usize, i: k::In, parts: &[&Part]) -> cu::Result<(&'m Mat, k::In)> {
++    unsafe fn mixer<'m>(&mut self, st: &mut State, mix: &'m Mix, b: usize, i: k::In, parts: &[&Part]) -> cu::Result<(&'m Mat, k::In)> {
+         let s = &mut st.side[self.c];
+         let u = s.u.as_mut_ptr();
+         let o = self.to(s.o.as_mut_ptr(), s.wide_x.as_mut_ptr(), true);
+@@ -1719,11 +1738,20 @@ impl<'a> Pass<'a> {
+                 if sparse {
+                     k::product(iq, n, iqb, IHEADS * ID, t, true)?;
+                 }
++                // the drafter's passes behind the marks of the model's blocks
++                let mark = if self.drafter { 14 - self.call } else { self.sought } as i32;
++                self.sought += 1;
+                 for p in parts {
+                     let (keys, vals, ik) = p.dsa[b].unwrap();
+                     let sel = if p.bound > top {
+                         let iqb = iqb.add(p.first * IHEADS * ID);
+-                        if *tc {
++                        let half = *tc && seeks() && !self.en.peer && p.t <= 8 && k::SEEK_BOUND.contains(&p.bound) && !lists(p.aw).is_null() && (self.drafter || mark < 14 - DRAFTS as i32);
++                        if half {
++                            // SAFETY: within the places `lay` made room for, since a window has at most `WIN` rows
++                            let at = |x: *mut f32| x.sub(if self.drafter { XCHG } else { 0 }).add(XSEEK).cast::<u8>().add(k::seek_bytes(p.first)).cast::<std::ffi::c_void>();
++                            // a guest's numbers do not count windows, the first one's do
++                            k::seek(iqb, p.iw, ik, p.score, p.sel, p.step, p.bound, p.t, top, p.tmp, lists(p.aw), self.c as i32, at(self.tx), at(self.rx), parts[0].step.add(1), mark, self.late, 0)?;
++                        } else if *tc {
+                             k::select_tc(iqb, p.iw, ik, p.score, p.sel, p.step, p.bound, p.t, top, p.tmp, lists(p.aw))?;
+                         } else {
+                             k::select(iqb, p.iw, ik, p.score, p.stride, p.sel, p.step, p.bound, p.t, top)?;
