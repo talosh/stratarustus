@@ -43,11 +43,37 @@ The machine reads 22-25 GB/s from RAM whoever asks, CPU or PCIe, so a miss costs
 
 Simulated RAM traffic a reply token: whole experts, rows 56 MB; columns 48 MB; halves 39 MB. The simulation ignores latency, so these are lower bounds.
 
-## A window (as built)
+## A window (as built, NM112)
 
-`Nemo::window` runs up to 4 rows (given tokens, then drafts) through one captured graph per card: drafter passes, the 40 blocks, head, argmax. The cards meet inside kernels (`xspin.cuh`); routings reach the CPU through flags,
-its sums for missing experts come back the same way. Recurrence banks are kept per row, so dropping rejected rows (`State::keep`) copies nothing. Trunk matrices have 12 bits a weight; experts lie in a slot as in RAM (W1 by rows, W2 by columns).
-On 16 GB a window of three rows takes ~16 ms: ~6.2 waiting for routings, 6-9 on the CPU for 47-72 missing experts, 1.7 after the last, 0.6 launch.
+`Nemo::window` runs up to 16 rows (one given token and up to 5 drafts, or up to 15 tokens copied from the text) through captured graphs, one per card and shape: drafter passes, the 40 blocks, output layer.
+- **Two chains a block.** The mixer and the feed-forward layer on one stream, the experts beside them on two others (NM59, NM64). Both end at about the same time, so a gain in one alone does not show (NM108). `causal` test: run a kernel twice, what the window gets longer by is what it costs (NM102).
+- **The cards meet inside kernels** (`xspin.cuh`): a block's last product sends its sums while it computes (NM106), the same kernel adds the other card's and prepares the next products' inputs. Every place is used an even number of times a window, so the marks start alike.
+- **Missing experts:** routings reach the CPU through flags. First halves (W1) missing in VRAM: the CPU does the whole expert. Second halves alone: the cards send the inner values, the CPU reads W2's active columns. The pool's threads take shares; one that lost its core is not waited for (NM112).
+- **Recurrence banks** are kept per row, so dropping rejected rows (`State::keep`) copies nothing. A conversation's memory grows 16K tokens at a time out of the experts' slots (NM72); graphs hold until it moves (NM103).
+- **Queue depth:** a product with 90 KB of reads an SM in flight makes every other kernel's reads wait 6 us; one block an SM has full bandwidth too (NM105, `WM_NEMO_ALONE=0` to compare).
+
+## Prompts (NM80 to NM96)
+
+Chunks of up to 32,768 rows (`chunk.rs`), in runs of an eighth of the chunk (256 to 1,024 rows). All products on the tensor cores: main matrices 57 ms, experts 142 ms for 1,024 rows of all layers on an RTX 6000. The experts' sums travel run by run beside the feed-forward layer. The missing experts of a layer are split between CPU and PCIe by cost; of those with W1 in VRAM the cards compute the inner values. A chunk behind a conversation is bound by RAM: all missing experts are read once, 21 GB.
+
+## RAM (NM111)
+
+A machine whose modules are not spread evenly over the channels has slow addresses (HARDWARE.md). `examples/ram_check.rs FILE` times the kept file in units of 128 KB and shows how much of it lies there. `WM_NEMO_PLACE=1` has the loader move slow units to faster free memory (`nemo/ram.rs`): 1 to 2 % here, more when much lies badly. It is off by default because it takes nearly all free RAM for half a minute (NM111).
+
+## Settings
+
+| Name | Meaning (default) |
+|---|---|
+| `WM_NEMO_KEEP=FILE` | the packed experts stay in this RAM file for the next start (off) |
+| `WM_NEMO_USES=FILE` | which experts were used, from the last run (off) |
+| `WM_NEMO_BITS=12` | main matrices as in the file (8: lossy, owner's decision) |
+| `WM_NEMO_THREADS` | the pool's threads (12: one a core) |
+| `WM_NEMO_MARGIN_MIB` | card memory left free after loading (448; 320 would do) |
+| `WM_NEMO_CHUNK` | longest chunk (32768) |
+| `WM_NEMO_CUTS=A,B` | a draft counts from this product of the drafter's shares on, another pass follows from B (0.4,0.9) |
+| `WM_COPY=0` | no copied drafts |
+| `WM_NEMO_ALONE=0`, `_STEAL=0`, `_PLACE=0`, `_ATTN=0`, `_SELECT=0`, `_LIST=0`, `_PICK=0`, `_GDP=0`, `_SPLIT=0`, `_TWICE=0` | the way before NM105, NM112, NM111, NM78, NM55, NM79, NM93, NM85, NM95, NM91 |
+| tests: `WM_NEMO_CARD_MIB`, `WM_NEMO_SLOTS`, `WM_SMS`, `WM_BALLAST` | as if the cards were smaller or slower (`bench/nemochonk/as5000.sh`) |
 
 ## Steps
 
@@ -64,18 +90,16 @@ On 16 GB a window of three rows takes ~16 ms: ~6.2 waiting for routings, 6-9 on 
 
 Qwen4 must stay bitwise the same after every step that touches shared code.
 
-## Next steps for 2x 16 GB without NVLink (2026-12-25)
+## Next for 2x 16 GB without NVLink (2026-12-27)
 
-Now: replies 113 t/s in ~18 ms steps (NM24); prompts in windows of 4 tokens, 100-180 t/s. Measured on RTX 6000s with `WM_NVLINK=0`; two RTX 5000s have two thirds of their units and memory speed. Gains are estimates.
+A window of three rows takes 8.4 ms on RTX 6000s (11.7 as two RTX 5000s). Ideas, by expected gain:
 
-| # | Step | Expected | Quality |
-|---|---|---|---|
-| 1 | Chunked prompt reading through page-locked RAM | **built** (NM35, NM38-NM41): 256 -> 1,313-1,480 t/s at 4K. The last matrix's inputs travel as 16-bit rows beside the computing of the next 256 rows; a small kernel fetches them; each card multiplies both halves, the other one's unpacked from RAM (1.1 GB) | same |
-| 2 | Output layer in two passes | **built** (NM36), +4.5 %: the upper four bits of the 8-bit matrix for all tokens, the rest for those that can still win. For sampling the k largest are exact (NM42) | same token |
-| 3 | Merge small kernels (router + latent-down, reads into products); send partial sums as they are computed. Launching earlier brings nothing (NM37) | ~-0.2 ms | same |
-| 4 | W1 of less-used experts in VRAM, W2 on the CPU (NM26) | -1 ms | same |
-| 5 | Drafts copied from the text itself when it repeats | up to ~1.7x on code, JSON and quotes, nothing on prose | same |
-| 6 | 8-bit trunk, int8 with a scale per 32, tensor-core kernel | **built, the default** (owner, 2026-12-25), +12 % (NM29, NM32) | lossy: KL 2.0e-3, noise 1.1e-3; `WM_NEMO_BITS=12` for the file's weights |
+| Step | Expected | Quality |
+|---|---|---|
+| Replies and a compaction's writing in one window | +35-50 % beside a compaction's writing, about 5 % of real use | same |
+| Drafts drawn from the drafter's distribution for sampled replies (as T036 for Qwen4) | ~3 % at temperature 1 | same |
+| The attention's scan halved over both cards deep in a conversation | 1-4 % at 100K | same |
+| Main matrices in 7 or 6 bits | 6-15 % | lossy, KL first; the owner decides |
 
 Not worth it: whole experts over PCIe in replies (280 us against ~130 on the CPU), direct PCIe access between the cards (HARDWARE.md: 2000x slower on this chipset), tighter packing of the experts (NM18), fetching by predicted routing (NM27).
 

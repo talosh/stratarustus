@@ -251,6 +251,17 @@ fn main() -> Result<(), String> {
                 }
                 let (t, from, mut wins) = (Instant::now(), at, 0);
                 st.time = [0.0; 6];
+                // WM_ROWS=OWN:OTHERS: what more rows cost a window: so many of the text and behind them so many of the second one, which are dropped
+                if let Some((own, others)) = std::env::var("WM_ROWS").ok().and_then(|v| v.split_once(':').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))) {
+                    let other = &prompts[prompts.len() - 1];
+                    while at < from + reply {
+                        let from = at % (other.len() - others);
+                        en.window(&mut st, &[&ids[at..at + own], &other[from..from + others]].concat(), Ask { best: true, ..Ask::default() })?;
+                        st.keep(own);
+                        copier.push(&ids[at + 1..][..own]);
+                        (at, wins) = (at + own, wins + 1);
+                    }
+                }
                 while at < from + reply {
                     let copied = copier.next(&copy_sizes());
                     let w = en.window(&mut st, &[&ids[at..at + 1], &copied].concat(), Ask { drafts: if copied.is_empty() { drafts[0] as usize } else { 0 }, best: true, ..Ask::default() })?;

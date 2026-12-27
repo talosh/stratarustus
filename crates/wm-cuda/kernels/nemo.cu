@@ -464,6 +464,66 @@ __global__ void __launch_bounds__(256) put_k(const float* __restrict__ x, int ld
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) c[(size_t) *at * width + i] = (uint16_t) hi16(x[(size_t) (i / width) * ld + i % width]);
 }
+// What a window's attention needs between its first products and the choice of its keys, in one launch instead of six (NM110). A block a row and kind. 0: the row's own key and value go
+// into the caches, its indexer key normalised into that one's: u [T][ld] holds keys [256], values [256], indexer keys [128]. For the choice, 1: the inputs of the indexer's queries,
+// x [T][3072] normalised as in layer_norm_k; 2: hw [T][4], its heads' weights iw x, iw [3072][4] as BF16.
+struct Enter {
+    const float* u; int ld; uint16_t *keys, *vals, *ik; const float *kw, *kb;
+    const float *x, *qw, *qb; const uint16_t* iw; float* y; uint32_t* p; float* hw; const int* at;
+};
+__global__ void __launch_bounds__(256) enter_k(Enter e, int t, float eps) {
+    __shared__ float sh[32];
+    constexpr int N = 3072, PER = N / 256;
+    const int r = blockIdx.x, i = threadIdx.x, wid = i >> 5;
+    if (blockIdx.y == 0) {
+        const size_t pos = (size_t) *e.at + r;
+        const float* u = e.u + (size_t) r * e.ld;
+        const bool in = i < 128;
+        const float a = u[i], b = u[256 + i], v = in ? u[512 + i] : 0.f, w = in ? e.kw[i] : 0.f, c = in ? e.kb[i] : 0.f;
+        e.keys[pos * 256 + i] = (uint16_t) hi16(a), e.vals[pos * 256 + i] = (uint16_t) hi16(b);
+        const float d = in ? v - bsum(v, sh) / 128 : (bsum(v, sh), 0.f), inv = rsqrtf(bsum(d * d, sh) / 128 + eps);
+        if (in) e.ik[pos * 128 + i] = (uint16_t) hi16(bf(d * inv * w + c));
+        return;
+    }
+    const float* x = e.x + (size_t) r * N;
+    float v[PER];
+    if (blockIdx.y == 1) {
+        float w[PER], b[PER], m = 0.f, q = 0.f;
+#pragma unroll
+        for (int j = 0; j < PER; ++j) v[j] = x[i + 256 * j], w[j] = e.qw[i + 256 * j], b[j] = e.qb[i + 256 * j];
+#pragma unroll
+        for (int j = 0; j < PER; ++j) m += v[j];
+        m = bsum(m, sh) / N;
+#pragma unroll
+        for (int j = 0; j < PER; ++j) q += (v[j] - m) * (v[j] - m);
+        const float inv = rsqrtf(bsum(q, sh) / N + eps);
+#pragma unroll
+        for (int j = 0; j < PER; ++j) {
+            const float o = bf((v[j] - m) * inv * w[j] + b[j]);
+            if (e.y) e.y[(size_t) r * N + i + 256 * j] = o;
+            if (e.p) in8_put<1>(e.p, in8_sums(e.p, N, t), N, r, 8 * j + wid, &o);
+        }
+        return;
+    }
+    uint2 w[PER];
+    float s[4] = {};
+#pragma unroll
+    for (int j = 0; j < PER; ++j) v[j] = x[i + 256 * j], w[j] = ((const uint2*) e.iw)[i + 256 * j];
+#pragma unroll
+    for (int j = 0; j < PER; ++j) s[0] = fmaf(v[j], lo(w[j].x), s[0]), s[1] = fmaf(v[j], up(w[j].x), s[1]), s[2] = fmaf(v[j], lo(w[j].y), s[2]), s[3] = fmaf(v[j], up(w[j].y), s[3]);
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        s[h] = wsum(s[h]);
+        if ((i & 31) == 0) sh[wid * 4 + h] = s[h];
+    }
+    __syncthreads();
+    if (i < 4) {
+        float q = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) q += sh[j * 4 + i];
+        e.hw[r * 4 + i] = bf(q);
+    }
+}
 // score [t][n] = sum_h w[h] / sqrt(512) max(0, q[h] . key)
 __global__ void __launch_bounds__(256) iscore_k(const float* __restrict__ q, const float* __restrict__ w, const uint16_t* __restrict__ keys, float* __restrict__ score, int stride, const int* __restrict__ at) {
     const int pos = *at;
@@ -1167,6 +1227,12 @@ int nemo_fetch(float* dst, const float* host, int n, void* s) {
 }
 int nemo_put(const float* x, int ld, uint16_t* cache, const int* pos, int width, int t, void* s) {
     put_k<<<blocks(width * t, 256), 256, 0, AT(s)>>>(x, ld, cache, pos, width, width * t);
+    return (int) cudaGetLastError();
+}
+// `choose`: more positions than are chosen, so what the choice needs is made too
+int nemo_enter(const float* u, int ld, uint16_t* keys, uint16_t* vals, uint16_t* ik, const float* kw, const float* kb, const float* x, const float* qw, const float* qb, const uint16_t* iw, float* y,
+               uint32_t* p, float* hw, const int* pos, int t, int choose, float eps, void* s) {
+    enter_k<<<dim3(t, choose ? 3 : 1), 256, 0, AT(s)>>>(Enter{u, ld, keys, vals, ik, kw, kb, x, qw, qb, iw, y, p, hw, pos}, t, eps);
     return (int) cudaGetLastError();
 }
 // positions seen by rows pos .. pos + t - 1 (all of them while there are at most k); pos + t <= bound; score [t][stride], sel [t][k]

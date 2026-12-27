@@ -6,11 +6,19 @@
 //! - every thread sums into its own output, and all of them add these up, a stretch each.
 //! Which thread computes a group depends on timing, and with it the order of the sums: results differ in their last bits, as they do between an expert on a card and here.
 //!
+//! Other programs use the processors too, and a thread that has lost its core comes back after milliseconds, when a call takes a tenth of one. So no call waits for a thread (NM112):
+//! - who is through takes over the shares nobody has begun;
+//! - who stands still in the middle of a call ([`STILL`]) is struck off: its sums do not count, and the caller computes again what was in them;
+//! - a call has a place of its own ([`Slot`]) that is used again only when no thread is in it. One that comes back late finds what it was at, and nobody reads what it writes.
+//! Two things can not be done twice: reading a record of the cards, which empties it, and writing the result. Who does either claims it first and is waited for; both take a
+//! fraction of a microsecond.
+//!
 //! Threads spin between calls (a token brings a call every few hundred microseconds) and park after `IDLE` without one.
-use chonk_cpu::{cols, exps, mx_rows_dealt};
+use chonk_cpu::{cols, exps, mx_rows_told};
 use std::arch::x86_64::*;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::mem::MaybeUninit;
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wm_cuda::nemo::{here, inner, RECORD};
@@ -23,9 +31,14 @@ pub const EXPERT: usize = W1 + cols::BYTES;
 pub const ROWS: usize = super::WIN;
 const JOBS: usize = TOP * ROWS;
 const IDLE: Duration = Duration::from_millis(3);
+/// So long without a sign of life: the thread has lost its core. Between two signs lie 32 rows or a group of columns, a few microseconds.
+const STILL: Duration = Duration::from_micros(25);
+/// Inner values that take longer than this do not come.
+const LATE: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy)]
 struct Job {
+    /// how often its slot has been used: marks what belongs to this call
+    uses: u64,
     n: usize,
     rows: usize,
     /// expert's bytes, weight, row; the rows that use one expert stand together
@@ -36,20 +49,24 @@ struct Job {
     /// the experts: first use and number of uses in `ex`; those that need W1 last
     part: [(usize, usize); JOBS],
     parts: usize,
-    /// what `mid` reaches when all threads are through with W1; 0: nothing to wait for
-    mid: usize,
+    /// some need W1
+    whole: bool,
     out: *mut f32,
 }
 #[repr(C, align(64))]
 struct Out([[f32; LATENT]; ROWS]);
 #[repr(C, align(64))]
 struct Inner([f32; INTER]);
-/// What is left of a thread's share of a call, in groups of 32 columns counted over the call's experts: first | end << 32. The owner takes from the front, others from the back.
+#[repr(align(128))]
+struct Alone<T>(T);
+
+/// What is left of a share of a call, in groups of 32 columns counted over the call's experts.
 #[repr(align(128))]
 struct Span {
+    /// uses (24 bits) | who has the share (8) | end (16) | first (16). Its thread takes from the front, others from the back
     left: AtomicU64,
-    /// so many have their inner values
-    ready: AtomicUsize,
+    /// uses << 32 | so many have their inner values
+    ready: AtomicU64,
 }
 /// `f` of the word, unless it says no; what stood there.
 fn change(a: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> Option<u64> {
@@ -61,63 +78,128 @@ fn change(a: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> Option<u64> {
         }
     }
 }
+/// What a share's word says in a call.
+enum Left {
+    /// nobody has begun it
+    All,
+    /// first and end of what is left, and whose it is
+    Some(usize, usize, usize),
+}
 impl Span {
-    fn look(&self) -> (usize, usize) {
+    fn look(&self, uses: u64) -> Left {
         let v = self.left.load(Acquire);
-        (v as u32 as usize, (v >> 32) as usize)
+        if v >> 40 != uses & 0xff_ffff { Left::All } else { Left::Some(v as u16 as usize, (v >> 16) as u16 as usize, (v >> 32) as u8 as usize) }
     }
-    /// The next group, if it is before `end`.
+    /// The share of `n` groups is thread `t`'s, if nobody has it.
+    fn take(&self, uses: u64, t: usize, n: usize) -> bool {
+        let mark = uses & 0xff_ffff;
+        change(&self.left, |v| (v >> 40 != mark).then_some(mark << 40 | (t as u64) << 32 | (n as u64) << 16)).is_some()
+    }
+    /// The next group, if it is before `end`. Only for a share that has been taken in this call.
     fn front(&self, end: usize) -> Option<usize> {
-        change(&self.left, |v| ((v as u32 as usize) < end.min((v >> 32) as usize)).then_some(v + 1)).map(|v| v as u32 as usize)
+        change(&self.left, |v| ((v as u16 as usize) < end.min((v >> 16) as u16 as usize)).then_some(v + 1)).map(|v| v as u16 as usize)
     }
     /// A few from the end, all of one expert; `w`: groups an expert.
     fn back(&self, w: usize) -> Option<(usize, usize)> {
         let cut = |v: u64| {
-            let (a, b) = (v as u32 as usize, (v >> 32) as usize);
+            let (a, b) = (v as u16 as usize, (v >> 16) as u16 as usize);
             (a < b).then(|| (a.max(b - (b - a).div_ceil(4)).max((b - 1) / w * w), b))
         };
-        change(&self.left, |v| cut(v).map(|c| v & 0xffff_ffff | (c.0 as u64) << 32)).and_then(cut)
+        change(&self.left, |v| cut(v).map(|c| v & !0xffff_0000 | (c.0 as u64) << 16)).and_then(cut)
+    }
+    fn ready(&self, uses: u64) -> usize {
+        let v = self.ready.load(Acquire);
+        if v >> 32 == uses & 0xffff_ffff { v as u32 as usize } else { 0 }
     }
 }
+/// Claims of something that is done once in a call: uses << 2 | DOING or DONE; older: nobody has begun.
+const DOING: u64 = 1;
+const DONE: u64 = 2;
+fn claim(a: &AtomicU64, uses: u64) -> bool {
+    let v = a.load(Acquire);
+    v >> 2 != uses && a.compare_exchange(v, uses << 2 | DOING, AcqRel, Acquire).is_ok()
+}
+/// A thread's part in a call: uses << 2 | one of these; older: it has not come.
+const IN: u64 = 1;
+const OUT: u64 = 2;
+const STRUCK: u64 = 3;
+#[repr(align(128))]
+struct Seat {
+    part: AtomicU64,
+    /// groups in its sums, and which, for each of the call's experts; for the caller once the thread is `OUT`
+    n: AtomicUsize,
+    /// its stretch of the result (a claim)
+    added: AtomicU64,
+    took: UnsafeCell<[u128; JOBS]>,
+}
+/// Everything the threads read and write in a call.
+struct Slot {
+    job: UnsafeCell<Job>,
+    x: UnsafeCell<[[f32; LATENT]; ROWS]>,
+    /// inner values of every use
+    a: Vec<UnsafeCell<MaybeUninit<Inner>>>,
+    /// a thread's sums
+    y: Vec<UnsafeCell<MaybeUninit<Out>>>,
+    /// by share
+    span: Vec<Span>,
+    /// by share: W1's rows; uses << 8 | who is at it, or `THERE`
+    rows: Vec<Alone<AtomicU64>>,
+    /// so many shares of W1 are there
+    first: Alone<AtomicUsize>,
+    /// by share, expert and group (`Shared::flag`): the records of its inner values (a claim)
+    read: Vec<AtomicU64>,
+    seat: Vec<Seat>,
+    /// uses << 32 | the threads whose sums count, once every group is in one
+    sums: Alone<AtomicU64>,
+    /// inner values did not come
+    late: AtomicBool,
+}
+const THERE: u64 = 0xff;
 struct Shared {
     t: usize,
     /// Threads take over what others still have, which makes the order of a sum a matter of timing. WM_NEMO_STEAL=0: never, so that calls can be repeated to the bit.
     steal: bool,
-    /// calls started; of all calls together: threads through with W1, with their sums, with everything
-    go: AtomicUsize,
-    mid: AtomicUsize,
-    summed: AtomicUsize,
-    done: AtomicUsize,
+    /// calls so far << 8 | the running one's slot, or `NONE`, or `STOP`
+    go: Alone<AtomicU64>,
     asleep: AtomicUsize,
-    stop: AtomicBool,
-    /// inner values did not come
-    late: AtomicBool,
-    job: UnsafeCell<Job>,
-    x: UnsafeCell<[[f32; LATENT]; ROWS]>,
-    a: Vec<UnsafeCell<Inner>>,
-    y: Vec<UnsafeCell<Out>>,
-    span: Vec<Span>,
+    /// by thread: goes up as long as it runs
+    beat: Vec<Alone<AtomicU64>>,
+    /// by thread: the slot it is in + 1, or 0
+    place: Vec<Alone<AtomicUsize>>,
+    slots: Vec<Slot>,
     /// the experts in RAM from `base` on: columns that were active at the last use, a word for each group of 32
     base: usize,
     seen: Vec<AtomicU32>,
+    /// one in so many `trip`s stops the thread for a while
+    #[cfg(test)]
+    trips: AtomicU32,
 }
-// SAFETY: `job` and `x` are written only by the caller while no thread works (between `done` and `go`); of `a` every thread writes its own rows before the
-// `mid` barrier and its own groups before they count as `ready`, and others only read after that; `y[t]` belongs to thread t until `summed`, then all read it until `done`.
+const NONE: u64 = 0xff;
+const STOP: u64 = 0xfe;
+// SAFETY: a slot's `job` and `x` are written only by the caller while no thread is in the slot (`place`) and none can come in (`go`). Of `a` who claimed a group's records writes it
+// before the claim is `DONE`; W1's rows may be written twice, but with the same bits, and are read when all are there. `y[t]` and `took` belong to thread t until its seat is `OUT`, then
+// others only read them, and not at all when it was struck off.
 unsafe impl Sync for Shared {}
 unsafe impl Send for Shared {}
 
 /// expert, weight, row, records of its inner values or null
 pub type Use = (*const u8, f32, usize, *mut u32);
-/// A thread's own notes.
-struct Own(Vec<cols::Plan>);
+/// A thread's own notes: the columns of the rows it works on, W1's results before they are inner values, and when it last saw another thread's `beat` change.
+struct Own {
+    plan: Vec<cols::Plan>,
+    rows: Box<[MaybeUninit<Inner>]>,
+    watch: Vec<(u64, Instant)>,
+}
 impl Own {
-    fn new() -> Self {
-        Own((0..ROWS).map(|_| cols::Plan::new()).collect())
+    fn new(t: usize) -> Self {
+        Own { plan: (0..ROWS).map(|_| cols::Plan::new()).collect(), rows: Box::new_uninit_slice(8), watch: vec![(0, Instant::now()); t] }
     }
 }
 pub struct Pool {
     sh: Arc<Shared>,
     own: Own,
+    /// for the next call, if it is known already (`free`)
+    slot: Option<usize>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 /// What a thread asks RAM for while it waits: the exponents of its groups for all experts from the one it is at, then their columns.
@@ -164,151 +246,452 @@ impl Ahead {
         }
     }
 }
-impl Shared {
-    fn seen(&self, e: *const u8, g: usize) -> &AtomicU32 {
-        &self.seen[(e as usize - self.base) / EXPERT * cols::GROUPS + g]
-    }
-    fn share(&self, t: usize) -> (usize, usize) {
-        (cols::GROUPS * t / self.t, cols::GROUPS * (t + 1) / self.t)
+/// `n` of them, as the memory is found.
+fn bare<T>(n: usize) -> Vec<UnsafeCell<MaybeUninit<T>>> {
+    let mut v = Vec::with_capacity(n);
+    // SAFETY: nothing to initialise
+    unsafe { v.set_len(n) };
+    v
+}
+impl Slot {
+    fn new(t: usize) -> Slot {
+        let words = |n: usize| (0..n).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
+        Slot {
+            job: UnsafeCell::new(Job {
+                uses: 0, n: 0, rows: 0, ex: [(std::ptr::null(), 0.0, 0); JOBS], inner: [std::ptr::null_mut(); JOBS], tag: 0, part: [(0, 0); JOBS], parts: 0, whole: false, out: std::ptr::null_mut(),
+            }),
+            x: UnsafeCell::new([[0.0; LATENT]; ROWS]),
+            a: bare(JOBS),
+            y: bare(t),
+            span: (0..t).map(|_| Span { left: AtomicU64::new(0), ready: AtomicU64::new(0) }).collect(),
+            rows: (0..t).map(|_| Alone(AtomicU64::new(0))).collect(),
+            first: Alone(AtomicUsize::new(0)),
+            read: words(t * JOBS * cols::GROUPS.div_ceil(t)),
+            seat: (0..t).map(|_| Seat { part: AtomicU64::new(0), n: AtomicUsize::new(0), added: AtomicU64::new(0), took: UnsafeCell::new([0; JOBS]) }).collect(),
+            sums: Alone(AtomicU64::new(0)),
+            late: AtomicBool::new(false),
+        }
     }
     /// Inner values of use `i`.
     unsafe fn values(&self, i: usize) -> &[f32; cols::COLS] {
         &*self.a[i].get().cast()
     }
-    /// Thread `t`'s share of call `call` (counted from 1).
-    unsafe fn work(&self, t: usize, call: usize, own: &mut Own) {
-        let (job, x) = (&*self.job.get(), &*self.x.get());
-        let part = &job.part[..job.parts];
-        if job.mid > 0 {
-            for &(i, n) in part.iter().filter(|p| job.inner[p.0].is_null()) {
-                // the threads take turns with 32 rows; what several rows of the window use is read from RAM once
-                let w = job.ex[i].0;
-                for j in (i..i + n).step_by(8) {
-                    let users = j..(i + n).min(j + 8);
-                    let mut xs = [std::ptr::null(); 8];
-                    let mut outs = [std::ptr::null_mut(); 8];
-                    for (k, j) in users.clone().enumerate() {
-                        (xs[k], outs[k]) = (x[job.ex[j].2].as_ptr(), self.a[j].get().cast::<f32>());
-                    }
-                    mx_rows_dealt(w, (t * 32, 32, self.t * 32, INTER), &xs[..users.len()], &outs[..users.len()]);
-                    for o in &outs[..users.len()] {
-                        for r in (t * 32..INTER).step_by(self.t * 32) {
-                            std::slice::from_raw_parts_mut(o.add(r), 32).iter_mut().for_each(|v| *v = relu2(*v, true));
-                        }
-                    }
-                }
-            }
-            self.mid.fetch_add(1, AcqRel);
+}
+impl Shared {
+    /// A place where tests have a thread stand still for up to 2 ms.
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn trip(&self, _: usize) {}
+    #[cfg(test)]
+    fn trip(&self, t: usize) {
+        thread_local!(static R: std::cell::Cell<u64> = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15 ^ &0u8 as *const u8 as u64));
+        let one_in = self.trips.load(Relaxed);
+        if one_in == 0 || t == 0 {
+            return;
         }
-        let y = &mut (*self.y[t].get()).0;
-        y[..job.rows].iter_mut().for_each(|y| y.fill(0.0));
-        let (g0, g1) = self.share(t);
-        let (w, span) = (g1 - g0, &self.span[t]);
-        span.ready.store(0, Relaxed);
-        span.left.store(((w * job.parts) as u64) << 32, Release);
-        let mut ahead = Ahead { part: 0, g: g0, columns: false, bits: 0 };
-        for (c, &(i, n)) in part.iter().enumerate() {
-            let e = job.ex[i].0;
-            if job.inner[i].is_null() {
-                while self.mid.load(Acquire) < job.mid {
-                    std::hint::spin_loop();
-                }
-                (0..n).for_each(|j| own.0[j].find(self.values(i + j), g0, g1));
-            } else {
-                own.0[..n].iter_mut().for_each(|p| p.start(g0));
-                for g in g0..g1 {
-                    let mut any = 0;
-                    for j in 0..n {
-                        let rec = job.inner[i + j].add(g * RECORD);
-                        while !here(rec, job.tag) && ahead.step(self, job, c, (g0, g1)) {}
-                        let a = std::slice::from_raw_parts_mut(self.a[i + j].get().cast::<f32>().add(g * 32), 32);
-                        let mask = if self.late.load(Relaxed) { None } else { inner(rec, job.tag, a) };
-                        if mask.is_none() {
-                            self.late.store(true, Relaxed);
-                        }
-                        own.0[j].push(mask.unwrap_or(0));
-                        any |= mask.unwrap_or(0);
-                    }
-                    if !self.seen.is_empty() {
-                        self.seen(e, g).store(any, Relaxed);
-                    }
-                }
-            }
-            span.ready.store((c + 1) * w, Release);
-            while let Some(k) = span.front((c + 1) * w) {
-                for j in 0..n {
-                    let u = &job.ex[i + j];
-                    own.0[j].add(e.add(W1), self.values(i + j), g0 + k - c * w, u.1, &mut y[u.2]);
-                }
-            }
+        let r = R.with(|r| { let mut v = r.get() + t as u64; v ^= v << 13; v ^= v >> 7; v ^= v << 17; r.set(v); v });
+        if (r >> 20) % one_in as u64 == 0 {
+            std::thread::sleep(Duration::from_micros([20, 60, 200, 2000][(r >> 60) as usize & 3]));
         }
-        // what the others still have
-        loop {
-            let (mut most, mut open) = ((0, t), false);
-            for v in (0..self.t).filter(|&v| v != t) {
-                let (a, b) = self.span[v].look();
-                open |= a < b;
-                if a < b && self.span[v].ready.load(Acquire) >= b {
-                    most = most.max((b - a, v));
-                }
-            }
-            if !open {
-                break;
-            }
-            let (h0, h1) = self.share(most.1);
-            let Some((k0, k1)) = (if most.0 > 0 && self.steal { self.span[most.1].back(h1 - h0) } else { None }) else {
-                std::hint::spin_loop();
-                continue;
-            };
-            let c = k0 / (h1 - h0);
-            let ((i, n), g) = (part[c], h0 + k0 - c * (h1 - h0));
-            (0..n).for_each(|j| own.0[j].find(self.values(i + j), g, g + k1 - k0));
-            for g in g..g + k1 - k0 {
-                for j in 0..n {
-                    let u = &job.ex[i + j];
-                    own.0[j].add(u.0.add(W1), self.values(i + j), g, u.1, &mut y[u.2]);
-                }
-            }
-        }
-        self.summed.fetch_add(1, AcqRel);
-        while self.summed.load(Acquire) < call * self.t {
-            std::hint::spin_loop();
-        }
-        // a stretch of the sums, in lines of 16
-        let lines = job.rows * LATENT / 16;
-        let mine = lines * t / self.t..lines * (t + 1) / self.t;
-        let line = |s: usize, l: usize| self.y[s].get().cast::<f32>().add(16 * l);
-        (0..self.t).for_each(|s| mine.clone().for_each(|l| _mm_prefetch::<_MM_HINT_T0>(line(s, l).cast())));
-        for l in mine {
-            for i in 0..4 {
-                let v = (1..self.t).fold(_mm_load_ps(line(0, l).add(4 * i)), |v, s| _mm_add_ps(v, _mm_load_ps(line(s, l).add(4 * i))));
-                _mm_storeu_ps(job.out.add(16 * l + 4 * i), v);
-            }
-        }
-        self.done.fetch_add(1, AcqRel);
+    }
+    fn seen(&self, e: *const u8, g: usize) -> &AtomicU32 {
+        &self.seen[(e as usize - self.base) / EXPERT * cols::GROUPS + g]
+    }
+    /// The groups of share `v`.
+    fn share(&self, v: usize) -> (usize, usize) {
+        (cols::GROUPS * v / self.t, cols::GROUPS * (v + 1) / self.t)
+    }
+    fn flag(&self, v: usize, c: usize, k: usize) -> usize {
+        let w = cols::GROUPS.div_ceil(self.t);
+        (v * JOBS + c) * w + k
     }
     fn run(&self, t: usize) {
-        let (mut call, mut since, mut own) = (0, Instant::now(), Own::new());
+        let (mut last, mut since, mut own) = (0, Instant::now(), Own::new(self.t));
         loop {
             let mut spins = 0u32;
-            while self.go.load(Acquire) == call {
+            let go = loop {
+                let go = self.go.0.load(Acquire);
+                if go != last && go & 0xff != NONE {
+                    break go;
+                }
                 std::hint::spin_loop();
                 spins += 1;
                 if spins % 1024 == 0 && since.elapsed() > IDLE {
-                    // announce, look again, sleep: `start` looks at `asleep` after raising `go`
+                    // announce, look again, sleep: `wake` looks at `asleep` after raising `go`
                     self.asleep.fetch_add(1, SeqCst);
-                    if self.go.load(SeqCst) == call {
+                    let go = self.go.0.load(SeqCst);
+                    if go == last || go & 0xff == NONE {
                         std::thread::park();
                     }
                     self.asleep.fetch_sub(1, SeqCst);
                 }
-            }
-            if self.stop.load(Acquire) {
+            };
+            if go & 0xff == STOP {
                 return;
             }
-            call += 1;
-            unsafe { self.work(t, call, &mut own) };
+            last = go;
+            // say where, look again, go in: the caller looks at `place` after it has taken the slot out of `go`
+            self.place[t].0.store((go & 0xff) as usize + 1, SeqCst);
+            self.trip(t);
+            if self.go.0.load(SeqCst) == go {
+                self.trip(t);
+                // SAFETY: the call's slot, which stays as it is while this thread is in it
+                unsafe { self.work(&self.slots[(go & 0xff) as usize], t, &mut own) };
+            }
+            self.place[t].0.store(0, Release);
             since = Instant::now();
+        }
+    }
+    /// Thread `t`'s part in the call of slot `s`; thread 0 is the caller.
+    unsafe fn work(&self, s: &Slot, t: usize, own: &mut Own) {
+        let (job, seat) = (&*s.job.get(), &s.seat[t]);
+        let old = seat.part.load(Acquire);
+        // the caller may have given up on this thread before it came
+        if old >> 2 == job.uses || seat.part.compare_exchange(old, job.uses << 2 | IN, AcqRel, Acquire).is_err() {
+            return;
+        }
+        let y = &mut *s.y[t].get().cast::<[[f32; LATENT]; ROWS]>();
+        y[..job.rows].iter_mut().for_each(|y| y.fill(0.0));
+        let took = &mut *seat.took.get();
+        took[..job.parts].fill(0);
+        let mut me = Turn { sh: self, s, job, t, own, y, took, n: 0 };
+        if !me.shares() {
+            return;
+        }
+        if t == 0 {
+            return me.finish();
+        }
+        self.trip(t);
+        seat.n.store(me.n, Relaxed);
+        if seat.part.compare_exchange(job.uses << 2 | IN, job.uses << 2 | OUT, AcqRel, Acquire).is_err() {
+            return;
+        }
+        // the caller says whose sums count
+        let sums = loop {
+            let v = s.sums.0.load(Acquire);
+            if v >> 32 == job.uses & 0xffff_ffff {
+                break v as u32;
+            }
+            std::hint::spin_loop();
+        };
+        self.trip(t);
+        if claim(&seat.added, job.uses) {
+            self.trip(t);
+            me.add_up(sums, t);
+            seat.added.store(job.uses << 2 | DONE, Release);
+        }
+    }
+}
+/// A thread at work on a call.
+struct Turn<'a> {
+    sh: &'a Shared,
+    s: &'a Slot,
+    job: &'a Job,
+    t: usize,
+    own: &'a mut Own,
+    y: &'a mut [[f32; LATENT]; ROWS],
+    took: &'a mut [u128; JOBS],
+    /// groups in `y`
+    n: usize,
+}
+impl Turn<'_> {
+    #[inline(always)]
+    fn beat(&self) {
+        let b = &self.sh.beat[self.t].0;
+        b.store(b.load(Relaxed) + 1, Relaxed);
+        self.sh.trip(self.t);
+    }
+    fn struck(&self) -> bool {
+        self.s.seat[self.t].part.load(Relaxed) & 3 == STRUCK
+    }
+    /// Whether thread `v` has lost its core.
+    fn still(&mut self, v: usize) -> bool {
+        let b = self.sh.beat[v].0.load(Relaxed);
+        let w = &mut self.own.watch[v];
+        if b != w.0 {
+            *w = (b, Instant::now());
+        }
+        self.sh.steal && w.1.elapsed() > STILL
+    }
+    /// The rows of W1 that fall to share `v`, for all experts that need them. Whoever computes them gets the same bits, so it does no harm when two do.
+    unsafe fn rows(&mut self, v: usize) {
+        let (sh, s, job) = (self.sh, self.s, self.job);
+        let x = &*s.x.get();
+        for &(i, n) in job.part[..job.parts].iter().filter(|p| job.inner[p.0].is_null()) {
+            // the threads take turns with 32 rows; what several rows of the window use is read from RAM once
+            for j in (i..i + n).step_by(8) {
+                let users = j..(i + n).min(j + 8);
+                let mut xs = [std::ptr::null(); 8];
+                let mut outs = [std::ptr::null_mut(); 8];
+                for (k, j) in users.clone().enumerate() {
+                    (xs[k], outs[k]) = (x[job.ex[j].2].as_ptr(), self.own.rows[k].as_mut_ptr().cast::<f32>());
+                }
+                mx_rows_told(job.ex[i].0, (v * 32, 32, sh.t * 32, INTER), &xs[..users.len()], &outs[..users.len()], || self.beat());
+                for (o, j) in outs.iter().zip(users) {
+                    let a = s.a[j].get().cast::<f32>();
+                    for r in (v * 32..INTER).step_by(sh.t * 32) {
+                        let (o, a) = (std::slice::from_raw_parts(o.add(r), 32), std::slice::from_raw_parts_mut(a.add(r), 32));
+                        a.iter_mut().zip(o).for_each(|(a, o)| *a = relu2(*o, true));
+                    }
+                }
+            }
+        }
+        let there = job.uses << 8 | THERE;
+        if s.rows[v].0.swap(there, AcqRel) != there {
+            s.first.0.fetch_add(1, AcqRel);
+        }
+    }
+    /// Share `v` of W1 for this thread, if nobody is at it, or (`from`) in place of one that stands still.
+    fn take_rows(&self, v: usize, from: Option<u64>) -> bool {
+        let (r, uses) = (&self.s.rows[v].0, self.job.uses);
+        let old = from.unwrap_or_else(|| r.load(Acquire));
+        (from.is_some() || old >> 8 != uses) && r.compare_exchange(old, uses << 8 | self.t as u64, AcqRel, Acquire).is_ok()
+    }
+    /// Until all of W1 is there.
+    unsafe fn first(&mut self) {
+        let (s, all, t) = (self.s, self.sh.t, self.t);
+        let mut spins = 0u32;
+        while s.first.0.load(Acquire) < all {
+            self.beat();
+            std::hint::spin_loop();
+            spins += 1;
+            if spins % 64 == 0 && self.sh.steal {
+                for v in (0..all).map(|d| (t + d) % all) {
+                    let r = s.rows[v].0.load(Acquire);
+                    let who = (r & 0xff) as usize;
+                    if self.take_rows(v, None) || r >> 8 == self.job.uses && r & 0xff != THERE && who != t && self.still(who) && self.take_rows(v, Some(r)) {
+                        self.rows(v);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    /// The records of group `g` of expert `c`, with flag `f`, once they are there: into the inner values and the plans. `idle`: what to do until then. False: somebody else has read them.
+    #[inline(always)]
+    unsafe fn read(&mut self, f: usize, c: usize, g: usize, mut idle: impl FnMut()) -> bool {
+        let (s, job) = (self.s, self.job);
+        let (i, n) = job.part[c];
+        let f = &s.read[f];
+        let (mut spins, mut since) = (0u32, None);
+        while !(0..n).all(|j| here(job.inner[i + j].add(g * RECORD), job.tag)) && !s.late.load(Relaxed) {
+            // others may have read them, if this thread was struck off
+            if f.load(Relaxed) >> 2 == job.uses || self.struck() {
+                return false;
+            }
+            self.beat();
+            idle();
+            spins += 1;
+            if spins % 65536 == 0 && since.get_or_insert_with(Instant::now).elapsed() > LATE {
+                s.late.store(true, Relaxed);
+            }
+        }
+        if !claim(f, job.uses) {
+            return false;
+        }
+        let mut any = 0;
+        for j in 0..n {
+            self.sh.trip(self.t);
+            let a = std::slice::from_raw_parts_mut(s.a[i + j].get().cast::<f32>().add(g * 32), 32);
+            let mask = if s.late.load(Relaxed) { None } else { inner(job.inner[i + j].add(g * RECORD), job.tag, a) };
+            if mask.is_none() {
+                s.late.store(true, Relaxed);
+                a.fill(0.0);
+            }
+            self.own.plan[j].push(mask.unwrap_or(0));
+            any |= mask.unwrap_or(0);
+        }
+        f.store(job.uses << 2 | DONE, Release);
+        if !self.sh.seen.is_empty() {
+            self.sh.seen(job.ex[i].0, g).store(any, Relaxed);
+        }
+        true
+    }
+    /// Group `g` of expert `c`, whose columns are in the plans, into this thread's sums.
+    #[inline(always)]
+    unsafe fn sum(&mut self, c: usize, g: usize) {
+        let (i, n) = self.job.part[c];
+        for j in 0..n {
+            let u = &self.job.ex[i + j];
+            self.own.plan[j].add(u.0.add(W1), self.s.values(i + j), g, u.1, &mut self.y[u.2]);
+        }
+        self.took[c] |= 1 << g;
+        self.n += 1;
+        self.beat();
+    }
+    /// Share `v`, which this thread has: the inner values, then the groups, but for those others take. False: struck off.
+    unsafe fn share(&mut self, v: usize) -> bool {
+        let (sh, s, job) = (self.sh, self.s, self.job);
+        let (g0, g1) = sh.share(v);
+        let (w, span) = (g1 - g0, &s.span[v]);
+        let mut ahead = Ahead { part: 0, g: g0, columns: false, bits: 0 };
+        for (c, &(i, n)) in job.part[..job.parts].iter().enumerate() {
+            if job.inner[i].is_null() {
+                self.first();
+                (0..n).for_each(|j| self.own.plan[j].find(s.values(i + j), g0, g1));
+            } else {
+                self.own.plan[..n].iter_mut().for_each(|p| p.start(g0));
+                for g in g0..g1 {
+                    if !self.read(sh.flag(v, c, g - g0), c, g, || { ahead.step(sh, job, c, (g0, g1)); }) {
+                        return false;
+                    }
+                }
+            }
+            span.ready.store(job.uses << 32 | ((c + 1) * w) as u64, Release);
+            while let Some(k) = span.front((c + 1) * w) {
+                self.sum(c, g0 + k - c * w);
+                if self.struck() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    /// This thread's share, then what others have not begun, then what they still have. False: struck off.
+    unsafe fn shares(&mut self) -> bool {
+        let (sh, s, job, t) = (self.sh, self.s, self.job, self.t);
+        let groups = |v: usize| { let (g0, g1) = sh.share(v); (g1 - g0) * job.parts };
+        self.beat();
+        if job.whole && self.take_rows(t, None) {
+            self.rows(t);
+        }
+        if s.span[t].take(job.uses, t, groups(t)) && !self.share(t) {
+            return false;
+        }
+        'again: loop {
+            let (mut most, mut open, mut runs) = ((0, t), false, false);
+            for v in (0..sh.t).filter(|&v| v != t) {
+                match s.span[v].look(job.uses) {
+                    Left::All if sh.steal && s.span[v].take(job.uses, t, groups(v)) => {
+                        if !self.share(v) {
+                            return false;
+                        }
+                        continue 'again;
+                    }
+                    Left::All => (open, runs) = (true, true),
+                    Left::Some(a, b, who) if a < b => {
+                        open = true;
+                        if s.span[v].ready(job.uses) >= b {
+                            most = most.max((b - a, v));
+                        } else {
+                            runs |= !self.still(who);
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            // nothing left, or only what a thread has that stands still: the caller sees to that
+            if !open || most.0 == 0 && !runs {
+                return true;
+            }
+            self.beat();
+            let (h0, h1) = sh.share(most.1);
+            let Some((k0, k1)) = (if most.0 > 0 && sh.steal { s.span[most.1].back(h1 - h0) } else { None }) else {
+                std::hint::spin_loop();
+                continue;
+            };
+            let c = k0 / (h1 - h0);
+            let ((i, n), g) = (job.part[c], h0 + k0 - c * (h1 - h0));
+            (0..n).for_each(|j| self.own.plan[j].find(s.values(i + j), g, g + k1 - k0));
+            (g..g + k1 - k0).for_each(|g| self.sum(c, g));
+            if self.struck() {
+                return false;
+            }
+        }
+    }
+    /// The caller's last part: whose sums count, what is missing in them, the result.
+    unsafe fn finish(&mut self) {
+        let (sh, s, job) = (self.sh, self.s, self.job);
+        let (mut sums, mut n) = (1u32, self.n);
+        for v in 1..sh.t {
+            let seat = &s.seat[v];
+            loop {
+                let p = seat.part.load(Acquire);
+                if p == job.uses << 2 | OUT {
+                    sums |= 1 << v;
+                    n += seat.n.load(Relaxed);
+                    break;
+                }
+                // not here, or it stands still
+                let gone = sh.steal && (p >> 2 != job.uses || self.still(v));
+                if gone && seat.part.compare_exchange(p, job.uses << 2 | STRUCK, AcqRel, Acquire).is_ok() {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        if n < job.parts * cols::GROUPS {
+            self.missing(sums);
+        }
+        s.sums.0.store(job.uses << 32 | sums as u64, Release);
+        for v in 0..sh.t {
+            let added = &s.seat[v].added;
+            // a thread that is there claims its own, sooner than this one gets to it
+            if (v == 0 || sums >> v & 1 == 0) && claim(added, job.uses) {
+                self.add_up(sums, v);
+                added.store(job.uses << 2 | DONE, Release);
+            }
+        }
+        for v in 1..sh.t {
+            let added = &s.seat[v].added;
+            while added.load(Acquire) != job.uses << 2 | DONE {
+                if self.still(v) && claim(added, job.uses) {
+                    self.add_up(sums, v);
+                    added.store(job.uses << 2 | DONE, Release);
+                }
+                std::hint::spin_loop();
+            }
+        }
+    }
+    /// The groups that are in none of these threads' sums, into the caller's.
+    unsafe fn missing(&mut self, sums: u32) {
+        let (sh, s, job) = (self.sh, self.s, self.job);
+        for (c, &(i, n)) in job.part[..job.parts].iter().enumerate() {
+            if job.inner[i].is_null() {
+                self.first();
+            }
+            let have = (1..sh.t).filter(|v| sums >> v & 1 == 1).fold(self.took[c], |h, v| h | (*s.seat[v].took.get())[c]);
+            for g in (0..cols::GROUPS).filter(|g| have >> g & 1 == 0) {
+                if !job.inner[i].is_null() {
+                    let v = (0..sh.t).find(|&v| g < sh.share(v).1).unwrap();
+                    let f = sh.flag(v, c, g - sh.share(v).0);
+                    // read before, or being read, which does not take long
+                    while s.read[f].load(Acquire) != job.uses << 2 | DONE {
+                        self.own.plan[..n].iter_mut().for_each(|p| p.start(g));
+                        self.read(f, c, g, || std::hint::spin_loop());
+                    }
+                }
+                (0..n).for_each(|j| self.own.plan[j].find(s.values(i + j), g, g + 1));
+                self.sum(c, g);
+            }
+        }
+    }
+    /// Stretch `v` of the result: the sum of these threads' sums, in lines of 16.
+    unsafe fn add_up(&self, sums: u32, v: usize) {
+        let (all, lines) = (self.sh.t, self.job.rows * LATENT / 16);
+        let mine = lines * v / all..lines * (v + 1) / all;
+        let line = |t: usize, l: usize| self.s.y[t].get().cast::<f32>().add(16 * l);
+        let who = || (1..all).filter(|t| sums >> t & 1 == 1);
+        (0..all).filter(|t| sums >> t & 1 == 1).for_each(|t| mine.clone().for_each(|l| _mm_prefetch::<_MM_HINT_T0>(line(t, l).cast())));
+        for l in mine {
+            for i in 0..4 {
+                let v = who().fold(_mm_load_ps(line(0, l).add(4 * i)), |v, t| _mm_add_ps(v, _mm_load_ps(line(t, l).add(4 * i))));
+                _mm_storeu_ps(self.job.out.add(16 * l + 4 * i), v);
+            }
+        }
+    }
+}
+/// For whoever frees memory that calls have read, the cards' records: a thread that was struck off may still look at it.
+#[derive(Clone)]
+pub struct Quiet(Arc<Shared>);
+impl Quiet {
+    /// Until every thread has left the call it is in.
+    pub fn wait(&self) {
+        for p in &self.0.place {
+            let was = p.0.load(SeqCst);
+            while was != 0 && p.0.load(SeqCst) == was {
+                std::thread::yield_now();
+            }
         }
     }
 }
@@ -322,28 +705,33 @@ impl Pool {
     /// # Safety
     /// They stay there as long as the pool.
     pub unsafe fn over(t: usize, base: *const u8, n: usize) -> Pool {
+        assert!((1..=32).contains(&t));
         let sh = Arc::new(Shared {
             t,
             steal: std::env::var("WM_NEMO_STEAL").map_or(true, |v| v != "0"),
-            go: AtomicUsize::new(0),
-            mid: AtomicUsize::new(0),
-            summed: AtomicUsize::new(0),
-            done: AtomicUsize::new(0),
+            go: Alone(AtomicU64::new(NONE)),
             asleep: AtomicUsize::new(0),
-            stop: AtomicBool::new(false),
-            late: AtomicBool::new(false),
-            job: UnsafeCell::new(Job {
-                n: 0, rows: 0, ex: [(std::ptr::null(), 0.0, 0); JOBS], inner: [std::ptr::null_mut(); JOBS], tag: 0, part: [(0, 0); JOBS], parts: 0, mid: 0, out: std::ptr::null_mut(),
-            }),
-            x: UnsafeCell::new([[0.0; LATENT]; ROWS]),
-            a: (0..JOBS).map(|_| UnsafeCell::new(Inner([0.0; INTER]))).collect(),
-            y: (0..t).map(|_| UnsafeCell::new(Out([[0.0; LATENT]; ROWS]))).collect(),
-            span: (0..t).map(|_| Span { left: AtomicU64::new(0), ready: AtomicUsize::new(0) }).collect(),
+            beat: (0..t).map(|_| Alone(AtomicU64::new(0))).collect(),
+            place: (0..t).map(|_| Alone(AtomicUsize::new(0))).collect(),
+            // one for each thread that can be late, and one for the call
+            slots: (0..t).map(|_| Slot::new(t)).collect(),
             base: base as usize,
             seen: (0..n * cols::GROUPS).map(|_| AtomicU32::new(0)).collect(),
+            #[cfg(test)]
+            trips: AtomicU32::new(0),
         });
         let threads = (1..t).map(|i| { let s = sh.clone(); std::thread::spawn(move || s.run(i)) }).collect();
-        Pool { sh, own: Own::new(), threads }
+        Pool { sh, own: Own::new(t), slot: None, threads }
+    }
+    pub fn quiet(&self) -> Quiet {
+        Quiet(self.sh.clone())
+    }
+    /// The slot of the next call. Asking for it before the call is due saves the call a look at every thread's place.
+    pub fn free(&mut self) -> usize {
+        // `go` has named no slot since the last call ended. After the fence a thread that came in before is seen here, or it sees that and leaves
+        fence(SeqCst);
+        let sh = &self.sh;
+        *self.slot.get_or_insert_with(|| (0..sh.slots.len()).find(|&k| sh.place.iter().all(|p| p.0.load(Acquire) != k + 1)).expect("more threads than there are"))
     }
     /// Each row of `y` = the weighted sum of up to ten experts of that row of `x`; `ex`: expert, weight, row. The caller is one of the threads.
     ///
@@ -357,12 +745,15 @@ impl Pool {
     /// in about the order of `ex`. False: they did not come.
     ///
     /// # Safety
-    /// As for `experts`; the fourth part is null or an expert's records, for all uses of an expert alike.
+    /// As for `experts`; the fourth part is null or an expert's records, for all uses of an expert alike. Records stay allocated until `quiet().wait()` has returned after the call.
     pub unsafe fn mixed(&mut self, ex: &[Use], tag: u16, x: &[f32], y: &mut [f32]) -> bool {
-        let s = &*self.sh;
-        let job = &mut *s.job.get();
         assert!(y.len() == x.len());
-        (job.n, job.rows, job.tag, job.parts, job.out) = (0, x.len() / LATENT, tag, 0, y.as_mut_ptr());
+        let k = self.free();
+        self.slot = None;
+        let sh = &*self.sh;
+        let s = &sh.slots[k];
+        let job = &mut *s.job.get();
+        (job.uses, job.n, job.rows, job.tag, job.parts, job.out) = (job.uses + 1, 0, x.len() / LATENT, tag, 0, y.as_mut_ptr());
         // the uses of one expert together, in the order of the first ones; those that need W1 last
         for whole in [false, true] {
             for (i, e) in ex.iter().enumerate().filter(|(i, e)| e.3.is_null() == whole && !ex[..*i].iter().any(|f| f.0 == e.0)) {
@@ -375,18 +766,18 @@ impl Pool {
                 job.parts += 1;
             }
         }
-        job.mid = if ex.iter().any(|e| e.3.is_null()) { s.mid.load(Relaxed) + s.t } else { 0 };
+        job.whole = ex.iter().any(|e| e.3.is_null());
         (*s.x.get()).iter_mut().zip(x.chunks_exact(LATENT)).for_each(|(o, x)| o.copy_from_slice(x));
-        let call = s.go.load(Relaxed) + 1;
-        self.wake(call);
-        s.work(0, call, &mut self.own);
-        while s.done.load(Acquire) < call * s.t {
-            std::hint::spin_loop();
-        }
+        s.first.0.store(0, Relaxed);
+        s.late.store(false, Relaxed);
+        let calls = (sh.go.0.load(Relaxed) >> 8) + 1;
+        self.wake(calls << 8 | k as u64);
+        sh.work(s, 0, &mut self.own);
+        sh.go.0.store(calls << 8 | NONE, Release);
         !s.late.load(Relaxed)
     }
-    fn wake(&self, call: usize) {
-        self.sh.go.store(call, SeqCst);
+    fn wake(&self, go: u64) {
+        self.sh.go.0.store(go, SeqCst);
         if self.sh.asleep.load(SeqCst) > 0 {
             self.threads.iter().for_each(|h| h.thread().unpark());
         }
@@ -394,8 +785,7 @@ impl Pool {
 }
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.sh.stop.store(true, Release);
-        self.wake(self.sh.go.load(Relaxed) + 1);
+        self.wake(((self.sh.go.0.load(Relaxed) >> 8) + 1) << 8 | STOP);
         self.threads.drain(..).for_each(|h| drop(h.join()));
     }
 }
@@ -561,6 +951,72 @@ mod tests {
                 assert!(unsafe { p.mixed(&jobs, 9, &x, &mut y) });
             });
             assert!(off(&y, &want) < 1e-6, "{half:b}: {:.1e}", off(&y, &want));
+        }
+    }
+    /// Threads that stop at any place for any time, as when other programs take their cores: every result is right, and the records, which all calls share, stay whole.
+    #[test]
+    fn calls_do_without_threads_that_stop() {
+        #[repr(C, align(64))]
+        struct Rec([u32; wm_cuda::nemo::RECORDS * RECORD]);
+        const R: usize = 3;
+        let mut s = 11;
+        let ram: Vec<Box<Al>> = (0..5).map(|_| { let (a, b) = random(&mut s); let mut o = Box::new(Al([0; EXPERT])); pack(&a, &b, &mut o.0).unwrap(); o }).collect();
+        let x: Vec<f32> = (0..R * LATENT).map(|i| wm_ref::nemo::bf(((i * 43 % 107) as f32 - 53.0) * 0.02)).collect();
+        // each expert's output and inner values for each row
+        let mut one = Pool::new(1);
+        let alone: Vec<(Vec<f32>, Vec<f32>)> = (0..ram.len() * R).map(|k| {
+            let (e, r) = (ram[k / R].0.as_ptr(), k % R);
+            let (mut y, mut a) = (vec![0f32; R * LATENT], vec![0f32; INTER]);
+            unsafe { one.experts(&[(e, 1.0, r)], &x, &mut y) };
+            unsafe { mx_rows(e, &x[r * LATENT..][..LATENT], &mut a) };
+            a.iter_mut().for_each(|v| *v = relu2(*v, true));
+            (y[r * LATENT..][..LATENT].to_vec(), a)
+        }).collect();
+        for (threads, one_in, calls) in [(8, 0, 300), (8, 300, 1500), (12, 60, 700), (3, 100, 500)] {
+            let mut p = Pool::new(threads);
+            p.sh.trips.store(one_in, Relaxed);
+            let mut recs: Vec<Box<Rec>> = (0..ram.len() * R).map(|_| Box::new(Rec([!0; wm_cuda::nemo::RECORDS * RECORD]))).collect();
+            let (mut worst, mut slots) = (0f64, 0);
+            let mut r = { let mut v = 77u64 + threads as u64; move |n: usize| { v ^= v << 13; v ^= v >> 7; v ^= v << 17; (v >> 20) as usize % n } };
+            for call in 0..calls {
+                let tag = call as u16;
+                let (mut jobs, mut sent): (Vec<Use>, Vec<(usize, usize)>) = (vec![], vec![]);
+                let mut want = vec![0f32; R * LATENT];
+                for e in 0..ram.len() {
+                    let half = r(4) > 0;
+                    for row in (0..R).filter(|_| r(3) == 0).collect::<Vec<_>>() {
+                        let w = 0.1 + r(8) as f32 * 0.1;
+                        let to = if half { sent.push((e * R + row, jobs.len())); recs[jobs.len()].0.as_mut_ptr() } else { std::ptr::null_mut() };
+                        want[row * LATENT..][..LATENT].iter_mut().zip(&alone[e * R + row].0).for_each(|(y, v)| *y += w * v);
+                        jobs.push((ram[e].0.as_ptr(), w, row, to));
+                    }
+                }
+                if jobs.is_empty() {
+                    continue;
+                }
+                let to: Vec<(usize, usize)> = sent.iter().map(|&(k, j)| (k, recs[j].0.as_mut_ptr() as usize)).collect();
+                let (alone, delay) = (&alone, r(3) as u64 * 40);
+                let mut y = vec![0f32; R * LATENT];
+                std::thread::scope(|t| {
+                    t.spawn(move || {
+                        std::thread::sleep(Duration::from_micros(delay));
+                        for (k, to) in to {
+                            let mut v = Box::new(Rec([!0; wm_cuda::nemo::RECORDS * RECORD]));
+                            records(&alone[k].1, tag, &mut v.0);
+                            // packet by packet, as the cards; the memory was emptied by whoever read it last
+                            (0..v.0.len() / 4).for_each(|p| unsafe { _mm_store_si128((to as *mut __m128i).add(p), _mm_load_si128(v.0.as_ptr().cast::<__m128i>().add(p))) });
+                        }
+                    });
+                    assert!(unsafe { p.mixed(&jobs, tag, &x, &mut y) }, "call {call}");
+                });
+                // what was not needed of a record stays: the engine empties those too
+                recs.iter_mut().take(jobs.len()).for_each(|r| r.0.fill(!0));
+                worst = worst.max(off(&y, &want));
+                assert!(off(&y, &want) < 2e-6, "{threads} threads, call {call}: {:.1e}", off(&y, &want));
+                slots = slots.max(p.sh.place.iter().map(|p| p.0.load(Relaxed)).max().unwrap());
+            }
+            println!("{threads} threads, one stop in {one_in}: relative L2 up to {worst:.1e}, up to {slots} places in use");
+            p.quiet().wait();
         }
     }
     /// The fast transposition equals `chonk_cpu::cols::pack`.

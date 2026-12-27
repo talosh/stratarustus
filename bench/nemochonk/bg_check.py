@@ -3,7 +3,7 @@
 # bg_check.py [CONTEXT]
 import glob, math, os, queue, shutil, subprocess, sys, threading, time
 R = "/nvme/strata-nemochonk"; M = R + "/models/unsloth-q8kxl"; CTX = sys.argv[1] if len(sys.argv) > 1 else "32768"
-shutil.copy(R + "/runs/uses-frozen.f32", R + "/scratch/uses-bg.f32")
+shutil.copyfile(R + "/runs/uses-frozen.f32", R + "/scratch/uses-bg.f32")
 env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES="1,2", WM_NVLINK="0", WM_NEMO_CARD_MIB="16384", WM_NEMO_KEEP="/dev/shm/nemo-q8kxl.experts", WM_NEMO_USES=R + "/scratch/uses-bg.f32")
 err = open(R + "/logs/bg_check.err", "w")
 p = subprocess.Popen([os.environ.get("SERVE_BIN", R + "/target/release/strata-wm"), "--serve", "--no-embed", "--max-context", CTX, "--model-name", "nemochonk"] + sorted(glob.glob(M + "/NemoChonk*.gguf")) + glob.glob(M + "/mtp-*.gguf"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True, env=env)
@@ -17,8 +17,9 @@ def reader():
     Q.put("ERR engine gone"); 
     with jobs: J["gone"] = 1; jobs.notify_all()
 threading.Thread(target=reader, daemon=True).start()
-def line(): return Q.get(timeout=100)
-while not line().startswith("READY"): pass
+def line(t=100): return Q.get(timeout=t)
+# behind another model the kept experts come out of swap first
+while not line(400).startswith("READY"): pass
 def send(s): p.stdin.write(s + "\n"); p.stdin.flush()
 bad = 0
 def check(what, ok):

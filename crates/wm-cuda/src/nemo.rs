@@ -68,6 +68,8 @@ mod sys {
         pub fn nemo_ln_rows(x: *const u32, ex: *const i32, w: *const f32, b: *const f32, o: *mut u32, oex: *mut i32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn wm_ballast(stop: *const c_int, mine: c_int, m: *const c_void, bytes: u32, sms: c_int, cycles: c_int, most: i64, sink: *mut c_void, s: *mut c_void) -> c_int;
         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_enter(u: *const f32, ld: c_int, keys: *mut u16, vals: *mut u16, ik: *mut u16, kw: *const f32, kb: *const f32, x: *const f32, qw: *const f32, qb: *const f32, iw: *const u16, y: *mut f32,
+                          p: *mut u32, hw: *mut f32, pos: *const i32, t: c_int, choose: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int, gate: *const i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_open(gate: *mut i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
@@ -789,6 +791,10 @@ wrap! {
                    gate: *const f32, norm: *const f32, tmp: *mut f32, o: *mut f32, nh: c_int, t: c_int, eps: f32);
     /// `t` rows of `width` values, `ld` apart, to `cache[*pos]..`
     put = nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int);
+    /// The rows' own keys, values and indexer keys (u: 256, 256 and 128 values, rows `ld` apart; the last normalised with `kw`, `kb`) into the caches at `*pos`; with `choose` != 0 also what
+    /// the choice of the keys starts from: `x` [t][3072] normalised with `qw`, `qb` to `y` and `p` (see [`In`]), and the indexer's head weights hw [t][4] = iw x, `iw` [3072][4] in BF16.
+    enter = nemo_enter(u: *const f32, ld: c_int, keys: *mut u16, vals: *mut u16, ik: *mut u16, kw: *const f32, kb: *const f32, x: *const f32, qw: *const f32, qb: *const f32, iw: *const u16, y: *mut f32,
+                       p: *mut u32, hw: *mut f32, pos: *const i32, t: c_int, choose: c_int, eps: f32);
     /// Embeddings of `tok` from the host's BF16 table, each `copies` times.
     embed = nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int);
     /// The drafter's residual: r (0 when `first`) + both cards' addends (+ `u` unless null). The exchange as in `gather`.

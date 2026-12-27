@@ -8,7 +8,7 @@ import json, sys
 sys.path.insert(0, "bench/serve")
 import ids_ab
 D = "/nvme/stratarustus-data/models/qwen4-35b-a3b"; N = "/nvme/strata-nemochonk"
-r = ids_ab.run(N + "/target/release/strata-wm", D + "/trunk40-UD-Q6_K_XL.gguf", D + "/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf", 98304, "", N + "/runs/qwen-ids/final.log")
+r = ids_ab.run(__import__("os").environ.get("SERVE_BIN", N + "/target/release/strata-wm"), D + "/trunk40-UD-Q6_K_XL.gguf", D + "/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf", 98304, "", N + "/runs/qwen-ids/final.log")
 old = json.load(open(N + "/runs/qwen-ids/ids.json"))["old"]
 print({k: r.get(k) == v for k, v in old.items()}, "ALL SAME" if r == old else "DIFFERENT")
 PY

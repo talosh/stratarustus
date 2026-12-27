@@ -376,7 +376,14 @@ pub unsafe fn mx_rows(w: *const u8, x: &[f32], out: &mut [f32]) {
 ///
 /// # Safety
 /// `w` holds the expert's W1, every `xs` 768 values and every `outs` `end`.
-pub unsafe fn mx_rows_dealt(w: *const u8, (first, piece, stride, end): (usize, usize, usize, usize), xs: &[*const f32], outs: &[*mut f32]) {
+pub unsafe fn mx_rows_dealt(w: *const u8, rows: (usize, usize, usize, usize), xs: &[*const f32], outs: &[*mut f32]) {
+    mx_rows_told(w, rows, xs, outs, || ())
+}
+/// The same; calls `tell` after every piece.
+///
+/// # Safety
+/// As for `mx_rows_dealt`.
+pub unsafe fn mx_rows_told(w: *const u8, (first, piece, stride, end): (usize, usize, usize, usize), xs: &[*const f32], outs: &[*mut f32], mut tell: impl FnMut()) {
     assert!((1..=MAX_M).contains(&xs.len()) && xs.len() == outs.len() && piece > 0 && stride >= piece && end <= cols::COLS);
     let (f, k) = (FW1(w), cols::ROWS);
     let mut a = std::mem::MaybeUninit::<[Act; MAX_M]>::uninit();
@@ -397,5 +404,6 @@ pub unsafe fn mx_rows_dealt(w: *const u8, (first, piece, stride, end): (usize, u
             }
             m += 4;
         }
+        tell();
     }
 }

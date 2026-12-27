@@ -14,6 +14,7 @@ pub mod bulk;
 mod chunk;
 mod names;
 pub mod pool;
+pub mod ram;
 mod talk;
 mod tier;
 pub use talk::Want;
@@ -109,8 +110,8 @@ struct Conn {
 enum Mix {
     /// `inp`: rows u (q, k, v), gate, alpha, beta of the card's heads, one matrix; `out` [3072][768]
     Gdp { inp: Mat, out: Mat, conv: Fb, a: Fb, dt: Fb, norm: Fb },
-    /// `kv`: key rows, value rows, indexer key rows; `iq`: indexer query rows; `iw`: head weights
-    Dsa { q: Mat, kv: Mat, out: Mat, iq: Mat, iw: Mat, kn: [Fb; 2], qn: [Fb; 2], tc: bool, fit: Option<(i32, i32)> },
+    /// `kv`: key rows, value rows, indexer key rows; `iq`: indexer query rows; `iw`: head weights for prompt chunks, `iwx`: the same as [3072][4] for windows (NM110)
+    Dsa { q: Mat, kv: Mat, out: Mat, iq: Mat, iw: Mat, iwx: DeviceBuffer<u16>, kn: [Fb; 2], qn: [Fb; 2], tc: bool, fit: Option<(i32, i32)> },
 }
 struct Moe {
     read: Fb,
@@ -176,6 +177,7 @@ pub struct Nemo<'a> {
     second: Launcher,
     /// the slot pools on the cards
     pool: [usize; 2],
+    quiet: pool::Quiet,
     pub slots: usize,
     /// a window's experts are a branch of its graph
     fork: bool,
@@ -183,39 +185,52 @@ pub struct Nemo<'a> {
     ballast: [Option<k::Ballast>; 2],
 }
 
-/// Launches the second card's graphs from a thread of its own.
+/// Launches the second card's graphs from a thread of its own; when that has lost its core, whoever waits for it launches them (NM112).
 struct Launcher {
-    /// the graph to launch / 0 when it is launched, -1 when that failed
+    dev: i32,
+    /// the graph to launch / `LAUNCHED`, `FAILED`, `BEGUN`, or `END` for the thread
     job: std::sync::Arc<std::sync::atomic::AtomicIsize>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
+const LAUNCHED: isize = 0;
+const FAILED: isize = -1;
+const BEGUN: isize = 1;
+const END: isize = 2;
 impl Launcher {
     fn new(dev: i32) -> Self {
-        let job = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        let job = std::sync::Arc::new(std::sync::atomic::AtomicIsize::new(LAUNCHED));
         let j = job.clone();
         let thread = std::thread::spawn(move || {
             let ok = cu::set_device(dev).is_ok();
             loop {
                 match j.load(Acquire) {
-                    0 | -1 => std::thread::park(),
-                    1 => return,
-                    // SAFETY: `go` was given a graph that lives until `done` has seen the end of this
-                    g => j.store(if ok && unsafe { &*(g as *const Graph) }.launch().is_ok() { 0 } else { -1 }, Release),
+                    LAUNCHED | FAILED => std::thread::park(),
+                    END => return,
+                    g => {
+                        if j.compare_exchange(g, BEGUN, AcqRel, Acquire).is_ok() {
+                            // SAFETY: `go` was given a graph that lives until `done` has seen the end of this
+                            j.store(if ok && unsafe { &*(g as *const Graph) }.launch().is_ok() { LAUNCHED } else { FAILED }, Release);
+                        }
+                    }
                 }
             }
         });
-        Launcher { job, thread: Some(thread) }
+        Launcher { dev, job, thread: Some(thread) }
     }
-    fn go(&self, g: &Graph) -> R<()> {
+    fn go(&self, g: &Graph) {
         self.job.store(g as *const Graph as isize, Release);
         self.thread.as_ref().unwrap().thread().unpark();
-        Ok(())
     }
-    fn done(&self) -> R<()> {
+    /// Until `g`, which `go` was given, is launched. True: by this thread, whose current card is now the second one.
+    fn done(&self, g: &Graph) -> R<bool> {
+        if self.job.compare_exchange(g as *const Graph as isize, LAUNCHED, AcqRel, Acquire).is_ok() {
+            // not begun yet
+            return cu::set_device(self.dev).and_then(|_| g.launch()).map(|_| true).map_err(e);
+        }
         loop {
             match self.job.load(Acquire) {
-                0 => return Ok(()),
-                -1 => return Err("launching the second card's graph failed".into()),
+                LAUNCHED => return Ok(false),
+                FAILED => return Err("launching the second card's graph failed".into()),
                 _ => std::hint::spin_loop(),
             }
         }
@@ -223,7 +238,7 @@ impl Launcher {
 }
 impl Drop for Launcher {
     fn drop(&mut self) {
-        self.job.store(1, Release);
+        self.job.store(END, Release);
         let t = self.thread.take().unwrap();
         t.thread().unpark();
         drop(t.join());
@@ -344,13 +359,15 @@ impl Card {
         if std::env::var("WM_NEMO_FITS").is_ok() {
             eprintln!("[nemo] block {b}: keys fit f16 times 2^{ke}, values 2^{ve}");
         }
+        let iw = rows("indexer.proj", DIM, IHEADS, &[(0, IHEADS)])?;
         let fit = (k::has_tc() && (0..=20).contains(&ke) && (0..=20).contains(&ve) && std::env::var("WM_NEMO_ATTN").as_deref() != Ok("0")).then_some((ke, ve));
         Ok(Mix::Dsa {
             q: mat(&rows("attn_q", DIM, AHEADS * AD, &[half(AHEADS * AD)])?, DIM)?,
             kv: mat(&kv, DIM)?,
             out: mat(&cols("attn_output", AHEADS * AD)?, NA * AD)?,
             iq: mat(&rows("indexer.attn_q_b", DIM, IHEADS * ID, &[(0, IHEADS * ID)])?, DIM)?,
-            iw: mat(&rows("indexer.proj", DIM, IHEADS, &[(0, IHEADS)])?, DIM)?,
+            iwx: dev(&(0..DIM * IHEADS).map(|i| iw[i % IHEADS * DIM + i / IHEADS]).collect::<Vec<_>>())?,
+            iw: mat(&iw, DIM)?,
             kn: pair("indexer.k_norm", ID)?,
             qn: pair("indexer.q_norm", DIM)?,
             tc,
@@ -642,7 +659,7 @@ pub struct State {
     miss_h: PinnedHost<f32>,
     fed: PinnedHost<i32>,
     /// inner values of the experts with only W1 in VRAM, of the call that runs (`k::inner`)
-    inner_h: PinnedHost<u32>,
+    inner_h: Records,
     /// jobs whose records nobody read in this window: to be emptied after it
     unread: Vec<usize>,
     ready: PinnedHost<i32>,
@@ -684,6 +701,24 @@ impl State {
         if let Some(w) = self.trace.as_mut().and_then(|t| t.last_mut()) {
             w.insert(0, n as u16);
         }
+    }
+}
+/// Memory for the cards' records, freed when no thread of the pool looks at it any more.
+struct Records(PinnedHost<u32>, pool::Quiet);
+impl std::ops::Deref for Records {
+    type Target = PinnedHost<u32>;
+    fn deref(&self) -> &PinnedHost<u32> {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Records {
+    fn deref_mut(&mut self) -> &mut PinnedHost<u32> {
+        &mut self.0
+    }
+}
+impl Drop for Records {
+    fn drop(&mut self) {
+        self.1.wait();
     }
 }
 fn atom(p: &PinnedHost<i32>, i: usize) -> &AtomicI32 {
@@ -828,6 +863,7 @@ impl<'a> Nemo<'a> {
         let mut on = |c: usize| { cu::set_device(devs[c]).map_err(e)?; dev(tier.table()) };
         let tables = [on(0)?, on(1)?];
         let pool = [tier.vram[0].as_ptr() as usize, tier.vram[1].as_ptr() as usize];
+        let quiet = tier.cpu.quiet();
         let (raw, ty, _) = s.raw("token_embd.weight")?;
         if ty != BF16 {
             return Err("token_embd.weight: not BF16".into());
@@ -838,7 +874,7 @@ impl<'a> Nemo<'a> {
         let names = Mutex::new(names::Names::new(cards[0].head.extra())?);
         let ballast = |c: usize| { cu::set_device(devs[c]).map_err(e)?; k::Ballast::wanted().map_err(e) };
         let ballast = [ballast(0)?, ballast(1)?];
-        Ok(Nemo { _files: files, ballast, kit: Mutex::new(None), names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, slots, fork: cu::turing("WM_NEMO_FORK") })
+        Ok(Nemo { _files: files, ballast, kit: Mutex::new(None), names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, quiet, slots, fork: cu::turing("WM_NEMO_FORK") })
     }
     /// Loads everything but the experts again, after a setting that changes the matrices. Needs room for a second copy; conversations from before must be gone.
     pub fn reload(&mut self) -> R<()> {
@@ -900,7 +936,7 @@ impl<'a> Nemo<'a> {
             inner_h: {
                 let mut h = PinnedHost::new(WIN * TOP * k::RECORDS * k::RECORD).map_err(e)?;
                 h.as_mut_slice().fill(!0);
-                h
+                Records(h, self.quiet.clone())
             },
             unread: vec![],
             ready: flags(m)?,
@@ -1012,6 +1048,7 @@ impl<'a> Nemo<'a> {
         };
         // SAFETY: a card writes each word with one store
         let word = |j: usize| k::told(unsafe { words.add(j).read_volatile() }, seq);
+        tier.cpu.free();
         wait(&|| (0..rows * TOP).all(|j| word(j).is_some()), "routing")?;
         let t1 = Instant::now();
         let mut ex: Vec<pool::Use> = vec![];
@@ -1085,10 +1122,12 @@ impl<'a> Nemo<'a> {
         let t1 = Instant::now();
         let g = &st.graphs.iter().find(|g| g.0 == key).unwrap().1;
         // the cards wait for each other from the start
-        self.second.go(&g[1])?;
+        self.second.go(&g[1]);
         self.on(0)?;
         let first = g[0].launch().map_err(e);
-        self.second.done()?;
+        if self.second.done(&g[1])? {
+            self.on(0)?;
+        }
         st.time[0] += t1.elapsed().as_secs_f64();
         st.time[5] += (t1 - t0).as_secs_f64();
         first
@@ -1418,29 +1457,23 @@ impl<'a> Pass<'a> {
                 k::gdp(u, ld, conv.as_ptr(), cst.as_mut_ptr(), alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step, gate, norm.as_ptr(), o.x, o.p, NH as i32, t, EPS)?;
                 Ok((out, o))
             }
-            Mix::Dsa { q, kv, out, iq, iw, kn, qn, tc, fit } => {
+            Mix::Dsa { q, kv, out, iq, iwx, kn, qn, tc, fit, .. } => {
                 let (keys, vals, ik) = s.dsa[b].as_mut().unwrap();
                 let (iqb, top, ld) = (s.iq.as_mut_ptr(), DSA_TOPK as i32, (2 * AD + ID) as i32);
-                k::product(kv, i, iqb, ld as usize, t, true)?;
-                k::put(iqb, ld, keys.as_mut_ptr(), step, AD as i32, t)?;
-                k::put(iqb.add(AD), ld, vals.as_mut_ptr(), step, AD as i32, t)?;
-                k::layer_norm(iqb.add(2 * AD), ld, kn[0].as_ptr(), kn[1].as_ptr(), o.x, null_mut(), ID as i32, t, LN_EPS)?;
-                k::put(o.x, ID as i32, ik.as_mut_ptr(), step, ID as i32, t)?;
                 let sparse = self.bound > top;
+                k::products((kv, iqb, true), (q, u, true), i, t)?;
+                // `i.p` was needed once more, and the experts may still read theirs
+                let n = self.to(s.part.as_mut_ptr(), s.wide_q.as_mut_ptr(), false);
+                k::enter(iqb, ld, keys.as_mut_ptr(), vals.as_mut_ptr(), ik.as_mut_ptr(), kn[0].as_ptr(), kn[1].as_ptr(), i.x, qn[0].as_ptr(), qn[1].as_ptr(), iwx.as_ptr(), n.x, n.p, s.iw.as_mut_ptr(), step, t,
+                         sparse as i32, LN_EPS)?;
                 if sparse {
-                    // `i.p` is needed once more, and the experts may still read theirs
-                    let wide = s.wide_q.as_mut_ptr();
-                    let n = self.to(iqb, wide, false);
-                    k::layer_norm(i.x, D, qn[0].as_ptr(), qn[1].as_ptr(), n.x, n.p, D, t, LN_EPS)?;
-                    k::product(iq, n, u, IHEADS * ID, t, true)?;
-                    k::product(iw, i, s.iw.as_mut_ptr(), IHEADS, t, true)?;
+                    k::product(iq, n, iqb, IHEADS * ID, t, true)?;
                     if *tc {
-                        k::select_tc(u, s.iw.as_ptr(), ik.as_ptr(), s.score.as_mut_ptr(), s.sel.as_mut_ptr(), step, self.bound, t, top, wide, lists(s.aw.as_mut_ptr()))?;
+                        k::select_tc(iqb, s.iw.as_ptr(), ik.as_ptr(), s.score.as_mut_ptr(), s.sel.as_mut_ptr(), step, self.bound, t, top, s.wide_q.as_mut_ptr(), lists(s.aw.as_mut_ptr()))?;
                     } else {
-                        k::select(u, s.iw.as_ptr(), ik.as_ptr(), s.score.as_mut_ptr(), stride, s.sel.as_mut_ptr(), step, self.bound, t, top)?;
+                        k::select(iqb, s.iw.as_ptr(), ik.as_ptr(), s.score.as_mut_ptr(), stride, s.sel.as_mut_ptr(), step, self.bound, t, top)?;
                     }
                 }
-                k::product(q, i, u, NA * AD, t, true)?;
                 let sel = if sparse { s.sel.as_ptr() } else { null() };
                 if let &Some((ke, ve)) = fit {
                     k::attn_tc(u, keys.as_ptr(), vals.as_ptr(), sel, s.ap.as_mut_ptr(), PARTS as i32, o.x, o.p, NA as i32, step, self.bound, t, top, ke, ve)?;

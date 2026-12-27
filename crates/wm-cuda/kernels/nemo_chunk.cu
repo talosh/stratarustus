@@ -1343,24 +1343,6 @@ __device__ __forceinline__ uint32_t okey(float x) {
 }
 // The index scores of 32 rows on the tensor cores (NM55). Keys and queries hold BF16 values, which fit f16 once scaled: the sums are of exact products, as iscore_k's.
 // A dot product does not care about the order of its columns: lane 4 g + q takes the columns 32 q .. 32 q + 31 of its keys, 2 of them a step, so it reads whole uint4s.
-// q [32][IH][128] to f16, each query by its power of two: o[query / 8][step][lane], the lane's (32 q + 2 step, g), (.. + 1, g)
-__global__ void __launch_bounds__(128) qrows_k(const float* __restrict__ q, uint32_t* __restrict__ o, int* __restrict__ ex) {
-    __shared__ float sh[4];
-    const int r = blockIdx.x, l = threadIdx.x;
-    float v = q[(size_t) r * ID + l], m = fabsf(v);
-#pragma unroll
-    for (int i = 16; i > 0; i >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, i));
-    if ((l & 31) == 0) sh[l >> 5] = m;
-    __syncthreads();
-    m = fmaxf(fmaxf(sh[0], sh[1]), fmaxf(sh[2], sh[3]));
-    const int e = m > 0.f ? (int) (__float_as_uint(m) >> 23) - 127 : 0;
-    v *= pow2(14 - e);
-    const float n = __shfl_xor_sync(0xffffffffu, v, 1);
-    if (l & 1) return;
-    const uint32_t h = (uint32_t) __half_as_ushort(__float2half_rn(v)) | (uint32_t) __half_as_ushort(__float2half_rn(n)) << 16;
-    o[((size_t) (r >> 3) * 16 + ((l & 31) >> 1)) * 32 + (l >> 5) + (r & 7) * 4] = h;
-    if (l == 0) ex[r] = e - 14;
-}
 // two BF16 values to f16 times 2^KS; below 2^-(14 + KS) they become 0; the caller vouches for |v| < 2^(16 - KS)
 constexpr int KS = 11;
 __device__ __forceinline__ uint32_t keys2(uint32_t w) {
@@ -1376,17 +1358,43 @@ struct Listed {
     uint2* list;     // [rows][LIST]: position, score
     int* cnt;        // [rows]
 };
-// M: tiles of two rows; SP: panels of 16 keys a warp; KIND 0: the scores of all keys, 1: and the lists, 2: the sample's scores
+// M: tiles of two rows; SP: panels of 16 keys a warp; KIND 0: the scores of all keys, 1: and the lists, 2: the sample's scores.
+// The queries [rows][IH][128] become f16, each by its power of two, as [query / 8][step][lane]: the lane's (32 q + 2 step, g), (.. + 1, g). Each block of the kinds 0 and 2 does that
+// itself (NM110), and the first one leaves them, with their powers, for kind 1.
 template <int M, int SP, int KIND>
-__global__ void __launch_bounds__(256) iscore_tc_k(const uint32_t* __restrict__ q, const int* __restrict__ ex, const float* __restrict__ w, const uint16_t* __restrict__ keys, float* __restrict__ score, int stride, const int* __restrict__ at, int rows, Listed li) {
+__global__ void __launch_bounds__(256) iscore_tc_k(const float* raw, uint32_t* q, int* ex, const float* __restrict__ w, const uint16_t* __restrict__ keys, float* __restrict__ score, int stride, const int* __restrict__ at, int rows, Listed li) {
 #if TC
     __shared__ __align__(16) uint32_t qs[M * 16 * 32];
     __shared__ float ws[M * 8], ls[M * 2];
     const int pos = *at, n = KIND == 2 ? SAMPLE : pos + rows, id = threadIdx.x, lane = id & 31, g = lane >> 2, c4 = lane & 3;
     const int first = blockIdx.x * (256 / 32) * SP * 16;
     if (first >= n) return;
-    for (int i = id; i < M * 16 * 32 / 4; i += 256) ((uint4*) qs)[i] = ((const uint4*) q)[i];
-    if (id < M * 8) ws[id] = id >= rows * IH ? 0.f : w[id] * 0.044194173824159216f * pow2(ex[id] - KS);
+    if (KIND != 1) {
+#pragma unroll 1
+        for (int r = id >> 5; r < M * 8; r += 8) {
+            const float4 a = r < rows * IH ? ((const float4*) raw)[r * (ID / 4) + lane] : float4{};
+            const float v[4] = {a.x, a.y, a.z, a.w};
+            float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+            for (int i = 16; i > 0; i >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, i));
+            const int e = m > 0.f ? (int) (__float_as_uint(m) >> 23) - 127 : 0;
+            const float f = pow2(14 - e);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int l = 4 * lane + 2 * j, o = (r / 8 * 16 + ((l & 31) >> 1)) * 32 + (l >> 5) + (r & 7) * 4;
+                const uint32_t h = (uint32_t) __half_as_ushort(__float2half_rn(v[2 * j] * f)) | (uint32_t) __half_as_ushort(__float2half_rn(v[2 * j + 1] * f)) << 16;
+                qs[o] = h;
+                if (blockIdx.x == 0) q[o] = h;
+            }
+            if (lane == 0) {
+                ws[r] = r < rows * IH ? w[r] * 0.044194173824159216f * pow2(e - 14 - KS) : 0.f;
+                if (blockIdx.x == 0) ex[r] = e - 14;
+            }
+        }
+    } else {
+        for (int i = id; i < M * 16 * 32 / 4; i += 256) ((uint4*) qs)[i] = ((const uint4*) q)[i];
+        if (id < M * 8) ws[id] = id >= rows * IH ? 0.f : w[id] * 0.044194173824159216f * pow2(ex[id] - KS);
+    }
     if (KIND == 1 && id < 2 * M) ls[id] = id < rows ? li.lim[id].x : INFINITY;
     __syncthreads();
     auto where = [&](int i) { return KIND == 2 ? (int) ((2u * i + 1) * (uint32_t) (pos + 1) / (2 * SAMPLE)) : i; };
@@ -1479,6 +1487,13 @@ __global__ void __launch_bounds__(256) attn_tc_k(const float* __restrict__ q, co
     // scores of 16 keys a warp: s[tile][..] = (key g, heads 2 q and 2 q + 1), (key g + 8, the same)
     float s[H][4] = {};
     const int key0 = 16 * wid + g;
+    // the values too: a block has its data after one wait for the memory instead of five (NM110)
+    uint2 xs[AK / 8], ys[AK / 8];
+#pragma unroll
+    for (int b = 0; b < AK / 8; ++b) {
+        xs[b] = *(const uint2*) (vals + (size_t) ps[8 * b + 2 * c4] * 256 + 32 * wid + 4 * g);
+        ys[b] = *(const uint2*) (vals + (size_t) ps[8 * b + 2 * c4 + 1] * 256 + 32 * wid + 4 * g);
+    }
     {
         const uint4 *a0 = (const uint4*) (keys + (size_t) ps[key0] * 256 + 64 * c4), *a1 = (const uint4*) (keys + (size_t) ps[key0 + 8] * 256 + 64 * c4);
         uint4 u[8], v[8];
@@ -1541,8 +1556,7 @@ __global__ void __launch_bounds__(256) attn_tc_k(const float* __restrict__ q, co
         uint2 x[4], y[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            x[j] = *(const uint2*) (vals + (size_t) ps[8 * (b + j) + 2 * c4] * 256 + 32 * wid + 4 * g);
-            y[j] = *(const uint2*) (vals + (size_t) ps[8 * (b + j) + 2 * c4 + 1] * 256 + 32 * wid + 4 * g);
+            x[j] = xs[b + j], y[j] = ys[b + j];
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -1993,13 +2007,12 @@ int nemo_select_tc(const float* q, const float* w, const uint16_t* keys, float* 
     int* ex = (int*) tmp + m * 512;
     const bool lists = more && bound >= 3 * SAMPLE;
     const Listed li = {score, (float2*) (more + (size_t) t * 2 * LIST), (uint2*) more, (int*) (more + (size_t) t * (2 * LIST + 2))};
-    qrows_k<<<t * IH, 128, 0, AT(s)>>>(q, tmp, ex);
 #define S(M) case M: \
         if (lists) { \
-            iscore_tc_k<M, P, 2><<<blocks(SAMPLE, 128 * P), 256, 0, AT(s)>>>(tmp, ex, w, keys, score, stride, pos, t, li); \
+            iscore_tc_k<M, 1, 2><<<blocks(SAMPLE, 128), 256, 0, AT(s)>>>(q, tmp, ex, w, keys, score, stride, pos, t, li); \
             bound_k<<<t, 512, 0, AT(s)>>>(li.samp, li.lim, li.cnt, pos, k); \
-            iscore_tc_k<M, P, 1><<<n, 256, 0, AT(s)>>>(tmp, ex, w, keys, score, stride, pos, t, li); \
-        } else iscore_tc_k<M, P, 0><<<n, 256, 0, AT(s)>>>(tmp, ex, w, keys, score, stride, pos, t, li); \
+            iscore_tc_k<M, P, 1><<<n, 256, 0, AT(s)>>>(nullptr, tmp, ex, w, keys, score, stride, pos, t, li); \
+        } else iscore_tc_k<M, P, 0><<<n, 256, 0, AT(s)>>>(q, tmp, ex, w, keys, score, stride, pos, t, li); \
         break
     switch (m) { S(1); S(2); S(4); S(8); S(16); }
 #undef S

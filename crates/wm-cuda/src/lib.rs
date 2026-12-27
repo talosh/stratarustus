@@ -764,74 +764,33 @@ impl<T: Copy> Drop for PinnedHost<T> {
     }
 }
 
-/// Ordinary memory that is filled first and page-locked afterwards: for tens of GiB much faster than `PinnedHost`, whose pages one thread zeroes.
-pub struct LockedRam {
-    ptr: *mut u8,
-    len: usize,
-    locked: bool,
-}
-// SAFETY: plain memory, written only through `&mut` while it is being filled.
-unsafe impl Send for LockedRam {}
-unsafe impl Sync for LockedRam {}
+/// Memory that is made first and page-locked afterwards: for tens of GiB much faster than `PinnedHost`, whose pages one thread zeroes.
+pub struct LockedRam<M: std::ops::Deref<Target = [u8]>>(M);
 extern "C" {
     fn cudaHostRegister(p: *mut c_void, bytes: usize, flags: std::os::raw::c_uint) -> c_int;
     fn cudaHostUnregister(p: *mut c_void) -> c_int;
-    fn mmap(at: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
-    fn madvise(p: *mut c_void, len: usize, advice: c_int) -> c_int;
-    fn munmap(p: *mut c_void, len: usize) -> c_int;
 }
-impl LockedRam {
-    /// `fill` gets zero pages nobody has touched yet (its threads do so first). With `keep`, the name of a file in a RAM file system, the bytes stay there for the
-    /// next process, which then fills nothing; the caller names a file only for one content and length.
-    pub fn new(len: usize, keep: Option<&str>, fill: impl FnOnce(&mut [u8])) -> Result<Self> {
-        use std::os::fd::AsRawFd;
-        let size = len.max(1).next_multiple_of(4096);
-        let ready = keep.is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == size as u64));
-        let part = keep.map(|p| format!("{p}.part"));
-        let file = keep.map(|p| {
-            let open = |p: &str, new: bool| std::fs::OpenOptions::new().read(true).write(true).create(new).truncate(new).open(p).unwrap_or_else(|e| panic!("{p}: {e}"));
-            if ready { return open(p, false) }
-            let f = open(part.as_ref().unwrap(), true);
-            f.set_len(size as u64).unwrap_or_else(|e| panic!("{p}: {e}"));
-            f
-        });
-        // PROT_READ | PROT_WRITE; MAP_SHARED on the file, or MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
-        let ptr = unsafe { mmap(std::ptr::null_mut(), size, 3, if file.is_some() { 1 } else { 0x4022 }, file.as_ref().map_or(-1, |f| f.as_raw_fd()), 0) };
-        assert!(ptr as isize != -1, "no {len} bytes of RAM: {}", std::io::Error::last_os_error());
-        let mut r = LockedRam { ptr: ptr.cast(), len, locked: false };
-        if file.is_none() {
-            unsafe { madvise(ptr, size, 14) };   // MADV_HUGEPAGE
-        }
-        if !ready {
-            fill(unsafe { std::slice::from_raw_parts_mut(r.ptr, len) });
-            if let (Some(a), Some(b)) = (&part, keep) {
-                std::fs::rename(a, b).unwrap_or_else(|e| panic!("{b}: {e}"));
-            }
-        }
+impl<M: std::ops::Deref<Target = [u8]>> LockedRam<M> {
+    /// Whole pages are locked, so `m` should start at one and have the last for itself.
+    pub fn new(m: M) -> Result<Self> {
         // portable
-        ck(unsafe { cudaHostRegister(ptr, size, 1) })?;
-        r.locked = true;
-        Ok(r)
+        ck(unsafe { cudaHostRegister(m.as_ptr() as *mut c_void, m.len().max(1).next_multiple_of(4096), 1) })?;
+        Ok(LockedRam(m))
     }
     pub fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        &self.0
     }
     /// Async copy of `n` bytes from `off` to device memory `dst` on stream `s`.
     /// # Safety
     /// `dst` has room for them and stays allocated until the stream has run the copy; so does this memory.
     pub unsafe fn copy_to(&self, s: *mut c_void, dst: *mut u8, off: usize, n: usize) -> Result<()> {
-        assert!(off + n <= self.len);
-        ck(sys::cudaMemcpyAsync(dst.cast(), self.ptr.add(off) as *const c_void, n, 1, s))
+        assert!(off + n <= self.0.len());
+        ck(sys::cudaMemcpyAsync(dst.cast(), self.0.as_ptr().add(off) as *const c_void, n, 1, s))
     }
 }
-impl Drop for LockedRam {
+impl<M: std::ops::Deref<Target = [u8]>> Drop for LockedRam<M> {
     fn drop(&mut self) {
-        unsafe {
-            if self.locked {
-                cudaHostUnregister(self.ptr.cast());
-            }
-            munmap(self.ptr.cast(), self.len.max(1).next_multiple_of(4096));
-        }
+        unsafe { cudaHostUnregister(self.0.as_ptr() as *mut c_void) };
     }
 }
 

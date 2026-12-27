@@ -274,6 +274,59 @@ fn sparse_attention() {
     }
 }
 
+// what a window's attention needs between its products and the choice of its keys: in one launch the same as from the six kernels it stands for
+#[test]
+fn rows_enter_the_caches() {
+    let Some(mut g) = start(21) else { return };
+    const N: usize = 3072;
+    for (t, pos, ld) in [(1usize, 0usize, 640usize), (3, 100, 640), (8, 7, 704), (16, 5000, 640)] {
+        let (u, x) = (dev(&g.b(t * ld, 1.0)), dev(&g.b(t * N, 1.0)));
+        let [kw, kb] = [g.b(128, 1.0), g.b(128, 0.2)].map(|v| dev(&v));
+        let [qw, qb] = [g.b(N, 1.0), g.b(N, 0.2)].map(|v| dev(&v));
+        let iw = g.b(4 * N, 0.1);
+        let iwx = dev(&u16s(&(0..4 * N).map(|i| iw[i % 4 * N + i / 4]).collect::<Vec<_>>()));
+        let m = k::Mat::new(&u16s(&iw), N).unwrap();
+        let at = dev(&[pos as i32]);
+        let room = pos + t + 1;
+        let run = |new: bool, choose: bool| {
+            let (mut keys, mut vals, mut ik) = (dev(&vec![0u16; room * 256]), dev(&vec![0u16; room * 256]), dev(&vec![0u16; room * 128]));
+            let (mut y, mut p, mut hw, mut o) = (zeros(t * N), dev(&vec![0u32; k::wide_words(t)]), zeros(t * 4), zeros(t * N));
+            unsafe {
+                let (pu, tt, l) = (u.as_ptr(), t as i32, ld as i32);
+                if new {
+                    k::enter(pu, l, keys.as_mut_ptr(), vals.as_mut_ptr(), ik.as_mut_ptr(), kw.as_ptr(), kb.as_ptr(), x.as_ptr(), qw.as_ptr(), qb.as_ptr(), iwx.as_ptr(), y.as_mut_ptr(), p.as_mut_ptr(), hw.as_mut_ptr(), at.as_ptr(), tt,
+                             choose as i32, 1e-6).unwrap();
+                } else {
+                    k::put(pu, l, keys.as_mut_ptr(), at.as_ptr(), 256, tt).unwrap();
+                    k::put(pu.add(256), l, vals.as_mut_ptr(), at.as_ptr(), 256, tt).unwrap();
+                    k::layer_norm(pu.add(512), l, kw.as_ptr(), kb.as_ptr(), o.as_mut_ptr(), null_mut(), 128, tt, 1e-6).unwrap();
+                    k::put(o.as_ptr(), 128, ik.as_mut_ptr(), at.as_ptr(), 128, tt).unwrap();
+                    if choose {
+                        k::layer_norm(x.as_ptr(), N as i32, qw.as_ptr(), qb.as_ptr(), y.as_mut_ptr(), p.as_mut_ptr(), N as i32, tt, 1e-6).unwrap();
+                        k::matvec(&m, x.as_ptr(), hw.as_mut_ptr(), 4, tt, true, null_mut()).unwrap();
+                    }
+                }
+            }
+            synchronize().unwrap();
+            ((keys.to_vec().unwrap(), vals.to_vec().unwrap(), ik.to_vec().unwrap()), (y.to_vec().unwrap(), p.to_vec().unwrap()), hw.to_vec().unwrap())
+        };
+        for choose in [false, true] {
+            let (a, b) = (run(false, choose), run(true, choose));
+            assert!(a.0 == b.0, "caches, {t} rows at {pos}");
+            assert!(a.0.0[pos * 256..][..t * 256].iter().filter(|v| **v != 0).count() > t * 200, "keys were written");
+            assert!(a.1 == b.1, "the indexer's inputs, {t} rows at {pos}");
+            // sums in another order: the same but for roundings on the edge
+            let other = a.2.iter().zip(&b.2).filter(|(a, b)| a != b).count();
+            println!("{t} rows at {pos}, choice {choose}: {other} of {} head weights rounded otherwise", t * 4);
+            if choose {
+                near("head weights", &b.2, &a.2, 4e-3);
+            } else {
+                assert!(b.2.iter().all(|v| *v == 0.0), "nothing but the caches is written");
+            }
+        }
+    }
+}
+
 // a run of a prompt chunk over the union of neighbouring rows' choices; the first rows of a conversation see everything
 #[test]
 fn attention_of_a_run() {

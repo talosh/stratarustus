@@ -7,6 +7,7 @@
 //! from the next window on that starts after the copy has arrived. A few places are kept empty for that by giving up the least valuable residents. The table
 //! changes only between windows: the cards read theirs, which follow it (`changes`), while one runs.
 use super::pool::{pack, Pool, EXPERT, W1};
+use super::ram::Ram;
 use super::{e, Src, EXPERTS, FF, LATENT, R, TOP};
 use chonk_cpu::exps;
 use std::ffi::c_void;
@@ -26,7 +27,7 @@ const REFILL: usize = 12;
 /// What the copying thread works with.
 pub struct Mover {
     devs: [i32; 2],
-    ram: LockedRam,
+    ram: LockedRam<Ram>,
     vram: [usize; 2],
     streams: [*mut c_void; 2],
     /// per copy under way: its end on each card, valid once `sent`
@@ -137,11 +138,14 @@ impl Tier {
             })
             .collect::<R<_>>()?;
         let t0 = std::time::Instant::now();
-        let mut t1 = t0;
+        let mut t1 = [t0; 2];
         let bad = std::sync::Mutex::new(None);
         // WM_NEMO_KEEP: a file in /dev/shm that keeps the packed experts between runs of one model
         let keep = std::env::var("WM_NEMO_KEEP").ok();
-        let ram = LockedRam::new(n * EXPERT, keep.as_deref(), |ram| {
+        // WM_NEMO_PLACE=1: slow parts of them move to faster memory, which takes nearly all that is free for half a minute
+        let cores = std::thread::available_parallelism().map_or(12, |v| v.get() / 2).max(1);
+        let ram = Ram::new(n * EXPERT, keep.as_deref(), if var("WM_NEMO_PLACE", 0.0) == 1.0 { cores } else { 0 }, |ram| {
+            t1[0] = std::time::Instant::now();
             let next = std::sync::Mutex::new(ram.chunks_mut(EXPERT).enumerate());
             std::thread::scope(|t| {
                 for _ in 0..24 {
@@ -160,14 +164,12 @@ impl Tier {
                     });
                 }
             });
-            t1 = std::time::Instant::now();
-        })
-        .map_err(e)?;
-        if let Some(m) = bad.into_inner().unwrap() {
-            keep.map(std::fs::remove_file);
-            return Err(m);
-        }
+            t1[1] = std::time::Instant::now();
+            bad.lock().unwrap().take().map_or(Ok(()), Err)
+        })?;
         let t2 = std::time::Instant::now();
+        let ram = LockedRam::new(ram).map_err(e)?;
+        let t3 = std::time::Instant::now();
         let two = |f: &dyn Fn(usize) -> R<DeviceBuffer<u8>>| -> R<[DeviceBuffer<u8>; 2]> {
             let on = |c: usize| { cu::set_device(devs[c]).map_err(e)?; f(c) };
             Ok([on(0)?, on(1)?])
@@ -186,7 +188,6 @@ impl Tier {
         let (jobs, todo) = mpsc::channel::<Copy>();
         let m = mv.clone();
         let thread = std::thread::spawn(move || todo.iter().for_each(|c| m.copy(c)));
-        let cores = std::thread::available_parallelism().map_or(12, |v| v.get() / 2).max(1);
         let (hl, first) = (var("WM_NEMO_HL", 256.0), var("WM_NEMO_FIRST", 4.0));
         let (tokens, uses) = known(uses, n);
         let order = order(&uses, first);
@@ -209,7 +210,8 @@ impl Tier {
             t.arrivals()?;
         }
         t.copies = 0;
-        eprintln!("[nemo] experts: {:.1} s to pack {:.1} GiB, {:.1} s to lock it, {:.1} s to copy {slots} into VRAM", (t1 - t0).as_secs_f64(), (n * EXPERT) as f64 / (1u64 << 30) as f64, (t2 - t1).as_secs_f64(), t2.elapsed().as_secs_f64());
+        eprintln!("[nemo] experts: {:.1} GiB of RAM in {:.1} s, {:.1} of them to pack; {:.1} s to lock it, {:.1} s to copy {slots} into VRAM", (n * EXPERT) as f64 / (1u64 << 30) as f64, (t2 - t0).as_secs_f64(),
+                  (t1[1] - t1[0]).as_secs_f64(), (t3 - t2).as_secs_f64(), t3.elapsed().as_secs_f64());
         Ok(t)
     }
     pub fn ram(&self, x: usize) -> *const u8 {
