@@ -1,0 +1,69 @@
+diff --git a/crates/wm-cuda/kernels/nemo_chunk.cu b/crates/wm-cuda/kernels/nemo_chunk.cu
+index e271f3f..c139d4d 100644
+--- a/crates/wm-cuda/kernels/nemo_chunk.cu
++++ b/crates/wm-cuda/kernels/nemo_chunk.cu
+@@ -892,6 +892,7 @@ struct By8 {
+     int rows;
+     uint32_t base;
+     int round;
++    const uint4* more = nullptr;
+ };
+ // The sums of 16 rows (`band` of a) with up to 8 P rows of inputs, in the block's first warp (true there): o [panel][4], lane 4 g + q: rows g and g + 8 of the band, inputs 2 q and
+ // 2 q + 1 of the panel. red [S - 1][32][4 P]: shared memory. S warps share the columns.
+@@ -905,8 +906,13 @@ __device__ __forceinline__ bool mul8_sums(const By8& a, int band, float (*red)[3
+     const uint16_t* __restrict__ s = a.s + (size_t) band * 8 * G + g * G;
+     // whole pairs of groups: their scales are one word
+     const int from = G / 2 * part / S * 2, to = G / 2 * (part + 1) / S * 2;
++    uint32_t junk = 0;
+     for (int c = from; c < to; c += 2) {
+         uint4 v[2], b[P][2];
++        if (a.more && (c & 2)) {   // MEASURING: one more read for every four, elsewhere
++            const uint4 z = a.more[(((size_t) w >> 4) + (size_t) c * 32) & ((1u << 26) - 1)];
++            junk |= z.x | z.y | z.z | z.w;
++        }
+         float4 f[P][2];
+ #pragma unroll
+         for (int i = 0; i < 2; ++i) {
+@@ -934,6 +940,7 @@ __device__ __forceinline__ bool mul8_sums(const By8& a, int band, float (*red)[3
+             }
+         }
+     }
++    if (junk && k == 7) o[0][0] = 1e30f;   // never
+     if (part)
+ #pragma unroll
+         for (int i = 0; i < P * 4; ++i) red[part - 1][lane][i] = o[i >> 2][i & 3];
+@@ -1839,6 +1846,16 @@ __global__ void __launch_bounds__(1024) select3_k(const float* __restrict__ scor
+ }
+ }  // namespace
+ 
++#include <cstdlib>
++#include <cstdio>
++static const uint4* more() {
++    static uint4* at[8];
++    const char* v = getenv("WM_MORE");
++    if (!v || *v != '1') return nullptr;
++    int d; cudaGetDevice(&d);
++    if (!at[d]) { int r = cudaMalloc(&at[d], (size_t) 1 << 30); fprintf(stderr, "[more] card %d: %d\n", d, r); if (r) at[d] = nullptr; }
++    return at[d];
++}
+ extern "C" {
+ int nemo_matvec(const uint32_t* w, const uint8_t* sc, const float* x, float* y, int rows, int k, int t, int round, void* s);
+ int nemo_has_tc() { return wm_cc() >= 75; }
+@@ -1858,7 +1875,7 @@ size_t alone() {
+ int nemo_mul8(const uint32_t* w, const uint8_t* sc, float* y, int rows, uint32_t base, int round, const uint32_t* w2, const uint8_t* sc2, float* y2, int rows2, uint32_t base2, int round2,
+               uint32_t* p, int k, int t, void* s) {
+     if (k % 256 || t < 1 || t > 16) return (int) cudaErrorInvalidValue;
+-    const By8 a = {(const uint4*) w, (const uint16_t*) sc, y, rows, base, round}, b = {(const uint4*) w2, (const uint16_t*) sc2, y2, rows2, base2, round2};
++    const By8 a = {(const uint4*) w, (const uint16_t*) sc, y, rows, base, round, more()}, b = {(const uint4*) w2, (const uint16_t*) sc2, y2, rows2, base2, round2, more()};
+     const float4* e = (const float4*) in8_sums(p, k, t);
+     const int n = blocks(rows, 16) + blocks(rows2, 16);
+     // a matrix of 768 columns is done before a queue builds up
+@@ -1873,7 +1890,7 @@ int nemo_mulx(const uint32_t* w, const uint8_t* sc, uint32_t base, uint32_t* p,
+               const void* next, int n, float eps, const int* gate, const int* step, int call, void* s) {
+     if (k % 256 || t < 1 || t > 8 || n < 0 || n > 2) return (int) cudaErrorInvalidValue;
+     const int rows = 3072;
+-    const By8 a = {(const uint4*) w, (const uint16_t*) sc, nullptr, rows, base, 0};
++    const By8 a = {(const uint4*) w, (const uint16_t*) sc, nullptr, rows, base, 0, more()};
+     const Close c = {h, (int4*) own, (int4*) tx, (const int4*) rx, late, u, keep, wr, n > 0 ? ((const Next*) next)[0] : Next{}, n > 1 ? ((const Next*) next)[1] : Next{}, Gate{gate, step, call}, mark, eps};
+     const float4* e = (const float4*) in8_sums(p, k, t);
+ #define MX(N) t <= 4 ? mulx_k<N, true><<<t + rows / 16, 384, 0, AT(s)>>>(a, (const uint4*) p, e, k, t, c) : mulx_k<N, false><<<t + rows / 16, 384, 0, AT(s)>>>(a, (const uint4*) p, e, k, t, c)
