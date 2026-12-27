@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""UR5K-26, 28, 29, 31, 33: the changes to a memory are asked for in the conversation itself. Drives one server on the engine mock (`mock_jobs_engine.py`).
+"""UR5K-26, 28, 29, 31, 33, 36, 37: the changes to a memory are asked for in the conversation itself. Drives one server on the engine mock (`mock_jobs_engine.py`).
 
   1. the second compaction (the first writes a memory): its job must begin with the very prompt that was sent last, end with the question and no thought, and ban
      thoughts and tool calls; the memory made of the answer stands in the next prompt
@@ -8,7 +8,8 @@
   4. the answer drops an entry and writes nothing: asked once more. It meets its length limit: it goes on where it stopped, and its last entry is in the memory;
      when it cannot go on, what there was is used
   5. asked from records (without LIVE), a memory over its limit: the answer drops all entries and writes them again. The job is stopped, and the next one is asked about
-     a memory within the limit; messages the client wrote by itself are marked as notices, and a new standing instruction out of one is a decision
+     a memory within the limit; messages the client wrote by itself are marked as notices, and a new standing instruction out of one is a decision,
+     also when the memory is written whole after two answers that cannot be used
   6. a request longer than URGENT meets a job that reads the new conversation: with FINISH the job goes on, without it the next request switches over
 
   seam_live_check.py --prod <folder with terminal/ and pack/tokenizer> --rust <strata-api> --work <empty folder> [--port 8098]
@@ -131,9 +132,11 @@ check("and its answer is used", "Shelf 4 holds 52 crates" in last)
 ALOUD = "I need to go through the messages one by one and see which entries they change, and then think about what to write for each of them. " * 8
 SAME = "DROP 3\nSET 4: Shelf 2 holds 26 crates at 10:05Z.\nDROP 5\nSET 5: Shelf 3 holds 39 crates at 10:10Z.\nSET 6: list /data/shelves.txt\nSET 7: Use the long form.\n" + "SET 8: Moved crates are tagged.\n" * 9
 PAST = "".join(f"DROP {i}\n" for i in range(3, 400))
+STUCK = "DROP 3\nSET 9: Shelves by hour: " + "0, " * 600
 for name, first, kept, then in (("past", PAST, "", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nDROP 3\nSET 9: Shelf 5 is next, after check 12."),
                                 ("aloud", ALOUD, "", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nDROP 3\nSET 9: Shelf 5 is next, after check 12."),
-                                ("same", SAME, "DROP 3\n", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nSET 9: Shelf 5 is next, after check 12.")):
+                                ("same", SAME, "DROP 3\n", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nSET 9: Shelf 5 is next, after check 12."),
+                                ("stuck", STUCK, "DROP 3\n", " Facts: Shelf 4 holds 52 crates at 11:00Z.\nSET 9: Shelf 5 is next, after check 12.")):
     L, ids = run(name, [MEMORY, first, then], MOCK_TOKEN_S="0.01")
     jobs = [i for i, l in enumerate(L) if l.startswith("JOB ") and " gen " in l]
     job, before = L[jobs[2]], [l for l in L[:jobs[2]] if l.startswith("GEN ")][-1]
@@ -142,7 +145,7 @@ for name, first, kept, then in (("past", PAST, "", " Facts: Shelf 4 holds 52 cra
     check(f"{name}: the job is stopped, the next one goes on from what was good", stopped == [L[jobs[1]].split()[1]] and tok.decode(ids(job)[-60:]).endswith("Changes to the memory:\n" + kept + "ADD"), repr(tok.decode(ids(job)[-12:])))
     check(f"{name}: in the conversation, behind its newest prompt", "logit_bias" in job and same >= len(ids(before)) - 6, f"{len(ids(job)) - same} tokens to read")
     last = tok.decode(ids([l for l in L if l.startswith("GEN ")][-1]))
-    check(f"{name}: both parts are in the memory", "Shelf 4 holds 52 crates" in last and "Shelf 5 is next" in last and "Shelf 1 holds" not in last and "Shelf 2 holds" in last and "go through the messages" not in last)
+    check(f"{name}: both parts are in the memory", "Shelf 4 holds 52 crates" in last and "Shelf 5 is next" in last and "Shelf 1 holds" not in last and "Shelf 2 holds" in last and "go through the messages" not in last and "by hour" not in last)
 
 L, ids = run("nothing", [MEMORY, "DROP 3", CHANGES])
 jobs = [l for l in L if l.startswith("JOB ") and " gen " in l]
@@ -180,6 +183,14 @@ last = tok.decode(ids([l for l in L if l.startswith("GEN ")][-1]))
 part = lambda t: last[:last.find(t)].rsplit("## ", 1)[-1].split("\n")[0] if t in last else None
 check("copy: the update is in the memory, a notice is no standing instruction", part("Shelf 45 holds 585") == "Facts and numbers" and part("Paint every shelf green") == "Standing instructions" and part("Close door 7") == "Decisions and lessons",
       str([part(t) for t in ("Shelf 45 holds 585", "Paint every shelf green", "Close door 7")]))
+
+# two answers that cannot be used: the memory is written whole, and what it adds to the standing instructions is held to the same rule (UR5K-36)
+head = re.search(r"(?m)^## Standing.*$", MEMORY)[0]
+WHOLE = MEMORY.replace(head, head + "\n- Paint every shelf green [m4]\n- Close door 7 at night [m2]")
+L, ids = run("whole", [MEMORY, "I cannot say.", "Nothing comes to mind.", WHOLE], STRATA_SEAMLESS_LIVE="0", STRATA_SEAMLESS_NOTICES="[Event,[Scheduled message")
+last = tok.decode(ids([l for l in L if l.startswith("GEN ")][-1]))
+check("whole: a notice is no standing instruction there either", part("Paint every shelf green") == "Standing instructions" and part("Close door 7") == "Decisions and lessons",
+      str([part(t) for t in ("Paint every shelf green", "Close door 7")]) + f" after {sum(l.startswith('JOB ') and ' gen ' in l for l in L)} jobs")
 EVENT = ""
 
 for finish in "10":

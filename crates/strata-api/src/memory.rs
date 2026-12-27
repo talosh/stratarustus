@@ -362,30 +362,36 @@ fn withdrawn(entry: &str) -> bool {
 /// Entries of `previous`'s sections `heads` that `memory` lost come back at the section's end, those it reworded get their old words again. An entry stands as
 /// changed when the new one cites a record the old one did not, and as gone when it is marked `- WITHDRAWN`; such a line is dropped by the next pass.
 pub fn pin(memory: &str, previous: &str, heads: &[&str]) -> (String, Vec<String>) {
-    pin_by(memory, previous, heads, &|new, old| bare(new).1.difference(&bare(old).1).next().is_some())
+    pin_by(memory, previous, heads, &|e, old| bare(e).0.contains(&bare(old).0), &|new, old| bare(new).1.difference(&bare(old).1).next().is_some())
 }
 
-/// `pin` for a memory whose changes were asked for in the conversation, where no record has an id (UR5K-26): a change of a standing instruction stands when the user
-/// said it, and a new one that the user did not say becomes a decision, which can be dropped again. Returns how many did.
-pub fn pin_said(memory: &str, previous: &str, said: &[HashSet<String>]) -> (String, Vec<String>, usize) {
-    let (memory, back) = pin_by(memory, previous, &STANDING, &|new, old| by_user(new, old, said));
-    let (memory, moved) = users_only(&memory, previous, said, &[]);
-    (memory, back, moved)
-}
-
-/// `memory` without new standing instructions that are not the user's: neither the words of a message of theirs (`said`) nor with the id of a record of theirs or of the
-/// system's (`recs`). They become decisions, which can be dropped again, of several versions of one text the last (UR5K-33); returns how many there were.
-pub fn users_only(memory: &str, previous: &str, said: &[HashSet<String>], recs: &[String]) -> (String, usize) {
+/// `pin` for a memory that is kept by its changes (UR5K-26, 33, 36): a standing instruction changes, and a new one stands, only when the user said it: in the words of a
+/// message of theirs (`said`: those since the memory before), or with the number of a record of theirs or of the system's (`recs`; none when asked for in the
+/// conversation) that the old one does not cite, as records are counted anew each time. What says again what an old one says goes; the rest become decisions, which can be
+/// dropped again, of several versions of one text the last. Returns the old ones put back, and how many new ones became decisions and how many went.
+pub fn pin_said(memory: &str, previous: &str, said: &[HashSet<String>], recs: &[String]) -> (String, Vec<String>, [usize; 2]) {
     let ids: HashSet<&str> = recs.iter().filter_map(|r| r.strip_prefix("[m")?.split_once("] ")).filter(|(_, t)| t.starts_with("user:") || t.starts_with("system:")).map(|r| r.0).collect();
+    let told = |new: &str, old: &str| by_user(new, old, said) || bare(new).1.difference(&bare(old).1).any(|id| ids.contains(id.as_str()));
+    // one that goes on from an old one holds it only if the user said the rest, else an instruction could be drawn out by anything
+    let there = |e: &str, old: &str| bare(e).0 == bare(old).0 || bare(e).0.contains(&bare(old).0) && told(e, old);
+    let (memory, back) = pin_by(memory, previous, &STANDING, &there, &told);
     let old: Vec<String> = entries(previous, &STANDING).into_iter().filter(|e| e.0 && e.1).map(|e| e.2).collect();
-    let near = |new: &str| old.iter().map(|o| (alike(new, o), o)).max_by(|a, b| a.0.total_cmp(&b.0)).filter(|n| n.0 >= 0.5).map_or("", |n| n.1.as_str());
-    let (mut lines, mut moved) = (vec![], vec![]);
-    for (inside, is_entry, t) in entries(memory, &STANDING) {
-        let new = inside && is_entry && !says_none(&t) && !withdrawn(&t) && !old.iter().any(|o| bare(&t).0.contains(&bare(o).0));
-        if new && !by_user(&t, near(&t), said) && !bare(&t).1.iter().any(|id| ids.contains(id.as_str())) { moved.push(t) } else { lines.push(t) }
-    }
-    if moved.is_empty() {
-        return (memory.to_string(), 0);
+    let (mut lines, mut moved, mut stand, mut copies) = (vec![], vec![], HashSet::new(), 0);
+    for (inside, is_entry, t) in entries(&memory, &STANDING) {
+        if !inside || !is_entry || says_none(&t) || withdrawn(&t) {
+            lines.push(t);
+            continue;
+        }
+        let near: Vec<(f64, &String)> = old.iter().map(|o| (alike(&t, o), o)).filter(|n| n.0 >= 0.5).collect();
+        // an old one, or the user's; so does every one that `pin_by` took for an old one or gave one up for
+        let stays = old.iter().any(|o| there(&t, o)) || near.iter().any(|n| told(&t, n.1)) || near.is_empty() && told(&t, "");
+        if !stand.insert(bare(&t).0) || !stays && near.iter().any(|n| n.0 >= 0.75) {
+            copies += 1;
+        } else if stays {
+            lines.push(t);
+        } else {
+            moved.push(t);
+        }
     }
     let n = moved.len();
     for i in (0..n).rev() {
@@ -393,16 +399,18 @@ pub fn users_only(memory: &str, previous: &str, said: &[HashSet<String>], recs: 
             moved.remove(i);
         }
     }
-    let head = |l: &String| l.starts_with("## ") && kind(l) == Some(DECISIONS);
-    let at = lines.iter().position(head).unwrap_or_else(|| {
-        lines.push(SECTIONS[DECISIONS].1.to_string());
-        lines.len() - 1
-    });
-    if lines.get(at + 1).is_some_and(|l| l.starts_with("- ") && says_none(l)) {
-        lines.remove(at + 1);
+    if n > 0 {
+        let head = |l: &String| l.starts_with("## ") && kind(l) == Some(DECISIONS);
+        let at = lines.iter().position(head).unwrap_or_else(|| {
+            lines.push(SECTIONS[DECISIONS].1.to_string());
+            lines.len() - 1
+        });
+        if lines.get(at + 1).is_some_and(|l| l.starts_with("- ") && says_none(l)) {
+            lines.remove(at + 1);
+        }
+        lines.splice(at + 1..at + 1, moved);
     }
-    lines.splice(at + 1..at + 1, moved);
-    (lines.join("\n"), n)
+    (if n + copies > 0 { lines.join("\n") } else { memory }, back, [n, copies])
 }
 
 fn word_set(t: &str) -> HashSet<String> {
@@ -439,7 +447,8 @@ pub fn cut_label(m: &Value) -> String {
     }
 }
 
-fn pin_by(memory: &str, previous: &str, heads: &[&str], stands: &dyn Fn(&str, &str) -> bool) -> (String, Vec<String>) {
+/// `there(entry, old)`: the entry holds the old one; `stands(new, old)`: the new one may take the old one's place.
+fn pin_by(memory: &str, previous: &str, heads: &[&str], there: &dyn Fn(&str, &str) -> bool, stands: &dyn Fn(&str, &str) -> bool) -> (String, Vec<String>) {
     let mut now = entries(memory, heads);
     let mut back = vec![];
     for (inside, is_entry, old) in entries(previous, heads) {
@@ -451,7 +460,7 @@ fn pin_by(memory: &str, previous: &str, heads: &[&str], stands: &dyn Fn(&str, &s
             now.retain(|e| !(e.0 && e.1 && bare(&e.2).0 == text));
             continue;
         }
-        if now.iter().any(|e| e.0 && e.1 && bare(&e.2).0.contains(&text)) {
+        if now.iter().any(|e| e.0 && e.1 && there(&e.2, &old)) {
             continue;
         }
         let near = (0..now.len()).filter(|&i| now[i].0 && now[i].1).map(|i| (alike(&old, &now[i].2), i)).max_by(|x, y| x.0.total_cmp(&y.0)).filter(|n| n.0 >= 0.5);
@@ -708,14 +717,23 @@ pub enum Stray {
     Past,
     /// it drops (nearly) all there is, one number after the other, or adds `SAME` entries in a row that are there: it writes the memory again
     Copy,
+    /// it does not get out of an entry: more than `LONG` words, or the same few over and over
+    Stuck,
 }
 const ALOUD: usize = 60;
 const SAME: usize = 3;
+const LONG: usize = 400;
+
+/// Whether the last 48 whole words of `text` repeat with a period of at most 12.
+fn loops(text: &str) -> bool {
+    let end: Vec<&str> = text.split_whitespace().rev().skip(1).take(48).collect();
+    end.len() == 48 && (1..=12).any(|p| (p..48).all(|i| end[i] == end[i - p]))
+}
 
 /// UR5K-28: an update looked at while it is being written: has it gone astray, and the length of the part before that. Seen on 2026-12-26: 3,073 words of thinking
 /// in place of a list (212 s, refused); DROP 39, DROP 40 and so on to DROP 1459 for 75 entries (237 s, refused); 22 of 31 new texts that were the old ones (half of
 /// its 6,144 tokens). `all`: look for the last kind as well. And UR5K-33: DROP 1 to DROP 99 of 99 entries, then the old ones again until it was cut off; no update that
-/// was one dropped more than 64 % of the entries in one run.
+/// was one dropped more than 64 % of the entries in one run. And UR5K-37: one entry of 1,617 words, one piece 1,514 times over; no good one had more than 291.
 pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
     let old: Vec<String> = entries(shown, &[]).into_iter().filter(|e| e.1 && !says_none(&e.2)).map(|e| bare(&e.2).0).collect();
     let mut r = Reader::default();
@@ -726,10 +744,24 @@ pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
     let mut half: Option<(usize, usize)> = None;
     // `run`: where the DROPs at the end began, with their last number
     let (mut run, mut past): (Option<(usize, usize)>, usize) = (None, 0);
+    // the words of the newest entry with the lines under it, and `good` before it
+    let (mut long, mut before) = (0, 0);
     for line in text.split_inclusive('\n') {
         let from = at;
         at += line.len();
         let t = line.trim();
+        if !t.is_empty() {
+            let more = r.open && !t.starts_with(['-', '*']) && !names_change(t.trim_start_matches(['`', '>', ' ']));
+            if !more {
+                // a DROP right before it stands, unless it belongs to a SET of the same entry
+                let set = t.trim_start_matches(['-', '*', '`', '>', ' ']).strip_prefix("SET ").map(numbers).unwrap_or_default();
+                (long, before) = (0, half.filter(|h| !set.contains(&h.0)).map_or(good, |h| h.1));
+            }
+            long += t.split_whitespace().count();
+            if long > LONG {
+                return Some((Stray::Stuck, before));
+            }
+        }
         if let Some(rest) = t.trim_start_matches(['-', '*', '`', ' ']).strip_prefix("DROP ") {
             let named = numbers(rest);
             past += named.iter().filter(|&&n| n > old.len()).count();
@@ -792,7 +824,7 @@ pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
             return Some((Stray::Same, good));
         }
     }
-    None
+    loops(text).then_some((Stray::Stuck, before))
 }
 
 impl Changes {
@@ -990,7 +1022,8 @@ pub fn keep(memory: &str, previous: &str, budget: usize) -> (String, usize) {
 
 /// `strata-api --memory-step`: one JSON object a line in, one out. {"op": "merge", "messages", "first", "previous", "budget"} -> body;
 /// {"op": "merged", "memory", "previous", "budget", "since"} -> memory, due; {"op": "curate", "memory", "budget"} -> body; {"op": "curated", "memory", "tidy"};
-/// {"op": "edit", "messages", "first", "previous", "budget"} -> body, shown; {"op": "live", "previous", "budget", "kept"} -> body, shown; {"op": "edited", "shown", "text", "cut", "again", "budget"[, "about": how many messages, "messages": asked in this conversation]} -> memory, changes or refused; {"op": "keep", "memory", "previous", "budget"} -> memory, kept.
+/// {"op": "edit", "messages", "first", "previous", "budget"} -> body, shown; {"op": "live", "previous", "budget", "kept"} -> body, shown; {"op": "edited", "shown", "text", "cut", "again", "budget"[, "about": how many messages, "messages": asked in this conversation]} -> memory, changes or refused; {"op": "keep", "memory", "previous", "budget"} -> memory, kept;
+/// {"op": "guard", "memory", "previous", "messages", "first", "said": the messages since the previous memory} -> memory, restored, moved, copies.
 pub fn step(line: &str) -> Result<Value, String> {
     let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
     let s = |k: &str| v[k].as_str().unwrap_or("");
@@ -1024,7 +1057,7 @@ pub fn step(line: &str) -> Result<Value, String> {
                 c.kept = kept;
                 let (mem, back) = match v["messages"].as_array().filter(|_| o.pin) {
                     Some(m) => {
-                        let (mem, back, _) = pin_said(&mem, s("shown"), &said(m, &o));
+                        let (mem, back, _) = pin_said(&mem, s("shown"), &said(m, &o), &[]);
                         (mem, back)
                     }
                     None if o.pin => pin(&mem, s("shown"), &STANDING),
@@ -1034,6 +1067,11 @@ pub fn step(line: &str) -> Result<Value, String> {
             }
             Err(why) => json!({"refused": why}),
         },
+        "guard" => {
+            let (recs, _) = records(v["messages"].as_array().ok_or("messages")?, n("first"), &o);
+            let (mem, back, [moved, copies]) = pin_said(s("memory"), s("previous"), &said(v["said"].as_array().ok_or("said")?, &o), &recs);
+            json!({"memory": mem, "restored": back, "moved": moved, "copies": copies})
+        }
         "keep" => {
             let (mem, kept) = keep(s("memory"), s("previous"), n("budget"));
             json!({"memory": mem, "kept": kept})
@@ -1081,7 +1119,8 @@ mod tests {
         assert_eq!(astray(shown, &format!("{good}\n{aloud}\n"), false), Some((Stray::Aloud, good.len())));
         assert_eq!(astray(shown, &format!("{good}{aloud}{aloud}"), false), Some((Stray::Aloud, good.len())));
         // a remark, a long entry, a list under a section
-        let long = "seven ".repeat(90);
+        let many_words = |n: usize| (1..=n).map(|i| format!("w{i} ")).collect::<String>();
+        let long = many_words(90);
         let list = format!("ADD Tools:\n- {long}\n- {long}\n");
         for fine in [format!("Here are the changes, one a line.\n\n{good}"), format!("ADD Facts: {long}"), format!("SET 3: {long}\nDROP 4"), list, format!("1. DROP 2\n2. SET 3: {long}\n3. ADD Facts: {long}\n")] {
             assert_eq!(astray(shown, &fine, true), None, "{fine}");
@@ -1107,6 +1146,16 @@ mod tests {
         assert_eq!(astray(&many, &format!("DROP 1-26\nADD Facts: Six.\n{}", copies(1, 2)), false), None);
         assert_eq!(astray(&many, &format!("{good}DROP 1-20\n{}", copies(1, 3)), false), Some((Stray::Copy, good.len())));
         assert_eq!(astray(&many, &format!("{}{good}{}{good}", copies(1, 2), copies(3, 4)), false), None);
+        // an entry that does not end (UR5K-37): the same few words over and over, or far more than any entry needs; what came before it stays
+        for stuck in [format!("SET 3: by hour: {}", "0, ".repeat(60)), format!("ADD Facts: Six {}", "and so on, ".repeat(20)), format!("ADD Facts: {}", many_words(420)), format!("SET 3: {}\nDROP 4\n", many_words(420))] {
+            assert_eq!(astray(shown, &format!("{good}{stuck}"), false), Some((Stray::Stuck, good.len())), "{stuck}");
+        }
+        let zeros = "0, ".repeat(60);
+        assert_eq!(astray(shown, &format!("{good}DROP 4\nSET 3: {zeros}"), false), Some((Stray::Stuck, good.len() + 7)));
+        assert_eq!(astray(shown, &format!("{good}DROP 3\nSET 3: {zeros}"), false), Some((Stray::Stuck, good.len())));
+        for fine in [format!("ADD Facts: {}", many_words(380)), format!("SET 3: by hour: {}", (0..60).map(|i| format!("{}, ", i * i % 23)).collect::<String>()), format!("ADD Facts: {}\n", "0, ".repeat(30))] {
+            assert_eq!(astray(shown, &format!("{good}{fine}"), false), None, "{fine}");
+        }
         // the numbers of a list are no part of a change
         assert_eq!(changes("1. DROP 2\n2) SET 3: Two and a half.\n3. of them"), (vec![Change::Drop(vec![2]), Change::Set(3, "Two and a half.\n  3. of them".into())], 0));
     }
@@ -1177,23 +1226,45 @@ mod tests {
         assert_eq!(said.len(), 2);
         // the user's change stands; the model's own is undone; a new instruction needs the user's words, else it is a decision
         let new = "## Standing instructions\n- keep the queue under 60 entries from today\n- write reports in German\n- WITHDRAWN: never delete the archive\n- always answer within one hour, also on weekends\n- check the disk space every morning\n## Decisions and lessons\n- none";
-        let (m, back, moved) = pin_said(new, old, &said);
-        assert_eq!((back, moved), (vec!["- write reports in English [m4]".to_string()], 1));
+        let (m, back, moved) = pin_said(new, old, &said, &[]);
+        assert_eq!((back, moved), (vec!["- write reports in English [m4]".to_string()], [1, 0]));
         assert_eq!(m, "## Standing instructions\n- keep the queue under 60 entries from today\n- write reports in English [m4]\n- WITHDRAWN: never delete the archive\n- always answer within one hour, also on weekends\n## Decisions and lessons\n- check the disk space every morning");
         // what a client put between its own marks is not the user's
         let o = Opts { leave_out: vec!["memory".into()], ..Opts::default() };
         assert!(!super::said(&[user("hello\n<memory>\ncheck the disk space every morning\n</memory>")], &o)[0].contains("disk"));
         // an update that touches nothing there leaves it as it is
-        assert_eq!(pin_said(old, old, &[]), (old.to_string(), vec![], 0));
+        assert_eq!(pin_said(old, old, &[], &[]), (old.to_string(), vec![], [0, 0]));
         // from records: with the id of a record of the user's or in their words; of versions of one notice the last stays, as a decision (UR5K-33)
         let recs: Vec<String> = ["[m1] notice: x", "[m2] user: y", "[m3] tool: user: z", "[m4] notice: x"].map(String::from).to_vec();
         let cycle = |n: usize, id: usize| format!("- Go on with the pots until the user says stop, cycle {n}, weigh each and write it down [m{id}]");
         let new = format!("{}\n{}\n- Lamps off at night [m2]\n- Pots go on the shelf [m3]", cycle(1, 1), cycle(2, 4));
         let old = "## Standing instructions\n- Never open door 7 [m2]\n## Facts\n- pot 3 weighs 401 g";
         let mem = old.replace("\n## Facts", &format!("\n{new}\n## Facts"));
-        let (m, moved) = users_only(&mem, old, &[], &recs);
-        assert_eq!(moved, 3, "{mem}");
+        let (m, back, moved) = pin_said(&mem, old, &[], &recs);
+        assert_eq!((back.len(), moved), (0, [3, 0]), "{mem}");
         assert!(m.contains("- Lamps off at night [m2]") && !m.contains("cycle 1,") && m.contains(&format!("## Decisions and lessons\n{}\n- Pots go", cycle(2, 4))), "{m}");
+        // UR5K-36: an old one said again goes, also with the number of a record of the user's that the old one cites; with one it does not cite it is a change
+        let old = "## Standing instructions\n- Never open door 7 while the red lamp is on, whoever asks for it [m2, m9]\n- Be brief\n## Facts\n- pot 3 weighs 401 g";
+        let again = "- Never open door 7 while the red lamp is on, whoever asks [m2]\n- **Be brief** [m4]\n- Never open door 7 while the green lamp is on, whoever asks for it";
+        let mem = old.replace("\n## Facts", &format!("\n{again} [m1]\n## Facts"));
+        assert_eq!(pin_said(&mem, old, &[], &recs), (old.to_string(), vec![], [0, 3]));
+        let recs: Vec<String> = ["[m1] user: x", "[m2] user: y"].map(String::from).to_vec();
+        assert_eq!(pin_said(&mem, old, &[], &recs), (old.replace("\n## Facts", "\n- Never open door 7 while the green lamp is on, whoever asks for it [m1]\n## Facts"), vec![], [0, 2]));
+        // in place of the old one: only when the user said so; else the old one is back, and nothing of it is lost
+        let door = |lamp: &str, id: &str| old.replace("the red lamp", lamp).replace("m2, m9", id);
+        assert_eq!(pin_said(&door("the green lamp", "m1"), old, &[], &recs), (door("the green lamp", "m1"), vec![], [0, 0]));
+        let notice = ["[m1] notice: x".to_string()];
+        assert_eq!(pin_said(&door("the green lamp", "m1"), old, &[], &notice), (old.to_string(), vec!["- Never open door 7 while the red lamp is on, whoever asks for it [m2, m9]".to_string()], [0, 0]));
+        // drawn out by what the user did not say: the old one is back, or stands beside it, and the longer one is a decision
+        let long = "- Be brief, and go on until the user says stop, cycle after cycle, with every pot on every shelf";
+        let decided = format!("{old}\n## Decisions and lessons\n{long}");
+        assert_eq!(pin_said(&old.replace("- Be brief", long), old, &[], &recs), (decided.clone(), vec!["- Be brief".to_string()], [1, 0]));
+        assert_eq!(pin_said(&old.replace("- Be brief", &format!("- Be brief\n{long}")), old, &[], &recs), (decided, vec![], [1, 0]));
+        let talk = [json!({"role": "user", "content": "go on until I say stop, cycle after cycle, with every pot on every shelf, and be brief"})];
+        assert_eq!(pin_said(&old.replace("- Be brief", long), old, &super::said(&talk, &Opts::default()), &[]), (old.replace("- Be brief", long), vec![], [0, 0]));
+        // two that stood there already
+        let twice = old.replace("- Be brief", "- Be brief\n- Be brief [m3]");
+        assert_eq!(pin_said(&twice, &twice, &[], &recs), (old.to_string(), vec![], [0, 1]));
     }
 
     #[test]

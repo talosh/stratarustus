@@ -269,6 +269,13 @@ pub(super) fn pick_adopt(prompt: &[u32], pool: &[(u64, &[u32])], fg: usize, min:
         .filter(|x| x.1 >= fg + min)
 }
 
+/// SC144-9: the checkpoint (of `ckpts`) from which a parked conversation of `held` tokens takes up a prompt that shares its first `common` ones: the last one in
+/// the common part with a token of the prompt behind it. None for a prompt that goes on from all of it (`pick_adopt`); one that is exactly as long leaves nothing to
+/// feed there and comes back this way too (UR5K-35: 100,215 tokens were read again).
+pub(super) fn pick_parked(prompt: usize, held: usize, common: usize, ckpts: impl Iterator<Item = usize>) -> Option<usize> {
+    ckpts.filter(|&p| p <= common && p + 1 < prompt).max().filter(|_| common < held || prompt <= held)
+}
+
 /// UP5K-5: whether a generation job that ended with `fin` leaves its session for a continuation.
 fn keeps_session(fin: &str) -> bool {
     fin == "length"
@@ -914,8 +921,8 @@ impl Server<'_> {
         // the common part (the request then restores it, as it would have without the unrelated request in between)
         let parked = self.bg.pool.iter().filter(|s| s.parked).filter_map(|s| {
             let c = crate::vision::common_cells(common(&s.held, prompt), &s.spans, req_spans);
-            let p = s.ckpts.iter().map(|k| k.pos).filter(|&p| p <= c && p + 1 < prompt.len()).max()?;
-            (c < s.held.len() && p >= fg + self.bg.cfg.adopt_min).then_some((s.id, p))
+            let p = pick_parked(prompt.len(), s.held.len(), c, s.ckpts.iter().map(|k| k.pos))?;
+            (p >= fg + self.bg.cfg.adopt_min).then_some((s.id, p))
         }).max_by_key(|x| x.1);
         // V1: a session whose pictures are not the request's (same place, same picture) cannot be used
         let cand: Vec<(u64, &[u32])> = self.bg.pool.iter()
@@ -1036,6 +1043,16 @@ mod tests {
         assert_eq!(better(Some((1, 80)), Some((2, 80))), Some((1, 80))); // equal: the exact prefix needs no restore
         assert_eq!((better(None, Some((2, 40))), better(Some((1, 80)), None), better(None, None)), (Some((2, 40)), Some((1, 80)), None));
         assert_eq!(pick_adopt(&prompt[..80], &pool, 0, 10), Some((3, 40))); // a session must leave a prompt token to feed: not `a`
+    }
+
+    #[test]
+    fn a_parked_conversation_takes_up_a_prompt_of_its_own_length() {
+        let pick = |prompt, held, common| pick_parked(prompt, held, common, [97_567, 97_829, 99_858].into_iter());
+        assert_eq!(pick(100_215, 100_215, 100_215), Some(99_858)); // UR5K-35, production 2026-12-27 01:43: read again from the start, 70 s
+        assert_eq!(pick(100_300, 100_215, 100_215), None); // goes on from all of it: the exact prefix
+        assert_eq!(pick(98_500, 100_215, 98_000), Some(97_829)); // leaves it inside
+        assert_eq!(pick(99_859, 100_215, 99_859), Some(97_829)); // one token has to be left to feed
+        assert_eq!(pick(50_000, 100_215, 50_000), None);
     }
 
     #[test]
