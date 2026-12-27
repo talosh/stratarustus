@@ -19,6 +19,18 @@ pub enum Want {
     All,
 }
 
+/// Page-locked buffers that conversations go to RAM and back through, by card and thread (NM137): the driver's own copy between a card and ordinary memory makes 1.2 GB/s out and 3 back.
+pub(super) struct Ferry([Vec<Mutex<PinnedHost<u8>>>; 2]);
+const FERRY: (usize, usize) = (4, 8 << 20);
+impl Ferry {
+    /// WM_NEMO_FERRY=0: none, the driver copies.
+    pub(super) fn new() -> R<Self> {
+        let n = if cu::on("WM_NEMO_FERRY") { FERRY.0 } else { 0 };
+        let side = || (0..n).map(|_| PinnedHost::new(FERRY.1).map(Mutex::new).map_err(e)).collect::<R<Vec<_>>>();
+        Ok(Ferry([side()?, side()?]))
+    }
+}
+
 /// A window's tokens, each row's best token or likely ones.
 pub type Told = (Vec<u32>, Vec<u32>, Vec<TopRow>);
 /// One conversation's part in a window of two: its given tokens, drafts behind the only one, what to tell of each row, who chooses the drafts.
@@ -216,6 +228,45 @@ impl Nemo<'_> {
         }
         v
     }
+    /// Copies the places `list` of card `c` to `ram`, one behind the other, or back from there, and waits. The card is the calling thread's.
+    /// # Safety
+    /// Both ends are that large and nothing else uses them; `ram` is written only if `out`.
+    unsafe fn ferry(&self, c: usize, list: &[(usize, usize)], ram: *mut u8, out: bool) -> R<()> {
+        let (mut jobs, mut at) = (vec![], ram as usize);
+        for &(p, n) in list {
+            jobs.extend((0..n).step_by(FERRY.1).map(|i| (p + i, at + i, FERRY.1.min(n - i))));
+            at += n;
+        }
+        let bufs = &self.ferry.0[c];
+        if bufs.is_empty() {
+            return jobs.iter().try_for_each(|&(p, r, n)| if out { cu::copy_wait(r as *mut _, p as *const _, n) } else { cu::copy_wait(p as *mut _, r as *const _, n) }).map_err(e);
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|t| {
+            let work: Vec<_> = bufs.iter().map(|b| {
+                let (next, jobs) = (&next, &jobs);
+                t.spawn(move || -> R<()> {
+                    self.on(c)?;
+                    let mut b = b.lock().map_err(|_| "a copying thread broke off")?;
+                    let b = b.as_mut_slice().as_mut_ptr();
+                    while let Some(&(p, r, n)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        // SAFETY: a piece of both ends that no other thread has, and this thread's own buffer
+                        unsafe {
+                            if out {
+                                cu::copy_wait(b.cast(), p as *const _, n).map_err(e)?;
+                                std::ptr::copy_nonoverlapping(b, r as *mut u8, n);
+                            } else {
+                                std::ptr::copy_nonoverlapping(r as *const u8, b, n);
+                                cu::copy_wait(p as *mut _, b.cast(), n).map_err(e)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            }).collect();
+            work.into_iter().map(|w| w.join().unwrap()).collect::<R<()>>()
+        })
+    }
     /// Moves the conversation to RAM and gives its slots back to the experts; whatever comes next brings it back. False: too little RAM.
     pub fn park(&self, st: &mut State) -> R<bool> {
         self.settle(st)?;
@@ -228,18 +279,17 @@ impl Nemo<'_> {
         if free < bytes[0] + bytes[1] + (4 << 30) {
             return Ok(false);
         }
+        let t0 = Instant::now();
         let two = std::thread::scope(|t| {
             let job = [0, 1].map(|c| {
                 let l = &list[c];
                 t.spawn(move || -> R<Vec<u8>> {
                     self.on(c)?;
                     let mut v = Vec::<u8>::with_capacity(bytes[c]);
-                    for &(p, n) in l {
-                        // SAFETY: room for all of them; the length covers what has been copied
-                        unsafe {
-                            cu::copy_wait(v.as_mut_ptr().add(v.len()).cast(), p as *const _, n).map_err(e)?;
-                            v.set_len(v.len() + n);
-                        }
+                    // SAFETY: room for all of them; the length covers what has been copied
+                    unsafe {
+                        self.ferry(c, l, v.as_mut_ptr(), true)?;
+                        v.set_len(bytes[c]);
                     }
                     Ok(v)
                 })
@@ -248,6 +298,9 @@ impl Nemo<'_> {
         });
         let [a, b] = two;
         st.aside = Some([a?, b?]);
+        if std::env::var("WM_NEMO_TELL").is_ok() {
+            eprintln!("[nemo] {} tokens, {:.0} MB a card, to RAM in {:.1?}", st.pos, bytes[0] as f64 * 1e-6, t0.elapsed());
+        }
         // the graphs name addresses in the loan
         st.graphs.clear();
         st.loan = None;
@@ -258,8 +311,10 @@ impl Nemo<'_> {
         if st.aside.is_none() {
             return Ok(());
         }
+        let t0 = Instant::now();
         let (side, loan) = self.sides(st.cap)?;
         (st.side, st.loan, st.marks) = (side, Some(loan), 0);
+        let lent = t0.elapsed();
         let list = [Self::held(st, 0), Self::held(st, 1)];
         let aside = st.aside.take().unwrap();
         std::thread::scope(|t| {
@@ -267,17 +322,17 @@ impl Nemo<'_> {
                 let (l, v) = (&list[c], &aside[c]);
                 t.spawn(move || -> R<()> {
                     self.on(c)?;
-                    let mut at = 0;
-                    for &(p, n) in l {
-                        // SAFETY: the same list, for the new loan
-                        unsafe { cu::copy_wait(p as *mut _, v[at..][..n].as_ptr().cast(), n).map_err(e)? };
-                        at += n;
-                    }
+                    // SAFETY: the same list, for the new loan; `v` is only read
+                    unsafe { self.ferry(c, l, v.as_ptr() as *mut u8, false)? };
                     Ok(())
                 })
             });
             job.map(|j| j.join().unwrap()).into_iter().collect::<R<()>>()
-        })
+        })?;
+        if std::env::var("WM_NEMO_TELL").is_ok() {
+            eprintln!("[nemo] {} tokens back from RAM: slots after {lent:.1?}, all after {:.1?}", st.pos, t0.elapsed());
+        }
+        Ok(())
     }
     /// Room for `tokens` tokens and some more, up to the most the conversation may hold. Between windows. Its memory moves to a larger loan on the cards themselves;
     /// graphs are captured again.

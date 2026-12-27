@@ -166,6 +166,7 @@ struct Card {
     tokens: DeviceBuffer<i32>,
 }
 pub struct Nemo<'a> {
+    ferry: talk::Ferry,
     /// what reading prompts keeps; the first field, since its threads use the tier's memory
     kit: Mutex<Vec<chunk::Kit>>,
     _files: &'a [GgufFile],
@@ -592,7 +593,7 @@ struct Side {
     fin: Fb,
     dr: Fb,
     dh: Fb,
-    head_h: PinnedHost<f32>,
+    head_h: Reused,
     taps_h: PinnedHost<f32>,
 }
 /// What a captured graph does, at positions below `bound`.
@@ -784,6 +785,32 @@ impl Arena {
         PinnedHost::new(if self.base == 0 { 1 } else { n }).map_err(e)
     }
 }
+/// A large page-locked buffer that another conversation, or this one in its last place, had before: 0.5 ms a MB otherwise, whenever a conversation is made, grows or comes back
+/// (NM137). `Nemo::sides` waits for both cards before it hands one out.
+struct Reused(Option<PinnedHost<f32>>);
+static REUSED: Mutex<Vec<PinnedHost<f32>>> = Mutex::new(vec![]);
+impl Reused {
+    /// WM_NEMO_REUSED=0: always a new one, as before.
+    fn new(n: usize) -> R<Self> {
+        let old = REUSED.lock().ok().filter(|_| n > 1 && cu::on("WM_NEMO_REUSED")).and_then(|mut v| Some(v.iter().position(|b| b.as_slice().len() == n)?).map(|i| v.swap_remove(i)));
+        Ok(Reused(Some(old.map_or_else(|| PinnedHost::new(n), Ok).map_err(e)?)))
+    }
+}
+impl std::ops::Deref for Reused {
+    type Target = PinnedHost<f32>;
+    fn deref(&self) -> &PinnedHost<f32> {
+        self.0.as_ref().unwrap()
+    }
+}
+impl Drop for Reused {
+    fn drop(&mut self) {
+        if let (Some(b), Ok(mut v)) = (self.0.take().filter(|b| b.as_slice().len() > 1), REUSED.lock()) {
+            if v.len() < 8 {
+                v.push(b);
+            }
+        }
+    }
+}
 /// A card's part of a conversation of `cap` tokens, laid out in `a`.
 fn lay(cd: &Card, peer: bool, cap: usize, a: &Arena) -> R<Side> {
     let gdp = |b: &Block| matches!(b.mix, Mix::Gdp { .. });
@@ -845,8 +872,9 @@ fn lay(cd: &Card, peer: bool, cap: usize, a: &Arena) -> R<Side> {
         fin: a.f(WIN * DIM)?,
         dr: a.f(WIN * DIM)?,
         dh: a.f(DIM)?,
-        head_h: a.pin(WIN * VOCAB / 2)?,
-        taps_h: a.pin(BLOCKS * WIN * STREAMS * DIM)?,
+        head_h: Reused::new(if a.base == 0 { 1 } else { WIN * VOCAB / 2 })?,
+        // made when somebody asks for them (`State::taps`)
+        taps_h: a.pin(1)?,
     })
 }
 fn state_slots(cards: &[Card; 2], peer: bool, cap: usize) -> R<usize> {
@@ -913,7 +941,7 @@ impl<'a> Nemo<'a> {
         }
         let ballast = |c: usize| { cu::set_device(devs[c]).map_err(e)?; k::Ballast::wanted().map_err(e) };
         let ballast = [ballast(0)?, ballast(1)?];
-        Ok(Nemo { _files: files, ballast, kit: Mutex::new(vec![]), names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, quiet, slots, fork: cu::turing("WM_NEMO_FORK") })
+        Ok(Nemo { _files: files, ferry: talk::Ferry::new()?, ballast, kit: Mutex::new(vec![]), names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, quiet, slots, fork: cu::turing("WM_NEMO_FORK") })
     }
     /// Loads everything but the experts again, after a setting that changes the matrices. Needs room for a second copy; conversations from before must be gone.
     pub fn reload(&mut self) -> R<()> {
@@ -986,7 +1014,7 @@ impl<'a> Nemo<'a> {
             draft_h: flags(WIN)?,
             prob_h: host(WIN)?,
             alive: 0,
-            cuts: std::env::var("WM_NEMO_CUTS").ok().and_then(|v| { let v: Vec<f32> = v.split(',').filter_map(|x| x.parse().ok()).collect(); v.try_into().ok() }).unwrap_or(CUTS),
+            cuts: std::env::var("WM_NEMO_CUTS").ok().and_then(|v| { let v: Vec<f32> = v.split([',', ':']).filter_map(|x| x.parse().ok()).collect(); v.try_into().ok() }).unwrap_or(CUTS),
             cap,
             most,
             pos: 0,
@@ -1388,6 +1416,11 @@ impl<'a> Nemo<'a> {
             }
             // the model's graph copies these once more; the drafter's have had what they need of them
             st.ints.as_mut_slice()[TOKENS..].iter_mut().zip(&x.tokens).for_each(|(o, &t)| *o = t as i32);
+            if st.taps.is_some() {
+                for s in st.side.iter_mut().filter(|s| s.taps_h.as_slice().len() == 1) {
+                    s.taps_h = PinnedHost::new(BLOCKS * WIN * STREAMS * DIM).map_err(e)?;
+                }
+            }
             self.launch(st, tier, Key::Model { bound: x.bound, rows, best: ask.best || ask.logits, logits: ask.logits, top, taps: st.taps.is_some(), guest: key }, guest.as_ref())?;
             (0..self.layers()).try_for_each(|m| self.call(st, tier, (DRAFTS + m, m), all, all))
         })();

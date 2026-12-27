@@ -626,12 +626,10 @@ impl<'a> Nemo<'a> {
                 return Ok(Some(toks.len()));
             }
             if stop() {
-                // what comes next has the cards to itself, and its time is its own (WM_NEMO_ALONE_AFTER=0: it starts behind what is still launched)
+                // what comes next has the cards to itself, and its time is its own (starting it behind what is still launched wins nothing, NM131)
                 for c in 0..2 {
-                    if cu::on("WM_NEMO_ALONE_AFTER") {
-                        self.on(c)?;
-                        cu::stream_synchronize().map_err(e)?;
-                    }
+                    self.on(c)?;
+                    cu::stream_synchronize().map_err(e)?;
                 }
                 (p.waited, p.paused) = (true, true);
                 st.piece = Some(Box::new(p));

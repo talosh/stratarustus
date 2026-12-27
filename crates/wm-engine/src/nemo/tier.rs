@@ -485,9 +485,8 @@ impl Tier {
         }
         self.tokens += rows as f32;
         self.arrivals()?;
-        // WM_NEMO_STAY=0: what a reply needs may replace others beside a waiting piece too
-        if self.busy.load(Acquire) > 0 && cu::on("WM_NEMO_STAY") {
-            // only empty places are filled
+        if self.busy.load(Acquire) > 0 {
+            // beside a waiting piece only empty places are filled: replacing others there costs 5 % (NM132)
             return self.fill(REFILL);
         }
         // the least valuable residents make room for what this window will copy

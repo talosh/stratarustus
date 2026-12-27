@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Background sessions of the NemoChonk engine through the serve protocol (NM46): jobs while idle and beside a reply, adoption, parking, slots given back.
 # bg_check.py [CONTEXT]
-import glob, math, os, queue, shutil, subprocess, sys, threading, time
+import atexit, glob, math, os, queue, shutil, subprocess, sys, threading, time
 R = "/nvme/strata-nemochonk"; M = R + "/models/unsloth-q8kxl"; CTX = sys.argv[1] if len(sys.argv) > 1 else "32768"
 shutil.copyfile(R + "/runs/uses-frozen.f32", R + "/scratch/uses-bg.f32")
 env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES="1,2", WM_NVLINK="0", WM_NEMO_CARD_MIB="16384", WM_NEMO_KEEP="/dev/shm/nemo-q8kxl.experts", WM_NEMO_USES=R + "/scratch/uses-bg.f32")
@@ -18,8 +18,10 @@ def reader():
     with jobs: J["gone"] = 1; jobs.notify_all()
 threading.Thread(target=reader, daemon=True).start()
 def line(t=100): return Q.get(timeout=t)
-# behind another model the kept experts come out of swap first
-while not line(400).startswith("READY"): pass
+# whatever happens, no engine stays behind: the next check would find the cards full
+atexit.register(lambda: p.poll() is None and p.kill())
+# behind another model the kept experts come out of swap first, and locking them took 433 s once
+while not line(900).startswith("READY"): pass
 def send(s): p.stdin.write(s + "\n"); p.stdin.flush()
 bad = 0
 def check(what, ok):
