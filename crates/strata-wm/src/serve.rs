@@ -673,6 +673,17 @@ fn spec_sample(temperature: f32) -> bool {
     static V: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     V.get_or_init(|| std::env::var("WM_SPEC_SAMPLE").ok().map(|v| v != "0")).unwrap_or(temperature >= 0.95)
 }
+/// Whether a request's drafts are drawn.
+fn drawn_drafts(q: &Req) -> bool {
+    !q.greedy() && q.spec.unwrap_or_else(|| spec_sample(q.temperature))
+}
+/// T035: the requests that drafts are drawn as, the server's own (`Drafts`) and those the engine makes inside its windows: the request's cuts, its temperature scaled by `draft_t` or
+/// WM_DRAFT_T. What the engine draws is kept most often from a slightly sharper distribution than the drafter's own (NM113).
+fn drafts_as(q: &Req, inside: bool) -> (Option<Req>, Option<Req>) {
+    static DT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let r = drawn_drafts(q).then(|| Req { temperature: q.temperature * q.draft_t.unwrap_or_else(|| envf_once(&DT, "WM_DRAFT_T", if inside { 0.8 } else { 1.0 })), ..q.clone() });
+    if inside { (None, r) } else { (r, None) }
+}
 /// T043: the lossy acceptance threshold of requests that name none (`WM_SPEC_LENIENT`, 0: exact).
 fn lenient_default() -> f32 {
     static LN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -709,6 +720,8 @@ struct Spec<'a> {
     lenient: f64,
     /// temperature the drafts were drawn at (for `WM_SPEC_LOG`)
     draft_temp: f32,
+    /// drafts that the engine makes inside its windows are drawn as this request draws (NM113); none: they are the drafter's best ones
+    draws: Option<&'a Req>,
 }
 impl Spec<'_> {
     /// One window over `win` = the last token and its drafts (or, with `own` > 0, up to that many the engine drafts itself, which are added to `win`): the emitted tokens (accepted drafts, then the correction
@@ -721,7 +734,7 @@ impl Spec<'_> {
         let mut rows_lp = vec![];
         if self.fast {
             let p = if own > 0 {
-                let (w, p, _) = en.window_drafting(st, win[0], own, Want::Best)?;
+                let (w, p, _) = en.window_drafting(st, win[0], own, Want::Best, None)?;
                 *win = w;
                 p
             } else {
@@ -737,12 +750,16 @@ impl Spec<'_> {
             let tf = Instant::now();
             // the penalty window grows by up to win.len() - 1 accepted drafts within the window
             let kw = if self.dev_top { (dev_k(q, seq) + if q.has_penalty() { win.len().max(own + 1) } else { 0 }).min(wm_engine::TOPK_MAX) } else { 0 };
+            let mut drawing = sample::Drawing::default();
             let (rows, trows) = if own > 0 {
-                let (w, _, r) = en.window_drafting(st, win[0], own, if self.dev_top { Want::Top(kw) } else { Want::All })?;
+                let mut choose = |top: &[(f32, u32)], best: f32| drawing.next(dist_top(&top[..top.len().min(q.top_k.clamp(1, 64))], self.draws.unwrap_or(q)), best, rng);
+                let by = if self.draws.is_some() { Some(&mut choose as wm_engine::nemo::Choose) } else { None };
+                let (w, _, r) = en.window_drafting(st, win[0], own, if self.dev_top { Want::Top(kw) } else { Want::All }, by)?;
                 *win = w;
                 if self.dev_top { (vec![], r) } else { (r.into_iter().filter_map(|r| if let wm_engine::TopRow::Full(l) = r { Some(l) } else { None }).collect(), vec![]) }
             } else if self.dev_top { (vec![], en.forward_window_topk(st, win, kw)?) } else { (en.forward_window_pending(st, win)?, vec![]) };
             let (win, drafts) = (&win[..], &win[1..]);
+            let qd_all = if drawing.from.is_empty() { qd_all } else { &drawing.from[..] };
             let th = Instant::now();
             prof[0] += (th - tf).as_secs_f64() * 1e3;
             prof[3] += win.len() as f64;
@@ -1332,9 +1349,7 @@ impl Server<'_> {
             finish = "stop";
         }
         let mut nd = Drafts::default();
-        // T035: the request the drafts are drawn for: its temperature and cuts, the temperature scaled by WM_DRAFT_T
-        static DT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        let dq = (!q.greedy() && !self.en.drafts_inside() && q.spec.unwrap_or_else(|| spec_sample(q.temperature))).then(|| Req { temperature: q.temperature * q.draft_t.unwrap_or_else(|| envf_once(&DT, "WM_DRAFT_T", 1.0)), ..q.clone() });
+        let (dq, dr) = drafts_as(&q, self.en.drafts_inside());
         let mut spec_log = std::env::var("WM_SPEC_LOG").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
         // V1: WM_VISION_MTP=0 decodes picture requests without drafts (MTP stays exact either way: drafts are verified)
         let mut lim = Limits::of(&q, dq.is_some(), self.depth, self.chain_min);
@@ -1420,7 +1435,7 @@ impl Server<'_> {
             }
             let mut win = vec![cur];
             win.extend_from_slice(&drafts);
-            let spec = Spec { q: &q, fast, dev_top, lp, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature) };
+            let spec = Spec { q: &q, fast, dev_top, lp, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature), draws: dr.as_ref() };
             let (toks, rows) = spec.window(&self.en, &mut st, &mut win, own, &seq, &nd.qd, &mut rng, &mut ln, &mut spec_log, &mut prof)?;
             rows_lp = rows;
             let keep = toks.len(); // row j predicts toks[j]; rows 0..keep are fed

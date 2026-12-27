@@ -1851,7 +1851,7 @@ int nemo_mul8(const uint32_t* w, const uint8_t* sc, float* y, int rows, uint32_t
     else mul8_k<8, 2, false><<<n, 256, 0, AT(s)>>>(a, b, (const uint4*) p, e, k, t);
     return (int) cudaGetLastError();
 }
-// nemo_mul8 of a matrix with 3072 rows, not rounded, and nemo_xwrite of its results in one launch; own: as tx, in this card's memory. t <= 8
+// nemo_mul8 of a matrix with 3072 rows, not rounded, and nemo_xwrite of its results in one launch; own: as tx, in this card's memory. t <= 8, also because its first t blocks wait (split.cuh)
 int nemo_mulx(const uint32_t* w, const uint8_t* sc, uint32_t base, uint32_t* p, int k, int t, float* h, float* own, float* tx, const float* rx, int* late, int mark, const float* u, const float* keep, const float* wr,
               const void* next, int n, float eps, const int* gate, const int* step, int call, void* s) {
     if (k % 256 || t < 1 || t > 8 || n < 0 || n > 2) return (int) cudaErrorInvalidValue;

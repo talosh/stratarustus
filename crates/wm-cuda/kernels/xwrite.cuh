@@ -20,11 +20,9 @@ struct Gate {
 __device__ __forceinline__ void through(const Gate& g, int* late) {
     if (!g.at) return;
     const int want = g.step[1] * 64 + g.call;
+    long long since = 0;
     for (int n = 1; *(const volatile int*) g.at != want; ++n)
-        if ((n & 4095) == 0 && (n >= XTRIES || *(volatile int*) late)) {
-            *late = 1;
-            break;
-        }
+        if (xover(n, since, late, 16 + g.call)) break;
     __threadfence();
 }
 // four values behind a gate, past the L1

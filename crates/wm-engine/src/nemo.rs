@@ -571,6 +571,8 @@ struct Side {
     wide: Fb,
     most: DeviceBuffer<i32>,
     best: Fb,
+    /// likely tokens after each pass of the drafter, as `k::best` writes them
+    list_h: PinnedHost<f32>,
     /// `k::topk`: scratch, rows with a NaN, the lists
     top_ws: DeviceBuffer<i32>,
     top_bad: DeviceBuffer<i32>,
@@ -587,8 +589,8 @@ struct Side {
 /// What a captured graph does, at positions below `bound`.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Key {
-    /// pass `p` of the drafter: the first catches up on `pairs` rows, the others read one draft; `next`: it makes one
-    Draft { bound: usize, p: usize, pairs: usize, next: bool },
+    /// pass `p` of the drafter: the first catches up on `pairs` rows, the others read one draft; `next`: it makes one; `list`: the host chooses it (`Choose`)
+    Draft { bound: usize, p: usize, pairs: usize, next: bool, list: bool },
     /// the model over `rows` tokens; with the head, with the logits copied to the host, with taps
     Model { bound: usize, rows: usize, best: bool, logits: bool, top: usize, taps: bool },
 }
@@ -611,6 +613,11 @@ pub struct Ask {
     /// the most likely tokens after each row, at least this many (at most `TOP_MAX`)
     pub top: usize,
 }
+/// Chooses a draft (NM113): from the drafter's likely tokens (logit, token; largest first) and its probability of the first the token, or none to end the drafts here, and whether
+/// another one may follow it.
+pub type Choose<'a> = &'a mut dyn FnMut(&[(f32, u32)], f32) -> (Option<u32>, bool);
+/// Tokens less likely than the drafter's best by more than e to this are not offered.
+const OFFER: f32 = 12.0;
 /// Longest list of likely tokens a window returns.
 pub const TOP_MAX: usize = 128;
 /// The list lengths graphs are captured for.
@@ -802,6 +809,7 @@ fn lay(cd: &Card, peer: bool, cap: usize, a: &Arena) -> R<Side> {
         head: a.f(WIN * VOCAB / 2)?,
         wide: a.f(WIN * VOCAB / 2)?,
         most: a.of(0, k::MOST)?,
+        list_h: a.pin(DRAFTS * 4 * k::RUNS)?,
         top_ws: a.of(0, cu::topk_ws_len(WIN))?,
         top_bad: a.of(0, WIN)?,
         top_bad_h: a.pin(WIN)?,
@@ -1001,7 +1009,9 @@ impl<'a> Nemo<'a> {
     /// Tests: what makes both cards measure like smaller ones, until dropped or for `ms`.
     fn weigh(&self, ms: i64) -> R<[Option<k::Weight<'_>>; 2]> {
         let on = |c: usize| self.ballast[c].as_ref().map(|b| self.on(c).and_then(|_| b.hold(ms).map_err(e))).transpose();
-        Ok([on(0)?, on(1)?])
+        let w = [on(0)?, on(1)?];
+        w.iter().flatten().for_each(|w| w.settle());
+        Ok(w)
     }
     /// The model's MoE layers, without the drafter's.
     fn layers(&self) -> usize {
@@ -1015,7 +1025,7 @@ impl<'a> Nemo<'a> {
         // SAFETY: all buffers belong to the engine or the state, which keep them as long as the graph; the sizes are the kernels'
         let r = unsafe {
             match key {
-                Key::Draft { bound, p, pairs, next } => Pass::new(self, st, c, bound, table, Some(p)).pass(st, p, pairs, next),
+                Key::Draft { bound, p, pairs, next, list } => Pass::new(self, st, c, bound, table, Some(p)).pass(st, p, pairs, next, list),
                 Key::Model { bound, rows, best, logits, top, taps } => Pass::new(self, st, c, bound, table, None).body(st, rows, best, logits, top, taps),
             }
         };
@@ -1133,14 +1143,14 @@ impl<'a> Nemo<'a> {
         first
     }
     /// The drafter catches up on `pairs` rows (`fill` with those that mean nothing) and drafts at most `most` tokens behind the window's only given one, as many as seem worth a
-    /// row; returns how many, and how many passes it took.
-    fn drafts(&self, st: &mut State, tier: &mut tier::Tier, bound: usize, (pairs, fill): (usize, usize), most: usize) -> R<(usize, usize)> {
+    /// row or as `by` says, which then chooses them; returns how many, and how many passes it took.
+    fn drafts(&self, st: &mut State, tier: &mut tier::Tier, bound: usize, (pairs, fill): (usize, usize), most: usize, names: &names::Names, mut by: Option<Choose>) -> R<(usize, usize)> {
         let (mut n, mut ran, mut all) = (0, 0, 1.0);
         for p in 0..most.max(1) {
             ran += 1;
             st.prob_h.as_mut_slice()[p] = -1.0;
             let (rows, live) = if p == 0 { (fill, pairs) } else { (1, 1) };
-            self.launch(st, tier, Key::Draft { bound, p, pairs: rows, next: most > 0 })?;
+            self.launch(st, tier, Key::Draft { bound, p, pairs: rows, next: most > 0, list: by.is_some() })?;
             st.marks ^= (1 << rows) - 1;
             self.call(st, tier, (p, self.layers()), rows, live)?;
             if most == 0 {
@@ -1162,6 +1172,18 @@ impl<'a> Nemo<'a> {
             };
             std::sync::atomic::fence(Acquire);
             st.time[1] += t0.elapsed().as_secs_f64();
+            if let Some(by) = &mut by {
+                let list = self.choices(st, p, names)?;
+                let (Some(t), more) = (if list.is_empty() { (None, false) } else { by(&list, q) }) else { break };
+                // where the next pass and the window read it
+                st.draft_h.as_mut_slice()[p] = t as i32;
+                st.ints.as_mut_slice()[TOKENS + 1 + p] = t as i32;
+                n = p + 1;
+                if !more {
+                    break;
+                }
+                continue;
+            }
             all *= q;
             // also ends here when `q` is not a number
             if !(all >= st.cuts[0]) {
@@ -1174,6 +1196,33 @@ impl<'a> Nemo<'a> {
         }
         Ok((n, ran))
     }
+    /// The drafter's likely tokens after its pass `p`: the best two of each run of both cards' scores, largest first.
+    fn choices(&self, st: &State, p: usize, names: &names::Names) -> R<Vec<(f32, u32)>> {
+        let (mut v, since) = (Vec::with_capacity(4 * k::RUNS), Instant::now());
+        for c in 0..2 {
+            let (at, extra) = (mp(&st.side[c].list_h, p * 4 * k::RUNS) as *const u32, self.cards[c].head.extra());
+            let token = |i: usize| if i < extra { names.token(c, i) } else { (c * COMMON + i - extra) as u32 };
+            for r in 0..k::RUNS {
+                // SAFETY: inside the list. A card writes a run's four words at once, the last one says for which window
+                let word = |i: usize| unsafe { at.add(4 * r + i).read_volatile() };
+                let mut n = 0u32;
+                while word(3) != st.seq as u32 {
+                    std::hint::spin_loop();
+                    n += 1;
+                    if n % 65536 == 0 && since.elapsed().as_secs() >= 5 {
+                        return Err(format!("no likely tokens from pass {p} on card {c} within 5 s"));
+                    }
+                }
+                std::sync::atomic::fence(Acquire);
+                let places = word(2) as usize;
+                v.extend([(f32::from_bits(word(0)), token(places & 0xffff)), (f32::from_bits(word(1)), token(places >> 16))]);
+            }
+        }
+        let best = v.iter().fold(f32::NEG_INFINITY, |m, x| m.max(x.0));
+        v.retain(|x| x.0 >= best - OFFER);
+        v.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        Ok(v)
+    }
     /// Feed one token; its logits when `head` (else empty).
     pub fn forward(&self, st: &mut State, token: u32, head: bool) -> R<Vec<f32>> {
         let w = self.window(st, &[token], Ask { logits: head, ..Ask::default() })?;
@@ -1183,6 +1232,10 @@ impl<'a> Nemo<'a> {
     /// Feed `given` tokens and as many drafts behind them as asked for (fewer when the drafter has nothing to go on or the conversation is nearly full), at most
     /// `WIN` in all. `State::keep` must follow.
     pub fn window(&self, st: &mut State, given: &[u32], ask: Ask) -> R<Window> {
+        self.window_by(st, given, ask, None)
+    }
+    /// The same with drafts that `by` chooses.
+    pub fn window_by(&self, st: &mut State, given: &[u32], ask: Ask, by: Option<Choose>) -> R<Window> {
         self.unpark(st)?;
         let kept = st.kept.ok_or("the last window's rows were not kept or dropped")?;
         self.grow(st, st.pos + WIN)?;
@@ -1241,7 +1294,7 @@ impl<'a> Nemo<'a> {
             }
             if pairs > 0 {
                 let n;
-                (n, passes) = self.drafts(st, tier, bound, (pairs, fill), most)?;
+                (n, passes) = self.drafts(st, tier, bound, (pairs, fill), most, &names, by)?;
                 tokens.extend(st.draft_h.as_slice()[..n].iter().map(|&t| t as u32));
                 tier.more(n);
             }
@@ -1268,9 +1321,17 @@ impl<'a> Nemo<'a> {
         while let Some(j) = st.unread.pop() {
             st.inner_h.as_mut_slice()[j * k::RECORDS * k::RECORD..][..k::RECORDS * k::RECORD].fill(!0);
         }
-        ran?;
-        if atom(&st.late, 0).load(Acquire) != 0 {
-            return Err("a card waited too long for the other one or for the CPU".into());
+        // what a card gave up waiting for comes before what the host missed: from there on both cards run through and write over what the host still reads
+        let late = match atom(&st.late, 0).load(Acquire) {
+            0 => None,
+            1 => Some("for the other card's values".into()),
+            2 => Some("for the CPU's part of an expert".into()),
+            n => Some(format!("for its own experts in MoE call {}", n - 16)),
+        };
+        match (late, ran) {
+            (None, ran) => ran?,
+            (Some(l), Ok(())) => return Err(format!("a card waited too long {l}")),
+            (Some(l), Err(m)) => return Err(format!("a card waited too long {l}; {m}")),
         }
         st.time[3] += t3.elapsed().as_secs_f64();
         st.time[4] += (t1 - t0).as_secs_f64();
@@ -1503,8 +1564,10 @@ impl<'a> Pass<'a> {
         k::product(m, i, part, DIM, t, false)?;
         k::xwrite(h, part, to, from, self.late, mark, u, keep, write, then.as_ptr(), then.len() as i32, t, EPS, gate.0, gate.1, gate.2)
     }
-    /// One run of the drafter over `t` pairs (hidden states `h`, tokens `tok`); with `next`, its choice after row `pick` goes there and to the host.
-    unsafe fn draft(&mut self, st: &mut State, step: *const i32, tok: *const i32, h: *const f32, t: i32, pick: *const i32, next: Option<(*mut i32, (*mut i32, *mut f32))>) -> cu::Result<()> {
+    /// One run of the drafter over `t` pairs (hidden states `h`, tokens `tok`); with `next`, its choice after row `pick` goes there and to the host, with `list` its likely tokens too, to
+    /// that place in `list_h`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draft(&mut self, st: &mut State, step: *const i32, tok: *const i32, h: *const f32, t: i32, pick: *const i32, next: Option<(*mut i32, (*mut i32, *mut f32))>, list: Option<usize>) -> cu::Result<()> {
         let en = self.en;
         let d = en.cards[self.c].draft.as_ref().unwrap();
         let (marks, (to, from, _)) = (step.add(2), self.place(false));
@@ -1543,12 +1606,12 @@ impl<'a> Pass<'a> {
             let (head, extra) = (&en.cards[self.c].head, en.cards[self.c].head.extra());
             head.run(s.dh.as_ptr(), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), 0, extra + COMMON, 1, 1, wide)?;
             let (to, from) = self.last();
-            k::best(s.head.as_ptr(), (extra + COMMON) as i32, self.c as i32, COMMON as i32, (VOCAB / 2) as i32, head.names(), extra as i32, s.best.as_mut_ptr(), to, from, self.late, dev, if self.c == 0 { host.0 } else { null_mut() }, if self.c == 0 { host.1 } else { null_mut() }, 1)?;
+            k::best(s.head.as_ptr(), (extra + COMMON) as i32, self.c as i32, COMMON as i32, (VOCAB / 2) as i32, head.names(), extra as i32, s.best.as_mut_ptr(), to, from, self.late, dev, if self.c == 0 { host.0 } else { null_mut() }, if self.c == 0 { host.1 } else { null_mut() }, list.map_or(null_mut(), |i| mp(&s.list_h, i)), step.add(1), 1)?;
         }
         Ok(())
     }
     /// Pass `p` of the drafter, over `n` rows.
-    unsafe fn pass(mut self, st: &mut State, p: usize, n: usize, next: bool) -> R<()> {
+    unsafe fn pass(mut self, st: &mut State, p: usize, n: usize, next: bool, list: bool) -> R<()> {
         let c = self.c;
         if p == 0 {
             cu::copy_h2d_async(&mut st.side[c].step, &st.ints, 0, INTS).map_err(e)?;
@@ -1556,8 +1619,8 @@ impl<'a> Pass<'a> {
         let ints = st.side[c].step.as_mut_ptr();
         // drafts follow a single given token
         let next = next.then(|| (ints.add(TOKENS + 1 + p), (mp(&st.draft_h, p), mp(&st.prob_h, p))));
-        let (tok, h) = if p == 0 { (ints.add(PAIRS), st.side[c].fin.as_ptr()) } else { (ints.add(TOKENS + p), st.side[c].dh.as_ptr()) };
-        self.draft(st, ints.add(3 * (p + 1)), tok, h, n as i32, ints.add(PICK), next).map_err(e)
+        let (tok, h) = if p == 0 { (ints.add(PAIRS), st.side[c].fin.as_ptr()) } else { (if list { mp(&st.ints, TOKENS + p) } else { ints.add(TOKENS + p) }, st.side[c].dh.as_ptr()) };
+        self.draft(st, ints.add(3 * (p + 1)), tok, h, n as i32, ints.add(PICK), next, list.then_some(p * 4 * k::RUNS)).map_err(e)
     }
     unsafe fn body(mut self, st: &mut State, rows: usize, best: bool, logits: bool, top: usize, taps: bool) -> R<()> {
         let (c, en, t) = (self.c, self.en, rows as i32);
@@ -1609,7 +1672,7 @@ impl<'a> Pass<'a> {
             }
             if best {
                 let (to, from) = self.last();
-                k::best(s.head.as_ptr(), half, c as i32, COMMON as i32, half, null(), 0, s.best.as_mut_ptr(), to, from, self.late, null_mut(), if c == 0 { mp(&st.best_h, 0) } else { null_mut() }, if c == 0 { mp(&st.sure_h, 0) } else { null_mut() }, t).map_err(e)?;
+                k::best(s.head.as_ptr(), half, c as i32, COMMON as i32, half, null(), 0, s.best.as_mut_ptr(), to, from, self.late, null_mut(), if c == 0 { mp(&st.best_h, 0) } else { null_mut() }, if c == 0 { mp(&st.sure_h, 0) } else { null_mut() }, null_mut(), null(), t).map_err(e)?;
             }
             if logits {
                 cu::copy_d2h_async(&s.head_h, 0, &s.head, rows * VOCAB / 2).map_err(e)?;

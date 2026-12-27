@@ -994,7 +994,7 @@ impl<'a> AnyEngine<'a> {
             (AnyEngine::Layers(en), AnyState::Layers(s)) => en.forward(s, token),
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward(s, token),
             (AnyEngine::Nemo(en), AnyState::Nemo(s)) => {
-                let row = en.step(s, &[token], 0, nemo::Want::All)?.2.remove(0);
+                let row = en.step(s, &[token], 0, nemo::Want::All, None)?.2.remove(0);
                 s.keep(1);
                 let TopRow::Full(logits) = row else { unreachable!() };
                 Ok(Step { logits, ..Default::default() })
@@ -1010,7 +1010,7 @@ impl<'a> AnyEngine<'a> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) if en.gpu_argmax => en.forward_greedy(s, token),
             (AnyEngine::Nemo(en), AnyState::Nemo(s)) => {
-                let t = en.step(s, &[token], 0, nemo::Want::Best)?.1[0];
+                let t = en.step(s, &[token], 0, nemo::Want::Best, None)?.1[0];
                 s.keep(1);
                 Ok(t)
             }
@@ -1028,7 +1028,7 @@ impl<'a> AnyEngine<'a> {
     pub fn forward_window_pending(&self, st: &mut AnyState, tokens: &[u32]) -> R<Vec<Vec<f32>>> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_window_pending(s, tokens),
-            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::All)?.2.into_iter().map(|r| if let TopRow::Full(l) = r { l } else { unreachable!() }).collect()),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::All, None)?.2.into_iter().map(|r| if let TopRow::Full(l) = r { l } else { unreachable!() }).collect()),
             _ => Err("verify windows need --tp".into()),
         }
     }
@@ -1037,7 +1037,7 @@ impl<'a> AnyEngine<'a> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_topk(s, token, k),
             (AnyEngine::Nemo(en), AnyState::Nemo(s)) => {
-                let r = en.step(s, &[token], 0, nemo::Want::Top(k))?.2.remove(0);
+                let r = en.step(s, &[token], 0, nemo::Want::Top(k), None)?.2.remove(0);
                 s.keep(1);
                 Ok(r)
             }
@@ -1056,7 +1056,7 @@ impl<'a> AnyEngine<'a> {
     pub fn forward_window_topk(&self, st: &mut AnyState, tokens: &[u32], k: usize) -> R<Vec<TopRow>> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_window_topk(s, tokens, k),
-            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::Top(k))?.2),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::Top(k), None)?.2),
             _ => Err("verify windows need --tp".into()),
         }
     }
@@ -1075,7 +1075,7 @@ impl<'a> AnyEngine<'a> {
     pub fn forward_window_greedy(&self, st: &mut AnyState, tokens: &[u32]) -> R<Vec<u32>> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_window_greedy(s, tokens),
-            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::Best)?.1),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::Best, None)?.1),
             _ => Err("verify windows need --tp".into()),
         }
     }
@@ -1088,10 +1088,10 @@ impl<'a> AnyEngine<'a> {
     pub fn drafts_inside(&self) -> bool {
         matches!(self, AnyEngine::Nemo(en) if en.has_drafter())
     }
-    /// A window of `cur` and up to `drafts` tokens the engine drafts behind it, left pending: its tokens, each row's best token or what `want` says.
-    pub fn window_drafting(&self, st: &mut AnyState, cur: u32, drafts: usize, want: nemo::Want) -> R<(Vec<u32>, Vec<u32>, Vec<TopRow>)> {
+    /// A window of `cur` and up to `drafts` tokens the engine drafts behind it, or `by` for it, left pending: its tokens, each row's best token or what `want` says.
+    pub fn window_drafting(&self, st: &mut AnyState, cur: u32, drafts: usize, want: nemo::Want, by: Option<nemo::Choose>) -> R<(Vec<u32>, Vec<u32>, Vec<TopRow>)> {
         match (self, st) {
-            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.step(s, &[cur], drafts, want),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.step(s, &[cur], drafts, want, by),
             _ => Err("this engine drafts between windows".into()),
         }
     }

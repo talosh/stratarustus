@@ -66,14 +66,14 @@ mod sys {
         pub fn nemo_both(a: *const u32, ax: *const i32, b: *const u32, bx: *const i32, o: *mut u32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_rms16(x: *const f32, packed: c_int, norm: *const f32, o: *mut u32, ex: *mut i32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_ln_rows(x: *const u32, ex: *const i32, w: *const f32, b: *const f32, o: *mut u32, oex: *mut i32, t: c_int, eps: f32, s: *mut c_void) -> c_int;
-        pub fn wm_ballast(stop: *const c_int, mine: c_int, m: *const c_void, bytes: u32, sms: c_int, cycles: c_int, most: i64, sink: *mut c_void, s: *mut c_void) -> c_int;
+        pub fn wm_ballast(stop: *const c_int, mine: c_int, m: *const c_void, bytes: u32, sms: c_int, cycles: c_int, most: i64, sink: *mut c_void, count: *mut c_int, here: *mut c_int, s: *mut c_void) -> c_int;
         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_enter(u: *const f32, ld: c_int, keys: *mut u16, vals: *mut u16, ik: *mut u16, kw: *const f32, kb: *const f32, x: *const f32, qw: *const f32, qb: *const f32, iw: *const u16, y: *mut f32,
                           p: *mut u32, hw: *mut f32, pos: *const i32, t: c_int, choose: c_int, eps: f32, s: *mut c_void) -> c_int;
         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int, gate: *const i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_open(gate: *mut i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, names: *const i32, extra: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, names: *const i32, extra: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, list: *mut f32, tag: *const i32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, more: *mut u32, s: *mut c_void) -> c_int;
         pub fn nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_attn(
@@ -195,6 +195,8 @@ impl Head {
         }
     }
 }
+/// Runs of the logits that `best` looks at (`BP` in kernels/nemo.cu).
+pub const RUNS: usize = 64;
 /// Values `Head::run` needs behind `most`.
 pub const MOST: usize = 8 + 8 * 4096;
 /// The `k` largest of each of `rows` rows of `n`, largest first, ties by lower index; a row with a NaN sets its `flag`.
@@ -408,6 +410,7 @@ pub const fn gdp_tmp(t: usize, nh: usize) -> usize {
 /// Tests only (kernels/ballast.cu): makes a card measure like a smaller one while a `Weight` is held. Needs CUDA_MODULE_LOADING=EAGER: loading a kernel waits for those that run.
 /// So do freeing memory and copies without a stream, which must not happen meanwhile.
 pub struct Ballast {
+    /// the run that is to end; the one all of whose blocks run
     stop: super::PinnedHost<i32>,
     m: super::DeviceBuffer<u32>,
     stream: *mut c_void,
@@ -425,18 +428,32 @@ impl Ballast {
     pub fn wanted() -> Result<Option<Ballast>> {
         let Ok(v) = std::env::var("WM_BALLAST") else { return Ok(None) };
         let (sms, gbps) = v.split_once(':').and_then(|(a, b)| Some((a.parse::<i32>().ok()?, b.parse::<f64>().ok()?))).expect("WM_BALLAST=SMS:GBPS");
-        let mut stop = super::PinnedHost::new(1)?;
-        stop.as_mut_slice()[0] = 0;
+        let mut stop = super::PinnedHost::new(2)?;
+        stop.as_mut_slice().fill(0);
+        let mut m = super::DeviceBuffer::new((64 << 20) / 4 + 1025)?;
+        m.zero_async()?;
+        super::stream_synchronize()?;
         // 16 bytes a thread each time; at about 1.8 GHz
         let cycles = (sms as f64 * 16384.0 / gbps * 1.8) as i32;
-        Ok(Some(Ballast { stop, m: super::DeviceBuffer::new((64 << 20) / 4 + 1024)?, stream: super::stream_new()?, sms, cycles, runs: Default::default() }))
+        Ok(Some(Ballast { stop, m, stream: super::stream_new()?, sms, cycles, runs: Default::default() }))
     }
     /// For at most `ms`, since much of what makes and ends graphs waits for every kernel. The card is the current one.
     pub fn hold(&self, ms: i64) -> Result<Weight<'_>> {
-        let (mine, m) = (self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, self.m.as_ptr());
+        let (mine, m, stop) = (self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, self.m.as_ptr(), self.stop.as_slice().as_ptr());
         // SAFETY: `self` outlives the kernel: `Weight` ends it, `drop` waits
-        ck(unsafe { sys::wm_ballast(self.stop.as_slice().as_ptr(), mine, m.cast(), 64 << 20, self.sms, self.cycles, ms * 1_800_000, m.add((64 << 20) / 4) as *mut c_void, self.stream) })?;
+        ck(unsafe { sys::wm_ballast(stop, mine, m.cast(), 64 << 20, self.sms, self.cycles, ms * 1_800_000, m.add((64 << 20) / 4) as *mut c_void, m.add((64 << 20) / 4 + 1024) as *mut c_int, stop.add(1) as *mut c_int, self.stream) })?;
         Ok(Weight(self, mine))
+    }
+}
+impl Weight<'_> {
+    /// Until it has all its SMs. Work that starts sooner can keep it from getting them, and then whatever comes behind both waits (NM114).
+    pub fn settle(&self) {
+        let t0 = std::time::Instant::now();
+        // SAFETY: the kernel writes it once per run
+        while unsafe { self.0.stop.as_slice().as_ptr().add(1).read_volatile() } < self.1 {
+            std::hint::spin_loop();
+            assert!(t0.elapsed().as_secs() < 5, "the ballast does not get its SMs");
+        }
     }
 }
 impl Drop for Weight<'_> {
@@ -802,8 +819,9 @@ wrap! {
     /// What the stream has made so far may be used by an `xwrite` or `xadd` of another one that names the same gate, step and call as this.
     open = nemo_open(gate: *mut i32, step: *const i32, call: c_int);
     /// Each row's best token over the first `n` of both cards' `half` logits (tokens: see the kernel), to `tok` and, with its probability, to `out` and
-    /// `prob` (host memory); either may be null.
-    best = nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, names: *const i32, extra: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, t: c_int);
+    /// `prob` (host memory); either may be null. `list`: null, or for one row 16 bytes in host memory for each of the [`RUNS`] runs of this card's logits: its best one, the best of
+    /// another thread, their places in 16 bits each, `*tag`.
+    best = nemo_best(y: *const f32, n: c_int, card: c_int, common: c_int, half: c_int, names: *const i32, extra: c_int, part: *mut f32, tx: *mut f32, rx: *mut f32, late: *mut i32, tok: *mut i32, out: *mut i32, prob: *mut f32, list: *mut f32, tag: *const i32, t: c_int);
     /// The same on the tensor cores, for keys below `SELECT_KEYS`: `score` t x (bound rounded up to 4), `tmp` `select_words(t)`; `more`: null, or `list_words(t)` for the choice from
     /// lists (NM79; the same keys).
     select_tc = nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, more: *mut u32);

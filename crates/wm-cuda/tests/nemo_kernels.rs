@@ -1,6 +1,6 @@
 //! L0: every NemoChonk kernel against `wm_ref::nemo`, on random data in the model's ranges. `WM_GPU_TESTS=1 WM_GPU=n`.
 use std::ptr::{null, null_mut};
-use wm_cuda::{gpu_tests_enabled, nemo as k, set_device, synchronize, DeviceBuffer, PinnedHost};
+use wm_cuda::{copy_h2d_on, gpu_tests_enabled, nemo as k, set_device, set_front, set_side, stream_new, stream_synchronize, synchronize, DeviceBuffer, Event, PinnedHost};
 use wm_ref::nemo as r;
 
 struct Rng(u64);
@@ -685,6 +685,89 @@ fn exchange_between_two_cards() {
     let _ = (a.as_mut_ptr(), b.as_mut_ptr());
 }
 
+/// NM114: a kernel that waits for the experts' branch does not keep the branch's kernels from starting. Two SMs share the split of their memory into L1 and shared memory, and where a
+/// block of a kernel with the small share waits, none of a kernel that needs the large one starts: without `beside` the branch is stuck once there is a waiting block for every pair. Only a card with
+/// few pairs shows it (an RTX 4000 has 18); WM_BALLAST does not make one of a larger card, as the ballast itself asks for the large share.
+#[test]
+fn others_start_beside_what_waits() {
+    let Some(mut g) = start(77) else { return };
+    const D: usize = r::DIM;
+    const T: usize = 16;
+    const N: usize = r::TOP;
+    const FF: usize = 2048;
+    const CALL: i32 = 3;
+    let turn = 9i32;
+    // everything a layer's experts need on one card, all of them there; the other card's share has come and the CPU has nothing to do
+    let mat = |rows: usize, cols: usize| k::Mat::new8(&vec![0u16; rows * cols], cols).unwrap();
+    let (gate_m, down, up) = (mat(r::EXPERTS, D), mat(r::LATENT, D), mat(D, r::LATENT));
+    let (xm, bias, norm) = (dev(&vec![0u32; k::wide_words(T)]), dev(&g.v(r::EXPERTS, 0.1)), dev(&vec![1f32; r::LATENT]));
+    let (pool, table) = (dev(&vec![0u8; r::EXPERTS * k::slot_bytes(FF)]), dev(&(0..r::EXPERTS as i32).map(|i| k::both(2 * i, 2 * i + 1)).collect::<Vec<_>>()));
+    let (mut logits, mut lat, mut w, mut slot) = (zeros(T * r::EXPERTS), zeros(T * r::LATENT), zeros(T * N), dev(&vec![0i32; 2 * T * N]));
+    let (mut a, mut part, mut ye, mut yn, mut sum) = (zeros(T * N * FF), zeros(T * N * 8 * r::LATENT), zeros(T * r::LATENT), dev(&vec![0u32; k::wide_words(T)]), zeros(T * D));
+    let (step, marks, ready) = (dev(&[0i32, turn]), dev(&[0i32]), dev(&[turn]));
+    let (mut to, from) = (dev(&vec![1i32; T * r::LATENT / k::PACKED]), dev(&vec![0i32; T * r::LATENT / k::PACKED]));
+    // launches it all; for each step an event behind it
+    let mut behind = |t: usize, gate: *mut i32, late: *mut i32| -> wm_cuda::Result<Vec<(&'static str, Event)>> {
+        let (t, step, y) = (t as i32, step.as_ptr(), k::In { x: null_mut(), p: yn.as_mut_ptr() });
+        let mut v = vec![];
+        let mut mark = |what| Event::new().and_then(|e| e.record().map(|_| v.push((what, e))));
+        unsafe {
+            set_front(true);
+            k::products((&gate_m, logits.as_mut_ptr(), false), (&down, lat.as_mut_ptr(), true), k::In { x: null_mut(), p: xm.as_ptr() as *mut u32 }, t)?;
+            mark("gate and down")?;
+            k::routes(logits.as_ptr(), bias.as_ptr(), w.as_mut_ptr(), t, lat.as_ptr(), step, table.as_ptr(), slot.as_mut_ptr(), null_mut(), null_mut(), null_mut())?;
+            mark("routing")?;
+            let there = Event::new()?;
+            there.record()?;
+            k::ahead(pool.as_ptr(), slot.as_ptr(), lat.as_ptr(), a.as_mut_ptr(), FF as i32, t, step, null_mut(), 0, CALL)?;
+            mark("the first W1")?;
+            set_front(false);
+            set_side(true);
+            there.wait()?;
+            k::experts(pool.as_ptr(), slot.as_ptr(), lat.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), FF as i32, t, step, null_mut(), 0, CALL)?;
+            mark("W1 and W2")?;
+            k::weigh(part.as_ptr(), slot.as_ptr(), w.as_ptr(), ye.as_mut_ptr(), t, to.as_mut_ptr().cast(), 0, marks.as_ptr())?;
+            mark("the sum")?;
+            k::gather(ye.as_ptr(), null_mut(), from.as_ptr().cast(), late, 0, marks.as_ptr(), slot.as_ptr(), step, ready.as_ptr(), null(), norm.as_ptr(), y.x, y.p, t, 1e-5)?;
+            mark("gathering")?;
+            k::product(&up, y, sum.as_mut_ptr(), D, t, true)?;
+            mark("up")?;
+            k::open(gate, step, CALL)?;
+            mark("the gate")?;
+            set_side(false);
+        }
+        Ok(v)
+    };
+    // the first launch of a kernel also loads it, which waits for those that run (in a window all are there since it was captured): all of them once with the gate open
+    let (mut stuck, aside, mut key) = (false, stream_new().unwrap(), PinnedHost::<i32>::new(1).unwrap());
+    key.as_mut_slice()[0] = turn * 64 + CALL;
+    let rows = [2, 3, 4, 6, 7, 8, 9, 12, T];
+    for (t, open) in rows.iter().map(|&t| (t, true)).chain(rows.iter().chain(&rows).map(|&t| (t, false))) {
+        let (mut gate, mut late) = (dev(&[if open { turn * 64 + CALL } else { 0 }]), dev(&[0i32]));
+        let (own, mut sums, mut out, theirs) = (dev(&g.v(t * D, 1.0)), zeros(t * D), dev(&vec![1i32; t * D / k::PACKED]), dev(&vec![0i32; t * D / k::PACKED]));
+        // the experts must not follow anything on this stream, or they would wait for the kernel that waits for them
+        synchronize().unwrap();
+        // the drafter's catching up: three blocks a row, the most that ever wait
+        unsafe { k::xadd(sums.as_mut_ptr(), own.as_ptr(), out.as_mut_ptr().cast(), theirs.as_ptr().cast(), late.as_mut_ptr(), marks.as_ptr(), null(), 1, t as i32, gate.as_ptr(), step.as_ptr(), CALL).unwrap() };
+        let end = Event::new().unwrap();
+        end.record().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(open || !end.reached().unwrap(), "it does not wait");
+        let t0 = std::time::Instant::now();
+        let steps = behind(t, gate.as_mut_ptr(), late.as_mut_ptr()).unwrap();
+        while !steps.last().unwrap().1.reached().unwrap() && t0.elapsed().as_millis() < if open { 5000 } else { 50 } {}
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let not: Vec<&str> = steps.iter().filter(|s| !s.1.reached().unwrap()).map(|s| s.0).collect();
+        // on a stream of its own, since a stuck one takes nothing more
+        copy_h2d_on(aside, &mut gate, &key, 0, 1).unwrap();
+        synchronize().unwrap();
+        println!("the experts of {t} rows beside {} {} blocks: {ms:.2} ms, not done {not:?}", 3 * t, if open { "other" } else { "waiting" });
+        stuck |= !not.is_empty();
+        assert_eq!(late.to_vec().unwrap(), [0], "a wait ran out");
+    }
+    assert!(!stuck, "what waits keeps what it waits for from starting");
+}
+
 /// NM106: the last product of a mixer or feed-forward and its exchange in one launch leave the same bits as the two of their own, also where it writes the next product's inputs over its
 /// own and adds what another stream has made.
 #[test]
@@ -814,6 +897,39 @@ fn output_layer_in_two_passes() {
                 assert!(if all { far == 0 } else { i > 0 || top_k > 1 || far > some / 2 });
                 assert!((0..some).all(|r| (y[r] - want[r]).abs() <= wide[r]), "outside the bound");
             }
+        }
+    }
+}
+/// What `best` tells the host for drafts it draws: of each run of the logits the best and the best of another thread; and that asking for them changes nothing else.
+#[test]
+fn likely_tokens_for_the_host() {
+    let Some(mut g) = start(91) else { return };
+    const N: usize = 40960;
+    let run = N / k::RUNS;
+    for round in 0..3 {
+        let mut y = g.v(N, 12.0);
+        // the best two of a run in one thread; the same value twice, in one thread and in two; all of a run the same
+        (y[5 * run + 3], y[5 * run + 259], y[5 * run + 17]) = (30.0, 29.0, 28.0);
+        (y[9 * run + 300], y[9 * run + 44], y[11 * run + 90], y[11 * run + 41]) = (27.0, 27.0, 26.0, 26.0);
+        y[13 * run..14 * run].fill(-3.0);
+        let (d, tag) = (dev(&y), dev(&[1000 + round]));
+        let (mut part, mut x, mut late) = (zeros(4 * k::RUNS), zeros(4), dev(&[0i32]));
+        let (mut out, mut prob, mut list) = (PinnedHost::<i32>::new(2).unwrap(), PinnedHost::<f32>::new(2).unwrap(), PinnedHost::<f32>::new(4 * k::RUNS).unwrap());
+        for (i, list) in [null_mut(), list.as_mut_slice().as_mut_ptr()].into_iter().enumerate() {
+            // the other card's best is this one's
+            let x = x.as_mut_ptr();
+            let (out, prob) = (out.as_mut_slice()[i..].as_mut_ptr(), prob.as_mut_slice()[i..].as_mut_ptr());
+            unsafe { k::best(d.as_ptr(), N as i32, 0, 32768, 131072, null(), 0, part.as_mut_ptr(), x, x, late.as_mut_ptr(), null_mut(), out, prob, list, tag.as_ptr(), 1).unwrap() };
+        }
+        wm_cuda::stream_synchronize().unwrap();
+        let first = |a: usize, b: usize| if y[b] > y[a] { b } else { a };
+        assert_eq!(out.as_slice(), &[(0..N).reduce(first).unwrap() as i32; 2]);
+        assert_eq!(prob.as_slice()[0].to_bits(), prob.as_slice()[1].to_bits());
+        for r in 0..k::RUNS {
+            let a = (r * run..(r + 1) * run).reduce(first).unwrap();
+            let b = (r * run..(r + 1) * run).filter(|i| (i - r * run) % 256 != (a - r * run) % 256).reduce(first).unwrap();
+            let got: Vec<u32> = list.as_slice()[4 * r..][..4].iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, [y[a].to_bits(), y[b].to_bits(), (a | b << 16) as u32, 1000 + round as u32], "run {r}: places {a} and {b}");
         }
     }
 }

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# recorded texts written again with sampled windows, settings in turn on the same texts: force.sh SUFFIX ROUNDS "A=1 B=2,A=3 B=4" (every set names all its variables)
+cd /nvme/strata-nemochonk; M=models/unsloth-q8kxl; B=$1 R=$2 S=$3; U=$(mktemp); trap 'rm -f $U' EXIT; cp runs/uses-frozen.f32 $U; P=(); while read -r n ids; do P+=(--ids "$ids"); done < runs/yield1.ids
+WM_NEMO_FORCE=runs/qrec.bin WM_NEMO_KEEP=/dev/shm/nemo-q8kxl.experts WM_NEMO_CARD_MIB=${MIB:-16384} WM_NVLINK=0 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,2 bin/nemo_run.$B --uses $U --after 822,1339,1230,1654,41,41,33,57,34,41,45,31 --drafts 4 --rows 1 --rounds $R --sweep "$S" "${P[@]}" $M/NemoChonk*-0000?-of-00002.gguf $M/mtp-*.gguf 2>&1 | grep --line-buffered -E '^round|record|rror|panic|^.nemo. '

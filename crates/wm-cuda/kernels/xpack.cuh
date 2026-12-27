@@ -27,14 +27,22 @@ __device__ __forceinline__ void xunpack(int4 p, float* v) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) v[2 * i] = (float) (w[i] >> 18) * k, v[2 * i + 1] = (float) (w[i] << 14 >> 18) * k;
 }
+// Whether a wait that has looked `n` times is to end: long after the host gives up (5 s), which then lets go whatever waits for it and can say what was missing, or when another wait has
+// ended so. By the clock, since a look at this card's memory takes a quarter of the time of one at the host's. `what`: 1 the other card, 2 the CPU, 16 + n this card's MoE call n.
+__device__ __forceinline__ bool xover(int n, long long& since, int* late, int what) {
+    if (n & 4095) return false;
+    if (n == 4096) since = clock64();
+    if (*(volatile int*) late) return true;
+    if (clock64() - since < 20000000000ll) return false;
+    *(volatile int*) late = what;
+    return true;
+}
 // eight values once they carry `mark`; a wait that runs out: as in xrecv4
 __device__ __forceinline__ int4 xawait(const int4* p, int mark, int* late) {
+    long long since = 0;
     int4 v = xload4((const float*) p);
     for (int n = 1; ((v.x ^ mark) | (v.y ^ mark) | (v.z ^ mark) | (v.w ^ mark)) & 1; ++n) {
-        if ((n & 4095) == 0 && (n >= XTRIES || *(volatile int*) late)) {
-            *late = 1;
-            return make_int4(2, 6, 0, 0);   // zeros
-        }
+        if (xover(n, since, late, 1)) return make_int4(2, 6, 0, 0);   // zeros
         v = xload4((const float*) p);
     }
     return v;

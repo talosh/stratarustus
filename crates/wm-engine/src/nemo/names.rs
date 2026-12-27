@@ -35,6 +35,10 @@ impl Names {
             at: [at()?, at()?],
         })
     }
+    /// The token of place `i` on card `c`.
+    pub fn token(&self, c: usize, i: usize) -> u32 {
+        self.token[c][i]
+    }
     /// These tokens are part of a conversation.
     pub fn see(&mut self, toks: &[u32]) {
         for &t in toks.iter().filter(|&&t| self.n > 0 && t as usize >= 2 * COMMON && (t as usize) < VOCAB) {

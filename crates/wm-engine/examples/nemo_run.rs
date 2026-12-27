@@ -426,13 +426,15 @@ fn main() -> Result<(), String> {
         for (r, &d, set, (least, most)) in (0..rounds).flat_map(|r| drafts.iter().map(move |d| (r, d))).flat_map(|(r, d)| sets.iter().map(move |s| (r, d, *s))).flat_map(|(r, d, s)| copy.iter().map(move |&n| (r, d, s, n))) {
             if let Some(v) = set { en.tune(v[0], v[1], v[2] as usize, v.get(3).copied().unwrap_or(4.0)) }
             let (mut tok, mut sec, mut wins) = (0, 0.0, 0usize);
-            // WM_NEMO_SAMPLE=T:K:P: replies drawn at temperature T from the K most likely tokens, cut at P; "-": greedy; several with / between them: one a round, in turn
+            // WM_NEMO_SAMPLE=T:K:P:M: replies drawn at temperature T from the K most likely tokens, cut at P and at M times the most likely one; T:K:P:M:d: with drawn drafts; "-": greedy;
+            // several with / between them: one a round, in turn
             let how = std::env::var("WM_NEMO_SAMPLE").unwrap_or("-".into());
             let how = how.split('/').nth(r as usize % how.split('/').count()).unwrap();
             let cut = (how != "-").then(|| {
-                let v: Vec<f32> = how.split(':').map(|v| v.parse().expect("WM_NEMO_SAMPLE=T:K:P")).collect();
-                sample::Cut { temperature: v[0], top_k: v[1] as usize, top_p: v[2], min_p: 0.0 }
+                let v: Vec<f32> = how.split(':').take(4).map(|v| v.parse().expect("WM_NEMO_SAMPLE=T:K:P:M")).collect();
+                sample::Cut { temperature: v[0], top_k: v[1] as usize, top_p: v[2], min_p: v.get(3).copied().unwrap_or(0.0) }
             });
+            let draws = how.ends_with(":d");
             let mut rng = sample::Rng(1 + r as u64);
             for (p, ids) in prompts.iter().enumerate() {
                 let mut st = en.new_state(ctx)?;
@@ -467,9 +469,12 @@ fn main() -> Result<(), String> {
                     let copied = match &mut copier { Some(c) => c.next(&sizes), None => seen.next(most.clamp(1, WIN) - 1) };
                     let given: Vec<u32> = std::iter::once(next).chain(copied.iter().copied()).collect();
                     let t = Instant::now();
-                    let w = en.window(&mut st, &given, Ask { drafts: if copied.is_empty() { d as usize } else { 0 }, best: cut.is_none(), logits: false, top: cut.map_or(0, |c| c.top_k) })?;
+                    let mut drawing = sample::Drawing::default();
+                    let mut choose = |top: &[(f32, u32)], best: f32| drawing.next(sample::dist(top, cut.as_ref().unwrap()), best, &mut rng);
+                    let ask = Ask { drafts: if copied.is_empty() { d as usize } else { 0 }, best: cut.is_none(), logits: false, top: cut.map_or(0, |c| c.top_k) };
+                    let w = en.window_by(&mut st, &given, ask, if draws { Some(&mut choose) } else { None })?;
                     let took = match &cut {
-                        Some(c) => sample::accept(&w.tokens[1..w.rows], |i| sample::dist(&w.top[i], c), &mut rng),
+                        Some(c) => sample::accept(&w.tokens[1..w.rows], &drawing.from, |i| sample::dist(&w.top[i], c), &mut rng),
                         None => {
                             let a = w.accepted(1);
                             w.tokens[1..=a].iter().copied().chain([w.best[a]]).collect()

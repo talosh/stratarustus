@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include "cc.cuh"
+#include "split.cuh"
 #include "xwrite.cuh"
 #include "in8.cuh"
 #include "ex2.cuh"
@@ -1026,11 +1027,9 @@ __global__ void __launch_bounds__(96) gather_k(const float* __restrict__ ye, int
         for (int i = 0; i < TOP; ++i) c |= slot[row * TOP + i] < 0;
         if (c) {
             const int want = step[1];
+            long long since = 0;
             for (int n = 1; *ready != want; ++n)
-                if ((n & 4095) == 0 && (n >= XTRIES || *(volatile int*) late)) {
-                    *late = 1;
-                    break;
-                }
+                if (xover(n, since, late, 2)) break;
             __threadfence_system();
         }
         cold = c;
@@ -1090,10 +1089,11 @@ __global__ void __launch_bounds__(128) xadd_k(float* __restrict__ r, const float
         r[8 * j + i] = first ? d[i] : bf(r[8 * j + i] + d[i]);
     }
 }
-// The best of each row's n values in runs of n / BP: part [t][BP] = value, index, sum of exp(v - value) over the run
+// The best of each row's n values in runs of n / BP: part [t][BP] = value, index, sum of exp(v - value) over the run.
+// `list` (for one row, in host memory, or null): each run's best value and the best one of another thread, their places in 16 bits each, `*tag`: 16 bytes that arrive at once
 constexpr int BP = 64;
 __device__ __forceinline__ bool better(float v, int i, float w, int j) { return v > w || (v == w && i < j); }
-__global__ void __launch_bounds__(256) best_k(const float* __restrict__ y, int n, float4* __restrict__ part) {
+__global__ void __launch_bounds__(256) best_k(const float* __restrict__ y, int n, float4* __restrict__ part, float4* __restrict__ list, const int* __restrict__ tag) {
     __shared__ float sv[8];
     __shared__ int si[8];
     const int run = n / BP, l = threadIdx.x;
@@ -1102,22 +1102,33 @@ __global__ void __launch_bounds__(256) best_k(const float* __restrict__ y, int n
     int at = 0x7fffffff;
     for (int i = l; i < run; i += 256)
         if (better(p[i], i, v, at)) v = p[i], at = i;
+    const auto most = [&](float& v, int& at) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const float w = __shfl_xor_sync(0xffffffffu, v, o);
-        const int j = __shfl_xor_sync(0xffffffffu, at, o);
-        if (better(w, j, v, at)) v = w, at = j;
-    }
-    if ((l & 31) == 0) sv[l >> 5] = v, si[l >> 5] = at;
-    __syncthreads();
-    v = sv[0], at = si[0];
-    for (int i = 1; i < 8; ++i)
-        if (better(sv[i], si[i], v, at)) v = sv[i], at = si[i];
-    __syncthreads();
+        for (int o = 16; o > 0; o >>= 1) {
+            const float w = __shfl_xor_sync(0xffffffffu, v, o);
+            const int j = __shfl_xor_sync(0xffffffffu, at, o);
+            if (better(w, j, v, at)) v = w, at = j;
+        }
+        if ((l & 31) == 0) sv[l >> 5] = v, si[l >> 5] = at;
+        __syncthreads();
+        v = sv[0], at = si[0];
+        for (int i = 1; i < 8; ++i)
+            if (better(sv[i], si[i], v, at)) v = sv[i], at = si[i];
+        __syncthreads();
+    };
+    float v2 = v;
+    int at2 = at;
+    most(v, at);
     float z = 0.f;
     for (int i = l; i < run; i += 256) z += __expf(p[i] - v);
     z = bsum(z, sv);
     if (l == 0) part[blockIdx.y * BP + blockIdx.x] = make_float4(v, __int_as_float(blockIdx.x * run + at), z, 0.f);
+    if (list) {
+        __syncthreads();
+        if (at2 == at) v2 = -INFINITY, at2 = 0x7fffffff;
+        most(v2, at2);
+        if (l == 0) xstore4((float*) (list + blockIdx.x), make_float4(v, v2, __int_as_float((blockIdx.x * run + at) | ((blockIdx.x * run + (at2 < run ? at2 : at)) << 16)), __int_as_float(*tag)));
+    }
 }
 // ... then of both cards' halves of the vocabulary: tok[row] (unless null); out[row] and its probability among these n x 2 tokens, prob[row], in host memory (unless null)
 __global__ void __launch_bounds__(BP) best_merge_k(const float4* __restrict__ part, int card, int common, int half, const int* __restrict__ names, int extra, float* tx, float* rx, int* late, int* tok, int* out, float* prob) {
@@ -1300,7 +1311,7 @@ int nemo_ahead(const uint8_t* pool, const int* slot, const float* x, float* a, i
     return (int) cudaGetLastError();
 }
 int nemo_gather(const float* ye, float* tx, const float* rx, int* late, int mark, const int* marks, const int* slot, const int* step, const int* ready, const float* miss, const float* norm, float* y, uint32_t* p, int t, float eps, void* s) {
-    gather_k<<<t, LAT / 8, 0, AT(s)>>>(ye, (int4*) tx, (const int4*) rx, late, mark, marks, slot, step, ready, miss, norm, y, p, t, eps);
+    gather_k<<<t, LAT / 8, beside(gather_k, LAT / 8, t), AT(s)>>>(ye, (int4*) tx, (const int4*) rx, late, mark, marks, slot, step, ready, miss, norm, y, p, t, eps);
     return (int) cudaGetLastError();
 }
 // `next`: the n <= 2 inputs that are read next
@@ -1308,7 +1319,7 @@ int nemo_xwrite(float* h, const float* part, float* tx, const float* rx, int* la
                 void* s) {
     if (n < 0 || n > 2) return (int) cudaErrorInvalidValue;
     const Next a = n > 0 ? ((const Next*) next)[0] : Next{}, b = n > 1 ? ((const Next*) next)[1] : Next{};
-#define XW(N) xwrite_k<N><<<t, 384, 0, AT(s)>>>(h, part, (int4*) tx, (const int4*) rx, late, mark, u, keep, wr, a, b, t, eps, Gate{gate, step, call})
+#define XW(N) xwrite_k<N><<<t, 384, beside(xwrite_k<N>, 384, t), AT(s)>>>(h, part, (int4*) tx, (const int4*) rx, late, mark, u, keep, wr, a, b, t, eps, Gate{gate, step, call})
     n == 0 ? XW(0) : n == 1 ? XW(1) : XW(2);
 #undef XW
     return (int) cudaGetLastError();
@@ -1322,15 +1333,16 @@ int nemo_open(int* gate, const int* step, int call, void* s) {
     return (int) cudaGetLastError();
 }
 int nemo_xadd(float* r, const float* part, float* tx, const float* rx, int* late, const int* marks, const float* u, int first, int t, const int* gate, const int* step, int call, void* s) {
-    xadd_k<<<3 * t, 128, 0, AT(s)>>>(r, part, (int4*) tx, (const int4*) rx, late, marks, u, first, Gate{gate, step, call});
+    xadd_k<<<3 * t, 128, beside(xadd_k, 128, 3 * t), AT(s)>>>(r, part, (int4*) tx, (const int4*) rx, late, marks, u, first, Gate{gate, step, call});
     return (int) cudaGetLastError();
 }
 // y [t][n], the first n of a card's `half` rows of the head: tokens card * common .. for the first `common` of them, then 2 common + card * (half - common) .. ;
 // part [t][64][4]
-int nemo_best(const float* y, int n, int card, int common, int half, const int* names, int extra, float* part, float* tx, float* rx, int* late, int* tok, int* out, float* prob, int t, void* s) {
-    if (n % BP) return (int) cudaErrorInvalidValue;
-    best_k<<<dim3(BP, t), 256, 0, AT(s)>>>(y, n, (float4*) part);
-    best_merge_k<<<t, BP, 0, AT(s)>>>((const float4*) part, card, common, half, names, extra, tx, rx, late, tok, out, prob);
+int nemo_best(const float* y, int n, int card, int common, int half, const int* names, int extra, float* part, float* tx, float* rx, int* late, int* tok, int* out, float* prob, float* list, const int* tag,
+              int t, void* s) {
+    if (n % BP || (list && (t > 1 || n > 65536))) return (int) cudaErrorInvalidValue;
+    best_k<<<dim3(BP, t), 256, 0, AT(s)>>>(y, n, (float4*) part, (float4*) list, tag);
+    best_merge_k<<<t, BP, beside(best_merge_k, BP, t), AT(s)>>>((const float4*) part, card, common, half, names, extra, tx, rx, late, tok, out, prob);
     return (int) cudaGetLastError();
 }
 }

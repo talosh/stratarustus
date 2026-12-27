@@ -785,7 +785,7 @@ impl Server<'_> {
         let st = &mut sess.st;
         let fast = q.fast();
         let dev_top = !fast && q.logprobs < 0 && std::env::var("WM_GPU_TOPK").as_deref() != Ok("0");
-        let dq = (!q.greedy() && q.spec.unwrap_or_else(|| spec_sample(q.temperature))).then(|| Req { temperature: q.temperature * q.draft_t.unwrap_or(1.0), ..q.clone() });
+        let (dq, dr) = drafts_as(q, en.drafts_inside());
         let mut lim = Limits::of(q, dq.is_some(), self.depth, self.chain_min);
         let inside = en.drafts_inside();
         if !(bg.cfg.spec && (inside || self.mtp && en.state_has_mtp(st))) {
@@ -822,7 +822,7 @@ impl Server<'_> {
             vec![tok]
         } else {
             let lenient = q.lenient.unwrap_or_else(|| if lang().nemo { 0.0 } else { lenient_default() }).clamp(0.0, 1.0) as f64;
-            let spec = Spec { q, fast, dev_top, lp: false, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature) };
+            let spec = Spec { q, fast, dev_top, lp: false, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature), draws: dr.as_ref() };
             spec.window(en, st, &mut win, own, seq, &nd.qd, rng, &mut Lenient::default(), &mut None, &mut [0f64; 4])?.0
         };
         let keep = toks.len(); // the state holds win[..keep]

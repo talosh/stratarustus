@@ -92,13 +92,13 @@ Qwen4 must stay bitwise the same after every step that touches shared code.
 
 ## Next for 2x 16 GB without NVLink (2026-12-27)
 
-A window of three rows takes 8.4 ms on RTX 6000s (11.7 as two RTX 5000s). Ideas, by expected gain:
+A window of three rows takes 8.4 ms on RTX 6000s (about 13 as two RTX 5000s; figures up to NM113 say 11.7, NM114). Drafts for requests at temperature 0.95 and above are drawn (NM113; `WM_SPEC_SAMPLE=0`: never, `WM_DRAFT_T`: from a distribution that much sharper, 0.8). Ideas, by expected gain:
 
 | Step | Expected | Quality |
 |---|---|---|
 | Replies and a compaction's writing in one window | +35-50 % beside a compaction's writing, about 5 % of real use | same |
-| Drafts drawn from the drafter's distribution for sampled replies (as T036 for Qwen4) | ~3 % at temperature 1 | same |
 | The attention's scan halved over both cards deep in a conversation | 1-4 % at 100K | same |
+| A drafter trained for several steps, and one without routed experts of its own (NM116) | 3-6 %, up to 15 % together | same: drafts are only proposals |
 | Main matrices in 7 or 6 bits | 6-15 % | lossy, KL first; the owner decides |
 
 Not worth it: whole experts over PCIe in replies (280 us against ~130 on the CPU), direct PCIe access between the cards (HARDWARE.md: 2000x slower on this chipset), tighter packing of the experts (NM18), fetching by predicted routing (NM27).

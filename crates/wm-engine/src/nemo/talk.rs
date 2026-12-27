@@ -88,9 +88,10 @@ impl Nemo<'_> {
         Ok(done)
     }
     /// A window of `given` tokens with up to `drafts` of the drafter's behind the only one; its tokens, each row's best token or likely ones. `State::keep` must follow.
-    pub fn step(&self, st: &mut State, given: &[u32], drafts: usize, want: Want) -> R<(Vec<u32>, Vec<u32>, Vec<TopRow>)> {
+    /// `by`: chooses the drafts.
+    pub fn step(&self, st: &mut State, given: &[u32], drafts: usize, want: Want, by: Option<Choose>) -> R<(Vec<u32>, Vec<u32>, Vec<TopRow>)> {
         let top = if let Want::Top(k) = want { k } else { 0 };
-        let w = self.window(st, given, Ask { drafts, best: want == Want::Best, logits: want == Want::All, top })?;
+        let w = self.window_by(st, given, Ask { drafts, best: want == Want::Best, logits: want == Want::All, top }, by)?;
         let rows = match want {
             Want::Best => vec![],
             Want::Top(k) => w.top.into_iter().map(|mut t| { t.truncate(k); TopRow::Top(t) }).collect(),
