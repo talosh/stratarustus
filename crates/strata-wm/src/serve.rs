@@ -1069,6 +1069,8 @@ struct Server<'a> {
     rx: mpsc::Receiver<Ctl>,
     pending: VecDeque<String>,
     quit: bool,
+    /// UR5K-41: a background piece between two tokens has met the end of the reply (STOP) among the lines
+    halted: bool,
     /// R5K-3: the request being answered has given a token out
     started: bool,
     out: Out,
@@ -1079,7 +1081,7 @@ struct Server<'a> {
 impl Server<'_> {
     /// Non-blocking look at stdin during a request: true when the request should stop.
     fn poll_stop(&mut self) -> bool {
-        poll(&self.rx, &mut self.pending, &mut self.quit)
+        std::mem::take(&mut self.halted) | poll(&self.rx, &mut self.pending, &mut self.quit)
     }
 
     fn fresh_state(&mut self) -> Result<(), String> {
@@ -1125,6 +1127,7 @@ impl Server<'_> {
             return Err(m);
         }
         let t_req = Instant::now();
+        self.halted = false;
         let n = q.ids.len();
         if n + 1 > self.max_ctx {
             self.out.line(&format!("ERR context: the prompt has {n} tokens, the context holds {}", self.max_ctx));
@@ -1788,7 +1791,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         chain_min: envf("WM_MTP_MIN", 0.8), // Q6F-D2 (main.rs)
         rx,
         pending: VecDeque::new(),
-        quit: false, started: false,
+        quit: false, halted: false, started: false,
         out: Out(std::io::stdout()),
         bg: bg::Bg::new(),
     };
