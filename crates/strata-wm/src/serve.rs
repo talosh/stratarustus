@@ -1426,6 +1426,7 @@ impl Server<'_> {
             nd.next(&self.en, &mut st, w, keep, cur, lim, dq.as_ref(), &mut rng)?;
         }
         let mut mark = Instant::now();
+        let mut joined = false; // a background job wrote in the last window
         while finish != "stop" && made < max_new {
             if self.poll_stop() {
                 finish = "cancel";
@@ -1434,11 +1435,11 @@ impl Server<'_> {
             // SC-2: a background slice between decode steps, within its share of the time. SC144-11: the state is
             // back in `self.st` meanwhile, so a job that needs memory can demote its promoted KV (it decodes on from
             // paged KV; demotion drops the captured graphs). `WM_BG_FG_DEMOTE=0`: as before (refused mid-reply).
-            // NM126: a job that writes gets its tokens in the reply's windows, and no slices of its own
+            // NM126: a job that writes gets its tokens in the reply's windows, and no slices of its own; UR5K-43: but where a window had no room for it (long copies, no drafts),
+            // it gets its share of that window's time. Time in shared windows counts for neither
             let shared = !lp && (fast || dev_top) && self.bg_joins();
-            if shared {
+            if std::mem::take(&mut joined) && shared {
                 self.bg_take_lines();
-                self.bg.fg_s += mark.elapsed().as_secs_f64();
                 self.bg.last_fg = Instant::now();
             } else if bg_fg_demote() || lang().nemo {
                 self.st = Some(st);
@@ -1505,6 +1506,7 @@ impl Server<'_> {
             } else {
                 None
             };
+            joined = both.is_some();
             let (toks, rows) = match both {
                 Some(t) => (t, vec![]),
                 None => spec.window(&self.en, &mut st, &mut win, own, &seq, &nd.qd, &mut rng, &mut ln, &mut spec_log, &mut prof)?,
