@@ -1568,7 +1568,7 @@ impl Seamless {
                     let shown = self.shown(&j).0;
                     match memory::update(&shown, &mem, was_cut, j.retries > 0, j.upto.saturating_sub(j.pos)) {
                         Ok((m, mut c)) => {
-                            let (m, kept) = memory::keep(&m, &shown, budget);
+                            let (m, kept) = memory::keep(&m, &shown, budget, cfg.memory.lessons);
                             c.kept = kept;
                             log(&format!(
                                 "#{} the memory is updated with {} tokens: {} entries, {} dropped, {} of them kept, {} changed, {} added{}{}; {} -> {} words",

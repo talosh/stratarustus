@@ -12,7 +12,7 @@
 //!            JOB <id> gen <max_new> [GEN's sampling keys] id,...   generation in the background (a summary)
 //!            JSTOP <id>                                      end a job (JDONE ... cancel)
 //!            JSTAT                                           one JS line
-//!            JPIECE <rows> <chunk> <ms>                      how a prompt is read between the foreground's tokens (`WM_BG_WIN_ROWS`, `WM_BG_CHUNK`, `WM_BG_GAP_MS`)
+//!            JPIECE <rows> <chunk> <ms> [<drafts>]           how a prompt is read between the foreground's tokens (`WM_BG_WIN_ROWS`, `WM_BG_CHUNK`, `WM_BG_GAP_MS`)
 //!            JSHARE <f>                                      the background share from now on (the controller's
 //!                                                            rebalancing: more when the context runs out); a JS line
 //!   stdout:  JACK <id> <session> <reused> <total>            accepted; `reused` tokens were already in the session
@@ -205,6 +205,10 @@ impl Cfg {
     pub fn for_nemo(&mut self) {
         (self.min_free_mb, self.reserve_mb, self.reserve_hold_s, self.demote) = (1, 0, 0.0, false);
         self.park_slots = self.park_slots.max(2);
+        // UR5K-41: pieces between a reply's tokens may be as long as the others: a chunk copies the experts it lacks once, whatever its length
+        if let Some(v) = std::env::var("WM_BG_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()) {
+            self.chunk = v.clamp(8, PIECE);
+        }
         for (k, v, to) in [("WM_BG_CHUNK_IDLE", 8192, &mut self.chunk_idle), ("WM_BG_CHUNK_FAR", 32768, &mut self.chunk_far), ("WM_BG_CHUNK_MAX", 32768, &mut self.chunk_max), ("WM_BG_WIN_ROWS", 8, &mut self.win_rows)] {
             if std::env::var(k).is_err() {
                 *to = v;
@@ -212,6 +216,11 @@ impl Cfg {
         }
     }
 }
+
+/// The longest piece of a prompt NemoChonk reads at once.
+const PIECE: usize = 32768;
+/// UR5K-41: a question (a job that writes) from this length on is kept when its answer is stopped (`Server::bg_back`).
+const KEEP_FROM: usize = 8192;
 
 /// Background scheduling state.
 pub(super) struct Bg {
@@ -401,9 +410,13 @@ impl Server<'_> {
                 _ => self.out.line(&format!("JERR - bad share {v}")),
             }
         } else if let Some(v) = l.strip_prefix("JPIECE ") {
-            // <rows in windows, 0: prompt chunks> <rows of a chunk> <ms added between two tokens>: to compare them in one run
-            if let [w, c, g] = v.split_whitespace().filter_map(|x| x.parse::<usize>().ok()).collect::<Vec<_>>()[..] {
-                (self.bg.cfg.win_rows, self.bg.cfg.chunk, self.bg.cfg.gap_ms) = (w.min(256), c.clamp(8, 8192), g.clamp(1, 1000) as f64);
+            // <rows in windows, 0: prompt chunks> <rows of a chunk> <ms added between two tokens> [drafts of a writing job in the reply's windows, 0: slices of its own]: to compare them in one run
+            if let [w, c, g, ref joint @ ..] = v.split_whitespace().filter_map(|x| x.parse::<usize>().ok()).collect::<Vec<_>>()[..] {
+                let most = if lang().nemo { PIECE } else { 8192 };
+                (self.bg.cfg.win_rows, self.bg.cfg.chunk, self.bg.cfg.gap_ms) = (w.min(256), c.clamp(8, most), g.clamp(1, 1000) as f64);
+                if let Some(&j) = joint.first() {
+                    (self.bg.cfg.joint, self.bg.cfg.joint_drafts) = (j > 0, j);
+                }
             }
             let s = self.bg_stat();
             self.out.line(&s);
@@ -682,7 +695,7 @@ impl Server<'_> {
         // where it stopped (UP5K-5, a job whose prompt is this one's and what it wrote), without reading the prompt again. Idle, it is
         // the first to go when another session needs the place or the memory.
         if matches!(j.work, Work::Gen { .. }) {
-            if keeps_session(fin) {
+            if keeps_session(fin) || fin == "cancel" && self.bg_back(j.sess) {
                 if let Some(s) = self.bg.pool.iter_mut().find(|s| s.id == j.sess) {
                     s.used = Instant::now();
                     // NM46: idle, it would hold slots of the experts; it comes back by itself when it is needed
@@ -712,6 +725,20 @@ impl Server<'_> {
             self.bg.mode = Mode::FullSpeed;
         }
         self.bg_reserve_sync();
+    }
+
+    /// UR5K-41: a job was stopped while it wrote, mostly because its answer went astray, and the server asks the same again with another beginning. Its session goes back to the
+    /// end of the question, so that only what comes behind is read (a compaction's question: 45,000 tokens, half of its engine time). False: nothing to go back to.
+    fn bg_back(&mut self, sess: u64) -> bool {
+        let Some(s) = self.bg.pool.iter_mut().find(|s| s.id == sess) else { return false };
+        let Some(ck) = s.ckpts.first().filter(|c| c.pos <= s.held.len() && self.en.checkpoint_fits(&mut s.st, c)) else { return false };
+        if let Err(m) = self.en.restore(&mut s.st, ck) {
+            eprintln!("[bg] session {sess} cannot go back to its question: {m}");
+            return false;
+        }
+        s.held.truncate(ck.pos);
+        eprintln!("[bg] session {sess} goes back to the end of its question, {} tokens", ck.pos);
+        true
     }
 
     fn bg_fail(&mut self, m: String) {
@@ -798,17 +825,24 @@ impl Server<'_> {
                     }
                     fed + got
                 }
-                None if idle && lang().nemo => {
-                    let most = chunk.min(bg.piece);
+                None if lang().nemo => {
+                    let most = if idle { chunk.min(bg.piece) } else { chunk };
                     let b = (fed + most).min(n - 1);
                     let (rx, pending, quit) = (&self.rx, &mut self.pending, &mut self.quit);
-                    // a request, or the end of this very job; other lines about jobs wait
-                    let mut stop = || poll(rx, pending, quit) || pending.iter().any(|l| !is_job_line(l) || l.trim().strip_prefix("JSTOP ").is_some_and(|v| v.trim() == job.id));
+                    // a request, or the end of this very job; other lines about jobs wait. While a reply is written: its end (UR5K-41), which `poll` takes from the lines
+                    let mut halt = false;
+                    let mut stop = || {
+                        halt |= poll(rx, pending, quit);
+                        halt || pending.iter().any(|l| idle && !is_job_line(l) || l.trim().strip_prefix("JSTOP ").is_some_and(|v| v.trim() == job.id))
+                    };
                     let got = en.prefill_until(&mut sess.st, &job.ids[fed..b], job.ids[b], &mut stop)?;
+                    self.halted |= halt && !idle;
                     if let Some((t, blocks)) = en.given_up(&mut sess.st) {
                         eprintln!("[bg] job {}: a piece of {t} tokens at {} given up after {blocks} blocks", job.id, fed + got);
                     }
-                    bg.piece = if fed + got < b { (most / 2).max(1024) } else { most.saturating_mul(2) };
+                    if idle {
+                        bg.piece = if fed + got < b { (most / 2).max(1024) } else { most.saturating_mul(2) };
+                    }
                     fed + got
                 }
                 None => {
@@ -821,6 +855,9 @@ impl Server<'_> {
                 return en.sync();
             }
             sess.held.extend_from_slice(&job.ids[fed..b]);
+            if b + 1 == n && n >= KEEP_FROM && sess.ckpts.is_empty() && lang().nemo && matches!(job.work, Work::Gen { .. }) && std::env::var("WM_BG_KEEP_ASKED").as_deref() != Ok("0") {
+                sess.ckpts.extend(en.checkpoint(&mut sess.st)?);
+            }
             let line = format!("JP {} {b} {n} {:.0}", job.id, job.t0.elapsed().as_secs_f64() * 1e3);
             en.sync()?;
             self.out.line(&line);

@@ -1069,6 +1069,8 @@ struct Server<'a> {
     rx: mpsc::Receiver<Ctl>,
     pending: VecDeque<String>,
     quit: bool,
+    /// UR5K-41: a background piece between two tokens has met the end of the reply (STOP) among the lines
+    halted: bool,
     /// R5K-3: the request being answered has given a token out
     started: bool,
     out: Out,
@@ -1079,7 +1081,7 @@ struct Server<'a> {
 impl Server<'_> {
     /// Non-blocking look at stdin during a request: true when the request should stop.
     fn poll_stop(&mut self) -> bool {
-        poll(&self.rx, &mut self.pending, &mut self.quit)
+        std::mem::take(&mut self.halted) | poll(&self.rx, &mut self.pending, &mut self.quit)
     }
 
     fn fresh_state(&mut self) -> Result<(), String> {
@@ -1125,6 +1127,7 @@ impl Server<'_> {
             return Err(m);
         }
         let t_req = Instant::now();
+        self.halted = false;
         let n = q.ids.len();
         if n + 1 > self.max_ctx {
             self.out.line(&format!("ERR context: the prompt has {n} tokens, the context holds {}", self.max_ctx));
@@ -1423,6 +1426,7 @@ impl Server<'_> {
             nd.next(&self.en, &mut st, w, keep, cur, lim, dq.as_ref(), &mut rng)?;
         }
         let mut mark = Instant::now();
+        let mut joined = false; // a background job wrote in the last window
         while finish != "stop" && made < max_new {
             if self.poll_stop() {
                 finish = "cancel";
@@ -1431,11 +1435,11 @@ impl Server<'_> {
             // SC-2: a background slice between decode steps, within its share of the time. SC144-11: the state is
             // back in `self.st` meanwhile, so a job that needs memory can demote its promoted KV (it decodes on from
             // paged KV; demotion drops the captured graphs). `WM_BG_FG_DEMOTE=0`: as before (refused mid-reply).
-            // NM126: a job that writes gets its tokens in the reply's windows, and no slices of its own
+            // NM126: a job that writes gets its tokens in the reply's windows, and no slices of its own; UR5K-43: but where a window had no room for it (long copies, no drafts),
+            // it gets its share of that window's time. Time in shared windows counts for neither
             let shared = !lp && (fast || dev_top) && self.bg_joins();
-            if shared {
+            if std::mem::take(&mut joined) && shared {
                 self.bg_take_lines();
-                self.bg.fg_s += mark.elapsed().as_secs_f64();
                 self.bg.last_fg = Instant::now();
             } else if bg_fg_demote() || lang().nemo {
                 self.st = Some(st);
@@ -1502,6 +1506,7 @@ impl Server<'_> {
             } else {
                 None
             };
+            joined = both.is_some();
             let (toks, rows) = match both {
                 Some(t) => (t, vec![]),
                 None => spec.window(&self.en, &mut st, &mut win, own, &seq, &nd.qd, &mut rng, &mut ln, &mut spec_log, &mut prof)?,
@@ -1788,7 +1793,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         chain_min: envf("WM_MTP_MIN", 0.8), // Q6F-D2 (main.rs)
         rx,
         pending: VecDeque::new(),
-        quit: false, started: false,
+        quit: false, halted: false, started: false,
         out: Out(std::io::stdout()),
         bg: bg::Bg::new(),
     };

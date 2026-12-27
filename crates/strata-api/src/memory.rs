@@ -29,6 +29,8 @@ pub struct Opts {
     /// UR5K-26, `STRATA_SEAMLESS_LIVE=1` (with `STRATA_SEAMLESS_EDIT=1`): the prompt that asks for the changes in the conversation itself, behind its newest message.
     /// The engine holds all that comes before it, so only the question is read, not 37K-57K tokens of records.
     pub live: Option<String>,
+    /// UR5K-42, `STRATA_SEAMLESS_LESSONS=80`: up to this per cent of the memory's room, decisions and hypotheses stay that the model drops again after `keep` brought them back. 0: they go
+    pub lessons: usize,
 }
 
 impl Opts {
@@ -45,6 +47,7 @@ impl Opts {
             leave_out: list("STRATA_SEAMLESS_LEAVE_OUT"),
             notices: list("STRATA_SEAMLESS_NOTICES"),
             live: env_flag("STRATA_SEAMLESS_LIVE").then(|| include_str!("../../../tools/seamless/server/seamless_memory_live.md").to_string()),
+            lessons: env_usize("STRATA_SEAMLESS_LESSONS", 0).min(90),
         }
     }
 
@@ -986,7 +989,9 @@ const OLDER: &str = "(older, may be outdated) ";
 /// of them (54 % of the identifiers' names in the second live update). While `memory` holds less than nine tenths of `budget` words, those of `previous` come
 /// back once, the newest first and marked `OLDER`: identifiers unless nearly all their names are still in the memory, decisions and hypotheses only when nothing
 /// newer speaks of the same. One that is dropped again stays dropped, and so does what was pending, tool calls and facts: there an old entry would mislead.
-pub fn keep(memory: &str, previous: &str, budget: usize) -> (String, usize) {
+/// UR5K-42: NemoChonk drops 62 % of what it may at every update, 80 lessons a second time in 20 compactions, with the memory 55 to 85 % full. So decisions and
+/// hypotheses come back every time while it holds less than `lessons` per cent of `budget`, after those that go for the first time.
+pub fn keep(memory: &str, previous: &str, budget: usize, lessons: usize) -> (String, usize) {
     const NAMES: usize = 5;
     let plain = |entry: &str| bare(&entry.replacen(OLDER, "", 1)).0;
     let low = memory.to_lowercase();
@@ -996,20 +1001,24 @@ pub fn keep(memory: &str, previous: &str, budget: usize) -> (String, usize) {
     for (_, is_entry, t) in entries(previous, &[]) {
         if t.starts_with('#') {
             at = kind(&t).filter(|&k| k >= NAMES);
-        } else if let Some(k) = at.filter(|_| is_entry && !says_none(&t) && !t.starts_with(&format!("- {OLDER}")) && !have.contains(&plain(&t))) {
+        } else if let Some(k) = at.filter(|&k| is_entry && !says_none(&t) && (lessons > 0 && k > NAMES || !t.starts_with(&format!("- {OLDER}"))) && !have.contains(&plain(&t))) {
+            let was = t.starts_with(&format!("- {OLDER}"));
+            let t = t.replacen(OLDER, "", 1);
             let m = marks(&t);
             let there = m.iter().filter(|x| low.contains(x.as_str())).count();
             if if k == NAMES { there * 10 < m.len() * 9 } else { there * 2 < m.len() } {
-                lost.push((k, format!("- {OLDER}{}", t.trim_start_matches("- "))));
+                lost.push((k, format!("- {OLDER}{}", t.trim_start_matches("- ")), was));
             }
         }
     }
-    let (mut room, mut kept) = ((budget * 9 / 10).saturating_sub(words(memory)), 0);
-    for (k, t) in lost.into_iter().rev() {
-        if words(&t) > room {
+    let (mut now, mut kept) = (words(memory), 0);
+    lost.reverse();
+    lost.sort_by_key(|x| x.2);
+    for (k, t, was) in lost {
+        if now + words(&t) > budget * if was { lessons } else { 90 } / 100 {
             continue;
         }
-        (room, kept) = (room - words(&t), kept + 1);
+        (now, kept) = (now + words(&t), kept + 1);
         let i = lines.iter().position(|l| !l.1 && l.2.starts_with('#') && kind(&l.2) == Some(k)).unwrap_or_else(|| {
             lines.push((false, false, SECTIONS[k].1.to_string()));
             lines.len() - 1
@@ -1055,7 +1064,7 @@ pub fn step(line: &str) -> Result<Value, String> {
         }
         "edited" => match update(s("shown"), &crate::jobs::clean_summary(s("text")), v["cut"] == true, v["again"] == true, n("about")) {
             Ok((mem, mut c)) => {
-                let (mem, kept) = keep(&mem, s("shown"), n("budget"));
+                let (mem, kept) = keep(&mem, s("shown"), n("budget"), o.lessons);
                 c.kept = kept;
                 let (mem, back) = match v["messages"].as_array().filter(|_| o.pin) {
                     Some(m) => {
@@ -1075,7 +1084,7 @@ pub fn step(line: &str) -> Result<Value, String> {
             json!({"memory": mem, "restored": back, "moved": moved, "copies": copies})
         }
         "keep" => {
-            let (mem, kept) = keep(s("memory"), s("previous"), n("budget"));
+            let (mem, kept) = keep(s("memory"), s("previous"), n("budget"), o.lessons);
             json!({"memory": mem, "kept": kept})
         }
         "curate" => json!({"body": curate_body(&o.curate_prompt, s("memory"), n("budget"))}),
@@ -1356,17 +1365,27 @@ mod tests {
     fn dropped_names_come_back_once_while_there_is_room() {
         let prev = "## Pending actions\n- water pot 3 [m1]\n## Identifiers\n- pump log /srv/pump/a.log, valve V-17 [m2]\n- key card 4411 [m3]\n- lamp L-20 [m4]\n## Decisions\n- pot 5 gets 200 ml daily [m5]\n- never prune before March 3rd [m6]\n## Hypotheses\n- none";
         let new = "## Pending actions\n- none\n## Identifiers\n- valve V-17 is shut [m9]\n- lamps L-20, L-21 [m9]\n## Decisions\n- pot 5 gets 200 ml twice daily [m9]\n## Hypotheses\n- none";
-        let (m, n) = keep(new, prev, 1000);
+        let (m, n) = keep(new, prev, 1000, 0);
         // the log's path was gone, the card too; the lamp is still named; the newer rule for pot 5 stands; the other decision was lost; what was done stays done
         assert_eq!(m, "## Pending actions\n- none\n## Identifiers\n- (older, may be outdated) pump log /srv/pump/a.log, valve V-17 [m2]\n- (older, may be outdated) key card 4411 [m3]\n- valve V-17 is shut [m9]\n- lamps L-20, L-21 [m9]\n## Decisions\n- (older, may be outdated) never prune before March 3rd [m6]\n- pot 5 gets 200 ml twice daily [m9]\n## Hypotheses\n- none");
         assert_eq!(n, 3);
-        assert_eq!(keep(new, prev, words(new)), (new.to_string(), 0));
+        assert_eq!(keep(new, prev, words(new), 0), (new.to_string(), 0));
         // the newest first when not all fit
-        assert_eq!(keep(new, prev, (words(new) + 12) * 10 / 9 + 1).1, 1);
+        assert_eq!(keep(new, prev, (words(new) + 12) * 10 / 9 + 1, 0).1, 1);
         // what is there already does not come twice, and what is dropped a second time stays dropped
-        assert_eq!(keep(&m, prev, 1000), (m.clone(), 0));
-        assert_eq!(keep(new, &m, 1000), (new.to_string(), 0));
-        assert_eq!(keep("## Decisions\n- none", "## Decisions\n- never prune before March 3rd [m6]", 100).0, "## Decisions\n- (older, may be outdated) never prune before March 3rd [m6]");
+        assert_eq!(keep(&m, prev, 1000, 0), (m.clone(), 0));
+        assert_eq!(keep(new, &m, 1000, 0), (new.to_string(), 0));
+        // UR5K-42: a lesson that is dropped again stays while the memory has room and nothing newer replaces it; a name does not, and the mark comes once
+        let (again, k) = keep(new, &m, 1000, 80);
+        assert_eq!((again.matches(OLDER).count(), k), (1, 1), "{again}");
+        assert!(again.contains("## Decisions\n- (older, may be outdated) never prune before March 3rd [m6]\n- pot 5 gets 200 ml twice daily [m9]"));
+        assert_eq!(keep(new, &again, 1000, 80), (again.clone(), 1));
+        assert_eq!(keep(new, &m, words(new) * 100 / 80, 80), (new.to_string(), 0));
+        assert_eq!(keep("## Decisions\n- never prune before April 9th [m12]", "## Decisions\n- (older, may be outdated) never prune before March 3rd [m6]", 1000, 80).1, 0);
+        // one that goes for the first time comes before one that went already
+        let two = "## Decisions\n- (older, may be outdated) seeds go into tray 14 [m1]\n- never prune before March 3rd [m6]";
+        assert!(keep("## Decisions\n- none", two, 17, 80).0.contains("prune") && !keep("## Decisions\n- none", two, 17, 80).0.contains("tray"));
+        assert_eq!(keep("## Decisions\n- none", "## Decisions\n- never prune before March 3rd [m6]", 100, 0).0, "## Decisions\n- (older, may be outdated) never prune before March 3rd [m6]");
     }
     #[test]
     fn a_memory_is_updated_by_changes() {

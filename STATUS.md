@@ -43,6 +43,8 @@ Upstream on the same file and cards: 29-35 t/s, prompts 88-119 (NC4). Sampling w
 
 ## RTX 5000 machine: NemoChonk on trial since 2026-12-26 02:44 (owner-directed)
 
+- **Since 2026-12-27 17:12:14 UTC: engine `1fe8b0eaf730` (NM118 to NM126, UR5K-41, UR5K-43), server `56837d491b95` (UR5K-42)**, pieces of 16,384, compactions start at 126,976. All card tests passed. Back to
+  the engine before (`f57052c53560`): stop, the three `.bak-9` files (`bin/strata-wm`, `bin/strata-api`, `run-nemo.sh`), start.
 - Live on :8080 as `mistral_nemo` ("Mistral Nemo"), llama-ctl profile `nemo` (unit `strata-nemo.service`, install `/home/agent/stratarustus-nemo`, copies in `tools/serve/nemo`), UD-Q8_K_XL + its drafter
   on the cache SSD. **Back to Qwen4: `sudo llama-ctl use rc2-144k`; its settings and files are unchanged.** `trainctl` does not know the profile.
 - **Since 05:20:27: context 192K** (196,608), origin's NM49 to NM56 and UR5K-13 to 17: a conversation takes card memory as it grows; a rebuilt one starts from a copy; compactions write changes instead of
