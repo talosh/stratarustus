@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# profile of the service's sampled windows on the recorded texts: forceprof.sh BUILD NAME ["A=1"]: scratch/NAME.sqlite
+cd /nvme/strata-nemochonk; M=models/unsloth-q8kxl; U=$(mktemp); trap 'rm -f $U' EXIT; cp runs/uses-frozen.f32 $U; P=(); while read -r n ids; do P+=(--ids "$ids"); done < <(head -4 runs/yield1.ids); rm -f scratch/$2.*
+head -c 0 /dev/null; WM_NEMO_FORCE=${REC:-runs/qrec4.bin} WM_NEMO_KEEP=/dev/shm/nemo-q8kxl.experts WM_NEMO_CARD_MIB=16384 WM_NVLINK=0 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,2 timeout 200 /usr/local/cuda-12.9/bin/nsys profile -t cuda -s none --cpuctxsw=none --cuda-graph-trace=node -o scratch/$2 bin/nemo_run.$1 --uses $U --after 822,1339,1230,1654 --drafts 4 --rows 1 --rounds 1 --sweep "${3:-WM_X=0}" "${P[@]}" $M/NemoChonk*-0000?-of-00002.gguf $M/mtp-*.gguf 2>&1 | grep -E '^round|rror|panic|record|index|called|assert' -A2 | cut -c1-250
+cd scratch; /usr/local/cuda-12.9/bin/nsys export --type sqlite --force-overwrite true -o $2.sqlite $2.nsys-rep >/dev/null 2>&1; ls -la $2.sqlite | cut -c20-

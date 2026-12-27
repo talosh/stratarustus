@@ -1132,7 +1132,7 @@ __global__ void __launch_bounds__(256) best_k(const float* __restrict__ y, int n
     }
 }
 // ... then of both cards' halves of the vocabulary: tok[row] (unless null); out[row] and its probability among these n x 2 tokens, prob[row], in host memory (unless null)
-__global__ void __launch_bounds__(BP) best_merge_k(const float4* __restrict__ part, int card, int common, int half, const int* __restrict__ names, int extra, float* tx, float* rx, int* late, int* tok, int* out, float* prob) {
+__global__ void __launch_bounds__(BP) best_merge_k(const float4* __restrict__ part, const int* __restrict__ tokens, const int* __restrict__ names, int extra, float* tx, float* rx, int* late, int* tok, int* out, float* prob) {
     __shared__ float4 sh[BP];
     const int r = blockIdx.x;
     sh[threadIdx.x] = part[r * BP + threadIdx.x];
@@ -1143,9 +1143,8 @@ __global__ void __launch_bounds__(BP) best_merge_k(const float4* __restrict__ pa
     for (int i = 1; i < BP; ++i)
         if (better(sh[i].x, __float_as_int(sh[i].y), v, at)) v = sh[i].x, at = __float_as_int(sh[i].y);
     for (int i = 0; i < BP; ++i) z += sh[i].z * __expf(sh[i].x - v);
-    // the first `extra` have names of their own, then come the card's shares of the common and of the other tokens
-    if (at < extra) at = names[at];
-    else at -= extra, at += at < common ? card * common : common + card * (half - common);
+    // the tokens of the first `extra`, which change, and of the card's own rows
+    at = at < extra ? names[at] : tokens[at - extra];
     xstore4(tx + 4 * r, make_float4(v, __int_as_float(at), z, 0.f));
     const float4 o = xrecv4(rx + 4 * r, late);
     const float top = fmaxf(v, o.x), p = 1.f / (z * __expf(v - top) + o.z * __expf(o.x - top));
@@ -1339,11 +1338,11 @@ int nemo_xadd(float* r, const float* part, float* tx, const float* rx, int* late
 }
 // y [t][n], the first n of a card's `half` rows of the head: tokens card * common .. for the first `common` of them, then 2 common + card * (half - common) .. ;
 // part [t][64][4]
-int nemo_best(const float* y, int n, int card, int common, int half, const int* names, int extra, float* part, float* tx, float* rx, int* late, int* tok, int* out, float* prob, float* list, const int* tag,
+int nemo_best(const float* y, int n, const int* tokens, const int* names, int extra, float* part, float* tx, float* rx, int* late, int* tok, int* out, float* prob, float* list, const int* tag,
               int t, void* s) {
     if (n % BP || (list && (t > 1 || n > 65536))) return (int) cudaErrorInvalidValue;
     best_k<<<dim3(BP, t), 256, 0, AT(s)>>>(y, n, (float4*) part, (float4*) list, tag);
-    best_merge_k<<<t, BP, beside(best_merge_k, BP, t), AT(s)>>>((const float4*) part, card, common, half, names, extra, tx, rx, late, tok, out, prob);
+    best_merge_k<<<t, BP, beside(best_merge_k, BP, t), AT(s)>>>((const float4*) part, tokens, names, extra, tx, rx, late, tok, out, prob);
     return (int) cudaGetLastError();
 }
 }

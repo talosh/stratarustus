@@ -1037,7 +1037,7 @@ impl<'a> AnyEngine<'a> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_topk(s, token, k),
             (AnyEngine::Nemo(en), AnyState::Nemo(s)) => {
-                let r = en.step(s, &[token], 0, nemo::Want::Top(k), None)?.2.remove(0);
+                let r = en.step(s, &[token], 0, nemo::Want::Top(k, 0.0), None)?.2.remove(0);
                 s.keep(1);
                 Ok(r)
             }
@@ -1053,10 +1053,11 @@ impl<'a> AnyEngine<'a> {
         }
     }
     /// RC2-G2: `forward_window_pending` returning each row's top-k instead of its logits.
-    pub fn forward_window_topk(&self, st: &mut AnyState, tokens: &[u32], k: usize) -> R<Vec<TopRow>> {
+    /// `within`: see `nemo::Ask`; the other engine gives all `k` exactly.
+    pub fn forward_window_topk(&self, st: &mut AnyState, tokens: &[u32], k: usize, within: f32) -> R<Vec<TopRow>> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_window_topk(s, tokens, k),
-            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::Top(k), None)?.2),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::Top(k, within), None)?.2),
             _ => Err("verify windows need --tp".into()),
         }
     }

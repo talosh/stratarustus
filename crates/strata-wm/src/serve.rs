@@ -583,6 +583,15 @@ fn dev_k(q: &Req, seq: &[u32]) -> usize {
     (k + if q.edits_logits() { edit_ids(q, seq).len() + 1 } else { 0 }).min(wm_engine::TOPK_MAX)
 }
 
+/// How far below the best logit a token can be and still be drawn: below min-p nothing counts, unless something else than the kept tokens does (0: no such limit).
+fn near(q: &Req) -> f32 {
+    if q.greedy() || !(q.min_p > 0.0) || q.top_p < 1.0 || q.edits_logits() || q.logprobs >= 0 {
+        return 0.0;
+    }
+    // a thousandth more for the rounding of the comparison in `sample::dist`
+    -q.min_p.ln() * q.temperature + 1e-3
+}
+
 /// The ids `dist`'s edits touch (bias ids, then penalty-window ids with their counts, as `apply_penalties` groups them).
 fn edit_ids(q: &Req, seq: &[u32]) -> Vec<u32> {
     let mut v: Vec<u32> = q.bias.iter().map(|b| b.0).collect();
@@ -754,10 +763,10 @@ impl Spec<'_> {
             let (rows, trows) = if own > 0 {
                 let mut choose = |top: &[(f32, u32)], best: f32| drawing.next(dist_top(&top[..top.len().min(q.top_k.clamp(1, 64))], self.draws.unwrap_or(q)), best, rng);
                 let by = if self.draws.is_some() { Some(&mut choose as wm_engine::nemo::Choose) } else { None };
-                let (w, _, r) = en.window_drafting(st, win[0], own, if self.dev_top { Want::Top(kw) } else { Want::All }, by)?;
+                let (w, _, r) = en.window_drafting(st, win[0], own, if self.dev_top { Want::Top(kw, near(q)) } else { Want::All }, by)?;
                 *win = w;
                 if self.dev_top { (vec![], r) } else { (r.into_iter().filter_map(|r| if let wm_engine::TopRow::Full(l) = r { Some(l) } else { None }).collect(), vec![]) }
-            } else if self.dev_top { (vec![], en.forward_window_topk(st, win, kw)?) } else { (en.forward_window_pending(st, win)?, vec![]) };
+            } else if self.dev_top { (vec![], en.forward_window_topk(st, win, kw, near(q))?) } else { (en.forward_window_pending(st, win)?, vec![]) };
             let (win, drafts) = (&win[..], &win[1..]);
             let qd_all = if drawing.from.is_empty() { qd_all } else { &drawing.from[..] };
             let th = Instant::now();
@@ -1296,7 +1305,7 @@ impl Server<'_> {
             let t = if fast {
                 *self.en.forward_window_greedy(&mut st, &head)?.last().unwrap()
             } else if dev_top {
-                let r = self.en.forward_window_topk(&mut st, &head, dev_k(&q, &seq))?;
+                let r = self.en.forward_window_topk(&mut st, &head, dev_k(&q, &seq), near(&q))?;
                 draw(&row_dist(&self.en, &mut st, &q, &r[tail], true, tail, &seq)?, &mut rng, None)
             } else {
                 let r = self.en.forward_window_pending(&mut st, &head)?;

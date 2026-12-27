@@ -17,9 +17,11 @@ pub mod pool;
 pub mod ram;
 mod talk;
 mod tier;
+mod vocab;
 pub use talk::Want;
 pub use chunk::Read;
 use super::{e, R};
+use vocab::{Vocab, COMMON};
 use std::sync::Mutex;
 use std::time::Instant;
 use std::ptr::{null, null_mut};
@@ -42,7 +44,7 @@ const CUTS: [f32; 2] = [0.4, 0.9];
 /// The drafter's block, and the ints a graph starts from: (position, window number, bank to start from) of the window and of each drafter pass; the drafter's
 /// catch-up tokens; the window's tokens; `PICK`.
 const DRAFTER: usize = 40;
-const INTS: usize = 3 * (1 + DRAFTS) + 2 * WIN + 1;
+const INTS: usize = 3 * (1 + DRAFTS) + 2 * WIN + 2;
 const PAIRS: usize = 3 * (1 + DRAFTS);
 const TOKENS: usize = PAIRS + WIN;
 /// Exchanges between the cards go through places in the receiver's memory (`kernels/xpack.cuh`), in words: `XSUMS` for sums, two for latents, one for the best tokens; the model's, then
@@ -55,6 +57,8 @@ const XBEST: usize = 4 * WIN;
 const XCHG: usize = XSUMS * XSUM + 2 * XLAT + XBEST;
 /// Which of the drafter's catch-up rows is the last real one.
 const PICK: usize = TOKENS + WIN;
+/// `Ask::within`, an f32.
+const WITHIN: usize = PICK + 1;
 /// Numbers of rows the drafter catches up on at once, with drafts to follow and without: what is missing is filled up with rows that mean nothing and are written over later, so that few
 /// different graphs are needed.
 const CATCH: [&[usize]; 2] = [&[1, 2, 3, 4, 8, WIN], &[4, WIN]];
@@ -89,10 +93,7 @@ fn roomy(tokens: usize, most: usize) -> usize {
 
 type Fb = DeviceBuffer<f32>;
 type Cache = DeviceBuffer<u16>;
-/// Tokens per card at the head of its share of the output matrix: the vocabulary's first 2 x COMMON, all the drafter chooses from (93 % of what replies use, and a
-/// quarter of the matrix to read).
-const COMMON: usize = 32768;
-/// And the others a card keeps at hand for it: those the conversations had lately (`names`).
+/// Tokens beyond the common ones (`vocab`) that a card keeps at hand for the drafter: those the conversations had lately (`names`).
 const NAMES: usize = 8192;
 
 // a row's attention weights leave room for the lists of its choice of keys, which comes before them
@@ -157,6 +158,8 @@ struct Card {
     head_read: Fb,
     head_norm: Fb,
     head: k::Head,
+    /// the token of each of its rows
+    tokens: DeviceBuffer<i32>,
 }
 pub struct Nemo<'a> {
     /// what reading prompts keeps; the first field, since its threads use the tier's memory
@@ -328,9 +331,8 @@ fn bfs(v: Vec<f32>) -> Vec<f32> {
 }
 
 /// The vocabulary's rows on card `c`, in the order of its share of the head.
-fn head_rows(c: usize) -> [(usize, usize); 2] {
-    let rest = VOCAB / 2 - COMMON;
-    [(c * COMMON, (c + 1) * COMMON), (2 * COMMON + c * rest, 2 * COMMON + (c + 1) * rest)]
+fn head_rows(c: usize) -> Vec<(usize, usize)> {
+    Vocab::get().token[c].iter().map(|&t| (t as usize, t as usize + 1)).collect()
 }
 impl Card {
     /// Card `c`'s share of block `b`'s attention.
@@ -510,6 +512,7 @@ impl Card {
             head_read: dev(&s.vec("hc_head_read.weight", STREAMS)?)?,
             head_norm: dev(&bfs(s.vec("output_norm.weight", DIM)?))?,
             head: head(&s.mat("output.weight", DIM, VOCAB, &head_rows(c), 0, DIM)?)?,
+            tokens: dev(&Vocab::get().token[c].iter().map(|&t| t as i32).collect::<Vec<_>>())?,
         })
     }
 }
@@ -612,6 +615,8 @@ pub struct Ask {
     pub logits: bool,
     /// the most likely tokens after each row, at least this many (at most `TOP_MAX`)
     pub top: usize,
+    /// of those only the ones whose logit is at most this far below the best have to be there and exact, 0: all of them (NM122)
+    pub within: f32,
 }
 /// Chooses a draft (NM113): from the drafter's likely tokens (logit, token; largest first) and its probability of the first the token, or none to end the drafts here, and whether
 /// another one may follow it.
@@ -1205,7 +1210,7 @@ impl<'a> Nemo<'a> {
         let (mut v, since) = (Vec::with_capacity(4 * k::RUNS), Instant::now());
         for c in 0..2 {
             let (at, extra) = (mp(&st.side[c].list_h, p * 4 * k::RUNS) as *const u32, self.cards[c].head.extra());
-            let token = |i: usize| if i < extra { names.token(c, i) } else { (c * COMMON + i - extra) as u32 };
+            let token = |i: usize| if i < extra { names.token(c, i) } else { Vocab::get().token[c][i - extra] };
             for r in 0..k::RUNS {
                 // SAFETY: inside the list. A card writes a run's four words at once, the last one says for which window
                 let word = |i: usize| unsafe { at.add(4 * r + i).read_volatile() };
@@ -1276,6 +1281,7 @@ impl<'a> Nemo<'a> {
         }
         v[PAIRS + pairs..TOKENS].fill(0);
         v[PICK] = pairs.max(1) as i32 - 1;
+        v[WITHIN] = if ask.within > 0.0 { ask.within } else { f32::INFINITY }.to_bits() as i32;
         v[TOKENS..].iter_mut().zip(given).for_each(|(o, &t)| *o = t as i32);
         if let Some(t) = &mut st.trace {
             t.push(vec![]);
@@ -1357,13 +1363,10 @@ impl<'a> Nemo<'a> {
             passes,
             best: if ask.best || ask.logits { st.best_h.as_slice()[..rows].iter().map(|&t| t as u32).collect() } else { vec![] },
             logits: if ask.logits { {
-                // each card's share: common tokens, then the rest
-                let part = |r: usize, c: usize, from: usize, n: usize| &side[c].head_h.as_slice()[r * half + from..][..n];
-                (0..rows).flat_map(|r| [part(r, 0, 0, COMMON), part(r, 1, 0, COMMON), part(r, 0, COMMON, half - COMMON), part(r, 1, COMMON, half - COMMON)]).flatten().copied().collect()
+                (0..rows).flat_map(|r| Vocab::get().sort([0, 1].map(|c| &side[c].head_h.as_slice()[r * half..][..half]))).collect()
             } } else { vec![] },
             top: (0..if top > 0 { st.alive } else { 0 }).map(|r| {
-                // both lists are sorted, and on each card larger places are larger tokens
-                let id = |c: usize, i: usize| (if i < COMMON { c * COMMON + i } else if c == 0 { COMMON + i } else { half + i }) as u32;
+                let id = |c: usize, i: usize| Vocab::get().token[c][i];
                 let mut v: Vec<(f32, u32)> = (0..2).flat_map(|c| (r * top..(r + 1) * top).map(move |j| (side[c].top_v.as_slice()[j], id(c, side[c].top_i.as_slice()[j] as usize)))).collect();
                 v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
                 v.truncate(top);
@@ -1609,9 +1612,9 @@ impl<'a> Pass<'a> {
                 k::rms(dr, d.out.as_ptr(), s.dh.as_mut_ptr(), null_mut(), D, 1, EPS)?;
             }
             let (head, extra) = (&en.cards[self.c].head, en.cards[self.c].head.extra());
-            head.run(s.dh.as_ptr(), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), 0, extra + COMMON, 1, 1, wide)?;
+            head.run(s.dh.as_ptr(), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), 0, extra + COMMON, 1, 1, null(), wide)?;
             let (to, from) = self.last();
-            k::best(s.head.as_ptr(), (extra + COMMON) as i32, self.c as i32, COMMON as i32, (VOCAB / 2) as i32, head.names(), extra as i32, s.best.as_mut_ptr(), to, from, self.late, dev, if self.c == 0 { host.0 } else { null_mut() }, if self.c == 0 { host.1 } else { null_mut() }, list.map_or(null_mut(), |i| mp(&s.list_h, i)), step.add(1), 1)?;
+            k::best(s.head.as_ptr(), (extra + COMMON) as i32, en.cards[self.c].tokens.as_ptr(), head.names(), extra as i32, s.best.as_mut_ptr(), to, from, self.late, dev, if self.c == 0 { host.0 } else { null_mut() }, if self.c == 0 { host.1 } else { null_mut() }, list.map_or(null_mut(), |i| mp(&s.list_h, i)), step.add(1), 1)?;
         }
         Ok(())
     }
@@ -1670,14 +1673,14 @@ impl<'a> Pass<'a> {
         if best || top > 0 {
             let half = (VOCAB / 2) as i32;
             let exact = if logits { 0 } else { top.max(1) };
-            cd.head.run(s.fin.as_ptr(), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), cd.head.extra(), VOCAB / 2, t, exact, s.wide_x.as_mut_ptr()).map_err(e)?;
+            cd.head.run(s.fin.as_ptr(), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), cd.head.extra(), VOCAB / 2, t, exact, s.step.as_ptr().add(WITHIN).cast(), s.wide_x.as_mut_ptr()).map_err(e)?;
             if top > 0 {
                 k::topk(s.head.as_ptr(), VOCAB / 2, top, rows, s.top_v.as_mut_slice().as_mut_ptr(), s.top_i.as_mut_slice().as_mut_ptr(), s.top_bad.as_mut_ptr(), s.top_ws.as_mut_ptr()).map_err(e)?;
                 cu::copy_d2h_async(&s.top_bad_h, 0, &s.top_bad, rows).map_err(e)?;
             }
             if best {
                 let (to, from) = self.last();
-                k::best(s.head.as_ptr(), half, c as i32, COMMON as i32, half, null(), 0, s.best.as_mut_ptr(), to, from, self.late, null_mut(), if c == 0 { mp(&st.best_h, 0) } else { null_mut() }, if c == 0 { mp(&st.sure_h, 0) } else { null_mut() }, null_mut(), null(), t).map_err(e)?;
+                k::best(s.head.as_ptr(), half, cd.tokens.as_ptr(), null(), 0, s.best.as_mut_ptr(), to, from, self.late, null_mut(), if c == 0 { mp(&st.best_h, 0) } else { null_mut() }, if c == 0 { mp(&st.sure_h, 0) } else { null_mut() }, null_mut(), null(), t).map_err(e)?;
             }
             if logits {
                 cu::copy_d2h_async(&s.head_h, 0, &s.head, rows * VOCAB / 2).map_err(e)?;

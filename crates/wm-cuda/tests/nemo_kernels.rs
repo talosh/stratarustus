@@ -868,7 +868,7 @@ fn output_layer_in_two_passes() {
             let (mut y, mut wide) = (zeros(t * (64 + some)), zeros(t * (64 + some)));
             unsafe {
                 h.copy(at.as_slice().as_ptr(), pairs.len()).unwrap();
-                h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), 0, 64 + some, t as i32, 0, tmp.as_mut_ptr()).unwrap();
+                h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), 0, 64 + some, t as i32, 0, null(), tmp.as_mut_ptr()).unwrap();
             }
             wm_cuda::stream_synchronize().unwrap();
             let y = y.to_vec().unwrap();
@@ -877,10 +877,29 @@ fn output_layer_in_two_passes() {
                 assert!((0..64).filter(|to| ![0, 3, 11, 19, 40, 63].contains(to)).all(|to| y[to].abs() < 1e-4), "an empty row has a logit");
             }
         }
+        // only what is near the largest has to be exact: that is there, in its order, and nothing else comes near
+        for (top_k, near) in [(20usize, 0.5f32), (64, 2.0), (64, 1e-3), (64, 1e9)] {
+            let (mut y, mut wide, d) = (zeros(t * some), zeros(t * some), dev(&[near]));
+            unsafe { h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), h.extra(), some, t as i32, top_k, d.as_ptr(), tmp.as_mut_ptr()).unwrap() };
+            wm_cuda::stream_synchronize().unwrap();
+            let y = y.to_vec().unwrap();
+            for i in 0..t {
+                let want: Vec<f32> = kept.chunks_exact(K).take(some).map(|w| w.iter().zip(&x[i * K..]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() as f32).collect();
+                let y = &y[i * some..][..some];
+                let eps = 3e-5 * want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let order = |v: &[f32]| { let mut o: Vec<usize> = (0..some).collect(); o.sort_by(|&a, &b| v[b].total_cmp(&v[a])); o };
+                let (o, got) = (order(&want), order(y));
+                let bar = (want[o[0]] - near).max(want[o[top_k - 1]]);
+                let n = o.iter().filter(|&&r| want[r] > bar + 2.0 * eps).count();
+                assert!((0..n).all(|j| (y[got[j]] - want[o[j]]).abs() <= 2.0 * eps && (y[got[j]] - want[got[j]]).abs() <= eps), "row {i}, {top_k} within {near}: the first {n}");
+                assert!(y.iter().zip(&want).all(|(y, w)| (y - w).abs() <= eps || *y < bar + eps), "row {i}, {top_k} within {near}: an inexact one near the largest");
+                println!("{rows} rows, {top_k} within {near}, row {i}: {n} count, {} exact", y.iter().zip(&want).filter(|(y, w)| (*y - *w).abs() <= eps).count());
+            }
+        }
         for top_k in [1usize, 0, 20, 128] {
             let all = top_k == 0;
             let (mut y, mut wide) = (zeros(t * some), zeros(t * some));
-            unsafe { h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), h.extra(), some, t as i32, top_k, tmp.as_mut_ptr()).unwrap() };
+            unsafe { h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), h.extra(), some, t as i32, top_k, null(), tmp.as_mut_ptr()).unwrap() };
             let kk = top_k.max(1);
             let mut n = wm_cuda::PinnedHost::<f32>::new(t * kk).unwrap();
             let mut at = wm_cuda::PinnedHost::<i32>::new(t * kk).unwrap();
@@ -922,18 +941,27 @@ fn likely_tokens_for_the_host() {
         (y[5 * run + 3], y[5 * run + 259], y[5 * run + 17]) = (30.0, 29.0, 28.0);
         (y[9 * run + 300], y[9 * run + 44], y[11 * run + 90], y[11 * run + 41]) = (27.0, 27.0, 26.0, 26.0);
         y[13 * run..14 * run].fill(-3.0);
+        // the first 64 have names, the rest their row's token
         let (d, tag) = (dev(&y), dev(&[1000 + round]));
+        let (names, tokens) = ((0..64).map(|i| 200_000 - i).collect::<Vec<i32>>(), (0..N as i32 - 64).map(|i| 3 * i + 7).collect::<Vec<i32>>());
+        let (dn, dt) = (dev(&names), dev(&tokens));
+        if round == 2 {
+            y[11] = 40.0;
+        }
+        let d = if round == 2 { dev(&y) } else { d };
         let (mut part, mut x, mut late) = (zeros(4 * k::RUNS), zeros(4), dev(&[0i32]));
         let (mut out, mut prob, mut list) = (PinnedHost::<i32>::new(2).unwrap(), PinnedHost::<f32>::new(2).unwrap(), PinnedHost::<f32>::new(4 * k::RUNS).unwrap());
         for (i, list) in [null_mut(), list.as_mut_slice().as_mut_ptr()].into_iter().enumerate() {
             // the other card's best is this one's
             let x = x.as_mut_ptr();
             let (out, prob) = (out.as_mut_slice()[i..].as_mut_ptr(), prob.as_mut_slice()[i..].as_mut_ptr());
-            unsafe { k::best(d.as_ptr(), N as i32, 0, 32768, 131072, null(), 0, part.as_mut_ptr(), x, x, late.as_mut_ptr(), null_mut(), out, prob, list, tag.as_ptr(), 1).unwrap() };
+            unsafe { k::best(d.as_ptr(), N as i32, dt.as_ptr(), dn.as_ptr(), 64, part.as_mut_ptr(), x, x, late.as_mut_ptr(), null_mut(), out, prob, list, tag.as_ptr(), 1).unwrap() };
         }
         wm_cuda::stream_synchronize().unwrap();
         let first = |a: usize, b: usize| if y[b] > y[a] { b } else { a };
-        assert_eq!(out.as_slice(), &[(0..N).reduce(first).unwrap() as i32; 2]);
+        let at = (0..N).reduce(first).unwrap();
+        assert!(round < 2 || at == 11);
+        assert_eq!(out.as_slice(), &[if at < 64 { names[at] } else { tokens[at - 64] }; 2]);
         assert_eq!(prob.as_slice()[0].to_bits(), prob.as_slice()[1].to_bits());
         for r in 0..k::RUNS {
             let a = (r * run..(r + 1) * run).reduce(first).unwrap();

@@ -10,7 +10,8 @@ const SHORT: usize = 64;
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Want {
     Best,
-    Top(usize),
+    /// so many likely tokens, of which only those at most so far below the best have to be exact (0: all)
+    Top(usize, f32),
     All,
 }
 
@@ -90,11 +91,11 @@ impl Nemo<'_> {
     /// A window of `given` tokens with up to `drafts` of the drafter's behind the only one; its tokens, each row's best token or likely ones. `State::keep` must follow.
     /// `by`: chooses the drafts.
     pub fn step(&self, st: &mut State, given: &[u32], drafts: usize, want: Want, by: Option<Choose>) -> R<(Vec<u32>, Vec<u32>, Vec<TopRow>)> {
-        let top = if let Want::Top(k) = want { k } else { 0 };
-        let w = self.window_by(st, given, Ask { drafts, best: want == Want::Best, logits: want == Want::All, top }, by)?;
+        let (top, within) = if let Want::Top(k, w) = want { (k, w) } else { (0, 0.0) };
+        let w = self.window_by(st, given, Ask { drafts, best: want == Want::Best, logits: want == Want::All, top, within }, by)?;
         let rows = match want {
             Want::Best => vec![],
-            Want::Top(k) => w.top.into_iter().map(|mut t| { t.truncate(k); TopRow::Top(t) }).collect(),
+            Want::Top(k, _) => w.top.into_iter().map(|mut t| { t.truncate(k); TopRow::Top(t) }).collect(),
             Want::All => w.logits.chunks_exact(VOCAB).take(w.rows).map(|r| TopRow::Full(r.to_vec())).collect(),
         };
         let mut toks = w.tokens;
@@ -111,15 +112,14 @@ impl Nemo<'_> {
             self.on(c)?;
             let s = &mut st.side[c];
             // SAFETY: buffers of the state, large enough for a row; no window runs
-            unsafe { self.cards[c].head.run(s.fin.as_ptr().add(r * DIM), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), self.cards[c].head.extra(), VOCAB / 2, 1, 0, s.wide_x.as_mut_ptr()).map_err(e)? };
+            unsafe { self.cards[c].head.run(s.fin.as_ptr().add(r * DIM), s.head.as_mut_ptr(), s.wide.as_mut_ptr(), s.most.as_mut_ptr(), self.cards[c].head.extra(), VOCAB / 2, 1, 0, null(), s.wide_x.as_mut_ptr()).map_err(e)? };
             cu::copy_d2h_async(&s.head_h, 0, &s.head, VOCAB / 2).map_err(e)?;
         }
         for c in 0..2 {
             self.on(c)?;
             cu::stream_synchronize().map_err(e)?;
         }
-        let part = |c: usize, from: usize, n: usize| &st.side[c].head_h.as_slice()[from..][..n];
-        Ok([part(0, 0, COMMON), part(1, 0, COMMON), part(0, COMMON, VOCAB / 2 - COMMON), part(1, COMMON, VOCAB / 2 - COMMON)].concat())
+        Ok(Vocab::get().sort([0, 1].map(|c| &st.side[c].head_h.as_slice()[..VOCAB / 2])))
     }
     /// (device pointer, floats) of everything a checkpoint copies on card `c`: the bank after row `kept` of each recurrence, the rows for the drafter.
     fn banks(st: &mut State, c: usize, kept: usize) -> Vec<(*mut f32, usize)> {

@@ -1239,13 +1239,24 @@ __global__ void __launch_bounds__(256) mv4w_k(const uint2* __restrict__ w, const
 // The values that can still be the largest (or, with `all`, every one), exactly as the whole 8 bits have them. A block looks after 128 rows of the matrix.
 // Row blockIdx.x: most = the K-th largest of `n` values, to 2^-13 of it from below. They are lower bounds of different logits, so at least K logits reach it.
 constexpr int BARS = 4096;
-__global__ void __launch_bounds__(256) kth_k(const int* __restrict__ low, int n, int K, int* __restrict__ most) {
+__global__ void __launch_bounds__(256) kth_k(const int* __restrict__ low, int n, int K, int* __restrict__ most, const float* __restrict__ within) {
     __shared__ uint32_t v[BARS];
     __shared__ int part[8];
     const int id = threadIdx.x;
     for (int i = id; i < n; i += 256) v[i] = (uint32_t) low[blockIdx.x * n + i] ^ 0x80000000u;
     __syncthreads();
-    uint32_t cur = 0;
+    uint32_t cur = 0, top = 0;
+    if (within) {
+        // the largest of all, for sure; what is further below it is of no interest
+        for (int i = id; i < n; i += 256) top = max(top, v[i]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) top = max(top, __shfl_xor_sync(0xffffffffu, top, o));
+        if ((id & 31) == 0) part[id >> 5] = (int) top;
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) top = max(top, (uint32_t) part[i]);
+        __syncthreads();
+    }
     for (int bit = 31; bit >= 10; --bit) {
         const uint32_t c = cur | 1u << bit;
         int m = 0;
@@ -1260,7 +1271,11 @@ __global__ void __launch_bounds__(256) kth_k(const int* __restrict__ low, int n,
         if (m >= K) cur = c;
         __syncthreads();
     }
-    if (id == 0) most[blockIdx.x] = (int) (cur ^ 0x80000000u);
+    if (id == 0) {
+        int bar = (int) (cur ^ 0x80000000u);
+        if (within) bar = max(bar, sortable(__int_as_float(sortable(__int_as_float((int) (top ^ 0x80000000u)))) - *within));
+        most[blockIdx.x] = bar;
+    }
 }
 // A row's codes are whole bytes of words it shares with the row eight further, so rows can be written side by side.
 __global__ void __launch_bounds__(256) head_copy_k(uint8_t* hi, uint8_t* lo, uint8_t* s, int* names, const int* at) {
@@ -1872,8 +1887,8 @@ int nemo_head_copy(uint32_t* w, size_t lo, uint8_t* sc, int* names, const int* a
     if (n > 0) head_copy_k<<<n, 256, 0, AT(s)>>>((uint8_t*) w, (uint8_t*) (w + lo), sc, names, at);
     return (int) cudaGetLastError();
 }
-int nemo_head(const uint32_t* w, size_t lo, const uint8_t* sc, const float* x, float* y, float* wide, int* most, int rows, int t, uint32_t base, int top, uint32_t* tmp, void* s) {
-    // top: 0 = every logit exact, 1 = the largest, k = the k largest. most: 8 values, for k > 1 BARS a row behind them. tmp, for t > 4: packed inputs
+int nemo_head(const uint32_t* w, size_t lo, const uint8_t* sc, const float* x, float* y, float* wide, int* most, int rows, int t, uint32_t base, int top, const float* within, uint32_t* tmp, void* s) {
+    // top: 0 = every logit exact, 1 = the largest, k = the k largest, or those of them that are at most *within (in VRAM; may be null) below the largest. most: 8 values, for k > 1 BARS a row behind them. tmp, for t > 4: packed inputs
     if ((size_t) x % 8 || top < 0 || (top > 1 && blocks(rows, 32) > BARS)) return (int) cudaErrorInvalidValue;
     int* low = top > 1 ? most + 8 : nullptr;
     const uint2* hi = (const uint2*) w;
@@ -1891,7 +1906,7 @@ int nemo_head(const uint32_t* w, size_t lo, const uint8_t* sc, const float* x, f
         } else
             n == 1 ? MV4(1) : n == 2 ? MV4(2) : n == 3 ? MV4(3) : MV4(4);
 #undef MV4
-        if (low) kth_k<<<n, 256, 0, AT(s)>>>(low, blocks(rows, 32), top, most);
+        if (low) kth_k<<<n, 256, 0, AT(s)>>>(low, blocks(rows, 32), top, most, within);
         refine_k<<<blocks(rows, 128), 256, 0, AT(s)>>>((const uint2*) (w + lo), q, xr, yr, wr, most, rows, n, base, top == 0);
     }
     return (int) cudaGetLastError();
