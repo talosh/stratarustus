@@ -14,7 +14,7 @@ export STRATA_SEAMLESS_START=126976 STRATA_SEAMLESS_URGENT=167936 STRATA_SEAMLES
 # How fast: what is left is counted by phase with Nemo's rates in tokens per second of the engine's time (engine 88605cb55c57 behind 110K tokens: writing 130,
 # reading a piece of 4,096 in 1.5-1.7 s, of 2,048 in 1.1, of 1,024 in 0.8-1.1; UR5K-39); a job's own writing rate replaces the first once it is known.
 # The background has at least 45 % of a reply's time: with 25 a burst of reading (33K tokens in 45 s) overtook the job (`bench/serve/seam_schedule.py`, UR5K-30)
-export STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.45 STRATA_SEAMLESS_PACE_MAX=0.75 STRATA_SEAMLESS_PACE_PHASES=1 STRATA_SEAMLESS_GEN_TPS=110 STRATA_SEAMLESS_PF_TPS=2600
+export STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.65 STRATA_SEAMLESS_PACE_MAX=0.75 STRATA_SEAMLESS_PACE_PHASES=1 STRATA_SEAMLESS_GEN_TPS=110 STRATA_SEAMLESS_PF_TPS=2600
 # What: the first memory is written whole (prompt v2), later ones by their changes (EDIT); no tidying pass then. MEMORY=8192: up to 12,288 tokens; with half
 # of it the model had to cut a third of the memory at once and dropped facts and decisions (UR5K-15). LIVE=1 would ask for the changes in the conversation the engine
 # holds, so that only the question is read (5K-16K tokens, not 37K-57K): off, on the cards the model then wrote 5-7 new entries where it writes 18-39 from records (UR5K-26)

@@ -1,0 +1,6 @@
+recorded 32 min, compactions done 6, failed 0
+alone                        1440 s | pauses: typical 13 ms, 1 in 100 68 ms, longest 0.54 s, over 0.5 s: 1, over 1 s: 0 | replies 145: 16.3 ms a step, 152 tokens/s
+planned                         9 s | pauses: typical 13 ms, 1 in 100 58 ms, longest 0.10 s, over 0.5 s: 0, over 1 s: 0 | replies 3: 17.9 ms a step, 135 tokens/s
+reads its question            113 s | pauses: typical 67 ms, 1 in 100 169 ms, longest 0.23 s, over 0.5 s: 0, over 1 s: 0 | replies 3: 56.8 ms a step, 38 tokens/s
+writes                        308 s | pauses: typical 26 ms, 1 in 100 133 ms, longest 0.46 s, over 0.5 s: 0, over 1 s: 0 | replies 14: 32.3 ms a step, 76 tokens/s
+reads the new conversation     77 s | pauses: typical 52 ms, 1 in 100 165 ms, longest 0.76 s, over 0.5 s: 1, over 1 s: 0 | replies 0: -

@@ -1,0 +1,6 @@
+f57052 14:00-16:26, 16:35-17:04    alone  n  58 | ms a step: median 15.52, quarter to quarter 13.83-19.45 | tokens a step 2.71 | t/s median 158 | guesses kept 0.65 | processors idle 31 %
+f57052 14:00-16:26, 16:35-17:04    beside n  20 | ms a step: median 34.18, quarter to quarter 28.03-38.59 | tokens a step 2.48 | t/s median 73 | guesses kept 0.64 | processors idle 33 %
+1fe8b0 17:12-21:24                 alone  n  30 | ms a step: median 14.97, quarter to quarter 13.50-17.05 | tokens a step 2.54 | t/s median 155 | guesses kept 0.64 | processors idle 24 %
+1fe8b0 17:12-21:24                 beside n  11 | ms a step: median 35.08, quarter to quarter 31.98-43.73 | tokens a step 2.69 | t/s median 75 | guesses kept 0.62 | processors idle 24 %
+b0da24 since 21:28                 alone  n 351 | ms a step: median 15.96, quarter to quarter 14.19-18.60 | tokens a step 2.54 | t/s median 155 | guesses kept 0.64 | processors idle 26 %
+b0da24 since 21:28                 beside n  66 | ms a step: median 38.57, quarter to quarter 28.24-55.71 | tokens a step 2.71 | t/s median 74 | guesses kept 0.63 | processors idle 25 %

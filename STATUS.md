@@ -59,6 +59,7 @@ Upstream on the same file and cards: 29-35 t/s, prompts 88-119 (NC4). Sampling w
 
 ## RTX 5000 machine: NemoChonk on trial since 2026-12-26 02:44 (owner-directed)
 
+- **Since 2026-12-27 21:28:06 UTC: engine `b0da244575f8` (NM127 to NM139) in service (UR5K-44), least share 0.65 since 22:09:48 (UR5K-45).** What the log shows and open questions for the engine: `docs/NEMO_IN_SERVICE.md`. Back: stop, `bin/strata-wm.bak-10` and `run-nemo.sh.bak-10`, start.
 - **Since 2026-12-27 17:12:14 UTC: engine `1fe8b0eaf730` (NM118 to NM126, UR5K-41, UR5K-43), server `56837d491b95` (UR5K-42)**, pieces of 16,384, compactions start at 126,976. All card tests passed. Back to
   the engine before (`f57052c53560`): stop, the three `.bak-9` files (`bin/strata-wm`, `bin/strata-api`, `run-nemo.sh`), start.
 - Live on :8080 as `mistral_nemo` ("Mistral Nemo"), llama-ctl profile `nemo` (unit `strata-nemo.service`, install `/home/agent/stratarustus-nemo`, copies in `tools/serve/nemo`), UD-Q8_K_XL + its drafter

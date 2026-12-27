@@ -1,0 +1,50 @@
+# NemoChonk in service on the two RTX 5000s: what the log shows (2026-12-27)
+
+For whoever optimises the engine or the server next. Engine `b0da244575f8` (5b1ba46, NM127 to NM139, sm_75), 192K context, one agent's real work.
+Raw numbers: `bench/runs/ur5k44/` (compactions, requests, steps, pauses, config). Ledger: UR5K-44 to UR5K-46.
+
+**Unverified in the sense of AGENTS.md rule 2:** periods of real work compared with each other, not the same prompts in turns.
+"Reply time lost" = reply time beyond 15.5 ms a step for replies that overlap a compaction: an estimate. Few replies per phase.
+
+## What works
+
+- No engine error, no failed compaction and no request that waited for one since 21:28:06 UTC.
+- **Pauses are gone:** longest gap in a reply beside a compaction 0.62 s (least share 0.25) and 0.76 s (0.65); 1 in 100 at 0.10 to 0.22 s. Card test of the engine before: up to 3.5 s.
+- **Replies alone are as fast as before:** about 155 t/s, 15.3 to 16.0 ms a step, against 155 t/s and 15.0 ms (30 replies only).
+
+## Least share 0.65 instead of 0.25 (UR5K-45)
+
+| | 0.25 (8 compactions) | 0.65 (first 11) |
+|---|---|---|
+| Whole compaction, median | 106 s (69-142) | 74 s (53-129) |
+| Reply time lost, median | about 49 s (7 of them) | about 36 s |
+| Reply while it reads its question | 48 t/s, 55 ms a step (6 replies) | 38 t/s, 57 ms a step (3 replies) |
+| Reply while it writes | 88 t/s, 30 ms a step (5) | 76 t/s, 32 ms a step (14) |
+
+The pacing had raised the share to 0.70-0.74 in two of the eight by itself: these took 69 and 71 s.
+
+## What is out of balance, largest first
+
+1. **Other programs that keep the kernel busy.** From 23:10 one broad text search and from 23:15 a second read some 120 GB from a compressed ZFS dataset (by 23:17). Processors 2 to 5 % idle, 28 to 31 % in the kernel
+   (ZFS unpacks in kernel threads: about two processors' worth in `z_rd_int` at a glance). Replies beside compaction #12 fell to 21-31 t/s, 67-124 ms a step; the compaction took 221 s and the conversation
+   went from 128K to 156K tokens meanwhile. A period with 24 % kernel time around 22:30 slowed replies alone from 14.6 to up to 22.6 ms a step; its cause was not caught.
+   The engine's service group has ten times the CPU weight of user sessions since 23:06:21 (UR5K-46); kernel threads are outside of that, and the engine's threads still waited 13 to 19 % of the time.
+2. **Long memory updates.** Of the first 11 at 0.65, updates of 2,000 to 3,600 tokens took 53 to 78 s, those of 5,800 to 6,600 took 92 to 129 s (4 of 11). Two in a row met the limit of 6,144 and
+   were let go on: one added 39 entries and dropped none (3,711 -> 6,215 words), the next had to clean up.
+3. **Reading the question** is the slowest phase for a reply: 38 to 48 t/s against about 155 alone.
+4. **The pacing's estimate:** it starts from the growth during the compaction before (first share anywhere from 0.35 to 0.75) and counts writing as engine time of its own, although it shares the reply's windows (NM126).
+
+## Open questions for the engine
+
+- **Why does a reply's step cost about 55 ms while a compaction reads, at a share around 0.35 as well as at 0.65?** If the share set the cost, 0.35 should give about 24 ms. Not measured: experts pushed out of VRAM, or
+  transfers standing in line. Emulated RTX 5000s gave 77 t/s for a sampled reply beside a reading piece.
+- **Longest pause 0.62 to 0.76 s here, 0.13 to 0.20 s emulated.** `nemo_pause` has not run on these cards.
+- **Can the CPU's experts lose less when a few of their threads are descheduled?** A guess: a step waits for the slowest thread. The 24 threads here are shared with other work all the time.
+
+## Ideas for the server, none built
+
+- A limit on what one update may add, or an earlier stop when it adds without dropping.
+- Pacing that counts reading only. With a least share of 0.65 it matters little.
+- `WM_BG_JOINT_DRAFTS=1` while a compaction writes (62 % of a compaction's time in the first six): not tried.
+
+Not run on these cards with this engine: `bg_check.py`, `afterjob.py`, the shares in turns.
