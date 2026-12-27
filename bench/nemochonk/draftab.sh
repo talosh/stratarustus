@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# two drafters on the same recorded texts, a load each time, in turn (A B B A ..): draftab.sh SUFFIX A.gguf|- B.gguf|- [PAIRS] ("-": the model's own); reply speeds a load after one to warm up
+cd /nvme/strata-nemochonk; M=models/unsloth-q8kxl; B=$1 F=("$2" "$3") N=${4:-2}; O=(); for ((i = 0; i < N; i++)); do ((i % 2)) && O+=(1 0) || O+=(0 1); done
+for x in "${O[@]}"; do d=${F[$x]}; [ "$d" = - ] && d=; U=$(mktemp); cp runs/uses-frozen.f32 $U; P=(); while read -r n ids; do P+=(--ids "$ids"); done < runs/yield1.ids
+echo "== ${F[$x]}"; WM_NEMO_FORCE=runs/qrec.bin WM_NEMO_KEEP=/dev/shm/nemo-q8kxl.experts WM_NEMO_CARD_MIB=${MIB:-16384} WM_NVLINK=0 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1,2 bin/nemo_run.$B --uses $U --after 822,1339,1230,1654,41,41,33,57,34,41,45,31 --drafts ${DRAFTS:-4} --rows 1 --rounds ${ROUNDS:-2} --sweep "${SET:-WM_X=0}" "${P[@]}" $d $M/NemoChonk*-0000?-of-00002.gguf $M/mtp-*.gguf 2>&1 | grep --line-buffered -E '^round|record|rror|panic|^.nemo. '; rm -f $U; done
