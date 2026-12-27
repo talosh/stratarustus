@@ -11,17 +11,17 @@ export STRATA_SEAMLESS_PREWARM=1 STRATA_SEAMLESS_DROP_RATIO=2 STRATA_SEAMLESS_OR
 # When: a compaction starts at 116K of 192K and has 60K tokens of room before a request waits for it (HOLD); from URGENT on the new
 # conversation is still read beside the replies (FINISH; else the next request reads the rest itself: 40, 20, 48 and 24 s on 2026-12-26, UR5K-29)
 export STRATA_SEAMLESS_START=118784 STRATA_SEAMLESS_URGENT=167936 STRATA_SEAMLESS_HOLD=0.91 STRATA_SEAMLESS_FINISH=1
-# How fast: what is left is counted by phase with Nemo's rates in tokens per second of the engine's time (writing: 59-92 t/s at half the engine; reading:
-# a piece of 2,048 in 1.6 s, of 1,024 in 1.06); a job's own writing rate replaces the first once it is known.
+# How fast: what is left is counted by phase with Nemo's rates in tokens per second of the engine's time (engine 88605cb55c57 behind 110K tokens: writing 130,
+# reading a piece of 4,096 in 1.5-1.7 s, of 2,048 in 1.1, of 1,024 in 0.8-1.1; UR5K-39); a job's own writing rate replaces the first once it is known.
 # The background has at least 45 % of a reply's time: with 25 a burst of reading (33K tokens in 45 s) overtook the job (`bench/serve/seam_schedule.py`, UR5K-30)
-export STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.45 STRATA_SEAMLESS_PACE_MAX=0.75 STRATA_SEAMLESS_PACE_PHASES=1 STRATA_SEAMLESS_GEN_TPS=80 STRATA_SEAMLESS_PF_TPS=1200
+export STRATA_SEAMLESS_PACE=1 STRATA_SEAMLESS_PACE_MIN=0.45 STRATA_SEAMLESS_PACE_MAX=0.75 STRATA_SEAMLESS_PACE_PHASES=1 STRATA_SEAMLESS_GEN_TPS=110 STRATA_SEAMLESS_PF_TPS=2000
 # What: the first memory is written whole (prompt v2), later ones by their changes (EDIT); no tidying pass then. MEMORY=8192: up to 12,288 tokens; with half
-# of it the model had to cut a third of the memory at once and dropped facts and decisions (UR5K-15). LIVE=1: the changes are asked for in the conversation the engine
-# holds, so that only the question is read (5K-16K tokens, not 37K-57K); a second try is made from records, as before (UR5K-26)
+# of it the model had to cut a third of the memory at once and dropped facts and decisions (UR5K-15). LIVE=1 would ask for the changes in the conversation the engine
+# holds, so that only the question is read (5K-16K tokens, not 37K-57K): off, on the cards the model then wrote 5-7 new entries where it writes 18-39 from records (UR5K-26)
 # NOTICES: how messages begin that chatus sends in the user's role by itself (981 of 993 in one chat); none of them is a standing instruction (UR5K-33)
-export STRATA_SEAMLESS_MEMORY=8192 STRATA_SEAMLESS_PROMPT_FILE=$V/seamless_memory_v2.md STRATA_SEAMLESS_EDIT=1 STRATA_SEAMLESS_LIVE=1 STRATA_SEAMLESS_LEAVE_OUT=memory STRATA_SEAMLESS_NOTICES="[Event,[Scheduled message,[Continuous operation" STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=0
-# The background reads its prompts in chunks between the foreground's tokens, not in windows of 8 tokens; 2,048 cost a third less a token than 1,024 (UR5K-27)
-export WM_BG_WIN_ROWS=0 WM_BG_CHUNK=2048
+export STRATA_SEAMLESS_MEMORY=8192 STRATA_SEAMLESS_PROMPT_FILE=$V/seamless_memory_v2.md STRATA_SEAMLESS_EDIT=1 STRATA_SEAMLESS_LIVE=0 STRATA_SEAMLESS_LEAVE_OUT=memory STRATA_SEAMLESS_NOTICES="[Event,[Scheduled message,[Continuous operation" STRATA_SEAMLESS_MASK=1500 STRATA_SEAMLESS_MASK_KEEP=3 STRATA_SEAMLESS_PIN=1 STRATA_SEAMLESS_CURATE_EVERY=0
+# The background reads its prompts in chunks between the foreground's tokens, not in windows of 8 tokens; 4,096 cost less than half a token's time of 1,024 (UR5K-39)
+export WM_BG_WIN_ROWS=0 WM_BG_CHUNK=4096
 key=$(awk -F= '$1=="CODER_API_KEY"{print $2; exit}' /etc/agentctl/bonsai.env)
 [ -n "$key" ] || { echo "run-nemo: no CODER_API_KEY in /etc/agentctl/bonsai.env" >&2; exit 1; }
 export STRATA_API_KEY="$key" HOME="$P/serve/home" XDG_CONFIG_HOME="$P/serve/home/.config" CUDA_DEVICE_ORDER=PCI_BUS_ID

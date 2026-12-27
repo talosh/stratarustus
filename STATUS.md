@@ -2,7 +2,7 @@
 
 ## NemoChonk (in `seamless` since 2026-12-26; not in production)
 
-**2026-12-27, on `nemo-engine` (NM78 to NM115), not yet in `seamless`:** measured on RTX 6000s held to 16 GB a card without NVLink; "as RTX 5000s" = fewer units and slowed memory (`bench/nemochonk/as5000.sh`), not the real cards. Figures of that kind before NM114 are about 9 % too good; comparisons hold.
+**2026-12-27, NM78 to NM115, in `seamless` and in service on the RTX 5000 machine since 13:35 (UR5K-39: long texts read three times as fast there):** the figures here were measured on RTX 6000s held to 16 GB a card without NVLink; "as RTX 5000s" = fewer units and slowed memory (`bench/nemochonk/as5000.sh`), not the real cards. Figures of that kind before NM114 are about 9 % too good; comparisons hold.
 - **Take this version or a later one to cards with fewer units, not 0ac50c0 or anything since NM104 before it:** a kernel that waits inside could keep the experts it waits for from starting (NM114). Shown on an RTX 4000 at 6 to 8 rows; an RTX 5000 is open to it at 8 rows by the same rule. NM57 to NM77, in service there, is not affected.
 - **Sampled replies:** at temperature 1 drafts are drawn from the drafter's distribution, exact as before: +3.0 % on the same texts at 16 GB, +3.3 % as RTX 5000s (NM113).
 - **Prompts:** all products of a chunk on the tensor cores, chunks of up to 32K (NM80 to NM94): a new 98K prompt 36.2 -> 16.4 s, as RTX 5000s 37.3 -> 20.8 s. **New text behind a long conversation (tool results):** 98K deep, 512 to 4,096 tokens 0.41 to 1.15 s, -40 % (NM95, NM96); now bound by RAM.
@@ -50,11 +50,12 @@ Upstream on the same file and cards: 29-35 t/s, prompts 88-119 (NC4). Sampling w
   or two compactions (UR5K-36).** On 27 December at 01:43 a parked conversation was read again after a memory extraction: 70 s (UR5K-35). Every 3 hours chatus extracts memories (requests of 27,650, 2,649 and
   959 tokens at 16:17): the agent stood still for 41 s. One wait of 59 s at 13:57: a changed thinking level reads the whole conversation again. Back: the
   `.bak-5` files.
-- **Built, not in service:** engine `22e22daf0466`: a parked conversation also comes back for a prompt of its own length (UR5K-35). Server `c1f95a48fee5`: only the user's words become standing instructions
-  (UR5K-36), an entry that does not end is stopped (UR5K-37), an update that copies the memory is stopped, chatus's own messages are notices (UR5K-33), an entry is known by its text
-  (UR5K-32), updates that lose what is new are asked for again or go on (UR5K-31), reading goes on above URGENT (UR5K-29), updates that go astray are stopped (UR5K-28), a larger share for the background (UR5K-30), pieces of 2,048 tokens (UR5K-27),
-  the changes asked for in the conversation the engine holds (UR5K-26). The last two wait for a test with the real model (6 minutes on the cards); the others need a restart of the service (about 40 s) and leave
-  7 to 11 s of waits an hour in the replay of real requests (UR5K-30).
+- **Since 13:35:25 on 27 December (owner-directed; off since 13:21:50 for the tests, the chat stood still anyway): engine `88605cb55c57` (NM78 to NM115, UR5K-35), server `92b2790a3604` (UR5K-26 to 38),
+  `run-nemo.sh` of UR5K-39** (FINISH=1, PACE 0.45-0.75, pieces of 4,096, LIVE=0). A 100K conversation is read again in 24 s instead of 73, 4,096 new tokens behind it in 1.6 s instead of 3.3; 200 MiB free a card at
+  191K with a second conversation (UR5K-39). The saved memories hold the 40 standing instructions of 26 December 22:59 again (46 before, 9 of the 40 lost at 08:07, UR5K-38); the file from before is `records.json.bak-6`.
+  Undo: stop, the `.bak-6` files in `bin/` and `run-nemo.sh.bak-6`, start (32 s; the packed experts are the same).
+- **12:05:41 to 13:33 on 27 December the chat stood still: chatus, not the server.** Its `web_fetch` crashed on a page that came compressed without being asked for (a cut inside a character), and the turn waited for
+  a result that never came. Fixed in chatus 0.5.83 the same day.
 - Undo: stop, delete `/dev/shm/nemo-q8kxl.experts` (the old packing has another size), the `.bak-4` files in `bin/` and `run-nemo.sh.bak-4`, start (~200 s).
 - **Next log review:** `the memory is updated with` (entries dropped), `the changes cannot be used`, `pace: need`, `a request is waiting`, `starts with .. tokens of the foreground`; time per compaction, waits
   over 10 s, prompt at the switch against 167,936, free card memory (74 MiB at least in the check).

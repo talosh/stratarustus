@@ -451,6 +451,8 @@ pub fn cut_label(m: &Value) -> String {
 fn pin_by(memory: &str, previous: &str, heads: &[&str], there: &dyn Fn(&str, &str) -> bool, stands: &dyn Fn(&str, &str) -> bool) -> (String, Vec<String>) {
     let mut now = entries(memory, heads);
     let mut back = vec![];
+    // an entry that is an old one itself is no other one's new version (UR5K-38)
+    let olds: HashSet<String> = entries(previous, heads).iter().filter(|e| e.0 && e.1).map(|e| bare(&e.2).0).collect();
     for (inside, is_entry, old) in entries(previous, heads) {
         let (text, _) = bare(&old);
         if !inside || !is_entry || text.is_empty() || matches!(text.to_lowercase().as_str(), "none" | "(none)") {
@@ -463,7 +465,7 @@ fn pin_by(memory: &str, previous: &str, heads: &[&str], there: &dyn Fn(&str, &st
         if now.iter().any(|e| e.0 && e.1 && there(&e.2, &old)) {
             continue;
         }
-        let near = (0..now.len()).filter(|&i| now[i].0 && now[i].1).map(|i| (alike(&old, &now[i].2), i)).max_by(|x, y| x.0.total_cmp(&y.0)).filter(|n| n.0 >= 0.5);
+        let near = (0..now.len()).filter(|&i| now[i].0 && now[i].1 && !olds.contains(&bare(&now[i].2).0)).map(|i| (alike(&old, &now[i].2), i)).max_by(|x, y| x.0.total_cmp(&y.0)).filter(|n| n.0 >= 0.5);
         match near {
             Some((_, i)) if withdrawn(&now[i].2) || stands(&now[i].2, &old) => continue,
             Some((_, i)) => now[i].2 = old.clone(),
@@ -1265,6 +1267,23 @@ mod tests {
         // two that stood there already
         let twice = old.replace("- Be brief", "- Be brief\n- Be brief [m3]");
         assert_eq!(pin_said(&twice, &twice, &[], &recs), (old.to_string(), vec![], [0, 1]));
+    }
+
+    #[test]
+    fn an_old_instruction_is_no_version_of_another() {
+        // UR5K-38: two that share more than half of their words; a memory written whole has lost one of them
+        let (a, b) = ("- Send the daily report to Ann before noon, with all numbers in one table [m2]", "- Send the weekly report to Ben before noon, with all numbers in one table [m3]");
+        let old = format!("## Standing instructions\n{a}\n{b}\n## Facts\n- x");
+        let recs = ["[m1] user: y".to_string()];
+        // the one that is left cites a record of the user's: it was taken for the lost one's new version
+        let left = b.replace("[m3]", "[m1]");
+        let (m, back, _) = pin_said(&format!("## Standing instructions\n{left}\n## Facts\n- x"), &old, &[], &recs);
+        assert_eq!((m, back), (format!("## Standing instructions\n{left}\n{a}\n## Facts\n- x"), vec![a.to_string()]));
+        // it does not: the lost one took its place
+        for (kept, lost) in [(a, b), (b, a)] {
+            let (m, back) = pin(&format!("## Standing instructions\n{kept}\n## Facts\n- x"), &old, &STANDING);
+            assert_eq!((m, back), (format!("## Standing instructions\n{kept}\n{lost}\n## Facts\n- x"), vec![lost.to_string()]));
+        }
     }
 
     #[test]

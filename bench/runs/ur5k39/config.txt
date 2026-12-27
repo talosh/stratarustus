@@ -1,0 +1,8 @@
+UR5K-39, 2026-12-27 13:21-13:32 UTC, two Quadro RTX 5000 (16 GB, no NVLink), Mac Pro 5,1, 2x X5680; the service was off
+model   NemoChonk Nano 95B-A7B UD-Q8_K_XL + mtp Q8_0, main matrices in 8 bits, --max-context 196608, WM_NVLINK=0, packed experts kept in /dev/shm
+old     engine 39e199d13766 (in service 2026-12-26 13:50 to 2026-12-27 13:21), WM_BG_CHUNK=1024
+new     engine 88605cb55c57 = origin/nemo-engine 7d634b5 (NM78 to NM115), WM_BG_CHUNK=2048
+alone0  the new one with WM_NEMO_ALONE=0 (NM105)
+driver  bench/serve/card_run.py, prompts from two real compactions (private); order new, old, alone0, one run each
+beside  other sessions' work (5 to 10 of 24 threads busy); during the new run a cargo test on one core, during the old one a release build and the server's checks on one core
+kernels cargo test -p wm-cuda --test nemo_kernels, WM_GPU_TESTS=1: 19 of 19 on both cards (23 and 24 s)
