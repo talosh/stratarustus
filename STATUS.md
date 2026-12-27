@@ -13,6 +13,7 @@
 - **Checkpoints take 5 instead of 23 to 32 ms (NM134):** first token after 90 new tokens 264 -> about 240 ms alone, 338 -> about 315 beside a reading compaction (as RTX 5000s).
 - **Changing between conversations (NM137):** first token 580-584 -> 375-377 ms (to one of 9,000 tokens), 490-506 -> 368-371 (back to 26,000), as RTX 5000s: page-locked buffers and threads for the way to RAM, no debugging memory.
 - Tried without gain: other thresholds for drafts (NM138), another split between CPUs and PCIe for short additions (NM135), the drafter trained further (NM136: about +1.5 %).
+- **Short additions are at the limit of the RAM:** 90 tokens miss some 2,000 half or whole experts, which the CPUs need 100 to 120 of 180 ms for; another order of work (NM140) and another choice for VRAM (NM141) do not help, the HTTP server adds 5 ms (NM139).
 - Checked: unit tests (engine 14, server 25), prompts in chunks as in windows, repeated windows the same to the bit, `nemo_pause`, reference 29 of 30 tokens, `serve_check.py`, interrupted pieces (`giveup.sh`) alone and beside 24 threads, Qwen4 10 of 10, no AVX; the kernels are those of 13af298.
   `bg_check.py`: one of its comparisons failed in the first run, not in the second, and not in 24 conversations of `afterjob.py` made to provoke it (NM127).
 
