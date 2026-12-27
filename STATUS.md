@@ -50,10 +50,12 @@ Upstream on the same file and cards: 29-35 t/s, prompts 88-119 (NC4). Sampling w
   or two compactions (UR5K-36).** On 27 December at 01:43 a parked conversation was read again after a memory extraction: 70 s (UR5K-35). Every 3 hours chatus extracts memories (requests of 27,650, 2,649 and
   959 tokens at 16:17): the agent stood still for 41 s. One wait of 59 s at 13:57: a changed thinking level reads the whole conversation again. Back: the
   `.bak-5` files.
-- **Since 13:35:25 on 27 December (owner-directed; off since 13:21:50 for the tests, the chat stood still anyway): engine `88605cb55c57` (NM78 to NM115, UR5K-35), server `92b2790a3604` (UR5K-26 to 38),
+- **Since 14:00:23 on 27 December (owner-directed): engine `f57052c53560` (NM78 to NM115, UR5K-35, UR5K-40), server `92b2790a3604` (UR5K-26 to 38, since 13:35),
   `run-nemo.sh` of UR5K-39** (FINISH=1, PACE 0.45-0.75, pieces of 4,096, LIVE=0). A 100K conversation is read again in 24 s instead of 73, 4,096 new tokens behind it in 1.6 s instead of 3.3; 200 MiB free a card at
   191K with a second conversation (UR5K-39). The saved memories hold the 40 standing instructions of 26 December 22:59 again (46 before, 9 of the 40 lost at 08:07, UR5K-38); the file from before is `records.json.bak-6`.
   Undo: stop, the `.bak-6` files in `bin/` and `run-nemo.sh.bak-6`, start (32 s; the packed experts are the same).
+- **Engines with NM96 but without UR5K-40 must not serve:** `88605cb55c57` stopped at 13:41 and 13:48 with `cuda error 700`, and from 13:39 to 13:52 it may have read some additions behind interrupted
+  background pieces with wrong experts, without an error. `origin/nemo-engine` up to 7d634b5 has the flaw. Check: `bench/serve/giveup_check.py`.
 - **12:05:41 to 13:33 on 27 December the chat stood still: chatus, not the server.** Its `web_fetch` crashed on a page that came compressed without being asked for (a cut inside a character), and the turn waited for
   a result that never came. Fixed in chatus 0.5.83 the same day.
 - Undo: stop, delete `/dev/shm/nemo-q8kxl.experts` (the old packing has another size), the `.bak-4` files in `bin/` and `run-nemo.sh.bak-4`, start (~200 s).

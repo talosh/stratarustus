@@ -1,0 +1,64 @@
+UR5K-40, 2026-12-27 13:55 to 14:00 UTC, two Quadro RTX 5000 (16 GB, no NVLink), the service off; settings of the service: WM_BG_CHUNK=4096 WM_BG_WIN_ROWS=0 WM_NVLINK=0, --max-context 196608
+driver: bench/serve/giveup_check.py (its first form, with token ids of a real conversation that are not in Git); order: engine in service, fixed engine, one run each
+
+== the engine in service, 88605cb55c57
+  30.8 ready
+  40.1 conversation read
+  95.4 engine: error: ERR forward: cuda error 700: an illegal memory access was encountered
+  99.3 last words: cuda error 700: an illegal memory access was encountered
+CRASH
+== the fixed one, f57052c53560
+  31.1 ready
+  40.0 conversation read
+  43.1   0: 158 read in 1.87 s behind a job at [4112] of 20000
+  45.4   1: 91 read in 0.32 s behind a job at [4104] of 20000
+  48.5   2: 301 read in 0.49 s behind a job at [4104] of 20000
+  50.0   3: 151 read in 0.37 s behind a job at [8] of 20000
+  52.2   4: 701 read in 0.71 s behind a job at [2056] of 20000
+  54.3   5: 81 read in 0.29 s behind a job at [2056] of 20000
+  56.1   6: 129 read in 0.39 s behind a job at [2056] of 20000
+  57.7   7: 201 read in 0.47 s behind a job at [8] of 20000
+  61.6   8: 1301 read in 1.42 s behind a job at [3080] of 20000
+  64.5   9: 149 read in 0.42 s behind a job at [2056] of 20000
+  67.3   10: 401 read in 0.63 s behind a job at [2056] of 20000
+  70.0   11: 71 read in 0.30 s behind a job at [2056] of 20000
+  71.7   12: 158 read in 0.40 s behind a job at [8] of 20000
+  74.2   13: 91 read in 0.42 s behind a job at [1032] of 20000
+  76.4   14: 301 read in 0.52 s behind a job at [1032] of 20000
+  78.3   15: 151 read in 0.42 s behind a job at [1032] of 20000
+  80.1   16: 701 read in 0.68 s behind a job at [1032] of 20000
+  82.5   17: 81 read in 0.34 s behind a job at [1032] of 20000
+  84.7   18: 129 read in 0.39 s behind a job at [1032] of 20000
+  86.9   19: 201 read in 0.39 s behind a job at [1032] of 20000
+  89.1   20: 1301 read in 1.01 s behind a job at [1032] of 20000
+  90.8   21: 149 read in 0.39 s behind a job at [1032] of 20000
+  93.9   22: 401 read in 0.60 s behind a job at [3080] of 20000
+  96.3   23: 71 read in 0.33 s behind a job at [2056] of 20000
+  96.3 24 additions read behind interrupted pieces, no crash
+ 137.5     157 new (158 read, 2703 the second time): 0.0134 apart with an interruption, 0.0248 without
+ 137.5      90 new (91 read, 91 the second time): 0.0261 apart with an interruption, 0.0155 without
+ 137.5     300 new (301 read, 3099 the second time): 0.0392 apart with an interruption, 0.0318 without
+ 137.5     150 new (151 read, 3252 the second time): 0.0152 apart with an interruption, 0.0150 without
+ 137.5     700 new (701 read, 701 the second time): 0.0492 apart with an interruption, 0.0473 without
+ 137.5      80 new (81 read, 4038 the second time): 0.0229 apart with an interruption, 0.0163 without
+ 137.5     128 new (129 read, 129 the second time): 0.0078 apart with an interruption, 0.0138 without
+ 137.5     200 new (201 read, 201 the second time): 0.1293 apart with an interruption, 0.0665 without
+ 137.5    1300 new (1301 read, 5675 the second time): 0.2955 apart with an interruption, 0.0282 without
+ 137.5     148 new (149 read, 149 the second time): 0.0107 apart with an interruption, 0.0163 without
+ 137.5     400 new (401 read, 401 the second time): 0.0652 apart with an interruption, 0.0612 without
+ 137.5      70 new (71 read, 1884 the second time): 0.0189 apart with an interruption, 0.0056 without
+ 137.5     157 new (158 read, 158 the second time): 0.0070 apart with an interruption, 0.0055 without
+ 137.5      90 new (91 read, 91 the second time): 0.0259 apart with an interruption, 0.0918 without
+ 137.5     300 new (301 read, 301 the second time): 0.0267 apart with an interruption, 0.3382 without
+ 137.5     150 new (151 read, 151 the second time): 0.0604 apart with an interruption, 0.0230 without
+ 137.5     700 new (701 read, 701 the second time): 0.0120 apart with an interruption, 0.0620 without
+ 137.5      80 new (81 read, 3379 the second time): 0.0428 apart with an interruption, 0.0436 without
+ 137.5     128 new (129 read, 129 the second time): 0.0094 apart with an interruption, 0.0417 without
+ 137.5     200 new (201 read, 3713 the second time): 0.0845 apart with an interruption, 0.0699 without
+ 137.5    1300 new (1301 read, 1301 the second time): 0.0398 apart with an interruption, 0.0129 without
+ 137.5     148 new (149 read, 5167 the second time): 0.0200 apart with an interruption, 0.0100 without
+ 137.5     400 new (401 read, 401 the second time): 0.0296 apart with an interruption, 0.0204 without
+ 137.5      70 new (71 read, 5643 the second time): 0.1301 apart with an interruption, 0.1066 without
+ 137.5 mean 0.0492 with, 0.0487 without; first tokens equal 18 and 17 of 24
+ 141.6 last words: [serve] GEN prompt 37517 max_new 3 greedy resident 37446 common 37446 -> resume
+CLEAN

@@ -198,7 +198,8 @@ pub(super) struct Kit {
     run: usize,
     marks: [Marks; 2],
     copies: Stager,
-    /// staging batches begun so far; batch b uses part b % BATCHES of the ring
+    /// staging batches begun so far; batch b uses part b % BATCHES of the ring. A number is never used twice while this lives (NM96: from one prompt to the next), also when a chunk
+    /// is given up: `Stager::wait` and `drain` know a batch by it (UR5K-40)
     batch: usize,
     /// before `host`: its threads end before their buffers
     cpu: bulk::Bulk,
@@ -522,6 +523,8 @@ impl<'a> Nemo<'a> {
                 // SAFETY: the buffers lie in the lent slots and in `st`, both held until the streams are drained below
                 let r = unsafe { rd.chunk(st, &mut tier, t, n, &mut go) };
                 rd.kit.copies.drain();
+                // a chunk that was given up has sent batches for a layer it never came to: with their numbers used again, `wait` would take the new ones for arrived (UR5K-40)
+                rd.kit.batch = rd.kit.copies.sent.load(Relaxed);
                 for c in 0..2 {
                     self.on(c)?;
                     cu::stream_synchronize().map_err(e)?;
