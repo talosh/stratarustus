@@ -1037,7 +1037,7 @@ impl<'a> AnyEngine<'a> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_topk(s, token, k),
             (AnyEngine::Nemo(en), AnyState::Nemo(s)) => {
-                let r = en.step(s, &[token], 0, nemo::Want::Top(k), None)?.2.remove(0);
+                let r = en.step(s, &[token], 0, nemo::Want::Top(k, 0.0), None)?.2.remove(0);
                 s.keep(1);
                 Ok(r)
             }
@@ -1053,10 +1053,11 @@ impl<'a> AnyEngine<'a> {
         }
     }
     /// RC2-G2: `forward_window_pending` returning each row's top-k instead of its logits.
-    pub fn forward_window_topk(&self, st: &mut AnyState, tokens: &[u32], k: usize) -> R<Vec<TopRow>> {
+    /// `within`: see `nemo::Ask`; the other engine gives all `k` exactly.
+    pub fn forward_window_topk(&self, st: &mut AnyState, tokens: &[u32], k: usize, within: f32) -> R<Vec<TopRow>> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.forward_window_topk(s, tokens, k),
-            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::Top(k), None)?.2),
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => Ok(en.step(s, tokens, 0, nemo::Want::Top(k, within), None)?.2),
             _ => Err("verify windows need --tp".into()),
         }
     }
@@ -1093,6 +1094,15 @@ impl<'a> AnyEngine<'a> {
         match (self, st) {
             (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.step(s, &[cur], drafts, want, by),
             _ => Err("this engine drafts between windows".into()),
+        }
+    }
+    /// NM126: a window of two conversations at once, of at most `nemo::JOINT` rows, left pending for both.
+    pub fn windows_drafting(&self, a: nemo::Wish<'_, '_, AnyState>, b: nemo::Wish<'_, '_, AnyState>) -> R<[nemo::Told; 2]> {
+        match (self, a.st, b.st) {
+            (AnyEngine::Nemo(en), AnyState::Nemo(x), AnyState::Nemo(y)) => {
+                en.steps(nemo::Wish { st: x, given: a.given, drafts: a.drafts, want: a.want, by: a.by }, nemo::Wish { st: y, given: b.given, drafts: b.drafts, want: b.want, by: b.by })
+            }
+            _ => Err("this engine takes one conversation a window".into()),
         }
     }
     /// E078: whether the engine has the MTP drafter (`WM_MTP`, H2 only).
@@ -1212,6 +1222,13 @@ impl<'a> AnyEngine<'a> {
         match (self, &mut *st) {
             (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.feed_asking(s, tokens, &mut |_, _| !stop()),
             _ => self.prefill(st, tokens, next).map(|_| tokens.len()),
+        }
+    }
+    /// The piece that the last `prefill_until` or `prefill_progress` gave up, once: its tokens, the blocks it had come through. NemoChonk only.
+    pub fn given_up(&self, st: &mut AnyState) -> Option<(usize, usize)> {
+        match st {
+            AnyState::Nemo(s) => s.given_up.take(),
+            _ => None,
         }
     }
     pub fn prefill(&self, st: &mut AnyState, tokens: &[u32], next: u32) -> R<()> {

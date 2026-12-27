@@ -215,7 +215,7 @@ fn main() -> Result<(), String> {
             let (mut next, mut out, mut logits, mut drafts) = (last[0], vec![], vec![], vec![]);
             for _ in 0..gen {
                 // the drafts show the state of the drafter's cache
-                let w = en.window(&mut st, &[next], Ask { drafts: 1, best: true, logits: true, top: 0 })?;
+                let w = en.window(&mut st, &[next], Ask { drafts: 1, best: true, logits: true, ..Ask::default() })?;
                 logits.push(w.logits[..rf::VOCAB].to_vec());
                 drafts.push(w.tokens[1]);
                 next = w.best[0];
@@ -471,7 +471,7 @@ fn main() -> Result<(), String> {
                     let t = Instant::now();
                     let mut drawing = sample::Drawing::default();
                     let mut choose = |top: &[(f32, u32)], best: f32| drawing.next(sample::dist(top, cut.as_ref().unwrap()), best, &mut rng);
-                    let ask = Ask { drafts: if copied.is_empty() { d as usize } else { 0 }, best: cut.is_none(), logits: false, top: cut.map_or(0, |c| c.top_k) };
+                    let ask = Ask { drafts: if copied.is_empty() { d as usize } else { 0 }, best: cut.is_none(), logits: false, top: cut.map_or(0, |c| c.top_k), within: cut.map_or(0.0, |c| if c.min_p > 0.0 && c.top_p >= 1.0 && std::env::var("WM_NEAR").as_deref() != Ok("0") { -c.min_p.ln() * c.temperature + 1e-3 } else { 0.0 }) };
                     let w = en.window_by(&mut st, &given, ask, if draws { Some(&mut choose) } else { None })?;
                     let took = match &cut {
                         Some(c) => sample::accept(&w.tokens[1..w.rows], &drawing.from, |i| sample::dist(&w.top[i], c), &mut rng),

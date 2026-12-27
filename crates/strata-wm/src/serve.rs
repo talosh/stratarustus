@@ -34,7 +34,7 @@ use std::io::{BufRead, Write};
 use std::sync::mpsc;
 use std::time::Instant;
 use wm_core::gguf::GgufFile;
-use wm_engine::{nemo::Want, sample::{self, draw, draw_rest, Rng}, AnyEngine, AnyState};
+use wm_engine::{nemo::{Want, Wish}, sample::{self, draw, draw_rest, Rng}, AnyEngine, AnyState};
 
 #[path = "serve_bg.rs"]
 mod bg;
@@ -583,6 +583,15 @@ fn dev_k(q: &Req, seq: &[u32]) -> usize {
     (k + if q.edits_logits() { edit_ids(q, seq).len() + 1 } else { 0 }).min(wm_engine::TOPK_MAX)
 }
 
+/// How far below the best logit a token can be and still be drawn: below min-p nothing counts, unless something else than the kept tokens does (0: no such limit).
+fn near(q: &Req) -> f32 {
+    if q.greedy() || !(q.min_p > 0.0) || q.top_p < 1.0 || q.edits_logits() || q.logprobs >= 0 {
+        return 0.0;
+    }
+    // a thousandth more for the rounding of the comparison in `sample::dist`
+    -q.min_p.ln() * q.temperature + 1e-3
+}
+
 /// The ids `dist`'s edits touch (bias ids, then penalty-window ids with their counts, as `apply_penalties` groups them).
 fn edit_ids(q: &Req, seq: &[u32]) -> Vec<u32> {
     let mut v: Vec<u32> = q.bias.iter().map(|b| b.0).collect();
@@ -711,6 +720,16 @@ struct Lenient {
     tv: f64,
 }
 /// How a request's drafts are verified (the foreground's requests and, T050, background jobs).
+/// One request's part in a window of two: `win` = its last token and copied drafts, or with `own` > 0 that many of the drafter's to come, which are added.
+struct Half<'x> {
+    spec: &'x Spec<'x>,
+    st: &'x mut AnyState,
+    win: &'x mut Vec<u32>,
+    own: usize,
+    seq: &'x [u32],
+    rng: &'x mut Rng,
+    ln: &'x mut Lenient,
+}
 struct Spec<'a> {
     q: &'a Req,
     fast: bool,
@@ -729,10 +748,10 @@ impl Spec<'_> {
     /// `seq`: prompt and emitted tokens before this window (penalties); `qd`: the drawn drafts' distributions.
     #[allow(clippy::too_many_arguments)]
     fn window(&self, en: &AnyEngine, st: &mut AnyState, win: &mut Vec<u32>, own: usize, seq: &[u32], qd_all: &[Vec<(u32, f64)>], rng: &mut Rng, ln: &mut Lenient, spec_log: &mut Option<std::fs::File>, prof: &mut [f64; 4]) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
-        let (q, lenient) = (self.q, self.lenient);
-        let mut toks: Vec<u32> = Vec::with_capacity(win.len());
-        let mut rows_lp = vec![];
-        if self.fast {
+        let q = self.q;
+        let tf = Instant::now();
+        let mut drawing = sample::Drawing::default();
+        let (best, rows, trows) = if self.fast {
             let p = if own > 0 {
                 let (w, p, _) = en.window_drafting(st, win[0], own, Want::Best, None)?;
                 *win = w;
@@ -740,28 +759,61 @@ impl Spec<'_> {
             } else {
                 en.forward_window_greedy(st, win)?
             };
-            let drafts = &win[1..];
-            let mut a = 0;
-            while a < drafts.len() && drafts[a] == p[a] {
-                a += 1;
-            }
-            toks.extend_from_slice(&p[..=a]);
+            (p, vec![], vec![])
         } else {
-            let tf = Instant::now();
-            // the penalty window grows by up to win.len() - 1 accepted drafts within the window
-            let kw = if self.dev_top { (dev_k(q, seq) + if q.has_penalty() { win.len().max(own + 1) } else { 0 }).min(wm_engine::TOPK_MAX) } else { 0 };
-            let mut drawing = sample::Drawing::default();
-            let (rows, trows) = if own > 0 {
-                let mut choose = |top: &[(f32, u32)], best: f32| drawing.next(dist_top(&top[..top.len().min(q.top_k.clamp(1, 64))], self.draws.unwrap_or(q)), best, rng);
+            let kw = self.lists(seq, win.len(), own);
+            if own > 0 {
+                let mut choose = self.chooser(&mut drawing, rng);
                 let by = if self.draws.is_some() { Some(&mut choose as wm_engine::nemo::Choose) } else { None };
-                let (w, _, r) = en.window_drafting(st, win[0], own, if self.dev_top { Want::Top(kw) } else { Want::All }, by)?;
+                let (w, _, r) = en.window_drafting(st, win[0], own, if self.dev_top { Want::Top(kw, near(q)) } else { Want::All }, by)?;
                 *win = w;
-                if self.dev_top { (vec![], r) } else { (r.into_iter().filter_map(|r| if let wm_engine::TopRow::Full(l) = r { Some(l) } else { None }).collect(), vec![]) }
-            } else if self.dev_top { (vec![], en.forward_window_topk(st, win, kw)?) } else { (en.forward_window_pending(st, win)?, vec![]) };
-            let (win, drafts) = (&win[..], &win[1..]);
-            let qd_all = if drawing.from.is_empty() { qd_all } else { &drawing.from[..] };
+                if self.dev_top { (vec![], vec![], r) } else { (vec![], r.into_iter().filter_map(|r| if let wm_engine::TopRow::Full(l) = r { Some(l) } else { None }).collect(), vec![]) }
+            } else if self.dev_top { (vec![], vec![], en.forward_window_topk(st, win, kw, near(q))?) } else { (vec![], en.forward_window_pending(st, win)?, vec![]) }
+        };
+        prof[0] += if self.fast { 0.0 } else { tf.elapsed().as_secs_f64() * 1e3 };
+        let qd_all = if drawing.from.is_empty() { qd_all } else { &drawing.from[..] };
+        self.judge(en, st, win, best, rows, trows, seq, qd_all, rng, ln, spec_log, prof)
+    }
+    /// How many likely tokens each row of a window needs: the penalty window grows by up to win.len() - 1 accepted drafts within the window.
+    fn lists(&self, seq: &[u32], rows: usize, own: usize) -> usize {
+        if self.dev_top { (dev_k(self.q, seq) + if self.q.has_penalty() { rows.max(own + 1) } else { 0 }).min(wm_engine::TOPK_MAX) } else { 0 }
+    }
+    /// Draws the drafts of a window.
+    fn chooser<'x>(&'x self, drawing: &'x mut sample::Drawing, rng: &'x mut Rng) -> impl FnMut(&[(f32, u32)], f32) -> (Option<u32>, bool) + 'x {
+        let q = self.q;
+        move |top, best| drawing.next(dist_top(&top[..top.len().min(q.top_k.clamp(1, 64))], self.draws.unwrap_or(q)), best, rng)
+    }
+    /// One window for two requests (NM126), each as in `window`; the tokens each emits. Neither may want logprobs.
+    fn joint(en: &AnyEngine, a: Half, b: Half) -> Result<[Vec<u32>; 2], String> {
+        let (mut da, mut db) = (sample::Drawing::default(), sample::Drawing::default());
+        let want = |h: &Half| if h.spec.fast { Want::Best } else { Want::Top(h.spec.lists(h.seq, h.win.len(), h.own), near(h.spec.q)) };
+        let (wa, wb) = (want(&a), want(&b));
+        let [x, y] = {
+            let (mut ca, mut cb) = (a.spec.chooser(&mut da, a.rng), b.spec.chooser(&mut db, b.rng));
+            let ba = if a.spec.draws.is_some() && a.own > 0 { Some(&mut ca as wm_engine::nemo::Choose) } else { None };
+            let bb = if b.spec.draws.is_some() && b.own > 0 { Some(&mut cb as wm_engine::nemo::Choose) } else { None };
+            en.windows_drafting(Wish { st: &mut *a.st, given: a.win, drafts: a.own, want: wa, by: ba }, Wish { st: &mut *b.st, given: b.win, drafts: b.own, want: wb, by: bb })?
+        };
+        let mut out = [vec![], vec![]];
+        for (o, (h, (d, (w, best, rows)))) in out.iter_mut().zip([(a, (da, x)), (b, (db, y))].into_iter()) {
+            *h.win = w;
+            *o = h.spec.judge(en, h.st, h.win, best, vec![], rows, h.seq, &d.from, h.rng, h.ln, &mut None, &mut [0f64; 4])?.0;
+        }
+        Ok(out)
+    }
+    /// What a window emits: `best`, or `rows` or `trows`, are what its rows say of the next token.
+    #[allow(clippy::too_many_arguments)]
+    fn judge(&self, en: &AnyEngine, st: &mut AnyState, win: &[u32], best: Vec<u32>, rows: Vec<Vec<f32>>, trows: Vec<wm_engine::TopRow>, seq: &[u32], qd_all: &[Vec<(u32, f64)>], rng: &mut Rng, ln: &mut Lenient,
+             spec_log: &mut Option<std::fs::File>, prof: &mut [f64; 4]) -> Result<(Vec<u32>, Vec<Vec<f32>>), String> {
+        let (q, lenient) = (self.q, self.lenient);
+        let mut toks: Vec<u32> = Vec::with_capacity(win.len());
+        let mut rows_lp = vec![];
+        if self.fast {
+            let a = win[1..].iter().zip(&best).take_while(|(d, p)| d == p).count();
+            toks.extend_from_slice(&best[..=a]);
+        } else {
+            let drafts = &win[1..];
             let th = Instant::now();
-            prof[0] += (th - tf).as_secs_f64() * 1e3;
             prof[3] += win.len() as f64;
             // T117: only penalties read the sequence; a copy per window is 0.4 MB at 100K tokens
             let mut s2 = if q.has_penalty() { seq.to_vec() } else { vec![] };
@@ -1242,6 +1294,9 @@ impl Server<'_> {
             })?;
             self.resident.extend_from_slice(&q.ids[a..a + got]);
             fed = a + got;
+            if let Some((t, blocks)) = en.given_up(&mut st) {
+                eprintln!("[serve] a piece of {t} tokens at {fed} given up after {blocks} blocks");
+            }
             if take_ck && fed == b && !cancelled {
                 let t_c = Instant::now();
                 if let Some(c) = self.en.checkpoint(&mut st)? {
@@ -1293,7 +1348,7 @@ impl Server<'_> {
             let t = if fast {
                 *self.en.forward_window_greedy(&mut st, &head)?.last().unwrap()
             } else if dev_top {
-                let r = self.en.forward_window_topk(&mut st, &head, dev_k(&q, &seq))?;
+                let r = self.en.forward_window_topk(&mut st, &head, dev_k(&q, &seq), near(&q))?;
                 draw(&row_dist(&self.en, &mut st, &q, &r[tail], true, tail, &seq)?, &mut rng, None)
             } else {
                 let r = self.en.forward_window_pending(&mut st, &head)?;
@@ -1376,7 +1431,13 @@ impl Server<'_> {
             // SC-2: a background slice between decode steps, within its share of the time. SC144-11: the state is
             // back in `self.st` meanwhile, so a job that needs memory can demote its promoted KV (it decodes on from
             // paged KV; demotion drops the captured graphs). `WM_BG_FG_DEMOTE=0`: as before (refused mid-reply).
-            if bg_fg_demote() || lang().nemo {
+            // NM126: a job that writes gets its tokens in the reply's windows, and no slices of its own
+            let shared = !lp && (fast || dev_top) && self.bg_joins();
+            if shared {
+                self.bg_take_lines();
+                self.bg.fg_s += mark.elapsed().as_secs_f64();
+                self.bg.last_fg = Instant::now();
+            } else if bg_fg_demote() || lang().nemo {
                 self.st = Some(st);
                 self.bg_between(mark.elapsed().as_secs_f64());
                 st = self.st.take().ok_or("the foreground state went away during a background slice")?;
@@ -1436,7 +1497,15 @@ impl Server<'_> {
             let mut win = vec![cur];
             win.extend_from_slice(&drafts);
             let spec = Spec { q: &q, fast, dev_top, lp, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature), draws: dr.as_ref() };
-            let (toks, rows) = spec.window(&self.en, &mut st, &mut win, own, &seq, &nd.qd, &mut rng, &mut ln, &mut spec_log, &mut prof)?;
+            let both = if shared && (own > 0 || win.len() + 2 <= wm_engine::nemo::JOINT) {
+                self.bg_joint(Half { spec: &spec, st: &mut st, win: &mut win, own, seq: &seq, rng: &mut rng, ln: &mut ln })?
+            } else {
+                None
+            };
+            let (toks, rows) = match both {
+                Some(t) => (t, vec![]),
+                None => spec.window(&self.en, &mut st, &mut win, own, &seq, &nd.qd, &mut rng, &mut ln, &mut spec_log, &mut prof)?,
+            };
             rows_lp = rows;
             let keep = toks.len(); // row j predicts toks[j]; rows 0..keep are fed
             self.resident.extend_from_slice(&win[..keep]);

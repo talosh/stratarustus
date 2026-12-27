@@ -107,3 +107,8 @@ bitwise gates (score-tail logits byte-equal to the production binary, `window-te
 - **Open:** comparison with an independent oracle (llama.cpp's CPU service output or HF sentence-transformers); the
   tokenizer is checked by unit tests and known ids only.
 
+## NemoChonk
+
+- `bench/nemochonk/fullcheck.sh NAME`: CPU reference (`--check 30`), chunks against windows (`--agree`), repeated windows bit for bit, `serve_check.py`, Qwen4's tokens (shared code), `bg_check.py`, `giveup.sh`.
+- **Given-up pieces (UR5K-40):** `bench/nemochonk/giveup.sh SERVER N` with N = 0 and 24 computing threads must end with CLEAN. It reads short additions right behind interrupted background pieces, which copy nothing ahead;
+  long ones (`--agree`) hide experts that have not arrived.

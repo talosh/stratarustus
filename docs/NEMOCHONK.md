@@ -96,7 +96,7 @@ A window of three rows takes 8.4 ms on RTX 6000s (about 13 as two RTX 5000s; fig
 
 | Step | Expected | Quality |
 |---|---|---|
-| Replies and a compaction's writing in one window | +35-50 % beside a compaction's writing, about 5 % of real use | same |
+| The drafter passes of two conversations in one graph (they run one after the other in a joint window, NM126) | up to 6 % beside a compaction's writing | same |
 | The attention's scan halved over both cards deep in a conversation | 1-4 % at 100K | same |
 | A drafter trained for several steps, and one without routed experts of its own (NM116) | 3-6 %, up to 15 % together | same: drafts are only proposals |
 | Main matrices in 7 or 6 bits | 6-15 % | lossy, KL first; the owner decides |

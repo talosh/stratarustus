@@ -151,10 +151,10 @@ fn recurrence_split_over_two_cards() {
             unsafe {
                 let p = u.as_mut_ptr();
                 let (z, al) = (p.add(ch / 2), p.add(ch / 2 + 12 * 64));
-                k::gdp(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), o.as_mut_ptr(), null_mut(), 12, t as i32, 1e-5).unwrap();
+                k::gdp(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), o.as_mut_ptr(), null_mut(), 12, 0, t as i32, 1e-5).unwrap();
                 let p = u2.as_mut_ptr();
                 let (z, al) = (p.add(ch / 2), p.add(ch / 2 + 12 * 64));
-                k::gdp(p, ld as i32, w.0.as_ptr(), s2.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s2.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), zeros(t * 12 * 64).as_mut_ptr(), pk.as_mut_ptr(), 12, t as i32, 1e-5).unwrap();
+                k::gdp(p, ld as i32, w.0.as_ptr(), s2.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s2.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), zeros(t * 12 * 64).as_mut_ptr(), pk.as_mut_ptr(), 12, 0, t as i32, 1e-5).unwrap();
             }
             synchronize().unwrap();
             packed("recurrence", &pk, &o.to_vec().unwrap(), 12 * 64);
@@ -231,7 +231,7 @@ fn sparse_attention() {
         }
         let (dq, mut a, mut part, mut o) = (dev(&q), zeros(t * 16 * stride), zeros(t * 16 * 8 * 258), zeros(t * 4096));
         unsafe {
-            k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, o.as_mut_ptr(), null_mut(), 16, dp.as_ptr(), n as i32, t as i32, 2048).unwrap()
+            k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, o.as_mut_ptr(), null_mut(), 16, dp.as_ptr(), n as i32, 0, t as i32, 2048).unwrap()
         };
         let mut want = vec![];
         for i in 0..t {
@@ -254,7 +254,7 @@ fn sparse_attention() {
                 let q12: Vec<f32> = q.chunks(4096).flat_map(|r| r[..nh * 256].to_vec()).collect();
                 let (mut o2, mut part) = (zeros(t * nh * 256), zeros(t * nh * 16 * 258));
                 unsafe {
-                    k::attn_tc(dev(&q12).as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, part.as_mut_ptr(), 16, o2.as_mut_ptr(), null_mut(), nh as i32, dp.as_ptr(), n as i32, t as i32, 2048, fit(&keys), fit(&vals)).unwrap()
+                    k::attn_tc(dev(&q12).as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, part.as_mut_ptr(), 16, o2.as_mut_ptr(), null_mut(), nh as i32, dp.as_ptr(), n as i32, 0, t as i32, 2048, fit(&keys), fit(&vals)).unwrap()
                 };
                 let old: Vec<f32> = o.to_vec().unwrap().chunks(4096).flat_map(|r| r[..nh * 256].to_vec()).collect();
                 let new = o2.to_vec().unwrap();
@@ -267,10 +267,90 @@ fn sparse_attention() {
         if t <= 16 {
             let mut p = dev(&vec![0u32; k::wide_words(t)]);
             unsafe {
-                k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, null_mut(), p.as_mut_ptr(), 16, dp.as_ptr(), n as i32, t as i32, 2048).unwrap()
+                k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, null_mut(), p.as_mut_ptr(), 16, dp.as_ptr(), n as i32, 0, t as i32, 2048).unwrap()
             };
             packed("attention", &p, &o.to_vec().unwrap(), 4096);
         }
+    }
+}
+
+// rows of two conversations in one window (NM126): the second part's results land behind the first's. As the second part goes on where the first ends, both have to give the bits of one run
+#[test]
+fn parts_of_a_window() {
+    let Some(mut g) = start(31) else { return };
+    const NH: usize = 12;
+    let ch = NH * (4 * 128 + 3 * 64);
+    let ld = ch + NH * (64 + 1 + 3);
+    let (taps, aw, dt, gn) = (dev(&g.b(ch * 4, 0.7)), dev(&g.b(NH, -0.05).iter().map(|x| -x.abs()).collect::<Vec<_>>()), dev(&g.b(NH, 0.5)), dev(&g.b(NH * 64, 1.0)));
+    let (q, keys, vals) = (dev(&g.b(8 * 4096, 0.3)), g.b(3000 * 256, 1.0), g.b(3000 * 256, 1.0));
+    let (dk, dv) = (dev(&u16s(&keys)), dev(&u16s(&vals)));
+    let u = g.b(8 * ld, 1.5);
+    let (cb, sb) = (g.b(3 * ch, 1.0), g.b(NH * 64 * 128, 0.1));
+    const N: usize = 3072;
+    let (iu, x) = (dev(&g.b(8 * 640, 1.0)), dev(&g.b(8 * N, 1.0)));
+    let [kw, kb] = [g.b(128, 1.0), g.b(128, 0.2)].map(|v| dev(&v));
+    let [qw, qb] = [g.b(N, 1.0), g.b(N, 0.2)].map(|v| dev(&v));
+    let iw = dev(&u16s(&g.b(4 * N, 0.1)));
+    let fit = |v: &[f32]| (65504.0 / v.iter().fold(0f32, |m, x| m.max(x.abs()))).log2().floor() as i32;
+    for t in [2usize, 5, 8] {
+        let run = |cut: usize, packed: bool| {
+            let parts: Vec<(usize, usize)> = [(0, cut), (cut, t - cut)].into_iter().filter(|p| p.1 > 0).collect();
+            let mut out: Vec<Vec<u32>> = vec![];
+            let words = || dev(&vec![0u32; k::wide_words(8)]);
+            // the recurrence: banks after every row, the first at row 0
+            let (mut du, mut bank, mut state) = (dev(&u), zeros(9 * 3 * ch), zeros(9 * NH * 64 * 128));
+            bank.copy_from(&[&cb[..], &vec![0.0; 8 * 3 * ch]].concat()).unwrap();
+            state.copy_from(&[&sb[..], &vec![0.0; 8 * NH * 64 * 128]].concat()).unwrap();
+            let (mut o, mut p) = (zeros(8 * NH * 64), words());
+            let mut part = zeros(8 * 16 * 24 * 258);
+            let (mut o2, mut p2) = (zeros(8 * 4096), words());
+            let (mut ck, mut cv, mut ci) = (dev(&vec![0u16; 200 * 256]), dev(&vec![0u16; 200 * 256]), dev(&vec![0u16; 200 * 128]));
+            let (mut y, mut p3, mut hw) = (zeros(8 * N), words(), zeros(8 * 4));
+            for &(first, n) in &parts {
+                // the second part starts from the bank behind the first's last row
+                let step = dev(&[0i32, 0, first.max(1) as i32 - 1]);
+                let (at, near) = (dev(&[2500 + first as i32]), dev(&[100 + first as i32]));
+                let none = |b: bool| b == packed;
+                unsafe {
+                    let v = du.as_mut_ptr().add(first * ld);
+                    let (z, al) = (v.add(ch), v.add(ch + NH * 64));
+                    k::gdp(v, ld as i32, taps.as_ptr(), bank.as_mut_ptr(), al, al.add(NH), aw.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step.as_ptr(), z, gn.as_ptr(), o.as_mut_ptr(), if none(true) { p.as_mut_ptr() } else { null_mut() }, NH as i32, first as i32, n as i32, 1e-5).unwrap();
+                    let v = q.as_ptr().add(first * 4096);
+                    let (o2, p2) = (if packed { null_mut() } else { o2.as_mut_ptr() }, if packed { p2.as_mut_ptr() } else { null_mut() });
+                    if k::has_tc() {
+                        k::attn_tc(v, dk.as_ptr(), dv.as_ptr(), null(), part.as_mut_ptr(), 24, o2, p2, 16, at.as_ptr(), 2600, first as i32, n as i32, 2048, fit(&keys), fit(&vals)).unwrap();
+                    } else {
+                        let mut a = zeros(8 * 16 * 2624);
+                        k::attn(v, dk.as_ptr(), dv.as_ptr(), null(), a.as_mut_ptr(), 2624, part.as_mut_ptr(), 8, o2, p2, 16, at.as_ptr(), 2600, first as i32, n as i32, 2048).unwrap();
+                        synchronize().unwrap();
+                    }
+                    k::enter(iu.as_ptr().add(first * 640), 640, ck.as_mut_ptr(), cv.as_mut_ptr(), ci.as_mut_ptr(), kw.as_ptr(), kb.as_ptr(), x.as_ptr().add(first * N), qw.as_ptr(), qb.as_ptr(), iw.as_ptr(),
+                             if packed { null_mut() } else { y.as_mut_ptr() }, if packed { p3.as_mut_ptr() } else { null_mut() }, hw.as_mut_ptr().add(4 * first), near.as_ptr(), first as i32, n as i32, 1, 1e-6).unwrap();
+                }
+                synchronize().unwrap();
+            }
+            let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            if !packed {
+                out.push(bits(o.to_vec().unwrap()));
+            }
+            out.extend([p.to_vec().unwrap(), bits(o2.to_vec().unwrap()), p2.to_vec().unwrap(), bits(y.to_vec().unwrap()), p3.to_vec().unwrap(), bits(hw.to_vec().unwrap())]);
+            out.push([ck.to_vec().unwrap(), cv.to_vec().unwrap(), ci.to_vec().unwrap()].concat().into_iter().map(u32::from).collect());
+            // the state after the last row, wherever the part's banks put it
+            let last = parts.last().unwrap().1 - 1;
+            out.push(bits(state.to_vec().unwrap()[last * NH * 64 * 128..][..NH * 64 * 128].to_vec()));
+            out.push(bits(bank.to_vec().unwrap()[last * 3 * ch..][..3 * ch].to_vec()));
+            out
+        };
+        for packed in [false, true] {
+            let whole = run(t, packed);
+            assert!(whole.iter().map(|v| v.iter().filter(|x| **x != 0).count()).sum::<usize>() > 100_000, "something was computed");
+            for cut in 1..t {
+                for (i, (a, b)) in whole.iter().zip(&run(cut, packed)).enumerate() {
+                    assert!(a == b, "{t} rows cut at {cut}, packed {packed}: result {i} has other bits");
+                }
+            }
+        }
+        println!("{t} rows in two parts: the bits of one run");
     }
 }
 
@@ -294,7 +374,7 @@ fn rows_enter_the_caches() {
             unsafe {
                 let (pu, tt, l) = (u.as_ptr(), t as i32, ld as i32);
                 if new {
-                    k::enter(pu, l, keys.as_mut_ptr(), vals.as_mut_ptr(), ik.as_mut_ptr(), kw.as_ptr(), kb.as_ptr(), x.as_ptr(), qw.as_ptr(), qb.as_ptr(), iwx.as_ptr(), y.as_mut_ptr(), p.as_mut_ptr(), hw.as_mut_ptr(), at.as_ptr(), tt,
+                    k::enter(pu, l, keys.as_mut_ptr(), vals.as_mut_ptr(), ik.as_mut_ptr(), kw.as_ptr(), kb.as_ptr(), x.as_ptr(), qw.as_ptr(), qb.as_ptr(), iwx.as_ptr(), y.as_mut_ptr(), p.as_mut_ptr(), hw.as_mut_ptr(), at.as_ptr(), 0, tt,
                              choose as i32, 1e-6).unwrap();
                 } else {
                     k::put(pu, l, keys.as_mut_ptr(), at.as_ptr(), 256, tt).unwrap();
@@ -544,6 +624,8 @@ fn experts(g: &mut Rng, t: usize) {
     let mut inner = wm_cuda::PinnedHost::<u32>::new(n * k::RECORDS * k::RECORD).unwrap();
     inner.as_mut_slice().fill(u32::MAX);
     let mut sum = vec![0f32; t * 768];
+    let mut late = wm_cuda::PinnedHost::<i32>::new(1).unwrap();
+    late.as_mut_slice()[0] = 0;
     for half in 0..2 {
         let mut pool = vec![0u8; own * sb];
         (0..own).filter(|&j| slot[j] >= 0).for_each(|j| k::pack_expert(&ex[j].0, &ex[j].1, half * 2048, 2048, &mut pool[slot[j] as usize * sb..][..sb]));
@@ -551,7 +633,7 @@ fn experts(g: &mut Rng, t: usize) {
         let (pool, both, x, step) = (dev(&pool), dev(&[&both[..], &k::groups(&both)].concat()), dev(&x), dev(&[0i32, 41 + half as i32]));
         let host = inner.as_mut_slice().as_mut_ptr();
         unsafe { k::ahead(pool.as_ptr(), both.as_ptr(), x.as_ptr(), a.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
-        unsafe { k::experts(pool.as_ptr(), both.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7).unwrap() };
+        unsafe { k::experts(pool.as_ptr(), both.as_ptr(), x.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), 2048, t as i32, step.as_ptr(), host, half as i32, 7, late.as_mut_slice().as_mut_ptr()).unwrap() };
         unsafe { k::weigh(part.as_ptr(), both.as_ptr(), w.as_ptr(), y.as_mut_ptr(), t as i32, null_mut(), 0, std::ptr::null()).unwrap() };
         synchronize().unwrap();
         let a = a.to_vec().unwrap();
@@ -569,6 +651,14 @@ fn experts(g: &mut Rng, t: usize) {
             }
         }
         sum.iter_mut().zip(y.to_vec().unwrap()).for_each(|(s, y)| *s += y);
+        assert_eq!(late.as_slice()[0], 0);
+        // a slot without an expert is reported, not followed (UR5K-40)
+        let mut wrong = pool.to_vec().unwrap();
+        far_blocks(&mut wrong, slot[0] as usize, 0xdead_beef);
+        let wrong = dev(&wrong);
+        unsafe { k::experts(wrong.as_ptr(), both.as_ptr(), x.as_ptr(), dev(&vec![0f32; n * 2048]).as_mut_ptr(), part.as_mut_ptr(), 2048, t as i32, step.as_ptr(), null_mut(), half as i32, 7, late.as_mut_slice().as_mut_ptr()).unwrap() };
+        synchronize().unwrap();
+        assert_eq!(std::mem::take(&mut late.as_mut_slice()[0]), k::NO_EXPERT);
     }
     let mut want_y = vec![0f32; t * 768];
     for j in (0..n).filter(|&j| both[j] >= 0) {
@@ -724,7 +814,7 @@ fn others_start_beside_what_waits() {
             set_front(false);
             set_side(true);
             there.wait()?;
-            k::experts(pool.as_ptr(), slot.as_ptr(), lat.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), FF as i32, t, step, null_mut(), 0, CALL)?;
+            k::experts(pool.as_ptr(), slot.as_ptr(), lat.as_ptr(), a.as_mut_ptr(), part.as_mut_ptr(), FF as i32, t, step, null_mut(), 0, CALL, null_mut())?;
             mark("W1 and W2")?;
             k::weigh(part.as_ptr(), slot.as_ptr(), w.as_ptr(), ye.as_mut_ptr(), t, to.as_mut_ptr().cast(), 0, marks.as_ptr())?;
             mark("the sum")?;
@@ -858,7 +948,7 @@ fn output_layer_in_two_passes() {
             let (mut y, mut wide) = (zeros(t * (64 + some)), zeros(t * (64 + some)));
             unsafe {
                 h.copy(at.as_slice().as_ptr(), pairs.len()).unwrap();
-                h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), 0, 64 + some, t as i32, 0, tmp.as_mut_ptr()).unwrap();
+                h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), 0, 64 + some, t as i32, 0, null(), tmp.as_mut_ptr()).unwrap();
             }
             wm_cuda::stream_synchronize().unwrap();
             let y = y.to_vec().unwrap();
@@ -867,10 +957,29 @@ fn output_layer_in_two_passes() {
                 assert!((0..64).filter(|to| ![0, 3, 11, 19, 40, 63].contains(to)).all(|to| y[to].abs() < 1e-4), "an empty row has a logit");
             }
         }
+        // only what is near the largest has to be exact: that is there, in its order, and nothing else comes near
+        for (top_k, near) in [(20usize, 0.5f32), (64, 2.0), (64, 1e-3), (64, 1e9)] {
+            let (mut y, mut wide, d) = (zeros(t * some), zeros(t * some), dev(&[near]));
+            unsafe { h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), h.extra(), some, t as i32, top_k, d.as_ptr(), tmp.as_mut_ptr()).unwrap() };
+            wm_cuda::stream_synchronize().unwrap();
+            let y = y.to_vec().unwrap();
+            for i in 0..t {
+                let want: Vec<f32> = kept.chunks_exact(K).take(some).map(|w| w.iter().zip(&x[i * K..]).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() as f32).collect();
+                let y = &y[i * some..][..some];
+                let eps = 3e-5 * want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let order = |v: &[f32]| { let mut o: Vec<usize> = (0..some).collect(); o.sort_by(|&a, &b| v[b].total_cmp(&v[a])); o };
+                let (o, got) = (order(&want), order(y));
+                let bar = (want[o[0]] - near).max(want[o[top_k - 1]]);
+                let n = o.iter().filter(|&&r| want[r] > bar + 2.0 * eps).count();
+                assert!((0..n).all(|j| (y[got[j]] - want[o[j]]).abs() <= 2.0 * eps && (y[got[j]] - want[got[j]]).abs() <= eps), "row {i}, {top_k} within {near}: the first {n}");
+                assert!(y.iter().zip(&want).all(|(y, w)| (y - w).abs() <= eps || *y < bar + eps), "row {i}, {top_k} within {near}: an inexact one near the largest");
+                println!("{rows} rows, {top_k} within {near}, row {i}: {n} count, {} exact", y.iter().zip(&want).filter(|(y, w)| (*y - *w).abs() <= eps).count());
+            }
+        }
         for top_k in [1usize, 0, 20, 128] {
             let all = top_k == 0;
             let (mut y, mut wide) = (zeros(t * some), zeros(t * some));
-            unsafe { h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), h.extra(), some, t as i32, top_k, tmp.as_mut_ptr()).unwrap() };
+            unsafe { h.run(dx.as_ptr(), y.as_mut_ptr(), wide.as_mut_ptr(), most.as_mut_ptr(), h.extra(), some, t as i32, top_k, null(), tmp.as_mut_ptr()).unwrap() };
             let kk = top_k.max(1);
             let mut n = wm_cuda::PinnedHost::<f32>::new(t * kk).unwrap();
             let mut at = wm_cuda::PinnedHost::<i32>::new(t * kk).unwrap();
@@ -912,18 +1021,27 @@ fn likely_tokens_for_the_host() {
         (y[5 * run + 3], y[5 * run + 259], y[5 * run + 17]) = (30.0, 29.0, 28.0);
         (y[9 * run + 300], y[9 * run + 44], y[11 * run + 90], y[11 * run + 41]) = (27.0, 27.0, 26.0, 26.0);
         y[13 * run..14 * run].fill(-3.0);
+        // the first 64 have names, the rest their row's token
         let (d, tag) = (dev(&y), dev(&[1000 + round]));
+        let (names, tokens) = ((0..64).map(|i| 200_000 - i).collect::<Vec<i32>>(), (0..N as i32 - 64).map(|i| 3 * i + 7).collect::<Vec<i32>>());
+        let (dn, dt) = (dev(&names), dev(&tokens));
+        if round == 2 {
+            y[11] = 40.0;
+        }
+        let d = if round == 2 { dev(&y) } else { d };
         let (mut part, mut x, mut late) = (zeros(4 * k::RUNS), zeros(4), dev(&[0i32]));
         let (mut out, mut prob, mut list) = (PinnedHost::<i32>::new(2).unwrap(), PinnedHost::<f32>::new(2).unwrap(), PinnedHost::<f32>::new(4 * k::RUNS).unwrap());
         for (i, list) in [null_mut(), list.as_mut_slice().as_mut_ptr()].into_iter().enumerate() {
             // the other card's best is this one's
             let x = x.as_mut_ptr();
             let (out, prob) = (out.as_mut_slice()[i..].as_mut_ptr(), prob.as_mut_slice()[i..].as_mut_ptr());
-            unsafe { k::best(d.as_ptr(), N as i32, 0, 32768, 131072, null(), 0, part.as_mut_ptr(), x, x, late.as_mut_ptr(), null_mut(), out, prob, list, tag.as_ptr(), 1).unwrap() };
+            unsafe { k::best(d.as_ptr(), N as i32, dt.as_ptr(), dn.as_ptr(), 64, part.as_mut_ptr(), x, x, late.as_mut_ptr(), null_mut(), out, prob, list, tag.as_ptr(), 1).unwrap() };
         }
         wm_cuda::stream_synchronize().unwrap();
         let first = |a: usize, b: usize| if y[b] > y[a] { b } else { a };
-        assert_eq!(out.as_slice(), &[(0..N).reduce(first).unwrap() as i32; 2]);
+        let at = (0..N).reduce(first).unwrap();
+        assert!(round < 2 || at == 11);
+        assert_eq!(out.as_slice(), &[if at < 64 { names[at] } else { tokens[at - 64] }; 2]);
         assert_eq!(prob.as_slice()[0].to_bits(), prob.as_slice()[1].to_bits());
         for r in 0..k::RUNS {
             let a = (r * run..(r + 1) * run).reduce(first).unwrap();
@@ -1023,9 +1141,18 @@ fn chunk_products() {
     }
 }
 
+/// Slot `s` of a pool says its W2 has `n` blocks with scales of their own; 1,020 fit (`exps::ROOM`).
+fn far_blocks(pool: &mut [u8], s: usize, n: u32) {
+    let half = k::slot_bytes(2048) / 2;
+    pool[(2 * s + 1) * half + 2048 * 384 + 768 + 64 * 192 + 8..][..4].copy_from_slice(&n.to_le_bytes());
+}
+
 #[test]
 fn chunk_experts() {
     let Some(mut g) = start(7) else { return };
+    let mut late = wm_cuda::PinnedHost::<i32>::new(1).unwrap();
+    late.as_mut_slice()[0] = 0;
+    let word = late.as_mut_slice().as_mut_ptr();
     if !k::has_tc() {
         return;
     }
@@ -1055,13 +1182,23 @@ fn chunk_experts() {
         let (mut lh, mut e, mut a, mut out, mut y, mut ye) = (dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]), dev(&vec![0u32; t * 10 * ff / 2]), zeros(t * 10 * 768), dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]));
         unsafe {
             k::lat(dx.as_ptr(), lh.as_mut_ptr(), e.as_mut_ptr(), t as i32).unwrap();
-            for _ in 0..2 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, 0).unwrap() }
+            for _ in 0..2 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, 0, word).unwrap() }
             synchronize().unwrap();
             let by32 = out.to_vec().unwrap();
             let q = std::time::Instant::now();
-            for _ in 0..10 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, n64).unwrap() }
+            for _ in 0..10 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, n64, word).unwrap() }
             synchronize().unwrap();
             assert!(by32 == out.to_vec().unwrap(), "outputs by 32 and by 64 uses");
+            assert_eq!(late.as_slice()[0], 0);
+            // a slot without an expert is reported, not followed (UR5K-40)
+            for (big, room) in [(0, 1021), (n64, u32::MAX)] {
+                let mut wrong = pool.clone();
+                far_blocks(&mut wrong, 3, room);
+                let (wrong, mut spoilt) = (dev(&wrong), zeros(t * 10 * 768));
+                k::chunk_experts(wrong.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), spoilt.as_mut_ptr(), ff as i32, ni, big, word).unwrap();
+                synchronize().unwrap();
+                assert_eq!(std::mem::take(&mut late.as_mut_slice()[0]), k::NO_EXPERT);
+            }
             // the inner values alone, for the CPU
             let mut alone = dev(&vec![7u32; t * 10 * ff / 2]);
             k::chunk_inner(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), alone.as_mut_ptr(), ni).unwrap();

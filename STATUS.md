@@ -2,6 +2,20 @@
 
 ## NemoChonk (in `seamless` since 2026-12-26; not in production)
 
+**2026-12-27, replies beside a compaction (NM126, with NM118 and NM122; on `nemo-engine`, not in `seamless`):**
+- **A reply and a writing compaction share their windows** instead of taking turns: sampled reply 100.6 -> 143.7 t/s, the compaction's writing 110.0 -> 140.7 t/s (RTX 6000s at 16 GB a card, no NVLink); as RTX 5000s
+  66.6 -> 99.7 and 69.5 -> 85.7. Same distributions. `WM_BG_JOINT=0`: as before; `WM_BG_JOINT_DRAFTS` (2): drafts for the compaction. While a compaction reads, it still works between the reply's windows (`WM_BG_SHARE`).
+- The drafter names tokens by use (NM118, +0.4 %), the output layer uses the request's min_p (NM122, +1.0 % for sampled replies).
+- Checked: kernel tests 20 of 20 on RTX 4000 and RTX 6000; unit tests (engine 14, CPU kernels 3, server 25); both architectures build, no AVX; repeated windows the same to the bit; `serve_check.py`, `bg_check.py` (now also: both conversations after shared windows as if read afresh), `api_check.py` all good; `giveup.sh` CLEAN alone and beside 24 threads; Qwen4's tokens 10 of 10 the same. CPU reference: 28 of 30 tokens; the engine before gives 28 or 29 (token 26 flips between runs), logits off by 2.1e-2 in both. Not run on RTX 5000s: `docs/prompts/rtx5000-nemo-126.md`.
+
+**2026-12-27, for the RTX 5000 machine (NM124, NM125, on `nemo-engine`, contains UR5K-40):**
+- **`cuda error 700`:** the fault shows here too: the engine without UR5K-40 stops at the first addition behind an interrupted piece, this one reads 24 of 24, alone and beside 24 computing threads. The staging
+  threads now give out their batch numbers themselves, so none can come twice. `bench/nemochonk/giveup.sh` belongs to the standard checks.
+- **Wrong data shows at once:** a slot without an expert ends the request with a message that says so, instead of a fault on the card 40 s later. The server logs each piece that is given up.
+- **Replies right behind an interrupted background piece:** +13 % over 160 tokens with long pieces, +6 % with pieces of 4,096 (`WM_NEMO_HOLD=0`: as before).
+- The packed experts file stays valid.
+- Checked: kernel tests 19 of 19 on RTX 4000 and RTX 6000; unit tests (engine 13, CPU kernels 3, server 25, API server 72); both architectures build, no AVX; reference 29 of 30 tokens, logits off by 2.2e-2 as before; prompts in chunks as in windows; repeated windows the same to the bit; `serve_check.py`, `bg_check.py`, `api_check.py` all good; Qwen4's tokens 10 of 10 the same; `giveup.sh` CLEAN alone and beside 24 threads. Not run on RTX 5000s.
+
 **2026-12-27, NM78 to NM115, in `seamless` and in service on the RTX 5000 machine since 13:35 (UR5K-39: long texts read three times as fast there):** the figures here were measured on RTX 6000s held to 16 GB a card without NVLink; "as RTX 5000s" = fewer units and slowed memory (`bench/nemochonk/as5000.sh`), not the real cards. Figures of that kind before NM114 are about 9 % too good; comparisons hold.
 - **Take this version or a later one to cards with fewer units, not 0ac50c0 or anything since NM104 before it:** a kernel that waits inside could keep the experts it waits for from starting (NM114). Shown on an RTX 4000 at 6 to 8 rows; an RTX 5000 is open to it at 8 rows by the same rule. NM57 to NM77, in service there, is not affected.
 - **Sampled replies:** at temperature 1 drafts are drawn from the drafter's distribution, exact as before: +3.0 % on the same texts at 16 GB, +3.3 % as RTX 5000s (NM113).

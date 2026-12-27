@@ -27,7 +27,7 @@ rep("""                    let w = en.window(&mut st, &[&ids[at..at + given], &c
                                 i += 1;
                                 (Some(t), sure >= cuts[2])
                             };
-                            en.window_by(&mut st, &toks_in, Ask { drafts: d, best: false, logits: false, top: 64 }, if draws && d > 0 { Some(&mut choose) } else { None })?
+                            en.window_by(&mut st, &toks_in, Ask { drafts: d, best: false, logits: false, top: 64, within: if std::env::var("WM_NEAR").as_deref() != Ok("0") { 200f32.ln() + 1e-3 } else { 0.0 } }, if draws && d > 0 { Some(&mut choose) } else { None })?
                         }
                     };
 """)

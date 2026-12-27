@@ -603,13 +603,14 @@ __global__ void __launch_bounds__(256, 2) inner_k(const uint8_t* __restrict__ po
 }
 // out [uses[i]][768] = W2 a of up to 64 uses: a block has 256 rows, a step 32 columns. Lane 4 g + q has columns 8 q .. 8 q + 7, and of each the two bytes that hold rows 2 g + j (low nibbles)
 // and 16 + 2 g + j (high ones)
-__global__ void __launch_bounds__(256, 2) outer_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ a, float* __restrict__ out, int ff) {
+__global__ void __launch_bounds__(256, 2) outer_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ a, float* __restrict__ out, int ff, int* late) {
 #if TC
     __shared__ uint4 bs[2][8][32];   // [turn][8 uses][lane]
     const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3, r0 = (blockIdx.x * 8 + wid) * 32, steps = ff / 32;
     const Item it = items[blockIdx.y];
     const uint8_t* e = pool + half_bytes(ff) * it.down;
-    const Steps far(e + (size_t) ff * (LAT / 2), ff);
+    Steps far(e + (size_t) ff * (LAT / 2), ff);
+    far.open(ff, late);
     const uint32_t odd[2] = {far.odd(0), far.odd(32)};
     const int u = id >> 2, qa = id & 3;   // activations: this thread's use and quarter of a step
     const uint4* xp = (const uint4*) (a + (size_t) (it.first - base + u) * (ff / 2)) + qa;
@@ -643,7 +644,7 @@ __global__ void __launch_bounds__(256, 2) outer_k(const uint8_t* __restrict__ po
             if (odd[s >> 5] >> (s & 31) & 1u) {   // rows whose scale is further off than two bits can say: by products, as before
                 uint32_t f[4] = {near2(m & 3u), near2(m >> 2 & 3u), near2(m >> 8 & 3u), near2(m >> 10 & 3u)};
 #pragma unroll 1
-                for (uint32_t i = 0; i < far.list[2]; ++i) {
+                for (uint32_t i = 0; i < far.n; ++i) {
                     const uint32_t v = far.list[4 + i], r = v & 1023u;
                     if ((v >> 10 & 63u) == s && r / 32 * 32 == r0 && (r & 14u) == 2 * g) f[(r >> 3 & 2u) + (r & 1u)] = far2(v >> 16);
                 }
@@ -684,7 +685,7 @@ __global__ void __launch_bounds__(256, 2) outer_k(const uint8_t* __restrict__ po
 #endif
 }
 // The same for up to 32 uses, faster when items of 64 would be far from full: a block has 128 rows, a step 64 columns
-__global__ void __launch_bounds__(128) outer32_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ a, float* __restrict__ out, int ff) {
+__global__ void __launch_bounds__(128) outer32_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ a, float* __restrict__ out, int ff, int* late) {
 #if TC
     __shared__ uint4 bs[2][4][2][32];   // [turn][8 uses][32 columns][lane]
     __shared__ int us[NT];
@@ -692,7 +693,8 @@ __global__ void __launch_bounds__(128) outer32_k(const uint8_t* __restrict__ poo
     const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3, r0 = (blockIdx.x * 4 + wid) * 32, np = (it.n + 7) >> 3, steps = ff / 64;
     const uint8_t* e = pool + half_bytes(ff) * it.down;
     if (id < NT) us[id] = id < it.n ? uses[it.first + id] : -1;
-    const Steps far(e + (size_t) ff * (LAT / 2), ff);
+    Steps far(e + (size_t) ff * (LAT / 2), ff);
+    far.open(ff, late);
     uint32_t top[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) top[i] = far.top[r0 + (i >> 1) * 16 + 2 * g + (i & 1)];
@@ -741,7 +743,7 @@ __global__ void __launch_bounds__(128) outer32_k(const uint8_t* __restrict__ poo
             const int k = 2 * s + h;
             if (odd[k >> 5] >> (k & 31) & 1u)
 #pragma unroll 1
-                for (uint32_t i = 0; i < far.list[2]; ++i) {
+                for (uint32_t i = 0; i < far.n; ++i) {
                     const uint32_t v = far.list[4 + i], r = v & 1023u;
                     if ((v >> 10 & 63u) == k && r / 32 * 32 == r0 && (r & 14u) == 2 * g) f[(r >> 3 & 2u) + (r & 1u)] = far2(v >> 16);
                 }
@@ -1237,13 +1239,24 @@ __global__ void __launch_bounds__(256) mv4w_k(const uint2* __restrict__ w, const
 // The values that can still be the largest (or, with `all`, every one), exactly as the whole 8 bits have them. A block looks after 128 rows of the matrix.
 // Row blockIdx.x: most = the K-th largest of `n` values, to 2^-13 of it from below. They are lower bounds of different logits, so at least K logits reach it.
 constexpr int BARS = 4096;
-__global__ void __launch_bounds__(256) kth_k(const int* __restrict__ low, int n, int K, int* __restrict__ most) {
+__global__ void __launch_bounds__(256) kth_k(const int* __restrict__ low, int n, int K, int* __restrict__ most, const float* __restrict__ within) {
     __shared__ uint32_t v[BARS];
     __shared__ int part[8];
     const int id = threadIdx.x;
     for (int i = id; i < n; i += 256) v[i] = (uint32_t) low[blockIdx.x * n + i] ^ 0x80000000u;
     __syncthreads();
-    uint32_t cur = 0;
+    uint32_t cur = 0, top = 0;
+    if (within) {
+        // the largest of all, for sure; what is further below it is of no interest
+        for (int i = id; i < n; i += 256) top = max(top, v[i]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) top = max(top, __shfl_xor_sync(0xffffffffu, top, o));
+        if ((id & 31) == 0) part[id >> 5] = (int) top;
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) top = max(top, (uint32_t) part[i]);
+        __syncthreads();
+    }
     for (int bit = 31; bit >= 10; --bit) {
         const uint32_t c = cur | 1u << bit;
         int m = 0;
@@ -1258,7 +1271,11 @@ __global__ void __launch_bounds__(256) kth_k(const int* __restrict__ low, int n,
         if (m >= K) cur = c;
         __syncthreads();
     }
-    if (id == 0) most[blockIdx.x] = (int) (cur ^ 0x80000000u);
+    if (id == 0) {
+        int bar = (int) (cur ^ 0x80000000u);
+        if (within) bar = max(bar, sortable(__int_as_float(sortable(__int_as_float((int) (top ^ 0x80000000u)))) - *within));
+        most[blockIdx.x] = bar;
+    }
 }
 // A row's codes are whole bytes of words it shares with the row eight further, so rows can be written side by side.
 __global__ void __launch_bounds__(256) head_copy_k(uint8_t* hi, uint8_t* lo, uint8_t* s, int* names, const int* at) {
@@ -1870,8 +1887,8 @@ int nemo_head_copy(uint32_t* w, size_t lo, uint8_t* sc, int* names, const int* a
     if (n > 0) head_copy_k<<<n, 256, 0, AT(s)>>>((uint8_t*) w, (uint8_t*) (w + lo), sc, names, at);
     return (int) cudaGetLastError();
 }
-int nemo_head(const uint32_t* w, size_t lo, const uint8_t* sc, const float* x, float* y, float* wide, int* most, int rows, int t, uint32_t base, int top, uint32_t* tmp, void* s) {
-    // top: 0 = every logit exact, 1 = the largest, k = the k largest. most: 8 values, for k > 1 BARS a row behind them. tmp, for t > 4: packed inputs
+int nemo_head(const uint32_t* w, size_t lo, const uint8_t* sc, const float* x, float* y, float* wide, int* most, int rows, int t, uint32_t base, int top, const float* within, uint32_t* tmp, void* s) {
+    // top: 0 = every logit exact, 1 = the largest, k = the k largest, or those of them that are at most *within (in VRAM; may be null) below the largest. most: 8 values, for k > 1 BARS a row behind them. tmp, for t > 4: packed inputs
     if ((size_t) x % 8 || top < 0 || (top > 1 && blocks(rows, 32) > BARS)) return (int) cudaErrorInvalidValue;
     int* low = top > 1 ? most + 8 : nullptr;
     const uint2* hi = (const uint2*) w;
@@ -1889,7 +1906,7 @@ int nemo_head(const uint32_t* w, size_t lo, const uint8_t* sc, const float* x, f
         } else
             n == 1 ? MV4(1) : n == 2 ? MV4(2) : n == 3 ? MV4(3) : MV4(4);
 #undef MV4
-        if (low) kth_k<<<n, 256, 0, AT(s)>>>(low, blocks(rows, 32), top, most);
+        if (low) kth_k<<<n, 256, 0, AT(s)>>>(low, blocks(rows, 32), top, most, within);
         refine_k<<<blocks(rows, 128), 256, 0, AT(s)>>>((const uint2*) (w + lo), q, xr, yr, wr, most, rows, n, base, top == 0);
     }
     return (int) cudaGetLastError();
@@ -1919,12 +1936,12 @@ int nemo_lat(const float* x, uint32_t* h, int* ex, int t, void* s) {
     return (int) cudaGetLastError();
 }
 // items [n], each with up to 32 uses, then the same uses in items [n64] of up to 64 (0: there are none); a: (uses of these items) x ff / 2 words, uses[base] is its first row; out [t * 10][768]
-int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, int base, const uint32_t* lat, const int* ex, uint32_t* a, float* out, int ff, int n, int n64, void* s) {
+int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, int base, const uint32_t* lat, const int* ex, uint32_t* a, float* out, int ff, int n, int n64, int* late, void* s) {
     if (ff != 2048) return (int) cudaErrorInvalidValue;
     const Item* it = (const Item*) items;
     inner_k<<<dim3(ff / 256, n), 256, 0, AT(s)>>>(pool, it, uses, base, lat, ex, a);
-    if (n64) outer_k<<<dim3(LAT / 256, n64), 256, 0, AT(s)>>>(pool, it + n, uses, base, a, out, ff);
-    else outer32_k<<<dim3(LAT / 128, n), 128, 0, AT(s)>>>(pool, it, uses, base, a, out, ff);
+    if (n64) outer_k<<<dim3(LAT / 256, n64), 256, 0, AT(s)>>>(pool, it + n, uses, base, a, out, ff, late);
+    else outer32_k<<<dim3(LAT / 128, n), 128, 0, AT(s)>>>(pool, it, uses, base, a, out, ff, late);
     return (int) cudaGetLastError();
 }
 // only a, for uses whose W2 the host multiplies
@@ -1987,9 +2004,9 @@ int nemo_hand(const uint32_t* lat, const int* ex, const int* uses, float* host, 
 }
 // As nemo_select, on the tensor cores: the k best of all keys up to each of t <= 32 rows' own. `score` [t][bound rounded up to 4], `tmp` (t rounded up to a power of two) x 264 words.
 // The caller vouches for keys below 2^(16 - KS) = 32.
-int nemo_amerge(const float* part, float* o, uint32_t* p, int parts, int nh, int t, void* s);
+int nemo_amerge(const float* part, float* o, uint32_t* p, int parts, int nh, int first, int t, void* s);
 // `nemo_attn` on the tensor cores: |keys| < 65504 / 2^ke, |values| < 65504 / 2^ve; `part` [t][nh][parts][258], parts >= the keys of a row / 128
-int nemo_attn_tc(const float* q, const uint16_t* keys, const uint16_t* vals, const int* sel, float* part, int parts, float* o, uint32_t* p, int nh, const int* pos, int bound, int t, int k, int ke, int ve,
+int nemo_attn_tc(const float* q, const uint16_t* keys, const uint16_t* vals, const int* sel, float* part, int parts, float* o, uint32_t* p, int nh, const int* pos, int bound, int first, int t, int k, int ke, int ve,
                  void* s) {
     const int n = sel ? k : bound, np = blocks(n, AK);
     if (np > parts || nh > AH || t < 1 || ke < -30 || ke > 60 || ve < -30 || ve > 60) return (int) cudaErrorInvalidValue;
@@ -1997,7 +2014,7 @@ int nemo_attn_tc(const float* q, const uint16_t* keys, const uint16_t* vals, con
     const float ks = ldexpf(0.0625f, -ke), vs = ldexpf(1.f / 16384.f, -ve);
     if (nh <= 8) attn_tc_k<1><<<dim3(t, np), 256, 0, AT(s)>>>(q, keys, vals, sel, part, nh, pos, k, np, both(ke), both(ve), ks, vs);
     else attn_tc_k<2><<<dim3(t, np), 256, 0, AT(s)>>>(q, keys, vals, sel, part, nh, pos, k, np, both(ke), both(ve), ks, vs);
-    return nemo_amerge(part, o, p, np, nh, t, s);
+    return nemo_amerge(part, o, p, np, nh, first, t, s);
 }
 // `more`: nullptr, or [t] times (2 LIST + 3) words: the choice from lists.
 int nemo_select_tc(const float* q, const float* w, const uint16_t* keys, float* score, int* sel, const int* pos, int bound, int t, int k, uint32_t* tmp, uint32_t* more, void* s) {
