@@ -72,8 +72,8 @@ fn q8_experts_match_reference_and_rows() {
         let ids: Vec<i32> = (0..t * kk).map(|i| ((i * 5 + i / kk) % n_exp) as i32).collect();
         let wts: Vec<f32> = (0..t * kk).map(|_| 0.1 + 0.1 * rng(&mut seed).abs()).collect();
         let (gb, db) = (ff * dim / 32 * 34, dim * ff / 32 * 34);
-        let blob = 2 * gb + db;
-        let ex: Vec<u8> = (0..n_exp).flat_map(|e| [&gate[e * gb..(e + 1) * gb], &up[e * gb..(e + 1) * gb], &down[e * db..(e + 1) * db]].concat()).collect();
+        let _ = (gb, db);
+        let (ex, blob) = q8_experts([&gate, &up, &down], n_exp);
         let dx8 = DeviceBuffer::from_slice(&ex).unwrap();
         let (dx, di, dwt) = (DeviceBuffer::from_slice(&x).unwrap(), DeviceBuffer::from_slice(&ids).unwrap(), DeviceBuffer::from_slice(&wts).unwrap());
         let mut a = DeviceBuffer::<f32>::new(t * kk * ff).unwrap();
@@ -124,5 +124,72 @@ fn q8_experts_match_reference_and_rows() {
             assert!(same_bits(&y1.to_vec().unwrap(), &yv[r * dim..(r + 1) * dim]), "ff {ff}: row {r} down differs from t = 1");
         }
         eprintln!("q8 experts ff {ff}: gate/up rel L2 {ea:.2e}, down {ey:.2e}; T rows bitwise");
+    }
+}
+
+#[test]
+fn q8_grouped_matches_f32_kernels() {
+    let Some(_) = setup() else {
+        eprintln!("skipped: set WM_GPU_TESTS=1");
+        return;
+    };
+    let (ne, dim, ff, kk) = (256usize, 2048usize, 256usize, 8usize);
+    let blob = 3 * ff * dim / 32 * 34;
+    let mut seed = 11u64;
+    let mut ex = vec![0u8; ne * blob];
+    for b in ex.chunks_exact_mut(34) {
+        // a scale of about 2^-11 with random low bits, 32 codes
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        b[..2].copy_from_slice(&(0x1000u16 | (seed >> 48) as u16 & 0x3ff).to_le_bytes());
+        for c in b[2..].chunks_exact_mut(4) {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            for (i, v) in c.iter_mut().enumerate() {
+                *v = (((seed >> (32 + 8 * i)) & 0xff) as i32 - 128).max(-127) as i8 as u8;
+            }
+        }
+    }
+    // the same bytes as gate, up and down stacks
+    let part = |i: usize| ex.chunks_exact(blob).flat_map(|e| e[i * blob / 3..(i + 1) * blob / 3].to_vec()).collect::<Vec<u8>>();
+    let old = DeviceBuffer::from_slice(&ex).unwrap();
+    let (ex, _) = q8_experts([&part(0), &part(1), &part(2)], ne);
+    let dex = DeviceBuffer::from_slice(&ex).unwrap();
+    for t in [8usize, 72, 520, 2048] {
+        let x: Vec<f32> = (0..t * dim).map(|_| rng(&mut seed)).collect();
+        // uneven: a third of the pairs on few experts; 8 different ones per row
+        let ids: Vec<i32> = (0..t * kk).map(|i| if i % kk < 3 { (i % kk + 3 * (i / kk % 2)) as i32 } else { (8 + (i / kk * 7 + i % kk * 31) % 248) as i32 }).collect();
+        let wts: Vec<f32> = (0..t * kk).map(|_| 0.1 + 0.1 * rng(&mut seed).abs()).collect();
+        let (dx, di, dw) = (DeviceBuffer::from_slice(&x).unwrap(), DeviceBuffer::from_slice(&ids).unwrap(), DeviceBuffer::from_slice(&wts).unwrap());
+        let mut offs = DeviceBuffer::<i32>::new(257).unwrap();
+        let mut perm = DeviceBuffer::<i32>::new(if moe_sort3_on() { moe_perm_len(t) } else { t * 8 }).unwrap();
+        moe_sort(&di, t, &mut offs, &mut perm).unwrap();
+        let (mut a, mut yp, mut y) = (DeviceBuffer::<f32>::new(t * 8 * ff).unwrap(), DeviceBuffer::<f32>::new(t * 8 * dim).unwrap(), DeviceBuffer::<f32>::new(t * dim).unwrap());
+        moe_q8_grouped(&dex, true, blob, &offs, &perm, &dx, &dw, &mut a, &mut yp, &mut y, ff, dim, t).unwrap();
+        synchronize().unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            moe_q8_grouped(&dex, true, blob, &offs, &perm, &dx, &dw, &mut a, &mut yp, &mut y, ff, dim, t).unwrap();
+        }
+        synchronize().unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 100.0;
+        let (ga, gy) = (a.to_vec().unwrap(), y.to_vec().unwrap());
+        // the file's own blocks (the drafter's experts) through the DP4A kernels
+        moe_q8_grouped(&old, false, blob, &offs, &perm, &dx, &dw, &mut a, &mut yp, &mut y, ff, dim, t).unwrap();
+        let (oa, oy) = (rel_l2(&a.to_vec().unwrap(), &ga.iter().map(|&v| v as f64).collect::<Vec<_>>()), rel_l2(&y.to_vec().unwrap(), &gy.iter().map(|&v| v as f64).collect::<Vec<_>>()));
+        assert!(oa < 1e-4 && oy < 2e-4, "t {t}: file's blocks {oa:e} {oy:e}");
+        let (mut ea, mut ey, mut n) = (0f64, 0f64, 0);
+        for r0 in (0..t).step_by((t / 64).max(1) * 8) {
+            let x1 = DeviceBuffer::from_slice(&x[r0 * dim..(r0 + 8) * dim]).unwrap();
+            let i1 = DeviceBuffer::from_slice(&ids[r0 * kk..(r0 + 8) * kk]).unwrap();
+            let w1 = DeviceBuffer::from_slice(&wts[r0 * kk..(r0 + 8) * kk]).unwrap();
+            let (mut a1, mut y1) = (DeviceBuffer::<f32>::new(8 * kk * ff).unwrap(), DeviceBuffer::<f32>::new(8 * dim).unwrap());
+            moe_gate_up_q8(&dex, blob, &i1, &x1, &mut a1, ff, dim, kk, 8).unwrap();
+            moe_down_q8(&dex, blob, &i1, &w1, &a1, &mut y1, ff, dim, kk, 8).unwrap();
+            let f = |v: Vec<f32>| v.into_iter().map(|x| x as f64).collect::<Vec<_>>();
+            ea = ea.max(rel_l2(&ga[r0 * kk * ff..(r0 + 8) * kk * ff], &f(a1.to_vec().unwrap())));
+            ey = ey.max(rel_l2(&gy[r0 * dim..(r0 + 8) * dim], &f(y1.to_vec().unwrap())));
+            n += 8;
+        }
+        eprintln!("grouped q8, t {t}: {ms:.3} ms; rel L2 to the f32 kernels over {n} rows: gate/up {ea:.2e}, down {ey:.2e}");
+        assert!(ea < 1e-4 && ey < 2e-4, "t {t}: gate/up {ea:e}, down {ey:e}");
     }
 }

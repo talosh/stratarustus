@@ -1080,10 +1080,27 @@ impl<'a> AnyEngine<'a> {
             _ => Err("verify windows need --tp".into()),
         }
     }
-    /// For drafts copied from `text` (NM49), where windows of many rows are cheap enough for them: NemoChonk. WM_COPY=0: none.
-    pub fn copier(&self, text: &[u32]) -> Option<copy::Copier> {
-        let on = matches!(self, AnyEngine::Nemo(_)) && std::env::var("WM_COPY").as_deref() != Ok("0");
-        on.then(|| copy::Copier::new(text, nemo::COST))
+    /// For drafts copied from `text` (NM49), where windows of many rows are cheap enough for them: NemoChonk, and with `WM_COPY=1` Qwen4 (AQ3). WM_COPY=0: none.
+    /// `want`: the request's own wish instead of the switch.
+    pub fn copier(&self, text: &[u32], want: Option<bool>) -> Option<copy::Copier> {
+        let on = want.or(std::env::var("WM_COPY").ok().map(|v| v != "0"));
+        let cost = match self {
+            AnyEngine::Nemo(_) if on != Some(false) => nemo::COST,
+            AnyEngine::Tp(en) if en.has_mtp() && on == Some(true) => tp::COPY_COST,
+            _ => return None,
+        };
+        Some(copy::Copier::new(text, cost))
+    }
+    /// Window sizes for copied drafts, the smallest first.
+    pub fn copy_rows(&self) -> &'static [usize] {
+        if matches!(self, AnyEngine::Nemo(_)) { &nemo::COPY_ROWS } else { &tp::COPY_ROWS }
+    }
+    /// AQ3: the drafter between windows follows what was kept without drafting (`TpEngine::mtp_follow`).
+    pub fn mtp_follow(&self, st: &mut AnyState, toks: &[u32], keep: usize, next: u32) -> R<()> {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.mtp_follow(s, toks, keep, next),
+            _ => Err("the MTP drafter needs --tp".into()),
+        }
     }
     /// NemoChonk drafts inside its windows, not between them: `window_drafting`.
     pub fn drafts_inside(&self) -> bool {
@@ -1101,6 +1118,20 @@ impl<'a> AnyEngine<'a> {
         match (self, a.st, b.st) {
             (AnyEngine::Nemo(en), AnyState::Nemo(x), AnyState::Nemo(y)) => {
                 en.steps(nemo::Wish { st: x, given: a.given, drafts: a.drafts, want: a.want, by: a.by }, nemo::Wish { st: y, given: b.given, drafts: b.drafts, want: b.want, by: b.by })
+            }
+            _ => Err("this engine takes one conversation a window".into()),
+        }
+    }
+    /// AQ4: whether these two Qwen4 conversations may share windows of given tokens (`window_two`).
+    pub fn can_join(&self, a: &AnyState, b: &AnyState) -> bool {
+        matches!((self, a, b), (AnyEngine::Tp(en), AnyState::Tp(x), AnyState::Tp(y)) if en.can_join(x, y))
+    }
+    /// One window for two conversations, at most 8 rows together, left pending in both. `ka`, `kb`: how many logits of each row are wanted (0: its likeliest token).
+    pub fn window_two(&self, a: &mut AnyState, ta: &[u32], ka: usize, b: &mut AnyState, tb: &[u32], kb: usize) -> R<[(Vec<u32>, Vec<TopRow>); 2]> {
+        match (self, a, b) {
+            (AnyEngine::Tp(en), AnyState::Tp(a), AnyState::Tp(b)) => {
+                en.window_two(tp::joint::Part { st: a, tokens: ta, greedy: ka == 0 }, tp::joint::Part { st: b, tokens: tb, greedy: kb == 0 })?;
+                Ok([en.window_two_rows(a, ta.len(), ka)?, en.window_two_rows(b, tb.len(), kb)?])
             }
             _ => Err("this engine takes one conversation a window".into()),
         }

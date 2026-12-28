@@ -43,10 +43,16 @@ pub(super) enum Head {
     Argmax,
 }
 
+/// A number no other window state or set of graphs of this process has.
+fn uid() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Window scratch and exchange (room for WMAX rows), created on first use.
 pub(crate) struct WinState {
     pub(super) sc: Vec<Scratch>,
-    ar: cu::Allreduce2,
+    pub(super) ar: cu::Allreduce2,
     /// T115: the captured graphs exchange without events
     spun: bool,
     /// The pending (not yet accepted) window: start position, PLE history length, rows.
@@ -59,6 +65,9 @@ pub(crate) struct WinState {
     /// T004 (`WM_GRAPH=1`, `WM_WIN_GRAPH=0` reverts): captured window bodies per (rows, head) and bank commits per keep.
     graphs: Vec<((usize, Head), cu::Graph)>,
     commits: Vec<(usize, cu::Graph)>,
+    /// AQ4: windows shared with another conversation: (its `uid`, rows of both, heads of both); `uid` changes when graphs with pointers of this state die
+    pub(super) joint: Vec<((u64, usize, usize, Head, Head), cu::Graph)>,
+    pub(super) uid: u64,
     /// One event per card (created on it): orders the other card's stream around a graph launched on card 0.
     order: [cu::Event; 2],
     /// RC2-G14: per-card argmax rows of a window, read back through pinned memory ([card][4 WMAX])
@@ -103,11 +112,21 @@ impl WinState {
     pub(crate) fn drop_graphs(&mut self) {
         self.graphs.clear();
         self.commits.clear();
+        self.joint.clear();
+        self.uid = uid();
+    }
+    /// T115: a wait ran out, in this state or another one: graphs are captured again, with events.
+    pub(super) fn check_spin(&mut self) {
+        if self.spun != self.ar.spins() {
+            self.graphs.clear();
+            self.joint.clear();
+            self.spun = self.ar.spins();
+        }
     }
 }
 
 /// `Engine::gr_t`; with `s` (T119, over NVLink) this card computes half of it and gets the other half from the other card.
-fn gr_rows(g: &Gr, sc: &mut Scratch, t: usize, s: Option<cu::GrSlot>) -> R<()> {
+pub(super) fn gr_rows(g: &Gr, sc: &mut Scratch, t: usize, s: Option<cu::GrSlot>) -> R<()> {
     if let Some(s) = s {
         let ctl = sc.pos.slice(WMAX, CTL);
         if cu::hc_gated_residual_split(&sc.h, &g.norm, &g.down, &g.up, g.inject.as_ref(), &mut sc.hc, &mut sc.x, t, EPS, g.planes, &ctl, &s).map_err(e)? {
@@ -167,6 +186,8 @@ impl<'a> TpEngine<'a> {
                 next_stage: 0,
                 graphs: vec![],
                 commits: vec![],
+                joint: vec![],
+                uid: uid(),
                 order: [o0, o1],
                 done1,
                 am_h: cu::PinnedHost::new(2 * 4 * WMAX).map_err(e)?,
@@ -384,6 +405,13 @@ impl<'a> TpEngine<'a> {
         lap.to(0);
         self.run_window_body(st, t, Head::Argmax)?;
         lap.to(1);
+        let r = self.greedy_collect(st, t);
+        lap.to(2);
+        STEPS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
+    /// The likeliest token of each of the window's `t` rows (`Head::Argmax`).
+    pub(super) fn greedy_collect(&self, st: &mut TpState, t: usize) -> R<Vec<u32>> {
         let w = st.win.as_mut().unwrap();
         let mut am = vec![];
         if pin_read() {
@@ -407,8 +435,6 @@ impl<'a> TpEngine<'a> {
                 am.push(w.sc[c].am.slice(0, 4 * t).to_vec().map_err(e)?);
             }
         }
-        lap.to(2);
-        STEPS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let n0 = self.head[0].rows();
         Ok((0..t)
             .map(|j| {
@@ -429,10 +455,7 @@ impl<'a> TpEngine<'a> {
             return self.window_body(st, t, head);
         }
         let w = st.win.as_mut().unwrap();
-        if w.spun != w.ar.spins() {
-            w.graphs.clear();   // T115: a wait ran out, in this state or another one: captured again, with events
-            w.spun = w.ar.spins();
-        }
+        w.check_spin();
         let g = match w.graphs.iter().position(|(k, _)| *k == (t, head)) {
             Some(i) => w.graphs.swap_remove(i).1,
             None => self.capture_two_card(st, |en, st| en.window_body(st, t, head))?,
@@ -456,7 +479,7 @@ impl<'a> TpEngine<'a> {
     }
 
     /// Capture `f` as a two-card graph (origin card 0's stream; card 1 forked in and joined by events), as `capture`.
-    fn capture_two_card(&self, st: &mut TpState, f: impl FnOnce(&Self, &mut TpState) -> R<()>) -> R<cu::Graph> {
+    pub(super) fn capture_two_card(&self, st: &mut TpState, f: impl FnOnce(&Self, &mut TpState) -> R<()>) -> R<cu::Graph> {
         cu::set_device(self.devs[0]).map_err(e)?;
         let fork = cu::Event::new().map_err(e)?;
         cu::set_device(self.devs[1]).map_err(e)?;
@@ -479,7 +502,7 @@ impl<'a> TpEngine<'a> {
 
     /// Launch a two-card graph on card 0's stream, ordered after card 1's earlier work (the window staging copies)
     /// and before card 1's later work. Leaves card 0 current.
-    fn launch_two_card(&self, st: &mut TpState, g: &cu::Graph) -> R<()> {
+    pub(super) fn launch_two_card(&self, st: &mut TpState, g: &cu::Graph) -> R<()> {
         let w = st.win.as_ref().unwrap();
         cu::set_device(self.devs[1]).map_err(e)?;
         w.order[1].record().map_err(e)?;
@@ -626,7 +649,7 @@ impl<'a> TpEngine<'a> {
     }
 
     /// T115: the end of an exchange without events on both cards (but where the producer has done it), then the other slot's turn.
-    fn spin_inject(&self, w: &mut WinState, t: usize, mixer: bool, done: [bool; 2]) -> R<()> {
+    pub(super) fn spin_inject(&self, w: &mut WinState, t: usize, mixer: bool, done: [bool; 2]) -> R<()> {
         for c in 0..2 {
             if !done[c] {
                 cu::set_device(self.devs[c]).map_err(e)?;
@@ -641,7 +664,7 @@ impl<'a> TpEngine<'a> {
     /// T111: y = W x for t rows, stored at `put` (the exchange slot) too unless that is null. T118: with `fin` (slot, residual, injection weights) the launch
     /// may finish the exchange itself: true.
     #[allow(clippy::too_many_arguments)]
-    fn out_rows(
+    pub(super) fn out_rows(
         &self, out: &DevMat, x: &DeviceBuffer<f32>, qx: &mut Qx, y: &mut DeviceBuffer<f32>, t: usize, put: *mut f32, fin: Option<(cu::XSlot, &mut DeviceBuffer<f32>, &DeviceBuffer<f32>)>,
     ) -> R<bool> {
         if put.is_null() {
@@ -740,6 +763,9 @@ impl<'a> TpEngine<'a> {
     fn moe_last(&self, l: &TpLayer, sc: &mut Scratch, t: usize, k: usize, ne: usize, put: *mut f32, li: usize, card: usize, pos0: usize) -> R<()> {
         let rr = l.router.rows();
         if let Some((ex, blob)) = &l.q8 {
+            if k == 8 && cu::moe_down_add_q8(ex, *blob, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, t, &sc.o, &sc.logits_r, rr, ne, put).map_err(e)? {
+                return Ok(());
+            }
             cu::moe_down_q8(ex, *blob, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k, t).map_err(e)?;
             cu::gated_add_rows_put(&mut sc.y, &sc.o, &sc.logits_r, rr, ne, t, put).map_err(e)?;
         } else {
@@ -752,7 +778,7 @@ impl<'a> TpEngine<'a> {
     }
     /// Routed + shared experts over t rows; `put`: the exchange slot, or null.
     #[allow(clippy::too_many_arguments)]
-    fn moe_rows(&self, l: &TpLayer, sc: &mut Scratch, t: usize, k: usize, ne: usize, put: *mut f32, li: usize, card: usize, pos0: usize) -> R<()> {
+    pub(super) fn moe_rows(&self, l: &TpLayer, sc: &mut Scratch, t: usize, k: usize, ne: usize, put: *mut f32, li: usize, card: usize, pos0: usize) -> R<()> {
         let rr = l.router.rows();
         if super::route::replay().is_some() {
             return Err("WM_ROUTE_REPLAY covers single-token decode only (verify windows would run unforced)".into());
@@ -776,8 +802,10 @@ impl<'a> TpEngine<'a> {
             if let (DevMat::F32(wr, ..), DevMat::Q8Planes(gate, 256, D), DevMat::Q8Planes(up, ..), DevMat::Q8Planes(down, D, 256)) = (&l.router, &l.sh_gate, &l.sh_up, &l.sh_down) {
                 if cu::moe_head_win(wr, gate, up, &sc.x, &mut sc.logits_r, &mut sc.a, &mut sc.ids, &mut sc.wts, &mut sc.cnt, D, t).map_err(e)? {
                     if let Some((ex, blob)) = &l.q8 {
-                        l.sh_down.mvx_t(&sc.a, &mut sc.qx, &mut sc.o, t)?;
-                        cu::moe_gate_up_q8(ex, *blob, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
+                        if k != 8 || !cu::moe_gate_up_sh_q8(ex, *blob, &sc.ids, &sc.x, &mut sc.act, ff, D, t, down, &sc.a, &mut sc.o).map_err(e)? {
+                            l.sh_down.mvx_t(&sc.a, &mut sc.qx, &mut sc.o, t)?;
+                            cu::moe_gate_up_q8(ex, *blob, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
+                        }
                     } else if !cu::moe_gate_up_sh_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, t, down, &sc.a, &mut sc.o).map_err(e)? {
                         l.sh_down.mvx_t(&sc.a, &mut sc.qx, &mut sc.o, t)?;
                         cu::moe_gate_up_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;

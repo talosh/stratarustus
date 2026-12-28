@@ -1286,7 +1286,7 @@ fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>,
     }
     cu::moe_sort(&sc.ids, t, offs, perm).map_err(e)?;
     if let Some((ex, blob)) = &l.q8 {
-        cu::moe_q8_grouped(ex, *blob, offs, perm, &sc.x, &sc.wts, &mut sc.act, &mut sc.work, &mut sc.y, ff, D, t).map_err(e)?;
+        cu::moe_q8_grouped(ex, true, *blob, offs, perm, &sc.x, &sc.wts, &mut sc.act, &mut sc.work, &mut sc.y, ff, D, t).map_err(e)?;
     } else {
         cu::moe_gate_up_g(&l.gate_exps, &l.up_exps, offs, perm, &sc.x, &mut sc.act, ff, D, t).map_err(e)?;
         cu::moe_down_g(&l.down_exps, offs, perm, &sc.wts, &sc.act, &mut sc.work, &mut sc.y, ff, D, k, t).map_err(e)?;
@@ -1418,7 +1418,7 @@ impl<'a> TpEngine<'a> {
             } else if grouped {
                 let (offs, perm) = (&mut p.offs[0], &mut p.perm[0]);
                 cu::moe_sort(&sc.ids.slice(j0 * 8, nn * 8), nn, offs, perm).map_err(e)?;
-                cu::moe_q8_grouped(&m.experts, m.blob, offs, perm, &sc.x.slice(j0 * D, nn * D), &sc.wts.slice(j0 * 8, nn * 8), &mut sc.act, &mut sc.work, &mut sc.y.slice_mut(j0 * D, nn * D), ff, D, nn)
+                cu::moe_q8_grouped(&m.experts, false, m.blob, offs, perm, &sc.x.slice(j0 * D, nn * D), &sc.wts.slice(j0 * 8, nn * 8), &mut sc.act, &mut sc.work, &mut sc.y.slice_mut(j0 * D, nn * D), ff, D, nn)
                     .map_err(e)?;
             } else {
                 cu::mtp_gate_up_q8(&m.experts, m.blob, &sc.ids.slice(j0 * 8, nn * 8), &xq, &xd, &mut sc.act, ff, k, nn).map_err(e)?;

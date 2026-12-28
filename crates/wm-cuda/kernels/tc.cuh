@@ -258,17 +258,63 @@ __device__ __forceinline__ float tc_q6_s(const TcQ6& R, float d, int c, int r) {
     const uint32_t v = i < 4 ? R.S.x : i < 8 ? R.S.y : i < 12 ? R.S.z : R.S.w;
     return d * (float) (int8_t) (v >> (8 * (i & 3))) * 0.25f;
 }
+// Where a weight row lies and how a sub-block (c = 2 h + lq, r) of its 256 weights is read: split padded Q6_K ...
+struct TcF6 {
+    using R = TcQ6;
+    struct Row { const uint8_t* b; size_t g; };
+    static __device__ __forceinline__ Row row(const uint8_t* w1, const uint8_t* w2, int a, bool gate, int e, int m, int r, int nb, size_t) {
+        return {gate && a ? w2 : w1, ((size_t) e * m + r) * nb};
+    }
+    static __device__ __forceinline__ void fetch(R& x, const Row& w, int kb, int q, bool ok) { tc_q6_fetch(x, w.b, w.g + kb, q, ok); }
+    static __device__ __forceinline__ float d(const R& x) { return __half2float(__ushort_as_half(x.D)); }
+    static __device__ __forceinline__ uint32_t w(const R& x, int c, int r) { return tc_q6_w(x, c, r); }
+    static __device__ __forceinline__ float s(const R& x, float d, int c, int r) { return tc_q6_s(x, d, c, r); }
+};
+// ... and Q8_0 (AQ1; AQ5: codes and scales apart): an expert is a block of `blob` bytes, first the codes of its gate, up and down rows, then their
+// scales in the same order. Sub-block (h, lq, r) = codes 16 lq .. + 15 of the 32 behind scale 4 h + r.
+struct TcQ8 {
+    uint32_t W[4][4];     // [c][r]
+    unsigned short D[8];  // [4 h + r]
+};
+struct TcF8 {
+    using R = TcQ8;
+    struct Row { const uint8_t *q, *d; };
+    static __device__ __forceinline__ Row row(const uint8_t* w1, const uint8_t*, int a, bool gate, int e, int m, int r, int nb, size_t blob) {
+        // gate: m = ff rows of nb * 256 codes, a = 1: up; down: m = dim rows of ff, behind 2 ff dim codes
+        const size_t at = (size_t) (r + (gate ? (a ? m : 0) : 2 * m)) * nb * 256;
+        const uint8_t* x = w1 + (size_t) e * blob;
+        return {x + at, x + blob / 34 * 32 + at / 16};
+    }
+    static __device__ __forceinline__ void fetch(R& x, const Row& w, int kb, int q, bool ok) {
+        if (!ok) {
+            x = R{};
+            return;
+        }
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            x.D[b] = __ldg((const unsigned short*) w.d + 8 * kb + b);
+#pragma unroll
+            for (int lq = 0; lq < 2; ++lq) x.W[2 * (b >> 2) + lq][b & 3] = __ldg((const uint32_t*) (w.q + (size_t) kb * 256 + 32 * b + 16 * lq + 4 * q));
+        }
+    }
+    static __device__ __forceinline__ float d(const R&) { return 0.f; }
+    static __device__ __forceinline__ uint32_t w(const R& x, int c, int r) { return x.W[c][r]; }
+    static __device__ __forceinline__ float s(const R& x, float, int c, int r) { return __half2float(__ushort_as_half(x.D[4 * (c >> 1) + r])); }
+};
+#else
+struct TcF6;
+struct TcF8;
 #endif
 constexpr int TCP = 16;  // pairs per tile
 
 // gate_up (a = silu(gate . x) * (up . x)) and down with more than one block per row: the grid of moe_q6pf_k
 // FS (T092): the next Q6_K block is requested before the barrier (-1), or at step FS of the current block's 8. Two whole blocks
 // in registers spill under the 128-register cap; by step 6 most of the current one is used up: x1.07-1.17, bitwise.
-template <bool GATE, int FS = -1>
+template <bool GATE, int FS = -1, class F = TcF6>
 __global__ void __launch_bounds__(256, 2) moe_tc_k(const uint8_t* __restrict__ w1, const uint8_t* __restrict__ w2, const int* __restrict__ offs,
                                                   const int* __restrict__ perm, const int2* __restrict__ tiles, const int* __restrict__ ntiles,
                                                   const int8_t* __restrict__ xq1, const int8_t* __restrict__ xq2, const float* __restrict__ xd2,
-                                                  float* __restrict__ out, int m, int k) {
+                                                  float* __restrict__ out, int m, int k, size_t blob = 0) {
 #if WM_TC_BODY
     if ((int) blockIdx.y >= *ntiles) return;
     const int2 tl = tiles[blockIdx.y];
@@ -285,11 +331,10 @@ __global__ void __launch_bounds__(256, 2) moe_tc_k(const uint8_t* __restrict__ w
     const int nb = k / QKK;
     const int row0 = blockIdx.x * (GATE ? 64 : 128) + (GATE ? 8 : 16) * wid + g, row1 = GATE ? row0 : row0 + 8;
     const bool ok[2] = {row0 < m, row1 < m};
-    const uint8_t* wb[2] = {w1, GATE ? w2 : w1};
-    const size_t gw[2] = {((size_t) e * m + row0) * nb, ((size_t) e * m + row1) * nb};
-    TcQ6 R[2];
+    const typename F::Row wr[2] = {F::row(w1, w2, 0, GATE, e, m, row0, nb, blob), F::row(w1, w2, 1, GATE, e, m, row1, nb, blob)};
+    typename F::R R[2];
 #pragma unroll
-    for (int a = 0; a < 2; ++a) tc_q6_fetch(R[a], wb[a], gw[a], q, ok[a]);
+    for (int a = 0; a < 2; ++a) F::fetch(R[a], wr[a], 0, q, ok[a]);
     __syncthreads();  // xr
     constexpr int NI = TCP * 64 / 256;
     int v1[NI], v2[NI];
@@ -319,16 +364,16 @@ __global__ void __launch_bounds__(256, 2) moe_tc_k(const uint8_t* __restrict__ w
             xs[w >> 2][i >> 6][w & 3] = make_int2(v1[u], v2[u]);  // word w = 32 h + 8 r + 4 lq + c
         }
         if (tid < TCP * 8) ds[tid & 7][tid >> 3] = dv;
-        const TcQ6 C0 = R[0], C1 = R[1];
+        const typename F::R C0 = R[0], C1 = R[1];
         auto next = [&] {
             if (kb + 1 >= nb) return;
 #pragma unroll
-            for (int a = 0; a < 2; ++a) tc_q6_fetch(R[a], wb[a], gw[a] + kb + 1, q, ok[a]);
+            for (int a = 0; a < 2; ++a) F::fetch(R[a], wr[a], kb + 1, q, ok[a]);
             xfetch(kb + 1);
         };
         if (FS < 0) next();
         __syncthreads();
-        const float d0 = __half2float(__ushort_as_half(C0.D)), d1 = __half2float(__ushort_as_half(C1.D));
+        const float d0 = F::d(C0), d1 = F::d(C1);
 #pragma unroll
         for (int h = 0; h < 2; ++h)
 #pragma unroll
@@ -338,8 +383,8 @@ __global__ void __launch_bounds__(256, 2) moe_tc_k(const uint8_t* __restrict__ w
                 for (int lq = 0; lq < 2; ++lq) {
                     const int c = 2 * h + lq;
                     const int sb = 8 * h + 2 * r + lq;
-                    const uint32_t W[2] = {tc_q6_w(C0, c, r), tc_q6_w(C1, c, r)};
-                    const float sc[2] = {tc_q6_s(C0, d0, c, r), tc_q6_s(C1, d1, c, r)};
+                    const uint32_t W[2] = {F::w(C0, c, r), F::w(C1, c, r)};
+                    const float sc[2] = {F::s(C0, d0, c, r), F::s(C1, d1, c, r)};
 #pragma unroll
                     for (int j = 0; j < TCP / 8; ++j) {
                         if (j >= nj) break;
@@ -377,9 +422,10 @@ __global__ void __launch_bounds__(256, 2) moe_tc_k(const uint8_t* __restrict__ w
 }
 
 // down with one Q6_K block per row (ff = 256 per card): expert-major super-tiles as moe_q6em_k
+template <class F = TcF6>
 __global__ void __launch_bounds__(256, 2) moe_tc_em_k(const uint8_t* __restrict__ w1, const int* __restrict__ offs, const int* __restrict__ perm,
                                                      const int2* __restrict__ stl, const int* __restrict__ nst, const int8_t* __restrict__ xq1,
-                                                     const int8_t* __restrict__ xq2, const float* __restrict__ xd2, float* __restrict__ out, int m, int k) {
+                                                     const int8_t* __restrict__ xq2, const float* __restrict__ xd2, float* __restrict__ out, int m, int k, size_t blob = 0) {
 #if WM_TC_BODY
     if ((int) blockIdx.y >= *nst) return;
     const int2 tl = stl[blockIdx.y];
@@ -394,13 +440,13 @@ __global__ void __launch_bounds__(256, 2) moe_tc_em_k(const uint8_t* __restrict_
     float ws[2][4][4];
 #pragma unroll
     for (int a = 0; a < 2; ++a) {
-        TcQ6 R;
-        tc_q6_fetch(R, w1, (size_t) e * m + row0 + 8 * a, q, ok[a]);
-        const float d = __half2float(__ushort_as_half(R.D));
+        typename F::R R;
+        F::fetch(R, F::row(w1, nullptr, a, false, e, m, row0 + 8 * a, 1, blob), 0, q, ok[a]);
+        const float d = F::d(R);
 #pragma unroll
         for (int c = 0; c < 4; ++c)
 #pragma unroll
-            for (int r = 0; r < 4; ++r) W[a][c][r] = tc_q6_w(R, c, r), ws[a][c][r] = tc_q6_s(R, d, c, r);
+            for (int r = 0; r < 4; ++r) W[a][c][r] = F::w(R, c, r), ws[a][c][r] = F::s(R, d, c, r);
     }
     if (tid < TCP) xr[0][tid] = p0 + tid < p1 ? perm[p0 + tid] : -1;
     __syncthreads();

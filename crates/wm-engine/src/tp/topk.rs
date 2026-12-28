@@ -19,7 +19,7 @@ pub struct TopkBuf {
 
 /// T034: the selection is enqueued right behind the head (no wait in between) and read back with async copies, as the greedy
 /// path does (RC2-G14); `WM_TOPK_PIN=0`: wait for both cards, select, wait, three pageable copies per card.
-fn topk_pin() -> bool {
+pub(super) fn topk_pin() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("WM_TOPK_PIN").as_deref() != Ok("0"))
 }
@@ -50,7 +50,7 @@ impl<'a> TpEngine<'a> {
 
     /// The work producing `rows` rows of logits is enqueued on each card's stream, or (`WM_TOPK_PIN=0`) done. `win`: the
     /// window scratch holds them, else the single-token scratch.
-    fn topk_collect(&self, st: &mut TpState, rows: usize, k: usize, win: bool) -> R<Vec<TopRow>> {
+    pub(super) fn topk_collect(&self, st: &mut TpState, rows: usize, k: usize, win: bool) -> R<Vec<TopRow>> {
         assert!((1..=ROWS).contains(&rows) && (1..=TOPK_MAX).contains(&k));
         self.topk_bufs(st)?;
         let ns = [self.head[0].rows(), self.head[1].rows()];

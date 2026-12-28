@@ -175,6 +175,10 @@ mod sys {
         pub fn wm_topk_ws_ints(rows: c_int) -> c_int;
         pub fn wm_moe_gate_up_q8(ex: *const c_void, blob: usize, ids: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_moe_down_q8(ex: *const c_void, blob: usize, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        #[allow(clippy::too_many_arguments)]
+        pub fn wm_moe_gate_up_sh_q8(ex: *const c_void, blob: usize, ids: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, t: c_int, sd: *const u8, sa: *const f32, o: *mut f32, s: *mut c_void) -> c_int;
+        #[allow(clippy::too_many_arguments)]
+        pub fn wm_moe_down_add_q8(ex: *const c_void, blob: usize, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, dim: c_int, t: c_int, o: *const f32, lg: *const f32, rr: c_int, ne: c_int, put: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_moe_gate_up_q6k_pt(
             gate: *const c_void, up: *const c_void, ids: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int,
             s: *mut c_void,
@@ -3066,6 +3070,56 @@ pub fn moe_down_q8(ex: &DeviceBuffer<u8>, blob: usize, ids: &DeviceBuffer<i32>, 
     assert!(ids.len() >= t * k && w.len() >= t * k && a.len() >= t * k * ff && y.len() >= t * dim && blob == 3 * ff * dim / 32 * 34 && ex.len() % blob == 0);
     ck(unsafe { sys::wm_moe_down_q8(ex.ptr, blob, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream()) })
 }
+/// AQ5: `n_exp` Q8_0 experts as the windows' and the prompt's kernels read them: per expert the codes of gate, up and down, then their fp16 scales.
+pub fn q8_experts(parts: [&[u8]; 3], n_exp: usize) -> (Vec<u8>, usize) {
+    let blob = parts.iter().map(|p| p.len() / n_exp).sum::<usize>();
+    let codes = blob / 34 * 32;
+    let mut all = vec![0u8; blob * n_exp];
+    let per = n_exp.div_ceil(12);
+    std::thread::scope(|sc| {
+        for (i, out) in all.chunks_mut(per * blob).enumerate() {
+            sc.spawn(move || {
+                for (j, o) in out.chunks_exact_mut(blob).enumerate() {
+                    let (q, d) = o.split_at_mut(codes);
+                    let blocks = parts.iter().flat_map(|p| {
+                        let n = p.len() / n_exp;
+                        p[(i * per + j) * n..][..n].chunks_exact(34)
+                    });
+                    for ((b, q), d) in blocks.zip(q.chunks_exact_mut(32)).zip(d.chunks_exact_mut(2)) {
+                        d.copy_from_slice(&b[..2]);
+                        q.copy_from_slice(&b[2..]);
+                    }
+                }
+            });
+        }
+    });
+    (all, blob)
+}
+/// AQ5: `moe_gate_up_q8` (k = 8) and the shared expert's down rows o = sd . sa in one launch, as `moe_gate_up_sh_q6k_pt`; Ok(false): does not apply.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_sh_q8(ex: &DeviceBuffer<u8>, blob: usize, ids: &DeviceBuffer<i32>, x: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, ff: usize, dim: usize, t: usize, sd: &Q8Planes, sa: &DeviceBuffer<f32>, o: &mut DeviceBuffer<f32>) -> Result<bool> {
+    assert!(ids.len() >= t * 8 && x.len() >= t * dim && a.len() >= t * 8 * ff && blob == 3 * ff * dim / 32 * 34 && ex.len() % blob == 0);
+    assert!(sd.0.len() == dim * 8 * 34 && sa.len() >= t * 256 && o.len() >= t * dim);
+    match unsafe { sys::wm_moe_gate_up_sh_q8(ex.ptr, blob, ids.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, sd.0.as_ptr(), sa.as_ptr(), o.as_mut_ptr(), cur_stream()) } {
+        100 => Ok(false),
+        r => ck(r).map(|_| true),
+    }
+}
+/// AQ5: `moe_down_q8` and `gated_add_rows_put(y, o, lg, ..)` in one launch; Ok(false): does not apply.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_add_q8(
+    ex: &DeviceBuffer<u8>, blob: usize, ids: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, t: usize, o: &DeviceBuffer<f32>,
+    lg: &DeviceBuffer<f32>, rr: usize, ne: usize, put: *mut f32,
+) -> Result<bool> {
+    assert!(ids.len() >= t * 8 && w.len() >= t * 8 && a.len() >= t * 8 * ff && y.len() >= t * dim && blob == 3 * ff * dim / 32 * 34 && ex.len() % blob == 0);
+    assert!(o.len() >= t * dim && lg.len() >= t * rr && ne < rr);
+    match unsafe {
+        sys::wm_moe_down_add_q8(ex.ptr, blob, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, o.as_ptr(), lg.as_ptr(), rr as c_int, ne as c_int, put, cur_stream())
+    } {
+        100 => Ok(false),
+        r => ck(r).map(|_| true),
+    }
+}
 /// T113: the experts' down kernel of a window also adds the gated shared expert and fills the exchange slot (`WM_MOE_JOIN=0` reverts).
 pub fn moe_join() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3423,10 +3477,10 @@ pub fn moe_down_g(down: &DeviceBuffer<u8>, offs: &DeviceBuffer<i32>, perm: &Devi
 /// E100: the drafter's Q8_0 expert blobs, grouped by expert (`moe_sort` offs / perm, 256 experts, top-8):
 /// a [t * 8][ff] = silu(gate x) * up x, then yp [t * 8][dim] and y [t][dim] = sum over slots of w * yp.
 #[allow(clippy::too_many_arguments)]
-pub fn moe_q8_grouped(ex: &DeviceBuffer<u8>, blob: usize, offs: &DeviceBuffer<i32>, perm: &DeviceBuffer<i32>, x: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, yp: &mut DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, t: usize) -> Result<()> {
+pub fn moe_q8_grouped(ex: &DeviceBuffer<u8>, planar: bool, blob: usize, offs: &DeviceBuffer<i32>, perm: &DeviceBuffer<i32>, x: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, yp: &mut DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, t: usize) -> Result<()> {
     assert!(x.len() >= t * dim && a.len() >= t * 8 * ff && yp.len() >= t * 8 * dim && y.len() >= t * dim && w.len() >= t * 8 && ex.len() % blob == 0);
-    ck(unsafe { sys_rel::wm_moe_q8_gate_up_dp(ex.as_ptr() as _, blob, offs.as_ptr(), perm.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, cur_stream()) })?;
-    ck(unsafe { sys_rel::wm_moe_q8_down_dp(ex.as_ptr() as _, blob, offs.as_ptr(), perm.as_ptr(), a.as_ptr(), yp.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, cur_stream()) })?;
+    ck(unsafe { sys_rel::wm_moe_q8_gate_up_dp(ex.as_ptr() as _, blob, offs.as_ptr(), perm.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, planar as c_int, cur_stream()) })?;
+    ck(unsafe { sys_rel::wm_moe_q8_down_dp(ex.as_ptr() as _, blob, offs.as_ptr(), perm.as_ptr(), a.as_ptr(), yp.as_mut_ptr(), ff as c_int, dim as c_int, t as c_int, planar as c_int, cur_stream()) })?;
     ck(unsafe { sys_pf::wm_moe_combine(yp.as_ptr(), w.as_ptr(), y.as_mut_ptr(), t as c_int, dim as c_int, 8, cur_stream()) })
 }
 /// A4: y [t][rows] = W x_t for f32 weights.
@@ -3703,8 +3757,8 @@ mod sys_rel {
     extern "C" {
         pub fn wm_dp_release();
         pub fn wm_dp_scratch_slot(slot: c_int);
-        pub fn wm_moe_q8_gate_up_dp(ex: *const c_void, blob: usize, offs: *const i32, perm: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, t: c_int, s: *mut c_void) -> c_int;
-        pub fn wm_moe_q8_down_dp(ex: *const c_void, blob: usize, offs: *const i32, perm: *const i32, a: *const f32, yp: *mut f32, ff: c_int, dim: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_q8_gate_up_dp(ex: *const c_void, blob: usize, offs: *const i32, perm: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, t: c_int, planar: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_q8_down_dp(ex: *const c_void, blob: usize, offs: *const i32, perm: *const i32, a: *const f32, yp: *mut f32, ff: c_int, dim: c_int, t: c_int, planar: c_int, s: *mut c_void) -> c_int;
         pub fn wm_gdn_seq_release();
     }
 }

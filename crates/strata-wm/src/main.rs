@@ -642,13 +642,21 @@ fn ref_forward(args: &[String]) -> Result<(), String> {
         if k == 0 || k + 2 > n {
             return Err(format!("--score-tail {k}: the prompt has {n} tokens"));
         }
-        let mut state = en.new_state()?;
+        // AQ2: `WM_SCORE_DOCS=n`: the tokens are n texts of equal length, each scored from a fresh state (one load, many independent prompts)
+        let docs: usize = std::env::var("WM_SCORE_DOCS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+        let n = n / docs;
+        if k + 2 > n {
+            return Err(format!("--score-tail {k}: {n} tokens a text"));
+        }
         let t0 = std::time::Instant::now();
-        en.prefill(&mut state, &tokens[..n - k - 1], tokens[n - k - 1])?;
-        eprintln!("score-tail: prefilled {} in {:.1} s", n - k - 1, t0.elapsed().as_secs_f64());
-        for p in n - k - 1..n - 1 {
-            let row = en.forward(&mut state, tokens[p])?.logits;
-            write_logit_row(&mut logits, p, &row).map_err(|e| e.to_string())?;
+        for (d, tokens) in tokens.chunks_exact(n).enumerate() {
+            let mut state = en.new_state()?;
+            en.prefill(&mut state, &tokens[..n - k - 1], tokens[n - k - 1])?;
+            eprintln!("score-tail: text {d}: prefilled {} at {:.1} s", n - k - 1, t0.elapsed().as_secs_f64());
+            for p in n - k - 1..n - 1 {
+                let row = en.forward(&mut state, tokens[p])?.logits;
+                write_logit_row(&mut logits, d * n + p, &row).map_err(|e| e.to_string())?;
+            }
         }
         eprintln!("score-tail: {k} positions in {:.1} s", t0.elapsed().as_secs_f64());
         return logits.flush().map_err(|e| e.to_string());
@@ -1171,6 +1179,119 @@ fn mtp_accept(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// AQ4: `joint-test --tokens-file F --at N,M TRUNK PLE`: conversations of N and M tokens go on through shared windows, partly with wrong drafts; every kept
+/// row's logits must be those of single tokens in a state of its own. Then times: shared windows against two separate ones.
+fn joint_test(args: &[String]) -> Result<(), String> {
+    let (mut files, mut toks, mut at, mut i) = (vec![], vec![], (40usize, 60usize), 0);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tokens-file" => {
+                i += 1;
+                let s = std::fs::read_to_string(&args[i]).map_err(|e| e.to_string())?;
+                toks = s.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse::<u32>().unwrap()).collect::<Vec<_>>();
+            }
+            "--at" => {
+                i += 1;
+                let v: Vec<usize> = args[i].split(',').filter_map(|x| x.parse().ok()).collect();
+                at = (v[0], v[1]);
+            }
+            f => files.push(f.to_string()),
+        }
+        i += 1;
+    }
+    let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
+    let mut en = wm_engine::AnyEngine::load(&ggufs, wm_engine::Placement { split: vec![(0, 0), (1, 21)], resident_experts: true }, Some([0, 1]))?;
+    en.set_taps(false);
+    const GO: usize = 48;
+    if toks.len() < at.0 + at.1 + 2 * GO + 16 {
+        return Err("too few tokens".into());
+    }
+    let (ta, tb) = toks.split_at(at.0 + GO + 8);
+    let ready = |t: &[u32], n: usize| -> Result<wm_engine::AnyState, String> {
+        let mut s = en.new_state()?;
+        en.prefill(&mut s, &t[..n - 1], t[n - 1])?;
+        en.forward(&mut s, t[n - 1])?;
+        Ok(s)
+    };
+    let mut serial = vec![];
+    for (t, n) in [(ta, at.0), (tb, at.1)] {
+        let mut s = ready(t, n)?;
+        serial.push((0..GO).map(|i| en.forward(&mut s, t[n + i]).map(|r| r.logits)).collect::<Result<Vec<_>, _>>()?);
+    }
+    let (mut a, mut b) = (ready(ta, at.0)?, ready(tb, at.1)?);
+    println!("may share windows: {}", en.can_join(&a, &b));
+    let (mut p, mut step, mut rows, mut bad, mut shared) = ([0usize; 2], 0usize, 0usize, 0usize, 0usize);
+    while p[0] < GO || p[1] < GO {
+        step += 1;
+        // rows of each, how many of them are right
+        let n = [1 + step * 3 % 4, 1 + step * 5 % 4];
+        let keep = [1 + step * 7 % n[0], 1 + step / 2 % n[1]];
+        let mut win = [vec![], vec![]];
+        for (x, (t, m)) in [(ta, at.0), (tb, at.1)].into_iter().enumerate() {
+            win[x] = (0..n[x]).map(|j| if j < keep[x] { t[m + p[x] + j] } else { (t[m + p[x] + j] + 977 + j as u32) % 248_000 }).collect::<Vec<u32>>();
+        }
+        let alone = step % 5 == 0; // now and then windows of their own in between
+        let greedy = step % 3 == 0;
+        let mut best = [vec![], vec![]];
+        if alone {
+            en.forward_window_pending(&mut a, &win[0])?;
+            en.forward_window_pending(&mut b, &win[1])?;
+        } else {
+            let k = if greedy { 0 } else { 8 };
+            let [x, y] = en.window_two(&mut a, &win[0], k, &mut b, &win[1], k)?;
+            best = [x.0, y.0];
+            shared += 1;
+        }
+        for (x, s) in [&mut a, &mut b].into_iter().enumerate() {
+            for j in 0..keep[x].min(GO - p[x].min(GO)) {
+                rows += 1;
+                let want = &serial[x][p[x] + j];
+                let ok = if best[x].is_empty() {
+                    let got = en.logits_row(s, true, j)?;
+                    got.iter().zip(want).all(|(x, y)| x.to_bits() == y.to_bits())
+                } else {
+                    best[x][j] as usize == wm_core::oracle::argmax(want)
+                };
+                if !ok {
+                    bad += 1;
+                    eprintln!("step {step} ({n:?} rows, alone {alone}, greedy {greedy}): conversation {x} row {j} at {} differs", p[x]);
+                }
+            }
+            en.window_accept(s, keep[x])?;
+            p[x] += keep[x];
+        }
+        if p.iter().any(|&x| x + 4 > GO + 8) {
+            break;
+        }
+    }
+    println!("{} of {rows} kept rows as single tokens give them (bits, or the best token), {shared} shared windows of {step}", rows - bad);
+    for n in [[1usize, 1], [2, 2], [3, 3], [4, 4], [3, 1], [5, 3]] {
+        let (wa, wb) = (&ta[..n[0]], &tb[..n[1]]);
+        let mut ms = [vec![], vec![]];
+        for r in 0..24 {
+            for how in [r % 2, 1 - r % 2] {
+                let t0 = std::time::Instant::now();
+                if how == 0 {
+                    en.window_two(&mut a, wa, 20, &mut b, wb, 20)?;
+                    en.window_accept(&mut a, 1)?;
+                    en.window_accept(&mut b, 1)?;
+                } else {
+                    en.forward_window_topk(&mut a, wa, 20, 0.0)?;
+                    en.window_accept(&mut a, 1)?;
+                    en.forward_window_topk(&mut b, wb, 20, 0.0)?;
+                    en.window_accept(&mut b, 1)?;
+                }
+                if r > 3 {
+                    ms[how].push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+            }
+        }
+        ms.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+        println!("{} + {} rows: shared {:.2} ms, two windows {:.2} ms", n[0], n[1], ms[0][ms[0].len() / 2], ms[1][ms[1].len() / 2]);
+    }
+    if bad > 0 { Err("shared windows changed something".into()) } else { Ok(()) }
+}
+
 fn window_test(args: &[String]) -> Result<(), String> {
     let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
@@ -1386,6 +1507,7 @@ fn main() -> ExitCode {
         Some("q6-refit") => q6_refit(&args[1..]),
         Some("ref-forward") => ref_forward(&args[1..]),
         Some("window-test") => window_test(&args[1..]),
+        Some("joint-test") => joint_test(&args[1..]),
         Some("mtp-accept") => mtp_accept(&args[1..]),
         Some("generate") => generate(&args[1..]),
         Some("--serve") | Some("serve") => serve::serve(&args[1..]),

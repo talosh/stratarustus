@@ -73,6 +73,11 @@ pub(super) enum Work {
     Gen { q: Req, seq: Vec<u32>, cur: Option<u32>, made: usize, rng: Rng, nd: Drafts, copier: Option<wm_engine::copy::Copier> },
 }
 
+/// AQ4: Qwen4 jobs that write share the foreground's windows (`WM_BG_JOINT=1`; opt-in until it has been measured in use).
+fn joint_qwen() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_BG_JOINT").as_deref() == Ok("1"))
+}
 /// What a job wrote with a window `win`: its session holds the rows that count, the job its new tokens; why it ends, if it does.
 fn wrote(held: &mut Vec<u32>, win: &[u32], toks: &[u32], (q, seq, cur, made, copier): (&Req, &mut Vec<u32>, &mut Option<u32>, &mut usize, &mut Option<wm_engine::copy::Copier>), max_ctx: usize) -> Option<&'static str> {
     let keep = toks.len();
@@ -908,11 +913,14 @@ impl Server<'_> {
         drafts.truncate((room - 1).min(lim.depth));
         // drafts the engine makes inside its window
         let mut own = if inside { (room - 1).min(lim.depth) } else { 0 };
-        if lim.depth > 0 && q.logprobs < 0 && cur.is_some() {
+        let copied = !nd.copied.is_empty();
+        if copied {
+            drafts = std::mem::take(&mut nd.copied);
+        } else if lim.depth > 0 && q.logprobs < 0 && cur.is_some() && inside {
             if copier.is_none() {
-                *copier = en.copier(seq);
+                *copier = en.copier(seq, q.copy);
             }
-            let v = copier.as_mut().map_or(vec![], |c| c.next(copy_rows(room)));
+            let v = copier.as_mut().map_or(vec![], |c| c.next(copy_rows(en, room)));
             if !v.is_empty() {
                 (drafts, own) = (v, 0);
             }
@@ -931,7 +939,7 @@ impl Server<'_> {
             };
             vec![tok]
         } else {
-            let lenient = q.lenient.unwrap_or_else(|| if lang().nemo { 0.0 } else { lenient_default() }).clamp(0.0, 1.0) as f64;
+            let lenient = if copied { 0.0 } else { q.lenient.unwrap_or_else(|| if lang().nemo { 0.0 } else { lenient_default() }).clamp(0.0, 1.0) as f64 };
             let spec = Spec { q, fast, dev_top, lp: false, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature), draws: dr.as_ref() };
             spec.window(en, st, &mut win, own, seq, &nd.qd, rng, &mut Lenient::default(), &mut None, &mut [0f64; 4])?.0
         };
@@ -940,7 +948,11 @@ impl Server<'_> {
         let end = wrote(&mut sess.held, &win, &toks, (q, seq, cur, made, copier), self.max_ctx);
         if end.is_none() && lim.depth > 0 && !inside {
             let w: &[u32] = if drafts.is_empty() { &[] } else { &win };
-            nd.next(en, st, w, if drafts.is_empty() { 0 } else { keep }, tok, lim, dq.as_ref(), rng)?;
+            if copier.is_none() && q.logprobs < 0 {
+                *copier = en.copier(seq, q.copy);
+            }
+            let room = (q.max_new - *made).min(self.max_ctx.saturating_sub(sess.held.len() + 2)).max(1);
+            nd.next_or_copy(en, st, w, if drafts.is_empty() { 0 } else { keep }, tok, lim, dq.as_ref(), rng, copier.as_mut(), room)?;
         }
         en.sync()?;
         let lines: Vec<String> = toks.iter().map(|t| format!("JT {} {t}", job.id)).collect();
@@ -953,16 +965,18 @@ impl Server<'_> {
     }
 
     /// Whether the job in front writes and may do so in the foreground's windows (NM126).
-    pub(super) fn bg_joins(&self) -> bool {
+    pub(super) fn bg_joins(&self, fg: &AnyState) -> bool {
         let (b, topk) = (&self.bg, std::env::var("WM_GPU_TOPK").as_deref() != Ok("0"));
-        b.cfg.joint && b.cfg.share > 0.0 && self.en.drafts_inside() && b.jobs.front().is_some_and(|j| match &j.work {
-            Work::Gen { q, cur: Some(_), .. } => q.logprobs < 0 && (q.fast() || topk) && b.pool.iter().any(|s| s.id == j.sess),
+        b.cfg.joint && b.cfg.share > 0.0 && (self.en.drafts_inside() || joint_qwen()) && b.jobs.front().is_some_and(|j| match &j.work {
+            Work::Gen { q, cur: Some(_), .. } => {
+                q.logprobs < 0 && (q.fast() || topk) && b.pool.iter().any(|s| s.id == j.sess && (self.en.drafts_inside() || self.en.can_join(fg, &s.st)))
+            }
             _ => false,
         })
     }
     /// One window for the foreground's `fg` and the job in front; the foreground's tokens. None: there is no job that could join.
     pub(super) fn bg_joint(&mut self, fg: Half) -> Result<Option<Vec<u32>>, String> {
-        if !self.bg_joins() {
+        if !self.bg_joins(fg.st) {
             return Ok(None);
         }
         let en = &self.en;
@@ -970,24 +984,38 @@ impl Server<'_> {
         let job = bg.jobs.front_mut().unwrap();
         let sess = bg.pool.iter_mut().find(|s| s.id == job.sess).unwrap();
         sess.used = Instant::now();
-        let Work::Gen { q, seq, cur, made, rng, copier, .. } = &mut job.work else { return Ok(None) };
-        let (fast, (_, dr)) = (q.fast(), drafts_as(q, true));
+        let Work::Gen { q, seq, cur, made, rng, nd, copier } = &mut job.work else { return Ok(None) };
+        let inside = en.drafts_inside();
+        let (fast, (dq, dr)) = (q.fast(), drafts_as(q, inside));
         let room = (q.max_new - *made).min(self.max_ctx.saturating_sub(sess.held.len() + 2)).max(1);
         let rows = wm_engine::nemo::JOINT - fg.win.len() - fg.own;
-        let depth = if bg.cfg.spec { Limits::of(q, false, self.depth, self.chain_min).depth } else { 0 };
+        let lim = Limits::of(q, dq.is_some(), self.depth, self.chain_min);
+        let depth = if bg.cfg.spec && (inside || self.mtp && en.state_has_mtp(&sess.st)) { lim.depth } else { 0 };
         let mut win = vec![cur.unwrap()];
-        if depth > 0 {
+        let copied = !nd.copied.is_empty();
+        if !inside {
+            let d = if copied { std::mem::take(&mut nd.copied) } else { std::mem::take(&mut nd.toks).into_iter().map(|x| x.0).collect() };
+            win.extend(d.into_iter().take((room - 1).min(rows - 1)));
+        } else if depth > 0 {
             if copier.is_none() {
-                *copier = en.copier(seq);
+                *copier = en.copier(seq, q.copy);
             }
             let sizes: Vec<usize> = [3, 4, 6].into_iter().filter(|&n| n <= rows.min(room)).collect();
             win.extend(copier.as_mut().map_or(vec![], |c| c.next(&sizes)));
         }
-        let own = if win.len() == 1 { (room - 1).min(depth).min(bg.cfg.joint_drafts) } else { 0 };
-        let spec = Spec { q, fast, dev_top: !fast, lp: false, lenient: q.lenient.unwrap_or(0.0).clamp(0.0, 1.0) as f64, draft_temp: 0.0, draws: dr.as_ref() };
-        let [mine, toks] = Spec::joint(en, fg, Half { spec: &spec, st: &mut sess.st, win: &mut win, own, seq, rng, ln: &mut Lenient::default() })?;
+        let own = if inside && win.len() == 1 { (room - 1).min(depth).min(bg.cfg.joint_drafts) } else { 0 };
+        let lenient = if copied { 0.0 } else { q.lenient.unwrap_or_else(|| if inside { 0.0 } else { lenient_default() }).clamp(0.0, 1.0) as f64 };
+        let spec = Spec { q, fast, dev_top: !fast, lp: false, lenient, draft_temp: 0.0, draws: dr.as_ref() };
+        let [mine, toks] = Spec::joint(en, fg, Half { spec: &spec, st: &mut sess.st, win: &mut win, own, seq, qd: if copied { &[] } else { &nd.qd }, rng, ln: &mut Lenient::default() })?;
         let end = wrote(&mut sess.held, &win, &toks, (q, seq, cur, made, copier), self.max_ctx);
         bg.joint += 1;
+        if let (None, Some(tok), true, false) = (end, *cur, depth > 0, inside) {
+            if copier.is_none() {
+                *copier = en.copier(seq, q.copy);
+            }
+            let room = (q.max_new - *made).min(self.max_ctx.saturating_sub(sess.held.len() + 2)).max(1);
+            nd.next_or_copy(en, &mut sess.st, &win, toks.len(), tok, lim, dq.as_ref(), rng, copier.as_mut(), room)?;
+        }
         let lines: Vec<String> = toks.iter().map(|t| format!("JT {} {t}", job.id)).collect();
         self.out.lines(&lines);
         if let Some(fin) = end {

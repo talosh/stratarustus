@@ -11,6 +11,7 @@ mod prefill;
 mod route;
 mod topk;
 pub use route::{calib_flush, replay_header, replay_stats, token_hash, ReplayStats};
+pub mod joint;
 mod window;
 pub use mtp::Pick;
 pub use topk::{TopRow, TOPK_MAX};
@@ -246,6 +247,11 @@ impl ImgRows {
         self.cells.get(&cell).map(|&r| &self.rows[r * D..(r + 1) * D])
     }
 }
+
+/// AQ3, drafts copied from the text (`copy::Copier`): window sizes, and what windows cost in ms (2x RTX 6000 with NVLink, Q6_K experts): one with the drafter's
+/// drafts and its passes, and one of n given tokens with the drafter's catch-up. Only the ratios count; Q8_0 experts and cards without a link have about the same.
+pub const COPY_ROWS: [usize; 3] = [4, 6, 8];
+pub const COPY_COST: crate::copy::Cost = crate::copy::Cost { drafted: 9.4, base: 4.9, row: 1.03 };
 
 pub struct TpState {
     layers: Vec<[LayerState; 2]>,
@@ -505,14 +511,7 @@ impl<'a> TpEngine<'a> {
                         Ok(shard_bytes_par(bb, ty, k, rows, rs, cs, false).0)
                     };
                     let p = [part("ffn_gate_exps.weight", Some(&erows), None)?, part("ffn_up_exps.weight", Some(&erows), None)?, part("ffn_down_exps.weight", None, Some(&[r(ff * c, ff)]))?];
-                    let blob: usize = p.iter().map(|v| v.len() / n_exp).sum();
-                    let mut all = Vec::with_capacity(blob * n_exp);
-                    for ex in 0..n_exp {
-                        for v in &p {
-                            let n = v.len() / n_exp;
-                            all.extend_from_slice(&v[ex * n..(ex + 1) * n]);
-                        }
-                    }
+                    let (all, blob) = cu::q8_experts([&p[0], &p[1], &p[2]], n_exp);
                     Some((DeviceBuffer::from_slice(&all).map_err(e)?, blob))
                 } else {
                     None

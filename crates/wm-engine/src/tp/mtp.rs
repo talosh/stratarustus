@@ -840,6 +840,22 @@ impl<'a> TpEngine<'a> {
         *TIMES.lock().unwrap()
     }
 
+    /// AQ3: the drafter's cache follows the `keep` rows the trunk accepted (as in `mtp_drafts`) without drafting: the next window's drafts are copied from the text.
+    pub fn mtp_follow(&self, st: &mut TpState, toks: &[u32], keep: usize, next: u32) -> R<()> {
+        let last = st.pos - 1;
+        if !ring_on() && last + 1 >= cu::ATTN_MAX_CTX {
+            return Ok(());
+        }
+        if let Some(ms) = st.mtp.as_mut() {
+            ms.pre.clear();
+        }
+        if keep == 0 {
+            return self.mtp_rows_on(st, Src::Single, &[next], last, false, false, 0).map(|_| ());
+        }
+        let nt: Vec<u32> = (0..keep).map(|i| if i + 1 < keep { toks[i + 1] } else { next }).collect();
+        self.mtp_window_rows(st, &nt, st.pos - keep, false, 0).map(|_| ())
+    }
+
     pub fn mtp_drafts(&self, st: &mut TpState, toks: &[u32], keep: usize, next: u32, depth: usize, min_p: f32) -> R<Vec<(u32, f32)>> {
         self.mtp_drafts_by(st, toks, keep, next, depth, min_p, None)
     }

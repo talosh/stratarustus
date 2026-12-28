@@ -322,6 +322,7 @@ struct Req {
     lenient: Option<f32>,     // T043: lenient=F also keep a draft the model rates at least F x its top token (lossy; default 0.3, 0 = exact)
     spec: Option<bool>,       // T035: spec=0/1 drafts drawn from the drafter's distribution (sampled requests)
     draft_t: Option<f32>,     // T035: draft_t=F temperature factor of that distribution
+    copy: Option<bool>,       // AQ3: copy=0/1 drafts copied from the text
     emb_file: Option<String>, // V1: GENI's embeddings file (pictures)
     img_keys: Vec<u64>,       // V1: img_keys=HEX,...: the server's key of each picture (prompt order)
     ids: Vec<u32>,
@@ -421,6 +422,7 @@ fn parse_gen(line: &str) -> Result<Req, String> {
         lenient: None,
         spec: None,
         draft_t: None,
+        copy: None,
         emb_file: if geni { Some(w[w.len() - 2].to_string()) } else { None },
         img_keys: vec![],
         ids: vec![],
@@ -471,6 +473,7 @@ fn parse_gen(line: &str) -> Result<Req, String> {
             "mtp_min" => r.mtp_min = Some(f()? as f32),
             "lenient" => r.lenient = Some(f()? as f32),
             "spec" => r.spec = Some(f()? != 0.0),
+            "copy" => r.copy = Some(f()? != 0.0),
             "draft_t" => r.draft_t = Some((f()? as f32).max(0.05)),
             "hold" => return Err("hold: not supported by strata-wm (READY does not offer it)".into()),
             // hints only (the conversation checkpoint, the shared-prefix pin, the speed-projection vector): no effect on
@@ -727,6 +730,8 @@ struct Half<'x> {
     win: &'x mut Vec<u32>,
     own: usize,
     seq: &'x [u32],
+    /// the distributions `win`'s drafts were drawn from, if they were
+    qd: &'x [Vec<(u32, f64)>],
     rng: &'x mut Rng,
     ln: &'x mut Lenient,
 }
@@ -786,6 +791,14 @@ impl Spec<'_> {
     /// One window for two requests (NM126), each as in `window`; the tokens each emits. Neither may want logprobs.
     fn joint(en: &AnyEngine, a: Half, b: Half) -> Result<[Vec<u32>; 2], String> {
         let (mut da, mut db) = (sample::Drawing::default(), sample::Drawing::default());
+        if !en.drafts_inside() {
+            // AQ4: Qwen4, whose drafts are all there already
+            let k = |h: &Half| if h.spec.fast { 0 } else { h.spec.lists(h.seq, h.win.len(), 0) };
+            let (ka, kb) = (k(&a), k(&b));
+            let [x, y] = en.window_two(a.st, a.win, ka, b.st, b.win, kb)?;
+            let one = |h: Half, (best, rows)| h.spec.judge(en, h.st, h.win, best, vec![], rows, h.seq, h.qd, h.rng, h.ln, &mut None, &mut [0f64; 4]).map(|r| r.0);
+            return Ok([one(a, x)?, one(b, y)?]);
+        }
         let want = |h: &Half| if h.spec.fast { Want::Best } else { Want::Top(h.spec.lists(h.seq, h.win.len(), h.own), near(h.spec.q)) };
         let (wa, wb) = (want(&a), want(&b));
         let [x, y] = {
@@ -889,8 +902,8 @@ fn spec_dump() -> Option<&'static std::sync::Mutex<std::fs::File>> {
     F.get_or_init(|| std::env::var("WM_SPEC_DUMP").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(std::sync::Mutex::new)).as_ref()
 }
 /// Window sizes for copied drafts that emit no more than `room` tokens.
-fn copy_rows(room: usize) -> &'static [usize] {
-    let v = &wm_engine::nemo::COPY_ROWS;
+fn copy_rows(en: &AnyEngine, room: usize) -> &'static [usize] {
+    let v = en.copy_rows();
     &v[..v.iter().take_while(|&&n| n <= room).count()]
 }
 /// How far a request's drafts go: at most `depth` per window; the chain ends once the product of the drafter's top probabilities falls
@@ -963,8 +976,21 @@ impl StopRule {
 struct Drafts {
     toks: Vec<(u32, f32)>,
     qd: Vec<Vec<(u32, f64)>>,
+    /// AQ3: copied from the text instead; the drafter has only followed
+    copied: Vec<u32>,
 }
 impl Drafts {
+    /// AQ3: `next`, or what `copier` gives, where it is worth more, for a window that may emit `room` tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn next_or_copy(&mut self, en: &AnyEngine, st: &mut AnyState, win: &[u32], keep: usize, cur: u32, lim: Limits, by: Option<&Req>, rng: &mut Rng, copier: Option<&mut wm_engine::copy::Copier>, room: usize) -> Result<(), String> {
+        self.copied = copier.map_or(vec![], |c| c.next(copy_rows(en, room)));
+        if self.copied.is_empty() {
+            return self.next(en, st, win, keep, cur, lim, by, rng);
+        }
+        self.toks.clear();
+        self.qd.clear();
+        en.mtp_follow(st, win, keep, cur)
+    }
     /// `by`: the request when its drafts are drawn (T035), else the most likely tokens.
     #[allow(clippy::too_many_arguments)]
     fn next(&mut self, en: &AnyEngine, st: &mut AnyState, win: &[u32], keep: usize, cur: u32, lim: Limits, by: Option<&Req>, rng: &mut Rng) -> Result<(), String> {
@@ -1419,11 +1445,11 @@ impl Server<'_> {
         let lenient = q.lenient.unwrap_or_else(|| if lang().nemo { 0.0 } else { lenient_default() }).clamp(0.0, 1.0) as f64;
         let mut ln = Lenient::default();
         // copied drafts belong to speculation: a request without it gets none
-        let mut copier = if lim.depth > 0 && !lp { self.en.copier(&seq) } else { None };
+        let mut copier = if lim.depth > 0 && !lp { self.en.copier(&seq, q.copy) } else { None };
         let use_mtp = self.mtp && lim.depth > 0;
         if finish != "stop" && made < max_new && use_mtp {
             let (w, keep): (&[u32], usize) = if tail > 0 { (&head, head.len()) } else { (&[], 0) };
-            nd.next(&self.en, &mut st, w, keep, cur, lim, dq.as_ref(), &mut rng)?;
+            nd.next_or_copy(&self.en, &mut st, w, keep, cur, lim, dq.as_ref(), &mut rng, copier.as_mut(), max_new - made)?;
         }
         let mut mark = Instant::now();
         let mut joined = false; // a background job wrote in the last window
@@ -1437,7 +1463,7 @@ impl Server<'_> {
             // paged KV; demotion drops the captured graphs). `WM_BG_FG_DEMOTE=0`: as before (refused mid-reply).
             // NM126: a job that writes gets its tokens in the reply's windows, and no slices of its own; UR5K-43: but where a window had no room for it (long copies, no drafts),
             // it gets its share of that window's time. Time in shared windows counts for neither
-            let shared = !lp && (fast || dev_top) && self.bg_joins();
+            let shared = !lp && (fast || dev_top) && self.bg_joins(&st);
             if std::mem::take(&mut joined) && shared {
                 self.bg_take_lines();
                 self.bg.last_fg = Instant::now();
@@ -1450,11 +1476,15 @@ impl Server<'_> {
             }
             mark = Instant::now();
             let room = max_new - made; // tokens still allowed; a window of d drafts emits up to d + 1
+            let mut copied = false; // AQ3: a window of copied drafts beside a drafter between windows: judged exactly
             let mut drafts: Vec<u32> = std::mem::take(&mut nd.toks).into_iter().map(|x| x.0).collect();
             drafts.truncate(room.saturating_sub(1).min(lim.depth));
             let mut own = if self.en.drafts_inside() { room.saturating_sub(1).min(lim.depth) } else { 0 };
-            if let Some(c) = &mut copier {
-                let v = c.next(copy_rows(room));
+            if !nd.copied.is_empty() {
+                drafts = std::mem::take(&mut nd.copied);
+                copied = true;
+            } else if let (Some(c), false) = (&mut copier, use_mtp) {
+                let v = c.next(copy_rows(&self.en, room));
                 if !v.is_empty() {
                     (drafts, own) = (v, 0);
                 }
@@ -1487,22 +1517,26 @@ impl Server<'_> {
                 };
                 self.resident.push(cur);
                 cur = nx;
+                if let Some(c) = &mut copier {
+                    c.push(&[nx]);
+                }
                 if emit(self, &[nx], &mut made, &mut seq, &mut rows_lp) {
                     finish = "stop";
                     break;
                 }
                 if use_mtp && made < max_new {
                     let td = Instant::now();
-                    nd.next(&self.en, &mut st, &[], 0, cur, lim, dq.as_ref(), &mut rng)?;
+                    nd.next_or_copy(&self.en, &mut st, &[], 0, cur, lim, dq.as_ref(), &mut rng, copier.as_mut(), max_new - made)?;
                     prof[2] += td.elapsed().as_secs_f64() * 1e3;
                 }
                 continue;
             }
             let mut win = vec![cur];
             win.extend_from_slice(&drafts);
+            let lenient = if copied { 0.0 } else { lenient };
             let spec = Spec { q: &q, fast, dev_top, lp, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature), draws: dr.as_ref() };
             let both = if shared && (own > 0 || win.len() + 2 <= wm_engine::nemo::JOINT) {
-                self.bg_joint(Half { spec: &spec, st: &mut st, win: &mut win, own, seq: &seq, rng: &mut rng, ln: &mut ln })?
+                self.bg_joint(Half { spec: &spec, st: &mut st, win: &mut win, own, seq: &seq, qd: if copied { &[] } else { &nd.qd }, rng: &mut rng, ln: &mut ln })?
             } else {
                 None
             };
@@ -1527,7 +1561,7 @@ impl Server<'_> {
             }
             if use_mtp && made < max_new {
                 let td = Instant::now();
-                nd.next(&self.en, &mut st, &win, keep, cur, lim, dq.as_ref(), &mut rng)?;
+                nd.next_or_copy(&self.en, &mut st, &win, keep, cur, lim, dq.as_ref(), &mut rng, copier.as_mut(), max_new - made)?;
                 prof[2] += td.elapsed().as_secs_f64() * 1e3;
             }
         }
