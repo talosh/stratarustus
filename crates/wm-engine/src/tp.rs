@@ -39,7 +39,8 @@ struct TpLayer {
 }
 
 pub struct TpEngine<'a> {
-    pub reference: wm_ref::Model<'a>,
+    /// shared with the threads that stage a waiting piece's rows (AQ8)
+    pub reference: std::sync::Arc<wm_ref::Model<'a>>,
     devs: [i32; 2],
     layers: Vec<[TpLayer; 2]>,
     out_hc: [Gr; 2],
@@ -177,10 +178,54 @@ pub struct TpCheckpoint {
     pin: Option<[cu::PinnedHost<f32>; 2]>,
     /// NemoChonk's (`nemo/talk.rs`): the last window's tokens and how many rows of it count
     nemo: Option<(Vec<u32>, usize)>,
+    /// AQ10: what `pin` is to hold still lies on the cards
+    late: std::cell::RefCell<Option<Late>>,
 }
+/// AQ10: a checkpoint on the cards themselves (some 40 MB each), which takes no time to make; its way to RAM begins behind the first token (`send`), or when it is needed.
+struct Snap {
+    b: [DeviceBuffer<f32>; 2],
+    devs: [i32; 2],
+    /// the last copy from here to RAM
+    out: std::cell::RefCell<Option<std::rc::Rc<[cu::Event; 2]>>>,
+}
+enum Late {
+    Here(std::rc::Rc<Snap>),
+    Sent(std::rc::Rc<[cu::Event; 2]>),
+}
+/// Such copies a state may have at a time.
+const SNAPS: usize = 2;
 impl TpCheckpoint {
+    /// Its copy to RAM begins, beside whatever runs.
+    pub fn send(&self) -> R<()> {
+        let mut l = self.late.borrow_mut();
+        let (Some(Late::Here(snap)), Some(pin)) = (l.as_ref(), self.pin.as_ref()) else { return Ok(()) };
+        let cur = cu::cur_device();
+        let go = |c: usize| -> R<cu::Event> {
+            cu::set_device(snap.devs[c]).map_err(e)?;
+            let s = cu::kv_copy_stream().map_err(e)?;
+            cu::copy_d2h_pieces(&pin[c], &snap.b[c], snap.b[c].len(), s).map_err(e)?;
+            let ev = cu::Event::new().map_err(e)?;
+            ev.record_on(s).map_err(e)?;
+            Ok(ev)
+        };
+        let evs = std::rc::Rc::new([go(0)?, go(1)?]);
+        cu::set_device(cur).map_err(e)?;
+        *snap.out.borrow_mut() = Some(evs.clone());
+        *l = Some(Late::Sent(evs));
+        Ok(())
+    }
+    /// It is in RAM when this returns.
+    fn arrive(&self) -> R<()> {
+        self.send()?;
+        if let Some(Late::Sent(evs)) = self.late.borrow_mut().take() {
+            for ev in evs.iter() {
+                ev.synchronize().map_err(e)?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn of_nemo(pos: usize, pin: [cu::PinnedHost<f32>; 2], last: Vec<u32>, kept: usize) -> Self {
-        TpCheckpoint { pos, bufs: vec![], pin: Some(pin), nemo: Some((last, kept)) }
+        TpCheckpoint { pos, bufs: vec![], pin: Some(pin), nemo: Some((last, kept)), late: Default::default() }
     }
     pub(crate) fn nemo(&self) -> Option<(&[cu::PinnedHost<f32>; 2], &[u32], usize)> {
         self.pin.as_ref().zip(self.nemo.as_ref()).map(|(p, (l, k))| (p, &l[..], *k))
@@ -188,6 +233,7 @@ impl TpCheckpoint {
     /// SC144-11: a copy, for when a parked conversation and the adopted one both hold its prefix (the caller has
     /// synchronised the cards). None when the pinned block cannot be allocated: that checkpoint is then not copied.
     pub fn try_clone(&self) -> Option<TpCheckpoint> {
+        self.arrive().ok()?;
         let pin = match &self.pin {
             None => None,
             Some([a, b]) => {
@@ -200,7 +246,7 @@ impl TpCheckpoint {
                 Some([na, nb])
             }
         };
-        Some(TpCheckpoint { pos: self.pos, bufs: self.bufs.clone(), pin, nemo: self.nemo.clone() })
+        Some(TpCheckpoint { pos: self.pos, bufs: self.bufs.clone(), pin, nemo: self.nemo.clone(), late: Default::default() })
     }
 }
 /// T028b: blocks of dropped checkpoints, for the next ones (a server keeps a few checkpoints and replaces them as it goes).
@@ -224,6 +270,10 @@ pub(crate) fn stock_pins(len: [usize; 2], n: usize) -> R<()> {
 }
 impl Drop for TpCheckpoint {
     fn drop(&mut self) {
+        // AQ10: nothing may still write into the blocks; a copy that has not begun is not needed any more
+        if let Some(Late::Sent(evs)) = self.late.get_mut().take() {
+            evs.iter().for_each(|ev| _ = ev.synchronize());
+        }
         if let (Some(p), Ok(mut pool)) = (self.pin.take(), CK_POOL.lock()) {
             if pool.len() < if self.nemo.is_some() { 16 } else { 6 } {
                 pool.push(CkPin(p));
@@ -251,8 +301,18 @@ impl ImgRows {
 /// AQ3, drafts copied from the text (`copy::Copier`): window sizes, and what windows cost in ms (2x RTX 6000 with NVLink, Q6_K experts): one with the drafter's
 /// drafts and its passes, and one of n given tokens with the drafter's catch-up. Only the ratios count; Q8_0 experts and cards without a link have about the same.
 pub const COPY_ROWS: [usize; 3] = [4, 6, 8];
-pub const COPY_COST: crate::copy::Cost = crate::copy::Cost { drafted: 9.4, base: 4.9, row: 1.03 };
+pub const COPY_COST: crate::copy::Cost = crate::copy::Cost { drafted: 10.4, base: 4.3, row: 1.05, draft: 0.65, yields: 1.3 };
 
+impl TpState {
+    /// AQ8: the chunk that waits there: its tokens, how many the layers done stand for.
+    pub fn reading(&self) -> Option<(usize, usize)> {
+        self.under.as_ref().map(|u| u.done(self.layers.len()))
+    }
+    /// ... and its first layer still waits for the host.
+    pub fn staging(&self) -> bool {
+        self.under.as_ref().is_some_and(|u| u.staging())
+    }
+}
 pub struct TpState {
     layers: Vec<[LayerState; 2]>,
     /// V1: picture rows of the prompt being fed (None: text only); shared with the staging worker (T020)
@@ -276,6 +336,10 @@ pub struct TpState {
     win: Option<window::WinState>,
     /// A4: chunked-prefill scratch, created on first use.
     pf: Option<prefill::PfState>,
+    /// AQ8: a chunk of a prompt that waits between two layers
+    under: Option<prefill::Under>,
+    /// AQ10: checkpoints on the cards, on their way to RAM or free for the next
+    snaps: Vec<std::rc::Rc<Snap>>,
     /// T020: pinned host slots of the prompt staging, kept between prompts
     stage_slots: Vec<prefill::StageSlot>,
     /// C2: per-card whole-layer KV staging while a prompt runs over paged KV (empty otherwise).
@@ -511,7 +575,7 @@ impl<'a> TpEngine<'a> {
                         Ok(shard_bytes_par(bb, ty, k, rows, rs, cs, false).0)
                     };
                     let p = [part("ffn_gate_exps.weight", Some(&erows), None)?, part("ffn_up_exps.weight", Some(&erows), None)?, part("ffn_down_exps.weight", None, Some(&[r(ff * c, ff)]))?];
-                    let (all, blob) = cu::q8_experts([&p[0], &p[1], &p[2]], n_exp);
+                    let (all, blob) = cu::q8_experts([&p[0], &p[1], &p[2]], n_exp, D, ff);
                     Some((DeviceBuffer::from_slice(&all).map_err(e)?, blob))
                 } else {
                     None
@@ -642,7 +706,7 @@ impl<'a> TpEngine<'a> {
                 }
                 _ => None,
             },
-            reference,
+            reference: std::sync::Arc::new(reference),
         })
     }
 
@@ -711,6 +775,30 @@ impl<'a> TpEngine<'a> {
         st.gdn_open = None;
         Ok(())
     }
+    /// AQ10: room on the cards for a checkpoint of `n` values; None: it goes straight to RAM (`WM_CK_LATE=0`, Pascal, memory short, or the others are still on their way).
+    fn snap(&self, st: &mut TpState, n: [usize; 2]) -> R<Option<std::rc::Rc<Snap>>> {
+        if !cu::turing("WM_CK_LATE") {
+            return Ok(None);
+        }
+        st.snaps.retain(|s| s.b[0].len() == n[0] && s.b[1].len() == n[1]);
+        if let Some(s) = st.snaps.iter().find(|s| std::rc::Rc::strong_count(s) == 1) {
+            // begun a turn ago
+            if let Some(evs) = s.out.borrow_mut().take() {
+                evs.iter().try_for_each(|ev| ev.synchronize()).map_err(e)?;
+            }
+            return Ok(Some(s.clone()));
+        }
+        if st.snaps.len() >= SNAPS || self.free_mem()?.iter().any(|&f| f < prefill::SMALL_FREE) {
+            return Ok(None);
+        }
+        let new = |c: usize| -> R<DeviceBuffer<f32>> {
+            cu::set_device(self.devs[c]).map_err(e)?;
+            DeviceBuffer::new(n[c]).map_err(e)
+        };
+        let s = std::rc::Rc::new(Snap { b: [new(0)?, new(1)?], devs: self.devs, out: Default::default() });
+        st.snaps.push(s.clone());
+        Ok(Some(s))
+    }
     /// Q6F-I1: host copy of the state at its current position (prompt-end checkpoint).
     pub fn checkpoint(&self, st: &mut TpState) -> R<TpCheckpoint> {
         self.gdn_settle(st)?;
@@ -724,9 +812,12 @@ impl<'a> TpEngine<'a> {
         if std::env::var("WM_CK_PIN").as_deref() != Ok("0") {
             // T028b: async copies into pinned blocks, both cards at once; done before this returns (later prompt passes
             // write these buffers from other streams)
+            let n = {
+                let v = Self::ck_bufs(st);
+                [0, 1].map(|c| v.iter().filter(|(d, _)| *d == c).map(|(_, b)| b.len()).sum::<usize>())
+            };
+            let snap = self.snap(st, n)?;
             let v = Self::ck_bufs(st);
-            let need = |c: usize| v.iter().filter(|(d, _)| *d == c).map(|(_, b)| b.len()).sum::<usize>();
-            let n = [need(0), need(1)];
             let old = {
                 let mut pool = CK_POOL.lock().map_err(|_| "checkpoint pool")?;
                 pool.retain(|CkPin(p)| p[0].as_slice().len() == n[0] && p[1].as_slice().len() == n[1]);
@@ -737,6 +828,18 @@ impl<'a> TpEngine<'a> {
                 None => [cu::PinnedHost::new(n[0]).map_err(e)?, cu::PinnedHost::new(n[1]).map_err(e)?],
             };
             let mut off = [0usize; 2];
+            if let Some(snap) = snap {
+                for (c, b) in v {
+                    cu::set_device(devs[c]).map_err(e)?;
+                    cu::copy_d2d_to(&snap.b[c], off[c], b).map_err(e)?;
+                    off[c] += b.len();
+                }
+                for &d in &devs {
+                    cu::set_device(d).map_err(e)?;
+                    cu::stream_synchronize().map_err(e)?;
+                }
+                return Ok(TpCheckpoint { pos, bufs, pin: Some(pin), nemo: None, late: std::cell::RefCell::new(Some(Late::Here(snap))) });
+            }
             for (c, b) in v {
                 cu::set_device(devs[c]).map_err(e)?;
                 cu::copy_d2h_async(&pin[c], off[c], b, b.len()).map_err(e)?;
@@ -746,13 +849,13 @@ impl<'a> TpEngine<'a> {
                 cu::set_device(d).map_err(e)?;
                 cu::stream_synchronize().map_err(e)?;
             }
-            return Ok(TpCheckpoint { pos, bufs, pin: Some(pin), nemo: None });
+            return Ok(TpCheckpoint { pos, bufs, pin: Some(pin), nemo: None, late: Default::default() });
         }
         for (c, b) in Self::ck_bufs(st) {
             cu::set_device(devs[c]).map_err(e)?;
             bufs.push(b.to_vec().map_err(e)?);
         }
-        Ok(TpCheckpoint { pos, bufs, pin: None, nemo: None })
+        Ok(TpCheckpoint { pos, bufs, pin: None, nemo: None, late: Default::default() })
     }
     /// T029: back to an empty state in place: every buffer, and with them the captured graphs, stays. What a checkpoint
     /// covers is zeroed, as in a new state; everything else is written before it is read (KV rows and compressed keys in
@@ -800,6 +903,14 @@ impl<'a> TpEngine<'a> {
         let roomy = self.devs.iter().all(|&d| cu::set_device(d).is_ok() && cu::mem_info().0 >= 1 << 30);
         Some(if roomy { window::WMAX } else { 4 })
     }
+    /// Prompt pieces of up to this many tokens are read faster by windows (T028); a pass in one piece (AQ6) is ahead earlier.
+    pub fn short_rows(&self) -> usize {
+        if self.chunked_prefill_on() && prefill::pipe_on() && prefill::one_rows(self.devs) > 0 { 32 } else { 40 }
+    }
+    /// Whether a prompt can be read in pieces that wait between two layers (`prefill_part`).
+    pub fn parts_on(&self) -> bool {
+        self.chunked_prefill_on() && prefill::pipe_on()
+    }
     /// Q6F-I1: rewind the state to a checkpoint taken from it (same capacity). The tokens fed after the checkpoint are
     /// forgotten; the caller must feed at least one prompt row before decoding (a paged state rebuilds its page pool
     /// at the end of every prompt).
@@ -812,6 +923,7 @@ impl<'a> TpEngine<'a> {
             cu::synchronize().map_err(e)?;
         }
         let devs = self.devs;
+        ck.arrive()?;
         if let Some(pin) = &ck.pin {
             let bufs = Self::ck_bufs(st);
             let sum = |c: usize| bufs.iter().filter(|(d, _)| *d == c).map(|(_, b)| b.len()).sum::<usize>();
@@ -856,7 +968,20 @@ impl<'a> TpEngine<'a> {
     /// SC-1: give back what a state rebuilds on demand (token graphs, verify-window and top-k scratch, the token
     /// staging and the prompt staging slots): a background state between its slices, or one that waits in the pool.
     /// Its history (KV, recurrent, ring and PLE state) stays. Freeing device memory synchronises the card.
+    /// AQ9: gives the small prompt scratch back that waits for the next short prompt. False: there was none.
+    pub fn shed(&self, st: &mut TpState) -> bool {
+        let had = st.under.is_none() && st.pf.take().is_some();
+        st.snaps.clear();
+        if had {
+            cu::prefill_scratch_release();
+        }
+        had
+    }
     pub fn trim(&self, st: &mut TpState) {
+        // a chunk that waits needs its scratch
+        if st.under.is_some() {
+            return;
+        }
         st.graph = None;
         st.graph_nohead = None;
         st.win = None;
@@ -864,6 +989,7 @@ impl<'a> TpEngine<'a> {
         st.topk.clear();
         st.tok = None;
         st.stage_slots.clear();
+        st.snaps.clear();
     }
 
     /// SC-1: a background session becomes the foreground: its paged KV may be promoted from now on, and is now if
@@ -1017,7 +1143,7 @@ impl<'a> TpEngine<'a> {
             }
             _ => None,
         };
-        Ok(TpState { layers, img: None, mrope: vec![], ple: wm_ref::State::new(&self.reference), sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, pool_deferred: lazy, mtp, topk: vec![], gdn_open: None, tok: None, promote: opts.promote, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps && !route::dump_on() && route::replay().is_none() && !route::calib_on() })
+        Ok(TpState { layers, img: None, mrope: vec![], ple: wm_ref::State::new(&self.reference), under: None, snaps: vec![], sc, ar, pos: 0, cap, enqueue_us: 0.0, graph: None, graph_nohead: None, win: None, pf: None, stage_slots: vec![], kv_stage: vec![], kv_retired: vec![], kv_promoted_at: 0, pool_deferred: lazy, mtp, topk: vec![], gdn_open: None, tok: None, promote: opts.promote, use_graph: std::env::var("WM_GRAPH").as_deref() == Ok("1") && !self.taps && !route::dump_on() && route::replay().is_none() && !route::calib_on() })
     }
 
     /// V1: the rotary positions of cells 0 .. tab.len() / 3 (t, h, w), or None for the identity (text). The table is

@@ -1,0 +1,5 @@
+WM_PLE_WARM=0    ready after 39 s | first request: prompt 27218 ms, reply 246 t/s | all: prompts 400 t/s, replies 287.3 t/s | 
+WM_PLE_WARM=1    ready after 39 s | first request: prompt 13938 ms, reply 291 t/s | all: prompts 764 t/s, replies 298.4 t/s | [ple] table in memory: 21.8 GB in 28.7 s
+WM_PLE_WARM=1    ready after 38 s | first request: prompt 13978 ms, reply 291 t/s | all: prompts 762 t/s, replies 298.3 t/s | [ple] table in memory: 21.8 GB in 28.7 s
+WM_PLE_WARM=0    ready after 39 s | first request: prompt 27195 ms, reply 246 t/s | all: prompts 400 t/s, replies 288.2 t/s | 
+END

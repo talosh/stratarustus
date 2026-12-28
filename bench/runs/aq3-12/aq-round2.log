@@ -1,0 +1,28 @@
+### same text beside a job 19:26:24
+copy=0 edit-heapq   beside edit-ab      reply same, job DIFFERENT, job alone DIFFERENT |  303 t/s alone,  183 beside
+copy=0 edit-ab      beside edit-copyrs  reply same, job DIFFERENT, job alone DIFFERENT |  263 t/s alone,  142 beside
+copy=0 edit-copyrs  beside json-fix     reply same, job same, job alone same |  286 t/s alone,  165 beside
+copy=0 json-fix     beside explain      reply same, job DIFFERENT, job alone DIFFERENT |  449 t/s alone,  300 beside
+copy=0 explain      beside essay        reply same, job DIFFERENT, job alone DIFFERENT |  297 t/s alone,  176 beside
+copy=0 essay        beside newcode      reply same, job DIFFERENT, job alone DIFFERENT |  227 t/s alone,  135 beside
+copy=0 newcode      beside edit-heapq   reply same, job same, job alone same |  310 t/s alone,  157 beside
+copy=1 edit-heapq   beside edit-ab      reply same, job DIFFERENT, job alone DIFFERENT |  434 t/s alone,  286 beside
+copy=1 edit-ab      beside edit-copyrs  reply same, job DIFFERENT, job alone DIFFERENT |  469 t/s alone,  301 beside
+copy=1 edit-copyrs  beside json-fix     reply same, job same, job alone same |  489 t/s alone,  322 beside
+copy=1 json-fix     beside explain      reply same, job DIFFERENT, job alone DIFFERENT |  413 t/s alone,  298 beside
+copy=1 explain      beside essay        reply same, job DIFFERENT, job alone DIFFERENT |  289 t/s alone,  171 beside
+copy=1 essay        beside newcode      reply same, job DIFFERENT, job alone DIFFERENT |  225 t/s alone,  134 beside
+copy=1 newcode      beside edit-heapq   reply same, job same, job alone same |  308 t/s alone,  178 beside
+JS mode=FULL_SPEED fg=445 pool=28:3247 jobs=0 share=0.25 chunk=512 free=7779,7787 slices=2620 adopted=0 failed=0 joint=1365
+20 of 42 DIFFERENT
+### reply beside a job, shares 19:29:42
+WM_BG_JOINT=0 WM_BG_SHARE=0.25 alone 304 357 324 | beside: reply 209 230 251, job 74 70 82 t/s | share=0.25 joint=0
+WM_BG_JOINT=0 WM_BG_SHARE=0.5 alone 303 356 323 | beside: reply 139 153 166, job 155 160 174 t/s | share=0.5 joint=0
+WM_BG_JOINT=1 WM_BG_SHARE=0.5 alone 303 356 324 | beside: reply 153 156 179, job 174 230 176 t/s | share=0.5 joint=451
+WM_BG_JOINT=1 WM_BG_SHARE=0.5 alone 303 356 323 | beside: reply 151 156 179, job 190 230 176 t/s | share=0.5 joint=451
+WM_BG_JOINT=0 WM_BG_SHARE=0.5 alone 303 357 323 | beside: reply 139 153 166, job 155 160 174 t/s | share=0.5 joint=0
+WM_BG_JOINT=0 WM_BG_SHARE=0.25 alone 303 357 324 | beside: reply 209 231 250, job 74 84 82 t/s | share=0.25 joint=0
+== WM_BG_JOINT=0 WM_BG_SHARE=0.25 mean of 6: reply 230.0 t/s, job 77.9 t/s
+== WM_BG_JOINT=0 WM_BG_SHARE=0.5 mean of 6: reply 152.9 t/s, job 162.7 t/s
+== WM_BG_JOINT=1 WM_BG_SHARE=0.5 mean of 6: reply 162.3 t/s, job 195.9 t/s
+### END 19:38:01

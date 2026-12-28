@@ -1,0 +1,20 @@
+### copies 20:26:10
+temperature 0
+  edit-heapq   copy=1  434.6 t/s ( 80 % of 1028 drafts) same | copy=0  307.7 t/s ( 65 % of 1092 drafts) same
+  edit-ab      copy=1  438.1 t/s ( 83 % of 982 drafts) same | copy=0  267.2 t/s ( 56 % of 1156 drafts) same
+  edit-copyrs  copy=1  499.3 t/s ( 93 % of 910 drafts) same | copy=0  284.4 t/s ( 61 % of 1114 drafts) same
+  json-fix     copy=1  419.2 t/s ( 89 % of 922 drafts) same | copy=0  440.9 t/s (100 % of 830 drafts) same
+  explain      copy=1  290.3 t/s ( 65 % of 972 drafts) same | copy=0  293.0 t/s ( 67 % of 954 drafts) same
+  essay        copy=1  219.2 t/s ( 39 % of 1056 drafts) same | copy=0  219.7 t/s ( 39 % of 1056 drafts) same
+  newcode      copy=1  285.1 t/s ( 64 % of 926 drafts) same | copy=0  287.7 t/s ( 65 % of 916 drafts) same
+  all          copy=1  341.7 t/s ( 73 % of 6796 drafts) | copy=0  289.1 t/s ( 63 % of 7118 drafts)
+temperature 1
+  edit-heapq   copy=1  419.8 t/s ( 80 % of 1028 drafts) | copy=0  313.0 t/s ( 70 % of 997 drafts)
+  edit-ab      copy=1  456.6 t/s ( 88 % of 942 drafts) | copy=0  274.5 t/s ( 60 % of 1069 drafts)
+  edit-copyrs  copy=1  474.5 t/s ( 94 % of 884 drafts) | copy=0  276.6 t/s ( 60 % of 1096 drafts)
+  json-fix     copy=1  437.1 t/s ( 86 % of 998 drafts) | copy=0  454.0 t/s ( 97 % of 892 drafts)
+  explain      copy=1  303.7 t/s ( 77 % of 813 drafts) | copy=0  308.0 t/s ( 81 % of 771 drafts)
+  essay        copy=1  247.7 t/s ( 55 % of 869 drafts) | copy=0  248.6 t/s ( 55 % of 865 drafts)
+  newcode      copy=1  310.4 t/s ( 78 % of 781 drafts) | copy=0  311.5 t/s ( 78 % of 781 drafts)
+  all          copy=1  358.6 t/s ( 80 % of 6315 drafts) | copy=0  302.6 t/s ( 71 % of 6471 drafts)
+### END 20:29:49

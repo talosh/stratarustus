@@ -1,0 +1,21 @@
+### first token 20:04:53
+off replies 2788194481 same as the first arm: 28 of 28
+keep replies 2788194481 same as the first arm: 28 of 28
+keep replies 2788194481 same as the first arm: 28 of 28
+off replies 2788194481 same as the first arm: 28 of 28
+new tokens           20     40     64    100    200    400    700
+off                  58     85     85     95    129    181    262
+keep                 58     88     70     78    105    157    275
+new tokens           64    300     64
+keep                 90    127     90
+[mem] before prefill scratch: free MiB 8400 / 8414
+[mem] after prefill scratch: free MiB 8400 / 8414
+[pf] chunk at 20583: 302 rows staged in 0.1 ms
+[pf] 302 rows to 20885: stage 0 ms, scratch 0 ms, run 102 ms, release 0 ms, stage end 0 ms
+[serve] checkpoint at 20885 in 12.2 ms
+[mem] before prefill scratch: free MiB 8392 / 8406
+[mem] after prefill scratch: free MiB 8392 / 8406
+[pf] chunk at 20899: 66 rows staged in 0.1 ms
+[pf] 66 rows to 20965: stage 0 ms, scratch 0 ms, run 47 ms, release 1 ms, stage end 0 ms
+[serve] checkpoint at 20965 in 8.3 ms
+### END 20:25:30

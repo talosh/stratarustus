@@ -932,6 +932,13 @@ impl<'a> AnyEngine<'a> {
             _ => Ok(false),
         }
     }
+    /// Memory a foreground state keeps only to begin its next prompt sooner goes back (AQ9). False: there was none.
+    pub fn shed(&self, st: &mut AnyState) -> bool {
+        match (self, st) {
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.shed(s),
+            _ => false,
+        }
+    }
     /// SC-1: give back what the state rebuilds on demand (H2; a no-op otherwise).
     pub fn trim(&self, st: &mut AnyState) {
         if let (AnyEngine::Tp(en), AnyState::Tp(s)) = (self, st) {
@@ -1080,13 +1087,21 @@ impl<'a> AnyEngine<'a> {
             _ => Err("verify windows need --tp".into()),
         }
     }
-    /// For drafts copied from `text` (NM49), where windows of many rows are cheap enough for them: NemoChonk, and with `WM_COPY=1` Qwen4 (AQ3). WM_COPY=0: none.
+    /// The model on the host, where the engine keeps one.
+    pub fn reference(&self) -> Option<&wm_ref::Model<'_>> {
+        match self {
+            AnyEngine::Layers(en) => Some(&en.reference),
+            AnyEngine::Tp(en) => Some(&en.reference),
+            AnyEngine::Nemo(_) => None,
+        }
+    }
+    /// For drafts copied from `text` (NM49), where windows of many rows are cheap enough for them: NemoChonk, and Qwen4 on Turing (AQ3; elsewhere with WM_COPY=1). WM_COPY=0: none.
     /// `want`: the request's own wish instead of the switch.
     pub fn copier(&self, text: &[u32], want: Option<bool>) -> Option<copy::Copier> {
         let on = want.or(std::env::var("WM_COPY").ok().map(|v| v != "0"));
         let cost = match self {
             AnyEngine::Nemo(_) if on != Some(false) => nemo::COST,
-            AnyEngine::Tp(en) if en.has_mtp() && on == Some(true) => tp::COPY_COST,
+            AnyEngine::Tp(en) if en.has_mtp() && on.unwrap_or(cu::compute_capability() >= 70) => tp::COPY_COST,
             _ => return None,
         };
         Some(copy::Copier::new(text, cost))
@@ -1257,9 +1272,11 @@ impl<'a> AnyEngine<'a> {
     }
     /// NemoChonk (NM127): the next piece of `tokens`, at most `most`, until `stop` says so after a block. Returns the tokens read; 0: the piece waits in the conversation, the same call goes on.
     /// `None`: another engine.
-    pub fn prefill_part(&self, st: &mut AnyState, tokens: &[u32], most: usize, stop: &mut dyn FnMut() -> bool) -> R<Option<usize>> {
+    /// AQ8: Qwen4 on two cards too, `next` being the token behind `tokens`.
+    pub fn prefill_part(&self, st: &mut AnyState, tokens: &[u32], next: u32, most: usize, stop: &mut dyn FnMut() -> bool) -> R<Option<usize>> {
         match (self, st) {
             (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.feed_part(s, tokens, most, stop).map(Some),
+            (AnyEngine::Tp(en), AnyState::Tp(s)) if self.reads_parts() => en.prefill_part(s, tokens, next, most, stop).map(Some),
             _ => Ok(None),
         }
     }
@@ -1267,13 +1284,34 @@ impl<'a> AnyEngine<'a> {
     pub fn reading(&self, st: &AnyState) -> Option<(usize, usize)> {
         match st {
             AnyState::Nemo(s) => s.reading().map(|(n, b)| (n, n * b / nemo::BLOCKS)),
+            AnyState::Tp(s) => s.reading(),
             _ => None,
         }
+    }
+    /// Whether a prompt can be read in pieces that wait for others (`WM_PF_PARTS=0`: Qwen4 as before AQ8; not tried on Pascal, off there).
+    pub fn reads_parts(&self) -> bool {
+        match self {
+            AnyEngine::Nemo(_) => true,
+            AnyEngine::Tp(en) => cu::turing("WM_PF_PARTS") && en.parts_on(),
+            _ => false,
+        }
+    }
+    /// The longest prompt piece that windows read faster than a prompt pass.
+    pub fn short_rows(&self) -> usize {
+        match self {
+            AnyEngine::Tp(en) => en.short_rows(),
+            _ => 40,
+        }
+    }
+    /// The piece that waits there has not begun: the host still gathers its rows.
+    pub fn staging(&self, st: &AnyState) -> bool {
+        matches!(st, AnyState::Tp(s) if s.staging())
     }
     /// Drops such a piece.
     pub fn settle(&self, st: &mut AnyState) -> R<()> {
         match (self, st) {
             (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.settle(s),
+            (AnyEngine::Tp(en), AnyState::Tp(s)) => en.settle(s),
             _ => Ok(()),
         }
     }

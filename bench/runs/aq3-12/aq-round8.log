@@ -1,0 +1,30 @@
+### explain, job against reply 20:25:28
+-- aq1 X=1
+-- aq15 WM_PF_PARTS=0
+copy=0 json-fix     beside explain      reply same, job as alone same (job alone against a reply: DIFFERENT) |  423 t/s alone,  321 beside
+copy=0 explain      beside json-fix     reply same, job as alone same (job alone against a reply: same) |  275 t/s alone,  174 beside
+-- aq15 WM_PF_ONE=0
+copy=0 json-fix     beside explain      reply same, job as alone same (job alone against a reply: DIFFERENT) |  420 t/s alone,  317 beside
+copy=0 explain      beside json-fix     reply same, job as alone same (job alone against a reply: same) |  277 t/s alone,  175 beside
+-- aq15 WM_PREFILL_CHUNK=512
+copy=0 json-fix     beside explain      reply same, job as alone same (job alone against a reply: DIFFERENT) |  425 t/s alone,  321 beside
+copy=0 explain      beside json-fix     reply same, job as alone same (job alone against a reply: same) |  275 t/s alone,  174 beside
+### small scratch 20:38:04
+off replies 3361495088 same as the first arm: 20 of 20
+k512 replies 3361495088 same as the first arm: 20 of 20
+k1024 replies 3361495088 same as the first arm: 20 of 20
+k1024 replies 3361495088 same as the first arm: 20 of 20
+k512 replies 3361495088 same as the first arm: 20 of 20
+off replies 3361495088 same as the first arm: 20 of 20
+new tokens           64    300    700   1500    100
+off                84.6  156.8  263.8  476.4   97.9
+off whole           110    183    294    531    129
+k512               67.3  132.5  275.8  474.3   94.5
+k512 whole           93    160    306    530    126
+k1024              67.6  132.0  238.3  490.7   95.7
+k1024 whole          94    159    272    546    127
+[mem] before prefill scratch: free MiB 8668 / 8662
+[mem] after prefill scratch: free MiB 8252 / 8246
+[mem] before prefill scratch: free MiB 8228 / 8244
+[mem] after prefill scratch: free MiB 8228 / 8244
+### END 20:50:48

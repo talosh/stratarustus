@@ -592,27 +592,35 @@ __global__ void __launch_bounds__(WPS * 32, 1) moe_down_reg_k(const uint8_t* __r
         y[d] = v; if (ADD && put) put[d] = v;
     }
 }
-// ---- AQ5: the same for Q8_0 experts (moe_q8.cu has the layout: codes first, then scales). A lane has 64 values here too: 8 codes of each of 8 blocks.
-// blocks b, b + 8, .., b = lane / 4, codes 8 (lane % 4) .. + 7 of each: 256 bytes in a row for a warp's load.
-struct Q8Raw { uint2 q; uint32_t d; };
-struct Q8X { float4 v[8][2]; };
-__device__ __forceinline__ void q8_x(Q8X& X, const float* __restrict__ x, int lane) {
-    const float4* p = (const float4*) (x + 8 * lane);
+// ---- AQ5: the same for Q8_0 experts (moe_q8.cu has the layout: codes first, then scales). What costs is the number of loads, so a lane takes 4 runs of 16
+// codes (a warp's load: 512 bytes in a row) and the scales of its 4 blocks lie together: 5 loads a row of 64 codes.
+struct Q8X { float4 v[4][4]; };
+// run k of a lane: p[at + stride * k ..]
+__device__ __forceinline__ void q8_x(Q8X& X, const float* __restrict__ x, int at, int stride) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { X.v[i][0] = __ldg(p + 64 * i); X.v[i][1] = __ldg(p + 64 * i + 1); }
+    for (int k = 0; k < 4; ++k)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) X.v[k][q] = __ldg((const float4*) (x + at + stride * k) + q);
 }
-__device__ __forceinline__ void q8_load(Q8Raw& r, const uint8_t* __restrict__ q, const uint8_t* __restrict__ d) { r.q = __ldg((const uint2*) q); r.d = __ldg((const uint16_t*) d); }
-__device__ __forceinline__ float q8_part(const Q8Raw& r, const float4* xv) {
-    const uint32_t c[2] = {r.q.x ^ 0x80808080u, r.q.y ^ 0x80808080u}; float s = 0.f;
+__device__ __forceinline__ float q8_part(const uint4& c, const float4* xv) {
+    const uint32_t w[4] = {c.x, c.y, c.z, c.w}; float s = 0.f;
 #pragma unroll
-    for (int q = 0; q < 2; ++q) {
-        const float xa[4] = {xv[q].x, xv[q].y, xv[q].z, xv[q].w};
+    for (int q = 0; q < 4; ++q) {
+        const float xa[4] = {xv[q].x, xv[q].y, xv[q].z, xv[q].w}; const uint32_t u = w[q] ^ 0x80808080u;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) s = fmaf(__int_as_float((int) __byte_perm(c[q], 0x4B000000u, 0x7640 + i)) - 8388736.f, xa[i], s);
+        for (int i = 0; i < 4; ++i) s = fmaf(__int_as_float((int) __byte_perm(u, 0x4B000000u, 0x7640 + i)) - 8388736.f, xa[i], s);
     }
     return s;
 }
-__device__ __forceinline__ float q8_scale(const Q8Raw& r) { return __half2float(__ushort_as_half((unsigned short) r.d)); }
+__device__ __forceinline__ float q8_half(const uint2& d, int k) { return __half2float(__ushort_as_half((unsigned short) ((k < 2 ? d.x : d.y) >> (16 * (k & 1))))); }
+// a row's part of a lane, its registers loaded again right after their last use: codes from q, scales from d
+__device__ __forceinline__ float q8_row(uint4* c, uint2& sc, const Q8X& X, const uint8_t* __restrict__ q, const uint8_t* __restrict__ d, int stride) {
+    float s = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) { s = fmaf(q8_half(sc, k), q8_part(c[k], X.v[k]), s); c[k] = __ldg((const uint4*) (q + stride * k)); }
+    sc = __ldg((const uint2*) d);
+    return s;
+}
 template <int WPS, bool SH>
 __global__ void __launch_bounds__(WPS * 32, 1) moe_gate_up_q8_reg_k(const uint8_t* __restrict__ ex, size_t blob, const int* __restrict__ ids, const float* __restrict__ x,
                                                                     float* __restrict__ a, int ff, int t, int nb, const uint8_t* __restrict__ sd,
@@ -621,24 +629,22 @@ __global__ void __launch_bounds__(WPS * 32, 1) moe_gate_up_q8_reg_k(const uint8_
     if constexpr (SH) {
         if ((int) blockIdx.x >= nb) return shared_down<WPS>(sd, sa, o, blockIdx.x - nb, gridDim.x - nb, t, (int*) sums, (float*) (sums + 8));
     }
-    constexpr int D = 2048;
+    constexpr int D = 2048, RUN = D / 4;
     const Share sh = share(t, nb); const int lane = threadIdx.x & 31;
     if (sh.r0 >= ff) return;
     float2* const out = sums[threadIdx.x >> 5];
     {
-        Q8X X; q8_x(X, x + (size_t) sh.row * D, lane);
+        Q8X X; q8_x(X, x + (size_t) sh.row * D, 16 * lane, RUN);
         const uint8_t* const e = ex + (size_t) __ldg(ids + sh.row * 8 + sh.col) * blob;
-        const uint8_t* q = e + (size_t) sh.r0 * D + 8 * lane; const uint8_t* d = e + blob / 34 * 32 + (size_t) sh.r0 * (D / 16) + 2 * (lane >> 2);
-        const int uq = ff * D, ud = ff * (D / 16); Q8Raw c[8];
+        const uint8_t* q = e + (size_t) sh.r0 * D + 16 * lane; const uint8_t* d = e + blob / 34 * 32 + (size_t) sh.r0 * (D / 16) + 8 * (lane >> 1);
+        const int uq = ff * D, ud = ff * (D / 16); uint4 c[4]; uint2 sc = __ldg((const uint2*) d);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) q8_load(c[i], q + 256 * i, d + 16 * i);
+        for (int k = 0; k < 4; ++k) c[k] = __ldg((const uint4*) (q + RUN * k));
         for (int r = sh.r0, n = 0;; ++n) {
-            r += sh.step; float sg = 0.f, su = 0.f; const int add = r < ff ? sh.step : 0;   // 0: the last row again, not used
-#pragma unroll
-            for (int i = 0; i < 8; ++i) { sg = fmaf(q8_scale(c[i]), q8_part(c[i], X.v[i]), sg); q8_load(c[i], q + uq + 256 * i, d + ud + 16 * i); }
+            r += sh.step; const int add = r < ff ? sh.step : 0;   // 0: the last row again, not used
+            float sg = q8_row(c, sc, X, q + uq, d + ud, RUN);
             q += add * D; d += add * (D / 16);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) { su = fmaf(q8_scale(c[i]), q8_part(c[i], X.v[i]), su); q8_load(c[i], q + 256 * i, d + 16 * i); }
+            float su = q8_row(c, sc, X, q, d, RUN);
             sg = warp_sum(sg); su = warp_sum(su);
             if (lane == 0) out[n] = make_float2(sg, su);
             if (r >= ff) break;
@@ -648,32 +654,29 @@ __global__ void __launch_bounds__(WPS * 32, 1) moe_gate_up_q8_reg_k(const uint8_
     float* const as = a + (size_t) (sh.row * 8 + sh.col) * ff;
     for (int n = lane; sh.r0 + n * sh.step < ff; n += 32) as[sh.r0 + n * sh.step] = silu(out[n].x) * out[n].y;
 }
-// ff = 256: a lane takes 8 codes of the same block of every expert
+// ff = 256: four lanes per expert, each with 4 runs of 16 of its 256 codes
 template <int WPS, bool ADD>
 __global__ void __launch_bounds__(WPS * 32, 1) moe_down_q8_reg_k(const uint8_t* __restrict__ ex, size_t blob, const int* __restrict__ ids, const float* __restrict__ w,
                                                                  const float* __restrict__ a, float* __restrict__ y, int dim, int t, const float* __restrict__ o,
                                                                  const float* __restrict__ lg, int rr, int ne, float* __restrict__ put) {
     __shared__ float sums[WPS][RMAX];
-    constexpr int F = 256;
+    constexpr int F = 256, RUN = F / 4;
     const Share sh = share(t, gridDim.x); const int lane = threadIdx.x & 31, groups = dim / 8;
     if (sh.r0 >= groups) return;
     float* const out = sums[threadIdx.x >> 5];
     {
-        const uint8_t* e[8]; float wt[8];
-#pragma unroll
-        for (int i = 0; i < 8; ++i) { e[i] = ex + (size_t) __ldg(ids + sh.row * 8 + i) * blob; wt[i] = __ldg(w + sh.row * 8 + i); }
-        Q8X X; q8_x(X, a + (size_t) sh.row * 8 * F, lane);
+        const int j = sh.row * 8 + (lane >> 2), sub = lane & 3; const float wt = __ldg(w + j);
+        const uint8_t* const e = ex + (size_t) __ldg(ids + j) * blob;
+        Q8X X; q8_x(X, a + (size_t) j * F, 16 * sub, RUN);
         const size_t row = (size_t) (2 * dim + sh.r0 * 8 + sh.col) * F;
-        size_t q = row + 8 * lane, d = blob / 34 * 32 + row / 16 + 2 * (lane >> 2);   // within an expert
-        Q8Raw c[8];
+        const uint8_t *q = e + row + 16 * sub, *d = e + blob / 34 * 32 + row / 16 + 8 * (sub >> 1);
+        uint4 c[4]; uint2 sc = __ldg((const uint2*) d);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) q8_load(c[i], e[i] + q, e[i] + d);
+        for (int k = 0; k < 4; ++k) c[k] = __ldg((const uint4*) (q + RUN * k));
         for (int r = sh.r0, n = 0;; ++n) {
-            r += sh.step; float acc = 0.f; const int add = r < groups ? sh.step * 8 : 0;
+            r += sh.step; const int add = r < groups ? sh.step * 8 : 0;
             q += add * F; d += add * (F / 16);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) { acc = fmaf(wt[i], q8_scale(c[i]) * q8_part(c[i], X.v[i]), acc); q8_load(c[i], e[i] + q, e[i] + d); }
-            acc = warp_sum(acc);
+            const float acc = warp_sum(wt * q8_row(c, sc, X, q, d, RUN));
             if (lane == 0) out[n] = acc;
             if (r >= groups) break;
         }

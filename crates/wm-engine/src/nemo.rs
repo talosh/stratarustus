@@ -35,7 +35,7 @@ pub(crate) const BLOCKS: usize = 40;
 pub const WIN: usize = 16;
 /// For windows with drafts copied from the text (`copy::Copier`): how many rows, and what they cost in ms (2x 16 GB without NVLink, `nemo_run --after .. --rows 0,4,8,16`).
 pub const COPY_ROWS: [usize; 3] = [4, 8, WIN];
-pub const COST: crate::copy::Cost = crate::copy::Cost { drafted: 13.6, base: 7.6, row: 1.86 };
+pub const COST: crate::copy::Cost = crate::copy::Cost { drafted: 13.6, base: 7.6, row: 1.86, draft: 0.0, yields: 1.0 };
 /// Drafts of the drafter's own in a window at most.
 pub const DRAFTS: usize = 5;
 /// How many of them a window gets (NM60): a draft joins while the drafter gives it and all before it together at least the first, and another one is drafted while that is at

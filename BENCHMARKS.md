@@ -376,3 +376,23 @@ Q6, H2 split, context 147456; run `t6k-fill`. Output identical in every run. Not
 | 64K | 3948 → **4081** (+3.4%) | 1024 | 3168 → **3430** (+9%) |
 
 Decode within 1% (it does not use these kernels).
+
+## 2x Quadro RTX 6000 with NVLink, branch `qwen4-q8`: short turns, copied drafts, compactions beside a reply (AQ1 to AQ12), 2026-12-28
+
+UD-Q6_K_XL, `WM_Q8_PLANES=1 WM_GRAPH=1`, settings in turns (a b b a). Logs and scripts: `bench/runs/aq3-12`, `bench/aq`. "Before" is commit AQ1 (the engine of `seamless` 146e885 for Qwen4).
+
+| Time to the first token, new text on a 20K conversation (ms, medians of 4) | 20 tokens | 64 | 100 | 200 | 400 | 900 |
+|---|---|---|---|---|---|---|
+| before | 58.5 | 131.6 | 140.7 | 142.9 | 207.6 | 331.3 |
+| now | **51.4** | **60.2** | **67.3** | **93.6** | **146.1** | **274.7** |
+
+| Workload | before | now | |
+|---|---|---|---|
+| 4,000 new tokens on a 4K conversation, first token (AQ12) | 1,092 ms | 1,009 ms | same replies |
+| replies, seven texts, greedy (AQ3) | 289 t/s | 342 t/s | same tokens |
+| replies, seven texts, sampled (AQ3) | 303 t/s | 359 t/s | same distribution |
+| reply / compaction writing beside it (AQ4) | 153 / 163 t/s | 162 / 196 t/s | same tokens |
+| longest gap in a reply while a compaction reads (AQ8) | 207 ms | 80 to 105 ms | |
+| 24,000 tokens read beside a reply (AQ8) | 10.8 s | 7.5 s | |
+| first prompt after a start, n-gram table not in memory (AQ7) | 27.2 s | 14.0 s | |
+

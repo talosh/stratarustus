@@ -1,0 +1,13 @@
+### one piece against halves 20:51:31
+half rc 0 score-tail: 64 positions in 29.8 s
+one rc 0 score-tail: 64 positions in 29.3 s
+half2 rc 0 score-tail: 64 positions in 31.8 s
+22 texts x 64 positions against exact; NLL of exact 1.3175
+half       KL 1.778e-02 +- 2.7e-03 (median of texts 1.48e-02, trimmed 1.63e-02) | top-1 95.10 % | NLL 1.3251
+one        KL 1.803e-02 +- 2.7e-03 (median of texts 1.70e-02, trimmed 1.65e-02) | top-1 95.88 % | NLL 1.3287
+half2      KL 1.778e-02 +- 2.7e-03 (median of texts 1.48e-02, trimmed 1.63e-02) | top-1 95.10 % | NLL 1.3251
+tc         KL 1.911e-02 +- 3.0e-03 (median of texts 1.73e-02, trimmed 1.70e-02) | top-1 96.09 % | NLL 1.3257
+  one - half: KL +2.50e-04 +- 9.4e-04, better on 11 of 22 texts
+  half2 - half: KL +0.00e+00 +- 0.0e+00, better on 0 of 22 texts
+  tc - half: KL +1.33e-03 +- 7.8e-04, better on 7 of 22 texts
+### END 21:00:23

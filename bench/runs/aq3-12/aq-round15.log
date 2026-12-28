@@ -1,0 +1,8 @@
+### rows in a piece or the path 21:00:48
+one512 rc 0 score-tail: 64 positions in 31.8 s
+half2k rc 0 score-tail: 64 positions in 29.2 s
+half / one512: 0 of 352 positions with the same bits, largest difference 4.915
+one / half2k: 0 of 352 positions with the same bits, largest difference 4.915
+half / one: 0 of 352 positions with the same bits, largest difference 4.915
+half / half2k: 352 of 352 positions with the same bits, largest difference 0.000
+### END 21:03:39

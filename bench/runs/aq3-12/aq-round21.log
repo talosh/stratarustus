@@ -1,0 +1,11 @@
+half rc 0 230360480
+one rc 0 230360000
+layer 4: 31 of 703 rows differ, first [2208, 2209, 2210, 2211, 2212, 2213], last 2238; row 2208: 2042 of 2048 values, by 3.68e-05 at a size of 1.86
+layer 5: 31 of 703 rows differ, first [2208, 2209, 2210, 2211, 2212, 2213], last 2238; row 2208: 2048 of 2048 values, by 1.52e-03 at a size of 2.52
+layer 6: 31 of 703 rows differ, first [2208, 2209, 2210, 2211, 2212, 2213], last 2238; row 2208: 2048 of 2048 values, by 8.68e-03 at a size of 3.43
+layer 7: 31 of 703 rows differ, first [2208, 2209, 2210, 2211, 2212, 2213], last 2238; row 2208: 2048 of 2048 values, by 4.73e-03 at a size of 1.35
+layer 8: 31 of 703 rows differ, first [2208, 2209, 2210, 2211, 2212, 2213], last 2238; row 2208: 2048 of 2048 values, by 6.36e-02 at a size of 2.12
+layer 9: 31 of 703 rows differ, first [2208, 2209, 2210, 2211, 2212, 2213], last 2238; row 2208: 2048 of 2048 values, by 5.86e-02 at a size of 3.42
+layer 10: 31 of 703 rows differ, first [2208, 2209, 2210, 2211, 2212, 2213], last 2238; row 2208: 2048 of 2048 values, by 3.97e-02 at a size of 4.35
+layer 11: 31 of 703 rows differ, first [2208, 2209, 2210, 2211, 2212, 2213], last 2238; row 2208: 2048 of 2048 values, by 1.87e-02 at a size of 1.30
+done

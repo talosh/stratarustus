@@ -73,7 +73,7 @@ fn q8_experts_match_reference_and_rows() {
         let wts: Vec<f32> = (0..t * kk).map(|_| 0.1 + 0.1 * rng(&mut seed).abs()).collect();
         let (gb, db) = (ff * dim / 32 * 34, dim * ff / 32 * 34);
         let _ = (gb, db);
-        let (ex, blob) = q8_experts([&gate, &up, &down], n_exp);
+        let (ex, blob) = q8_experts([&gate, &up, &down], n_exp, dim, ff);
         let dx8 = DeviceBuffer::from_slice(&ex).unwrap();
         let (dx, di, dwt) = (DeviceBuffer::from_slice(&x).unwrap(), DeviceBuffer::from_slice(&ids).unwrap(), DeviceBuffer::from_slice(&wts).unwrap());
         let mut a = DeviceBuffer::<f32>::new(t * kk * ff).unwrap();
@@ -151,7 +151,7 @@ fn q8_grouped_matches_f32_kernels() {
     // the same bytes as gate, up and down stacks
     let part = |i: usize| ex.chunks_exact(blob).flat_map(|e| e[i * blob / 3..(i + 1) * blob / 3].to_vec()).collect::<Vec<u8>>();
     let old = DeviceBuffer::from_slice(&ex).unwrap();
-    let (ex, _) = q8_experts([&part(0), &part(1), &part(2)], ne);
+    let (ex, _) = q8_experts([&part(0), &part(1), &part(2)], ne, dim, ff);
     let dex = DeviceBuffer::from_slice(&ex).unwrap();
     for t in [8usize, 72, 520, 2048] {
         let x: Vec<f32> = (0..t * dim).map(|_| rng(&mut seed)).collect();

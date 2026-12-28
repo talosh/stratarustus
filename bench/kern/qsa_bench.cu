@@ -11,6 +11,7 @@
 #define CK(x) do { cudaError_t e_ = (cudaError_t) (x); if (e_ != cudaSuccess) { printf("%s at %d: %s\n", #x, __LINE__, cudaGetErrorString(e_)); exit(1); } } while (0)
 static double med(std::vector<float>& v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
 int main() {
+    setenv("WM_QSA_V3", "0", 1);   // chain 0 is the older one; the others are called directly
     const int N = 10, NX = 13, CAP = 147456, GS = CAP / 4, RD = 128; const float BASE = 1e6f, EPS = 1e-6f;
     int sm; CK(cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, 0)); cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, 0)); printf("%s, %d SMs\n", pr.name, sm);
     CK(wm_qsa_set_comp16(1)); std::mt19937 r(7); std::normal_distribution<float> nd;
@@ -52,7 +53,7 @@ int main() {
         cudaGraphExecDestroy(ge); cudaGraphDestroy(g); cudaEventDestroy(a); cudaEventDestroy(b); return med(v); };
     auto get = [&](const void* p, size_t n) { std::vector<uint8_t> v(n); CK(cudaMemcpy(v.data(), p, n, cudaMemcpyDeviceToHost)); return v; };
     bool ok = true; int cases = 0;
-    for (int ctx : {5, 2040, 2047, 3000, 16390, 35000, 60000, 110000, 146000}) for (int t = 1; t <= 6; ++t) {
+    for (int ctx : {5, 2040, 2047, 3000, 16390, 35000, 60000, 110000, 146000}) for (int t = 1; t <= 8; ++t) {
         int ph[8]; for (int j = 0; j < 8; ++j) ph[j] = ctx + j; CK(cudaMemcpy(pos, ph, 32, cudaMemcpyHostToDevice));
         const int g0 = ctx / 4; const size_t cb = 3 * 256;   // groups g0 .. g0 + 2 can be completed by this window
         for (int i : {0, 1, 2, 10, 11, 12}) {
@@ -67,7 +68,7 @@ int main() {
                 ok &= e, ++cases;
             }
         }
-        if (ctx < 35000 || t > 4) continue;
+        if (ctx < 35000 || (ctx != 35000 && t < 7)) continue;
         const double a = run([&](int i) { chain(i, t, 0); }), b = run([&](int i) { chain(i, t, 1); }), d = run([&](int i) { chain(i, t, 2); });
         printf("context %6d, %d rows: selection chain %6.1f -> %5.1f separate, %5.1f merged us\n", ctx, t, a, b, d); fflush(stdout);
     }

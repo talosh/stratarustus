@@ -1,0 +1,43 @@
+### before and now 21:19:07
+before replies 1467173643 same as the first arm: 18 of 18
+now replies 1216540550 same as the first arm: 12 of 18
+now replies 1216540550 same as the first arm: 12 of 18
+before replies 1467173643 same as the first arm: 18 of 18
+new tokens           20     64    100    200    400    900
+before             58.5  131.6  140.7  142.9  207.6  331.3
+before whole         95    162    170    180    234    369
+now                51.4   60.2   67.3   93.6  146.1  274.7
+now whole            93     96    103    132    185    313
+### checks of the final build 21:23:11
+WM_CK_LATE=0             25 of 25 replies as in the first setting, crc 1557314090; rows read again: [9158, 9165, 9167, 9
+WM_CK_LATE=1             25 of 25 replies as in the first setting, crc 1557314090; rows read again: [9158, 9165, 9167, 9
+window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33)
+rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3)
+mixed with single tokens and 7 restores: 60/60 kept rows bitwise equal over 37 steps
+alone: 24 of 24 rows behind the prompt with the same bits, the other conversation 0 of 0; 1503 ms in 2 calls, the longest 1009.2
+disturbed: 24 of 24 rows behind the prompt with the same bits, the other conversation 85 of 85; 1440 ms in 85 calls, the longest 60.1
+disturbed, as a job: 24 of 24 rows behind the prompt with the same bits, the other conversation 84 of 84; 1443 ms in 84 calls, the longest 60.1
+dropped once, as a job: 24 of 24 rows behind the prompt with the same bits, the other conversation 108 of 108; 1950 ms in 108 calls, the longest 60.3
+['WM_PF_ONE=0'] ALL SAME
+### Atomic Q8 21:38:21
+before replies 1318346652 same as the first arm: 9 of 9
+now replies 2193133835 same as the first arm: 0 of 9
+new tokens           64    200    400
+before            166.0  179.0  276.0
+before whole        197    206    306
+now                87.3  103.0  167.6
+now whole           126    143    206
+### NemoChonk 21:41:33
+after the refusal                  16 tokens (length), prompt 41 from 0 in 244 ms, reply 132.2 t/s, drafts 10/13
+  ok   refused, the engine lives
+  ok   clean end
+all good
+        JS mode=FULL_SPEED fg=4402 pool=- jobs=0 share=0.25 chunk=512 free=5930,5930 slices=0 adopted=0 failed=0 joint=0
+        JS mode=FULL_SPEED fg=4256 pool=2:4002 jobs=0 share=0.25 chunk=512 free=5477,5477 slices=46 adopted=0 failed=0 joint=0
+        JS mode=FULL_SPEED fg=4035 pool=- jobs=0 share=0.25 chunk=512 free=5930,5930 slices=46 adopted=1 failed=0 joint=0
+        JS mode=FULL_SPEED fg=4411 pool=3:3002 jobs=0 share=0.25 chunk=512 free=5477,5477 slices=87 adopted=1 failed=0 joint=0
+        JS mode=FULL_SPEED fg=4411 pool=5:3202 jobs=0 share=0.25 chunk=512 free=5930,5930 slices=239 adopted=1 failed=0 joint=108
+        JS mode=FULL_SPEED fg=104 pool=11:8410,12:10034 jobs=0 share=0.25 chunk=512 free=5930,5930 slices=239 adopted=4 failed=0 joint=108
+        JS mode=FULL_SPEED fg=10088 pool=11:8410 jobs=0 share=0.25 chunk=512 free=5930,5930 slices=239 adopted=5 failed=0 joint=108
+all good
+### END 21:50:47

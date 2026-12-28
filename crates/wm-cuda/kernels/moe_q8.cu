@@ -2,12 +2,13 @@
 //   moe_gu_q8_k   : a[j][r] = silu(gate_e[r] . x) * (up_e[r] . x)        (j = token row * K + slot)
 //   moe_dn_q8_k   : y[t][d] = sum_j w[j] * (down_e[d] . a[j])
 // An expert is one block of `blob` bytes, a card's half of it: the codes of gate [ff][dim], up [ff][dim], down [dim][ff], then their fp16 scales, one per 32
-// codes, in the same order (AQ5); the grouped kernels of the prompt (prefill.cu, wm_moe_q8_*_dp) read the same blocks.
+// codes, in the same order but for a row's own (q8_si, AQ5); the grouped kernels of the prompt (prefill.cu, wm_moe_q8_*_dp) read the same blocks.
 // Turing runs windows with the kernels of moe_q6k.cu (moe_gate_up_q8_reg_k, moe_down_q8_reg_k) instead; these are the plain ones.
 // One kernel body serves one token (T = 1) and verify windows (T rows): each row's arithmetic, lane assignment and
 // reduction order are the same, so window rows are bit-identical to serial tokens. Products and sums use the _rn
 // intrinsics so the compiler cannot contract them differently between instantiations.
 // No architecture-specific instructions: builds and runs on sm_61 and sm_75. (From branch rtx6000-t1, T101.)
+#include "q8_layout.cuh"
 #include <cuda_fp16.h>
 #include <cstdint>
 
@@ -51,8 +52,8 @@ __global__ void __launch_bounds__(256) moe_gu_q8_k(const uint8_t* __restrict__ e
     for (int it = 0; it < NB / 4; ++it) {
         const int b = 4 * it + (lane >> 3);
         const float4 xv = *(const float4*) (xs + 128 * it + 4 * lane);
-        sg = __fadd_rn(sg, __fmul_rn(q8_d(gd, b), dot4_q8(g + 32 * b + 4 * sub, xv)));
-        su = __fadd_rn(su, __fmul_rn(q8_d(ud, b), dot4_q8(u + 32 * b + 4 * sub, xv)));
+        sg = __fadd_rn(sg, __fmul_rn(q8_d(gd, q8_si(b, NB)), dot4_q8(g + 32 * b + 4 * sub, xv)));
+        su = __fadd_rn(su, __fmul_rn(q8_d(ud, q8_si(b, NB)), dot4_q8(u + 32 * b + 4 * sub, xv)));
     }
     sg = warp_sum_q8n(sg);
     su = warp_sum_q8n(su);
@@ -83,7 +84,7 @@ __global__ void __launch_bounds__(256) moe_dn_q8_k(const uint8_t* __restrict__ e
         const int jb = 4 * it + (lane >> 3), jj = jb / NB, b = jb % NB;
         const uint8_t* e = ex + (size_t) __ldg(ids + jj) * blob;
         const float4 av = *(const float4*) (as + jj * ff + b * 32 + 4 * sub);
-        acc = __fadd_rn(acc, __fmul_rn(__ldg(w + jj), __fmul_rn(q8_d(e + rd, b), dot4_q8(e + row + 32 * b + 4 * sub, av))));
+        acc = __fadd_rn(acc, __fmul_rn(__ldg(w + jj), __fmul_rn(q8_d(e + rd, q8_si(b, ff / 32)), dot4_q8(e + row + 32 * b + 4 * sub, av))));
     }
     acc = warp_sum_q8n(acc);
     if (lane == 0) y[d] = acc;

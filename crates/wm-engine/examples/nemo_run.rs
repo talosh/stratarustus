@@ -267,7 +267,7 @@ fn main() -> Result<(), String> {
                     let w = en.window(&mut st, &[&ids[at..at + 1], &copied].concat(), Ask { drafts: if copied.is_empty() { drafts[0] as usize } else { 0 }, best: true, ..Ask::default() })?;
                     let keep = 1 + (1..w.rows).take_while(|&i| w.tokens[i] == ids[at + i]).count();
                     st.keep(keep);
-                    copier.learn(keep - 1);
+                    copier.learn(keep - 1, w.rows - 1);
                     copier.push(&ids[at + 1..][..keep]);
                     (at, wins) = (at + keep, wins + 1);
                 }
@@ -388,7 +388,7 @@ fn main() -> Result<(), String> {
                     }
                     st.keep(keep);
                     if let Some(c) = &mut copier {
-                        c.learn(keep - 1);
+                        c.learn(keep - 1, w.rows - 1);
                         c.push(&ids[at + 1..][..keep]);
                     }
                     if std::env::var("WM_YIELD").is_ok() {
@@ -484,7 +484,7 @@ fn main() -> Result<(), String> {
                     next = took[took.len() - 1];
                     st.keep(took.len());
                     if let Some(c) = &mut copier {
-                        c.learn(took.len() - 1);
+                        c.learn(took.len() - 1, w.rows - 1);
                         c.push(&took);
                     }
                     let k = &mut kinds[!copied.is_empty() as usize];

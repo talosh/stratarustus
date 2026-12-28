@@ -1,0 +1,37 @@
+### tokens and windows 19:13:11
+window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3) mixed with single tokens and 7 restores: 60/60 kept rows bitwise equal over 37 steps T=1: 5.75 T=2: 6.78 T=3: 7.88 T=4: 8.74 T=5: 10.07 T=6: 11.26 T=7: 12.18 T=8: 13.59 
+new: greedy decode wall: 1.315451 s for 384 tokens (includes argmax) prompt 32768 tokens in 22.33 s (1467.1 t/s 
+old: greedy decode wall: 1.518974 s for 384 tokens (includes argmax) prompt 32768 tokens in 11.39 s (2878.0 t/s 
+q6: greedy decode wall: 1.099785 s for 384 tokens (includes argmax) prompt 32768 tokens in 11.38 s (2879.9 t/s 
+Q6 tokens unchanged
+### first token 19:18:05
+win same replies as the first arm: 30 of 30
+two same replies as the first arm: 30 of 30
+one same replies as the first arm: 30 of 30
+one same replies as the first arm: 30 of 30
+two same replies as the first arm: 30 of 30
+win same replies as the first arm: 30 of 30
+new tokens           16     32     48     64     96    128    200    300    500    900
+win                  53     80    122    128    137    125    145    183    224    329
+two                  53     80    123    127    136    125    148    181    223    328
+one                  53     80    123    127    136    124    146    181    225    328
+### copies 19:24:05
+temperature 0
+  edit-heapq   copy=1  427.3 t/s ( 80 % of 1028 drafts) same | copy=0  306.3 t/s ( 65 % of 1092 drafts) same
+  edit-ab      copy=1  435.0 t/s ( 85 % of 954 drafts) same | copy=0  267.9 t/s ( 56 % of 1156 drafts) same
+  edit-copyrs  copy=1  494.0 t/s ( 93 % of 910 drafts) same | copy=0  284.3 t/s ( 61 % of 1114 drafts) same
+  json-fix     copy=1  362.6 t/s ( 67 % of 1192 drafts) same | copy=0  440.2 t/s (100 % of 830 drafts) same
+  explain      copy=1  290.3 t/s ( 66 % of 968 drafts) same | copy=0  292.8 t/s ( 67 % of 954 drafts) same
+  essay        copy=1  219.3 t/s ( 39 % of 1056 drafts) same | copy=0  219.7 t/s ( 39 % of 1056 drafts) same
+  newcode      copy=1  306.7 t/s ( 71 % of 870 drafts) same | copy=0  305.6 t/s ( 71 % of 868 drafts) same
+  all          copy=1  338.4 t/s ( 71 % of 6978 drafts) | copy=0  291.4 t/s ( 64 % of 7070 drafts)
+temperature 1
+  edit-heapq   copy=1  409.0 t/s ( 79 % of 1033 drafts) | copy=0  312.7 t/s ( 70 % of 997 drafts)
+  edit-ab      copy=1  443.9 t/s ( 87 % of 941 drafts) | copy=0  274.3 t/s ( 60 % of 1069 drafts)
+  edit-copyrs  copy=1  472.4 t/s ( 93 % of 896 drafts) | copy=0  276.5 t/s ( 60 % of 1096 drafts)
+  json-fix     copy=1  423.1 t/s ( 79 % of 1070 drafts) | copy=0  453.0 t/s ( 97 % of 892 drafts)
+  explain      copy=1  300.5 t/s ( 76 % of 803 drafts) | copy=0  308.8 t/s ( 81 % of 771 drafts)
+  essay        copy=1  248.2 t/s ( 55 % of 865 drafts) | copy=0  248.9 t/s ( 55 % of 865 drafts)
+  newcode      copy=1  321.8 t/s ( 82 % of 770 drafts) | copy=0  322.3 t/s ( 82 % of 770 drafts)
+  all          copy=1  356.4 t/s ( 79 % of 6378 drafts) | copy=0  304.0 t/s ( 71 % of 6460 drafts)
+### END 19:26:23

@@ -1,0 +1,35 @@
+### selection, 8 rows, RTX 6000 21:22:22
+8-row scoring from 5 rows
+context  35000, 5 rows: selection chain   95.3 ->  68.3 separate,  61.6 merged us
+context  35000, 6 rows: selection chain   97.0 ->  71.3 separate,  65.3 merged us
+context  35000, 7 rows: selection chain   98.2 ->  79.3 separate,  68.0 merged us
+context  35000, 8 rows: selection chain   99.7 ->  82.3 separate,  70.4 merged us
+context  60000, 7 rows: selection chain  107.6 ->  96.0 separate,  82.5 merged us
+context  60000, 8 rows: selection chain  108.7 ->  98.4 separate,  85.3 merged us
+context 110000, 7 rows: selection chain  135.2 -> 120.6 separate, 105.8 merged us
+context 110000, 8 rows: selection chain  128.2 -> 124.0 separate, 108.6 merged us
+context 146000, 7 rows: selection chain  156.0 -> 138.4 separate, 123.6 merged us
+context 146000, 8 rows: selection chain  139.1 -> 141.9 separate, 126.6 merged us
+864 comparisons of 5 outputs: all identical
+8-row scoring from 9 rows
+context  35000, 5 rows: selection chain   95.4 ->  73.3 separate,  66.8 merged us
+context  35000, 6 rows: selection chain   97.1 ->  76.2 separate,  70.4 merged us
+context  35000, 7 rows: selection chain   98.3 ->  83.9 separate,  72.6 merged us
+context  35000, 8 rows: selection chain   99.8 ->  86.9 separate,  75.0 merged us
+context  60000, 7 rows: selection chain  107.7 ->  98.9 separate,  85.7 merged us
+context  60000, 8 rows: selection chain  109.0 -> 101.4 separate,  88.3 merged us
+context 110000, 7 rows: selection chain  135.3 -> 126.0 separate, 111.1 merged us
+context 110000, 8 rows: selection chain  128.4 -> 129.8 separate, 114.3 merged us
+context 146000, 7 rows: selection chain  156.1 -> 147.4 separate, 132.5 merged us
+context 146000, 8 rows: selection chain  139.2 -> 150.8 separate, 135.4 merged us
+864 comparisons of 5 outputs: all identical
+### replies: old build against now with halves 21:25:09
+before replies 433761902 same as the first arm: 12 of 12
+halves replies 433761902 same as the first arm: 12 of 12
+before replies 433761902 same as the first arm: 12 of 12
+new tokens           20     64    100    200    400    900
+before             58.1  131.0  140.4  147.1  210.7  332.0
+before whole         90    160    173    187    236    364
+halves             53.7  123.6  134.5  141.3  204.4  323.8
+halves whole         90    162    170    183    243    364
+### END 21:28:16

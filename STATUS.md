@@ -2,8 +2,17 @@
 
 ## Atomic in full Q8 on two RTX 6000s (branch `qwen4-q8`, 2026-12-28)
 
-- The engine takes Q8_0 experts at the file's own precision (AQ1): steps cost 8 to 11 % more than with Q6_K, prompts 30 % (tensor-core kernels for them are being checked, AQ2: +26 %).
-- More exact than today's Atomic Q6_K, but only a little: the int8 activations of the dense part now weigh as much (`WM_ACT=x2f` halves the error, prompts -23 %).
+- The engine takes Q8_0 experts at the file's own precision (AQ1). Prompts 3,800 t/s instead of 2,880 (tensor cores, AQ2), windows of 1 / 4 / 8 rows 5.75 / 8.74 / 13.59 ms (AQ5); Q6_K: 5.40 / 8.06 / 12.67. What is left of the difference is the cards' memory.
+- More exact than today's Atomic Q6_K, but only a little: the int8 activations of the dense part now weigh as much. `WM_ACT=x2f` halves the error on 22 of 22 texts and reads prompts 23 % slower: **the owner's choice**.
+- Open before it can serve: room for a long context at 17.4 GiB a card, pictures, an entry in `llama-ctl` (the owner's OK).
+
+**For every Qwen4 model on the RTX cards (same branch, on by default from sm_70, nothing of it installed):**
+- **Copied drafts (AQ3):** +18 % over seven texts, code edits +34 to +76 %, repairing JSON -5 %; same tokens. `WM_COPY=0`.
+- **A compaction that writes shares the reply's windows (AQ4):** reply 162 and compaction 196 t/s, against 153 and 163 in turns at the same share. `WM_BG_JOINT=0`.
+- **A compaction's reading waits between layers (AQ8):** longest gap in a reply 207 -> 80 to 105 ms, 24,000 tokens read in 7.5 instead of 10.8 s beside it. `WM_PF_PARTS=0`.
+- **Short turns answer sooner (AQ6 and AQ9 with NVLink, AQ10):** first token on a 20K conversation, before -> now: 20 new tokens 58 -> 51 ms, 64: 132 -> 60, 100: 141 -> 67, 200: 143 -> 94, 400: 208 -> 146, 900: 331 -> 275. Rounding differs a little from before (a prompt's last rows run through the same kernels as the others now), accuracy is equal over 22 texts. `WM_PF_ONE=0`, `WM_CK_LATE=0`.
+- **Prompts 7 to 8 % faster over NVLink (AQ12):** the cards share a block both computed whole; 4,000 tokens 1,092 -> 1,009 ms, same bits. `WM_PF_GRSPLIT=0`. AQ11 gives code edits behind a long context 1 % more.
+- **After a start (AQ7):** the n-gram table is read into memory in the background (29 s): first prompt 14 instead of 27 s when it was not there. `WM_PLE_WARM=0`.
 - NVLink is back since 2026-12-28: 13 to 14 % shorter steps, same tokens.
 
 ## NemoChonk (in `seamless` since 2026-12-26; in service on the RTX 5000 machine)

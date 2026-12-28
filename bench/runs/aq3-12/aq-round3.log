@@ -1,0 +1,29 @@
+### parts of 512 19:27:18
+5999 tokens in chunks of 512: 1960 ms
+alone: 24 of 24 rows behind the prompt with the same bits, the other conversation 0 of 0; 2035 ms in 12 calls, the longest 216.7
+disturbed: 24 of 24 rows behind the prompt with the same bits, the other conversation 200 of 200; 2025 ms in 10855 calls, the longest 25.9
+dropped once: 24 of 24 rows behind the prompt with the same bits, the other conversation 200 of 200; 2135 ms in 10794 calls, the longest 26.0
+### parts of 2048 19:30:30
+5999 tokens in chunks of 2048: 1624 ms
+alone: 24 of 24 rows behind the prompt with the same bits, the other conversation 0 of 0; 1553 ms in 3 calls, the longest 544.0
+disturbed: 24 of 24 rows behind the prompt with the same bits, the other conversation 127 of 127; 1480 ms in 127 calls, the longest 42.6
+disturbed, as a job: 24 of 24 rows behind the prompt with the same bits, the other conversation 127 of 127; 1482 ms in 127 calls, the longest 42.6
+dropped once, as a job: 24 of 24 rows behind the prompt with the same bits, the other conversation 149 of 149; 1761 ms in 149 calls, the longest 42.9
+### first token 19:38:50
+win same replies as the first arm: 30 of 30
+two same replies as the first arm: 0 of 30
+one same replies as the first arm: 0 of 30
+one same replies as the first arm: 0 of 30
+two same replies as the first arm: 0 of 30
+win same replies as the first arm: 30 of 30
+new tokens           16     32     48     64     96    128    200    300    500    900
+win                  54     81    109    134    188    242    364    531    864   1534
+two                 181    187    196    202    211    199    220    256    296    402
+one                 117    124    131    127    136    151    171    197    248    357
+### parts, Atomic Q8 19:51:33
+5999 tokens in chunks of 2048: 2044 ms
+alone: 24 of 24 rows behind the prompt with the same bits, the other conversation 0 of 0; 1688 ms in 3 calls, the longest 589.0
+disturbed: 24 of 24 rows behind the prompt with the same bits, the other conversation 126 of 126; 1617 ms in 126 calls, the longest 42.2
+disturbed, as a job: 24 of 24 rows behind the prompt with the same bits, the other conversation 126 of 126; 1623 ms in 126 calls, the longest 42.1
+dropped once, as a job: 24 of 24 rows behind the prompt with the same bits, the other conversation 148 of 148; 1921 ms in 148 calls, the longest 42.7
+### END 19:53:12

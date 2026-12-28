@@ -77,6 +77,34 @@ impl StageSlot {
         Ok(())
     }
 }
+/// AQ8 (NM127 for this engine): a chunk that waits between two of its layers while another conversation has the cards. What it has computed is in the state's scratch and in
+/// the layers that are done; the state's position stays in front of it until its end, and `ck` leads back there.
+pub(crate) struct Under {
+    tokens: Vec<u32>,
+    next: u32,
+    pos0: usize,
+    rows: Vec<(usize, usize)>,
+    li: usize,
+    ck: super::TpCheckpoint,
+    /// the host's part, before the first layer: embeddings and n-gram rows, on a thread
+    stage: Option<std::thread::JoinHandle<R<StageSlot>>>,
+}
+impl Under {
+    /// Its tokens, and how many the layers done stand for.
+    pub(super) fn done(&self, layers: usize) -> (usize, usize) {
+        (self.tokens.len(), self.tokens.len() * self.li / (layers + 1))
+    }
+    pub(super) fn staging(&self) -> bool {
+        self.stage.as_ref().is_some_and(|h| !h.is_finished())
+    }
+}
+impl Drop for Under {
+    fn drop(&mut self) {
+        if let Some(h) = self.stage.take() {
+            let _ = h.join();
+        }
+    }
+}
 /// T020: chunks are staged by a worker, one ahead of the launches, and uploaded on a stream of their own (`WM_PF_AHEAD=0`:
 /// gathered and copied synchronously at each chunk's start, with both cards idle).
 fn ahead_on() -> bool {
@@ -127,8 +155,28 @@ struct Half {
 
 /// E101: split each chunk into two row halves whose exchanges overlap the other half's compute (`WM_PF_PIPE=0`
 /// reverts; needs the batched drafter prompt pass)
-fn pipe_on() -> bool {
+pub(super) fn pipe_on() -> bool {
     std::env::var("WM_PF_PIPE").as_deref() != Ok("0") && std::env::var("WM_MTP_PREFILL").as_deref() != Ok("windows")
+}
+
+/// AQ6: a chunk of up to this many rows runs in one piece: over NVLink its exchange takes microseconds, so halves that overlap it only launch every kernel twice
+/// (`WM_PF_ONE=n`, 0: always halves). Without the link the halves stay.
+pub(super) fn one_rows(devs: [i32; 2]) -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("WM_PF_ONE").ok().and_then(|v| v.parse().ok()).unwrap_or(if cu::peer_link(devs).unwrap_or(false) { ONE_ROWS } else { 0 }))
+}
+/// AQ6, measured on 2x RTX 6000 with NVLink: 64 rows 128 -> 86 ms, 300 rows 183 -> 160, 1,500 rows 486 -> 479; at 3,000 rows the halves are ahead.
+const ONE_ROWS: usize = 1536;
+
+/// AQ9: the scratch of a prompt of up to this many rows stays for the next one (`WM_PF_SMALL=n`, 0: none does): some 150 allocations and as many releases are a fifth of the
+/// time to the first token of a short turn, and this one is small. Only where such a prompt runs in one piece, for a foreground whose KV is on the cards.
+const SMALL_ROWS: usize = 1024;
+/// ... and while this much stays free on both cards.
+pub(super) const SMALL_FREE: usize = 1536 << 20;
+fn small_rows(devs: [i32; 2]) -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *N.get_or_init(|| std::env::var("WM_PF_SMALL").ok().and_then(|v| v.parse().ok()).unwrap_or(SMALL_ROWS));
+    n.min(one_rows(devs))
 }
 
 struct PrefillScratch {
@@ -241,6 +289,58 @@ impl<'a> TpEngine<'a> {
         Ok(())
     }
 
+    /// The scratch for a prompt of `len` tokens from here on; the rows of its chunks, at most `most`.
+    fn chunk_room(&self, st: &mut TpState, len: usize, most: usize) -> R<usize> {
+        let small = small_rows(self.devs);
+        if st.pf.as_ref().is_some_and(|p| p.cap <= small && p.cap < len.min(most)) {
+            // a small one stayed; this prompt needs more
+            st.pf = None;
+            cu::prefill_scratch_release();
+        }
+        let mut cap = self.plan_chunk(st).min(len).min(most);
+        cu::mem_log("before prefill scratch", &self.devs);
+        if len <= small && cap == len && st.promote && !Self::kv_paged(st) {
+            match self.pf_state(st, small) {
+                Ok(()) if self.free_mem()?.iter().all(|&f| f >= PF_FLOOR) => return Ok(cap),
+                Err(m) if !super::is_oom(&m) => return Err(m),
+                _ => {
+                    st.pf = None;
+                    cu::prefill_scratch_release();
+                }
+            }
+        }
+        // E101: pipelined chunks hold two halves of cap / 2 rows
+        // at least 16 rows of scratch: a 2-3 token prompt (1-row halves) left card 0's scratch too narrow for one
+        // drafter row of the wider shared expert (E096 forced 1 row: assertion in gemm_swiglu)
+        // R5K-3: nothing of the prompt has run yet, so a scratch that does not fit costs speed, not the request: smaller chunks,
+        // then the resident KV goes back to its host copy. Some memory stays free for what the chunks allocate as they run.
+        loop {
+            let tight = match self.pf_state(st, (if pipe_on() && len > one_rows(self.devs) { cap.div_ceil(2) } else { cap }).max(16)) {
+                Ok(()) if self.free_mem()?.iter().all(|&f| f >= PF_FLOOR) => break,
+                Ok(()) => None,
+                Err(m) if super::is_oom(&m) => Some(m),
+                Err(m) => return Err(m),
+            };
+            let fits = tight.is_none();
+            if cap > 128 || st.kv_promoted_at > 0 {
+                st.pf = None;
+                cu::prefill_scratch_release();
+            }
+            if cap > 128 {
+                cap = (cap / 2).max(128);
+            } else if self.demote(st)? {
+                self.kv_stage_begin(st, st.pos + len)?;
+                cap = self.plan_chunk(st).min(len).min(most);
+                eprintln!("[mem] the prompt needs the memory of the resident KV: back to paged KV, chunks of {cap} rows");
+            } else if fits {
+                break;
+            } else {
+                return Err(tight.unwrap());
+            }
+        }
+        Ok(cap)
+    }
+
     /// Feed `tokens` (consecutive prompt rows, any count) without logits; state and position advance as
     /// `prefill_window` would. `next` is the token after them (the MTP drafter's input for the last row).
     pub(crate) fn prefill_chunks(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
@@ -269,37 +369,7 @@ impl<'a> TpEngine<'a> {
         let t0 = std::time::Instant::now();
         self.kv_stage_begin(st, st.pos + tokens.len())?;
         let t_stage = t0.elapsed().as_secs_f64();
-        let mut cap = self.plan_chunk(st).min(tokens.len());
-        cu::mem_log("before prefill scratch", &self.devs);
-        // E101: pipelined chunks hold two halves of cap / 2 rows
-        // at least 16 rows of scratch: a 2-3 token prompt (1-row halves) left card 0's scratch too narrow for one
-        // drafter row of the wider shared expert (E096 forced 1 row: assertion in gemm_swiglu)
-        // R5K-3: nothing of the prompt has run yet, so a scratch that does not fit costs speed, not the request: smaller chunks,
-        // then the resident KV goes back to its host copy. Some memory stays free for what the chunks allocate as they run.
-        loop {
-            let tight = match self.pf_state(st, (if pipe_on() { cap.div_ceil(2) } else { cap }).max(16)) {
-                Ok(()) if self.free_mem()?.iter().all(|&f| f >= PF_FLOOR) => break,
-                Ok(()) => None,
-                Err(m) if super::is_oom(&m) => Some(m),
-                Err(m) => return Err(m),
-            };
-            let fits = tight.is_none();
-            if cap > 128 || st.kv_promoted_at > 0 {
-                st.pf = None;
-                cu::prefill_scratch_release();
-            }
-            if cap > 128 {
-                cap = (cap / 2).max(128);
-            } else if self.demote(st)? {
-                self.kv_stage_begin(st, st.pos + tokens.len())?;
-                cap = self.plan_chunk(st).min(tokens.len());
-                eprintln!("[mem] the prompt needs the memory of the resident KV: back to paged KV, chunks of {cap} rows");
-            } else if fits {
-                break;
-            } else {
-                return Err(tight.unwrap());
-            }
-        }
+        let cap = self.chunk_room(st, tokens.len(), usize::MAX)?;
         cu::mem_log("after prefill scratch", &self.devs);
         let t_pf = t0.elapsed().as_secs_f64();
         let end = st.pos + tokens.len();
@@ -327,7 +397,7 @@ impl<'a> TpEngine<'a> {
                 let mut slots = std::mem::take(&mut st.stage_slots);
                 slots.retain(|s| s.rows >= cap);
                 while slots.len() < if tokens.len() > cap { 2 } else { 1 } {
-                    slots.push(StageSlot::new(cap, self.devs)?);
+                    slots.push(StageSlot::new(cap.max(small_rows(self.devs)), self.devs)?);
                 }
                 for s in slots {
                     let _ = empty_tx.send(s);
@@ -391,7 +461,8 @@ impl<'a> TpEngine<'a> {
         // E097: the chunk scratch is released after the prompt (decode's verify-window state allocates next;
         // `WM_PF_KEEP=1` keeps it for the next request). C8: before the KV stage ends, so a promotion can use it.
         let t_run = t0.elapsed().as_secs_f64();
-        if std::env::var("WM_PF_KEEP").as_deref() != Ok("1") {
+        let stays = st.promote && !Self::kv_paged(st) && st.pf.as_ref().is_some_and(|p| p.cap <= small_rows(self.devs)) && self.free_mem()?.iter().all(|&f| f >= SMALL_FREE);
+        if !stays && std::env::var("WM_PF_KEEP").as_deref() != Ok("1") {
             st.pf = None;
             cu::prefill_scratch_release();
         }
@@ -415,6 +486,121 @@ impl<'a> TpEngine<'a> {
             }
         }
         r.map(|_| fed)
+    }
+
+    /// AQ8: the next chunk of the prompt `tokens`, `next` behind them, of at most `most` rows, layer by layer until `stop` says so. Returns the rows fed; 0: the chunk
+    /// waits in the state, and the same call goes on with it (then `tokens` and `most` do not count). Until its end, or `settle`, the state can do nothing else.
+    pub(crate) fn prefill_part(&self, st: &mut TpState, tokens: &[u32], next: u32, most: usize, stop: &mut dyn FnMut() -> bool) -> R<usize> {
+        if st.under.is_none() {
+            // a single row has no halves
+            if tokens.len() < 2 {
+                self.prefill_chunks(st, tokens, next)?;
+                return Ok(tokens.len());
+            }
+            self.part_open(st, tokens, next, most)?;
+        }
+        let r = self.part_go(st, tokens.len(), stop);
+        if r.is_err() {
+            // whoever asked gives the state up; nothing of it may still run
+            st.under = None;
+            let _ = self.sync();
+        }
+        r
+    }
+    fn part_open(&self, st: &mut TpState, tokens: &[u32], next: u32, most: usize) -> R<()> {
+        if tokens.len() > st.cap.saturating_sub(st.pos) {
+            return Err(format!("context limit {}", st.cap));
+        }
+        let ck = self.checkpoint(st)?;
+        let end = st.pos + tokens.len();
+        if !Self::kv_paged(st) {
+            self.kv_grow(st, (end + 1).min(st.cap))?;
+        }
+        self.kv_stage_begin(st, end)?;
+        let n = self.chunk_room(st, tokens.len(), most.max(2))?;
+        // ... so none is left for the end
+        let n = if tokens.len() == n + 1 && n > 2 { n - 1 } else { n };
+        let p = st.pf.as_mut().unwrap();
+        p.mtp_from = end.saturating_sub(mtp::MTP_WIN);
+        p.tail_from = cu::act_prefill_tail().map_or(0, |n| end.saturating_sub(n));
+        st.stage_slots.retain(|s| s.rows >= n);
+        let mut slot = match st.stage_slots.pop() {
+            Some(s) => s,
+            None => StageSlot::new(n, self.devs)?,
+        };
+        let (m, img, p0, mut hist) = (self.reference.clone(), st.img.clone(), st.pos, st.ple.tokens().to_vec());
+        if hist.len() != p0 {
+            return Err("the n-gram history does not end where the prompt starts".into());
+        }
+        hist.extend(tokens[..n].iter().map(|&t| t as i64));
+        let fill = move || slot.fill(&m, img.as_deref(), &hist, p0, n, 12).map(|_| slot);
+        // SAFETY: the thread borrows the model's files only, which outlive every state; `Under` joins it before the state goes
+        let h = unsafe { std::thread::Builder::new().spawn_unchecked(fill) }.map_err(|x| x.to_string())?;
+        st.under = Some(Under { next: tokens.get(n).copied().unwrap_or(next), tokens: tokens[..n].to_vec(), pos0: p0, rows: vec![], li: 0, ck, stage: Some(h) });
+        Ok(())
+    }
+    fn part_go(&self, st: &mut TpState, left: usize, stop: &mut dyn FnMut() -> bool) -> R<usize> {
+        let mut u = st.under.take().unwrap();
+        if u.staging() && stop() {
+            st.under = Some(u);
+            return Ok(0);
+        }
+        if let Some(h) = u.stage.take() {
+            let slot = h.join().map_err(|_| "the prompt's staging thread panicked")??;
+            u.rows = self.chunk_open(st, &u.tokens, Some(&slot))?;
+            st.stage_slots.push(slot);
+        }
+        let (t, nl) = (u.tokens.len(), self.layers.len());
+        // never more than one layer launched ahead of the cards: whoever comes waits for two at most
+        let mut marks: Vec<[cu::Event; 2]> = vec![];
+        while u.li <= nl {
+            let phase = cu::PrefillPhase::enter(u.pos0 + t <= st.pf.as_ref().unwrap().tail_from);
+            self.chunk_layer(st, u.li, u.pos0, &u.rows, true)?;
+            phase.leave()?;
+            u.li += 1;
+            if u.li <= nl && stop() {
+                self.sync()?;
+                st.under = Some(u);
+                return Ok(0);
+            }
+            let mut m = if marks.len() == 2 { marks.remove(0) } else { [self.event_on(0)?, self.event_on(1)?] };
+            for (c, x) in m.iter_mut().enumerate() {
+                cu::set_device(self.devs[c]).map_err(e)?;
+                x.record().map_err(e)?;
+            }
+            marks.push(m);
+            if marks.len() == 2 {
+                for x in &marks[0] {
+                    x.synchronize().map_err(e)?;
+                }
+            }
+        }
+        self.chunk_close(st, &u.tokens, u.next, u.pos0, &u.rows)?;
+        self.sync()?;
+        if t >= left {
+            st.pf = None;
+            cu::prefill_scratch_release();
+        }
+        self.kv_stage_end(st)?;
+        Ok(t)
+    }
+    fn event_on(&self, c: usize) -> R<cu::Event> {
+        cu::set_device(self.devs[c]).map_err(e)?;
+        cu::Event::new().map_err(e)
+    }
+    /// Drops a chunk that waits in the state: it is what it was before it.
+    pub(crate) fn settle(&self, st: &mut TpState) -> R<()> {
+        let Some(mut u) = st.under.take() else { return Ok(()) };
+        if let Some(h) = u.stage.take() {
+            if let Ok(Ok(slot)) = h.join() {
+                st.stage_slots.push(slot);
+            }
+        }
+        self.sync()?;
+        st.pf = None;
+        cu::prefill_scratch_release();
+        self.restore(st, &u.ck)?;
+        self.kv_stage_end(st)
     }
 
     fn prefill_chunk(&self, st: &mut TpState, tokens: &[u32], next: u32) -> R<()> {
@@ -516,10 +702,22 @@ impl<'a> TpEngine<'a> {
     /// lands, its exchange starts; MoE B; the y exchanges land at the next layer's start of each half. Every
     /// row's arithmetic is the plain path's at chunk size ceil(t / 2) (bitwise).
     fn prefill_chunk_pipe(&self, st: &mut TpState, tokens: &[u32], next: u32, staged: Option<&StageSlot>) -> R<()> {
+        let pos0 = st.pos;
+        let rows = self.chunk_open(st, tokens, staged)?;
+        let phase = cu::PrefillPhase::enter(pos0 + tokens.len() <= st.pf.as_ref().unwrap().tail_from);
+        for li in 0..=self.layers.len() {
+            self.chunk_layer(st, li, pos0, &rows, staged.is_some())?;
+        }
+        phase.leave()?;
+        self.chunk_close(st, tokens, next, pos0, &rows)
+    }
+
+    /// A chunk's rows on their way to the cards, `tokens` in the n-gram history; the row ranges it runs in.
+    fn chunk_open(&self, st: &mut TpState, tokens: &[u32], staged: Option<&StageSlot>) -> R<Vec<(usize, usize)>> {
         let t = tokens.len();
         let pos0 = st.pos;
         let ta = t.div_ceil(2);
-        let rows = [(0usize, ta), (ta, t - ta)];
+        let rows = if t <= one_rows(self.devs) && t <= st.pf.as_ref().unwrap().cap { vec![(0usize, t)] } else { vec![(0usize, ta), (ta, t - ta)] };
         let t_stage = std::time::Instant::now();
         if let Some(slot) = staged {
             for &tok in tokens {
@@ -565,91 +763,176 @@ impl<'a> TpEngine<'a> {
         if std::env::var("WM_PF_TIME").as_deref() == Ok("1") {
             eprintln!("[pf] chunk at {pos0}: {t} rows staged in {:.1} ms", t_stage.elapsed().as_secs_f64() * 1e3);
         }
+        Ok(rows)
+    }
+
+    /// Layer `li` of an open chunk of `rows` at `pos0`; behind the last one what is left of its exchange. `staged`: its rows came through a slot.
+    fn chunk_layer(&self, st: &mut TpState, li: usize, pos0: usize, rows: &[(usize, usize)], staged: bool) -> R<()> {
+        let t = rows.iter().map(|r| r.1).sum::<usize>();
         let k = self.reference.n_used();
         let ne = self.reference.n_expert();
-        let phase = cu::PrefillPhase::enter(pos0 + t <= st.pf.as_ref().unwrap().tail_from);
         let nl = self.layers.len();
         let tap_end = st.pf.as_ref().map_or(0, |p| if p.mtp_from > 0 { p.mtp_from + mtp::MTP_WIN } else { 0 });
-        for li in 0..=nl {
+        // AQ12: from `first` on (behind the last n-gram block, which needs every row's streams) each card keeps the residual streams of its own share of the rows
+        let first = self.layers.iter().rposition(|l| l[0].ple.is_some()).unwrap_or(0);
+        let splits = st.pf.as_ref().unwrap().half.as_ref().unwrap().x.splits() && gr_split_on() && gr_fuse() && !gr_rows_on() && self.layers.iter().all(|l| l.iter().all(|l| l.attn_hc.planes && l.ffn_hc.planes));
+        let share = |n: usize| if splits && n >= GR_SPLIT_ROWS { Some(n.div_ceil(2)) } else { None };
+        let own = |c: usize, n: usize, cut: Option<usize>| match cut {
+            Some(m) if c == 0 => (0, m),
+            Some(m) => (m, n - m),
+            None => (0, n),
+        };
+        let drafter = li == nl && self.has_mtp() && st.mtp.is_some();
+        {
             let p = st.pf.as_mut().unwrap();
-            let PfState { sc, half, offs, perm, inj, gr, qsa, dense, .. } = p;
+            let PfState { sc, half, offs, perm, inj, gr, qsa, dense, mtp_from, .. } = p;
             let hf = half.as_mut().unwrap();
-            // mixer phase per half (after the previous layer's y exchange of that half lands)
-            for (h, &(_, n)) in rows.iter().enumerate() {
-                if li > 0 {
-                    let (a, b) = if h == 0 { sc.split_at_mut(1) } else { hf.sc.split_at_mut(1) };
-                    hf.x.finish(h, &mut a[0].y, &mut b[0].y, n * D).map_err(e)?;
+            // mixer phase per half (after the previous layer's y exchange of that half lands). Split: the GatedResiduals of both halves first, so that x crosses
+            // while the other half computes
+            let split = li >= first && rows.iter().all(|r| share(r.1).is_some());
+            let order: Vec<(usize, bool)> = if split { (0..rows.len()).map(|h| (h, true)).chain((0..rows.len()).map(|h| (h, false))).collect() } else { (0..rows.len()).flat_map(|h| [(h, true), (h, false)]).collect() };
+            for &(h, norm) in &order {
+                let n = rows[h].1;
+                if norm {
+                    let cut = if split { share(n) } else { None };
+                    let was = if split && li > first { cut } else { None }; // the rows whose streams each card holds so far
+                    if li > 0 {
+                        let (a, b) = if h == 0 { sc.split_at_mut(1) } else { hf.sc.split_at_mut(1) };
+                        match was {
+                            Some(m) => hf.x.finish_split(h, &mut a[0].y, &mut b[0].y, m * D, n * D).map_err(e)?,
+                            None => hf.x.finish(h, &mut a[0].y, &mut b[0].y, n * D).map_err(e)?,
+                        }
+                        for c in 0..2 {
+                            // E112: fused into the attention GatedResidual below when nothing (PLE) touches h in between
+                            if li < nl && self.layers[li][c].ple.is_none() && gr_fuse() {
+                                continue;
+                            }
+                            cu::set_device(self.devs[c]).map_err(e)?;
+                            let (s, ij) = if h == 0 { (&mut sc[c], &inj[c]) } else { (&mut hf.sc[c], &hf.inj[c]) };
+                            let (r0, m) = own(c, n, was);
+                            cu::hc_inject_rows(&mut s.h.slice_mut(r0 * H, m * H), &s.y.slice(r0 * D, m * D), &ij.slice(r0 * 4, m * 4), m).map_err(e)?;
+                        }
+                    }
+                    if li == nl {
+                        if let (Some(m), true) = (was, drafter && (!mtp::ring_on() || pos0 + rows[h].0 + n > *mtp_from)) {
+                            // the drafter's prompt pass runs on card 0 and reads every row's streams
+                            let (a, b) = if h == 0 { sc.split_at_mut(1) } else { hf.sc.split_at_mut(1) };
+                            hf.x.gather(h, &mut a[0].h, &b[0].h, m * H, n * H).map_err(e)?;
+                        }
+                        continue;
+                    }
                     for c in 0..2 {
-                        // E112: fused into the attention GatedResidual below when nothing (PLE) touches h in between
-                        if li < nl && self.layers[li][c].ple.is_none() && gr_fuse() {
-                            continue;
-                        }
                         cu::set_device(self.devs[c]).map_err(e)?;
-                        let (s, ij) = if h == 0 { (&mut sc[c], &inj[c]) } else { (&mut hf.sc[c], &hf.inj[c]) };
-                        cu::hc_inject_rows(&mut s.h, &s.y, ij, n).map_err(e)?;
-                    }
-                }
-                if li == nl {
-                    continue;
-                }
-                for c in 0..2 {
-                    cu::set_device(self.devs[c]).map_err(e)?;
-                    let (l, ls) = (&self.layers[li][c], &mut st.layers[li][c]);
-                    let (s, ij, g) = if h == 0 { (&mut sc[c], &mut inj[c], &mut gr[c]) } else { (&mut hf.sc[c], &mut hf.inj[c], &mut hf.gr[c]) };
-                    if staged.is_some() && li == 0 {
-                        hf.ev[c].x[h].wait().map_err(e)?;
-                        cu::expand_streams(&mut s.h, &s.x, n).map_err(e)?;
-                    }
-                    if let (Some(pb), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
-                        if staged.is_some() {
-                            hf.ev[c].e[h].wait().map_err(e)?;
+                        let (l, ls) = (&self.layers[li][c], &mut st.layers[li][c]);
+                        let (s, ij, g) = if h == 0 { (&mut sc[c], &mut inj[c], &mut gr[c]) } else { (&mut hf.sc[c], &mut hf.inj[c], &mut hf.gr[c]) };
+                        if staged && li == 0 {
+                            hf.ev[c].x[h].wait().map_err(e)?;
+                            cu::expand_streams(&mut s.h, &s.x, n).map_err(e)?;
                         }
-                        let (kr, vr) = (pb.key.rows(), pb.value.rows());
-                        let mut key = s.work.slice_mut(0, n * kr);
-                        gemm_any(&pb.key, &s.emb, &mut s.qx, &mut key, n, false)?;
-                        gemm_any(&pb.value, &s.emb, &mut s.qx, &mut s.o, n, false)?;
-                        if ple_rows_on() && kr == H && vr == D {
-                            cu::ple_rows(&pb.w, ps, &key, &s.o, &mut s.h, &s.pos, n, EPS).map_err(e)?;
-                        } else {
-                            for j in 0..n {
-                                cu::ple_at(&pb.w, ps, &key.slice(j * kr, kr), &s.o.slice(j * vr, vr), &mut s.h.slice_mut(j * H, H), &s.pos.slice(j, 1), EPS).map_err(e)?;
+                        if let (Some(pb), Some(ps)) = (&l.ple, ls.ple.as_mut()) {
+                            if staged {
+                                hf.ev[c].e[h].wait().map_err(e)?;
+                            }
+                            let (kr, vr) = (pb.key.rows(), pb.value.rows());
+                            let mut key = s.work.slice_mut(0, n * kr);
+                            gemm_any(&pb.key, &s.emb, &mut s.qx, &mut key, n, false)?;
+                            gemm_any(&pb.value, &s.emb, &mut s.qx, &mut s.o, n, false)?;
+                            if ple_rows_on() && kr == H && vr == D {
+                                cu::ple_rows(&pb.w, ps, &key, &s.o, &mut s.h, &s.pos, n, EPS).map_err(e)?;
+                            } else {
+                                for j in 0..n {
+                                    cu::ple_at(&pb.w, ps, &key.slice(j * kr, kr), &s.o.slice(j * vr, vr), &mut s.h.slice_mut(j * H, H), &s.pos.slice(j, 1), EPS).map_err(e)?;
+                                }
                             }
                         }
+                        let fused = li > 0 && l.ple.is_none() && gr_fuse();
+                        if cut.is_some() {
+                            let (r0, m) = own(c, n, cut);
+                            gr_chunk_own(&l.attn_hc, s, g, ij, r0, m, if fused { Some(true) } else { None })?;
+                        } else if fused {
+                            gr_chunk_inj(&l.attn_hc, s, g, ij, n, true)?;
+                        } else {
+                            gr_chunk(&l.attn_hc, s, g, ij, n)?;
+                        }
                     }
-                    if li > 0 && l.ple.is_none() && gr_fuse() {
-                        gr_chunk_inj(&l.attn_hc, s, g, ij, n, true)?;
-                    } else {
-                        gr_chunk(&l.attn_hc, s, g, ij, n)?;
+                    if let Some(m) = cut {
+                        let (a, b) = if h == 0 { sc.split_at_mut(1) } else { hf.sc.split_at_mut(1) };
+                        hf.x.share(h, &mut a[0].x, &mut b[0].x, m * D, n * D).map_err(e)?;
                     }
-                    if c == 0 {
-                        tap_dump(li, pos0 + rows[h].0, n, &s.x, tap_end)?;
+                } else if li < nl {
+                    if split {
+                        hf.x.shared(h).map_err(e)?;
                     }
-                    self.mixer_chunk(l, ls, s, qsa[c].as_mut(), dense[c].as_mut(), n, st.kv_stage.get_mut(c), li, pos0 + rows[h].0, (pos0, pos0 + t))?;
+                    for c in 0..2 {
+                        cu::set_device(self.devs[c]).map_err(e)?;
+                        let (l, ls) = (&self.layers[li][c], &mut st.layers[li][c]);
+                        let s = if h == 0 { &mut sc[c] } else { &mut hf.sc[c] };
+                        if c == 0 {
+                            tap_dump(li, pos0 + rows[h].0, n, &s.x, tap_end)?;
+                        }
+                        self.mixer_chunk(l, ls, s, qsa[c].as_mut(), dense[c].as_mut(), n, st.kv_stage.get_mut(c), li, pos0 + rows[h].0, (pos0, pos0 + t))?;
+                    }
+                    let (a, b) = if h == 0 { sc.split_at(1) } else { hf.sc.split_at(1) };
+                    match share(n) {
+                        Some(m) if split => hf.x.start_split(h, &a[0].o, &b[0].o, m * D, n * D).map_err(e)?,
+                        _ => hf.x.start(h, &a[0].o, &b[0].o, n * D).map_err(e)?,
+                    }
                 }
-                let (a, b) = if h == 0 { sc.split_at(1) } else { hf.sc.split_at(1) };
-                hf.x.start(h, &a[0].o, &b[0].o, n * D).map_err(e)?;
             }
             if li == nl {
-                break;
+                return Ok(());
             }
             // MoE phase per half
-            for (h, &(_, n)) in rows.iter().enumerate() {
-                {
-                    let (a, b) = if h == 0 { sc.split_at_mut(1) } else { hf.sc.split_at_mut(1) };
-                    hf.x.finish(h, &mut a[0].o, &mut b[0].o, n * D).map_err(e)?;
+            for &(h, norm) in &order {
+                let n = rows[h].1;
+                let cut = if split { share(n) } else { None };
+                if norm {
+                    {
+                        let (a, b) = if h == 0 { sc.split_at_mut(1) } else { hf.sc.split_at_mut(1) };
+                        match cut {
+                            Some(m) => hf.x.finish_split(h, &mut a[0].o, &mut b[0].o, m * D, n * D).map_err(e)?,
+                            None => hf.x.finish(h, &mut a[0].o, &mut b[0].o, n * D).map_err(e)?,
+                        }
+                    }
+                    for c in 0..2 {
+                        cu::set_device(self.devs[c]).map_err(e)?;
+                        let l = &self.layers[li][c];
+                        let (s, ij, g) = if h == 0 { (&mut sc[c], &mut inj[c], &mut gr[c]) } else { (&mut hf.sc[c], &mut hf.inj[c], &mut hf.gr[c]) };
+                        let (r0, m) = own(c, n, cut);
+                        if cut.is_some() {
+                            gr_chunk_own(&l.ffn_hc, s, g, ij, r0, m, Some(false))?;
+                        } else {
+                            gr_chunk_inj(&l.ffn_hc, s, g, ij, n, false)?;
+                        }
+                    }
+                    if let Some(m) = cut {
+                        let (a, b) = if h == 0 { sc.split_at_mut(1) } else { hf.sc.split_at_mut(1) };
+                        hf.x.share(h, &mut a[0].x, &mut b[0].x, m * D, n * D).map_err(e)?;
+                    }
+                } else {
+                    if split {
+                        hf.x.shared(h).map_err(e)?;
+                    }
+                    for c in 0..2 {
+                        cu::set_device(self.devs[c]).map_err(e)?;
+                        let l = &self.layers[li][c];
+                        let s = if h == 0 { &mut sc[c] } else { &mut hf.sc[c] };
+                        moe_chunk(l, s, &mut offs[c], &mut perm[c], n, k, ne, (li, c, pos0 + rows[h].0))?;
+                    }
+                    let (a, b) = if h == 0 { sc.split_at(1) } else { hf.sc.split_at(1) };
+                    match cut {
+                        Some(m) => hf.x.start_split(h, &a[0].y, &b[0].y, m * D, n * D).map_err(e)?,
+                        None => hf.x.start(h, &a[0].y, &b[0].y, n * D).map_err(e)?,
+                    }
                 }
-                for c in 0..2 {
-                    cu::set_device(self.devs[c]).map_err(e)?;
-                    let l = &self.layers[li][c];
-                    let (s, ij, g) = if h == 0 { (&mut sc[c], &mut inj[c], &mut gr[c]) } else { (&mut hf.sc[c], &mut hf.inj[c], &mut hf.gr[c]) };
-                    gr_chunk_inj(&l.ffn_hc, s, g, ij, n, false)?;
-                    moe_chunk(l, s, &mut offs[c], &mut perm[c], n, k, ne, (li, c, pos0 + rows[h].0))?;
-                }
-                let (a, b) = if h == 0 { sc.split_at(1) } else { hf.sc.split_at(1) };
-                hf.x.start(h, &a[0].y, &b[0].y, n * D).map_err(e)?;
             }
         }
-        phase.leave()?;
+        Ok(())
+    }
+
+    /// The end of a chunk whose layers have all run: the position, and the drafter's rows.
+    fn chunk_close(&self, st: &mut TpState, tokens: &[u32], next: u32, pos0: usize, rows: &[(usize, usize)]) -> R<()> {
+        let t = tokens.len();
         st.pos = pos0 + t;
         st.ple.pos = st.pos.saturating_sub(1);
         let (lo, hi) = if mtp::ring_on() { (st.pf.as_ref().unwrap().mtp_from, usize::MAX) } else { (0, cu::ATTN_MAX_CTX) };
@@ -1140,12 +1423,13 @@ fn gemm_any(m: &DevMat, x: &DeviceBuffer<f32>, qx: &mut Qx, y: &mut DeviceBuffer
 }
 
 /// T109, evaluation only: `WM_TAP_DUMP=<file>` appends the mixer inputs a DFlash2 drafter reads (layers 20, 24, 28, 32, 36) of every prompt row:
-/// i32 layer, first position, rows, then rows x 2048 f32. `WM_TAP_LAST=<n>`: only halves that reach into the last n rows of the prompt.
+/// i32 layer, first position, rows, then rows x 2048 f32. `WM_TAP_LAST=<n>`: only halves that reach into the last n rows of the prompt;
+/// `WM_TAP_ALL=1`: every layer.
 fn tap_dump(li: usize, p0: usize, n: usize, x: &DeviceBuffer<f32>, end: usize) -> R<()> {
     static F: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
     let Some(f) = F.get_or_init(|| std::env::var("WM_TAP_DUMP").ok().and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()).map(std::sync::Mutex::new)) else { return Ok(()) };
     let last = std::env::var("WM_TAP_LAST").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
-    if !matches!(li, 20 | 24 | 28 | 32 | 36) || (p0 + n).saturating_add(last) <= end {
+    if !(matches!(li, 20 | 24 | 28 | 32 | 36) || std::env::var("WM_TAP_ALL").is_ok()) || (p0 + n).saturating_add(last) <= end {
         return Ok(());
     }
     use std::io::Write;
@@ -1153,6 +1437,21 @@ fn tap_dump(li: usize, p0: usize, n: usize, x: &DeviceBuffer<f32>, end: usize) -
     let mut b: Vec<u8> = [li as i32, p0 as i32, n as i32].iter().flat_map(|i| i.to_le_bytes()).collect();
     b.extend(v.iter().flat_map(|f| f.to_le_bytes()));
     f.lock().unwrap().write_all(&b).map_err(|x| x.to_string())
+}
+
+/// AQ12: a prompt's GatedResiduals split by rows between the cards, NVLink only (`WM_PF_GRSPLIT=0` reverts); pieces of fewer rows stay whole.
+fn gr_split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cu::on("WM_PF_GRSPLIT"))
+}
+const GR_SPLIT_ROWS: usize = 128;
+/// AQ12: rows r0 .. r0 + m of a chunk's GatedResidual, with `gr_chunk_inj`'s injection of `sc.y` (`Some(true)`) or `sc.o` first. The same bits as those rows of the whole.
+fn gr_chunk_own(g: &Gr, sc: &mut PrefillScratch, s: &mut cu::GrChunk, inj: &mut DeviceBuffer<f32>, r0: usize, m: usize, from_y: Option<bool>) -> R<()> {
+    let (h, x, inj) = (&mut sc.h.slice_mut(r0 * H, m * H), &mut sc.x.slice_mut(r0 * D, m * D), &mut inj.slice_mut(r0 * 4, m * 4));
+    match from_y {
+        Some(y) => cu::gr_chunk_inj(h, &(if y { &sc.y } else { &sc.o }).slice(r0 * D, m * D), &g.norm, &g.down, &g.up, g.inject.as_ref(), s, x, inj, m, EPS).map_err(e),
+        None => cu::gr_chunk(h, &g.norm, &g.down, &g.up, g.inject.as_ref(), s, x, inj, m, EPS).map_err(e),
+    }
 }
 
 /// GatedResidual over the chunk: GEMM form (planes weights; `WM_PREFILL_GR=rows` reverts to sub-batches of 8).

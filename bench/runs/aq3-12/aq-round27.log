@@ -1,0 +1,15 @@
+### the drafter behind a split prompt 21:55:54
+30 replies: tokens the same 30, drafts made and kept the same 30; kept 1801 of 2427 against 1801 of 2427; lengths [104, 390, 521, 780, 804, 848, 1090, 1221, 1480, 1548, 2104, 2390, 2521, 2780, 2848]
+### checks 21:57:44
+alone: 24 of 24 rows behind the prompt with the same bits, the other conversation 0 of 0; 1384 ms in 2 calls, the longest 929.7
+disturbed: 24 of 24 rows behind the prompt with the same bits, the other conversation 84 of 84; 1291 ms in 84 calls, the longest 59.5
+disturbed, as a job: 24 of 24 rows behind the prompt with the same bits, the other conversation 86 of 86; 1297 ms in 86 calls, the longest 59.4
+dropped once, as a job: 24 of 24 rows behind the prompt with the same bits, the other conversation 108 of 108; 1746 ms in 108 calls, the longest 58.6
+window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33)
+rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3)
+mixed with single tokens and 7 restores: 60/60 kept rows bitwise equal over 37 steps
+['WM_PF_ONE=0'] ALL SAME
+### Atomic Q8, old and new without tensor cores 21:59:50
+before replies 42174029 same as the first arm: 6 of 6
+now replies 3205731020 same as the first arm: 0 of 6
+### END 22:03:22

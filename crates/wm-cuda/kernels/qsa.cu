@@ -820,22 +820,29 @@ __global__ void __launch_bounds__(128) prep3_k(float* __restrict__ q, const floa
     const float y = norm_rope3(x, key ? kn : qn, key ? g0 : p, rope_dims, base, eps, sh, buf, cs);
     if (key) comp[(size_t) (g0 / GRP) * IHD + d] = __float2half_rn(y); else qh[d] = y;
 }
-// T104 (`WM_QSA_V3` forces it off (0) or on, unset: on from sm_75, never measured on a P5000): decode windows of up to 6 rows with BF16 weights and f16 keys. The selection is the critical path of an attention layer once
+// T104 (`WM_QSA_V3` forces it off (0) or on, unset: on from sm_75, never measured on a P5000): decode windows of up to 8 rows (AQ11, before: 6, `WM_QSA_V3_ROWS`) with BF16 weights and f16 keys. The selection is the critical path of an attention layer once
 // the context is long: it waits for loads one at a time, on 2-18 of 72 SMs.
 inline bool v3_on(int t, int wf32) {
     static const bool on = [] { const char* e = std::getenv("WM_QSA_V3"); return e ? e[0] != '0' : wm_cc() >= 75; }();
-    return on && t <= 6 && !wf32 && qsa_comp16_host();
+    static const int most = [] { const char* e = std::getenv("WM_QSA_V3_ROWS"); return e ? atoi(e) : 8; }();
+    return on && t <= most && t <= 8 && !wf32 && qsa_comp16_host();
 }
 void mv3(const void* W, const float* x, int x_stride, float* y, int R, const int* pos, int t, int ring, int sparse_only, int b, cudaStream_t s) {
     const int g = R * 32 / b;
     const uint16_t* w = (const uint16_t*) W;
+    if (t > 6) {   // AQ11: x of 8 rows is 64 KB, a block has 48
+        mv3(W, x, x_stride, y, R, pos, 4, ring, sparse_only, b, s);
+        mv3(W, x + (size_t) 4 * x_stride, x_stride, ring ? y : y + (size_t) 4 * R, R, pos + 4, t - 4, ring, sparse_only, b, s);
+        return;
+    }
 #define MV3(T) case T: mv3_k<T><<<g, b, 0, s>>>(w, x, x_stride, y, R, R, pos, ring, sparse_only); break
     switch (t) { MV3(1); MV3(2); MV3(3); MV3(4); MV3(5); MV3(6); }
 #undef MV3
 }
 void score_topk3(const float* q, const float* comp, float* gs, int gs_stride, int* sel, const int* pos, int t, cudaStream_t s) {
 #define SC3(RT) score3_k<RT><<<dim3((gs_stride + 127) / 128, (t + RT - 1) / RT), 128, 0, s>>>(q, (const __half*) comp, gs, gs_stride, pos, t)
-    if (t >= 3) SC3(4); else if (t == 2) SC3(2); else SC3(1);
+    static const int wide = [] { const char* e = std::getenv("WM_QSA_SC8"); return e ? atoi(e) : 5; }();
+    if (t >= wide) SC3(8); else if (t >= 3) SC3(4); else if (t == 2) SC3(2); else SC3(1);
 #undef SC3
     if (gs_stride <= MB * 1024) topk3_k<<<t, 1024, 0, s>>>(gs, gs_stride, sel, pos);
     else qsa_topk2_k<<<t, 1024, 0, s>>>(gs, gs_stride, sel, pos);
@@ -993,12 +1000,12 @@ extern "C" int wm_mrope_set_qsa(const int* tab) {
     return (int) cudaMemcpyToSymbol(g_mrope, &tab, sizeof(tab));
 }
 
-// T104: the chain of wm_qsa_keys and wm_qsa_select for a decode window (t <= 6, BF16 weights, f16 keys) in four launches
+// T104: the chain of wm_qsa_keys and wm_qsa_select for a decode window (t <= 8, BF16 weights, f16 keys) in four launches, five from 7 rows on
 static int qsa_window3(const void* wk, const void* wq, const float* kn, const float* qn, const float* x, int x_stride, float* raw, float* comp, float* qbuf, float* gs, int gs_stride, int* sel,
                        const int* pos, int t, int rope_dims, float base, float eps, cudaStream_t s) {
     const uint16_t *k = (const uint16_t*) wk, *q = (const uint16_t*) wq;
-#define PJ(T) case T: proj3_k<T><<<(IHD + IH * IHD) * 32 / 256, 256, 0, s>>>(k, q, x, x_stride, raw, qbuf, pos); break
-    switch (t) { PJ(1); PJ(2); PJ(3); PJ(4); PJ(5); PJ(6); }
+#define PJ(T) case T: proj3_k<T><<<(IHD + IH * IHD) * 32 / 256, 256, 0, s>>>(k, q, x + (size_t) j * x_stride, x_stride, raw, qbuf + (size_t) j * IH * IHD, pos + j); break
+    for (int j = 0; j < t; j += t > 6 ? 4 : t) switch (t > 6 ? min(4, t - j) : t) { PJ(1); PJ(2); PJ(3); PJ(4); PJ(5); PJ(6); }   // AQ11: x of 8 rows is 64 KB, a block has 48
 #undef PJ
     prep3_k<<<dim3(IH + 1, t), IHD, 0, s>>>(qbuf, qn, raw, (__half*) comp, kn, pos, rope_dims, base, eps);
     score_topk3(qbuf, comp, gs, gs_stride, sel, pos, t, s);

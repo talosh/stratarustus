@@ -1,0 +1,7 @@
+400 tokens half / one rows with the same bits [True, True, True, True, True, True, True, True] largest difference 0.00e+00
+400 tokens one / oneb rows with the same bits [True, True, True, True, True, True, True, True] largest difference 0.00e+00
+400 tokens one / nomtp rows with the same bits [True, True, True, True, True, True, True, True] largest difference 0.00e+00
+2304 tokens half / one rows with the same bits [True, True, True, True, True, True, True, True] largest difference 0.00e+00
+2304 tokens one / oneb rows with the same bits [True, True, True, True, True, True, True, True] largest difference 0.00e+00
+2304 tokens one / nomtp rows with the same bits [True, True, True, True, True, True, True, True] largest difference 0.00e+00
+done

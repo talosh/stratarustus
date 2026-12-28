@@ -1,0 +1,24 @@
+### same text beside a job, job against itself 19:53:12
+copy=0 edit-heapq   beside edit-ab      reply same, job as alone same (job alone against a reply: DIFFERENT) |  296 t/s alone,  176 beside
+copy=0 edit-ab      beside edit-copyrs  reply same, job as alone same (job alone against a reply: DIFFERENT) |  252 t/s alone,  134 beside
+copy=0 edit-copyrs  beside json-fix     reply same, job as alone same (job alone against a reply: same) |  259 t/s alone,  155 beside
+copy=0 json-fix     beside explain      reply same, job as alone same (job alone against a reply: DIFFERENT) |  449 t/s alone,  305 beside
+copy=0 explain      beside essay        reply same, job as alone same (job alone against a reply: DIFFERENT) |  293 t/s alone,  171 beside
+copy=0 essay        beside newcode      reply same, job as alone same (job alone against a reply: DIFFERENT) |  226 t/s alone,  135 beside
+copy=0 newcode      beside edit-heapq   reply same, job as alone same (job alone against a reply: same) |  314 t/s alone,  152 beside
+copy=1 edit-heapq   beside edit-ab      reply same, job as alone same (job alone against a reply: DIFFERENT) |  433 t/s alone,  274 beside
+copy=1 edit-ab      beside edit-copyrs  reply same, job as alone same (job alone against a reply: DIFFERENT) |  461 t/s alone,  288 beside
+copy=1 edit-copyrs  beside json-fix     reply same, job as alone same (job alone against a reply: same) |  473 t/s alone,  299 beside
+copy=1 json-fix     beside explain      reply same, job as alone same (job alone against a reply: DIFFERENT) |  406 t/s alone,  290 beside
+copy=1 explain      beside essay        reply same, job as alone same (job alone against a reply: DIFFERENT) |  291 t/s alone,  173 beside
+copy=1 essay        beside newcode      reply same, job as alone same (job alone against a reply: DIFFERENT) |  228 t/s alone,  137 beside
+copy=1 newcode      beside edit-heapq   reply same, job as alone same (job alone against a reply: same) |  311 t/s alone,  173 beside
+JS mode=FULL_SPEED fg=345 pool=28:3147 jobs=0 share=0.25 chunk=512 free=7779,7787 slices=1924 adopted=0 failed=0 joint=1031
+ALL SAME
+### a job reads: old slices, waiting chunks 19:55:21
+WM_PF_PARTS=0                                first token alone  178 ms, beside  267 (longest  336) | reply beside 336.1 t/s, gap  207 ms, job 10.75 s | job alone 7.90 s
+WM_BG_LONG=1024                              first token alone  145 ms, beside  202 (longest  203) | reply beside 333.8 t/s, gap  151 ms, job 8.64 s | job alone 7.10 s
+WM_BG_LONG=2048                              first token alone  136 ms, beside  219 (longest  229) | reply beside 332.8 t/s, gap  150 ms, job 7.92 s | job alone 6.36 s
+WM_BG_LONG=4096                              first token alone  135 ms, beside  248 (longest  251) | reply beside 346.0 t/s, gap  105 ms, job 7.54 s | job alone 6.05 s
+WM_BG_LONG=8192                              first token alone  158 ms, beside  238 (longest  247) | reply beside 344.5 t/s, gap   80 ms, job 7.52 s | job alone 6.06 s
+### END 20:17:59

@@ -905,6 +905,23 @@ pub fn copy_h2d_on<T: Copy>(s: *mut c_void, dst: &mut DeviceBuffer<T>, src: &Pin
     ck(unsafe { sys::cudaMemcpyAsync(dst.ptr, (src.ptr as *const u8).add(off * sz) as *const c_void, n * sz, 1, s) })
 }
 
+/// `n` elements from element `off` of `src` to the same place of `dst`, in pieces of a MiB on stream `s`, so that small copies of other streams get in between.
+pub fn copy_d2h_pieces<T: Copy>(dst: &PinnedHost<T>, src: &DeviceBuffer<T>, n: usize, s: *mut c_void) -> Result<()> {
+    assert!(n <= dst.len && n <= src.len);
+    let (sz, mut at) = (std::mem::size_of::<T>(), 0);
+    while at < n * sz {
+        let m = (n * sz - at).min(1 << 20);
+        ck(unsafe { sys::cudaMemcpyAsync((dst.ptr as *mut u8).add(at) as *mut c_void, (src.ptr as *const u8).add(at) as *const c_void, m, 2, s) })?;
+        at += m;
+    }
+    Ok(())
+}
+/// Async device -> device copy of `src` (whole) to element `off` of `dst`, on the default stream.
+pub fn copy_d2d_to<T: Copy>(dst: &DeviceBuffer<T>, off: usize, src: &DeviceBuffer<T>) -> Result<()> {
+    assert!(off + src.len <= dst.len);
+    let sz = std::mem::size_of::<T>();
+    ck(unsafe { sys::cudaMemcpyAsync((dst.ptr as *mut u8).add(off * sz) as *mut c_void, src.ptr, src.len * sz, 3, cur_stream()) })
+}
 /// Async device -> device copy of `src` (whole buffer) into `dst`, on the default stream (capturable).
 pub fn copy_d2d_async<T: Copy>(dst: &mut DeviceBuffer<T>, src: &DeviceBuffer<T>) -> Result<()> {
     assert!(src.len <= dst.len);
@@ -1336,6 +1353,9 @@ pub struct PipeXchg {
     last: [usize; 2],
     /// NV1: over NVLink (`peer_link`) each card copies its partial straight into the other's receive buffer
     peer: bool,
+    /// AQ12, per card and half: a card's share of x is made / has reached the other card
+    made: [[Event; 2]; 2],
+    there: [[Event; 2]; 2],
 }
 const PIPE_NS: usize = 4;
 const PIPE_PIECES: usize = 4;
@@ -1360,7 +1380,14 @@ impl PipeXchg {
         let rv1 = [DeviceBuffer::new(cap)?, DeviceBuffer::new(cap)?];
         let peer = peer_link(devs)?;
         let n_host = if peer { 1 } else { PIPE_NS * cap };
+        let two = |d: i32| -> Result<([Event; 2], [Event; 2])> {
+            set_device(d)?;
+            Ok(([Event::new()?, Event::new()?], [Event::new()?, Event::new()?]))
+        };
+        let ((m0, t0), (m1, t1)) = (two(devs[0])?, two(devs[1])?);
         Ok(PipeXchg {
+            made: [m0, m1],
+            there: [t0, t1],
             devs,
             host: [PinnedHost::new(n_host)?, PinnedHost::new(n_host)?],
             recv: [rv0, rv1],
@@ -1434,6 +1461,93 @@ impl PipeXchg {
                 ck(unsafe { sys::cudaMemcpyAsync(self.recv[c][h].ptr.cast::<f32>().add(a) as *mut c_void, self.host[1 - c].ptr.cast::<f32>().add(off + a) as *const c_void, (b - a) * 4, 1, up) })?;
             }
             self.recvd[c][h].record_on(up)?;
+        }
+        Ok(())
+    }
+    /// Whether the cards can split a prompt's GatedResiduals (AQ12: `start_split`, `share`): over NVLink only.
+    pub fn splits(&self) -> bool {
+        self.peer
+    }
+    /// AQ12: `start` where card 0 needs the sum of the first `cut` values only and card 1 that of the others: each card sends the other's part of its partial.
+    pub fn start_split(&mut self, h: usize, x0: &DeviceBuffer<f32>, x1: &DeviceBuffer<f32>, cut: usize, n: usize) -> Result<()> {
+        assert!(self.peer && h < 2 && cut <= n && n <= self.cap && x0.len() >= n && x1.len() >= n);
+        let (xs, own) = ([x0, x1], [(0, cut), (cut, n)]);
+        for c in 0..2 {
+            set_device(self.devs[c])?;
+            self.prod[c][h].record()?;
+            set_side(true);
+            let down = cur_stream();
+            set_side(false);
+            self.prod[c][h].wait_on(down)?;
+            self.used[1 - c][h].wait_on(down)?;
+            let (a, b) = own[1 - c];
+            // SAFETY: a..b within x, b - a <= cap; ordered by the events as in `start`
+            ck(unsafe { sys::cudaMemcpyPeerAsync(self.recv[1 - c][h].ptr.cast(), self.devs[1 - c], xs[c].ptr.cast::<f32>().add(a).cast_const().cast(), self.devs[c], (b - a) * 4, down) })?;
+            self.sent[c][h][0].record_on(down)?;
+        }
+        Ok(())
+    }
+    /// The end of `start_split`: each card's own part holds the sum.
+    pub fn finish_split(&mut self, h: usize, x0: &mut DeviceBuffer<f32>, x1: &mut DeviceBuffer<f32>, cut: usize, n: usize) -> Result<()> {
+        assert!(self.peer && h < 2 && cut <= n && n <= self.cap && x0.len() >= n && x1.len() >= n);
+        for (c, (x, (a, b))) in [(x0, (0, cut)), (x1, (cut, n))].into_iter().enumerate() {
+            set_device(self.devs[c])?;
+            self.sent[1 - c][h][0].wait()?;
+            self.sent[c][h][0].wait()?;
+            axpy(&mut x.slice_mut(a, b - a), &self.recv[c][h], 1.0, b - a)?;
+            self.used[c][h].record()?;
+        }
+        Ok(())
+    }
+    /// AQ12: card 0 has made the first `cut` values of x, card 1 the others: each writes its part into the other's x. `shared` before x is read. A card's launches
+    /// that read the x before this one come earlier in its main stream, so the copies wait for both cards' streams.
+    pub fn share(&mut self, h: usize, x0: &mut DeviceBuffer<f32>, x1: &mut DeviceBuffer<f32>, cut: usize, n: usize) -> Result<()> {
+        assert!(self.peer && h < 2 && cut <= n && x0.len() >= n && x1.len() >= n);
+        let (xs, own) = ([x0.ptr.cast::<f32>(), x1.ptr.cast::<f32>()], [(0, cut), (cut, n)]);
+        for c in 0..2 {
+            set_device(self.devs[c])?;
+            self.made[c][h].record()?;
+        }
+        for c in 0..2 {
+            set_device(self.devs[c])?;
+            set_side(true);
+            let down = cur_stream();
+            set_side(false);
+            self.made[0][h].wait_on(down)?;
+            self.made[1][h].wait_on(down)?;
+            let (a, b) = own[c];
+            // SAFETY: a..b within both x; ordered by the events
+            ck(unsafe { sys::cudaMemcpyPeerAsync(xs[1 - c].add(a).cast(), self.devs[1 - c], xs[c].add(a).cast_const().cast(), self.devs[c], (b - a) * 4, down) })?;
+            self.there[c][h].record_on(down)?;
+        }
+        Ok(())
+    }
+    /// AQ12: values a..b of card 1's `x1` into card 0's `x0`, before card 0 goes on.
+    pub fn gather(&mut self, h: usize, x0: &mut DeviceBuffer<f32>, x1: &DeviceBuffer<f32>, a: usize, b: usize) -> Result<()> {
+        assert!(self.peer && h < 2 && a <= b && x0.len() >= b && x1.len() >= b);
+        for c in 0..2 {
+            set_device(self.devs[c])?;
+            self.made[c][h].record()?;
+        }
+        set_side(true);
+        let down = cur_stream();
+        set_side(false);
+        self.made[0][h].wait_on(down)?;
+        self.made[1][h].wait_on(down)?;
+        // SAFETY: a..b within both; ordered by the events
+        ck(unsafe { sys::cudaMemcpyPeerAsync(x0.ptr.cast::<f32>().add(a).cast(), self.devs[0], x1.ptr.cast::<f32>().add(a).cast_const().cast(), self.devs[1], (b - a) * 4, down) })?;
+        self.there[1][h].record_on(down)?;
+        for c in 0..2 {
+            set_device(self.devs[c])?;
+            self.there[1][h].wait()?;
+        }
+        Ok(())
+    }
+    pub fn shared(&mut self, h: usize) -> Result<()> {
+        for c in 0..2 {
+            set_device(self.devs[c])?;
+            self.there[0][h].wait()?;
+            self.there[1][h].wait()?;
         }
         Ok(())
     }
@@ -3070,8 +3184,9 @@ pub fn moe_down_q8(ex: &DeviceBuffer<u8>, blob: usize, ids: &DeviceBuffer<i32>, 
     assert!(ids.len() >= t * k && w.len() >= t * k && a.len() >= t * k * ff && y.len() >= t * dim && blob == 3 * ff * dim / 32 * 34 && ex.len() % blob == 0);
     ck(unsafe { sys::wm_moe_down_q8(ex.ptr, blob, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream()) })
 }
-/// AQ5: `n_exp` Q8_0 experts as the windows' and the prompt's kernels read them: per expert the codes of gate, up and down, then their fp16 scales.
-pub fn q8_experts(parts: [&[u8]; 3], n_exp: usize) -> (Vec<u8>, usize) {
+/// AQ5: `n_exp` Q8_0 experts as the windows' and the prompt's kernels read them: per expert the codes of gate, up and down, then their fp16 scales, those of blocks a quarter row
+/// apart together (q8_layout.cuh). Rows of gate and up have `dim` codes, those of down `ff`.
+pub fn q8_experts(parts: [&[u8]; 3], n_exp: usize, dim: usize, ff: usize) -> (Vec<u8>, usize) {
     let blob = parts.iter().map(|p| p.len() / n_exp).sum::<usize>();
     let codes = blob / 34 * 32;
     let mut all = vec![0u8; blob * n_exp];
@@ -3081,13 +3196,16 @@ pub fn q8_experts(parts: [&[u8]; 3], n_exp: usize) -> (Vec<u8>, usize) {
             sc.spawn(move || {
                 for (j, o) in out.chunks_exact_mut(blob).enumerate() {
                     let (q, d) = o.split_at_mut(codes);
-                    let blocks = parts.iter().flat_map(|p| {
-                        let n = p.len() / n_exp;
-                        p[(i * per + j) * n..][..n].chunks_exact(34)
-                    });
-                    for ((b, q), d) in blocks.zip(q.chunks_exact_mut(32)).zip(d.chunks_exact_mut(2)) {
-                        d.copy_from_slice(&b[..2]);
-                        q.copy_from_slice(&b[2..]);
+                    let mut at = 0;
+                    for (p, k) in parts.iter().zip([dim, dim, ff]) {
+                        let (n, s) = (p.len() / n_exp, k / 32); // s: blocks of a row
+                        for row in p[(i * per + j) * n..][..n].chunks_exact(s * 34) {
+                            for (x, b) in row.chunks_exact(34).enumerate() {
+                                q[32 * (at + x)..][..32].copy_from_slice(&b[2..]);
+                                d[2 * (at + x % (s / 4) * 4 + x / (s / 4))..][..2].copy_from_slice(&b[..2]);
+                            }
+                            at += s;
+                        }
                     }
                 }
             });

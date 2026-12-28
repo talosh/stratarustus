@@ -1,0 +1,71 @@
+### jobs read as replies do 20:18:00
+copy=0 edit-heapq   beside edit-ab      reply same, job as alone same (job alone against a reply: same) |  276 t/s alone,  164 beside
+copy=0 edit-ab      beside edit-copyrs  reply same, job as alone same (job alone against a reply: same) |  252 t/s alone,  137 beside
+copy=0 edit-copyrs  beside json-fix     reply same, job as alone same (job alone against a reply: same) |  242 t/s alone,  149 beside
+copy=0 json-fix     beside explain      reply same, job as alone same (job alone against a reply: DIFFERENT) |  446 t/s alone,  305 beside
+copy=0 explain      beside essay        reply same, job as alone same (job alone against a reply: same) |  292 t/s alone,  169 beside
+copy=0 essay        beside newcode      reply same, job as alone same (job alone against a reply: same) |  221 t/s alone,  126 beside
+copy=0 newcode      beside edit-heapq   reply same, job as alone same (job alone against a reply: same) |  312 t/s alone,  148 beside
+copy=1 edit-heapq   beside edit-ab      reply same, job as alone same (job alone against a reply: same) |  452 t/s alone,  267 beside
+copy=1 edit-ab      beside edit-copyrs  reply same, job as alone same (job alone against a reply: same) |  483 t/s alone,  297 beside
+copy=1 edit-copyrs  beside json-fix     reply same, job as alone same (job alone against a reply: same) |  485 t/s alone,  306 beside
+copy=1 json-fix     beside explain      reply same, job as alone same (job alone against a reply: DIFFERENT) |  392 t/s alone,  274 beside
+copy=1 explain      beside essay        reply same, job as alone same (job alone against a reply: same) |  284 t/s alone,  161 beside
+copy=1 essay        beside newcode      reply same, job as alone same (job alone against a reply: same) |  220 t/s alone,  126 beside
+copy=1 newcode      beside edit-heapq   reply same, job as alone same (job alone against a reply: same) |  309 t/s alone,  171 beside
+JS mode=FULL_SPEED fg=245 pool=28:3047 jobs=0 share=0.25 chunk=512 free=7797,7805 slices=1352 adopted=0 failed=0 joint=675
+ALL SAME
+### windows 20:23:56
+window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33)
+rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3)
+mixed with single tokens and 7 restores: 60/60 kept rows bitwise equal over 37 steps
+window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33)
+rollback: 60/60 kept rows bitwise equal over 29 windows (keep 1/2/3/4: 10/10/6/3)
+mixed with single tokens and 7 restores: 60/60 kept rows bitwise equal over 37 steps
+### shared windows 20:27:34
+may share windows: true
+89 of 89 kept rows as single tokens give them (bits, or the best token), 19 shared windows of 23
+1 + 1 rows: shared 7.91 ms, two windows 11.28 ms
+2 + 2 rows: shared 9.88 ms, two windows 13.39 ms
+### parts 20:31:32
+5999 tokens in chunks of 1024: 1684 ms
+alone: 24 of 24 rows behind the prompt with the same bits, the other conversation 0 of 0; 1720 ms in 6 calls, the longest 320.2
+disturbed: 24 of 24 rows behind the prompt with the same bits, the other conversation 200 of 200; 1656 ms in 2809 calls, the longest 33.0
+disturbed, as a job: 24 of 24 rows behind the prompt with the same bits, the other conversation 200 of 200; 1662 ms in 2791 calls, the longest 33.1
+dropped once, as a job: 24 of 24 rows behind the prompt with the same bits, the other conversation 200 of 200; 1828 ms in 2521 calls, the longest 33.2
+5999 tokens in chunks of 4096: 1584 ms
+alone: 24 of 24 rows behind the prompt with the same bits, the other conversation 0 of 0; 1526 ms in 2 calls, the longest 1024.0
+disturbed: 24 of 24 rows behind the prompt with the same bits, the other conversation 84 of 84; 1455 ms in 84 calls, the longest 65.7
+disturbed, as a job: 24 of 24 rows behind the prompt with the same bits, the other conversation 84 of 84; 1459 ms in 84 calls, the longest 65.7
+dropped once, as a job: 24 of 24 rows behind the prompt with the same bits, the other conversation 108 of 108; 1971 ms in 108 calls, the longest 66.0
+### copies 20:38:51
+# WM_COPY_LOG=1 ./gpu.sh python3 copyq.py $N $Q6 ../runs/aq3-copy2.jsonl 2 500 copy=1 copy=0
+### recorded tokens 20:38:51
+{'greedy/short96': True, 'greedy/mix1500': True, 'greedy/mix4200': True, 'greedy/resume': False, 'greedy/short96_again': True, 'sampled/short96': True, 'sampled/mix1500': True, 'sampled/mix4200': True, 'sampled/resume': False, 'sampled/short96_again': True} DIFFERENT
+### server's background test 20:48:10
+  "with_bg_gaps": {
+   "p50_ms": 0.0,
+   "p95_ms": 13.9,
+   "p99_ms": 42.3,
+   "max_ms": 51.4
+  },
+  "bg_rows_during_fg": 1599,
+  "bg_done": "JDONE i1 0 23999 8029 length",
+  "stat": "JS mode=FULL_SPEED fg=4399 pool=3:23999 jobs=0 share=0.25 chunk=512 free=7903,7913 slices=42 adopted=1 failed=0 joint=0"
+ },
+ "catchup": {
+  "first": "JACK c1 4 0 4000",
+  "second": "JACK c2 4 3999 4300",
+  "reused": 3999,
+  "resume": 4299,
+  "expect_resume": 4299,
+  "second_ms": 166.0
+ },
+ "stop": {
+  "done": "JDONE s1 0 8192 2104 cancel",
+  "fg_after_ok": true,
+  "stat": "JS mode=FULL_SPEED fg=1615 pool=5:8192 jobs=0 share=0.25 chunk=512 free=7903,7913 slices=47 adopted=2 failed=0 joint=0"
+ },
+ "stat_end": "JS mode=FULL_SPEED fg=1615 pool=5:8192 jobs=0 share=0.25 chunk=512 free=7903,7913 slices=47 adopted=2 failed=0 joint=0"
+}
+### END 20:51:53

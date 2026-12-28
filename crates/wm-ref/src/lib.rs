@@ -971,6 +971,50 @@ pub fn ple_prefetch(m: &Model, hist: &[i64], new: &[u32], nth: usize) {
     });
 }
 
+/// AQ7: read the whole PLE table into memory (and into this process' page tables) from a few threads behind the caller's back: a row that is not there costs a
+/// decode step an SSD read, 16 rows a token. Only with room for it: the table and `spare` bytes. Returns the bytes it goes for. The mapping must live as long
+/// as the process.
+pub fn ple_warm(m: &Model, spare: usize) -> Option<usize> {
+    let data = m.layers.iter().find_map(|l| l.ple.as_ref())?.table.data;
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let free = info.lines().find_map(|l| l.strip_prefix("MemAvailable:")?.trim().strip_suffix(" kB")?.parse::<usize>().ok())? << 10;
+    // whole pages inside the table
+    let (a, b) = ((data.as_ptr() as usize).next_multiple_of(4096), (data.as_ptr() as usize + data.len()) & !4095);
+    if free < data.len() + spare || a >= b {
+        return None;
+    }
+    extern "C" {
+        fn madvise(p: *mut std::ffi::c_void, n: usize, advice: i32) -> i32;
+    }
+    const STEP: usize = 16 << 20;
+    let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(a));
+    let (t0, left) = (std::time::Instant::now(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(4)));
+    for _ in 0..4 {
+        let (next, left) = (next.clone(), left.clone());
+        std::thread::spawn(move || {
+            use std::sync::atomic::Ordering::Relaxed;
+            loop {
+                let p = next.fetch_add(STEP, Relaxed);
+                if p >= b {
+                    break;
+                }
+                let n = STEP.min(b - p);
+                // SAFETY: whole pages of a read-only file mapping; MADV_POPULATE_READ (22, Linux 5.14) only reads them
+                if unsafe { madvise(p as *mut _, n, 22) } != 0 {
+                    for q in (p..p + n).step_by(4096) {
+                        // SAFETY: inside the mapped table
+                        std::hint::black_box(unsafe { std::ptr::read_volatile(q as *const u8) });
+                    }
+                }
+            }
+            if left.fetch_sub(1, Relaxed) == 1 {
+                eprintln!("[ple] table in memory: {:.1} GB in {:.1} s", (b - a) as f64 / 1e9, t0.elapsed().as_secs_f64());
+            }
+        });
+    }
+    Some(b - a)
+}
+
 /// The token's concatenated PLE n-gram embedding [16 x 128] for layer `layer` at `st.pos` (the table rows), so an
 /// engine can run the rest of the PLE block on the device. Call `State::push_token` first.
 pub fn ple_embedding(m: &Model, layer: usize, st: &State) -> Option<Vec<f32>> {

@@ -1179,6 +1179,97 @@ fn mtp_accept(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// AQ8: `part-test --tokens-file F --at N,M [--most R] TRUNK PLE`: a prompt of N tokens is read in pieces of R that stop after every layer, while another conversation of
+/// M tokens writes, reads a prompt of its own, and once a piece is dropped half way; both must give the bits of undisturbed runs. Then times.
+fn part_test(args: &[String]) -> Result<(), String> {
+    let (mut files, mut toks, mut at, mut most, mut i) = (vec![], vec![], (6000usize, 3000usize), 2048usize, 0);
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tokens-file" => {
+                i += 1;
+                let s = std::fs::read_to_string(&args[i]).map_err(|e| e.to_string())?;
+                toks = s.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse::<u32>().unwrap()).collect::<Vec<_>>();
+            }
+            "--at" => {
+                i += 1;
+                let v: Vec<usize> = args[i].split(',').filter_map(|x| x.parse().ok()).collect();
+                at = (v[0], v[1]);
+            }
+            "--most" => {
+                i += 1;
+                most = args[i].parse().map_err(|_| "--most")?;
+            }
+            f => files.push(f.to_string()),
+        }
+        i += 1;
+    }
+    let ggufs: Vec<GgufFile> = files.iter().map(|p| GgufFile::open(p).map_err(|e| format!("{p}: {e}"))).collect::<Result<_, _>>()?;
+    let mut en = wm_engine::AnyEngine::load(&ggufs, wm_engine::Placement { split: vec![(0, 0), (1, 21)], resident_experts: true }, Some([0, 1]))?;
+    en.set_taps(false);
+    const GO: usize = 24;
+    const SIDE: usize = 700; // what the other conversation reads in between
+    if toks.len() < at.0 + at.1 + 2 * SIDE + 1200 {
+        return Err("too few tokens".into());
+    }
+    if !en.reads_parts() {
+        return Err("this engine reads no pieces".into());
+    }
+    std::env::set_var("WM_PREFILL_CHUNK", most.to_string());
+    let (ta, tb) = toks.split_at(at.0 + GO + 1);
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    // undisturbed
+    let mut a = en.new_state()?;
+    let t0 = std::time::Instant::now();
+    en.prefill(&mut a, &ta[..at.0 - 1], ta[at.0 - 1])?;
+    en.sync()?;
+    println!("{} tokens in chunks of {most}: {:.0} ms", at.0 - 1, t0.elapsed().as_secs_f64() * 1e3);
+    let want: Vec<Vec<u32>> = (0..GO).map(|i| en.forward(&mut a, ta[at.0 - 1 + i]).map(|r| bits(&r.logits))).collect::<Result<_, _>>()?;
+    drop(a);
+    // the other conversation's bits: tokens one by one, with two prompts in between
+    let other = |en: &wm_engine::AnyEngine, s: &mut wm_engine::AnyState, step: usize, off: &mut usize| -> Result<Vec<u32>, String> {
+        if step % 53 == 52 {
+            en.prefill(s, &tb[*off..*off + SIDE / 2], tb[*off + SIDE / 2])?;
+            *off += SIDE / 2;
+        }
+        *off += 1;
+        en.forward(s, tb[*off - 1]).map(|r| bits(&r.logits))
+    };
+    let start = |en: &wm_engine::AnyEngine| -> Result<wm_engine::AnyState, String> {
+        let mut s = en.new_state()?;
+        en.prefill(&mut s, &tb[..at.1], tb[at.1])?;
+        Ok(s)
+    };
+    let steps = 200;
+    let (mut b, mut off) = (start(&en)?, at.1);
+    let side: Vec<Vec<u32>> = (0..steps).map(|k| other(&en, &mut b, k, &mut off)).collect::<Result<_, _>>()?;
+    drop(b);
+    // in pieces
+    // `bg`: a state as jobs have it, its KV in RAM
+    for (how, bg) in [("alone", false), ("disturbed", false), ("disturbed", true), ("dropped once", true)] {
+        let mut a = if bg { en.new_state_opts(std::env::var("WM_MAX_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(2048), wm_engine::StateOpts::background())? } else { en.new_state()? };
+        let (mut b, mut off, mut k, mut bad) = (start(&en)?, at.1, 0usize, 0usize);
+        en.sync()?;
+        let (mut fed, mut calls, mut own, mut longest, mut dropped) = (0usize, 0usize, 0.0f64, 0.0f64, how != "dropped once");
+        while fed < at.0 - 1 {
+            let t0 = std::time::Instant::now();
+            let got = en.prefill_part(&mut a, &ta[fed..at.0 - 1], ta[at.0 - 1], most, &mut || how != "alone")?.unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            (fed, calls, own, longest) = (fed + got, calls + 1, own + ms, longest.max(ms));
+            if how != "alone" && k < steps {
+                bad += (other(&en, &mut b, k, &mut off)? != side[k]) as usize;
+                k += 1;
+            }
+            if !dropped && got == 0 && en.reading(&a).is_some_and(|r| r.1 * 2 > r.0) {
+                en.settle(&mut a)?;
+                dropped = true;
+            }
+        }
+        let ok = (0..GO).map(|i| en.forward(&mut a, ta[at.0 - 1 + i]).map(|r| bits(&r.logits) == want[i])).collect::<Result<Vec<_>, _>>()?.into_iter().filter(|x| *x).count();
+        println!("{how}{}: {ok} of {GO} rows behind the prompt with the same bits, the other conversation {} of {k}; {own:.0} ms in {calls} calls, the longest {longest:.1}", if bg { ", as a job" } else { "" }, k - bad);
+    }
+    Ok(())
+}
+
 /// AQ4: `joint-test --tokens-file F --at N,M TRUNK PLE`: conversations of N and M tokens go on through shared windows, partly with wrong drafts; every kept
 /// row's logits must be those of single tokens in a state of its own. Then times: shared windows against two separate ones.
 fn joint_test(args: &[String]) -> Result<(), String> {
@@ -1508,6 +1599,7 @@ fn main() -> ExitCode {
         Some("ref-forward") => ref_forward(&args[1..]),
         Some("window-test") => window_test(&args[1..]),
         Some("joint-test") => joint_test(&args[1..]),
+        Some("part-test") => part_test(&args[1..]),
         Some("mtp-accept") => mtp_accept(&args[1..]),
         Some("generate") => generate(&args[1..]),
         Some("--serve") | Some("serve") => serve::serve(&args[1..]),

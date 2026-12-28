@@ -278,12 +278,12 @@ struct TcQ8 {
 };
 struct TcF8 {
     using R = TcQ8;
-    struct Row { const uint8_t *q, *d; };
+    struct Row { const uint8_t *q, *d; int s; };
     static __device__ __forceinline__ Row row(const uint8_t* w1, const uint8_t*, int a, bool gate, int e, int m, int r, int nb, size_t blob) {
         // gate: m = ff rows of nb * 256 codes, a = 1: up; down: m = dim rows of ff, behind 2 ff dim codes
         const size_t at = (size_t) (r + (gate ? (a ? m : 0) : 2 * m)) * nb * 256;
         const uint8_t* x = w1 + (size_t) e * blob;
-        return {x + at, x + blob / 34 * 32 + at / 16};
+        return {x + at, x + blob / 34 * 32 + at / 16, nb * 8};
     }
     static __device__ __forceinline__ void fetch(R& x, const Row& w, int kb, int q, bool ok) {
         if (!ok) {
@@ -292,7 +292,7 @@ struct TcF8 {
         }
 #pragma unroll
         for (int b = 0; b < 8; ++b) {
-            x.D[b] = __ldg((const unsigned short*) w.d + 8 * kb + b);
+            x.D[b] = __ldg((const unsigned short*) w.d + q8_si(8 * kb + b, w.s));
 #pragma unroll
             for (int lq = 0; lq < 2; ++lq) x.W[2 * (b >> 2) + lq][b & 3] = __ldg((const uint32_t*) (w.q + (size_t) kb * 256 + 32 * b + 16 * lq + 4 * q));
         }

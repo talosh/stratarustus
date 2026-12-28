@@ -73,10 +73,10 @@ pub(super) enum Work {
     Gen { q: Req, seq: Vec<u32>, cur: Option<u32>, made: usize, rng: Rng, nd: Drafts, copier: Option<wm_engine::copy::Copier> },
 }
 
-/// AQ4: Qwen4 jobs that write share the foreground's windows (`WM_BG_JOINT=1`; opt-in until it has been measured in use).
+/// AQ4: Qwen4 jobs that write share the foreground's windows (`WM_BG_JOINT=0`: slices of their own; not tried on Pascal, off there).
 fn joint_qwen() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("WM_BG_JOINT").as_deref() == Ok("1"))
+    *V.get_or_init(|| wm_cuda::turing("WM_BG_JOINT"))
 }
 /// What a job wrote with a window `win`: its session holds the rows that count, the job its new tokens; why it ends, if it does.
 fn wrote(held: &mut Vec<u32>, win: &[u32], toks: &[u32], (q, seq, cur, made, copier): (&Req, &mut Vec<u32>, &mut Option<u32>, &mut usize, &mut Option<wm_engine::copy::Copier>), max_ctx: usize) -> Option<&'static str> {
@@ -84,7 +84,7 @@ fn wrote(held: &mut Vec<u32>, win: &[u32], toks: &[u32], (q, seq, cur, made, cop
     held.extend_from_slice(&win[..keep]);
     seq.extend_from_slice(toks);
     if let Some(c) = copier {
-        c.learn(keep - 1);
+        c.learn(keep - 1, win.len() - 1);
         c.push(toks);
     }
     let tok = *toks.last().unwrap();
@@ -666,6 +666,11 @@ impl Server<'_> {
             let Some(f) = free.iter().copied().find(|&f| f < need) else {
                 break free;
             };
+            // the foreground's small prompt scratch costs 15 ms to make again
+            if self.st.as_mut().is_some_and(|st| self.en.shed(st)) {
+                self.en.sync()?;
+                continue;
+            }
             // SC144-9: a parked conversation goes first (it saves a re-read only if it comes back)
             let Some(i) = (0..self.bg.pool.len()).filter(|&i| !self.bg.busy(self.bg.pool[i].id)).min_by_key(|&i| (!self.bg.pool[i].parked, self.bg.pool[i].used)) else {
                 // SC144-7: a promoted foreground KV gives its memory back (it decodes from paged KV until a later
@@ -828,20 +833,28 @@ impl Server<'_> {
         if fed + 1 < n {
             // between foreground tokens: decode's windows where the session allows them (resident KV), else a chunk
             // a piece that can wait after a block needs neither (and a window would drop it)
-            let win = if asked || !use_win || bg.cfg.long > 0 && lang().nemo { None } else { en.short_window(&sess.st) };
+            let parts = !asked && bg.cfg.long > 0 && en.reads_parts();
+            let win = if asked || !use_win || parts { None } else { en.short_window(&sess.st) };
             let b = match win {
                 Some(w) => {
                     let b = (fed + win_n).min(n - 1);
                     en.feed_rows(&mut sess.st, &job.ids[fed..b], job.ids[b], w)?;
                     b
                 }
-                None if !asked && bg.cfg.long > 0 && lang().nemo => {
+                None if parts => {
                     let (rx, pending, quit) = (&self.rx, &mut self.pending, &mut self.quit);
                     // beside a reply after every block; else for a request, or the end of this very job
                     let mut stop = || !idle || poll(rx, pending, quit) || pending.iter().any(|l| !is_job_line(l) || l.trim().strip_prefix("JSTOP ").is_some_and(|v| v.trim() == job.id));
-                    let most = if idle { chunk } else { bg.cfg.long };
-                    let got = en.prefill_part(&mut sess.st, &job.ids[fed..n - 1], most, &mut stop)?.unwrap_or(0);
+                    let most = if idle && lang().nemo { chunk } else { bg.cfg.long };
+                    let got = en.prefill_part(&mut sess.st, &job.ids[fed..n - 1], job.ids[n - 1], most, &mut stop)?.unwrap_or(0);
                     if got == 0 {
+                        // the host still gathers the piece's rows: nothing to run, and no news
+                        if en.staging(&sess.st) {
+                            if idle {
+                                std::thread::sleep(std::time::Duration::from_micros(200));
+                            }
+                            return Ok(());
+                        }
                         let at = fed + en.reading(&sess.st).map_or(0, |r| r.1);
                         self.out.line(&format!("JP {} {at} {n} {:.0}", job.id, job.t0.elapsed().as_secs_f64() * 1e3));
                         return Ok(());
@@ -1053,6 +1066,10 @@ impl Server<'_> {
             && may_run(self.bg.cfg.share, self.bg.fg_s, self.bg.bg_s)
             && t.elapsed().as_secs_f64() * 1e3 < self.bg.cfg.gap_ms
         {
+            // AQ8: the first job's piece waits for the host, not for the cards
+            if self.bg.jobs.front().and_then(|j| self.bg.pool.iter().find(|s| s.id == j.sess)).is_some_and(|s| self.en.staging(&s.st)) {
+                break;
+            }
             self.bg_slice(false);
         }
     }
@@ -1125,7 +1142,7 @@ impl Server<'_> {
             if let Some(s) = self.bg.pool.iter_mut().find(|s| s.id == sid) {
                 let at = s.held.len();
                 match self.en.reading(&s.st) {
-                    Some((t, _)) if at == held && at + t < prompt.len() && common(prompt, &j.ids) >= at + t => match self.en.prefill_part(&mut s.st, &j.ids[at..at + t], t, &mut || false) {
+                    Some((t, _)) if at == held && at + t < prompt.len() && common(prompt, &j.ids) >= at + t => match self.en.prefill_part(&mut s.st, &j.ids[at..at + t], prompt[at + t], t, &mut || false) {
                         Ok(got) => {
                             s.held.extend_from_slice(&j.ids[at..at + got.unwrap_or(0)]);
                             held = s.held.len();

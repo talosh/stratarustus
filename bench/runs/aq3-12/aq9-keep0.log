@@ -1,0 +1,26 @@
+== WM_PF_KEEP=0
+new tokens           64    300
+k0                  110    180
+[mem] before prefill scratch: free MiB 8658 / 8652
+[mem] after prefill scratch: free MiB 8592 / 8586
+[pf] chunk at 20819: 66 rows staged in 0.1 ms
+[pf] 66 rows to 20885: stage 0 ms, scratch 9 ms, run 47 ms, release 9 ms, stage end 0 ms
+[serve] checkpoint at 20885 in 8.1 ms
+[mem] before prefill scratch: free MiB 8650 / 8644
+[mem] after prefill scratch: free MiB 8482 / 8476
+[pf] chunk at 20899: 302 rows staged in 0.1 ms
+[pf] 302 rows to 21201: stage 0 ms, scratch 14 ms, run 104 ms, release 16 ms, stage end 0 ms
+[serve] checkpoint at 21201 in 8.1 ms
+== WM_PF_KEEP=1
+new tokens           64    300
+k1                   91    150
+[mem] before prefill scratch: free MiB 7762 / 7774
+[mem] after prefill scratch: free MiB 7762 / 7774
+[pf] chunk at 20819: 66 rows staged in 0.1 ms
+[pf] 66 rows to 20885: stage 0 ms, scratch 0 ms, run 47 ms, release 0 ms, stage end 0 ms
+[serve] checkpoint at 20885 in 9.2 ms
+[mem] before prefill scratch: free MiB 7754 / 7766
+[mem] after prefill scratch: free MiB 7754 / 7766
+[pf] chunk at 20899: 302 rows staged in 0.1 ms
+[pf] 302 rows to 21201: stage 0 ms, scratch 0 ms, run 102 ms, release 0 ms, stage end 0 ms
+[serve] checkpoint at 21201 in 12.0 ms

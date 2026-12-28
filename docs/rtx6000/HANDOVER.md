@@ -50,7 +50,7 @@ Bitwise unless the row says otherwise: output ids do not depend on them. "Force"
 | `WM_MTP_DEPTH=3` | 5 on sm_70+, 3 on Pascal | `=N` | T041: drafts per window |
 | `WM_MV_AHEAD=1` | **off** | `=1` | T039: router loads issued ahead; +0.1% |
 | `WM_PRE_ROWS=0` | on, sm_75+ | `=1` | T031: window rows gathered while the drafter runs; +0.7% on replies |
-| `WM_QSA_V3=0` | on, sm_75+ | `=1` | T104: decode selection chain rebuilt, up to 6 rows (`1s`: with separate projection launches) |
+| `WM_QSA_V3=0` | on, sm_75+ | `=1` | T104: decode selection chain rebuilt, up to 8 rows (AQ11, `WM_QSA_V3_ROWS`; `1s`: with separate projection launches) |
 | `WM_ATTN_V3=0` | on, sm_75+ | `=1` | T106: attention scores and value sums over the selected positions rebuilt; also in the drafter |
 | `WM_MTP_RULE=0` | on, sm_70+ | `=1` | T110: fitted stop rule for drawn drafts, up to 7. Off as soon as `WM_MTP_MIN_S` or a request's `mtp_min` is set; other texts per seed than the plain cut |
 | `WM_MIX_PUT=0` | on, sm_70+ with NVLink | - | T111: a mixer's output projection fills the exchange slot itself |
@@ -63,7 +63,15 @@ Bitwise unless the row says otherwise: output ids do not depend on them. "Force"
 | `WM_MTP_FUSE=0` | on, sm_70+ | `=1` | T125: about 25 fewer launches and copies per drafter pass |
 | `WM_ROUTER_BF16=1` | **off** | `=1` | T105: router weights kept as BF16 when that is exact; no speed gain, -40 MiB per card |
 | `WM_SPEC_DUMP=<file>` | **off** | - | T102, debugging: draft and model distributions of every verify window, one JSON line each (holds token ids of the reply) |
-| `WM_SHORT_ROWS=0` | 40, all | `=N` | T028: prompt pieces up to N tokens through decode's windows (not bitwise: decode's rounding) |
+| `WM_SHORT_ROWS=0` | 40 (32 with NVLink), all | `=N` | T028, AQ6: prompt pieces up to N tokens through decode's windows (not bitwise: decode's rounding) |
+| `WM_PF_ONE=0` | 1536 with NVLink, else 0 | `=N` | AQ6: a prompt chunk of up to N rows runs in one piece instead of two halves |
+| `WM_PF_GRSPLIT=0` | on with NVLink | - | AQ12: a prompt's GatedResiduals split by rows between the cards (pieces of 128 rows and more) |
+| `WM_CK_LATE=0` | on, sm_70+ | - | AQ10: an answer's checkpoint goes to RAM behind its first token |
+| `WM_PF_SMALL=0` | 1024 with NVLink, else 0 | `=N` | AQ9: the scratch of prompts of up to N rows stays for the next one while 1.5 GiB are free |
+| `WM_PF_PARTS=0` | on, sm_70+ | - | AQ8: a job's prompt waits between layers; `WM_BG_LONG` (16384, at most 4,096 rows are used): rows per chunk, 0: slices as before |
+| `WM_COPY=0` | on, sm_70+ | request key `copy=0/1` | AQ3: drafts copied from the text where it repeats |
+| `WM_BG_JOINT=0` | on, sm_70+ | - | AQ4: a job that writes shares the reply's windows |
+| `WM_PLE_WARM=0` | on, all | - | AQ7: the n-gram table is read into memory from READY on, where it fits |
 | `WM_TAIL_WIN=0` | on, all | - | T028c: the prompt's last tokens and the first answer token in one window |
 | `WM_CK_PIN=0` | on, all | - | T028b: checkpoints in reused pinned memory |
 | `WM_STATE_KEEP=0` | on, all | - | T029: a new conversation empties the state in place |

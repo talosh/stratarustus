@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include "q8_layout.cuh"
 
 namespace {
 constexpr int D = 2048, HC = 4;
@@ -1095,7 +1096,7 @@ __global__ void __launch_bounds__(256) moe_dp4a_k(const uint8_t* __restrict__ w1
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     if constexpr (PL) {
-                        ws[a][r] = __half2float(__ushort_as_half(__ldg((const uint16_t*) sp[a] + kb * 8 + 4 * h + r)));
+                        ws[a][r] = __half2float(__ushort_as_half(__ldg((const uint16_t*) sp[a] + q8_si(kb * 8 + 4 * h + r, k / 32))));
 #pragma unroll
                         for (int c = 0; c < 4; ++c) W[a][r][c] = (int) ld32u(wp[a] + (size_t) kb * 256 + 32 * (4 * h + r) + l0 + 4 * c);
                         continue;

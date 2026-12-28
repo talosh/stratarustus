@@ -70,9 +70,9 @@ const IM_START: u32 = 248045;
 const CKPT_MIN: usize = 0;
 /// T028: prompt pieces of up to this many tokens go through decode's windows (`WM_SHORT_ROWS`; 0: always the prompt pass,
 /// which sets up and releases its scratch around every piece).
-fn short_rows() -> usize {
+fn short_rows(en: &AnyEngine) -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("WM_SHORT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(40))
+    *V.get_or_init(|| std::env::var("WM_SHORT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| en.short_rows()))
 }
 /// T028c: the prompt's last tokens and the first answer token in one window (`WM_TAIL_WIN=0` reverts).
 fn tail_on() -> bool {
@@ -1285,7 +1285,7 @@ impl Server<'_> {
             if cancelled {
                 break;
             }
-            let win = if b - a <= short_rows() && text_only(a, b) && q.feed == 0 { self.en.short_window(&st) } else { None };
+            let win = if b - a <= short_rows(&self.en) && text_only(a, b) && q.feed == 0 { self.en.short_window(&st) } else { None };
             if let Some(w) = win {
                 let held = if b == n - 1 && tail_on() && q.logprobs < 0 && !q.prefill_only && q.max_new > 0 { (b - a).min(w - 1) } else { 0 };
                 if b - held > a {
@@ -1429,7 +1429,12 @@ impl Server<'_> {
             rows.clear();
             eos
         };
-        if emit(self, &[cur], &mut made, &mut seq, &mut rows_lp) {
+        let ended = emit(self, &[cur], &mut made, &mut seq, &mut rows_lp);
+        // AQ10: the first token is out; the prompt's checkpoints go to RAM behind it
+        for c in &self.ckpts {
+            c.send()?;
+        }
+        if ended {
             finish = "stop";
         }
         let mut nd = Drafts::default();
@@ -1552,7 +1557,7 @@ impl Server<'_> {
             drafted += win.len() - 1;
             cur = *toks.last().unwrap();
             if let Some(c) = &mut copier {
-                c.learn(keep - 1);
+                c.learn(keep - 1, win.len() - 1);
                 c.push(&toks);
             }
             if emit(self, &toks, &mut made, &mut seq, &mut rows_lp) {
@@ -1844,6 +1849,10 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         s.bg.cfg.sessions
     ));
     s.out.line(&format!("READY {max_ctx} stop"));
+    // AQ7: from here on nobody waits for the SSD in the middle of a reply (`WM_PLE_WARM=0` reverts)
+    if std::env::var("WM_PLE_WARM").as_deref() != Ok("0") && s.en.reference().and_then(|m| wm_ref::ple_warm(m, 8 << 30)).is_none() {
+        eprintln!("[ple] the table stays on disk: no table, or too little free memory");
+    }
     let mut saved = Instant::now();
     while !s.quit {
         if saved.elapsed().as_secs() >= 300 {

@@ -1,0 +1,14 @@
+### back to checkpoints 20:43:01
+WM_CK_LATE=0             25 of 25 replies as in the first setting, crc 1557314090; rows read again: [9158, 9165, 9167, 9158, 9169, 159, 192, 194, 185, 196, 159, 192, 194, 185, 196, 159, 192, 194, 185, 196, 159, 192, 194, 185, 196]
+WM_CK_LATE=1             25 of 25 replies as in the first setting, crc 1557314090; rows read again: [9158, 9165, 9167, 9158, 9169, 159, 192, 194, 185, 196, 159, 192, 194, 185, 196, 159, 192, 194, 185, 196, 159, 192, 194, 185, 196]
+### first token 20:50:01
+now replies 950610024 same as the first arm: 25 of 25
+late replies 950610024 same as the first arm: 25 of 25
+late replies 950610024 same as the first arm: 25 of 25
+now replies 950610024 same as the first arm: 25 of 25
+new tokens           20     64    100    200    400
+now                57.8   68.6   75.6  101.1  152.8
+now whole            89     99    106    131    186
+late               50.7   61.9   69.0   93.8  146.2
+late whole           89    100    106    131    187
+### END 20:55:18

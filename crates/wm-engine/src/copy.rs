@@ -18,12 +18,16 @@ const REST: f32 = 0.97;
 /// Tokens a copy must be expected to win: rare window sizes also cost a graph and experts that are not in VRAM.
 const MARGIN: f32 = 0.3;
 
-/// What a window costs, in any unit: one with the drafter's drafts, and one of `n` given tokens: `base + row * n`.
+/// What a window costs, in any unit: a usual one with the drafter's drafts, and one of `n` given tokens: `base + row * n`. AQ3: where the drafter runs between
+/// windows and drafts as far as it is sure, one of its own of `d` drafts costs `base + row * (d + 1) + draft * d` (`draft` 0: always `drafted`), and it
+/// brings `yields` times the tokens of `CLASSES`.
 #[derive(Clone, Copy, Debug)]
 pub struct Cost {
     pub drafted: f32,
     pub base: f32,
     pub row: f32,
+    pub draft: f32,
+    pub yields: f32,
 }
 pub struct Copier {
     text: Vec<u32>,
@@ -33,10 +37,24 @@ pub struct Copier {
     cost: Cost,
     /// (right, seen) of first and of later copied tokens, by class
     seen: [[(f32, f32); 2]; CLASSES.len()],
-    /// (tokens, windows) with the drafter's drafts, by class
+    /// (tokens, what they cost) with the drafter's drafts, by class
     drafted: [(f32, f32); CLASSES.len()],
+    /// ... and at all places, for a drafter whose windows differ (`Cost::draft`): text it knows by heart is not worth copying, whatever the match
+    all: (f32, f32),
     /// the class of the last match and how many drafts were copied from it
     open: Option<(usize, usize)>,
+}
+/// `WM_COPY_LOG=1`: a line for every window at a place that has a match; `=dry` leaves them all to the drafter.
+fn log_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_COPY_LOG").is_ok())
+}
+fn dry() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("WM_COPY_LOG").as_deref() == Ok("dry"))
+}
+fn println_log(at: usize, len: usize, copied: usize, drafts: usize, kept: usize) {
+    eprintln!("[copy] at {at} class {len} copied {copied} drafts {drafts} kept {kept}");
 }
 fn hash(t: &[u32]) -> usize {
     let h = t[..LEAST].iter().fold(0u64, |h, &t| (h ^ t as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29));
@@ -44,7 +62,7 @@ fn hash(t: &[u32]) -> usize {
 }
 impl Copier {
     pub fn new(text: &[u32], cost: Cost) -> Copier {
-        let mut c = Copier { text: Vec::with_capacity(text.len() + 4096), head: vec![0; 1 << 18], before: Vec::with_capacity(text.len() + 4096), cost, seen: Default::default(), drafted: Default::default(), open: None };
+        let mut c = Copier { text: Vec::with_capacity(text.len() + 4096), head: vec![0; 1 << 18], before: Vec::with_capacity(text.len() + 4096), cost, seen: Default::default(), drafted: Default::default(), all: (0.0, 0.0), open: None };
         c.push(text);
         c
     }
@@ -88,8 +106,8 @@ impl Copier {
             (right + PRIOR * [CLASSES[class].1, CLASSES[class].2][i]) / (all + PRIOR)
         });
         // a unit of time is worth what the drafter would make of it here
-        let (toks, wins) = self.drafted[class];
-        let rate = (toks + PRIOR * CLASSES[class].3) / (wins + PRIOR) / self.cost.drafted;
+        let (toks, spent) = (self.drafted[class].0 + self.all.0, self.drafted[class].1 + self.all.1);
+        let rate = (toks + PRIOR * CLASSES[class].3 * self.cost.yields) / (spent + PRIOR * self.cost.drafted);
         let (mut most, mut rows) = (MARGIN, 0);
         for &n in sizes.iter().filter(|&&n| n > 1 && at + n - 1 <= self.text.len()) {
             let (mut worth, mut q) = (1.0 - rate * (self.cost.base + self.cost.row * n as f32), p[0]);
@@ -102,17 +120,27 @@ impl Copier {
             }
         }
         self.open = Some((class, rows.max(1) - 1));
-        if rows == 0 {
+        if rows == 0 || dry() {
+            self.open = Some((class, 0));
             return vec![];
         }
         self.text[at..at + rows - 1].to_vec()
     }
-    /// Of the window's drafts, whoever made them, `kept` were right.
-    pub fn learn(&mut self, kept: usize) {
-        let Some((class, n)) = self.open.take() else { return };
+    /// Of the window's `drafts`, whoever made them, `kept` were right.
+    pub fn learn(&mut self, kept: usize, drafts: usize) {
+        let c = &self.cost;
+        let spent = if c.draft == 0.0 { c.drafted } else { c.base + c.row * (drafts + 1) as f32 + c.draft * drafts as f32 };
+        let open = self.open.take();
+        if c.draft > 0.0 && open.is_none_or(|(_, n)| n == 0) {
+            self.all = (self.all.0 * FADE + 1.0 + kept as f32, self.all.1 * FADE + spent);
+        }
+        let Some((class, n)) = open else { return };
+        if log_on() {
+            println_log(self.text.len(), CLASSES[class].0, n, drafts, kept);
+        }
         if n == 0 {
             let d = &mut self.drafted[class];
-            *d = (d.0 * FADE + 1.0 + kept as f32, d.1 * FADE + 1.0);
+            *d = (d.0 * FADE + 1.0 + kept as f32, d.1 * FADE + spent);
             // what misled once gets another chance: the text may have moved from prose to code
             self.seen[class].iter_mut().for_each(|s| *s = (s.0 * REST, s.1 * REST));
             return;
@@ -131,7 +159,7 @@ impl Copier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const COST: Cost = Cost { drafted: 13.6, base: 7.6, row: 1.86 };
+    const COST: Cost = Cost { drafted: 13.6, base: 7.6, row: 1.86, draft: 0.0, yields: 1.0 };
     #[test]
     fn copies_the_longest_match() {
         let mut c = Copier::new(&[7, 1, 2, 3, 4, 5, 6, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 2, 3, 4, 50, 51, 52, 53], COST);
@@ -142,7 +170,7 @@ mod tests {
         c.push(&[5, 6, 90, 91, 92, 93]);
         assert_eq!(c.find().unwrap().1, 10);
         assert_eq!(c.next(&[4, 7]), [94, 95, 96, 97, 98, 99]);
-        c.learn(6);
+        c.learn(6, 6);
         // no window longer than the text that is known
         let mut c = Copier::new(&[1, 2, 3, 1, 2, 3], COST);
         assert_eq!(c.find(), Some((3, 3)));
@@ -159,7 +187,7 @@ mod tests {
         while at + 17 < reply.len() {
             let d = c.next(&[4, 8, 16]);
             let kept = if d.is_empty() { 1 } else { d.iter().zip(&reply[at + 1..]).take_while(|(a, b)| a == b).count() };
-            c.learn(kept);
+            c.learn(kept, d.len());
             c.push(&reply[at + 1..][..kept + 1]);
             at += kept + 1;
             copied += if d.is_empty() { 0 } else { kept };
