@@ -46,7 +46,10 @@ impl Opts {
             edit: env_flag("STRATA_SEAMLESS_EDIT").then(|| include_str!("../../../tools/seamless/server/seamless_memory_edit.md").to_string()),
             leave_out: list("STRATA_SEAMLESS_LEAVE_OUT"),
             notices: list("STRATA_SEAMLESS_NOTICES"),
-            live: env_flag("STRATA_SEAMLESS_LIVE").then(|| include_str!("../../../tools/seamless/server/seamless_memory_live.md").to_string()),
+            live: env_flag("STRATA_SEAMLESS_LIVE").then(|| {
+                let own = std::env::var_os("STRATA_SEAMLESS_LIVE_FILE").and_then(|f| std::fs::read_to_string(f).ok());
+                own.unwrap_or_else(|| include_str!("../../../tools/seamless/server/seamless_memory_live.md").to_string())
+            }),
             lessons: env_usize("STRATA_SEAMLESS_LESSONS", 0).min(90),
         }
     }
@@ -374,6 +377,7 @@ pub fn pin(memory: &str, previous: &str, heads: &[&str]) -> (String, Vec<String>
 /// dropped again, of several versions of one text the last. Returns the old ones put back, and how many new ones became decisions and how many went.
 pub fn pin_said(memory: &str, previous: &str, said: &[HashSet<String>], recs: &[String]) -> (String, Vec<String>, [usize; 2]) {
     let ids: HashSet<&str> = recs.iter().filter_map(|r| r.strip_prefix("[m")?.split_once("] ")).filter(|(_, t)| t.starts_with("user:") || t.starts_with("system:")).map(|r| r.0).collect();
+    let memory = &without_notes(memory, previous, said);
     let told = |new: &str, old: &str| by_user(new, old, said) || bare(new).1.difference(&bare(old).1).any(|id| ids.contains(id.as_str()));
     // one that goes on from an old one holds it only if the user said the rest, else an instruction could be drawn out by anything
     let there = |e: &str, old: &str| bare(e).0 == bare(old).0 || bare(e).0.contains(&bare(old).0) && told(e, old);
@@ -416,6 +420,19 @@ pub fn pin_said(memory: &str, previous: &str, said: &[HashSet<String>], recs: &[
     (if n + copies > 0 { lines.join("\n") } else { memory }, back, [n, copies])
 }
 
+/// NM156: a standing instruction the user gave, with a note of the model's own behind it ("[user, replaces the 180 EUR rule]"), without the note: its words are not the user's,
+/// so the new instruction was taken for the model's and the old one put back. Asked in the conversation, where no record has a number, one update in three writes such notes.
+fn without_notes(memory: &str, previous: &str, said: &[HashSet<String>]) -> String {
+    let old: Vec<String> = entries(previous, &STANDING).into_iter().filter(|e| e.0 && e.1).map(|e| e.2).collect();
+    let line = |(inside, is_entry, t): (bool, bool, String)| {
+        let short = t.trim_end_matches(['.', ' ']).strip_suffix(']').and_then(|x| x.rsplit_once('[')).map(|x| x.0.trim_end()).filter(|x| x.len() > 2);
+        let Some(short) = short.filter(|_| inside && is_entry && !old.contains(&t)) else { return t };
+        let near = old.iter().map(|o| (alike(short, o), o.as_str())).filter(|n| n.0 >= 0.5).max_by(|a, b| a.0.total_cmp(&b.0)).map_or("", |n| n.1);
+        if by_user(short, near, said) && !by_user(&t, near, said) { short.to_string() } else { t }
+    };
+    entries(memory, &STANDING).into_iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
 fn word_set(t: &str) -> HashSet<String> {
     t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
 }
@@ -433,6 +450,12 @@ fn by_user(new: &str, old: &str, said: &[HashSet<String>]) -> bool {
 pub fn said(messages: &[Value], o: &Opts) -> Vec<HashSet<String>> {
     let texts = messages.iter().filter(|m| role(m) == "user").map(|m| o.leave_out.iter().fold(text_of(m), |t, tag| without_blocks(&t, tag)));
     texts.filter(|t| !notice(t, o)).map(|t| word_set(&t)).collect()
+}
+/// The question asked in the conversation: where the older part ends, and (NM156) how many messages it holds and how many changes so many usually give: the updates
+/// of UR5K-31 wrote 11 to 65 entries for 79 to 168 messages. Without that it was sometimes answered with a handful for all of them.
+pub fn live_question(question: &str, kept: &Value, messages: usize) -> String {
+    let n = |x: usize| x.max(1).to_string();
+    question.replace("{messages}", &n(messages)).replace("{least}", &n(messages / 6)).replace("{many}", &n(messages / 3)).replace("{cut}", &cut_label(kept))
 }
 /// How the question names the first message that stays in view.
 pub fn cut_label(m: &Value) -> String {
@@ -637,6 +660,12 @@ impl Reader {
         let made = match word {
             "DROP" => {
                 self.place = None;
+                // NM156: "DROP 5, SET 5: text" on one line: it was read as a drop, and the new text was lost
+                let more = rest.trim_start_matches(|c: char| c.is_ascii_digit() || " ,;&-\u{2013}[]#".contains(c));
+                if more.len() < rest.len() && names_change(more) && !more.starts_with("DROP") {
+                    self.list.push(Change::Drop(numbers(rest)));
+                    return self.line(more);
+                }
                 Some(numbers(rest)).filter(|n| !n.is_empty()).map(Change::Drop)
             }
             "SET" => {
@@ -762,7 +791,8 @@ pub fn astray(shown: &str, text: &str, all: bool) -> Option<(Stray, usize)> {
                 let set = t.trim_start_matches(['-', '*', '`', '>', ' ']).strip_prefix("SET ").map(numbers).unwrap_or_default();
                 (long, before) = (0, half.filter(|h| !set.contains(&h.0)).map_or(good, |h| h.1));
             }
-            long += t.split_whitespace().count();
+            // NM156: "[m104][m105]" and so on to [m1845] is one word
+            long += t.split_whitespace().count().max(t.len() / 10);
             if long > LONG {
                 return Some((Stray::Stuck, before));
             }
@@ -899,6 +929,8 @@ fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes), St
     let mut touched = HashSet::new();
     // where something new goes that has a number nobody has: beside the entry most like it, or the last one named so, else to the facts, as for a section nobody knows
     let mut near = FACTS;
+    // what stood where a SET has been
+    let mut first: HashMap<usize, String> = HashMap::new();
     for change in list {
         match change {
             Change::Drop(v) => gone.extend(v.into_iter().filter_map(|n| at.get(n.wrapping_sub(1)))),
@@ -907,7 +939,15 @@ fn apply(shown: &str, text: &str, was_cut: bool) -> Result<(String, Changes), St
                     near = of[k].unwrap_or(near);
                     touched.insert(of[k]);
                 }
+                // NM156: two new texts for one entry that are not versions of each other (two rules, both "SET 4"): the one more like what stood there takes its place, the
+                // other is an entry of its own. The later one took both places, and a rule of the user's was gone
+                (Some(i), None) if first.get(&i).is_some_and(|_| alike(&lines[i].2, &t) < 0.5) => {
+                    let (old, now) = (&first[&i], lines[i].2.trim_start_matches("- ").to_string());
+                    let other = if alike(old, &t) > alike(old, &now) { std::mem::replace(&mut lines[i].2, format!("- {t}")).trim_start_matches("- ").to_string() } else { t };
+                    add.push((of[i].unwrap_or(near), other));
+                }
                 (Some(i), None) if !again.contains(&i) => {
+                    first.entry(i).or_insert_with(|| lines[i].2.clone());
                     c.new += !was.contains_key(&bare(&t).0) as usize;
                     lines[i].2 = format!("- {t}");
                     gone.remove(&i);
@@ -1059,7 +1099,7 @@ pub fn step(line: &str) -> Result<Value, String> {
         }
         "live" => {
             let (shown, trimmed) = fit(&o, s("previous"), n("budget"), v["tight"] == true);
-            let p = o.live.as_deref().ok_or("STRATA_SEAMLESS_LIVE=1")?.replace("{cut}", &cut_label(&v["kept"]));
+            let p = live_question(o.live.as_deref().ok_or("STRATA_SEAMLESS_LIVE=1")?, &v["kept"], n("about"));
             json!({"body": edit_body(&p, &shown, n("budget"), &[]), "shown": shown, "trimmed": trimmed})
         }
         "edited" => match update(s("shown"), &crate::jobs::clean_summary(s("text")), v["cut"] == true, v["again"] == true, n("about")) {
@@ -1279,6 +1319,35 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_instruction_of_the_users_is_not_undone() {
+        // NM156: answers of the model's to the question in the conversation
+        let old = "## Standing instructions\n- Report in Celsius [m2]\n- Ask me before ordering any part that costs more than 180 EUR [m2]\n## Facts\n- a is 1\n- b is 2";
+        let new = "Ask me before ordering any part that costs more than 95 EUR";
+        let talk = [json!({"role": "user", "content": "The order limit changes. New rule in place of the old one: Ask me before ordering any part that costs more than 95 EUR."}), json!({"role": "user", "content": "Use the backup gateway gw-b2 for writes, gw-b1 is read only from here on."})];
+        let said = said(&talk, &Opts::default());
+        let after = |text: &str| pin_said(&apply(old, text, false).unwrap().0, old, &said, &[]);
+        let want = old.replace("180 EUR [m2]", "95 EUR");
+        for text in [format!("SET 2: {new}"), format!("SET 2: {new} [user, replaces the 180 EUR rule]"), format!("- DROP 2, SET 2: {new}"), format!("DROP 2\nSET 2: {new} [user message].")] {
+            assert_eq!(after(&text), (want.clone(), vec![], [0, 0]), "{text}");
+        }
+        // two rules under one number, in either order
+        let gate = "Use the backup gateway gw-b2 for writes, gw-b1 is read only from here on";
+        for text in [format!("SET 2: {gate}\nSET 2: {new}"), format!("SET 2: {new}\nSET 2: {gate}")] {
+            assert_eq!(after(&text).0, want.replace("\n## Facts", &format!("\n- {gate}\n## Facts")), "{text}");
+        }
+        // a second version of the same text takes the first one's place, as before
+        assert_eq!(apply(old, "SET 3: a is 5 since noon\nSET 3: a is 6 since noon", false).unwrap().0, old.replace("a is 1", "a is 6 since noon"));
+        // what the user did not say is no more an instruction than before, with a note or without
+        for text in ["SET 2: Order any part without asking me [user]", "SET 2: Order any part without asking me"] {
+            assert!(after(text).0.contains("- Ask me before ordering any part that costs more than 180 EUR [m2]"), "{text}");
+        }
+        assert_eq!(changes("DROP 4, 5 and 6, they are done\nDROP 7-9").0.len(), 2);
+        // a citation without end
+        let ids: String = (104..900).map(|i| format!("[m{i}]")).collect();
+        assert_eq!(astray(old, &format!("SET 2: {new}\nSET 3: scanning goes on {ids}"), true), Some((Stray::Stuck, 7 + new.len() + 1)));
+    }
+
+    #[test]
     fn an_old_instruction_is_no_version_of_another() {
         // UR5K-38: two that share more than half of their words; a memory written whole has lost one of them
         let (a, b) = ("- Send the daily report to Ann before noon, with all numbers in one table [m2]", "- Send the weekly report to Ben before noon, with all numbers in one table [m3]");
@@ -1297,15 +1366,20 @@ mod tests {
 
     #[test]
     fn the_live_question_is_complete() {
-        let p = include_str!("../../../tools/seamless/server/seamless_memory_live.md");
+        let (p, walk) = (include_str!("../../../tools/seamless/server/seamless_memory_live.md"), include_str!("../../../tools/seamless/server/seamless_memory_live_walk.md"));
         let kept = json!({"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"ls\"}"}}]});
         assert_eq!(cut_label(&kept), "your call of bash with {\"command\": \"ls\"}");
         assert_eq!(cut_label(&json!({"role": "user", "content": "go  on\nplease"})), "the user's message that begins \"go on please\"");
-        let q = edit_body(&p.replace("{cut}", &cut_label(&kept)), "## Facts and numbers\n- a is 1", 100, &[]);
-        assert!(q.contains("everything before your call of bash") && q.contains("[1] a is 1"));
-        for name in ["{cut}", "{memory}", "{words}", "{budget}", "{size}", "{most}", "{history}"] {
-            assert!(!q.contains(name), "{name}");
+        for p in [p, walk] {
+            let q = edit_body(&live_question(p, &kept, 120), "## Facts and numbers\n- a is 1", 100, &[]);
+            assert!(q.contains("everything before your call of bash") && q.contains("[1] a is 1"));
+            for name in ["{cut}", "{memory}", "{words}", "{budget}", "{size}", "{most}", "{history}", "{messages}", "{least}", "{many}"] {
+                assert!(!q.contains(name), "{name}");
+            }
         }
+        // the one in use says what it said before
+        assert_eq!(live_question(p, &kept, 120), p.replace("{cut}", &cut_label(&kept)));
+        assert!(live_question(walk, &kept, 120).contains("holds 120 messages") && live_question(walk, &kept, 120).contains("give 20 to 40 changes"));
     }
 
     #[test]

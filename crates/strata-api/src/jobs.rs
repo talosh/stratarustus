@@ -1056,7 +1056,7 @@ impl Seamless {
     fn live_ids(&self, j: &Job, question: &str) -> Result<Vec<u32>, String> {
         let budget = self.budget(&j.prev);
         let shown = self.shown(j).0;
-        let question = question.replace("{cut}", &memory::cut_label(&j.base[j.b_view]));
+        let question = memory::live_question(question, &j.base[j.b_view], j.recs.len());
         let mut messages = j.newest.clone();
         messages.push(json!({"role": "user", "content": memory::edit_body(&question, &shown, budget, &[])}));
         let thought = if j.effort == "off" { "" } else { prompt::no_thought() };
