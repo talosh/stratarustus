@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """A sampled reply beside a job that writes (a compaction's memory): how fast are both? (NM126)
-joint_speed.py SERVER IDS_FILE SETTINGS [ROUNDS] [REPLIES]    SETTINGS "A=1,A=2 B=3": each a start of its own, taken in turn (A B B A ..); environment as for giveup.sh"""
+joint_speed.py SERVER IDS_FILE SETTINGS [ROUNDS] [REPLIES]    SETTINGS "A=1,A=2 B=3": each a start of its own, taken in turn (A B B A ..); environment as for giveup.sh; JOBCOPY=N: the job's prompt has a text of N tokens twice and its beginning once more, so that it copies (NM154)"""
 import glob, os, queue, re, subprocess, sys, tempfile, threading, time
 exe, ids, sets = sys.argv[1], [int(x) for x in re.findall(r"\d+", open(sys.argv[2]).read())], sys.argv[3].split(","); R, K = [int(x) for x in sys.argv[4:]] + [2, 4][len(sys.argv) - 4:]
-M = os.environ["MODELS"]; FG, BG = int(os.environ.get("FG", 12000)), int(os.environ.get("BG", 12000)); res = {s: [] for s in sets}
+M = os.environ["MODELS"]; FG, BG = int(os.environ.get("FG", 12000)), int(os.environ.get("BG", 12000)); res = {s: [] for s in sets}; JC = int(os.environ.get("JOBCOPY", 0))
 KEYS = "temperature=1.0 top_k=64 top_p=1.0 min_p=0.005"
 def run(s):
     U = tempfile.NamedTemporaryFile(); U.write(open(os.environ["WM_NEMO_USES"], "rb").read()); U.flush(); Q, J = queue.Queue(), queue.Queue(); err = tempfile.TemporaryFile("w+")
@@ -25,7 +25,7 @@ def run(s):
             elif w[0] == "DONE": return o, at, w
     half = len(ids) // 2; cur = ids[:FG]; cur = cur + gen(cur, 200, 1)[0]; v = []
     for i in range(K):
-        a = half + 3000 * i; send("JOB j%d gen 6000 %s seed=%d %s" % (i, KEYS, 50 + i, ",".join(map(str, ids[a:a + BG])))); n = 0
+        a = half + 3000 * i; send("JOB j%d gen 6000 %s seed=%d %s" % (i, KEYS, 50 + i, ",".join(map(str, ids[a:a + BG] if not JC else ids[a:a + JC] * 2 + ids[a:a + JC // 8])))); n = 0
         # it reads while nothing else runs, then writes
         while n < 100:
             w = J.get(timeout=120)[1]

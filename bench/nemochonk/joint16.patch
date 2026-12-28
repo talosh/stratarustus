@@ -1,0 +1,480 @@
+diff --git a/crates/strata-wm/src/serve.rs b/crates/strata-wm/src/serve.rs
+index c6773db..38a3994 100644
+--- a/crates/strata-wm/src/serve.rs
++++ b/crates/strata-wm/src/serve.rs
+@@ -1501,7 +1501,7 @@ impl Server<'_> {
+             let mut win = vec![cur];
+             win.extend_from_slice(&drafts);
+             let spec = Spec { q: &q, fast, dev_top, lp, lenient, draft_temp: dq.as_ref().map_or(0.0, |r| r.temperature), draws: dr.as_ref() };
+-            let both = if shared && (own > 0 || win.len() + 2 <= wm_engine::nemo::JOINT) {
++            let both = if shared && (own > 0 || win.len() + 2 <= wm_engine::nemo::joint()) {
+                 self.bg_joint(Half { spec: &spec, st: &mut st, win: &mut win, own, seq: &seq, rng: &mut rng, ln: &mut ln })?
+             } else {
+                 None
+diff --git a/crates/strata-wm/src/serve_bg.rs b/crates/strata-wm/src/serve_bg.rs
+index df28560..58d5262 100644
+--- a/crates/strata-wm/src/serve_bg.rs
++++ b/crates/strata-wm/src/serve_bg.rs
+@@ -973,14 +973,14 @@ impl Server<'_> {
+         let Work::Gen { q, seq, cur, made, rng, copier, .. } = &mut job.work else { return Ok(None) };
+         let (fast, (_, dr)) = (q.fast(), drafts_as(q, true));
+         let room = (q.max_new - *made).min(self.max_ctx.saturating_sub(sess.held.len() + 2)).max(1);
+-        let rows = wm_engine::nemo::JOINT - fg.win.len() - fg.own;
++        let rows = wm_engine::nemo::joint() - fg.win.len() - fg.own;
+         let depth = if bg.cfg.spec { Limits::of(q, false, self.depth, self.chain_min).depth } else { 0 };
+         let mut win = vec![cur.unwrap()];
+         if depth > 0 {
+             if copier.is_none() {
+                 *copier = en.copier(seq);
+             }
+-            let sizes: Vec<usize> = [3, 4, 6].into_iter().filter(|&n| n <= rows.min(room)).collect();
++            let sizes: Vec<usize> = [3, 4, 6, 8, 12].into_iter().filter(|&n| n <= rows.min(room)).collect();
+             win.extend(copier.as_mut().map_or(vec![], |c| c.next(&sizes)));
+         }
+         let own = if win.len() == 1 { (room - 1).min(depth).min(bg.cfg.joint_drafts) } else { 0 };
+diff --git a/crates/wm-cuda/kernels/nemo.cu b/crates/wm-cuda/kernels/nemo.cu
+index 9ae4e40..40963c8 100644
+--- a/crates/wm-cuda/kernels/nemo.cu
++++ b/crates/wm-cuda/kernels/nemo.cu
+@@ -221,10 +221,10 @@ __device__ __forceinline__ float dot4(float4 a, float4 b) { return fmaf(a.x, b.x
+ // u [T][ld]: q [nh][128], k [3][nh][128], v [3][nh][64], then gate [nh][64], alpha [nh], beta [3][nh], which have pointers of their own. Banks hold what the next window may start
+ // from, after each row: cbank [rows][3][c] the convolution's three past inputs, oldest first, bank [rows][nh][64][128] the state. This one starts from what row step[2] of the last
+ // one left; a thread has read its part of that before it writes. A block is a head, a warp 8 of its 64 state rows, a lane 4 of the 128 columns. A token takes one round of sums over
+-// the columns, as in gdp_prep_k, whose unit vectors are here the plain ones with their lengths in the factors. Its first output row is row `first` of o or p (NM126).
++// the columns, as in gdp_prep_k, whose unit vectors are here the plain ones with their lengths in the factors. Its first output row is row `first` of o or p (NM126), which has `all` rows (NM154).
+ __global__ void __launch_bounds__(256) gdp_k(const float* __restrict__ u, int ld, const float* __restrict__ taps, float* __restrict__ cbank, const float* __restrict__ al, const float* __restrict__ be,
+                                              const float* __restrict__ aw, const float* __restrict__ dt, float* __restrict__ bank, const int* __restrict__ step, const float* __restrict__ gate,
+-                                             const float* __restrict__ norm, float* __restrict__ o, uint32_t* p, int nh, int first, int t, float eps) {
++                                             const float* __restrict__ norm, float* __restrict__ o, uint32_t* p, int nh, int first, int all, int t, float eps) {
+     constexpr int G = 4, VEC = 4 * DK;   // tokens at a time; a head's channels of q and k
+     __shared__ float4 X[G][4][DK / 4], C[8][8];
+     __shared__ float V[G][HH][DV], F[G][16], O[G][DV], Q[G][2];
+@@ -325,7 +325,7 @@ __global__ void __launch_bounds__(256) gdp_k(const float* __restrict__ u, int ld
+         __syncthreads();
+         if (mine < n) {
+             const float v = bf(q * rsqrtf((Q[mine][0] + Q[mine][1]) / DV + eps) * on);
+-            if (p) in8_put<1>(p, in8_sums(p, nh * DV, first + t), nh * DV, first + i + mine, oc / 32, &v);
++            if (p) in8_put<1>(p, in8_sums(p, nh * DV, all), nh * DV, first + i + mine, oc / 32, &v);
+             else o[(size_t) (first + i + mine) * nh * DV + oc] = v;
+         }
+         __syncthreads();
+@@ -470,7 +470,7 @@ __global__ void __launch_bounds__(256) put_k(const float* __restrict__ x, int ld
+ // x [T][3072] normalised as in layer_norm_k; 2: hw [T][4], its heads' weights iw x, iw [3072][4] as BF16.
+ struct Enter {
+     const float* u; int ld; uint16_t *keys, *vals, *ik; const float *kw, *kb;
+-    const float *x, *qw, *qb; const uint16_t* iw; float* y; uint32_t* p; float* hw; const int* at; int first;   // the row of y and p that row 0 goes to
++    const float *x, *qw, *qb; const uint16_t* iw; float* y; uint32_t* p; float* hw; const int* at; int first, all;   // the row of y and p that row 0 goes to; the rows of p
+ };
+ __global__ void __launch_bounds__(256) enter_k(Enter e, int t, float eps) {
+     __shared__ float sh[32];
+@@ -502,7 +502,7 @@ __global__ void __launch_bounds__(256) enter_k(Enter e, int t, float eps) {
+         for (int j = 0; j < PER; ++j) {
+             const float o = bf((v[j] - m) * inv * w[j] + b[j]);
+             if (e.y) e.y[(size_t) (e.first + r) * N + i + 256 * j] = o;
+-            if (e.p) in8_put<1>(e.p, in8_sums(e.p, N, e.first + t), N, e.first + r, 8 * j + wid, &o);
++            if (e.p) in8_put<1>(e.p, in8_sums(e.p, N, e.all), N, e.first + r, 8 * j + wid, &o);
+         }
+         return;
+     }
+@@ -665,7 +665,7 @@ __global__ void __launch_bounds__(256) avalue_k(const float* __restrict__ a, con
+     o[d] = s;
+     if (d == 0) o[AD] = m, o[AD + 1] = w;
+ }
+-__global__ void __launch_bounds__(256) amerge_k(const float* __restrict__ part, float* __restrict__ o, uint32_t* q, int parts, int nh, int first, int t) {
++__global__ void __launch_bounds__(256) amerge_k(const float* __restrict__ part, float* __restrict__ o, uint32_t* q, int parts, int nh, int first, int all, int t) {
+     const int h = blockIdx.x, d = threadIdx.x;
+     const float* p = part + (size_t) h * parts * PART;
+     float m = -INFINITY, s = 0.f, w = 0.f;
+@@ -677,7 +677,7 @@ __global__ void __launch_bounds__(256) amerge_k(const float* __restrict__ part,
+         s = fmaf(p[c * PART + d], e, s), w = fmaf(n, e, w);
+     }
+     const float v = bf(s / w);
+-    if (q) in8_put<1>(q, in8_sums(q, nh * AD, first + t), nh * AD, first + h / nh, (h % nh * AD + d) / 32, &v);
++    if (q) in8_put<1>(q, in8_sums(q, nh * AD, all), nh * AD, first + h / nh, (h % nh * AD + d) / 32, &v);
+     else o[(size_t) (first * nh + h) * AD + d] = v;
+ }
+ 
+@@ -1209,9 +1209,9 @@ int nemo_matvec(const uint32_t* w, const uint8_t* sc, const float* x, float* y,
+     return (int) cudaGetLastError();
+ }
+ int nemo_gdp(float* u, int ld, const float* conv, float* cbank, const float* alpha, const float* beta, const float* a, const float* dt, float* sbank, const int* step, const float* gate,
+-             const float* norm, float* o, uint32_t* p, int nh, int first, int t, float eps, void* s) {
+-    if (p && first && first + t > 8) return (int) cudaErrorInvalidValue;   // `in8_sums` moves
+-    gdp_k<<<nh, 256, 0, AT(s)>>>(u, ld, conv, cbank, alpha, beta, a, dt, sbank, step, gate, norm, o, p, nh, first, t, eps);
++             const float* norm, float* o, uint32_t* p, int nh, int first, int all, int t, float eps, void* s) {
++    if (first + t > all) return (int) cudaErrorInvalidValue;
++    gdp_k<<<nh, 256, 0, AT(s)>>>(u, ld, conv, cbank, alpha, beta, a, dt, sbank, step, gate, norm, o, p, nh, first, all, t, eps);
+     return (int) cudaGetLastError();
+ }
+ int nemo_gdp_norm(float* o, const float* gate, int ld, const float* norm, int nh, int t, float eps, void* s) {
+@@ -1243,9 +1243,9 @@ int nemo_put(const float* x, int ld, uint16_t* cache, const int* pos, int width,
+ }
+ // `choose`: more positions than are chosen, so what the choice needs is made too
+ int nemo_enter(const float* u, int ld, uint16_t* keys, uint16_t* vals, uint16_t* ik, const float* kw, const float* kb, const float* x, const float* qw, const float* qb, const uint16_t* iw, float* y,
+-               uint32_t* p, float* hw, const int* pos, int first, int t, int choose, float eps, void* s) {
+-    if (p && first && first + t > 8) return (int) cudaErrorInvalidValue;
+-    enter_k<<<dim3(t, choose ? 3 : 1), 256, 0, AT(s)>>>(Enter{u, ld, keys, vals, ik, kw, kb, x, qw, qb, iw, y, p, hw, pos, first}, t, eps);
++               uint32_t* p, float* hw, const int* pos, int first, int all, int t, int choose, float eps, void* s) {
++    if (first + t > all) return (int) cudaErrorInvalidValue;
++    enter_k<<<dim3(t, choose ? 3 : 1), 256, 0, AT(s)>>>(Enter{u, ld, keys, vals, ik, kw, kb, x, qw, qb, iw, y, p, hw, pos, first, all}, t, eps);
+     return (int) cudaGetLastError();
+ }
+ // positions seen by rows pos .. pos + t - 1 (all of them while there are at most k); pos + t <= bound; score [t][stride], sel [t][k]
+@@ -1257,18 +1257,18 @@ int nemo_select(const float* q, const float* w, const uint16_t* keys, float* sco
+ }
+ // sel null: every position up to the row's own. a [t][nh][stride], part [t nh][parts][258]
+ // the parts of `t` rows' heads put together: `amerge_k`
+-int nemo_amerge(const float* part, float* o, uint32_t* p, int parts, int nh, int first, int t, void* s) {
+-    if (p && first && first + t > 8) return (int) cudaErrorInvalidValue;
+-    amerge_k<<<nh * t, 256, 0, AT(s)>>>(part, o, p, parts, nh, first, t);
++int nemo_amerge(const float* part, float* o, uint32_t* p, int parts, int nh, int first, int all, int t, void* s) {
++    if (first + t > all) return (int) cudaErrorInvalidValue;
++    amerge_k<<<nh * t, 256, 0, AT(s)>>>(part, o, p, parts, nh, first, all, t);
+     return (int) cudaGetLastError();
+ }
+ int nemo_attn(const float* q, const uint16_t* keys, const uint16_t* vals, const int* sel, float* a, int stride, float* part, int parts, float* o, uint32_t* p, int nh, const int* pos, int bound,
+-              int first, int t, int k, void* s) {
++              int first, int all, int t, int k, void* s) {
+     const int n = sel ? k : bound;
+     if (stride < n) return (int) cudaErrorInvalidValue;
+     ascore_k<<<dim3(blocks(n, 32), t), 256, 0, AT(s)>>>(q, keys, sel, a, nh, stride, pos, k);
+     avalue_k<<<dim3(parts, nh * t), 256, 0, AT(s)>>>(a, vals, sel, part, nh, stride, pos, k, parts);
+-    return nemo_amerge(part, o, p, parts, nh, first, t, s);
++    return nemo_amerge(part, o, p, parts, nh, first, all, t, s);
+ }
+ int nemo_route(const float* logits, const float* bias, int* ids, float* w, int t, void* s) {
+     route_k<4><<<blocks(t, 4), 256, 0, AT(s)>>>(logits, bias, ids, w, t, Follow{});
+diff --git a/crates/wm-cuda/kernels/nemo_chunk.cu b/crates/wm-cuda/kernels/nemo_chunk.cu
+index e271f3f..c395ff1 100644
+--- a/crates/wm-cuda/kernels/nemo_chunk.cu
++++ b/crates/wm-cuda/kernels/nemo_chunk.cu
+@@ -2004,9 +2004,9 @@ int nemo_hand(const uint32_t* lat, const int* ex, const int* uses, float* host,
+ }
+ // As nemo_select, on the tensor cores: the k best of all keys up to each of t <= 32 rows' own. `score` [t][bound rounded up to 4], `tmp` (t rounded up to a power of two) x 264 words.
+ // The caller vouches for keys below 2^(16 - KS) = 32.
+-int nemo_amerge(const float* part, float* o, uint32_t* p, int parts, int nh, int first, int t, void* s);
++int nemo_amerge(const float* part, float* o, uint32_t* p, int parts, int nh, int first, int all, int t, void* s);
+ // `nemo_attn` on the tensor cores: |keys| < 65504 / 2^ke, |values| < 65504 / 2^ve; `part` [t][nh][parts][258], parts >= the keys of a row / 128
+-int nemo_attn_tc(const float* q, const uint16_t* keys, const uint16_t* vals, const int* sel, float* part, int parts, float* o, uint32_t* p, int nh, const int* pos, int bound, int first, int t, int k, int ke, int ve,
++int nemo_attn_tc(const float* q, const uint16_t* keys, const uint16_t* vals, const int* sel, float* part, int parts, float* o, uint32_t* p, int nh, const int* pos, int bound, int first, int all, int t, int k, int ke, int ve,
+                  void* s) {
+     const int n = sel ? k : bound, np = blocks(n, AK);
+     if (np > parts || nh > AH || t < 1 || ke < -30 || ke > 60 || ve < -30 || ve > 60) return (int) cudaErrorInvalidValue;
+@@ -2014,7 +2014,7 @@ int nemo_attn_tc(const float* q, const uint16_t* keys, const uint16_t* vals, con
+     const float ks = ldexpf(0.0625f, -ke), vs = ldexpf(1.f / 16384.f, -ve);
+     if (nh <= 8) attn_tc_k<1><<<dim3(t, np), 256, 0, AT(s)>>>(q, keys, vals, sel, part, nh, pos, k, np, both(ke), both(ve), ks, vs);
+     else attn_tc_k<2><<<dim3(t, np), 256, 0, AT(s)>>>(q, keys, vals, sel, part, nh, pos, k, np, both(ke), both(ve), ks, vs);
+-    return nemo_amerge(part, o, p, np, nh, first, t, s);
++    return nemo_amerge(part, o, p, np, nh, first, all, t, s);
+ }
+ // `more`: nullptr, or [t] times (2 LIST + 3) words: the choice from lists.
+ int nemo_select_tc(const float* q, const float* w, const uint16_t* keys, float* score, int* sel, const int* pos, int bound, int t, int k, uint32_t* tmp, uint32_t* more, void* s) {
+diff --git a/crates/wm-cuda/src/nemo.rs b/crates/wm-cuda/src/nemo.rs
+index d1f956c..fa87157 100644
+--- a/crates/wm-cuda/src/nemo.rs
++++ b/crates/wm-cuda/src/nemo.rs
+@@ -44,7 +44,7 @@ mod sys {
+         pub fn nemo_hand(lat: *const u32, ex: *const i32, uses: *const i32, host: *mut f32, n: c_int, s: *mut c_void) -> c_int;
+         pub fn nemo_gdp(
+             u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32, gate: *const f32,
+-            norm: *const f32, o: *mut f32, p: *mut u32, nh: c_int, first: c_int, t: c_int, eps: f32, s: *mut c_void,
++            norm: *const f32, o: *mut f32, p: *mut u32, nh: c_int, first: c_int, all: c_int, t: c_int, eps: f32, s: *mut c_void,
+         ) -> c_int;
+         pub fn nemo_pull(dst: *mut i32, host: *const i32, n: c_int, s: *mut c_void) -> c_int;
+         pub fn nemo_gdp_chunk(
+@@ -69,7 +69,7 @@ mod sys {
+         pub fn wm_ballast(stop: *const c_int, mine: c_int, m: *const c_void, bytes: u32, sms: c_int, cycles: c_int, most: i64, sink: *mut c_void, count: *mut c_int, here: *mut c_int, s: *mut c_void) -> c_int;
+         pub fn nemo_put(x: *const f32, ld: c_int, cache: *mut u16, pos: *const i32, width: c_int, t: c_int, s: *mut c_void) -> c_int;
+         pub fn nemo_enter(u: *const f32, ld: c_int, keys: *mut u16, vals: *mut u16, ik: *mut u16, kw: *const f32, kb: *const f32, x: *const f32, qw: *const f32, qb: *const f32, iw: *const u16, y: *mut f32,
+-                          p: *mut u32, hw: *mut f32, pos: *const i32, first: c_int, t: c_int, choose: c_int, eps: f32, s: *mut c_void) -> c_int;
++                          p: *mut u32, hw: *mut f32, pos: *const i32, first: c_int, all: c_int, t: c_int, choose: c_int, eps: f32, s: *mut c_void) -> c_int;
+         pub fn nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int, s: *mut c_void) -> c_int;
+         pub fn nemo_xadd(r: *mut f32, part: *const f32, tx: *mut f32, rx: *const f32, late: *mut i32, marks: *const i32, u: *const f32, first: c_int, t: c_int, gate: *const i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
+         pub fn nemo_open(gate: *mut i32, step: *const i32, call: c_int, s: *mut c_void) -> c_int;
+@@ -77,14 +77,14 @@ mod sys {
+         pub fn nemo_select_tc(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, tmp: *mut u32, more: *mut u32, s: *mut c_void) -> c_int;
+         pub fn nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int, s: *mut c_void) -> c_int;
+         pub fn nemo_attn(
+-            q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, first: c_int, t: c_int,
++            q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, first: c_int, all: c_int, t: c_int,
+             k: c_int, s: *mut c_void,
+         ) -> c_int;
+         pub fn nemo_attn_run(
+             q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, list: *mut u32, nu: *mut i32, o: *mut u32, oex: *mut i32, pos: c_int, t: c_int, k: c_int, ke: c_int, ve: c_int, s: *mut c_void,
+         ) -> c_int;
+         pub fn nemo_attn_tc(
+-            q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, first: c_int, t: c_int, k: c_int, ke: c_int,
++            q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, first: c_int, all: c_int, t: c_int, k: c_int, ke: c_int,
+             ve: c_int, s: *mut c_void,
+         ) -> c_int;
+         pub fn nemo_route(logits: *const f32, bias: *const f32, ids: *mut i32, w: *mut f32, t: c_int, s: *mut c_void) -> c_int;
+@@ -799,9 +799,9 @@ wrap! {
+     sums = nemo_sums(a: *const u32, ax: *const i32, b: *const u32, bx: *const i32, norm: *const f32, xh: *mut u32, ex: *mut i32, t: c_int, eps: f32);
+     /// Convolution, recurrence and output norm for the card's `nh` heads. u, alpha, beta and gate are parts of the same rows of `ld` values. The banks hold the states
+     /// after each row of the last window; this one starts from row `step[2]`'s. `o` is scratch when the result goes to `p`.
+-    /// `first` here and below: the output row of `o`, `y` and `p` that the first input row makes; with `p` at most 8 rows in all then.
++    /// `first` here and below: the output row of `o`, `y` and `p` that the first input row makes; `all`: the rows `p` has when everybody is done.
+     gdp = nemo_gdp(u: *mut f32, ld: c_int, conv: *const f32, cbank: *mut f32, alpha: *const f32, beta: *const f32, a: *const f32, dt: *const f32, sbank: *mut f32, step: *const i32,
+-                   gate: *const f32, norm: *const f32, o: *mut f32, p: *mut u32, nh: c_int, first: c_int, t: c_int, eps: f32);
++                   gate: *const f32, norm: *const f32, o: *mut f32, p: *mut u32, nh: c_int, first: c_int, all: c_int, t: c_int, eps: f32);
+     /// `n` words from page-locked host memory without the copy engine, whose queue may be full of experts.
+     pull = nemo_pull(dst: *mut i32, host: *const i32, n: c_int);
+     /// `gdp` for many rows: only the state after the last one is kept, as row 0 of the banks. aux [t][nh][12] is scratch, rows of `u` start at multiples of 16 bytes, `u` is overwritten.
+@@ -815,7 +815,7 @@ wrap! {
+     /// The rows' own keys, values and indexer keys (u: 256, 256 and 128 values, rows `ld` apart; the last normalised with `kw`, `kb`) into the caches at `*pos`; with `choose` != 0 also what
+     /// the choice of the keys starts from: `x` [t][3072] normalised with `qw`, `qb` to `y` and `p` (see [`In`]), and the indexer's head weights hw [t][4] = iw x, `iw` [3072][4] in BF16.
+     enter = nemo_enter(u: *const f32, ld: c_int, keys: *mut u16, vals: *mut u16, ik: *mut u16, kw: *const f32, kb: *const f32, x: *const f32, qw: *const f32, qb: *const f32, iw: *const u16, y: *mut f32,
+-                       p: *mut u32, hw: *mut f32, pos: *const i32, first: c_int, t: c_int, choose: c_int, eps: f32);
++                       p: *mut u32, hw: *mut f32, pos: *const i32, first: c_int, all: c_int, t: c_int, choose: c_int, eps: f32);
+     /// Embeddings of `tok` from the host's BF16 table, each `copies` times.
+     embed = nemo_embed(tok: *const i32, table: *const u16, y: *mut f32, copies: c_int, t: c_int);
+     /// The drafter's residual: r (0 when `first`) + both cards' addends (+ `u` unless null). The exchange as in `gather`.
+@@ -833,9 +833,9 @@ wrap! {
+     /// `tmp`: `pick_words`; `most`: 0, or in tests a limit for the lists, which sends rows to the slow way.
+     pick = nemo_pick(q: *const f32, w: *const f32, keys: *const u16, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, most: c_int, tmp: *mut u32);
+     select = nemo_select(q: *const f32, w: *const f32, keys: *const u16, score: *mut f32, stride: c_int, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, k: c_int);
+-    attn = nemo_attn(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, first: c_int, t: c_int, k: c_int);
++    attn = nemo_attn(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, a: *mut f32, stride: c_int, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, first: c_int, all: c_int, t: c_int, k: c_int);
+     /// The same on the tensor cores (NM78), for |keys| < 65504 / 2^`ke` and |values| < 65504 / 2^`ve`; `part`: [t][nh][parts][258], a part for every 128 keys of a row.
+-    attn_tc = nemo_attn_tc(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, first: c_int, t: c_int, k: c_int, ke: c_int, ve: c_int);
++    attn_tc = nemo_attn_tc(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, part: *mut f32, parts: c_int, o: *mut f32, p: *mut u32, nh: c_int, pos: *const i32, bound: c_int, first: c_int, all: c_int, t: c_int, k: c_int, ke: c_int, ve: c_int);
+     /// Attention of a run of rows from position `pos` on, 8 heads each, over the keys they chose, on the tensor cores (NM89); limits as for `attn_tc`. `sel` [t][k]: a row's choice, for rows that see
+     /// more than `k` positions (the others take all, theirs are not read). `o`, `oex`: rows of 2,048 values as `rows` leaves them. Working memory, t rounded up to 8: `list` [t][k], `nu` [t / 4].
+     attn_run = nemo_attn_run(q: *const f32, keys: *const u16, vals: *const u16, sel: *const i32, list: *mut u32, nu: *mut i32, o: *mut u32, oex: *mut i32, pos: c_int, t: c_int, k: c_int, ke: c_int, ve: c_int);
+diff --git a/crates/wm-cuda/tests/nemo_kernels.rs b/crates/wm-cuda/tests/nemo_kernels.rs
+index dc2b74d..e41f988 100644
+--- a/crates/wm-cuda/tests/nemo_kernels.rs
++++ b/crates/wm-cuda/tests/nemo_kernels.rs
+@@ -151,10 +151,10 @@ fn recurrence_split_over_two_cards() {
+             unsafe {
+                 let p = u.as_mut_ptr();
+                 let (z, al) = (p.add(ch / 2), p.add(ch / 2 + 12 * 64));
+-                k::gdp(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), o.as_mut_ptr(), null_mut(), 12, 0, t as i32, 1e-5).unwrap();
++                k::gdp(p, ld as i32, w.0.as_ptr(), s.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), o.as_mut_ptr(), null_mut(), 12, 0, t as i32, t as i32, 1e-5).unwrap();
+                 let p = u2.as_mut_ptr();
+                 let (z, al) = (p.add(ch / 2), p.add(ch / 2 + 12 * 64));
+-                k::gdp(p, ld as i32, w.0.as_ptr(), s2.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s2.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), zeros(t * 12 * 64).as_mut_ptr(), pk.as_mut_ptr(), 12, 0, t as i32, 1e-5).unwrap();
++                k::gdp(p, ld as i32, w.0.as_ptr(), s2.0.as_mut_ptr(), al, al.add(12), w.1.as_ptr(), w.2.as_ptr(), s2.1.as_mut_ptr(), step.as_ptr(), z, w.3.as_ptr(), zeros(t * 12 * 64).as_mut_ptr(), pk.as_mut_ptr(), 12, 0, t as i32, t as i32, 1e-5).unwrap();
+             }
+             synchronize().unwrap();
+             packed("recurrence", &pk, &o.to_vec().unwrap(), 12 * 64);
+@@ -231,7 +231,7 @@ fn sparse_attention() {
+         }
+         let (dq, mut a, mut part, mut o) = (dev(&q), zeros(t * 16 * stride), zeros(t * 16 * 8 * 258), zeros(t * 4096));
+         unsafe {
+-            k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, o.as_mut_ptr(), null_mut(), 16, dp.as_ptr(), n as i32, 0, t as i32, 2048).unwrap()
++            k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, o.as_mut_ptr(), null_mut(), 16, dp.as_ptr(), n as i32, 0, t as i32, t as i32, 2048).unwrap()
+         };
+         let mut want = vec![];
+         for i in 0..t {
+@@ -254,7 +254,7 @@ fn sparse_attention() {
+                 let q12: Vec<f32> = q.chunks(4096).flat_map(|r| r[..nh * 256].to_vec()).collect();
+                 let (mut o2, mut part) = (zeros(t * nh * 256), zeros(t * nh * 16 * 258));
+                 unsafe {
+-                    k::attn_tc(dev(&q12).as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, part.as_mut_ptr(), 16, o2.as_mut_ptr(), null_mut(), nh as i32, dp.as_ptr(), n as i32, 0, t as i32, 2048, fit(&keys), fit(&vals)).unwrap()
++                    k::attn_tc(dev(&q12).as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, part.as_mut_ptr(), 16, o2.as_mut_ptr(), null_mut(), nh as i32, dp.as_ptr(), n as i32, 0, t as i32, t as i32, 2048, fit(&keys), fit(&vals)).unwrap()
+                 };
+                 let old: Vec<f32> = o.to_vec().unwrap().chunks(4096).flat_map(|r| r[..nh * 256].to_vec()).collect();
+                 let new = o2.to_vec().unwrap();
+@@ -267,7 +267,7 @@ fn sparse_attention() {
+         if t <= 16 {
+             let mut p = dev(&vec![0u32; k::wide_words(t)]);
+             unsafe {
+-                k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, null_mut(), p.as_mut_ptr(), 16, dp.as_ptr(), n as i32, 0, t as i32, 2048).unwrap()
++                k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 8, null_mut(), p.as_mut_ptr(), 16, dp.as_ptr(), n as i32, 0, t as i32, t as i32, 2048).unwrap()
+             };
+             packed("attention", &p, &o.to_vec().unwrap(), 4096);
+         }
+@@ -282,30 +282,30 @@ fn parts_of_a_window() {
+     let ch = NH * (4 * 128 + 3 * 64);
+     let ld = ch + NH * (64 + 1 + 3);
+     let (taps, aw, dt, gn) = (dev(&g.b(ch * 4, 0.7)), dev(&g.b(NH, -0.05).iter().map(|x| -x.abs()).collect::<Vec<_>>()), dev(&g.b(NH, 0.5)), dev(&g.b(NH * 64, 1.0)));
+-    let (q, keys, vals) = (dev(&g.b(8 * 4096, 0.3)), g.b(3000 * 256, 1.0), g.b(3000 * 256, 1.0));
++    let (q, keys, vals) = (dev(&g.b(16 * 4096, 0.3)), g.b(3000 * 256, 1.0), g.b(3000 * 256, 1.0));
+     let (dk, dv) = (dev(&u16s(&keys)), dev(&u16s(&vals)));
+-    let u = g.b(8 * ld, 1.5);
++    let u = g.b(16 * ld, 1.5);
+     let (cb, sb) = (g.b(3 * ch, 1.0), g.b(NH * 64 * 128, 0.1));
+     const N: usize = 3072;
+-    let (iu, x) = (dev(&g.b(8 * 640, 1.0)), dev(&g.b(8 * N, 1.0)));
++    let (iu, x) = (dev(&g.b(16 * 640, 1.0)), dev(&g.b(16 * N, 1.0)));
+     let [kw, kb] = [g.b(128, 1.0), g.b(128, 0.2)].map(|v| dev(&v));
+     let [qw, qb] = [g.b(N, 1.0), g.b(N, 0.2)].map(|v| dev(&v));
+     let iw = dev(&u16s(&g.b(4 * N, 0.1)));
+     let fit = |v: &[f32]| (65504.0 / v.iter().fold(0f32, |m, x| m.max(x.abs()))).log2().floor() as i32;
+-    for t in [2usize, 5, 8] {
++    for t in [2usize, 5, 8, 11, 16] {
+         let run = |cut: usize, packed: bool| {
+             let parts: Vec<(usize, usize)> = [(0, cut), (cut, t - cut)].into_iter().filter(|p| p.1 > 0).collect();
+             let mut out: Vec<Vec<u32>> = vec![];
+-            let words = || dev(&vec![0u32; k::wide_words(8)]);
++            let words = || dev(&vec![0u32; k::wide_words(16)]);
+             // the recurrence: banks after every row, the first at row 0
+-            let (mut du, mut bank, mut state) = (dev(&u), zeros(9 * 3 * ch), zeros(9 * NH * 64 * 128));
+-            bank.copy_from(&[&cb[..], &vec![0.0; 8 * 3 * ch]].concat()).unwrap();
+-            state.copy_from(&[&sb[..], &vec![0.0; 8 * NH * 64 * 128]].concat()).unwrap();
+-            let (mut o, mut p) = (zeros(8 * NH * 64), words());
+-            let mut part = zeros(8 * 16 * 24 * 258);
+-            let (mut o2, mut p2) = (zeros(8 * 4096), words());
++            let (mut du, mut bank, mut state) = (dev(&u), zeros(17 * 3 * ch), zeros(17 * NH * 64 * 128));
++            bank.copy_from(&[&cb[..], &vec![0.0; 16 * 3 * ch]].concat()).unwrap();
++            state.copy_from(&[&sb[..], &vec![0.0; 16 * NH * 64 * 128]].concat()).unwrap();
++            let (mut o, mut p) = (zeros(16 * NH * 64), words());
++            let mut part = zeros(16 * 16 * 24 * 258);
++            let (mut o2, mut p2) = (zeros(16 * 4096), words());
+             let (mut ck, mut cv, mut ci) = (dev(&vec![0u16; 200 * 256]), dev(&vec![0u16; 200 * 256]), dev(&vec![0u16; 200 * 128]));
+-            let (mut y, mut p3, mut hw) = (zeros(8 * N), words(), zeros(8 * 4));
++            let (mut y, mut p3, mut hw) = (zeros(16 * N), words(), zeros(16 * 4));
+             for &(first, n) in &parts {
+                 // the second part starts from the bank behind the first's last row
+                 let step = dev(&[0i32, 0, first.max(1) as i32 - 1]);
+@@ -314,18 +314,18 @@ fn parts_of_a_window() {
+                 unsafe {
+                     let v = du.as_mut_ptr().add(first * ld);
+                     let (z, al) = (v.add(ch), v.add(ch + NH * 64));
+-                    k::gdp(v, ld as i32, taps.as_ptr(), bank.as_mut_ptr(), al, al.add(NH), aw.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step.as_ptr(), z, gn.as_ptr(), o.as_mut_ptr(), if none(true) { p.as_mut_ptr() } else { null_mut() }, NH as i32, first as i32, n as i32, 1e-5).unwrap();
++                    k::gdp(v, ld as i32, taps.as_ptr(), bank.as_mut_ptr(), al, al.add(NH), aw.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step.as_ptr(), z, gn.as_ptr(), o.as_mut_ptr(), if none(true) { p.as_mut_ptr() } else { null_mut() }, NH as i32, first as i32, t as i32, n as i32, 1e-5).unwrap();
+                     let v = q.as_ptr().add(first * 4096);
+                     let (o2, p2) = (if packed { null_mut() } else { o2.as_mut_ptr() }, if packed { p2.as_mut_ptr() } else { null_mut() });
+                     if k::has_tc() {
+-                        k::attn_tc(v, dk.as_ptr(), dv.as_ptr(), null(), part.as_mut_ptr(), 24, o2, p2, 16, at.as_ptr(), 2600, first as i32, n as i32, 2048, fit(&keys), fit(&vals)).unwrap();
++                        k::attn_tc(v, dk.as_ptr(), dv.as_ptr(), null(), part.as_mut_ptr(), 24, o2, p2, 16, at.as_ptr(), 2600, first as i32, t as i32, n as i32, 2048, fit(&keys), fit(&vals)).unwrap();
+                     } else {
+-                        let mut a = zeros(8 * 16 * 2624);
+-                        k::attn(v, dk.as_ptr(), dv.as_ptr(), null(), a.as_mut_ptr(), 2624, part.as_mut_ptr(), 8, o2, p2, 16, at.as_ptr(), 2600, first as i32, n as i32, 2048).unwrap();
++                        let mut a = zeros(16 * 16 * 2624);
++                        k::attn(v, dk.as_ptr(), dv.as_ptr(), null(), a.as_mut_ptr(), 2624, part.as_mut_ptr(), 8, o2, p2, 16, at.as_ptr(), 2600, first as i32, t as i32, n as i32, 2048).unwrap();
+                         synchronize().unwrap();
+                     }
+                     k::enter(iu.as_ptr().add(first * 640), 640, ck.as_mut_ptr(), cv.as_mut_ptr(), ci.as_mut_ptr(), kw.as_ptr(), kb.as_ptr(), x.as_ptr().add(first * N), qw.as_ptr(), qb.as_ptr(), iw.as_ptr(),
+-                             if packed { null_mut() } else { y.as_mut_ptr() }, if packed { p3.as_mut_ptr() } else { null_mut() }, hw.as_mut_ptr().add(4 * first), near.as_ptr(), first as i32, n as i32, 1, 1e-6).unwrap();
++                             if packed { null_mut() } else { y.as_mut_ptr() }, if packed { p3.as_mut_ptr() } else { null_mut() }, hw.as_mut_ptr().add(4 * first), near.as_ptr(), first as i32, t as i32, n as i32, 1, 1e-6).unwrap();
+                 }
+                 synchronize().unwrap();
+             }
+@@ -374,7 +374,7 @@ fn rows_enter_the_caches() {
+             unsafe {
+                 let (pu, tt, l) = (u.as_ptr(), t as i32, ld as i32);
+                 if new {
+-                    k::enter(pu, l, keys.as_mut_ptr(), vals.as_mut_ptr(), ik.as_mut_ptr(), kw.as_ptr(), kb.as_ptr(), x.as_ptr(), qw.as_ptr(), qb.as_ptr(), iwx.as_ptr(), y.as_mut_ptr(), p.as_mut_ptr(), hw.as_mut_ptr(), at.as_ptr(), 0, tt,
++                    k::enter(pu, l, keys.as_mut_ptr(), vals.as_mut_ptr(), ik.as_mut_ptr(), kw.as_ptr(), kb.as_ptr(), x.as_ptr(), qw.as_ptr(), qb.as_ptr(), iwx.as_ptr(), y.as_mut_ptr(), p.as_mut_ptr(), hw.as_mut_ptr(), at.as_ptr(), 0, tt, tt,
+                              choose as i32, 1e-6).unwrap();
+                 } else {
+                     k::put(pu, l, keys.as_mut_ptr(), at.as_ptr(), 256, tt).unwrap();
+diff --git a/crates/wm-engine/src/lib.rs b/crates/wm-engine/src/lib.rs
+index 8cdccc2..889857d 100644
+--- a/crates/wm-engine/src/lib.rs
++++ b/crates/wm-engine/src/lib.rs
+@@ -1096,7 +1096,7 @@ impl<'a> AnyEngine<'a> {
+             _ => Err("this engine drafts between windows".into()),
+         }
+     }
+-    /// NM126: a window of two conversations at once, of at most `nemo::JOINT` rows, left pending for both.
++    /// NM126: a window of two conversations at once, of at most `nemo::joint()` rows, left pending for both.
+     pub fn windows_drafting(&self, a: nemo::Wish<'_, '_, AnyState>, b: nemo::Wish<'_, '_, AnyState>) -> R<[nemo::Told; 2]> {
+         match (self, a.st, b.st) {
+             (AnyEngine::Nemo(en), AnyState::Nemo(x), AnyState::Nemo(y)) => {
+diff --git a/crates/wm-engine/src/nemo.rs b/crates/wm-engine/src/nemo.rs
+index 769d594..cd357aa 100644
+--- a/crates/wm-engine/src/nemo.rs
++++ b/crates/wm-engine/src/nemo.rs
+@@ -61,8 +61,11 @@ const PICK: usize = TOKENS + WIN;
+ const WITHIN: usize = PICK + 1;
+ /// (position, 0, bank to start from) of the second conversation in a window.
+ const GUEST: usize = WITHIN + 1;
+-/// Rows of a window of two conversations at most: up to there `in8.cuh` keeps a row's place whatever the others are.
+-pub const JOINT: usize = 8;
++/// Rows of a window of two conversations at most (`WM_NEMO_JOINT`, 2 to 16). More than 8 are for a job that copies: a compaction repeats much of what it has read (NM154).
++pub fn joint() -> usize {
++    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *N.get_or_init(|| std::env::var("WM_NEMO_JOINT").ok().and_then(|v| v.parse().ok()).unwrap_or(8).clamp(2, WIN))
++}
+ /// Numbers of rows the drafter catches up on at once, with drafts to follow and without: what is missing is filled up with rows that mean nothing and are written over later, so that few
+ /// different graphs are needed.
+ const CATCH: [&[usize]; 2] = [&[1, 2, 3, 4, 8, WIN], &[4, WIN]];
+@@ -1349,13 +1352,13 @@ impl<'a> Nemo<'a> {
+         }
+         Ok(())
+     }
+-    /// A window of one conversation, or of two at once (NM126), of at most `JOINT` rows then: every product, expert and exchange takes the rows of both, only recurrences and attention
++    /// A window of one conversation, or of two at once (NM126), of at most `joint()` rows then: every product, expert and exchange takes the rows of both, only recurrences and attention
+     /// look at each one's own memory. `State::keep` must follow for both.
+     pub fn windows(&self, mut a: Turn, mut b: Option<Turn>) -> R<(Window, Option<Window>)> {
+         let ready = |st: &mut State| self.unpark(st).and_then(|_| self.grow(st, st.pos + WIN));
+         ready(a.st)?;
+         b.as_mut().map_or(Ok(()), |b| ready(b.st))?;
+-        if b.as_ref().is_some_and(|b| a.given.len() + b.given.len() > JOINT || [&*a.st, &*b.st].iter().any(|s| s.trace.is_some() || s.taps.is_some())) {
++        if b.as_ref().is_some_and(|b| a.given.len() + b.given.len() > joint() || [&*a.st, &*b.st].iter().any(|s| s.trace.is_some() || s.taps.is_some())) {
+             return Err("these two conversations do not fit into one window".into());
+         }
+         let mut tier = self.tier.lock().unwrap();
+@@ -1363,9 +1366,9 @@ impl<'a> Nemo<'a> {
+         let t0 = Instant::now();
+         tier.tick(a.given.len() + b.as_ref().map_or(0, |b| b.given.len()))?;
+         // the second one keeps its given rows whatever the first drafts
+-        let mut x = self.begin(&mut a, b.as_ref().map_or(WIN, |b| JOINT - b.given.len()))?;
++        let mut x = self.begin(&mut a, b.as_ref().map_or(WIN, |b| joint() - b.given.len()))?;
+         let mut y = match &mut b {
+-            Some(b) => Some(self.begin(b, JOINT - a.given.len())?),
++            Some(b) => Some(self.begin(b, joint() - a.given.len())?),
+             None => None,
+         };
+         let t1 = Instant::now();
+@@ -1385,12 +1388,12 @@ impl<'a> Nemo<'a> {
+                     }
+                 }
+             }
+-            self.draft_for(&mut a, &mut x, tier, &names, b.as_ref().map_or(WIN, |b| JOINT - b.given.len()))?;
++            self.draft_for(&mut a, &mut x, tier, &names, b.as_ref().map_or(WIN, |b| joint() - b.given.len()))?;
+             let rows = x.tokens.len();
+             let (mut all, mut guest, mut ask) = (rows, None, a.ask);
+             let mut key = None;
+             if let (Some(b), Some(y)) = (&mut b, &mut y) {
+-                self.draft_for(b, y, tier, &names, JOINT - rows)?;
++                self.draft_for(b, y, tier, &names, joint() - rows)?;
+                 let n = y.tokens.len();
+                 all += n;
+                 let at = b.st.ints.as_slice();
+@@ -1701,7 +1704,7 @@ impl<'a> Pass<'a> {
+                 for q in parts {
+                     let ((cst, state), u) = (q.gdp[b].unwrap(), u.add(q.first * ld));
+                     let (gate, alpha) = (u.add(CH), u.add(CH + NH * DV));
+-                    k::gdp(u, ld as i32, conv.as_ptr(), cst, alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state, q.step, gate, norm.as_ptr(), o.x, o.p, NH as i32, q.first as i32, q.t, EPS)?;
++                    k::gdp(u, ld as i32, conv.as_ptr(), cst, alpha, alpha.add(NH), a.as_ptr(), dt.as_ptr(), state, q.step, gate, norm.as_ptr(), o.x, o.p, NH as i32, q.first as i32, t, q.t, EPS)?;
+                 }
+                 Ok((out, o))
+             }
+@@ -1714,7 +1717,7 @@ impl<'a> Pass<'a> {
+                 for q in parts {
+                     let (keys, vals, ik) = q.dsa[b].unwrap();
+                     k::enter(iqb.add(q.first * ld), ld as i32, keys, vals, ik, kn[0].as_ptr(), kn[1].as_ptr(), i.x.add(q.first * DIM), qn[0].as_ptr(), qn[1].as_ptr(), iwx.as_ptr(), n.x, n.p, q.iw, q.step,
+-                             q.first as i32, q.t, sparse as i32, LN_EPS)?;
++                             q.first as i32, t, q.t, sparse as i32, LN_EPS)?;
+                 }
+                 if sparse {
+                     k::product(iq, n, iqb, IHEADS * ID, t, true)?;
+@@ -1734,9 +1737,9 @@ impl<'a> Pass<'a> {
+                     };
+                     let u = u.add(p.first * NA * AD);
+                     if let &Some((ke, ve)) = fit {
+-                        k::attn_tc(u, keys, vals, sel, p.ap, PARTS as i32, o.x, o.p, NA as i32, p.step, p.bound, p.first as i32, p.t, top, ke, ve)?;
++                        k::attn_tc(u, keys, vals, sel, p.ap, PARTS as i32, o.x, o.p, NA as i32, p.step, p.bound, p.first as i32, t, p.t, top, ke, ve)?;
+                     } else {
+-                        k::attn(u, keys, vals, sel, p.aw, top, p.ap, PARTS as i32, o.x, o.p, NA as i32, p.step, p.bound, p.first as i32, p.t, top)?;
++                        k::attn(u, keys, vals, sel, p.aw, top, p.ap, PARTS as i32, o.x, o.p, NA as i32, p.step, p.bound, p.first as i32, t, p.t, top)?;
+                     }
+                 }
+                 Ok((out, o))
+diff --git a/crates/wm-engine/src/nemo/chunk.rs b/crates/wm-engine/src/nemo/chunk.rs
+index 287bb7f..ed12225 100644
+--- a/crates/wm-engine/src/nemo/chunk.rs
++++ b/crates/wm-engine/src/nemo/chunk.rs
+@@ -1221,7 +1221,7 @@ impl Reader<'_> {
+                     }
+                     if fit.is_none() {
+                         let (q, o, sel) = (d.u.add(a * NA * AD), d.o.add(a * NA * AD), if sparse { sel } else { null() });
+-                        k::attn(q, keys.as_ptr(), vals.as_ptr(), sel, d.aw, top as i32, d.ap, PARTS as i32, o, null_mut(), NA as i32, step, bound as i32, 0, n as i32, top as i32).map_err(e)?;
++                        k::attn(q, keys.as_ptr(), vals.as_ptr(), sel, d.aw, top as i32, d.ap, PARTS as i32, o, null_mut(), NA as i32, step, bound as i32, 0, n as i32, n as i32, top as i32).map_err(e)?;
+                     }
+                 }
+                 let &Some((ke, ve)) = fit else {
