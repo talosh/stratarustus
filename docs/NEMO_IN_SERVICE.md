@@ -19,7 +19,22 @@ Raw numbers: `bench/runs/ur5k44/` (compactions, requests, steps, pauses, config)
   the Objectives in the same sense, and these stay. So the memory now says both. NM156 takes off notes in square brackets only; these stood behind a dash.
 - **Updates that go astray:** 10 of 113 were stopped and asked again (nine stops for counting on past the last entry, two for writing the whole memory again; #99 was stopped twice). Mostly noticed after 100 to 200 tokens, 18 to 50 s after
   the start with the reading; one after 5,749 tokens, 82 s after the start. One update (#26) met the limit of 8,192 tokens as well and lost the end of its list: 28 changed, 16 added, none dropped.
-- **Point 2 (the live question on real conversations) is prepared as UR5K-47**, not run: it needs both cards, so the service has to stop for about 20 minutes.
+- **Point 2, the live question on real conversations: it loses too much (UR5K-47).** Four real compactions, two samples each, 71 facts listed beforehand:
+
+| | by records | `live` | `walk` |
+|---|---|---|---|
+| New facts in the memory afterwards | 72 of 72 | 44 of 63 | 28 of 62 |
+| Of these, facts that stand nowhere else afterwards | 32 of 32 | 9 of 25 | 4 of 32 |
+| Refused, names no change | 0 of 8 | 1 of 8 | 2 of 8 |
+| Values of the memory before that are kept | 63 % | 80 % | 81 % |
+| Values nowhere in the text (nearly all roundings, none invented) | 13 of 719 | 20 of 450 | 28 of 264 |
+| First word (nothing held but the conversation) | 10 s | 2.4 s | 2.4 s |
+
+  (Refused answers are not in the first two rows.) **Where it goes wrong:** in one conversation all four live answers describe the newest piece of work, most of which stays in view, and leave out most of the three finished ones before it, with the
+  watches they set. The question names the message where the older part ends; the model does not keep to it. Generated texts did not show this (NM156: 100 % everywhere).
+  In another, `live` had everything once and three lines of generalities the other time. Refused answers describe the changes in prose instead of DROP, SET and ADD.
+  By records more of the old memory goes: of old values 37 % are gone against 19 to 20 %. Whether they were still needed was not judged.
+- **The rule fix (NM156) changes nothing here:** all 21 accepted answers give the same memory with the server in service and with 19fb098. The fault did not come up in these conversations; no harm seen either.
 
 ## Look at this first: a card stalled and the engine ended (2026-12-28 00:01:46 UTC)
 

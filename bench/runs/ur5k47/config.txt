@@ -1,0 +1,11 @@
+UR5K-47, 2026-12-28 11:40:52-11:48:33 UTC, two Quadro RTX 5000, service stopped, recorders and other programs running
+engine  646da9102ab4 (6e6fe84, sm_75), --max-context 196608 --no-embed, WM_NVLINK=0, WM_BG_CHUNK=16384, WM_BG_WIN_ROWS=0, packed experts in /dev/shm
+model   NemoChonk Nano 95B-A7B UD-Q8_K_XL + mtp Q8_0
+server  strata-api 19fb098 (questions, and the answers applied); the same answers also through 56837d491b95 (in service)
+asked   GEN, 6144 tokens at most, temperature 0.6 top_p 0.95 top_k 20, thought and tool call banned, seeds 100*i+1 and +2; order per conversation: view, live, walk, walk, live, rec, rec
+cases   A, B: the two of UR5K-39; C, D: 2026-12-27 22:38 and 2026-12-28 02:41 UTC, with rules the user typed. Views of 105,865 to 121,443 tokens, 95 to 136 messages leave
+        rebuilt from the front end's own files: 10,000 to 13,000 tokens shorter than in service (tool descriptions are not kept there)
+facts   71, listed before any answer (sha256 3c4152dff0fe3adc...); found by patterns, misses read by eye. "only there": not in the memory before and not in the messages that stay
+nowhere values of new entries that are not in the text word for word; nearly all are roundings
+service the memory the service itself wrote at the time (by records, older servers), one each
+private texts, facts and answers are not in the repository
