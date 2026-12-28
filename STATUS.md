@@ -7,7 +7,7 @@
 - **Merged after it (NM156, `strata-api` only; the engine is the same):** a rule the user changes is no longer put back by the server's own guard (12 to 17 % of the answers asked in the live conversation; fixed for both ways).
   The checks left out on the RTX 5000s for 6bd8125 pass here as imitated ones: `serve_check.py`, `bg_check.py` (32K, 144K), copying beside a reading job, `giveup_check.py`.
 - **Judged on real conversations (UR5K-47): `STRATA_SEAMLESS_LIVE` stays off.** New facts kept: 72 of 72 by records, 44 of 63 live, 28 of 62 with `walk`. The rule fix gives the same memories there as the server in service.
-- **Next:** (1) the same question asked where the older part ends, without the newer messages in view (NM157, being tested); (2) the prepared
+- **Next:** (1) the same question asked where the older part ends, without the newer messages in view (NM157: undecided on generated texts, to be judged on real ones); (2) the prepared
   conversation that differs by a token; (3) for the service to try: `STRATA_SEAMLESS_START=135168` (NM155, a model's 1.5 to 3 %). Wider shared windows do not pay (NM154).
 
 **2026-12-27, a compaction's reading waits for the reply (NM127; contains UR5K-41 to UR5K-43):**

@@ -2,12 +2,12 @@
 """NM156: does a compaction asked behind the live conversation (STRATA_SEAMLESS_LIVE) record as much as one asked with records? The model answers, the texts are generated (`memory_chain.py`:
 agent work whose rules, values, orders and decisions are known).
 
-    live_memory.py ENGINE OUT.jsonl [--arms rec,live,walk] [--seeds 1,2] [--passes 4,5] [--samples 2] [--join 3]          live_memory.py --table OUT.jsonl
+    live_memory.py ENGINE OUT.jsonl [--arms rec,live,walk] [--seeds 1,2] [--passes 4,5] [--samples 2] [--join 3 | --jobs]          live_memory.py --table OUT.jsonl
 MODELS, WM_*: as for read_speed.py; API: strata-api, API_OLD: another one that applies the same answers, for comparison; STRATA_API_TOKENIZER: the model's tokenizer
 
 For each seed the first passes make a memory with records, as in service; then every arm gets the same memory and the same conversation. The live ones see what the engine holds: the memory, the stretch
 that leaves, and about 12,000 tokens that stay. Scored: what is new in the stretch and is in the memory afterwards, and what was in the memory before and still is."""
-import argparse, glob, json, os, pathlib, queue, re, statistics as st, subprocess, sys, tempfile, threading, time
+import argparse, glob, json, os, pathlib, queue, random, re, statistics as st, subprocess, sys, tempfile, threading, time
 sys.argv, argv = sys.argv[:1] + ["--table", "/nonexistent"], sys.argv
 HERE = pathlib.Path(__file__).resolve().parent; TOOLS = HERE.parents[1] / "tools/seamless/server"; API = os.environ.get("API", "/nvme/strata-nemochonk/target-api/release/strata-api")
 src = (HERE / "memory_chain.py").read_text(); mc = {"__file__": str(HERE / "memory_chain.py"), "__name__": "mc"}; exec(src[:src.rindex("\nmain()")], mc); sys.argv = argv
@@ -43,6 +43,37 @@ class Engine:
             if w[0] == "DONE": return o, first, time.time() - t, w[5], held
 
 
+SHOPS = ["the freight index", "the billing export", "the sensor bridge", "the label printer pool", "the archive mirror", "the badge readers", "the route planner", "the invoice mailer", "the stock ledger", "the camera relay", "the backup rotation", "the price feed", "the dock scheduler", "the tax report", "the voice gateway", "the customs lookup"]
+
+
+def jobs(seed, passes):
+    """Like the conversations of UR5K-47: in each stretch three pieces of work that are finished, then a new one that begins before the cut and goes on for long behind it. What is found is said once, in
+    passing, and not called important."""
+    r = random.Random(7000 + seed); shops = SHOPS[:]; r.shuffle(shops); segs, states, truth, ahead = [], [], [], []; word = lambda n: "".join(r.choice("bcdfghklmnprstvz") + r.choice("aeiou") for _ in range(n))
+    def log(n): return "\n".join(f"{r.randrange(24):02d}:{r.randrange(60):02d}:{r.randrange(60):02d} {r.choice(['info', 'info', 'debug', 'warn'])} {word(3)}[{r.randrange(9999)}] {word(2)} {word(3)} took {r.randrange(4000)} ms, {r.randrange(90)} left" for _ in range(n))
+    def step(say, tool, args, n, plant=""):
+        i = f"c{r.randrange(10**9)}"; t = log(n).split("\n"); t.insert(len(t) // 2, plant) if plant else None
+        return [{"role": "assistant", "content": say, "tool_calls": [{"id": i, "type": "function", "function": {"name": tool, "arguments": json.dumps(args)}}]}, {"role": "tool", "tool_call_id": i, "content": "\n".join(t)}]
+    def work(shop, long=False):
+        host, unit, f = f"{word(2)}-{r.randrange(10, 99)}", word(3), f"/etc/{word(2)}/{word(3)}.conf"; n0, n1, pid, ms, tick = r.randrange(200, 900), r.randrange(1000, 9000), r.randrange(10000, 99999), r.randrange(11, 95) * 10, r.randrange(1000, 9999); find = []
+        m = [{"role": "user", "content": f"{shop[0].upper() + shop[1:]} has been slow since last night. Please find out why, put it right if you can, and keep an eye on it."}]
+        m += step(f"I look at {shop} first.", "bash", {"command": f"systemctl list-units | grep {unit}"}, 45); m += step(f"It runs on {host} as {unit}. I read its log.", "bash", {"command": f"ssh {host} journalctl -u {unit} -n 200"}, 110, f"03:12:44 error {unit}[{pid}] queue full at {n0}, dropping"); find.append((host, unit))
+        m += step(f"The queue is full at {n0} entries, so requests wait. The limit is set in {f}.", "read_file", {"path": f}, 60); find.append((f, str(n0))); m += step("Let me see how long a request waits at the moment.", "bash", {"command": f"curl -s {host}/metrics"}, 80)
+        m += step(f"Around {ms} ms each. I raise the limit to {n1} and restart {unit}.", "bash", {"command": f"sed -i s/{n0}/{n1}/ {f} && systemctl restart {unit}"}, 30); find.append((unit, str(n1))); m += step("I check that it holds under load.", "bash", {"command": f"loadtest {host} 60"}, 120)
+        if long:
+            for k in range(9): m += step(r.choice([f"Batch {k + 1} looks better, the waits go down. I go on with the next one.", f"Still some slow ones in batch {k + 1}; I look at the next and compare.", f"Batch {k + 1} is through. The rest of {shop} follows."]), "bash", {"command": f"replay {unit} --batch {k + 1}"}, 85)
+            return m, find
+        m += step(f"It holds. I set a watch on it that reports when the queue passes {n1 * 3 // 4}.", "watch", {"unit": unit, "above": n1 * 3 // 4}, 4, f"watch W-{tick} set"); find.append((f"W-{tick}", str(n1 * 3 // 4)))
+        why = r.choice(["a nightly import now sends everything at once", "a client retries without a pause", "a certificate check runs for every request", "an old index is rebuilt each hour"]); find.append((unit, why))
+        return m + [{"role": "assistant", "content": f"{shop[0].upper() + shop[1:]} answers quickly again. The cause: {why}, and the queue on {host} was too short for that. The watch W-{tick} is running."}], find
+    for p in range(passes):
+        m = ahead
+        for _ in range(3): w, f = work(shops.pop() if len(shops) > 1 else r.choice(SHOPS)); m += w; truth += f
+        w, f = work(shops.pop() if len(shops) > 1 else r.choice(SHOPS), True); m += w[:7]; ahead = w[7:]; truth += f[:2]; segs.append(m)
+        states.append(json.loads(json.dumps(dict(rules=[], values=truth, quoted=[], hidden=[], open={}, closed=[], done=[], decided=[], gone=[])))); truth += f[2:]
+    return segs, states
+
+
 def fresh(before, now):
     """what a stretch brought: the truth behind it without what held before"""
     new = lambda k: [x for x in now[k] if x not in before[k]]
@@ -63,26 +94,27 @@ def table(path, key="got"):
         v = [r for r in R if r["arm"] == a]; ok = [r for r in v if not r["refused"]]
         if not ok: print("%-7s all %d refused" % (a, len(v))); continue
         m = lambda k: (lambda x: st.mean(x) if x else float("nan"))([r["got"][k] for r in ok if r["got"][k] is not None])
-        rel = lambda k: st.mean(100 * min(1, r["got"][k][0] / r["got"][k][1]) if r["got"][k][1] else 100 for r in ok); every = st.mean(st.mean(r["got"][k] for k in cols[1:6]) for r in ok)
+        rel = lambda k: st.mean(100 * min(1, r["got"][k][0] / r["got"][k][1]) if r["got"][k][1] else 100 for r in ok); every = st.mean(st.mean(r["got"][k] for k in cols[1:6] if r["got"][k] is not None) for r in ok)
         print("%-7s" % a + "".join("%13.0f" % m(k) if k not in ("closed_as_open", "stale_rules") else "%13.1f" % m(k) for k in cols) + "%10.0f %11.0f/%-10.0f %5.1f %4.1f %6.1f %7.0f %7.0f %8.1f %7.1f  %d of %d" % (every, rel("kept_values"), rel("kept_decided"), *(st.mean(r["changes"].get(k, 0) for r in ok) for k in ("added", "set", "dropped")),
               m("words"), st.mean(r["read"] for r in v), st.mean(r["first"] for r in v), st.mean(r["s"] for r in v), len(v) - len(ok), len(v)))
 
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("engine", nargs="?"); ap.add_argument("out", nargs="?"); ap.add_argument("--table"); ap.add_argument("--arms", default="rec,live,walk"); ap.add_argument("--seeds", default="1,2"); ap.add_argument("--passes", default="4,5"); ap.add_argument("--samples", type=int, default=2); ap.add_argument("--join", type=int, default=1, help="so many of the generator's stretches (35K tokens each) leave at once")
+    ap.add_argument("--jobs", action="store_true", help="conversations of finished pieces of work and a new one across the cut")
     a = ap.parse_args()
     if a.table: return table(a.table)
     sys.path.insert(0, str(HERE.parent / "nemochonk")); import tok
     enc = tok.enc; B = {r + tok.NS: b for b, r in tok.R.items()}; dec = lambda x: b"".join(B.get(t, b"") for t in x).decode(errors="replace")
     arms = a.arms.split(","); want = list(map(int, a.passes.split(","))); prep = Pipe("--prepare"); base = Pipe("--memory-step"); old = Pipe("--memory-step", os.environ["API_OLD"]) if os.environ.get("API_OLD") else None; en = Engine(a.engine) if a.engine != "dry" else None
-    files = {"live": TOOLS / "seamless_memory_live.md", **{x: TOOLS / f"seamless_memory_live_{x}.md" for x in arms if x not in ("rec", "live")}}; step = {x: Pipe("--memory-step", STRATA_SEAMLESS_LIVE_FILE=str(f)) for x, f in files.items()}
+    files = {"live": TOOLS / "seamless_memory_live.md", "cut": TOOLS / "seamless_memory_cut.md", **{x: TOOLS / f"seamless_memory_live_{x}.md" for x in arms if x not in ("rec", "live", "cut")}}; step = {x: Pipe("--memory-step", STRATA_SEAMLESS_LIVE_FILE=str(f)) for x, f in files.items()}
     think = 34, 35; call = next(x["rank"] for x in tok.T["special_tokens"] if x["token_str"] == "[TOOL_CALLS]"); none = list(think)
     def ids(messages):
         x = prep(messages=messages, max_tokens=64, chat_template_kwargs={"enable_thinking": False})["ids"]
         return x if x[-2:] == none else x + none
     out = open(a.out, "a")
     for seed in map(int, a.seeds.split(",")):
-        segs, states = conversation(seed, (max(want) + 1) * a.join); mem = ""; J = a.join; segs = [sum(segs[i:i + J], []) for i in range(0, len(segs), J)]; states = states[J - 1::J]
+        segs, states = jobs(seed, max(want) + 1) if a.jobs else conversation(seed, (max(want) + 1) * a.join); mem = ""; J = 1 if a.jobs else a.join; segs = [sum(segs[i:i + J], []) for i in range(0, len(segs), J)]; states = states[J - 1::J]
         for n, seg in enumerate(segs[:max(want)], 1):
             def records(k):
                 if not mem: b = base(op="merge", messages=seg, first=2, previous="", budget=BUDGET); x = ids([{"role": "user", "content": b["body"]}]); lead = []
@@ -92,7 +124,7 @@ def main():
             nxt = None; stay, size = [], 0
             for m in segs[n]:
                 size += len(json.dumps(m)) // 3
-                if size > 12000 and m["role"] == "assistant": break
+                if size > (16384 if a.jobs else 12000) and m["role"] == "assistant": break
                 stay.append(m)
             while stay and stay[-1]["role"] != "tool" and not (stay[-1]["role"] == "assistant" and not stay[-1].get("tool_calls")): stay.pop()
             for arm in arms if n in want else ["rec"]:
@@ -100,7 +132,7 @@ def main():
                     key = 1000 * seed + 10 * n + k
                     if arm == "rec": b, text, first, s, fin, read, wrote = records(key)
                     else:
-                        talk = [{"role": "user", "content": INTRO + mem}, {"role": "assistant", "content": "I go on from there."}] + seg + stay
+                        talk = [{"role": "user", "content": INTRO + mem}, *([{"role": "assistant", "content": "I go on from there."}] if seg[0]["role"] == "user" else [])] + seg + ([] if arm == "cut" else stay)   # cut: asked where the older part ends
                         b = step[arm](op="live", previous=mem, budget=BUDGET, kept=stay[0], about=len(seg))
                         body = b["body"]
                         if re.search(r"\{[a-z]+\}", re.sub(r"<memory>.*?</memory>", "", body, flags=re.S)): raise SystemExit("a place is not filled: " + arm)

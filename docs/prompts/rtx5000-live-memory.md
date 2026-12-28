@@ -19,3 +19,10 @@ For the server: 73 unit tests, `seam_live_check.py` 30 of 30, 88 answers of the 
      how many of the memory before are gone, and which values stand nowhere in the text (it was 9 of 87).
    - Report the three counts for each way, with examples of what was lost. No private text in the repo: counts only.
 3. `STRATA_SEAMLESS_LIVE` stays 0 until the owner has seen these counts. What it would bring: about 8 to 11 s less lost reply time per compaction (NM153).
+
+**Points 1 and 2 are done (UR5K-47): the live question and `walk` lose too much, `STRATA_SEAMLESS_LIVE` stays 0.**
+
+4. **Open (NM157), quality only, when the cards are free with the owner's OK:** the same four conversations and the same 71 facts with the question asked where the older part ends. Prompt: the view up to the first
+   message that stays, without that message and all behind it, then `tools/seamless/server/seamless_memory_cut.md` as the user's message, no thought, "Changes to the memory:" as before; two samples each. It has the
+   same places to fill as the live question, but no `{cut}`. The model then cannot write about the newest work. Compare with the counts there are: by records 72 of 72 new facts, 32 of 32 that stand nowhere else.
+   Time does not count yet: the engine reads the whole older part again. If it keeps as much as the way by records, the engine gets resume points near the cut; if not, the idea is dropped.
