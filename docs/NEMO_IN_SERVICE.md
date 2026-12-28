@@ -6,9 +6,22 @@ Raw numbers: `bench/runs/ur5k44/` (compactions, requests, steps, pauses, config)
 **Unverified in the sense of AGENTS.md rule 2:** periods of real work compared with each other, not the same prompts in turns.
 "Reply time lost" = reply time beyond 15.5 ms a step for replies that overlap a compaction: an estimate. Few replies per phase.
 
+## Look at this first: a card stalled and the engine ended (2026-12-28 00:01:46 UTC)
+
+`a card waited too long for its own experts in MoE call 0; no routing from MoE call 5 within 5 s`. Once in 2.5 hours. The server started the engine again by itself (ready at 00:02:19); the reply under way
+(2,883 tokens long, prompt 131,812) and compaction #20 were lost. Log before it: `bench/runs/ur5k44/error_0001.txt`.
+
+- It happened within 24 s of the start of a compaction (question of 48,288 tokens, 0 held, a new session; share 0.7, then 0.65) beside a sampled reply at 131,812 tokens. No new message in the kernel's log.
+- The same words as in NM114, whose failures were the ballast's; there is no ballast here. NM114 also says that an RTX 5000 (24 pairs of SMs) is open to the L1 / shared memory split at 8 rows, not measured there.
+  **A guess, not checked:** with NM127 the blocks of a compaction's piece wait on the cards as well, beside those of a reply's window. Do `beside()`'s counts of waiting blocks take both together?
+- Not known: rows of the window, whether a piece was waiting at that moment, whether the engine before (`1fe8b0eaf730`) can do it. A dump of both when a wait ends by the clock would tell next time.
+
+**Second, smaller:** after compaction #12 the prepared conversation (session 24, 54,873 tokens held) was not taken over, without a word in the log: the request of 60,310 tokens went on from 16,488 and
+waited 14.4 s. The other 18 in this run of the engine were taken over. The request had a checkpoint at 54,873 too, so up to there the text probably was the same.
+
 ## What works
 
-- No engine error, no failed compaction and no request that waited for one since 21:28:06 UTC.
+- No request waited for a compaction. 27 of 28 compactions ended well between 21:28:06 and 00:01:46 UTC; the last one ended with the engine error below.
 - **Pauses are gone:** longest gap in a reply beside a compaction 0.62 s (least share 0.25) and 0.76 s (0.65); 1 in 100 at 0.10 to 0.22 s. Card test of the engine before: up to 3.5 s.
 - **Replies alone are as fast as before:** about 155 t/s, 15.3 to 16.0 ms a step, against 155 t/s and 15.0 ms (30 replies only).
 

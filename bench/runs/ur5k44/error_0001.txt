@@ -1,0 +1,35 @@
+[serve] checkpoint at 94546 in 4.2 ms
+[serve] GEN prompt 98053 max_new 98547 T=1 top_k=64 top_p=1 min_p=0.005 resident 97997 common 97997 -> resume
+[serve] checkpoint at 98051 in 3.5 ms
+[nemo] room for 114688 tokens in 62.6 ms
+[serve] GEN prompt 97311 max_new 0 greedy resident 98879 common 94548 -> restore 94546
+[serve] checkpoint restored at 94546 (common 94548) in 5.7 ms
+[serve] checkpoint at 96483 in 4.0 ms
+[serve] GEN prompt 97496 max_new 99104 T=1 top_k=64 top_p=1 min_p=0.005 resident 97310 common 97310 -> resume
+[serve] checkpoint at 97494 in 4.3 ms
+[serve] GEN prompt 98910 max_new 0 greedy resident 98910 common 98910 -> restore 97494
+[serve] checkpoint restored at 97494 (common 98910) in 5.7 ms
+[serve] GEN prompt 102869 max_new 93731 T=1 top_k=64 top_p=1 min_p=0.005 resident 98909 common 98909 -> resume
+[serve] checkpoint at 102867 in 5.1 ms
+[serve] GEN prompt 103842 max_new 0 greedy resident 103842 common 103842 -> restore 102867
+[serve] checkpoint restored at 102867 (common 103842) in 5.7 ms
+[serve] GEN prompt 109896 max_new 86704 T=1 top_k=64 top_p=1 min_p=0.005 resident 103841 common 103841 -> resume
+[serve] checkpoint at 109894 in 4.4 ms
+[serve] GEN prompt 111349 max_new 0 greedy resident 111349 common 111349 -> restore 109894
+[serve] checkpoint restored at 109894 (common 111349) in 5.7 ms
+[serve] GEN prompt 116930 max_new 79670 T=1 top_k=64 top_p=1 min_p=0.005 resident 111348 common 111348 -> resume
+[nemo] room for 131072 tokens in 67.1 ms
+[serve] checkpoint at 116928 in 4.4 ms
+[serve] GEN prompt 117279 max_new 79321 T=1 top_k=64 top_p=1 min_p=0.005 resident 117168 common 116930 -> restore 116928
+[serve] checkpoint restored at 116928 (common 116930) in 5.7 ms
+[serve] checkpoint at 117277 in 4.5 ms
+[serve] GEN prompt 125737 max_new 70863 T=1 top_k=64 top_p=1 min_p=0.005 resident 119142 common 119142 -> resume
+[serve] checkpoint at 125735 in 4.7 ms
+[serve] GEN prompt 131812 max_new 64788 T=1 top_k=64 top_p=1 min_p=0.005 resident 127190 common 127190 -> resume
+[nemo] room for 147456 tokens in 61.7 ms
+[serve] checkpoint at 131810 in 4.7 ms
+[bg] session 39 created: 452 / 452 MiB of device memory per card
+[nemo] room for 65536 tokens in 19.3 ms
+[bg] job sc20s on session 39: 48288 tokens, 0 held
+[bg] share 0.7
+a card waited too long for its own experts in MoE call 0; no routing from MoE call 5 within 5 s
