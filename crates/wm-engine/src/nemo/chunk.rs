@@ -142,7 +142,7 @@ impl Desk {
 }
 /// Uses in a layer that the CPU can get inner values for from the cards, in a chunk of `n` tokens. WM_NEMO_SPLIT=0: none.
 fn split(n: usize) -> usize {
-    if k::has_tc() && std::env::var("WM_NEMO_SPLIT").as_deref() != Ok("0") { CPU.min(n * TOP) } else { 0 }
+    if k::chunks() && std::env::var("WM_NEMO_SPLIT").as_deref() != Ok("0") { CPU.min(n * TOP) } else { 0 }
 }
 /// Room for the experts' inner values of a chunk of `n` tokens; before a layer's experts the choice of keys works there.
 fn inner_words(n: usize) -> usize {
@@ -502,38 +502,39 @@ impl<'a> Nemo<'a> {
     /// Each phase has its own, because the next one begins while runs of it are on their way.
     fn rooms(&self) -> [usize; 5] {
         let mut r = [0; 5];
-        let mut most = |i: usize, m: &[&Mat]| r[i] = r[i].max(m.iter().map(|m| m.dense_words()).sum());
+        // the card's own matrices, and the other card's
+        let mut most = |i: usize, m: &[&Mat], far: &[&Mat]| r[i] = r[i].max(m.iter().map(|m| m.dense_words()).chain(far.iter().map(|m| m.shared_words())).sum());
         for c in &self.cards {
             for b in &c.blocks {
                 match &b.mix {
-                    Mix::Gdp { inp, out, .. } => { most(0, &[inp, out]); most(1, &[out]) }
-                    Mix::Dsa { q, kv, out, iq, iw, .. } => { most(0, &[q, kv, out, iq, iw]); most(1, &[out]) }
+                    Mix::Gdp { inp, out, .. } => { most(0, &[inp, out], &[]); most(1, &[], &[out]) }
+                    Mix::Dsa { q, kv, out, iq, iw, .. } => { most(0, &[q, kv, out, iq, iw], &[]); most(1, &[], &[out]) }
                 }
                 let Some(f) = &b.ffn else { continue };
-                most(2, &[&f.up, &f.down]);
+                most(2, &[&f.up, &f.down], &[]);
                 if narrow(&f.down) {
-                    most(3, &[&f.down]);
+                    most(3, &[], &[&f.down]);
                 }
                 if let Some(q) = &f.moe {
-                    most(2, &[&f.up, &f.down, &q.up, &f.up]);
-                    most(4, &[&q.gate, &q.down]);
+                    most(2, &[&f.up, &f.down, &q.up], &[&f.up]);
+                    most(4, &[&q.gate, &q.down], &[]);
                 }
             }
             if let Some(Draft { eh, mix: Mix::Dsa { kv, .. }, .. }) = &c.draft {
-                most(0, &[eh, eh, kv]);
+                most(0, &[eh, kv], &[eh]);
             }
         }
         r
     }
     /// Whether `read` can run here.
     pub fn reads_chunks(&self) -> bool {
-        self.on(0).is_ok() && k::has_tc()
+        self.on(0).is_ok() && k::chunks()
     }
     /// The working memory of chunks of `n` tokens: its layout from `base` on, bytes, whether the choice of keys goes many rows at a time.
     fn plan_desk(&self, st: &State, n: usize, base: usize) -> (Desk, usize, bool) {
         let dsa = |f: fn(&Mix) -> bool| self.cards.iter().flat_map(|c| &c.blocks).any(|b| f(&b.mix));
         let alone = dsa(|m| matches!(m, Mix::Dsa { fit: None, .. }));
-        let picks = st.cap <= k::PICK_BOUND && k::pick_words(st.cap, ROWS) <= inner_words(n) && std::env::var("WM_NEMO_PICK").as_deref() != Ok("0");
+        let picks = k::has_tc() && st.cap <= k::PICK_BOUND && k::pick_words(st.cap, ROWS) <= inner_words(n) && std::env::var("WM_NEMO_PICK").as_deref() != Ok("0");
         let scored = !picks || dsa(|m| matches!(m, Mix::Dsa { tc: false, .. }));
         let (d, bytes) = Desk::new(base, n, run_of(n), st.cap, self.rooms(), alone, scored);
         (d, bytes, picks)

@@ -323,7 +323,7 @@ fn head(w: &[u16]) -> R<k::Head> {
 }
 /// Whether the main matrices have 8 bits a weight (`WM_NEMO_BITS=12` or no tensor cores: 12).
 fn eight() -> bool {
-    k::has_tc() && !std::env::var("WM_NEMO_BITS").is_ok_and(|b| b == "12")
+    k::chunks() && !std::env::var("WM_NEMO_BITS").is_ok_and(|b| b == "12")
 }
 fn mat(w: &[u16], k: usize) -> R<Mat> {
     if !eight() || k % 256 != 0 || w.len() / k < 64 { Mat::new(w, k) } else { Mat::new8(w, k) }.map_err(e)
@@ -420,7 +420,7 @@ impl Card {
     /// Prompt chunks let each card multiply both halves of the drafter's first matrix (NM88) and, without a link, of what follows heads and inner rows (NM41): those matrices
     /// go to page-locked memory too, and with them the way up to those inner rows (NM91).
     fn share(cards: &[Card; 2], devs: [i32; 2], peer: bool) -> R<()> {
-        if !k::has_tc() {
+        if !k::chunks() {
             return Ok(());
         }
         for (c, card) in cards.iter().enumerate() {
@@ -1683,8 +1683,8 @@ impl<'a> Pass<'a> {
         let ((_, from, mark), i) = (self.lat, self.call);
         self.call += 1;
         let s = &mut st.side[self.c];
-        // beside the main stream `wide_x` is not free; the experts have done with `wide_m`
-        let y = self.to(s.yn.as_mut_ptr(), if self.fork() { s.wide_m.as_mut_ptr() } else { s.wide_x.as_mut_ptr() }, false);
+        // `wide_x` has what the block's last product still has to read (UR5K-50); the experts have done with `wide_m`
+        let y = self.to(s.yn.as_mut_ptr(), s.wide_m.as_mut_ptr(), false);
         k::gather(s.ye.as_ptr(), null_mut(), from, self.late, mark, self.marks(step), s.slot.as_ptr(), step, mp(&st.ready, i), mp(&st.miss_h, i * WIN * LATENT), q.norm.as_ptr(), y.x, y.p, t, EPS)?;
         k::product(&q.up, y, s.r.as_mut_ptr(), DIM, t, true)
     }
@@ -1755,7 +1755,7 @@ impl<'a> Pass<'a> {
         let (to, from, mark) = self.place(false);
         let s = &mut st.side[self.c];
         let (h, part, keep, write) = (s.h.as_mut_ptr(), s.part.as_mut_ptr(), conn.keep.as_ptr(), conn.write.as_ptr());
-        if m.eight() && t <= 8 {
+        if m.eight() && t <= 8 && !k::soft() {
             let own = s.own.as_mut_ptr().cast::<f32>().add(to.offset_from(self.tx) as usize);
             return k::product_xwrite(m, i, own, h, to, from, self.late, mark, u, keep, write, then, t, EPS, gate.0, gate.1, gate.2);
         }

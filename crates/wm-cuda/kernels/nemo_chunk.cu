@@ -773,6 +773,7 @@ __global__ void __launch_bounds__(128) outer32_k(const uint8_t* __restrict__ poo
         }
 #endif
 }
+#include "soft.cuh"
 // y[t] = sum over the row's experts, in router order, of w out
 // Weighted sums of each row's experts, in f16 with an exponent a row: that is what the cards exchange (NM84)
 __global__ void __launch_bounds__(256) mix_k(const float* __restrict__ out, const float* __restrict__ w, uint32_t* __restrict__ o, int* __restrict__ ex) {
@@ -962,6 +963,7 @@ __global__ void __launch_bounds__(S * 32) mul8_k(By8 a, By8 second, const uint4*
         if (u < t && r < a.rows) a.y[(size_t) u * a.rows + r] = a.round ? bf(o[i >> 2][i & 3]) : o[i >> 2][i & 3];
     }
 }
+#include "soft8.cuh"
 // The product that ends a mixer or a feed-forward, with the exchange of its addend and all that follows it (NM106): blocks 0 .. t - 1 have a row each (`xwrite_row`), the others
 // multiply. Those pack their results for the other card (xpack.cuh) and put them to `own` in this card's memory; a row's block sends on what has come. So most of the way through PCIe
 // is over when the last rows are done, and no kernel has to start in between. A row's block writes the next products' inputs over this one's only when it has all of its row: by
@@ -1842,6 +1844,14 @@ __global__ void __launch_bounds__(1024) select3_k(const float* __restrict__ scor
 extern "C" {
 int nemo_matvec(const uint32_t* w, const uint8_t* sc, const float* x, float* y, int rows, int k, int t, int round, void* s);
 int nemo_has_tc() { return wm_cc() >= 75; }
+// WM_NEMO_SOFT: 1 takes soft.cuh on every card, 0 on none; unset: where there are no tensor cores
+static bool soft() {
+    static const int v = [] { const char* e = getenv("WM_NEMO_SOFT"); return e ? e[0] != '0' : -1; }();
+    return v < 0 ? wm_cc() < 75 : v != 0;
+}
+// whether prompts can go in chunks: on tensor cores, or with soft.cuh
+int nemo_chunks() { return wm_cc() >= 75 || soft(); }
+int nemo_soft() { return soft(); }
 // inputs for nemo_mul8 out of plain ones; x at 8 bytes
 int nemo_pack8(const float* x, uint32_t* p, int k, int t, void* s) {
     if (k % 256 || (size_t) x % 8) return (int) cudaErrorInvalidValue;
@@ -1860,6 +1870,18 @@ int nemo_mul8(const uint32_t* w, const uint8_t* sc, float* y, int rows, uint32_t
     if (k % 256 || t < 1 || t > 16) return (int) cudaErrorInvalidValue;
     const By8 a = {(const uint4*) w, (const uint16_t*) sc, y, rows, base, round}, b = {(const uint4*) w2, (const uint16_t*) sc2, y2, rows2, base2, round2};
     const float4* e = (const float4*) in8_sums(p, k, t);
+    if (soft()) {
+        const int g = blocks(rows, 32) + blocks(rows2, 32);
+        for (int r = 0; r < t;) {
+            const int c = min(4, t - r);
+#define M8(T, K) mul8_soft_k<T, K><<<g, 512, 0, AT(s)>>>(a, b, (const uint4*) p, (const float*) e, k, r)
+            if (k > 3072) c == 1 ? M8(1, 6144) : c == 2 ? M8(2, 6144) : c == 3 ? M8(3, 6144) : M8(4, 6144);
+            else c == 1 ? M8(1, 3072) : c == 2 ? M8(2, 3072) : c == 3 ? M8(3, 3072) : M8(4, 3072);
+#undef M8
+            r += c;
+        }
+        return (int) cudaGetLastError();
+    }
     const int n = blocks(rows, 16) + blocks(rows2, 16);
     // a matrix of 768 columns is done before a queue builds up
     const size_t sh = k > 768 ? alone() : 0;
@@ -1926,8 +1948,11 @@ int nemo_rows(const float* x, int ld, uint32_t* xh, int* ex, int k, int t, void*
     rows_k<<<blocks(t, 8) * 8, 256, 0, AT(s)>>>(x, ld, xh, ex, k, t);
     return (int) cudaGetLastError();
 }
-int nemo_mm(const uint32_t* w, const uint32_t* xh, const int* ex, float* y, int ldy, int rows, int k, int t, int wex, int round, void* s) {
-    mm_k<4, 1><<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>((const uint4*) w, (const uint4*) xh, ex, y, ldy, rows, k, t, wex, round);
+// sc: scales of an 8-bit matrix (`pack8`) that is read as it is; null: w is f16 from `nemo_unpack`
+int nemo_mm(const uint32_t* w, const uint8_t* sc, uint32_t base, const uint32_t* xh, const int* ex, float* y, int ldy, int rows, int k, int t, int wex, int round, void* s) {
+    if (sc) mm8_k<<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>(Mat8{(const uint4*) w, (const uint16_t*) sc, base}, (const uint4*) xh, ex, y, ldy, rows, k, t, round);
+    else if (soft()) mm_soft_k<<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>((const uint4*) w, (const uint4*) xh, ex, y, ldy, rows, k, t, wex, round);
+    else mm_k<4, 1><<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>((const uint4*) w, (const uint4*) xh, ex, y, ldy, rows, k, t, wex, round);
     return (int) cudaGetLastError();
 }
 // lat [t][768] to f16: h [t][384] words, ex [t]
@@ -1939,6 +1964,11 @@ int nemo_lat(const float* x, uint32_t* h, int* ex, int t, void* s) {
 int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, int base, const uint32_t* lat, const int* ex, uint32_t* a, float* out, int ff, int n, int n64, int* late, void* s) {
     if (ff != 2048) return (int) cudaErrorInvalidValue;
     const Item* it = (const Item*) items;
+    if (soft()) {
+        inner_soft_k<<<dim3(NT / US, ff / 1024, n), 256, 0, AT(s)>>>(pool, it, uses, base, lat, ex, a);
+        outer_soft_k<<<dim3(NT / US, n), 192, 0, AT(s)>>>(pool, it, uses, base, a, out, ff, late);
+        return (int) cudaGetLastError();
+    }
     inner_k<<<dim3(ff / 256, n), 256, 0, AT(s)>>>(pool, it, uses, base, lat, ex, a);
     if (n64) outer_k<<<dim3(LAT / 256, n64), 256, 0, AT(s)>>>(pool, it + n, uses, base, a, out, ff, late);
     else outer32_k<<<dim3(LAT / 128, n), 128, 0, AT(s)>>>(pool, it, uses, base, a, out, ff, late);
@@ -1946,7 +1976,8 @@ int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, 
 }
 // only a, for uses whose W2 the host multiplies
 int nemo_chunk_inner(const uint8_t* pool, const void* items, const int* uses, int base, const uint32_t* lat, const int* ex, uint32_t* a, int n, void* s) {
-    inner_k<<<dim3(8, n), 256, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a);
+    if (soft()) inner_soft_k<<<dim3(NT / US, 2, n), 256, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a);
+    else inner_k<<<dim3(8, n), 256, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a);
     return (int) cudaGetLastError();
 }
 int nemo_place(float* out, const int* uses, const float* v, int n, void* s) {
@@ -1962,11 +1993,17 @@ int nemo_mix(const float* out, const float* w, uint32_t* h, int* ex, int t, void
     return (int) cudaGetLastError();
 }
 // halves of a matrix [rows][k]: w0 by rows x0, and by w1's x1 (null: only one); wex: their scales; sx: steps of 32 columns between panels of x, sy of y; ex null: f16 times 64
-int nemo_mul16(const uint32_t* w0, const uint32_t* x0, const int* ex0, int sx0, int wex0, const uint32_t* w1, const uint32_t* x1, const int* ex1, int sx1, int wex1, uint32_t* y, int sy, int rows, int k, int t,
+int nemo_mul16(const uint8_t* sc0, uint32_t base0, const uint8_t* sc1, uint32_t base1, const uint32_t* w0, const uint32_t* x0, const int* ex0, int sx0, int wex0, const uint32_t* w1, const uint32_t* x1, const int* ex1, int sx1, int wex1, uint32_t* y, int sy, int rows, int k, int t,
                int square, void* s) {
     if (rows % 32 || k % 32) return (int) cudaErrorInvalidValue;
     const Half a = {(const uint4*) w0, (const uint4*) x0, ex0, sx0, wex0}, b = {(const uint4*) w1, (const uint4*) x1, ex1, sx1, wex1};
-    mul16_k<4><<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>(a, b, (uint4*) y, sy, rows, k, t, square);
+    if (sc0) {
+        const Half8 u = {{a.w, (const uint16_t*) sc0, base0}, a.x, ex0, sx0}, v = {{b.w, (const uint16_t*) sc1, base1}, b.x, ex1, sx1};
+        mul16_8_k<<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>(u, v, (uint4*) y, sy, rows, k, t, square);
+        return (int) cudaGetLastError();
+    }
+    if (soft()) mul16_soft_k<<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>(a, b, (uint4*) y, sy, rows, k, t, square);
+    else mul16_k<4><<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>(a, b, (uint4*) y, sy, rows, k, t, square);
     return (int) cudaGetLastError();
 }
 // a, b: what is written (null: nothing); look 0 and 1: weights, norm, rows, exponents (null weights: none)

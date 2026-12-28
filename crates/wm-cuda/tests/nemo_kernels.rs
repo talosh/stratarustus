@@ -43,7 +43,7 @@ fn start(seed: u64) -> Option<Rng> {
 }
 /// The inputs of 8-bit products a kernel packed itself (`got`) against its plain rows `x`, packed afterwards.
 fn packed(what: &str, got: &DeviceBuffer<u32>, x: &[f32], kk: usize) {
-    if !k::has_tc() {
+    if !k::chunks() {
         return;
     }
     let t = x.len() / kk;
@@ -317,7 +317,7 @@ fn parts_of_a_window() {
                     k::gdp(v, ld as i32, taps.as_ptr(), bank.as_mut_ptr(), al, al.add(NH), aw.as_ptr(), dt.as_ptr(), state.as_mut_ptr(), step.as_ptr(), z, gn.as_ptr(), o.as_mut_ptr(), if none(true) { p.as_mut_ptr() } else { null_mut() }, NH as i32, first as i32, n as i32, 1e-5).unwrap();
                     let v = q.as_ptr().add(first * 4096);
                     let (o2, p2) = (if packed { null_mut() } else { o2.as_mut_ptr() }, if packed { p2.as_mut_ptr() } else { null_mut() });
-                    if k::has_tc() {
+                    if k::chunks() {
                         k::attn_tc(v, dk.as_ptr(), dv.as_ptr(), null(), part.as_mut_ptr(), 24, o2, p2, 16, at.as_ptr(), 2600, first as i32, n as i32, 2048, fit(&keys), fit(&vals)).unwrap();
                     } else {
                         let mut a = zeros(8 * 16 * 2624);
@@ -1068,7 +1068,7 @@ fn likely_tokens_for_the_host() {
 #[test]
 fn eight_bits() {
     let Some(mut g) = start(16) else { return };
-    if !k::has_tc() {
+    if !k::chunks() {
         return;
     }
     for (rows, kk, t) in [(24usize, 3072usize, 1usize), (9264, 3072, 3), (3072, 768, 13), (3072, 2048, 2), (3000, 6144, 4), (512, 3072, 7), (1000, 4096, 16), (768, 3072, 8), (4000, 256, 9)] {
@@ -1080,7 +1080,7 @@ fn eight_bits() {
         let kept = k::unpack8(&a, &sc, base, rows, kk);
         near(&format!("{rows} x {kk}: weights kept in 8 bits"), &kept, &w, 5e-3);
         let m = k::Mat::new8(&u16s(&w), kk).unwrap();
-        let (dx, mut y, mut dn, mut xh, mut ex, mut z) = (dev(&x), zeros(t * rows), dev(&vec![0u32; m.dense_words()]), dev(&vec![0u32; t.next_multiple_of(8) * kk / 2]), dev(&vec![0i32; t.next_multiple_of(8)]), zeros(t * rows));
+        let (dx, mut y, mut dn, mut xh, mut ex, mut z) = (dev(&x), zeros(t * rows), dev(&vec![0u32; m.dense_words().max(1)]), dev(&vec![0u32; t.next_multiple_of(8) * kk / 2]), dev(&vec![0i32; t.next_multiple_of(8)]), zeros(t * rows));
         unsafe {
             let mut tmp = dev(&vec![0u32; k::wide_words(t)]);
             k::matvec(&m, dx.as_ptr(), y.as_mut_ptr(), rows, t as i32, false, tmp.as_mut_ptr()).unwrap();
@@ -1120,7 +1120,7 @@ fn eight_bits() {
 #[test]
 fn chunk_products() {
     let Some(mut g) = start(6) else { return };
-    if !k::has_tc() {
+    if !k::chunks() {
         return;
     }
     for (rows, kk, t) in [(24usize, 3072usize, 1usize), (9264, 3072, 256), (3072, 768, 130), (3072, 6144, 77), (512, 3072, 1024)] {
@@ -1138,6 +1138,30 @@ fn chunk_products() {
             synchronize().unwrap();
             let s = q.elapsed().as_secs_f64() / 10.0;
             println!("{rows} x {kk}, {t} rows: {:.0} us, {:.1} T products/s", s * 1e6, (rows * kk * t) as f64 / s / 1e12);
+        }
+        if kk % 256 == 0 {
+            let m8 = k::Mat::new8(&u16s(&w), kk).unwrap();
+            let mut dn = dev(&vec![0u32; m8.dense_words().max(1)]);
+            unsafe {
+                let d = m8.unpack(dn.as_mut_ptr()).unwrap();
+                let mut z = zeros(t * rows);
+                for _ in 0..3 { k::mul(d, xh.as_ptr(), ex.as_ptr(), z.as_mut_ptr(), rows, t, false).unwrap() }
+                synchronize().unwrap();
+                let q = std::time::Instant::now();
+                for _ in 0..10 { k::mul(d, xh.as_ptr(), ex.as_ptr(), z.as_mut_ptr(), rows, t, false).unwrap() }
+                synchronize().unwrap();
+                let s = q.elapsed().as_secs_f64() / 10.0;
+                println!("  8 bits: {:.0} us, {:.1} T products/s", s * 1e6, (rows * kk * t) as f64 / s / 1e12);
+                for n in [1usize, 2, 4] {
+                    let mut tmp = dev(&vec![0u32; k::wide_words(n)]);
+                    k::inputs(dx.as_ptr(), tmp.as_mut_ptr(), kk, n.min(t) as i32).unwrap();
+                    let time = |f: &dyn Fn()| { f(); synchronize().unwrap(); let q = std::time::Instant::now(); (0..20).for_each(|_| f()); synchronize().unwrap(); q.elapsed().as_secs_f64() / 20.0 * 1e6 };
+                    let (y, p) = (z.as_mut_ptr(), tmp.as_mut_ptr());
+                    let a = time(&|| k::product(&m, k::In { x: dx.as_ptr() as *mut f32, p: null_mut() }, y, rows, n.min(t) as i32, false).unwrap());
+                    let b = time(&|| k::product(&m8, k::In { x: null_mut(), p }, y, rows, n.min(t) as i32, false).unwrap());
+                    println!("  window of {n}: 12 bits {a:.0} us, 8 bits {b:.0} us");
+                }
+            }
         }
         let got = y.to_vec().unwrap();
         // some of the rows against the plain sum
@@ -1167,7 +1191,7 @@ fn chunk_experts() {
     let mut late = wm_cuda::PinnedHost::<i32>::new(1).unwrap();
     late.as_mut_slice()[0] = 0;
     let word = late.as_mut_slice().as_mut_ptr();
-    if !k::has_tc() {
+    if !k::chunks() {
         return;
     }
     let (n, t, ff) = (24usize, 40usize, 2048usize);
@@ -1297,7 +1321,7 @@ fn plain(x: &[u32], how: As, k: usize, t: usize) -> Vec<f32> {
 #[test]
 fn between_two_phases() {
     let Some(mut g) = start(8) else { return };
-    if !k::has_tc() {
+    if !k::chunks() {
         return;
     }
     const D: usize = r::DIM;

@@ -15,6 +15,8 @@ mod sys {
         pub fn nemo_relu2(x: *mut f32, p: *mut u32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_matvec(w: *const u32, sc: *const u8, x: *const f32, y: *mut f32, rows: c_int, k: c_int, t: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_has_tc() -> c_int;
+        pub fn nemo_chunks() -> c_int;
+        pub fn nemo_soft() -> c_int;
         pub fn nemo_pack8(x: *const f32, p: *mut u32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_mulx(w: *const u32, sc: *const u8, base: u32, p: *mut u32, k: c_int, t: c_int, h: *mut f32, own: *mut f32, tx: *mut f32, rx: *const f32, late: *mut c_int, mark: c_int, u: *const f32,
                          keep: *const f32, wr: *const f32, next: *const Next, n: c_int, eps: f32, gate: *const c_int, step: *const c_int, call: c_int, s: *mut c_void) -> c_int;
@@ -28,7 +30,7 @@ mod sys {
         pub fn nemo_unpack8(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, base: u32, wex: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_unpack(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, top: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_rows(x: *const f32, ld: c_int, xh: *mut u32, ex: *mut i32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_mm(w: *const u32, xh: *const u32, ex: *const i32, y: *mut f32, ldy: c_int, rows: c_int, k: c_int, t: c_int, wex: c_int, round: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_mm(w: *const u32, sc: *const u8, base: u32, xh: *const u32, ex: *const i32, y: *mut f32, ldy: c_int, rows: c_int, k: c_int, t: c_int, wex: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_pick_words(bound: c_int, t: c_int) -> usize;
         pub fn nemo_pick(q: *const f32, w: *const f32, keys: *const u16, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, most: c_int, tmp: *mut u32, s: *mut c_void) -> c_int;
         pub fn nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, t: c_int, s: *mut c_void) -> c_int;
@@ -56,6 +58,7 @@ mod sys {
             norm: *const f32, tmp: *mut f32, o: *mut f32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_mul16(
+            sc0: *const u8, base0: u32, sc1: *const u8, base1: u32,
             w0: *const u32, x0: *const u32, ex0: *const i32, sx0: c_int, wex0: c_int, w1: *const u32, x1: *const u32, ex1: *const i32, sx1: c_int, wex1: c_int, y: *mut u32, sy: c_int, rows: c_int, k: c_int, t: c_int,
             square: c_int, s: *mut c_void,
         ) -> c_int;
@@ -468,21 +471,37 @@ impl Drop for Ballast {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
-/// Whether the current card has the tensor cores `mm` needs.
+/// Whether the current card has tensor cores.
 pub fn has_tc() -> bool {
     unsafe { sys::nemo_has_tc() != 0 }
+}
+/// Whether prompts can go through the current card in chunks: with tensor cores, or without them by ordinary products (kernels/soft.cuh, UR5K-49).
+pub fn chunks() -> bool {
+    unsafe { sys::nemo_chunks() != 0 }
+}
+/// Whether the current card multiplies without tensor cores (`WM_NEMO_SOFT=1`: any card). 8-bit matrices are then read as they are (kernels/soft8.cuh, UR5K-50).
+pub fn soft() -> bool {
+    unsafe { sys::nemo_soft() != 0 }
 }
 /// A matrix unpacked for `mm` in borrowed device memory (`Mat::dense_words`).
 #[derive(Clone, Copy)]
 pub struct Dense {
     w: *const u32,
+    /// of an 8-bit matrix that stays as it is, with the scales' base; else null
+    sc: *const u8,
+    base: u32,
     rows: usize,
     pub k: usize,
     wex: i32,
 }
 impl Mat {
+    /// Words `unpack` needs.
     pub fn dense_words(&self) -> usize {
-        self.rows.next_multiple_of(16) * self.k / 2
+        if self.eight() && soft() { 0 } else { self.rows.next_multiple_of(16) * self.k / 2 }
+    }
+    /// Words `unpack_shared` needs.
+    pub fn shared_words(&self) -> usize {
+        if self.eight() && soft() { self.w.len() + self.sc.len().div_ceil(16) * 4 } else { self.dense_words() }
     }
     /// 8 bits a weight: products need packed inputs.
     pub fn eight(&self) -> bool {
@@ -510,6 +529,13 @@ impl Mat {
     /// As for `unpack`.
     pub unsafe fn unpack_shared(&self, to: *mut u32) -> Result<Dense> {
         let (w, sc) = self.host.get().expect("a shared matrix");
+        if let (Form::Eight(base), true) = (self.form, soft()) {
+            let (n, behind) = (self.w.len(), to.add(self.w.len()));
+            assert!(n % 4 == 0 && sc.as_slice().len() % 16 == 0);
+            fetch(to.cast(), w.as_slice().as_ptr().cast(), n, cur_stream())?;
+            fetch(behind.cast(), sc.as_slice().as_ptr().cast(), sc.as_slice().len() / 4, cur_stream())?;
+            return Ok(Dense { w: to, sc: behind.cast(), base, rows: self.rows, k: self.k, wex: 0 });
+        }
         self.unpack_from(w.as_slice().as_ptr(), sc.as_slice().as_ptr(), to)
     }
     unsafe fn unpack_from(&self, w: *const u32, sc: *const u8, to: *mut u32) -> Result<Dense> {
@@ -519,6 +545,7 @@ impl Mat {
                 ck(sys::nemo_unpack(w, sc, to, rows, k, top as c_int, cur_stream()))?;
                 top as i32 - 127 - 14
             }
+            Form::Eight(base) if soft() => return Ok(Dense { w, sc, base, rows: self.rows, k: self.k, wex: 0 }),
             Form::Eight(base) => {
                 // the scales end at 2^(e + 1), 127 of the largest at 2^(e + 8), which becomes 2^15
                 let wex = (base >> 23) as i32 + 31 - 127 - 7;
@@ -526,7 +553,7 @@ impl Mat {
                 wex
             }
         };
-        Ok(Dense { w: to, rows: self.rows, k: self.k, wex })
+        Ok(Dense { w: to, sc: std::ptr::null(), base: 0, rows: self.rows, k: self.k, wex })
     }
 }
 /// `t` rows of `x`, `ld` apart, through a dense matrix: y [t][ldy]. `xh`: t (to the next 8) x k / 2 words, `ex`: as many ints of scratch.
@@ -559,7 +586,7 @@ pub unsafe fn rows(x: *const f32, ld: usize, xh: *mut u32, ex: *mut i32, k: usiz
 /// # Safety
 /// As for `matvec`.
 pub unsafe fn mul(m: Dense, xh: *const u32, ex: *const i32, y: *mut f32, ldy: usize, t: usize, round: bool) -> Result<()> {
-    ck(sys::nemo_mm(m.w, xh, ex, y, ldy as c_int, m.rows as c_int, m.k as c_int, t as c_int, m.wex, round as c_int, cur_stream()))
+    ck(sys::nemo_mm(m.w, m.sc, m.base, xh, ex, y, ldy as c_int, m.rows as c_int, m.k as c_int, t as c_int, m.wex, round as c_int, cur_stream()))
 }
 /// Rows of 16-bit values in the order `mul` takes them, f16 with an exponent each (null: all times 64); made by `rows`, `turn` and `mul16`.
 #[derive(Clone, Copy)]
@@ -576,7 +603,7 @@ pub unsafe fn mul16(m: &[(Dense, Rows)], y: *mut u32, t: usize, square: bool) ->
     let (b, z) = m.get(1).map_or((None, Rows { x: std::ptr::null_mut(), ex: std::ptr::null_mut() }), |m| (Some(m.0), m.1));
     debug_assert!(b.is_none_or(|b| (b.rows, b.k) == (a.rows, a.k)));
     let step = (a.k / 32) as c_int;
-    ck(sys::nemo_mul16(a.w, x.x, x.ex, step, a.wex, b.map_or(std::ptr::null(), |b| b.w), z.x, z.ex, step, b.map_or(0, |b| b.wex), y, (a.rows / 32) as c_int, a.rows as c_int, a.k as c_int, t as c_int, square as c_int, cur_stream()))
+    ck(sys::nemo_mul16(a.sc, a.base, b.map_or(std::ptr::null(), |b| b.sc), b.map_or(0, |b| b.base), a.w, x.x, x.ex, step, a.wex, b.map_or(std::ptr::null(), |b| b.w), z.x, z.ex, step, b.map_or(0, |b| b.wex), y, (a.rows / 32) as c_int, a.rows as c_int, a.k as c_int, t as c_int, square as c_int, cur_stream()))
 }
 /// What reads the streams next: its weights, its norm's, where its rows go.
 #[derive(Clone, Copy)]
