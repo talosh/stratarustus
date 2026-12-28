@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A sampled reply beside a job that reads (a compaction): how fast is the reply, how long does it stand still, when is the job through? (NM127)
-read_speed.py SERVER IDS_FILE SETTINGS [ROUNDS] [REPLIES]    SETTINGS "A=1,A=2 B=3": each a start of its own, taken in turn (A B B A ..); environment as for giveup.sh; ERR=FILE keeps what the last engine said (WM_BG_TRACE=1: each slice)"""
+read_speed.py SERVER IDS_FILE SETTINGS [ROUNDS] [REPLIES]    SETTINGS "A=1,A=2 B=3": each a start of its own, taken in turn (A B B A ..); environment as for giveup.sh; CTX, FG, BG: context, tokens of the reply's conversation and of the job's; ERR=FILE keeps what the last engine said (WM_BG_TRACE=1: each slice)"""
 import glob, os, queue, re, subprocess, sys, tempfile, threading, time
 exe, ids, sets = sys.argv[1], [int(x) for x in re.findall(r"\d+", open(sys.argv[2]).read())], sys.argv[3].split(","); R, K = [int(x) for x in sys.argv[4:]] + [2, 4][len(sys.argv) - 4:]
 M = os.environ["MODELS"]; FG, BG = int(os.environ.get("FG", 12000)), int(os.environ.get("BG", 40000)); res = {s: [] for s in sets}
@@ -8,7 +8,7 @@ KEYS = "temperature=1.0 top_k=64 top_p=1.0 min_p=0.005"
 def run(s):
     U = tempfile.NamedTemporaryFile(); U.write(open(os.environ["WM_NEMO_USES"], "rb").read()); U.flush(); Q, J = queue.Queue(), queue.Queue(); err = open(os.environ["ERR"], "w+") if "ERR" in os.environ else tempfile.TemporaryFile("w+")
     env = dict(os.environ, WM_NEMO_USES=U.name, **dict(x.split("=") for x in s.split()))
-    p = subprocess.Popen([exe, "--serve", "--no-embed", "--max-context", "65536", "--model-name", "nemochonk"] + sorted(glob.glob(M + "/NemoChonk*.gguf")) + glob.glob(M + "/mtp-NemoChonk*.gguf"),
+    p = subprocess.Popen([exe, "--serve", "--no-embed", "--max-context", os.environ.get("CTX", "65536"), "--model-name", "nemochonk"] + sorted(glob.glob(M + "/NemoChonk*.gguf")) + glob.glob(M + "/mtp-NemoChonk*.gguf"),
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True, env=env, bufsize=1)
     def rd():
         for l in p.stdout: w = l.split(); w and (J if w[0][0] == "J" else Q).put((time.time(), w))
@@ -25,7 +25,7 @@ def run(s):
             elif w[0] == "DONE": return o, at, w
     half = len(ids) // 2; cur = ids[:FG]; cur = cur + gen(cur, 200, 1)[0]; v = []; N = int(os.environ.get("REPLY", 500))
     for i in range(K):
-        a = half + 3000 * i; t = time.time(); send("JOB j%d prefill %s" % (i, ",".join(map(str, ids[a:a + BG])))); time.sleep(float(os.environ.get("AFTER", 1)))
+        a = half + 3000 * i; t = time.time(); send("JOB j%d prefill %s" % (i, ",".join(map(str, (ids * 2)[a:a + BG])))); time.sleep(float(os.environ.get("AFTER", 1)))
         P = cur + ids[FG + 90 * i:][:90]; g = time.time(); o, at, d = gen(P, N, 100 + i); cur = P + o; fed = 0
         while True:
             z, w = J.get(timeout=120)

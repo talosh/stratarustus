@@ -54,6 +54,13 @@ The pacing had raised the share to 0.70-0.74 in two of the eight by itself: thes
 - **Longest pause 0.62 to 0.76 s here, 0.13 to 0.20 s emulated.** `nemo_pause` has not run on these cards.
 - **Can the CPU's experts lose less when a few of their threads are descheduled?** A guess: a step waits for the slowest thread. The 24 threads here are shared with other work all the time.
 
+## Answers from the engine side (NM149, NM150; two RTX 6000s that imitate RTX 5000s)
+
+- **The 55 ms a step:** at a share of 0.25 to 0.35 a reply beside a reading job runs at 71 to 81 t/s on a machine with nothing else to do, also with two conversations of 100,000 tokens. Its windows hardly slow down.
+  Beside 12 programs that use the RAM it falls to 46 t/s and 46 ms a window with all pauses, and the extra time lies in the experts the CPUs compute. That fits what the service shows; it is not proven there.
+- **To check on that machine:** the same reply with and without the other programs. If it holds, moving or throttling programs that use much RAM brings more than any setting of the engine.
+- **CPU threads that lose their core** are not waited for since NM112. What is left is sharing cores and RAM; 18 threads instead of 12 do not help and cost 8 % on an idle machine.
+
 ## Ideas for the server, none built
 
 - A limit on what one update may add, or an earlier stop when it adds without dropping.

@@ -1,0 +1,22 @@
+diff --git a/crates/wm-engine/src/nemo.rs b/crates/wm-engine/src/nemo.rs
+index 769d594..85fcde1 100644
+--- a/crates/wm-engine/src/nemo.rs
++++ b/crates/wm-engine/src/nemo.rs
+@@ -1458,6 +1458,17 @@ impl<'a> Nemo<'a> {
+         both[0].time[3] += t3.elapsed().as_secs_f64();
+         both[0].time[4] += (t1 - t0).as_secs_f64();
+         let rows = x.tokens.len();
++        if std::env::var("WM_LOG_WIN").is_ok() {
++            static L: std::sync::Mutex<([f64; 6], [usize; 3], u64)> = std::sync::Mutex::new(([0.0; 6], [0; 3], 0));
++            let mut l = L.lock().unwrap();
++            let (st, id) = (&both[0], both[0].side[0].id);
++            if l.2 == id {
++                let d = |i: usize| (st.time[i] - l.0[i]) * 1e3;
++                eprintln!("[w] {:.2} launch {:.2} routings {:.2} experts {:.2} end {:.2} tier {:.2} capture {:.2} | rows {rows} uses {} whole {} half {}", t0.elapsed().as_secs_f64() * 1e3, d(0), d(1), d(2), d(3), d(4), d(5),
++                    st.used[0] - l.1[0], st.used[1] - l.1[1], st.used[2] - l.1[2]);
++            }
++            *l = (st.time, st.used, id);
++        }
+         if both[0].taps.is_some() {
+             let side = &both[0].side;
+             let t = (0..BLOCKS).map(|b| [0, 1].map(|c| side[c].taps_h.as_slice()[b * WIN * STREAMS * DIM..][..rows * STREAMS * DIM].to_vec())).collect();
