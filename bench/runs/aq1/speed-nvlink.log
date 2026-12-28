@@ -1,0 +1,41 @@
+== q8 18:04:22
+[nvlink] cards 0 and 1 exchange directly (peer writes) window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) T=1: 5.83 T=2: 6.81 T=3: 7.91 T=4: 8.88 T=5: 10.32 T=6: 11.37 T=7: 12.46 T=8: 13.92 
+speculative (mtp): drafter 0.158 s; 0 single steps, 152 windows, 445 rows, 232 drafts accepted of 293; 2.53 tokens per window
+prompt 32768 tokens in 11.31 s (2896.2 t/s, token by token); decode 384 tokens: median 7.43 ms/token (134.6 t/s), p90 12.23 ms
+== q6 18:06:43
+[nvlink] cards 0 and 1 exchange directly (peer writes) window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) T=1: 5.40 T=2: 6.24 T=3: 7.21 T=4: 8.05 T=5: 9.41 T=6: 10.45 T=7: 11.30 T=8: 12.66 
+speculative (mtp): drafter 0.146 s; 0 single steps, 98 windows, 414 rows, 286 drafts accepted of 316; 3.92 tokens per window
+prompt 32768 tokens in 7.92 s (4135.5 t/s, token by token); decode 384 tokens: median 10.34 ms/token (96.8 t/s), p90 10.98 ms
+== q6_nolink 18:08:04
+window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) T=1: 6.29 T=2: 7.38 T=3: 8.50 T=4: 9.51 T=5: 11.01 T=6: 12.33 T=7: 13.58 T=8: 14.68 
+speculative (mtp): drafter 0.158 s; 0 single steps, 98 windows, 414 rows, 286 drafts accepted of 316; 3.92 tokens per window
+prompt 32768 tokens in 8.84 s (3705.5 t/s, token by token); decode 384 tokens: median 12.24 ms/token (81.7 t/s), p90 12.94 ms
+== q8_nolink 18:09:26
+window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) T=1: 6.72 T=2: 7.95 T=3: 9.24 T=4: 10.41 T=5: 12.10 T=6: 13.40 T=7: 15.00 T=8: 16.21 
+speculative (mtp): drafter 0.164 s; 0 single steps, 152 windows, 445 rows, 232 drafts accepted of 293; 2.53 tokens per window
+prompt 32768 tokens in 11.93 s (2746.9 t/s, token by token); decode 384 tokens: median 8.53 ms/token (117.2 t/s), p90 14.26 ms
+== q8_x2f 18:11:28
+[nvlink] cards 0 and 1 exchange directly (peer writes) window vs serial: 33/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) 
+speculative (mtp): drafter 0.169 s; 0 single steps, 148 windows, 436 rows, 236 drafts accepted of 288; 2.59 tokens per window
+prompt 32768 tokens in 14.79 s (2216.0 t/s, token by token); decode 384 tokens: median 8.57 ms/token (116.7 t/s), p90 14.45 ms
+== q8 18:13:28
+[nvlink] cards 0 and 1 exchange directly (peer writes) window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) T=1: 5.83 T=2: 6.84 T=3: 7.94 T=4: 8.94 T=5: 10.36 T=6: 11.42 T=7: 12.54 T=8: 14.00 
+speculative (mtp): drafter 0.152 s; 0 single steps, 152 windows, 445 rows, 232 drafts accepted of 293; 2.53 tokens per window
+prompt 32768 tokens in 11.32 s (2893.5 t/s, token by token); decode 384 tokens: median 7.43 ms/token (134.6 t/s), p90 12.23 ms
+== q6 18:15:31
+[nvlink] cards 0 and 1 exchange directly (peer writes) window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) T=1: 5.41 T=2: 6.25 T=3: 7.23 T=4: 8.07 T=5: 9.42 T=6: 10.48 T=7: 11.33 T=8: 12.67 
+speculative (mtp): drafter 0.145 s; 0 single steps, 98 windows, 414 rows, 286 drafts accepted of 316; 3.92 tokens per window
+prompt 32768 tokens in 7.94 s (4126.1 t/s, token by token); decode 384 tokens: median 10.35 ms/token (96.6 t/s), p90 11.01 ms
+== q6_nolink 18:16:52
+window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) T=1: 6.28 T=2: 7.38 T=3: 8.49 T=4: 9.51 T=5: 11.02 T=6: 12.35 T=7: 13.63 T=8: 14.71 
+speculative (mtp): drafter 0.158 s; 0 single steps, 98 windows, 414 rows, 286 drafts accepted of 316; 3.92 tokens per window
+prompt 32768 tokens in 8.85 s (3700.7 t/s, token by token); decode 384 tokens: median 12.24 ms/token (81.7 t/s), p90 12.94 ms
+== q8_nolink 18:18:15
+window vs serial: 60/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) T=1: 6.73 T=2: 7.98 T=3: 9.27 T=4: 10.43 T=5: 12.15 T=6: 13.47 T=7: 15.10 T=8: 16.32 
+speculative (mtp): drafter 0.166 s; 0 single steps, 152 windows, 445 rows, 232 drafts accepted of 293; 2.53 tokens per window
+prompt 32768 tokens in 11.93 s (2747.2 t/s, token by token); decode 384 tokens: median 8.52 ms/token (117.4 t/s), p90 14.25 ms
+== q8_x2f 18:20:16
+[nvlink] cards 0 and 1 exchange directly (peer writes) window vs serial: 33/60 rows equal (logits bitwise on full-logit windows; greedy ids 33/33) 
+speculative (mtp): drafter 0.160 s; 0 single steps, 148 windows, 436 rows, 236 drafts accepted of 288; 2.59 tokens per window
+prompt 32768 tokens in 14.77 s (2217.9 t/s, token by token); decode 384 tokens: median 8.56 ms/token (116.9 t/s), p90 14.45 ms
+END

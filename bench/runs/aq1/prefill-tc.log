@@ -1,0 +1,15 @@
+new q8L.ids: greedy decode wall: 1.407936 s for 384 tokens prompt 32768 tokens in 9.00 s (3640.0 t/s 
+old q8L.ids: greedy decode wall: 1.498351 s for 384 tokens prompt 32768 tokens in 11.37 s (2880.9 t/s 
+new q8a.ids: greedy decode wall: 1.681983 s for 384 tokens prompt 4648 tokens in 1.56 s (2984.6 t/s 
+old q8a.ids: greedy decode wall: 1.604694 s for 384 tokens prompt 4648 tokens in 1.91 s (2437.5 t/s 
+new q8L.ids: greedy decode wall: 1.344367 s for 384 tokens prompt 32768 tokens in 9.02 s (3632.7 t/s 
+old q8L.ids: greedy decode wall: 1.498936 s for 384 tokens prompt 32768 tokens in 11.34 s (2888.7 t/s 
+new q8a.ids: greedy decode wall: 1.569105 s for 384 tokens prompt 4648 tokens in 1.56 s (2972.5 t/s 
+old q8a.ids: greedy decode wall: 1.572807 s for 384 tokens prompt 4648 tokens in 1.89 s (2454.1 t/s 
+q6 q8L.ids: greedy decode wall: 1.077491 s for 384 tokens prompt 32768 tokens in 7.87 s (4161.4 t/s 
+q6 q8a.ids: greedy decode wall: 1.476546 s for 384 tokens prompt 4648 tokens in 1.38 s (3376.4 t/s 
+500b30b1dc93a1cf5c65c83d74528e6d  aq/new.q8a.ids.out
+5a57b24737683918786e07f5a9ba98c9  aq/new.q8L.ids.out
+d4deefeb0880c6acf5d99c9b71e36c23  aq/old.q8a.ids.out
+4ea138c78cb18314c3a319a4a9658c19  aq/old.q8L.ids.out
+END
