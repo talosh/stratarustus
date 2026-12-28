@@ -17,10 +17,13 @@ Raw numbers: `bench/runs/ur5k44/` (compactions, requests, steps, pauses, config)
 - Not known: rows of the window, whether a piece was waiting at that moment, whether the engine before (`1fe8b0eaf730`) can do it. A dump of both when a wait ends by the clock would tell next time.
 
 **Most likely found and fixed (NM151):** the guess is right in kind. A copied window of 16 rows left a waiting block on each of the 48 SMs, a piece's fetch needs a whole one, and everything behind it stood still.
-To be confirmed on these cards: `docs/prompts/rtx5000-nemo-151.md`. Until the new engine is in, `WM_BG_LONG=0` avoids it (with pauses of up to 3.5 s).
+**Confirmed on both cards** (old kernel: 16 rows beside a fetch stand still; new kernel: all go through). The fixed engine `646da9102ab4` (6e6fe84) is in service since 2026-12-28 02:16:14 UTC. From 00:02:19 to 02:15:34
+the old one ran on without the error and finished 30 more compactions.
 
 **Second, smaller:** after compaction #12 the prepared conversation (session 24, 54,873 tokens held) was not taken over, without a word in the log: the request of 60,310 tokens went on from 16,488 and
 waited 14.4 s. The other 18 in this run of the engine were taken over. The request had a checkpoint at 54,873 too, so up to there the text probably was the same.
+**Asked for in NM152, from the old log:** no other job used session 24. Its lines are: created, "starts with 16488 tokens of the foreground conversation", job sc12p0 (54,874 tokens, 16,488 held; ended with 54,873),
+and "session 24 released (54873 tokens)" some 130 lines later. It was whole when the request came, so of the two cases a token that differs is left (no pictures in this log). The new log lines are not in service yet.
 
 ## What works
 
