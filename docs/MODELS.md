@@ -75,5 +75,5 @@ Checks (VAR1, `bench/runs/variants-20261212`; l2-code1, 202 positions):
 - Requantised vs native Q8_0 experts (wm-ref): mean KL 3.3e-3, top-1 96.5%.
 - AtomicChat reports 21% fewer tokens for AD-Q6_K against **its previous release**; our set is too small and easy to confirm or refute it.
 - Speeds are unverified: other jobs used the cards (the unchanged q6 ranged 36-118 t/s on one prompt).
-- **Open: native Q8_0 experts** (owner, 2026-12-12: converted for now, revisit later). Needs mixed Q6_K / Q8_0 layers in loader, decode,
-  verify windows and chunked prefill (decode kernels exist on `rtx6000-t1`); about +0.93 GiB per card and +1.8% bytes per token (estimates).
+- **Native Q8_0 experts** (AQ1, 2026-12-28): the publisher's `Q8_0` build of v6 runs with its experts as they are, on two cards of 24 GB (17.4 GiB of
+  weights a card). `variant_trunk.py --keep-q8` plus the LoRA as above; each layer has its own format, so mixed files work too. Not in `llama-ctl` yet.

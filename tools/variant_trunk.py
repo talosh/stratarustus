@@ -7,7 +7,7 @@
 
 1. The trunk view of upstream's tools/qwen4_split_gguf.py (its `merged_splits`): merged tensors cut into byte-exact
    row slices, MTP block and PLE table left out. This is all a UD-Q6_K_XL build needs.
-2. --requant: routed experts stored as Q8_0 become Q6_K (the two-card engine takes Q6_K experts only). Lossy: the
+2. --requant: routed experts stored as Q8_0 become Q6_K (smaller; without it use --keep-q8, AQ1). Lossy: the
    relative rms error of each tensor is printed and recorded in the metadata.
 3. `ple_key` / `ple_value` stored as Q8_0 are widened to F32 (exact): the engine's chunked prefill takes them as F32 or
    BF16 and otherwise falls back, silently, to the slow window path.
@@ -98,7 +98,7 @@ def main():
         ap.add_argument("--" + f, required=True)
     for f in ("lora", "head-bf16", "requant"):
         ap.add_argument("--" + f)
-    ap.add_argument("--keep-q8", action="store_true", help="leave Q8_0 experts (CPU reference runs only: the two-card engine refuses them)")
+    ap.add_argument("--keep-q8", action="store_true", help="leave Q8_0 experts as they are (two cards of 24 GB, AQ1)")
     a = ap.parse_args()
     if bool(a.lora) != bool(a.head_bf16):
         ap.error("--lora and --head-bf16 go together")
@@ -140,7 +140,7 @@ def main():
                 n += 1
                 continue
             if ty != Q.Q8_0 or not a.requant:
-                sys.exit(f"{t.name} is {ty.name}: the engine takes Q6_K experts (pass --requant for Q8_0)")
+                sys.exit(f"{t.name} is {ty.name}: pass --keep-q8 or --requant for Q8_0 experts")
             data, errs[t.name] = requant(t, a.requant, tmp.name)
             ty = Q.Q6_K
         elif PLE_PROJ.match(t.name) and ty == Q.Q8_0:

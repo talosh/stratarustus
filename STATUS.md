@@ -1,5 +1,11 @@
 # STATUS — 2026-12-24 (rc2-144k: unified engine + Rust server, seamless at 147,456, exact MTP depth 3, thinking T 1.0)
 
+## Atomic in full Q8 on two RTX 6000s (branch `qwen4-q8`, 2026-12-28)
+
+- The engine takes Q8_0 experts at the file's own precision (AQ1): steps cost 8 to 11 % more than with Q6_K, prompts 30 % (tensor-core kernels for them are being checked, AQ2: +26 %).
+- More exact than today's Atomic Q6_K, but only a little: the int8 activations of the dense part now weigh as much (`WM_ACT=x2f` halves the error, prompts -23 %).
+- NVLink is back since 2026-12-28: 13 to 14 % shorter steps, same tokens.
+
 ## NemoChonk (in `seamless` since 2026-12-26; in service on the RTX 5000 machine)
 
 **2026-12-28, `nemo-engine` merged into `seamless` (NM116 to NM155):** the engine in service on the RTX 5000s (6e6fe84, NM151 confirmed on both cards) plus log lines for a prepared conversation that is passed over (NM152).
