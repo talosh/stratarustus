@@ -309,6 +309,23 @@ pub(super) fn pick_adopt(prompt: &[u32], pool: &[(u64, &[u32])], fg: usize, min:
         .filter(|x| x.1 >= fg + min)
 }
 
+/// NM152: why a prompt that agrees with a session of `held` tokens for `same` of them (`cells` when pictures count too) does not take it over, when that would have
+/// saved at least `min` tokens over `fg`. None: nothing was lost. Numbers only, no text.
+pub(super) fn why_not(prompt: usize, held: usize, same: usize, cells: usize, fg: usize, min: usize) -> Option<String> {
+    if held == 0 || same < fg + min {
+        return None;
+    }
+    Some(if cells < same {
+        format!("{same} tokens agree, but a picture at {cells} is not the same")
+    } else if same == prompt {
+        format!("the prompt ends inside it or with it, at {prompt}")
+    } else if same < held {
+        format!("the texts part at {same}, {} tokens before its end", held - same)
+    } else {
+        format!("all {held} tokens agree")
+    })
+}
+
 /// SC144-9: the checkpoint (of `ckpts`) from which a parked conversation of `held` tokens takes up a prompt that shares its first `common` ones: the last one in
 /// the common part with a token of the prompt behind it. None for a prompt that goes on from all of it (`pick_adopt`); one that is exactly as long leaves nothing to
 /// feed there and comes back this way too (UR5K-35: 100,215 tokens were read again).
@@ -707,6 +724,7 @@ impl Server<'_> {
                     }
                 }
             } else {
+                eprintln!("[bg] session {} released: its job has ended ({held} tokens)", j.sess);
                 self.bg.pool.retain(|s| s.id != j.sess);
             }
             if fin != "cancel" && self.bg.cfg.reserve_hold_s > 0.0 {
@@ -1058,7 +1076,16 @@ impl Server<'_> {
             .filter(|s| crate::vision::common_cells(s.held.len(), &s.spans, req_spans) == s.held.len())
             .map(|s| (s.id, s.held.as_slice()))
             .collect();
-        let (sid, held) = better(pick_adopt(prompt, &cand, fg, self.bg.cfg.adopt_min), parked)?;
+        let Some((sid, held)) = better(pick_adopt(prompt, &cand, fg, self.bg.cfg.adopt_min), parked) else {
+            // NM152: a prepared conversation that is of no use says why (in service one was passed over without a word, 14 s of reading)
+            for s in &self.bg.pool {
+                let same = common(&s.held, prompt);
+                if let Some(m) = why_not(prompt.len(), s.held.len(), same, crate::vision::common_cells(same, &s.spans, req_spans), fg, self.bg.cfg.adopt_min) {
+                    eprintln!("[bg] session {} ({} tokens{}) not taken over: {m}; the prompt has {}, the foreground gives {fg}", s.id, s.held.len(), if s.parked { ", parked" } else { "" }, prompt.len());
+                }
+            }
+            return None;
+        };
         if self.bg.cfg.fault == "adopt" {
             eprintln!("[bg] fault injection: adopt refused; the foreground goes on as before");
             return None;
@@ -1175,6 +1202,17 @@ mod tests {
         assert!(may_run(0.25, 0.3, 0.09)); // 0.09 <= 0.1
         assert!(!may_run(0.25, 0.3, 0.2));
         assert!(may_run(0.5, 1.0, 1.0));
+    }
+
+    #[test]
+    fn a_session_passed_over_says_why() {
+        // the numbers of the case in service: 54,873 tokens held, a prompt of 60,310, 16,488 in the foreground
+        let w = |same, cells| why_not(60310, 54873, same, cells, 16488, 64);
+        assert!(w(54870, 54870).unwrap().contains("part at 54870, 3 tokens before its end"));
+        assert!(w(54873, 20000).unwrap().contains("a picture at 20000"));
+        assert_eq!(w(16500, 16500), None); // hardly more than the foreground gives: nothing lost
+        assert_eq!(why_not(100, 0, 0, 0, 0, 0), None);
+        assert!(why_not(54873, 54873, 54873, 54873, 0, 64).unwrap().contains("ends inside it or with it"));
     }
 
     #[test]
