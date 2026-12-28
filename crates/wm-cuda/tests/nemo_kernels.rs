@@ -780,6 +780,15 @@ fn exchange_between_two_cards() {
 /// few pairs shows it (an RTX 4000 has 18); WM_BALLAST does not make one of a larger card, as the ballast itself asks for the large share.
 #[test]
 fn others_start_beside_what_waits() {
+    experts_beside(false);
+}
+/// NM151: the same when a piece of a prompt has the other card's part fetched meanwhile, by a kernel that takes a whole SM: with a waiting block on each it never starts, and nor does what is
+/// launched behind it. Shows on a card with no more SMs than blocks wait.
+#[test]
+fn others_start_beside_what_waits_and_a_fetch() {
+    experts_beside(true);
+}
+fn experts_beside(fetch: bool) {
     let Some(mut g) = start(77) else { return };
     const D: usize = r::DIM;
     const T: usize = 16;
@@ -832,17 +841,22 @@ fn others_start_beside_what_waits() {
     let (mut stuck, aside, mut key) = (false, stream_new().unwrap(), PinnedHost::<i32>::new(1).unwrap());
     key.as_mut_slice()[0] = turn * 64 + CALL;
     let rows = [2, 3, 4, 6, 7, 8, 9, 12, T];
+    let (third, mut big, src) = (stream_new().unwrap(), zeros(1 << 16), PinnedHost::<f32>::new(1 << 16).unwrap());
     for (t, open) in rows.iter().map(|&t| (t, true)).chain(rows.iter().chain(&rows).map(|&t| (t, false))) {
         let (mut gate, mut late) = (dev(&[if open { turn * 64 + CALL } else { 0 }]), dev(&[0i32]));
         let (own, mut sums, mut out, theirs) = (dev(&g.v(t * D, 1.0)), zeros(t * D), dev(&vec![1i32; t * D / k::PACKED]), dev(&vec![0i32; t * D / k::PACKED]));
         // the experts must not follow anything on this stream, or they would wait for the kernel that waits for them
         synchronize().unwrap();
-        // the drafter's catching up: three blocks a row, the most that ever wait
+        // the drafter's catching up
         unsafe { k::xadd(sums.as_mut_ptr(), own.as_ptr(), out.as_mut_ptr().cast(), theirs.as_ptr().cast(), late.as_mut_ptr(), marks.as_ptr(), null(), 1, t as i32, gate.as_ptr(), step.as_ptr(), CALL).unwrap() };
         let end = Event::new().unwrap();
         end.record().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert!(open || !end.reached().unwrap(), "it does not wait");
+        if fetch {
+            unsafe { k::fetch(big.as_mut_ptr(), src.as_slice().as_ptr(), 1 << 16, third).unwrap() };
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let t0 = std::time::Instant::now();
         let steps = behind(t, gate.as_mut_ptr(), late.as_mut_ptr()).unwrap();
         while !steps.last().unwrap().1.reached().unwrap() && t0.elapsed().as_millis() < if open { 5000 } else { 50 } {}
@@ -851,7 +865,7 @@ fn others_start_beside_what_waits() {
         // on a stream of its own, since a stuck one takes nothing more
         copy_h2d_on(aside, &mut gate, &key, 0, 1).unwrap();
         synchronize().unwrap();
-        println!("the experts of {t} rows beside {} {} blocks: {ms:.2} ms, not done {not:?}", 3 * t, if open { "other" } else { "waiting" });
+        println!("the experts of {t} rows beside {} {} blocks: {ms:.2} ms, not done {not:?}", t, if open { "other" } else { "waiting" });
         stuck |= !not.is_empty();
         assert_eq!(late.to_vec().unwrap(), [0], "a wait ran out");
     }

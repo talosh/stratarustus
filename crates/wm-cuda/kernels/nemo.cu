@@ -1076,8 +1076,8 @@ __global__ void __launch_bounds__(256) embed_k(const int* __restrict__ tok, cons
     }
 }
 // The drafter's one stream: r = bf((first ? 0 : r) + bf(u + bf(both cards' addends))), u may be null
-__global__ void __launch_bounds__(128) xadd_k(float* __restrict__ r, const float* __restrict__ part, int4* tx, const int4* rx, int* late, const int* marks, const float* __restrict__ u, int first, Gate gate) {
-    const int j = blockIdx.x * 128 + threadIdx.x, mark = *marks >> blockIdx.x / 3 & 1;
+__global__ void __launch_bounds__(384) xadd_k(float* __restrict__ r, const float* __restrict__ part, int4* tx, const int4* rx, int* late, const int* marks, const float* __restrict__ u, int first, Gate gate) {
+    const int j = blockIdx.x * 384 + threadIdx.x, mark = *marks >> blockIdx.x & 1;
     float d[8];
     xsums(xsend(part + 8 * j, tx + j, mark), rx + j, mark, late, d);
     through(gate, late);
@@ -1335,7 +1335,8 @@ int nemo_open(int* gate, const int* step, int call, void* s) {
     return (int) cudaGetLastError();
 }
 int nemo_xadd(float* r, const float* part, float* tx, const float* rx, int* late, const int* marks, const float* u, int first, int t, const int* gate, const int* step, int call, void* s) {
-    xadd_k<<<3 * t, 128, beside(xadd_k, 128, 3 * t), AT(s)>>>(r, part, (int4*) tx, (const int4*) rx, late, marks, u, first, Gate{gate, step, call});
+    // a block a row, so that 16 rows leave SMs without one: a block of 1,024 threads finds no place beside a waiting one, and what is launched behind it does not start before it (NM151)
+    xadd_k<<<t, 384, beside(xadd_k, 384, t), AT(s)>>>(r, part, (int4*) tx, (const int4*) rx, late, marks, u, first, Gate{gate, step, call});
     return (int) cudaGetLastError();
 }
 // y [t][n], the first n of a card's `half` rows of the head: tokens card * common .. for the first `common` of them, then 2 common + card * (half - common) .. ;

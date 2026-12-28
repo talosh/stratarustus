@@ -4,7 +4,8 @@ read_speed.py SERVER IDS_FILE SETTINGS [ROUNDS] [REPLIES]    SETTINGS "A=1,A=2 B
 import glob, os, queue, re, subprocess, sys, tempfile, threading, time
 exe, ids, sets = sys.argv[1], [int(x) for x in re.findall(r"\d+", open(sys.argv[2]).read())], sys.argv[3].split(","); R, K = [int(x) for x in sys.argv[4:]] + [2, 4][len(sys.argv) - 4:]
 M = os.environ["MODELS"]; FG, BG = int(os.environ.get("FG", 12000)), int(os.environ.get("BG", 40000)); res = {s: [] for s in sets}
-KEYS = "temperature=1.0 top_k=64 top_p=1.0 min_p=0.005"
+COPY = int(os.environ.get("COPY", 0))  # the reply goes on with a text of so many tokens that the prompt has twice: windows of 16 rows
+KEYS = "temperature=0" if COPY else "temperature=1.0 top_k=64 top_p=1.0 min_p=0.005"
 def run(s):
     U = tempfile.NamedTemporaryFile(); U.write(open(os.environ["WM_NEMO_USES"], "rb").read()); U.flush(); Q, J = queue.Queue(), queue.Queue(); err = open(os.environ["ERR"], "w+") if "ERR" in os.environ else tempfile.TemporaryFile("w+")
     env = dict(os.environ, WM_NEMO_USES=U.name, **dict(x.split("=") for x in s.split()))
@@ -23,10 +24,10 @@ def run(s):
             if w[0] == "T": o.append(int(w[1])); at.append(z)
             elif w[0] == "ERR": err.seek(0); raise SystemExit(" ".join(w) + "\n" + err.read()[-2000:])
             elif w[0] == "DONE": return o, at, w
-    half = len(ids) // 2; cur = ids[:FG]; cur = cur + gen(cur, 200, 1)[0]; v = []; N = int(os.environ.get("REPLY", 500))
+    half = len(ids) // 2; cur = ids[:FG] if not COPY else ids[:COPY] * 2 + ids[:COPY // 8]; cur = cur + gen(cur, 200, 1)[0]; v = []; N = int(os.environ.get("REPLY", 500))
     for i in range(K):
         a = half + 3000 * i; t = time.time(); send("JOB j%d prefill %s" % (i, ",".join(map(str, (ids * 2)[a:a + BG])))); time.sleep(float(os.environ.get("AFTER", 1)))
-        P = cur + ids[FG + 90 * i:][:90]; g = time.time(); o, at, d = gen(P, N, 100 + i); cur = P + o; fed = 0
+        P = cur + ids[FG + 90 * i:][:90] if not COPY else ids[:COPY] * 2 + ids[:COPY // 8 * (i % 7 + 1) + 20 * i]; g = time.time(); o, at, d = gen(P, N, 100 + i); cur = P + o; fed = 0
         while True:
             z, w = J.get(timeout=120)
             if w[0] == "JP" and z <= at[-1]: fed = int(w[2])
