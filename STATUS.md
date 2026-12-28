@@ -4,10 +4,10 @@
 
 **2026-12-28, `nemo-engine` merged into `seamless` (NM116 to NM155):** the engine in service on the RTX 5000s (6e6fe84, NM151 confirmed on both cards) plus log lines for a prepared conversation that is passed over (NM152).
 - **Where the service loses time (NM153):** replies slowed down, mostly beside compactions, 18 to 23 % of all work; new text up to the first token 14 %. Kernels have little left to give.
-- **After the merge, on `nemo-engine` only (NM156, `strata-api`):** a rule the user changes is no longer put back by the server's own guard (12 to 17 % of the answers asked in the live conversation; fixed for both ways).
+- **Merged after it (NM156, `strata-api` only; the engine is the same):** a rule the user changes is no longer put back by the server's own guard (12 to 17 % of the answers asked in the live conversation; fixed for both ways).
   The checks left out on the RTX 5000s for 6bd8125 pass here as imitated ones: `serve_check.py`, `bg_check.py` (32K, 144K), copying beside a reading job, `giveup_check.py`.
-- **Next:** (1) compactions asked behind the live conversation (`STRATA_SEAMLESS_LIVE`, off) halve what they cost the replies (20 -> 10 s). On generated texts they lose no new fact and fewer old ones than the way by records;
-  real conversations have to show it, by facts and not by the number of entries: `docs/prompts/rtx5000-live-memory.md`; (2) the prepared
+- **Judged on real conversations (UR5K-47): `STRATA_SEAMLESS_LIVE` stays off.** New facts kept: 72 of 72 by records, 44 of 63 live, 28 of 62 with `walk`. The rule fix gives the same memories there as the server in service.
+- **Next:** (1) the same question asked where the older part ends, without the newer messages in view (NM157, being tested); (2) the prepared
   conversation that differs by a token; (3) for the service to try: `STRATA_SEAMLESS_START=135168` (NM155, a model's 1.5 to 3 %). Wider shared windows do not pay (NM154).
 
 **2026-12-27, a compaction's reading waits for the reply (NM127; contains UR5K-41 to UR5K-43):**
