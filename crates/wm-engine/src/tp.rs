@@ -32,6 +32,7 @@ struct TpLayer {
     down_donor: Option<donor::DonorDown>,
     ff: usize,    // this card's ff per expert
     padded: bool, // experts in 212-byte blocks (E041, `WM_Q6_PAD=1`)
+    q8: Option<(DeviceBuffer<u8>, usize)>, // AQ1: Q8_0 experts as the file has them, (blocks, bytes per expert); gate / up / down_exps are empty then
     /// A3: the QSA indexer of an attention layer (replicated on both cards; BF16 as in the GGUF)
     qsa: Option<cu::QsaWeights>,
 }
@@ -476,7 +477,7 @@ impl<'a> TpEngine<'a> {
                     let patched = if name == "ffn_down_exps.weight" { donor::q6_patched(l, bb) } else { None };
                     let bb: &[u8] = patched.as_deref().unwrap_or(bb);
                     if ty != dequant::Q6_K {
-                        return Err(format!("{name}: H2 expects Q6_K experts"));
+                        return Err(format!("{name}: the engine takes Q6_K or Q8_0 experts, one format per layer"));
                     }
                     // V3: shard + pad in one multi-threaded pass (`WM_LOAD_PAR=0`: the two single-threaded steps)
                     if std::env::var("WM_LOAD_PAR").as_deref() != Ok("0") {
@@ -490,10 +491,35 @@ impl<'a> TpEngine<'a> {
                         DeviceBuffer::from_slice(&v).map_err(e)
                     }
                 };
-                let _ = (gb, gty, gk);
-                let gate_exps = q6("ffn_gate_exps.weight", Some(&erows), None)?;
-                let up_exps = q6("ffn_up_exps.weight", Some(&erows), None)?;
-                let down_exps = q6("ffn_down_exps.weight", None, Some(&[r(ff * c, ff)]))?;
+                let _ = (gb, gk);
+                // AQ1: Q8_0 experts stay as they are, one block per expert (gate, up, down); each layer has its own format
+                let q8 = if gty == dequant::Q8_0 {
+                    if std::env::var("WM_Q6_PATCH").is_ok() {
+                        return Err("WM_Q6_PATCH is for Q6_K experts".into());
+                    }
+                    let part = |name: &str, rs: Option<&[Range<usize>]>, cs: Option<&[Range<usize>]>| -> R<Vec<u8>> {
+                        let (bb, ty, k, rows) = tensor(files, &b(name))?;
+                        if ty != gty {
+                            return Err(format!("{name}: a layer's experts need one format"));
+                        }
+                        Ok(shard_bytes_par(bb, ty, k, rows, rs, cs, false).0)
+                    };
+                    let p = [part("ffn_gate_exps.weight", Some(&erows), None)?, part("ffn_up_exps.weight", Some(&erows), None)?, part("ffn_down_exps.weight", None, Some(&[r(ff * c, ff)]))?];
+                    let blob: usize = p.iter().map(|v| v.len() / n_exp).sum();
+                    let mut all = Vec::with_capacity(blob * n_exp);
+                    for ex in 0..n_exp {
+                        for v in &p {
+                            let n = v.len() / n_exp;
+                            all.extend_from_slice(&v[ex * n..(ex + 1) * n]);
+                        }
+                    }
+                    Some((DeviceBuffer::from_slice(&all).map_err(e)?, blob))
+                } else {
+                    None
+                };
+                let gate_exps = if q8.is_some() { DeviceBuffer::new(1).map_err(e)? } else { q6("ffn_gate_exps.weight", Some(&erows), None)? };
+                let up_exps = if q8.is_some() { DeviceBuffer::new(1).map_err(e)? } else { q6("ffn_up_exps.weight", Some(&erows), None)? };
+                let down_exps = if q8.is_some() { DeviceBuffer::new(1).map_err(e)? } else { q6("ffn_down_exps.weight", None, Some(&[r(ff * c, ff)]))? };
                 let down_donor = donor::load(l, c, ff, D)?;
                 lt[3] += t_l.elapsed().as_secs_f64();
                 let t_l = std::time::Instant::now();
@@ -532,10 +558,11 @@ impl<'a> TpEngine<'a> {
                     down_exps,
                     down_donor,
                     ff,
-                    padded: pad_q6,
+                    padded: pad_q6 && q8.is_none(),
+                    q8,
                     qsa: if has("indexer.q_proj.weight") { let _m = cu::mem::scope(cu::mem::Tag::WQsa); Some(qsa_weights(files, l)?) } else { None },
                 };
-                let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len() + layer.down_donor.as_ref().map_or(0, |d| d.bank.len());
+                let mut bytes = layer.attn_hc.bytes() + layer.ffn_hc.bytes() + layer.gate_exps.len() + layer.up_exps.len() + layer.down_exps.len() + layer.q8.as_ref().map_or(0, |x| x.0.len()) + layer.down_donor.as_ref().map_or(0, |d| d.bank.len());
                 bytes += match &layer.mixer {
                     Mixer::Gdn { qkv, z, beta, alpha, out, .. } => mat_bytes(qkv) + mat_bytes(z) + mat_bytes(beta) + mat_bytes(alpha) + mat_bytes(out),
                     Mixer::GdnPacked { proj, out, .. } | Mixer::AttnPacked { proj, out, .. } => mat_bytes(proj) + mat_bytes(out),
@@ -1446,7 +1473,10 @@ impl<'a> TpEngine<'a> {
         if l.down_donor.is_some() && !l.padded {
             return Err("WM_DOWN_DONOR needs padded experts (WM_Q6_PAD default)".into());
         }
-        if l.padded {
+        if let Some((ex, blob)) = &l.q8 {
+            cu::moe_gate_up_q8(ex, *blob, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k, 1).map_err(e)?;
+            cu::moe_down_q8(ex, *blob, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k, 1).map_err(e)?;
+        } else if l.padded {
             cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, l.ff, D, k).map_err(e)?;
             if let Some(dd) = &l.down_donor {
                 cu::moe_down_mix_p(&l.down_exps, &dd.bank, &dd.map, dd.ty, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k).map_err(e)?;

@@ -173,6 +173,8 @@ mod sys {
         pub fn wm_argmax_shard(x: *const f32, n: c_int, out: *mut f32, s: *mut c_void) -> c_int;
         pub fn wm_topk_rows(x: *const f32, n: c_int, k: c_int, rows: c_int, val: *mut f32, idx: *mut i32, flag: *mut i32, ws: *mut i32, s: *mut c_void) -> c_int;
         pub fn wm_topk_ws_ints(rows: c_int) -> c_int;
+        pub fn wm_moe_gate_up_q8(ex: *const c_void, blob: usize, ids: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
+        pub fn wm_moe_down_q8(ex: *const c_void, blob: usize, ids: *const i32, w: *const f32, a: *const f32, y: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn wm_moe_gate_up_q6k_pt(
             gate: *const c_void, up: *const c_void, ids: *const i32, x: *const f32, a: *mut f32, ff: c_int, dim: c_int, k: c_int, t: c_int,
             s: *mut c_void,
@@ -3051,6 +3053,18 @@ pub fn moe_gate_up_q6k_pt(gate: &DeviceBuffer<u8>, up: &DeviceBuffer<u8>, ids: &
 pub fn moe_down_q6k_pt(down: &DeviceBuffer<u8>, ids: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
     assert!(ids.len() >= t * k && w.len() >= t * k && a.len() >= t * k * ff && y.len() >= t * dim);
     ck(unsafe { sys::wm_moe_down_q6k_pt(down.ptr, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream()) })
+}
+/// AQ1: a [t][k][ff] = silu(gate_e x_t) * (up_e x_t), e = ids[t * k + j]; `ex`: Q8_0 experts of `blob` bytes each (gate, up, down; one card's half).
+#[allow(clippy::too_many_arguments)]
+pub fn moe_gate_up_q8(ex: &DeviceBuffer<u8>, blob: usize, ids: &DeviceBuffer<i32>, x: &DeviceBuffer<f32>, a: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
+    assert!(ids.len() >= t * k && x.len() >= t * dim && a.len() >= t * k * ff && blob == 3 * ff * dim / 32 * 34 && ex.len() % blob == 0);
+    ck(unsafe { sys::wm_moe_gate_up_q8(ex.ptr, blob, ids.as_ptr(), x.as_ptr(), a.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream()) })
+}
+/// AQ1: y [t][dim] = sum_j w[t][j] down_e a[t][j]; k = 8.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_down_q8(ex: &DeviceBuffer<u8>, blob: usize, ids: &DeviceBuffer<i32>, w: &DeviceBuffer<f32>, a: &DeviceBuffer<f32>, y: &mut DeviceBuffer<f32>, ff: usize, dim: usize, k: usize, t: usize) -> Result<()> {
+    assert!(ids.len() >= t * k && w.len() >= t * k && a.len() >= t * k * ff && y.len() >= t * dim && blob == 3 * ff * dim / 32 * 34 && ex.len() % blob == 0);
+    ck(unsafe { sys::wm_moe_down_q8(ex.ptr, blob, ids.as_ptr(), w.as_ptr(), a.as_ptr(), y.as_mut_ptr(), ff as c_int, dim as c_int, k as c_int, t as c_int, cur_stream()) })
 }
 /// T113: the experts' down kernel of a window also adds the gated shared expert and fills the exchange slot (`WM_MOE_JOIN=0` reverts).
 pub fn moe_join() -> bool {

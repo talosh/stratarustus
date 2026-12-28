@@ -739,7 +739,12 @@ impl<'a> TpEngine<'a> {
     #[allow(clippy::too_many_arguments)]
     fn moe_last(&self, l: &TpLayer, sc: &mut Scratch, t: usize, k: usize, ne: usize, put: *mut f32, li: usize, card: usize, pos0: usize) -> R<()> {
         let rr = l.router.rows();
-        cu::moe_down_add_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k, t, &sc.o, &sc.logits_r, rr, ne, put).map_err(e)?;
+        if let Some((ex, blob)) = &l.q8 {
+            cu::moe_down_q8(ex, *blob, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k, t).map_err(e)?;
+            cu::gated_add_rows_put(&mut sc.y, &sc.o, &sc.logits_r, rr, ne, t, put).map_err(e)?;
+        } else {
+            cu::moe_down_add_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, l.ff, D, k, t, &sc.o, &sc.logits_r, rr, ne, put).map_err(e)?;
+        }
         if super::route::dump_on() {
             super::route::observe(li, card, pos0, t, &sc.logits_r, rr, ne, &sc.ids, &sc.wts)?;
         }
@@ -755,7 +760,7 @@ impl<'a> TpEngine<'a> {
         if super::donor::on() {
             return Err("WM_DOWN_DONOR covers single-token decode only (verify windows would use the Q6_K down rows)".into());
         }
-        if rr != ne + 1 || !l.padded {
+        if rr != ne + 1 || !(l.padded || l.q8.is_some()) {
             return Err("verify windows need the merged router and padded experts (defaults)".into());
         }
         let (ff, sff) = (l.ff, l.sh_gate.rows());
@@ -770,7 +775,10 @@ impl<'a> TpEngine<'a> {
         if branch && rowk() && cu::moe_join() && (ff, rr) == (256, 257) {
             if let (DevMat::F32(wr, ..), DevMat::Q8Planes(gate, 256, D), DevMat::Q8Planes(up, ..), DevMat::Q8Planes(down, D, 256)) = (&l.router, &l.sh_gate, &l.sh_up, &l.sh_down) {
                 if cu::moe_head_win(wr, gate, up, &sc.x, &mut sc.logits_r, &mut sc.a, &mut sc.ids, &mut sc.wts, &mut sc.cnt, D, t).map_err(e)? {
-                    if !cu::moe_gate_up_sh_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, t, down, &sc.a, &mut sc.o).map_err(e)? {
+                    if let Some((ex, blob)) = &l.q8 {
+                        l.sh_down.mvx_t(&sc.a, &mut sc.qx, &mut sc.o, t)?;
+                        cu::moe_gate_up_q8(ex, *blob, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
+                    } else if !cu::moe_gate_up_sh_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, t, down, &sc.a, &mut sc.o).map_err(e)? {
                         l.sh_down.mvx_t(&sc.a, &mut sc.qx, &mut sc.o, t)?;
                         cu::moe_gate_up_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
                     }
@@ -803,13 +811,21 @@ impl<'a> TpEngine<'a> {
                     cu::moe_route(&sc.logits_r.slice(j * rr, rr), ne, k, &mut sc.ids.slice_mut(j * 8, k), &mut sc.wts.slice_mut(j * 8, k)).map_err(e)?;
                 }
             }
-            cu::moe_gate_up_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
+            if let Some((ex, blob)) = &l.q8 {
+                cu::moe_gate_up_q8(ex, *blob, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
+            } else {
+                cu::moe_gate_up_q6k_pt(&l.gate_exps, &l.up_exps, &sc.ids, &sc.x, &mut sc.act, ff, D, k, t).map_err(e)?;
+            }
             if branch && rowk() && cu::moe_join() {
                 // T113: the shared expert is ready long before the routed ones are: their last kernel adds it
                 sc.moe_join(br)?;
                 return self.moe_last(l, sc, t, k, ne, put, li, card, pos0);
             }
-            cu::moe_down_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t).map_err(e)?;
+            if let Some((ex, blob)) = &l.q8 {
+                cu::moe_down_q8(ex, *blob, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t).map_err(e)?;
+            } else {
+                cu::moe_down_q6k_pt(&l.down_exps, &sc.ids, &sc.wts, &sc.act, &mut sc.y, ff, D, k, t).map_err(e)?;
+            }
         }
         if !branch {
             if sh_rows {
@@ -823,6 +839,9 @@ impl<'a> TpEngine<'a> {
                 }
                 let x = sc.x.slice(j * D, D);
                 if !grouped {
+                    if l.q8.is_some() {
+                        return Err("Q8_0 experts need grouped windows (WM_WIN_GROUPED default)".into());
+                    }
                     l.router.mv(&x, &mut sc.logits_r.slice_mut(j * rr, rr))?;
                     cu::moe_route(&sc.logits_r.slice(j * rr, rr), ne, k, &mut sc.ids.slice_mut(j * 8, k), &mut sc.wts.slice_mut(j * 8, k)).map_err(e)?;
                     cu::moe_gate_up_q6k_p(&l.gate_exps, &l.up_exps, &sc.ids.slice(j * 8, k), &x, &mut sc.act.slice_mut(j * k * ff, k * ff), ff, D, k).map_err(e)?;

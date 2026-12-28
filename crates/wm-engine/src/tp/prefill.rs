@@ -198,7 +198,7 @@ impl<'a> TpEngine<'a> {
                     gemm(proj) && gemm(out),
                 _ => false,
             };
-            mixer && l.padded && l.router.rows() == 257 && (gemm(&l.router) || matches!(l.router, DevMat::Bf16(..)))
+            mixer && (l.padded || l.q8.is_some()) && l.router.rows() == 257 && (gemm(&l.router) || matches!(l.router, DevMat::Bf16(..)))
                 && matches!((&l.sh_gate, &l.sh_up), (DevMat::Q8Planes(_, _, k), DevMat::Q8Planes(..)) if k % 64 == 0)
                 && gemm(&l.sh_down)
                 && l.ple.as_ref().is_none_or(|p| [&p.key, &p.value].iter().all(|m| matches!(m, DevMat::F32(..) | DevMat::Bf16(..))))
@@ -1275,7 +1275,7 @@ fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>,
     if super::donor::on() {
         return Err("WM_DOWN_DONOR covers single-token decode only (chunked prefill would use the Q6_K down rows)".into());
     }
-    if rr != ne + 1 || !l.padded || k != 8 || ne != 256 {
+    if rr != ne + 1 || !(l.padded || l.q8.is_some()) || k != 8 || ne != 256 {
         return Err("chunked prefill needs the merged router, 256 experts top-8 and padded experts (defaults)".into());
     }
     let ff = l.ff;
@@ -1285,8 +1285,12 @@ fn moe_chunk(l: &TpLayer, sc: &mut PrefillScratch, offs: &mut DeviceBuffer<i32>,
         super::route::observe(at.0, at.1, at.2, t, &sc.logits_r, rr, ne, &sc.ids, &sc.wts)?;
     }
     cu::moe_sort(&sc.ids, t, offs, perm).map_err(e)?;
-    cu::moe_gate_up_g(&l.gate_exps, &l.up_exps, offs, perm, &sc.x, &mut sc.act, ff, D, t).map_err(e)?;
-    cu::moe_down_g(&l.down_exps, offs, perm, &sc.wts, &sc.act, &mut sc.work, &mut sc.y, ff, D, k, t).map_err(e)?;
+    if let Some((ex, blob)) = &l.q8 {
+        cu::moe_q8_grouped(ex, *blob, offs, perm, &sc.x, &sc.wts, &mut sc.act, &mut sc.work, &mut sc.y, ff, D, t).map_err(e)?;
+    } else {
+        cu::moe_gate_up_g(&l.gate_exps, &l.up_exps, offs, perm, &sc.x, &mut sc.act, ff, D, t).map_err(e)?;
+        cu::moe_down_g(&l.down_exps, offs, perm, &sc.wts, &sc.act, &mut sc.work, &mut sc.y, ff, D, k, t).map_err(e)?;
+    }
     moe_dump(l, sc, t, ff)?;
     match (&l.sh_gate, &l.sh_up) {
         (DevMat::Q8Planes(gate, rows, kk), DevMat::Q8Planes(up, ..)) if kk % 64 == 0 => {
