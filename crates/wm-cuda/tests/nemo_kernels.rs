@@ -411,7 +411,7 @@ fn rows_enter_the_caches() {
 #[test]
 fn attention_of_a_run() {
     let Some(mut g) = start(12) else { return };
-    if !k::has_tc() {
+    if !k::chunks() {
         return;
     }
     const K: usize = 2048;
@@ -512,7 +512,7 @@ fn picks(q: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, keys: &DeviceBuffer<u16>,
 #[test]
 fn keys_of_many_rows() {
     let Some(mut g) = start(12) else { return };
-    if !k::has_tc() {
+    if !k::chunks() {
         return;
     }
     const DEEP: usize = 70000;
@@ -533,14 +533,23 @@ fn keys_of_many_rows() {
             if bound > 2048 {
                 let (mut sel, mut tmp, mut more) = (dev(&vec![-1i32; r * 2048]), dev(&vec![0u32; k::select_words(r)]), dev(&vec![0u32; k::list_words(r)]));
                 let at = dev(&[(first + a) as i32]);
-                unsafe { k::select_tc(dq.as_ptr().add(a * 512), dw.as_ptr().add(a * 4), di.as_ptr(), score.as_mut_ptr(), sel.as_mut_ptr(), at.as_ptr(), bound as i32, r as i32, 2048, tmp.as_mut_ptr(), more.as_mut_ptr()).unwrap() };
+                if k::has_tc() {
+                    unsafe { k::select_tc(dq.as_ptr().add(a * 512), dw.as_ptr().add(a * 4), di.as_ptr(), score.as_mut_ptr(), sel.as_mut_ptr(), at.as_ptr(), bound as i32, r as i32, 2048, tmp.as_mut_ptr(), more.as_mut_ptr()).unwrap() };
+                } else {
+                    unsafe { k::select(dq.as_ptr().add(a * 512), dw.as_ptr().add(a * 4), di.as_ptr(), score.as_mut_ptr(), bound as i32, sel.as_mut_ptr(), at.as_ptr(), bound as i32, r as i32, 2048).unwrap() };
+                }
                 synchronize().unwrap();
                 let want = sel.to_vec().unwrap();
                 other += (0..r).filter(|i| first + a + i + 1 > 2048 && want[i * 2048..][..2048] != got[(a + i) * 2048..][..2048]).count();
             }
         }
-        println!("{t} rows from {first} on: {other} choose otherwise");
-        assert_eq!(other, 0);
+        let ms = |f: &dyn Fn()| { f(); let q = std::time::Instant::now(); f(); q.elapsed().as_secs_f64() * 1e3 };
+        println!("{t} rows from {first} on: {other} choose otherwise; {:.1} ms with the copies", ms(&|| { picks(&dq, &dw, &di, &dev(&[first as i32]), n, t, 0); }));
+        // f32 sums in another order: a tie in the last bits may fall the other way
+        assert!(other <= if k::soft() { t / 100 } else { 0 });
+        let few = picks(&dq, &dw, &di, &dev(&[first as i32]), n, t, 256);
+        let twice = (0..t).filter(|i| first + i + 1 > 2048 && few[i * 2048..][..2048] != got[i * 2048..][..2048]).count();
+        assert!(twice <= if k::soft() { t / 100 } else { 0 }, "{twice} rows differ when their lists are too short");
     }
 }
 

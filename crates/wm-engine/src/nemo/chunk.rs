@@ -164,7 +164,8 @@ pub(super) fn narrow(m: &Mat) -> bool {
 }
 /// Whether each card computes both halves of a feed-forward layer's way up, so that only the results of mixers and experts are exchanged (NM91).
 pub(super) fn twice() -> bool {
-    std::env::var("WM_NEMO_TWICE").as_deref() != Ok("0")
+    // without tensor cores a product takes longer than its results on their way (UR5K-53)
+    std::env::var("WM_NEMO_TWICE").map_or_else(|_| !k::soft(), |v| v != "0")
 }
 /// (position, 0, bank) of every `ROWS` rows, of every run, and of what the drafter has to catch up on.
 fn steps(n: usize, run: usize) -> usize {
@@ -534,8 +535,8 @@ impl<'a> Nemo<'a> {
     fn plan_desk(&self, st: &State, n: usize, base: usize) -> (Desk, usize, bool) {
         let dsa = |f: fn(&Mix) -> bool| self.cards.iter().flat_map(|c| &c.blocks).any(|b| f(&b.mix));
         let alone = dsa(|m| matches!(m, Mix::Dsa { fit: None, .. }));
-        let picks = k::has_tc() && st.cap <= k::PICK_BOUND && k::pick_words(st.cap, ROWS) <= inner_words(n) && std::env::var("WM_NEMO_PICK").as_deref() != Ok("0");
-        let scored = !picks || dsa(|m| matches!(m, Mix::Dsa { tc: false, .. }));
+        let picks = k::chunks() && st.cap <= k::PICK_BOUND && k::pick_words(st.cap, ROWS) <= inner_words(n) && std::env::var("WM_NEMO_PICK").as_deref() != Ok("0");
+        let scored = !picks || (dsa(|m| matches!(m, Mix::Dsa { tc: false, .. })) && !k::soft());
         let (d, bytes) = Desk::new(base, n, run_of(n), st.cap, self.rooms(), alone, scored);
         (d, bytes, picks)
     }
@@ -691,7 +692,7 @@ impl<'a> Nemo<'a> {
             cu::aux_stream(k).map_err(e)
         };
         let solve = k::has_tc() && std::env::var("WM_NEMO_GDP").as_deref() != Ok("0");
-        let rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", 768), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self.forever(), desk, kit, stage: first, place: 0, ahead: vec![], picks, words: inner_words(n), later: false, due: None, guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), mine: (0, 0), down: [side(0, 2)?, side(1, 2)?], split: split(n) > 0, stat: Read::default() };
+        let rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", if k::soft() { usize::MAX } else { 768 }), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self.forever(), desk, kit, stage: first, place: 0, ahead: vec![], picks, words: inner_words(n), later: false, due: None, guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), mine: (0, 0), down: [side(0, 2)?, side(1, 2)?], split: split(n) > 0, stat: Read::default() };
             atom(&rd.kit.host.late, 0).store(0, Relaxed);
             Ok(rd)
         })();
@@ -1199,7 +1200,7 @@ impl Reader<'_> {
                 // the run's choices lie where the last matrix's addends go afterwards, the lists made of them where a recurrence has its results
                 let chosen = d.r.cast::<i32>();
                 let at = |a: usize| d.step.add(3 * (by_rows + (s + a) / ROWS)) as *const i32;
-                let picks = self.picks && *tc;
+                let picks = self.picks && (*tc || k::soft());
                 if picks && pos + s + t > top {
                     let most = picked(pos + s + t, t, self.words);
                     for a in (0..t).step_by(most) {

@@ -65,6 +65,7 @@ struct Way {
     float* samp;      // [rows][sample]
     uint2* list;      // [rows][cap]: position, score; where the sample was
     int panels, sample, cap;
+    uint32_t* flat;   // instead of `bits`, from `seen_soft_k`: [rows][blocks of 128 keys][4], a bit a key; else null
 };
 // All keys, 16 a warp at a time, against a set of 8 P rows. SAMPLES: only the sample's, whose scores it keeps. The grid's y is the set; a block goes through `turns` panels a warp.
 template <int P, bool SAMPLES>
@@ -174,6 +175,107 @@ __global__ void __launch_bounds__(512, 1) seen_k(const uint4* __restrict__ q, co
     }
 #endif
 }
+// `seen_k` in f32 for cards without tensor cores (UR5K-51): a warp has four rows, its lanes four of 128 keys each. Keys and queries come 16 columns at a time, so all lanes read a query's
+// at one address and every load feeds 16 multiply-adds; the next ones are asked for while these are multiplied. The grid's y: sets of 32 rows; a block goes through `turns` times 128 keys.
+__device__ __forceinline__ float upper(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
+__device__ __forceinline__ float lower(uint32_t w) { return __uint_as_float(w << 16); }
+template <bool SAMPLES>
+__global__ void __launch_bounds__(256, 2) seen_soft_k(const float* __restrict__ q, const float* __restrict__ w, const uint16_t* __restrict__ keys, Way v, const int* __restrict__ at, int t, int turns) {
+    __shared__ float4 qs[2][128][4], ks[2][4][4][32];   // [turn][query][4 columns]; [turn][32 keys][4 columns][lane]
+    __shared__ float4 ws[32];
+    __shared__ float2 ls[32];
+    const int id = threadIdx.x, lane = id & 31, wid = id >> 5, r0 = blockIdx.y * 32, pos = *at + r0, n = SAMPLES ? v.sample : pos + min(t - r0, 32), first = blockIdx.x * turns * 128;
+    if (first >= n) return;
+    if (id < 32) {
+        const int r = r0 + id;
+        const float f = 0.044194173824159216f;
+        ws[id] = r < t ? make_float4(w[r * IH] * f, w[r * IH + 1] * f, w[r * IH + 2] * f, w[r * IH + 3] * f) : make_float4(0.f, 0.f, 0.f, 0.f);
+        ls[id] = SAMPLES || r >= t ? make_float2(INFINITY, INFINITY) : make_float2(v.lim[r].x, v.lim[r].y);
+    }
+    auto where = [&](int i) { return SAMPLES ? (int) ((2u * i + 1) * (uint32_t) (pos + 1) / (2u * v.sample)) : i; };
+    const int c128 = id & 127, half = id >> 7, steps = min(turns, blocks(n - first, 128)) * 8;
+    const bool row = r0 + (c128 >> 2) < t;
+    const float4* qp = (const float4*) (q + ((size_t) r0 * IH + c128) * ID) + 2 * half;
+    uint4 kv;
+    float4 qv[2];
+    auto ask = [&](int s) {
+        const int i = first + (s >> 3) * 128 + c128;
+        kv = i < n ? *(const uint4*) (keys + (size_t) where(i) * ID + 16 * (s & 7) + 8 * half) : make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) qv[i] = row ? qp[4 * (s & 7) + i] : make_float4(0.f, 0.f, 0.f, 0.f);
+    };
+    auto give = [&](int b) {
+        ks[b][c128 >> 5][2 * half][lane] = make_float4(lower(kv.x), upper(kv.x), lower(kv.y), upper(kv.y));
+        ks[b][c128 >> 5][2 * half + 1][lane] = make_float4(lower(kv.z), upper(kv.z), lower(kv.w), upper(kv.w));
+        qs[b][c128][2 * half] = qv[0], qs[b][c128][2 * half + 1] = qv[1];
+    };
+    float c[4][16] = {};   // [key][query]
+    ask(0), give(0);
+    __syncthreads();
+    for (int s = 0; s < steps; ++s) {
+        const int b = s & 1;
+        if (s + 1 < steps) ask(s + 1);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            float4 k[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) k[j] = ks[b][j][e][lane];
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const float4 x = qs[b][16 * wid + i][e];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) c[j][i] = fmaf(k[j].x, x.x, c[j][i]);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) c[j][i] = fmaf(k[j].y, x.y, c[j][i]);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) c[j][i] = fmaf(k[j].z, x.z, c[j][i]);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) c[j][i] = fmaf(k[j].w, x.w, c[j][i]);
+            }
+        }
+        if ((s & 7) == 7) {
+            const int k0 = first + (s >> 3) * 128;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int r = 4 * wid + p;
+                const float4 f = ws[r];
+                float x[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    x[j] = f.x * fmaxf(c[j][4 * p], 0.f) + f.y * fmaxf(c[j][4 * p + 1], 0.f) + (f.z * fmaxf(c[j][4 * p + 2], 0.f) + f.w * fmaxf(c[j][4 * p + 3], 0.f));
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) c[j][4 * p + h] = 0.f;
+                }
+                if (r0 + r >= t) continue;
+                if (SAMPLES) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) v.samp[(size_t) (r0 + r) * v.sample + k0 + 32 * j + lane] = x[j];
+                    continue;
+                }
+                const float2 l = ls[r];
+                uint32_t in[4], part[4];
+                int m = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const bool sees = k0 + 32 * j + lane <= pos + r, is = sees && x[j] > l.x;
+                    in[j] = __ballot_sync(0xffffffffu, is), part[j] = __ballot_sync(0xffffffffu, sees && !is && x[j] > l.y), m += __popc(part[j]);
+                }
+                if (lane == 0) ((uint4*) v.flat)[(size_t) (r0 + r) * blocks(v.panels, 8) + k0 / 128] = make_uint4(in[0], in[1], in[2], in[3]);
+                int o = lane == 0 && m ? atomicAdd(v.cnt + r0 + r, m) : 0;
+                o = __shfl_sync(0xffffffffu, o, 0);
+                if (o + m > v.cap) continue;
+                uint2* list = v.list + (size_t) (r0 + r) * v.cap;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (part[j] >> lane & 1u) list[o + __popc(part[j] & ((1u << lane) - 1))] = make_uint2(k0 + 32 * j + lane, __float_as_uint(x[j]));
+                    o += __popc(part[j]);
+                }
+            }
+        }
+        if (s + 1 < steps) give(b ^ 1);
+        __syncthreads();
+    }
+}
 // Of 32 * per counts the place from which those behind it and it reach r; r: how much is left for it. For a whole warp.
 __device__ __forceinline__ int reach(const uint32_t* c, int per, int& r) {
     const int lane = threadIdx.x & 31;
@@ -255,6 +357,7 @@ __global__ void __launch_bounds__(256) pick_k(Way v, int P, int* __restrict__ se
     const uint2* list = v.list + (size_t) t * v.cap;
     {
         const uint4* b = v.bits + (size_t) (t / (8 * P)) * v.panels * P + (t % (8 * P) >> 3);
+        const uint32_t* flat = v.flat + (size_t) t * blocks(v.panels, 8) * 4;
         const int sh = 4 * (t & 7);
         auto keys = [&](int panel) {   // bit k: the panel's key k
             const uint4 x = b[(size_t) panel * P];
@@ -263,7 +366,7 @@ __global__ void __launch_bounds__(256) pick_k(Way v, int P, int* __restrict__ se
         };
         int c = 0;
         for (int i = id; i < words; i += 256) {
-            const uint32_t x = keys(2 * i) | (2 * i + 1 < panels ? keys(2 * i + 1) << 16 : 0u);
+            const uint32_t x = v.flat ? flat[i] : keys(2 * i) | (2 * i + 1 < panels ? keys(2 * i + 1) << 16 : 0u);
             has[i] = x, c += __popc(x);
         }
 #pragma unroll
@@ -338,25 +441,55 @@ __global__ void __launch_bounds__(256) pick_k(Way v, int P, int* __restrict__ se
     }
 }
 // Rows that `pick_k` gave up: the K-th best score digit by digit, all scores anew for each; then those above it and the first of those equal to it
-__global__ void __launch_bounds__(512, 1) redo_k(const uint4* __restrict__ q, const int* __restrict__ ex, const float* __restrict__ w, const uint16_t* __restrict__ keys, Way v, int* __restrict__ sel, const int* __restrict__ at) {
-#if TC
+template <bool SOFT>
+__global__ void __launch_bounds__(512, 1) redo_k(const uint4* __restrict__ q, const int* __restrict__ ex, const float* __restrict__ w, const uint16_t* __restrict__ keys, Way v, int* __restrict__ sel, const int* __restrict__ at, const float* __restrict__ qf) {
+#if !TC
+    if (!SOFT) return;
+#endif
     __shared__ uint32_t hist[SC];
     __shared__ int over[16], same[16], left;
     __shared__ uint32_t pre;
     const int t = blockIdx.x, n = *at + t + 1, id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, c4 = lane & 3, panels = (n + 15) / 16;
     if (n <= K || v.ok[t]) return;
     __shared__ uint4 qs[2][8][32];
-    for (int i = id; i < 512; i += 512) ((uint4*) qs)[i] = q[(size_t) (t >> 3) * 512 + i];
+    // SOFT: the row's queries as they are
+    if (SOFT) ((float*) qs)[id] = qf[(size_t) t * 512 + id];
+    else ((uint4*) qs)[id] = q[(size_t) (t >> 3) * 512 + id];
     const float* wt = w + t * IH;
     const int* et = ex + t * IH;
     float f[4];
 #pragma unroll
-    for (int h = 0; h < 4; ++h) f[h] = wt[h] * 0.044194173824159216f * pow2(et[h] - KS);
+    for (int h = 0; h < 4; ++h) f[h] = wt[h] * 0.044194173824159216f * (SOFT ? 1.f : pow2(et[h] - KS));
     __syncthreads();
     const bool one = g == (t & 7);
     // scores as numbers, 0: not seen, of positions 16 p + 8 b + 2 q + j in the lanes `one`
     auto scores = [&](int p) {
         const int k0 = p * 16;
+        if (SOFT) {   // a lane multiplies half the columns of key lane / 2
+            const uint4* a = (const uint4*) (keys + (size_t) (k0 + (lane >> 1)) * ID + 64 * (lane & 1));
+            float c[4] = {};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint4 y = a[i];
+                const float4 u = make_float4(lower(y.x), upper(y.x), lower(y.y), upper(y.y)), z = make_float4(lower(y.z), upper(y.z), lower(y.w), upper(y.w));
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const float4 *x = (const float4*) qs + h * 32 + 16 * (lane & 1) + 2 * i, m = x[0], n = x[1];
+                    c[h] = fmaf(u.x, m.x, fmaf(u.y, m.y, fmaf(u.z, m.z, fmaf(u.w, m.w, fmaf(z.x, n.x, fmaf(z.y, n.y, fmaf(z.z, n.z, fmaf(z.w, n.w, c[h]))))))));
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < 4; ++h) c[h] += __shfl_xor_sync(0xffffffffu, c[h], 1);
+            const uint32_t mine = okey(f[0] * fmaxf(c[0], 0.f) + f[1] * fmaxf(c[1], 0.f) + (f[2] * fmaxf(c[2], 0.f) + f[3] * fmaxf(c[3], 0.f)));
+            uint32_t o[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int k = 8 * (i >> 1) + 2 * c4 + (i & 1);
+                const uint32_t x = __shfl_sync(0xffffffffu, mine, 2 * k);
+                o[i] = one && k0 + k < n ? x : 0u;
+            }
+            return make_uint4(o[0], o[1], o[2], o[3]);
+        }
         const uint4 *a0 = (const uint4*) (keys + (size_t) (k0 + g) * ID + c4 * 32), *a1 = (const uint4*) (keys + (size_t) (k0 + g + 8) * ID + c4 * 32);
         float c[2][2][4] = {};
 #pragma unroll
@@ -434,13 +567,13 @@ __global__ void __launch_bounds__(512, 1) redo_k(const uint4* __restrict__ q, co
             o += __popc(more), e += __popc(like);
         }
     }
-#endif
 }
 }   // namespace
 extern "C" {
+int nemo_soft();
 // Sizes for t rows of at most `bound` keys: eights of rows a set, sets, the sample, the lists' length by how many scores lie between the bounds
 static void pick_sizes(int bound, int t, int* p, int* sets, int* sample, int* cap) {
-    *p = t <= 8 ? 1 : t <= 16 ? 2 : 4, *sets = blocks(t, 8 * *p);
+    *p = t <= 8 && !nemo_soft() ? 1 : t <= 16 && !nemo_soft() ? 2 : 4, *sets = blocks(t, 8 * *p);
     *sample = bound >= 12288 ? 4096 : bound >= 6144 ? 2048 : 1024;
     const float share = min(1.f, (float) K / bound), e = *sample * share, d = 10.f * sqrtf(e * (1.f - share)) + 8.f;
     *cap = min(max((int) (1.5f * d / *sample * bound) + 255, 1024) / 256 * 256, 8192);
@@ -449,14 +582,14 @@ static void pick_sizes(int bound, int t, int* p, int* sets, int* sample, int* ca
 size_t nemo_pick_words(int bound, int t) {
     int p, sets, S, cap;
     pick_sizes(bound, t, &p, &sets, &S, &cap);
-    return (size_t) sets * p * 2048 + (size_t) t * (IH + 4 + 2) + 32 + (size_t) sets * p * blocks(bound, 16) * 4 + (size_t) t * max(S, 2 * cap);
+    return (size_t) sets * p * 2048 + (size_t) t * (IH + 4 + 2) + 32 + (size_t) sets * p * (blocks(bound, 16) + (nemo_soft() ? 8 : 0)) * 4 + (size_t) t * max(S, 2 * cap);
 }
 static Way pick_way(uint32_t* tmp, int bound, int t, int most, int* p, int* sets, int** ex) {
     Way v;
     pick_sizes(bound, t, p, sets, &v.sample, &v.cap);
     uint32_t* at = tmp + (size_t) *sets * *p * 2048;
     v.lim = (float4*) at, at += 4 * t, *ex = (int*) at, at += IH * t, v.cnt = (int*) at, at += t, v.ok = (int*) at, at += t;
-    v.list = (uint2*) (((uintptr_t) at + 63) & ~(uintptr_t) 63), v.samp = (float*) v.list, v.bits = (uint4*) ((uint32_t*) v.list + (size_t) t * max(v.sample, 2 * v.cap)), v.panels = blocks(bound, 16);
+    v.list = (uint2*) (((uintptr_t) at + 63) & ~(uintptr_t) 63), v.samp = (float*) v.list, v.bits = (uint4*) ((uint32_t*) v.list + (size_t) t * max(v.sample, 2 * v.cap)), v.panels = blocks(bound, 16), v.flat = nemo_soft() ? (uint32_t*) v.bits : nullptr;
     if (most) v.cap = min(most, v.cap);
     return v;
 }
@@ -468,7 +601,13 @@ int nemo_pick(const float* q, const float* w, const uint16_t* keys, int* sel, co
     const Way v = pick_way(tmp, bound, t, most, &p, &sets, &ex);
     const uint4* qh = (const uint4*) tmp;
     const int sms = wm_sms(), turns = max(1, min(8, (int) ((size_t) sets * v.panels / (16 * 6 * sms))));
-    queries_k<<<t * IH, 128, 0, AT(s)>>>(q, tmp, ex);
+    if (v.flat) {
+        const int turns = max(1, min(8, (int) ((size_t) sets * blocks(bound, 128) / (4 * sms))));
+        seen_soft_k<true><<<dim3(blocks(v.sample, 128), sets), 256, 0, AT(s)>>>(q, w, keys, v, pos, t, 1);
+        bound_k<<<t, 512, 0, AT(s)>>>(v, pos);
+        seen_soft_k<false><<<dim3(blocks(bound, 128 * turns), sets), 256, 0, AT(s)>>>(q, w, keys, v, pos, t, turns);
+        p = 0;
+    } else queries_k<<<t * IH, 128, 0, AT(s)>>>(q, tmp, ex);
 #define P(N) case N: \
         seen_k<N, true><<<dim3(blocks(v.sample, 256), sets), 512, 0, AT(s)>>>(qh, ex, w, keys, v, pos, t, 1); \
         bound_k<<<t, 512, 0, AT(s)>>>(v, pos); \
@@ -476,11 +615,13 @@ int nemo_pick(const float* q, const float* w, const uint16_t* keys, int* sel, co
         break
     switch (p) { P(1); P(2); P(4); }
 #undef P
+    p = max(p, 1);
     if (bound <= 32768) pick_k<1024><<<t, 256, 0, AT(s)>>>(v, p, sel, pos);
     else if (bound <= 65536) pick_k<2048><<<t, 256, 0, AT(s)>>>(v, p, sel, pos);
     else if (bound <= 131072) pick_k<4096><<<t, 256, 0, AT(s)>>>(v, p, sel, pos);
     else pick_k<8192><<<t, 256, 0, AT(s)>>>(v, p, sel, pos);
-    redo_k<<<t, 512, 0, AT(s)>>>(qh, ex, w, keys, v, sel, pos);
+    if (v.flat) redo_k<true><<<t, 512, 0, AT(s)>>>(qh, ex, w, keys, v, sel, pos, q);
+    else redo_k<false><<<t, 512, 0, AT(s)>>>(qh, ex, w, keys, v, sel, pos, q);
     return (int) cudaGetLastError();
 }
 }

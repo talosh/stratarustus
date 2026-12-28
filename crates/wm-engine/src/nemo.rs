@@ -367,7 +367,7 @@ impl Card {
             eprintln!("[nemo] block {b}: keys fit f16 times 2^{ke}, values 2^{ve}");
         }
         let iw = rows("indexer.proj", DIM, IHEADS, &[(0, IHEADS)])?;
-        let fit = (k::has_tc() && (0..=20).contains(&ke) && (0..=20).contains(&ve) && std::env::var("WM_NEMO_ATTN").as_deref() != Ok("0")).then_some((ke, ve));
+        let fit = (k::chunks() && (0..=20).contains(&ke) && (0..=20).contains(&ve) && std::env::var("WM_NEMO_ATTN").as_deref() != Ok("0")).then_some((ke, ve));
         Ok(Mix::Dsa {
             q: mat(&rows("attn_q", DIM, AHEADS * AD, &[half(AHEADS * AD)])?, DIM)?,
             kv: mat(&kv, DIM)?,
@@ -1733,7 +1733,7 @@ impl<'a> Pass<'a> {
                         null()
                     };
                     let u = u.add(p.first * NA * AD);
-                    if let &Some((ke, ve)) = fit {
+                    if let (&Some((ke, ve)), true) = (fit, k::has_tc()) {
                         k::attn_tc(u, keys, vals, sel, p.ap, PARTS as i32, o.x, o.p, NA as i32, p.step, p.bound, p.first as i32, p.t, top, ke, ve)?;
                     } else {
                         k::attn(u, keys, vals, sel, p.aw, top, p.ap, PARTS as i32, o.x, o.p, NA as i32, p.step, p.bound, p.first as i32, p.t, top)?;

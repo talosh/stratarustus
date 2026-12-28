@@ -276,17 +276,148 @@ __global__ void __launch_bounds__(128) attn_run_k(const float* __restrict__ q, c
     }
 #endif
 }
+// `attn_run_k` in f32 for cards without tensor cores (UR5K-52): a block has two of the four rows of a list, 16 queries, and takes 256 of its keys at a time. A warp has the 8 queries of one row, for
+// the scores 64 keys, for the sums half of the keys and half of the columns; queries and weights are read by all its lanes at one address, 8 or 16 multiply-adds a load.
+constexpr int SK = 256, SR = 2;   // keys at a time, rows
+__device__ __forceinline__ float upper(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
+__device__ __forceinline__ float lower(uint32_t w) { return __uint_as_float(w << 16); }
+__device__ __forceinline__ float4 four(uint32_t a, uint32_t b) { return make_float4(lower(a), upper(a), lower(b), upper(b)); }
+__global__ void __launch_bounds__(256, 2) attn_soft_k(const float* __restrict__ q, const uint16_t* __restrict__ keys, const uint16_t* __restrict__ vals, const uint32_t* __restrict__ list,
+                                                      const int* __restrict__ nu, uint32_t* __restrict__ o, int* __restrict__ oex, int t) {
+    __shared__ float4 qs[SR * NH][AD / 4], ws[SR * NH][SK / 4];   // queries; weights
+    __shared__ uint32_t at[SK];
+    __shared__ float mx[4][SR * NH];
+    __shared__ uint32_t top[8][SR];
+    const int id = threadIdx.x, wid = id >> 5, lane = id & 31, qh = wid & 1, row0 = blockIdx.x * SR, bit = 24 + (row0 & (ROWS - 1)) + qh;
+    const uint32_t* own = list + (size_t) (row0 / ROWS) * ROWS * K;
+    const int n = nu[row0 / ROWS];
+#pragma unroll
+    for (int i = 0; i < SR * NH * AD / 4 / 256; ++i) {
+        const int j = 256 * i + id, r = row0 + j / (ROW / 4);
+        ((float4*) qs)[j] = r < t ? ((const float4*) q)[(size_t) row0 * (ROW / 4) + j] : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    at[id] = id < n ? own[id] : 0u;
+    __syncthreads();
+    float d[NH][4] = {}, ref[NH], sum[NH] = {};   // sums of columns 128 (wid / 2 % 2) + 4 lane ..
+#pragma unroll
+    for (int i = 0; i < NH; ++i) ref[i] = -INFINITY;
+    for (int b = 0; b < n; b += SK) {
+        float s[2][NH] = {};
+        uint32_t who[2];
+        const uint4* p[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) who[j] = at[64 * (wid >> 1) + 32 * j + lane], p[j] = (const uint4*) (keys + (size_t) (who[j] & 0xffffffu) * AD);
+        uint4 x[2] = {p[0][0], p[1][0]}, y[2];
+#pragma unroll 4
+        for (int e = 0; e < AD / 8; ++e) {
+            if (e + 1 < AD / 8) y[0] = p[0][e + 1], y[1] = p[1][e + 1];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const float4 k[2] = {h ? four(x[0].z, x[0].w) : four(x[0].x, x[0].y), h ? four(x[1].z, x[1].w) : four(x[1].x, x[1].y)};
+#pragma unroll
+                for (int i = 0; i < NH; ++i) {
+                    const float4 v = qs[qh * NH + i][2 * e + h];
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) s[j][i] = fmaf(k[j].x, v.x, fmaf(k[j].y, v.y, fmaf(k[j].z, v.z, fmaf(k[j].w, v.w, s[j][i]))));
+                }
+            }
+            x[0] = y[0], x[1] = y[1];
+        }
+#pragma unroll
+        for (int i = 0; i < NH; ++i) {
+            float m = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) s[j][i] = who[j] >> bit & 1 ? s[j][i] * 0.0625f : -INFINITY, m = fmaxf(m, s[j][i]);
+#pragma unroll
+            for (int l = 16; l > 0; l >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, l));
+            if (lane == i) mx[wid >> 1][qh * NH + i] = m;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < NH; ++i) {
+            const float m = fmaxf(fmaxf(mx[0][qh * NH + i], mx[1][qh * NH + i]), fmaxf(mx[2][qh * NH + i], mx[3][qh * NH + i]));
+            if (m > ref[i] + 1.f) {
+                const float f = expf(ref[i] - m);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) d[i][j] *= f;
+                sum[i] *= f, ref[i] = m;
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float w = s[j][i] > -INFINITY ? expf(s[j][i] - ref[i]) : 0.f;
+                sum[i] += w, ((float*) ws[qh * NH + i])[64 * (wid >> 1) + 32 * j + lane] = w;
+            }
+        }
+        __syncthreads();
+        // keys 128 (wid / 4) .. of the batch
+        const int k0 = 128 * (wid >> 2), here = min(n - b - k0, 128);
+        auto value = [&](int k) { return *(const uint2*) (vals + (size_t) (at[k0 + k] & 0xffffffu) * AD + 128 * (wid >> 1 & 1) + 4 * lane); };
+#pragma unroll 2
+        for (int k = 0; k < 128; k += 4) {
+            if (k >= here) break;
+            uint2 u[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) u[j] = value(k + j);
+            const float4 v[4] = {four(u[0].x, u[0].y), four(u[1].x, u[1].y), four(u[2].x, u[2].y), four(u[3].x, u[3].y)};
+#pragma unroll
+            for (int i = 0; i < NH; ++i) {
+                const float4 w = ws[qh * NH + i][(k0 + k) / 4];
+                const float f[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) d[i][0] = fmaf(v[j].x, f[j], d[i][0]), d[i][1] = fmaf(v[j].y, f[j], d[i][1]), d[i][2] = fmaf(v[j].z, f[j], d[i][2]), d[i][3] = fmaf(v[j].w, f[j], d[i][3]);
+            }
+        }
+        __syncthreads();
+        at[id] = b + SK + id < n ? own[b + SK + id] : 0u;
+        __syncthreads();
+    }
+    // both halves of the keys together, and the weights' sums over all of them
+#pragma unroll
+    for (int i = 0; i < NH; ++i) {
+#pragma unroll
+        for (int l = 16; l > 0; l >>= 1) sum[i] += __shfl_xor_sync(0xffffffffu, sum[i], l);
+        if (lane == i) mx[wid >> 1][qh * NH + i] = sum[i];
+        if (wid >= 4) ws[qh * NH + i][32 * (wid >> 1 & 1) + lane] = make_float4(d[i][0], d[i][1], d[i][2], d[i][3]);
+    }
+    __syncthreads();
+    uint32_t m = 0;
+    if (wid < 4)
+#pragma unroll
+        for (int i = 0; i < NH; ++i) {
+            const int j = qh * NH + i;
+            const float w = mx[0][j] + mx[1][j] + mx[2][j] + mx[3][j], f = w > 0.f ? 1.f / w : 0.f;
+            const float4 v = ws[j][32 * (wid >> 1) + lane];
+            d[i][0] = bf((d[i][0] + v.x) * f), d[i][1] = bf((d[i][1] + v.y) * f), d[i][2] = bf((d[i][2] + v.z) * f), d[i][3] = bf((d[i][3] + v.w) * f);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) m = max(m, __float_as_uint(d[i][l]) & 0x7fffffffu);
+        }
+#pragma unroll
+    for (int l = 16; l > 0; l >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, l));
+    if (lane == 0) top[wid >> 1][qh] = m;
+    __syncthreads();
+    if (wid >= 4) return;
+    m = max(top[0][qh], top[1][qh]);
+    const int e = m ? (int) (m >> 23) - 127 : 14, row = row0 + qh;
+    const float f = pow2(14 - e);
+#pragma unroll
+    for (int i = 0; i < NH; ++i)
+#pragma unroll
+        for (int l = 0; l < 2; ++l) o[xat(row, i * AD + 128 * (wid >> 1) + 4 * lane + 2 * l, ROW)] = two(d[i][2 * l] * f, d[i][2 * l + 1] * f);
+    if (lane == 0 && wid < 2) oex[row] = m ? e - 14 : 0;
+}
 int blocks(int n, int per) { return (n + per - 1) / per; }
 }  // namespace
 
 extern "C" {
+int nemo_soft();
 // Rows at positions pos ..: list [t rounded up to 8][K], nu [the same / 4]: working memory.
 int nemo_attn_run(const float* q, const uint16_t* keys, const uint16_t* vals, const int* sel, uint32_t* list, int* nu, uint32_t* o, int* oex, int pos, int t, int k, int ke, int ve, void* s) {
     if (t < 1 || pos < 0 || pos + t > 1 << 24 || k != K || ke < -30 || ke > 60 || ve < -30 || ve > 60) return (int) cudaErrorInvalidValue;
     auto both = [](int e) { return (uint32_t) (127 - 15 - e) << 7 | (uint32_t) (127 - 15 - e) << 23; };
     const int n = blocks(t, 8) * 8 / ROWS;
     attn_list_k<<<n, 256, 0, AT(s)>>>(sel, list, nu, pos, t);
-    attn_run_k<<<n, 128, 0, AT(s)>>>(q, keys, vals, list, nu, o, oex, t, both(ke), both(ve), ldexpf(0.0625f, -ke));
+    if (nemo_soft()) attn_soft_k<<<n * (ROWS / SR), 256, 0, AT(s)>>>(q, keys, vals, list, nu, o, oex, t);
+    else attn_run_k<<<n, 128, 0, AT(s)>>>(q, keys, vals, list, nu, o, oex, t, both(ke), both(ve), ldexpf(0.0625f, -ke));
     return (int) cudaGetLastError();
 }
 }
