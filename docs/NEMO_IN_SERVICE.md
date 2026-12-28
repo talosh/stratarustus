@@ -6,6 +6,21 @@ Raw numbers: `bench/runs/ur5k44/` (compactions, requests, steps, pauses, config)
 **Unverified in the sense of AGENTS.md rule 2:** periods of real work compared with each other, not the same prompts in turns.
 "Reply time lost" = reply time beyond 15.5 ms a step for replies that overlap a compaction: an estimate. Few replies per phase.
 
+## News of 2026-12-28, 11:40 UTC: nine hours on the fixed engine, and the look back asked for in NM156
+
+- **No engine error from 02:16:14 to 11:15:07 UTC** (`646da9102ab4`). Of the first 112 compactions all 112 prepared conversations were taken over. Median 68 s (32 to 153), nine over 100 s.
+  In the last 500 requests: replies alone 157 t/s, wholly beside a compaction 71 t/s, about 43 s of reply time lost to a compaction, first token never later than 6.4 s. Real work, unverified in the sense of rule 2.
+- **11:15:07: the whole machine reset** without a shutdown and without a word in the kernel's log, during compaction #114. Cause unknown; nothing points at the engine, nothing rules it out.
+  The service came back by itself, ready after 4 minutes (the packed experts in `/dev/shm` were gone), with its 64 records. The seamless `journal.jsonl` ends in 3,635 zero bytes: a line that was never written out.
+  Whoever reads it has to skip that line.
+- **Look back (NM156, point 1): none of the rules put back undid a change of the user's.** 10 of some 460 compactions put back 67 rules, 48 of them after a memory written whole. In one of the ten the user had asked
+  for a change shortly before, but the model had not written it: it had only added a note to the old rule. The others: the model shortened a rule, changed its date, left it out, or put a note of its own behind it.
+- **What the guard does not see:** the model wrote "superseded by ..." behind rules the user had typed, because of a text in an automatic prompt. The guard rightly put the rules back, but the model had changed
+  the Objectives in the same sense, and these stay. So the memory now says both. NM156 takes off notes in square brackets only; these stood behind a dash.
+- **Updates that go astray:** 10 of 113 were stopped and asked again (nine stops for counting on past the last entry, two for writing the whole memory again; #99 was stopped twice). Mostly noticed after 100 to 200 tokens, 18 to 50 s after
+  the start with the reading; one after 5,749 tokens, 82 s after the start. One update (#26) met the limit of 8,192 tokens as well and lost the end of its list: 28 changed, 16 added, none dropped.
+- **Point 2 (the live question on real conversations) is prepared as UR5K-47**, not run: it needs both cards, so the service has to stop for about 20 minutes.
+
 ## Look at this first: a card stalled and the engine ended (2026-12-28 00:01:46 UTC)
 
 `a card waited too long for its own experts in MoE call 0; no routing from MoE call 5 within 5 s`. Once in 2.5 hours. The server started the engine again by itself (ready at 00:02:19); the reply under way
