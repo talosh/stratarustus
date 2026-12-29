@@ -18,6 +18,7 @@ mod sys {
         pub fn nemo_chunks() -> c_int;
         pub fn nemo_soft() -> c_int;
         pub fn nemo_trial() -> c_int;
+        pub fn nemo_narrow(set: c_int) -> c_int;
         pub fn nemo_pack8(x: *const f32, p: *mut u32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_mulx(w: *const u32, sc: *const u8, base: u32, p: *mut u32, k: c_int, t: c_int, h: *mut f32, own: *mut f32, tx: *mut f32, rx: *const f32, late: *mut c_int, mark: c_int, u: *const f32,
                          keep: *const f32, wr: *const f32, next: *const Next, n: c_int, eps: f32, gate: *const c_int, step: *const c_int, call: c_int, s: *mut c_void) -> c_int;
@@ -34,9 +35,9 @@ mod sys {
         pub fn nemo_mm(fix: *mut u32, w: *const u32, sc: *const u8, base: u32, xh: *const u32, ex: *const i32, y: *mut f32, ldy: c_int, rows: c_int, k: c_int, t: c_int, wex: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_pick_words(bound: c_int, t: c_int) -> usize;
         pub fn nemo_pick(q: *const f32, w: *const f32, keys: *const u16, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, most: c_int, tmp: *mut u32, s: *mut c_void) -> c_int;
-        pub fn nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, t: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, one: *mut f32, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_chunk_experts(
-            pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, n64: c_int,
+            pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, one: *const f32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, n64: c_int,
             late: *mut i32, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_chunk_inner(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, n: c_int, s: *mut c_void) -> c_int;
@@ -488,6 +489,10 @@ pub fn chunks() -> bool {
 pub fn soft() -> bool {
     unsafe { sys::nemo_soft() != 0 }
 }
+/// Which products of prompt chunks take inputs of 8 bits (`WM_NEMO_BYTES`, UR5K-64; without tensor cores only): 1 those with the main matrices, 2 the experts' first. `set`: a test's choice.
+pub fn narrow(set: Option<i32>) -> i32 {
+    unsafe { sys::nemo_narrow(set.unwrap_or(-1)) }
+}
 /// Words of a use's inner values in what `chunk_experts` works in: without tensor cores there is a head behind them (kernels/soft4.cuh).
 pub fn inner_words() -> usize {
     if soft() { 1040 } else { 1024 }
@@ -829,11 +834,11 @@ wrap! {
     /// Rows of `x` lie `ldx` apart.
     layer_norm = nemo_layer_norm(x: *const f32, ldx: c_int, w: *const f32, b: *const f32, y: *mut f32, p: *mut u32, n: c_int, t: c_int, eps: f32);
     relu2 = nemo_relu2(x: *mut f32, p: *mut u32, k: c_int, t: c_int);
-    /// The experts' input for `chunk_experts`: h [t][384], ex [t].
-    lat = nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, t: c_int);
+    /// The experts' input for `chunk_experts`: h [t][384], ex [t], one [t].
+    lat = nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, one: *mut f32, t: c_int);
     /// `n` items of up to 32 uses, behind them `n64` with the same uses by up to 64 (0: none; they pay from about 60 % full on, NM92); `uses`: row * 10 + place in its routing;
     /// `a`: the items' uses x ff / 2 words, uses[base] has its first row; out [t * 10][768]. `late`: see `NO_EXPERT`.
-    chunk_experts = nemo_chunk_experts(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, n64: c_int, late: *mut i32);
+    chunk_experts = nemo_chunk_experts(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, one: *const f32, a: *mut u32, out: *mut f32, ff: c_int, n: c_int, n64: c_int, late: *mut i32);
     /// The first half of `chunk_experts`, for uses whose W2 the host multiplies (NM95): a [use - base][2048], a card's half of the inner values as f16 times 64. Tensor cores only.
     chunk_inner = nemo_chunk_inner(pool: *const u8, items: *const Item, uses: *const i32, base: c_int, lat: *const u32, ex: *const i32, a: *mut u32, n: c_int);
     /// Outputs of uses that the host has computed: out [uses[i]][768] = v [i][768], `v` page-locked host memory; null: zero.

@@ -1143,7 +1143,12 @@ fn chunk_products() {
     for (rows, kk, t) in [(24usize, 3072usize, 1usize), (9264, 3072, 256), (3072, 768, 130), (3072, 6144, 77), (512, 3072, 1024)] {
         // rows of weights and of activations of very different size
         let w: Vec<f32> = (0..rows).flat_map(|_| { let a = 0.02 * g.f(6.0).exp2(); g.b(kk, a) }).collect();
-        let x: Vec<f32> = (0..t).flat_map(|_| { let a = g.f(9.0).exp2(); g.b(kk, a) }).collect();
+        let mut x: Vec<f32> = (0..t).flat_map(|_| { let a = g.f(9.0).exp2(); g.b(kk, a) }).collect();
+        // 32 columns of nothing, and some that are next to nothing beside the others
+        for (i, c) in x.chunks_mut(32).enumerate() {
+            let by = [1.0, 0.0, 2e-5, 1e-7, 1e-9, 1e-12, 1e-30][if i % 3 == 0 { i / 3 % 7 } else { 0 }];
+            c.iter_mut().for_each(|v| *v = r::bf(*v * by));
+        }
         let m = k::Mat::new(&u16s(&w), kk).unwrap();
         let mut fix = dev(&vec![0u32; k::fixed_words(kk, t)]);
         let (dx, mut y, mut dn, mut xh, mut ex) = (dev(&x), zeros(t * rows), dev(&vec![0u32; m.dense_words()]), dev(&vec![0u32; t.next_multiple_of(8) * kk / 2]), dev(&vec![0i32; t.next_multiple_of(8)]));
@@ -1178,6 +1183,23 @@ fn chunk_products() {
                     let a = time(&|| k::product(&m, k::In { x: dx.as_ptr() as *mut f32, p: null_mut() }, y, rows, n.min(t) as i32, false).unwrap());
                     let b = time(&|| k::product(&m8, k::In { x: null_mut(), p }, y, rows, n.min(t) as i32, false).unwrap());
                     println!("  window of {n}: 12 bits {a:.0} us, 8 bits {b:.0} us");
+                }
+                // the same matrix in a chunk as in a window of its first rows; with inputs of 8 bits further off, by no more than those err (UR5K-64)
+                let n = t.min(4);
+                let (mut tmp, mut some) = (dev(&vec![0u32; k::wide_words(n)]), zeros(n * rows));
+                k::inputs(dx.as_ptr(), tmp.as_mut_ptr(), kk, n as i32).unwrap();
+                k::product(&m8, k::In { x: null_mut(), p: tmp.as_mut_ptr() }, some.as_mut_ptr(), rows, n as i32, false).unwrap();
+                synchronize().unwrap();
+                let some = some.to_vec().unwrap();
+                for bytes in [0, 1] {
+                    k::narrow(Some(bytes));
+                    let q = std::time::Instant::now();
+                    for _ in 0..10 { k::mul(d, xh.as_ptr(), ex.as_ptr(), z.as_mut_ptr(), rows, t, false).unwrap() }
+                    synchronize().unwrap();
+                    let s = q.elapsed().as_secs_f64() / 10.0;
+                    k::narrow(Some(0));
+                    println!("  inputs of {} bits: {:.0} us, {:.1} T products/s", 16 >> bytes, s * 1e6, (rows * kk * t) as f64 / s / 1e12);
+                    near("8-bit matrix, chunk and window", &z.to_vec().unwrap()[..n * rows], &some, if bytes == 1 && k::soft() { 1.2e-2 } else { 1e-3 });
                 }
             }
         }
@@ -1235,14 +1257,14 @@ fn chunk_experts() {
         let mut pool = vec![0u8; n * k::slot_bytes(ff)];
         pool.chunks_exact_mut(k::slot_bytes(ff)).zip(&ex).for_each(|(p, e)| k::pack_expert(&e.0, &e.1, half * ff, ff, p));
         let (dp, dx, du, di, dw) = (dev(&pool), dev(&x), dev(&uses), dev(&items), dev(&w));
-        let (mut lh, mut e, mut a, mut out, mut y, mut ye) = (dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]), dev(&vec![0u32; t * 10 * k::inner_words()]), zeros(t * 10 * 768), dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]));
+        let (mut lh, mut e, mut one, mut a, mut out, mut y, mut ye) = (dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]), zeros(t), dev(&vec![0u32; t * 10 * k::inner_words()]), zeros(t * 10 * 768), dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]));
         unsafe {
-            k::lat(dx.as_ptr(), lh.as_mut_ptr(), e.as_mut_ptr(), t as i32).unwrap();
-            for _ in 0..2 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, 0, word).unwrap() }
+            k::lat(dx.as_ptr(), lh.as_mut_ptr(), e.as_mut_ptr(), one.as_mut_ptr(), t as i32).unwrap();
+            for _ in 0..2 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), one.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, 0, word).unwrap() }
             synchronize().unwrap();
             let (by32, plain) = (out.to_vec().unwrap(), a.to_vec().unwrap());
             let q = std::time::Instant::now();
-            for _ in 0..10 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, n64, word).unwrap() }
+            for _ in 0..10 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), one.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, n64, word).unwrap() }
             synchronize().unwrap();
             if k::soft() {   // the second time by lists of the inner values that are not zero (UR5K-61)
                 near("outputs by lists", &out.to_vec().unwrap(), &by32, 1e-4);
@@ -1258,6 +1280,12 @@ fn chunk_experts() {
                     }
                 }
                 println!("{} lists, {} tiles as they were", forms[0], forms[1]);
+                k::narrow(Some(2));   // inputs of 8 bits (UR5K-64)
+                k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), one.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, n64, word).unwrap();
+                synchronize().unwrap();
+                near("outputs with inputs of 8 bits", &out.to_vec().unwrap(), &by32, 2.5e-2);
+                k::narrow(Some(0));
+                k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), one.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, n64, word).unwrap();
             } else {
                 assert!(by32 == out.to_vec().unwrap(), "outputs by 32 and by 64 uses");
             }
@@ -1267,7 +1295,7 @@ fn chunk_experts() {
                 let mut wrong = pool.clone();
                 far_blocks(&mut wrong, 3, room);
                 let (wrong, mut spoilt) = (dev(&wrong), zeros(t * 10 * 768));
-                k::chunk_experts(wrong.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), spoilt.as_mut_ptr(), ff as i32, ni, big, word).unwrap();
+                k::chunk_experts(wrong.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), one.as_ptr(), a.as_mut_ptr(), spoilt.as_mut_ptr(), ff as i32, ni, big, word).unwrap();
                 synchronize().unwrap();
                 assert_eq!(std::mem::take(&mut late.as_mut_slice()[0]), k::NO_EXPERT);
             }
@@ -1375,6 +1403,35 @@ fn between_two_phases() {
             let y: Vec<f64> = x.chunks(kk).flat_map(|x| w.chunks(kk).map(|w| w.iter().zip(x).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>()).collect::<Vec<_>>()).collect();
             (d, xh, ex, y, dn)
         };
+        // matrices of 8 bits: the same as `mul` of both halves, added and rounded; inputs of 8 bits err more
+        if kk % 256 == 0 {
+            let w: Vec<Vec<f32>> = (0..2).map(|_| (0..rows).flat_map(|_| { let a = 0.02 * g.f(3.0).exp2(); g.b(kk, a) }).collect()).collect();
+            let m: Vec<_> = w.iter().map(|w| k::Mat::new8(&u16s(w), kk).unwrap()).collect();
+            let x: Vec<f32> = (0..t).flat_map(|_| { let a = g.f(4.0).exp2(); g.b(kk, a) }).collect();
+            let mut own: Vec<_> = m.iter().map(|m| (dev(&vec![0u32; m.dense_words().max(1)]), dev(&vec![0u32; k::fixed_words(kk, t)]), words(kk, t), exps(t), zeros(t * rows))).collect();
+            let mut parts = vec![];
+            for (m, o) in m.iter().zip(&mut own) {
+                unsafe {
+                    let d = m.unpack(o.0.as_mut_ptr(), o.1.as_mut_ptr()).unwrap();
+                    k::rows(dev(&x).as_ptr(), kk, o.2.as_mut_ptr(), o.3.as_mut_ptr(), kk, t).unwrap();
+                    synchronize().unwrap();
+                    k::mul(d, o.2.as_ptr(), o.3.as_ptr(), o.4.as_mut_ptr(), rows, t, false).unwrap();
+                    synchronize().unwrap();
+                    parts.push((d, k::Rows { x: o.2.as_mut_ptr(), ex: o.3.as_mut_ptr() }));
+                }
+            }
+            let sums: Vec<Vec<f32>> = own.iter().map(|o| o.4.to_vec().unwrap()).collect();
+            for (n, bytes) in [(1, 0), (2, 0), (1, 1), (2, 1)] {
+                if square && n == 2 { continue }
+                let mut y = words(rows, t);
+                k::narrow(Some(bytes));
+                unsafe { k::mul16(&parts[..n], y.as_mut_ptr(), t, square).unwrap() };
+                synchronize().unwrap();
+                k::narrow(Some(0));
+                let want: Vec<f32> = (0..t * rows).map(|i| { let s = sums[..n].iter().map(|v| v[i]).sum::<f32>(); if square { r::relu2(r::bf(s), false) } else { r::bf(s) } }).collect();
+                near(&format!("8-bit {rows} x {kk}, {n} halves, inputs of {} bits", 16 >> bytes), &plain(&y.to_vec().unwrap(), if square { As::Square } else { As::Bf }, rows, t), &want, if bytes == 1 && k::soft() { 2.5e-2 } else { 5e-3 });
+            }
+        }
         let mut h = [half(&mut g), half(&mut g)];
         let parts: Vec<_> = h.iter_mut().map(|h| (h.0, k::Rows { x: h.1.as_mut_ptr(), ex: h.2.as_mut_ptr() })).collect();
         for n in 1..=2 - square as usize {

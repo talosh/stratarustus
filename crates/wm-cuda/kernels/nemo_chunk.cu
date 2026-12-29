@@ -67,7 +67,7 @@ __global__ void __launch_bounds__(512) unpack_k(const uint4* __restrict__ w, con
     }
 }
 // exponent of the largest of a block's 256 magnitudes, m: this thread's, as bits; 14 when all are zero
-__device__ __forceinline__ int most(uint32_t m, uint32_t* sh) {
+__device__ __forceinline__ int most(uint32_t m, uint32_t* sh, uint32_t* all = nullptr) {
     const int l = threadIdx.x;
 #pragma unroll
     for (int i = 16; i > 0; i >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, i));
@@ -75,6 +75,7 @@ __device__ __forceinline__ int most(uint32_t m, uint32_t* sh) {
     __syncthreads();
 #pragma unroll
     for (int i = 0; i < 8; ++i) m = max(m, sh[i]);
+    if (all) *all = m;
     return m ? (int) (m >> 23) - 127 : 14;
 }
 // rows of activations to f16: row t times 2^(14 - its largest exponent), ex[t] = that exponent - 14. Rows t .. up to a multiple of 8 become zero.
@@ -465,16 +466,16 @@ struct Item {
     int first, n;    // its part of `uses`
 };
 // row t of x to f16 as rows_k, but one row after the other
-__global__ void __launch_bounds__(256) lat_k(const float* __restrict__ x, uint32_t* __restrict__ o, int* __restrict__ ex) {
+__global__ void __launch_bounds__(256) lat_k(const float* __restrict__ x, uint32_t* __restrict__ o, int* __restrict__ ex, float* __restrict__ one) {
     __shared__ uint32_t sh[8];
     const int r = blockIdx.x, l = threadIdx.x;
     x += (size_t) r * LAT, o += (size_t) r * LAT / 2;
     uint32_t m = 0;
     for (int i = l; i < LAT; i += 256) m = max(m, __float_as_uint(x[i]) & 0x7fffffffu);
-    const int e = most(m, sh);
+    const int e = most(m, sh, &m);
     const float d = pow2(14 - e);
     for (int i = l; i < LAT / 2; i += 256) o[i] = two(x[2 * i] * d, x[2 * i + 1] * d);
-    if (l == 0) ex[r] = e - 14;
+    if (l == 0) ex[r] = e - 14, one[r] = m ? __uint_as_float(m) * d * (1.f / 127.f) : 1.f;
 }
 // f16 bits of the codes at bits 4 B and 4 B + 16 of v, times f: a code (sign, two bits of exponent, one of mantissa) is an f16 with the same low exponent bits, 2^15 times too small
 template <int B>
@@ -968,6 +969,7 @@ __global__ void __launch_bounds__(S * 32) mul8_k(By8 a, By8 second, const uint4*
 #include "soft8.cuh"
 #include "soft4.cuh"
 #include "soft_few.cuh"
+#include "soft_byte.cuh"
 // The product that ends a mixer or a feed-forward, with the exchange of its addend and all that follows it (NM106): blocks 0 .. t - 1 have a row each (`xwrite_row`), the others
 // multiply. Those pack their results for the other card (xpack.cuh) and put them to `own` in this card's memory; a row's block sends on what has come. So most of the way through PCIe
 // is over when the last rows are done, and no kernel has to start in between. A row's block writes the next products' inputs over this one's only when it has all of its row: by
@@ -1856,6 +1858,15 @@ static bool soft() {
 // whether prompts can go in chunks: on tensor cores, or with soft.cuh
 int nemo_chunks() { return wm_cc() >= 75 || soft(); }
 int nemo_soft() { return soft(); }
+int nemo_trial();
+// WM_NEMO_BYTES: which products of prompt chunks take inputs of 8 bits (soft_byte.cuh), 1: those with the main matrices, 2: the experts' first, 3: both; unset: none. set: a test's choice, -1: only
+// asks. `nemo_trial` 8 + that number: the same within one load
+int nemo_narrow(int set) {
+    static int v = [] { const char* e = getenv("WM_NEMO_BYTES"); return e ? atoi(e) & 3 : 0; }();
+    if (set >= 0) v = set & 3;
+    const int t = nemo_trial();
+    return !soft() ? 0 : t >= 8 && t < 12 ? t - 8 : v;
+}
 // tests: the number in the file WM_TRIAL names, read anew every time, chooses between two ways within one load; 0 is what runs in service. Unset: nothing is read
 int nemo_trial() {
     static const char* const f = getenv("WM_TRIAL");
@@ -1965,25 +1976,29 @@ int nemo_rows(const float* x, int ld, uint32_t* xh, int* ex, int k, int t, void*
 }
 // sc: scales of an 8-bit matrix that is read as it is, fix: `nemo_fixed_words` of scratch; null: w is f16 from `nemo_unpack`
 int nemo_mm(uint32_t* fix, const uint32_t* w, const uint8_t* sc, uint32_t base, const uint32_t* xh, const int* ex, float* y, int ldy, int rows, int k, int t, int wex, int round, void* s) {
-    if (sc) {
+    if (sc && nemo_narrow(-1) & 1) {
+        bytes_k<<<blocks(t, 8), 256, 0, AT(s)>>>((const uint4*) xh, k / 32, (uint2*) fix, k, t);
+        mm4_k<<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>(Mat8{(const uint4*) w, (const uint16_t*) sc, base}, (const uint2*) fix, ex, y, ldy, rows, k, t, round);
+    } else if (sc) {
         fixed_k<<<blocks(t, 8), 256, 0, AT(s)>>>((const uint4*) xh, k / 32, (uint4*) fix, k, t);
         mm8_k<<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>(Mat8{(const uint4*) w, (const uint16_t*) sc, base}, (const uint4*) fix, ex, y, ldy, rows, k, t, round);
     } else if (soft()) mm_soft_k<<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>((const uint4*) w, (const uint4*) xh, ex, y, ldy, rows, k, t, wex, round);
     else mm_k<4, 1><<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>((const uint4*) w, (const uint4*) xh, ex, y, ldy, rows, k, t, wex, round);
     return (int) cudaGetLastError();
 }
-// lat [t][768] to f16: h [t][384] words, ex [t]
-int nemo_lat(const float* x, uint32_t* h, int* ex, int t, void* s) {
-    lat_k<<<t, 256, 0, AT(s)>>>(x, h, ex);
+// lat [t][768] to f16: h [t][384] words, ex [t]; one [t]: the 127th part of a row's largest, in h's units
+int nemo_lat(const float* x, uint32_t* h, int* ex, float* one, int t, void* s) {
+    lat_k<<<t, 256, 0, AT(s)>>>(x, h, ex, one);
     return (int) cudaGetLastError();
 }
 // items [n], each with up to 32 uses, then the same uses in items [n64] of up to 64 (0: there are none); a: (uses of these items) x ff / 2 words, uses[base] is its first row; out [t * 10][768]
-int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, int base, const uint32_t* lat, const int* ex, uint32_t* a, float* out, int ff, int n, int n64, int* late, void* s) {
+int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, int base, const uint32_t* lat, const int* ex, const float* one, uint32_t* a, float* out, int ff, int n, int n64, int* late, void* s) {
     if (ff != 2048) return (int) cudaErrorInvalidValue;
     const Item* it = (const Item*) items;
     if (soft()) {
         if (n64 && nemo_trial() != 1) {   // by lists of what is not zero (UR5K-61)
-            inner4_k<true, 256, 4><<<dim3(ff / 256, n64), 256, 0, AT(s)>>>(pool, it + n, uses, base, lat, ex, a);
+            if (nemo_narrow(-1) & 2) inner4b_k<true, 256, 4><<<dim3(ff / 256, n64), 256, 0, AT(s)>>>(pool, it + n, uses, base, lat, ex, one, a);
+            else inner4_k<true, 256, 4><<<dim3(ff / 256, n64), 256, 0, AT(s)>>>(pool, it + n, uses, base, lat, ex, a);
             few4_k<<<dim3(LAT / 256, n64), 256, 0, AT(s)>>>(pool, it + n, uses, base, a, out, ff, late);
             far_few4_k<<<n, 256, 0, AT(s)>>>(pool, it, uses, base, a, out, ff, late);
             return (int) cudaGetLastError();
@@ -2021,6 +2036,13 @@ int nemo_mul16(uint32_t* fix0, uint32_t* fix1, const uint8_t* sc0, uint32_t base
                int square, void* s) {
     if (rows % 32 || k % 32) return (int) cudaErrorInvalidValue;
     const Half a = {(const uint4*) w0, (const uint4*) x0, ex0, sx0, wex0}, b = {(const uint4*) w1, (const uint4*) x1, ex1, sx1, wex1};
+    if (sc0 && nemo_narrow(-1) & 1) {
+        const Half4 u = {{a.w, (const uint16_t*) sc0, base0}, (const uint2*) fix0, ex0}, v = {{b.w, (const uint16_t*) sc1, base1}, b.x ? (const uint2*) fix1 : nullptr, ex1};
+        bytes_k<<<blocks(t, 8), 256, 0, AT(s)>>>(a.x, sx0, (uint2*) fix0, k, t);
+        if (b.x) bytes_k<<<blocks(t, 8), 256, 0, AT(s)>>>(b.x, sx1, (uint2*) fix1, k, t);
+        mul16_4_k<<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>(u, v, (uint4*) y, sy, rows, k, t, square);
+        return (int) cudaGetLastError();
+    }
     if (sc0) {
         const Half8 u = {{a.w, (const uint16_t*) sc0, base0}, (const uint4*) fix0, ex0}, v = {{b.w, (const uint16_t*) sc1, base1}, b.x ? (const uint4*) fix1 : nullptr, ex1};
         fixed_k<<<blocks(t, 8), 256, 0, AT(s)>>>(a.x, sx0, (uint4*) fix0, k, t);

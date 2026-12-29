@@ -57,6 +57,7 @@ struct Desk {
     lat: *mut f32,
     lat_h: *mut u32,
     lat_ex: *mut i32,
+    lat_one: *mut f32,
     out: *mut f32,
     inner: *mut u32,
     /// inner values for the CPU
@@ -106,6 +107,7 @@ impl Desk {
             lat: a.take(run * LATENT),
             lat_h: a.take(n * LATENT / 2),
             lat_ex: a.take(n),
+            lat_one: a.take(n),
             out: a.take(n * TOP * LATENT),
             inner: a.take(inner_words(n)),
             part: a.take(split(n) * FF / 2),
@@ -947,7 +949,7 @@ impl Reader<'_> {
             k::mul(gate, d.xh, d.ex, d.logit, EXPERTS, t, false).map_err(e)?;
             k::mul(down, d.xh, d.ex, d.lat, LATENT, t, true).map_err(e)?;
             k::route(d.logit, q.bias.as_ptr(), d.ids.add(s * TOP), d.w.add(s * TOP), t as i32).map_err(e)?;
-            k::lat(d.lat, d.lat_h.add(s * LATENT / 2), d.lat_ex.add(s), t as i32).map_err(e)?;
+            k::lat(d.lat, d.lat_h.add(s * LATENT / 2), d.lat_ex.add(s), d.lat_one.add(s), t as i32).map_err(e)?;
             if c == 0 && s + t == self.len {
                 copy(mp(&self.kit.host.ids, 0), d.ids, self.len * TOP)?;
                 self.kit.marks[0].routed.record().map_err(e)?;
@@ -1433,7 +1435,7 @@ impl Reader<'_> {
             if let Some(b) = call.batch {
                 self.kit.copies.wait(c, b)?;
             }
-            k::chunk_experts(self.en.pool[c] as *const u8, d.items.add(call.items.start), d.uses, call.base as i32, d.lat_h, d.lat_ex, d.inner, d.out, FF as i32, call.items.len() as i32, call.n64 as i32, mp(&self.kit.host.late, 0)).map_err(e)?;
+            k::chunk_experts(self.en.pool[c] as *const u8, d.items.add(call.items.start), d.uses, call.base as i32, d.lat_h, d.lat_ex, d.lat_one, d.inner, d.out, FF as i32, call.items.len() as i32, call.n64 as i32, mp(&self.kit.host.late, 0)).map_err(e)?;
             if let Some(b) = call.batch.filter(|_| p.calls.get(p.at + 1).is_none_or(|n| n.batch != call.batch)) {
                 self.kit.copies.ring.used[c][b % self.kit.copies.parts()].record().map_err(e)?;
             }
