@@ -1,6 +1,8 @@
 // NemoChonk's vision tower (Pixtral) on one card, from the model's mmproj GGUF: patch convolution, RMSNorm, 30 layers of 16-head attention with 2-D rotary positions and a SiLU-gated feed-forward, then norm,
 // 2x2 patch merger and the two-layer projector to the text model's width. Method ported from upstream Niko1221/Strata engine/src/nemochonk/nc_mmproj.hpp (commit 915679620f48, MIT), where the steps
-// run partly on the CPU; here the weights stay on the card and everything is computed there, in f32 (BF16 weights are widened, exactly, before each product).
+// run partly on the CPU; here everything is computed on the card, in f32 (BF16 weights are widened, exactly, before each product).
+// The matrices (3.4 GB of BF16) are kept in page-locked RAM and each is copied to the card as its product comes (the card is shared, e.g. with a voice and ears: 0.8 GB instead of 3.9 held); `resident`
+// keeps them on the card instead. The norms' vectors are always there.
 // Matrices lie as in the file, row-major [out][in]; activations row-major [tokens][width], which for cuBLAS is a column-major width x tokens matrix, so a head's part of q, k, v needs no copy.
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_SIMD
@@ -89,12 +91,14 @@ __global__ void merge_k(const float* __restrict__ x, float* __restrict__ out, in
         for (int d = 0; d < 4; ++d) out[(size_t) m * MERGE + c * 4 + d] = x[(size_t) ((my * 2 + d / 2) * gw + mx * 2 + d % 2) * H + c];
 }
 
-struct Mat { void* p = nullptr; int out = 0, in = 0; bool bf16 = false; };
+struct Mat { void* p = nullptr; int out = 0, in = 0; bool bf16 = false, host = false; };
 struct Tower {
     cublasHandle_t bl = nullptr;
     std::vector<Mat> mats;
     float base = 1e4f, eps = 1e-5f;
     int max_n = 0;
+    bool resident = false;
+    void* copy = nullptr;   // where a matrix from RAM goes
     float *wide = nullptr, *x = nullptr, *h = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr, *s = nullptr, *ff = nullptr, *gate = nullptr, *pix = nullptr, *mg = nullptr, *p1 = nullptr, *p2 = nullptr;
 } T;
 // matrix indices: 0 patch, 1 pre_ln, 2 input_norm, 3 merger, 4 mm.1, 5 mm.2, then per layer q k v out ln1 ln2 gate up down
@@ -106,9 +110,15 @@ constexpr int FIXED = 6, PER = 9, COUNT = FIXED + LAYERS * PER;
 // y[n][out] = x[n][in] W^T
 int linear(int which, const float* x, float* y, int n) {
     const Mat& m = T.mats[which];
-    const float* w = (const float*) m.p;
+    const void* on_card = m.p;
+    if (m.host) {
+        // in the default stream, as the products: the buffer is written when the one before is done with it
+        CK(cudaMemcpyAsync(T.copy, m.p, (size_t) m.out * m.in * (m.bf16 ? 2 : 4), cudaMemcpyHostToDevice));
+        on_card = T.copy;
+    }
+    const float* w = (const float*) on_card;
     if (m.bf16) {
-        widen_k<<<512, 256>>>((const uint16_t*) m.p, T.wide, m.out * m.in);
+        widen_k<<<512, 256>>>((const uint16_t*) on_card, T.wide, m.out * m.in);
         w = T.wide;
     }
     const float one = 1, zero = 0;
@@ -128,7 +138,8 @@ uint8_t* nv_decode(const uint8_t* data, int len, int* w, int* h) {   // RGBA
 }
 void nv_decoded_free(uint8_t* p) { stbi_image_free(p); }
 
-int nv_init(int max_patches, float base, float eps) {
+int nv_init(int max_patches, float base, float eps, int resident) {
+    T.resident = resident != 0;
     T.base = base, T.eps = eps, T.max_n = max_patches, T.mats.assign(COUNT, {});
     BL(cublasCreate(&T.bl));
     const size_t n = max_patches, m = n / 4;
@@ -143,6 +154,7 @@ int nv_init(int max_patches, float base, float eps) {
     CK(cudaMalloc(&T.mg, sizeof(float) * m * MERGE));
     CK(cudaMalloc(&T.p1, sizeof(float) * m * OUT));
     CK(cudaMalloc(&T.p2, sizeof(float) * m * OUT));
+    if (!T.resident) CK(cudaMalloc(&T.copy, sizeof(float) * (size_t) H * MERGE));   // the largest matrix, in either precision
     return 0;
 }
 // a matrix or norm of the file: `out` rows of `in`, BF16 or F32
@@ -150,8 +162,16 @@ int nv_weight(int which, const void* data, int out, int in, int bf16) {
     if (which < 0 || which >= COUNT) { err = "no such matrix"; return 1; }
     Mat& m = T.mats[which];
     const size_t bytes = (size_t) out * in * (bf16 ? 2 : 4);
-    CK(cudaMalloc(&m.p, bytes));
-    CK(cudaMemcpy(m.p, data, bytes, cudaMemcpyHostToDevice));
+    // vectors (the norms) are small and read by our own kernels: always on the card
+    m.host = !T.resident && out > 1 && in > 1;
+    if (m.host) {
+        if (bytes > sizeof(float) * (size_t) H * MERGE) { err = "a matrix larger than the copy buffer"; return 1; }
+        CK(cudaHostAlloc(&m.p, bytes, cudaHostAllocDefault));
+        memcpy(m.p, data, bytes);
+    } else {
+        CK(cudaMalloc(&m.p, bytes));
+        CK(cudaMemcpy(m.p, data, bytes, cudaMemcpyHostToDevice));
+    }
     m.out = out, m.in = in, m.bf16 = bf16;
     return 0;
 }

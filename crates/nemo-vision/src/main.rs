@@ -13,7 +13,7 @@ extern "C" {
     fn nv_error() -> *const c_char;
     fn nv_decode(data: *const u8, len: c_int, w: *mut c_int, h: *mut c_int) -> *mut u8;
     fn nv_decoded_free(p: *mut u8);
-    fn nv_init(max_patches: c_int, base: f32, eps: f32) -> c_int;
+    fn nv_init(max_patches: c_int, base: f32, eps: f32, resident: c_int) -> c_int;
     fn nv_weight(which: c_int, data: *const u8, out: c_int, inp: c_int, bf16: c_int) -> c_int;
     fn nv_encode(pixels: *const f32, gh: c_int, gw: c_int, out: *mut f32) -> c_int;
 }
@@ -33,7 +33,7 @@ struct Reader {
     std: [f32; 3],
 }
 
-fn load(mmproj: &str, max_tokens: usize) -> Result<Reader, String> {
+fn load(mmproj: &str, max_tokens: usize, resident: bool) -> Result<Reader, String> {
     let g = GgufFile::open(mmproj).map_err(|e| format!("{mmproj}: {e}"))?;
     let num = |k: &str| g.metadata.get(k).and_then(|v| v.as_u64()).ok_or(format!("{mmproj}: no {k}"));
     let float = |k: &str| g.metadata.get(k).and_then(|v| v.as_f64()).ok_or(format!("{mmproj}: no {k}"));
@@ -57,7 +57,7 @@ fn load(mmproj: &str, max_tokens: usize) -> Result<Reader, String> {
     // the reader's memory holds the largest picture it may read
     let max_patches = if max_tokens == 0 { (image_size / 28 + 1).pow(2) * 4 } else { max_tokens * 4 };
     // SAFETY: plain call; all buffers are owned by the library
-    if unsafe { nv_init(max_patches as c_int, float("clip.rope.freq_base")? as f32, float("clip.vision.attention.layer_norm_epsilon")? as f32) } != 0 {
+    if unsafe { nv_init(max_patches as c_int, float("clip.rope.freq_base")? as f32, float("clip.vision.attention.layer_norm_epsilon")? as f32, resident as c_int) } != 0 {
         return Err(last_error());
     }
     let mut names: Vec<(String, usize, usize)> = [("v.patch_embd.weight", 2048, 588), ("v.pre_ln.weight", 1, 2048), ("mm.input_norm.weight", 1, 2048), ("mm.patch_merger.weight", 2048, 8192), ("mm.1.weight", 3072, 2048), ("mm.2.weight", 3072, 3072)]
@@ -127,11 +127,13 @@ fn main() {
         let _ = std::io::stdout().flush();
     };
     let Some(mmproj) = value("--mmproj") else {
-        say("ERR usage: nemo-vision --mmproj FILE [--max-tokens N]".into());
+        say("ERR usage: nemo-vision --mmproj FILE [--max-tokens N] [--resident]".into());
         std::process::exit(2)
     };
     let max_tokens = value("--max-tokens").and_then(|v| v.parse().ok()).unwrap_or(1024);
-    let reader = match load(&mmproj, max_tokens) {
+    // the matrices stay in RAM unless asked: the card is shared
+    let resident = args.iter().any(|a| a == "--resident");
+    let reader = match load(&mmproj, max_tokens, resident) {
         Ok(r) => r,
         Err(e) => {
             say(format!("ERR {e}"));
