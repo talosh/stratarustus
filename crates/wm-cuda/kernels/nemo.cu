@@ -914,6 +914,7 @@ __global__ void __launch_bounds__(256) w1_k(bool ahead, const uint8_t* __restric
     }
 }
 #include "soft1.cuh"
+#include "soft_seen.cuh"
 // part [jobs][W2P][768] = one of W2P runs of columns times the inner values. Four in five of those are zero, their columns are not read. A thread has 8 rows, a word a column. It asks for
 // Q columns at once (NM105): a run's ~45 active ones then take four times the memory's latency; four of one group of 32 at a time took 16 times.
 constexpr int W2P = 8;
@@ -1163,6 +1164,7 @@ inline int blocks(int n, int b) { return (n + b - 1) / b; }
 
 extern "C" {
 int nemo_soft();   // nemo_chunk.cu
+int nemo_trial();
 int nemo_read(const float* h, const float* w, const float* norm, float* y, uint32_t* p, int t, float eps, void* s) {
     read_k<<<t, 256, 0, AT(s)>>>(h, w, norm, y, p, t, eps);
     return (int) cudaGetLastError();
@@ -1253,6 +1255,17 @@ int nemo_enter(const float* u, int ld, uint16_t* keys, uint16_t* vals, uint16_t*
 // positions seen by rows pos .. pos + t - 1 (all of them while there are at most k); pos + t <= bound; score [t][stride], sel [t][k]
 int nemo_select(const float* q, const float* w, const uint16_t* keys, float* score, int stride, int* sel, const int* pos, int bound, int t, int k, void* s) {
     if (bound < k || stride < bound) return (int) cudaErrorInvalidValue;
+    if (nemo_soft() && stride % 4 == 0 && nemo_trial() != 1) {
+        const int b = blocks(bound, 128);
+        for (int i = 0; i < t; i += 4) switch (min(4, t - i)) {
+            case 1: iscores_k<1><<<b, 256, 0, AT(s)>>>(q, w, keys, score, stride, pos, i); break;
+            case 2: iscores_k<2><<<b, 256, 0, AT(s)>>>(q, w, keys, score, stride, pos, i); break;
+            case 3: iscores_k<3><<<b, 256, 0, AT(s)>>>(q, w, keys, score, stride, pos, i); break;
+            default: iscores_k<4><<<b, 256, 0, AT(s)>>>(q, w, keys, score, stride, pos, i);
+        }
+        select_wide_k<<<t, 1024, 0, AT(s)>>>(score, stride, sel, pos, k);
+        return (int) cudaGetLastError();
+    }
     iscore_k<<<dim3(blocks(bound, 32), t), 256, 0, AT(s)>>>(q, w, keys, score, stride, pos);
     select_k<<<t, 1024, 0, AT(s)>>>(score, stride, sel, pos, k);
     return (int) cudaGetLastError();
@@ -1269,7 +1282,8 @@ int nemo_attn(const float* q, const uint16_t* keys, const uint16_t* vals, const 
     const int n = sel ? k : bound;
     if (stride < n) return (int) cudaErrorInvalidValue;
     ascore_k<<<dim3(blocks(n, 32), t), 256, 0, AT(s)>>>(q, keys, sel, a, nh, stride, pos, k);
-    avalue_k<<<dim3(parts, nh * t), 256, 0, AT(s)>>>(a, vals, sel, part, nh, stride, pos, k, parts);
+    if (nemo_soft() && nh <= 16 && blocks(n, parts) <= 128 && nemo_trial() != 1) avalues_k<<<dim3(parts, t), 256, 0, AT(s)>>>(a, vals, sel, part, nh, stride, pos, k, parts);
+    else avalue_k<<<dim3(parts, nh * t), 256, 0, AT(s)>>>(a, vals, sel, part, nh, stride, pos, k, parts);
     return nemo_amerge(part, o, p, parts, nh, first, t, s);
 }
 int nemo_route(const float* logits, const float* bias, int* ids, float* w, int t, void* s) {

@@ -17,6 +17,7 @@ mod sys {
         pub fn nemo_has_tc() -> c_int;
         pub fn nemo_chunks() -> c_int;
         pub fn nemo_soft() -> c_int;
+        pub fn nemo_trial() -> c_int;
         pub fn nemo_pack8(x: *const f32, p: *mut u32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_mulx(w: *const u32, sc: *const u8, base: u32, p: *mut u32, k: c_int, t: c_int, h: *mut f32, own: *mut f32, tx: *mut f32, rx: *const f32, late: *mut c_int, mark: c_int, u: *const f32,
                          keep: *const f32, wr: *const f32, next: *const Next, n: c_int, eps: f32, gate: *const c_int, step: *const c_int, call: c_int, s: *mut c_void) -> c_int;
@@ -486,6 +487,10 @@ pub fn chunks() -> bool {
 /// Whether the current card multiplies without tensor cores (`WM_NEMO_SOFT=1`: any card). 8-bit matrices are then read as they are (kernels/soft8.cuh, UR5K-50).
 pub fn soft() -> bool {
     unsafe { sys::nemo_soft() != 0 }
+}
+/// Tests: which of two ways to take now (`WM_TRIAL=FILE`, nemo_chunk.cu); 0 in service.
+pub fn trial() -> i32 {
+    unsafe { sys::nemo_trial() }
 }
 /// A matrix unpacked for `mm` in borrowed device memory (`Mat::dense_words`).
 #[derive(Clone, Copy)]

@@ -718,6 +718,8 @@ pub struct State {
     pub trace: Option<Vec<Vec<u16>>>,
     /// the three streams of every row after each block (both cards'), when asked for
     pub taps: Option<Vec<[Vec<f32>; 2]>>,
+    /// `k::trial()` when the graphs were captured
+    way: i32,
 }
 impl State {
     /// The first `n` rows of the last window count, the rest never happened.
@@ -1027,6 +1029,7 @@ impl<'a> Nemo<'a> {
             time: [0.0; 6],
             trace: None,
             taps: None,
+            way: 0,
         })
     }
     /// Experts copied into VRAM since loading.
@@ -1167,6 +1170,10 @@ impl<'a> Nemo<'a> {
     /// Starts the graph for `key` on both cards, behind what they do already.
     fn launch(&self, st: &mut State, tier: &mut tier::Tier, key: Key, guest: Option<&[Part; 2]>) -> R<()> {
         let t0 = Instant::now();
+        let way = k::trial();
+        if way != std::mem::replace(&mut st.way, way) {
+            st.graphs.clear();
+        }
         let new = tier.changes();
         if !new.0.is_empty() {
             for c in 0..2 {

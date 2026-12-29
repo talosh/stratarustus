@@ -204,7 +204,7 @@ fn recurrence_split_over_two_cards() {
 #[test]
 fn sparse_attention() {
     let Some(mut g) = start(4) else { return };
-    for (n, t) in [(5usize, 1usize), (300, 2), (2100, 3), (9000, 4), (40000, 1), (6003, 13), (20001, 32)] {
+    for (n, t) in [(5usize, 1usize), (300, 2), (2100, 3), (9000, 4), (40000, 1), (6003, 13), (20000, 15), (20001, 32), (118000, 3)] {
         let (keys, vals, ik) = (g.b(n * 256, 1.0), g.b(n * 256, 1.0), g.b(n * 128, 1.0));
         let (q, iq, iw) = (g.b(t * 4096, 1.0), g.b(t * 512, 1.0), g.b(t * 4, 1.0));
         let (pos, stride) = (n - t, n.max(2048));
@@ -247,6 +247,13 @@ fn sparse_attention() {
             want.extend(r::attend(&q[i * 4096..][..4096], &keys[..m * 256], &vals[..m * 256], &seen));
         }
         near(&format!("attention over {n}, {t} rows"), &o.to_vec().unwrap(), &want, 2e-3);
+        // UR5K-59: 16 runs of positions, as the engine has them
+        let (mut part, mut o3) = (zeros(t * 16 * 16 * 258), zeros(t * 4096));
+        unsafe {
+            k::attn(dq.as_ptr(), dk.as_ptr(), dv.as_ptr(), if sparse { sel.as_ptr() } else { null() }, a.as_mut_ptr(), stride as i32, part.as_mut_ptr(), 16, o3.as_mut_ptr(), null_mut(), 16, dp.as_ptr(), n as i32, 0, t as i32, 2048).unwrap()
+        };
+        synchronize().unwrap();
+        near(&format!("attention over {n}, {t} rows, 16 runs"), &o3.to_vec().unwrap(), &want, 2e-3);
         if k::has_tc() {
             // the same on the tensor cores, 16, 12 and 8 heads
             let fit = |v: &[f32]| (65504.0 / v.iter().fold(0f32, |m, x| m.max(x.abs()))).log2().floor() as i32;

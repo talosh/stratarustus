@@ -3,6 +3,8 @@
 #include <type_traits>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include "cc.cuh"
 #include "in8.cuh"
 #include "ex2.cuh"
@@ -1853,6 +1855,16 @@ static bool soft() {
 // whether prompts can go in chunks: on tensor cores, or with soft.cuh
 int nemo_chunks() { return wm_cc() >= 75 || soft(); }
 int nemo_soft() { return soft(); }
+// tests: the number in the file WM_TRIAL names, read anew every time, chooses between two ways within one load; 0 is what runs in service. Unset: nothing is read
+int nemo_trial() {
+    static const char* const f = getenv("WM_TRIAL");
+    int v = 0;
+    if (FILE* p = f ? fopen(f, "r") : nullptr) {
+        if (fscanf(p, "%d", &v) != 1) v = 0;
+        fclose(p);
+    }
+    return v;
+}
 // inputs for nemo_mul8 out of plain ones; x at 8 bytes
 int nemo_pack8(const float* x, uint32_t* p, int k, int t, void* s) {
     if (k % 256 || (size_t) x % 8) return (int) cudaErrorInvalidValue;
