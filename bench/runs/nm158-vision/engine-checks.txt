@@ -1,0 +1,29 @@
+### serve_check 06:20:05
+  ok   the reply before was not read again
+  ok   the end of the prompt came from a checkpoint (199 of 201)
+  ok   rewound = fresh within the noise
+  ok   two seeds, two replies
+  ok   the banned first token did not come
+  ok   read from the first question on
+  ok   stopped early
+  ok   refused, the engine lives
+  ok   clean end
+all good
+### bg_check 06:20:42
+  ok   adopted = fresh within the noise
+  ok   a reply's windows take at most twice as long beside a job (9.6, 9.7 ms against 7.5)
+  ok   they shared windows
+  ok   nothing was read again (4411 of 4421, 3202 of 3212)
+  ok   both as if read afresh
+  ok   it came back from RAM (10034 of 10003)
+  ok   the request waited for no whole piece (0.44 s in all)
+  ok   all of it was read (26002 of 26012)
+  ok   it was read afresh
+  ok   a job that was interrupted read the same
+  ok   back to full speed (windows of 7.7 ms against 7.5, 218 t/s against 234)
+  ok   clean end
+all good
+### given-up pieces 06:22:02
+ 114.4 mean 0.0038 with, 0.0042 without
+CLEAN
+### END 06:24:00

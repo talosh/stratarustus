@@ -1,0 +1,26 @@
+### sessions 06:27:20
+PASS A first          prompt   2054 cached      0   1.91 s  'The invoice number is **4471-B**.'
+PASS B first          prompt   1992 cached      0   1.80 s  'The total due is **742.60 EUR**.'
+PASS C text           prompt   5935 cached      0   0.93 s  '42'
+PASS A back           prompt   2074 cached      0   0.46 s  '318.25 EUR'
+PASS B back           prompt   2014 cached      0   0.61 s  'The pay-by date is **2027-01-15** (January 15, 2027).'
+PASS C back           prompt   5947 cached      0   0.96 s  '84'
+PASS A swapped        prompt   2075 cached      0   0.45 s  '742.60 EUR'
+PASS A second picture prompt   2473 cached      0   2.11 s  'Red.'
+PASS A first again    prompt   2489 cached   2070   0.27 s  'The invoice number in the first picture was **4471-B**.'
+ALL PASS
+### compaction 06:27:29
+turn  0 prompt   2083 cached      0   0.6 s  compactions 0 failed 0 job None rewritten 0
+turn  1 prompt   4066 cached   2123   0.6 s  compactions 0 failed 0 job None rewritten 0
+turn  2 prompt   6414 cached   4100   0.7 s  compactions 0 failed 0 job None rewritten 0
+turn  3 prompt   8868 cached   6463   0.7 s  compactions 0 failed 0 job None rewritten 0
+turn  4 prompt  12041 cached   8909   0.9 s  compactions 0 failed 0 job PLANNED rewritten 0
+turn  5 prompt  16190 cached  12093   1.0 s  compactions 0 failed 0 job REBUILDING rewritten 0
+turn  6 prompt  15300 cached   5369   2.0 s  compactions 1 failed 0 job None rewritten 2
+PASS recall 318.25    prompt  15361 cached  15296   0.13 s  '318.25 EUR'
+PASS recall 7351      prompt  15378 cached  15357   0.11 s  'The code for the blue storage room is 7351.'
+PASS recall biscuit   prompt  15400 cached  15374   0.09 s  "Mira's cat is called Biscuit."
+PASS recall thursday  prompt  15418 cached  15396   0.08 s  'We ship on Thursday, not Friday.'
+compactions 1 failed 0 rewritten 10
+ALL PASS
+### END 06:28:28
