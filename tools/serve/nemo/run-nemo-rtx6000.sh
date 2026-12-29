@@ -20,6 +20,7 @@ cat > "$CFG" <<J
  "effort": "high",
  "gpu": [$G0, $G1],
  "open_browser": false,
+ "vision": {"exe": "$P/bin/nemo-vision", "mmproj": "$M/vision/mmproj-BF16.gguf", "model": "$M/NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00001-of-00002.gguf", "gpu": true, "cuda_device": 0, "max_tokens": 1024},
  "env": {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "WM_NVLINK": "1", "WM_NEMO_USES": "$P/uses.f32", "WM_NEMO_KEEP": "/dev/shm/nemo-q8kxl.experts", "STRATA_SEAMLESS": "opt-in"}
 }
 J
