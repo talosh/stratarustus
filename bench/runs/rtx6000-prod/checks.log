@@ -1,0 +1,84 @@
+### serve_check 04:50:11
+INFO engine=strata-wm-serve-0 arch=nemochonk backend=cuda model=nemochonk layers=40 vocab=262144 chunk=2048 logit_bias=1 logprobs=1 session_reuse=1 tier=A vram_ranks=2 host_ranks=0 spec=mtp images=0 loop=0 bg_sessions=1 bg_jobs=1
+READY 32768 stop after 35 s
+greedy                             128 tokens (length), prompt 41 from 0 in 124 ms, reply 204.9 t/s, drafts 64/104
+follow-up                          96 tokens (length), prompt 201 from 168 in 61 ms, reply 330.2 t/s, drafts 57/70
+  ok   the reply before was not read again
+read afresh, logprobs              24 tokens (length), prompt 201 from 0 in 168 ms, reply 70.9 t/s, drafts 14/17
+read afresh, logprobs              24 tokens (length), prompt 201 from 0 in 148 ms, reply 80.8 t/s, drafts 14/17
+rewound, logprobs                  24 tokens (length), prompt 201 from 199 in 24 ms, reply 81.9 t/s, drafts 14/17
+  ok   the end of the prompt came from a checkpoint (199 of 201)
+        fresh / fresh: probabilities up to 0.013 apart, logprobs up to 0.42 (a token of p 0.0000), 238 compared
+        rewound / fresh: probabilities up to 0.017 apart, logprobs up to 0.42 (a token of p 0.0000), 238 compared
+        rewound / fresh: probabilities up to 0.007 apart, logprobs up to 0.09 (a token of p 0.0000), 240 compared
+  ok   rewound = fresh within the noise
+sampled, T 1, min-p 0.005          128 tokens (length), prompt 57 from 0 in 80 ms, reply 283.3 t/s, drafts 79/111
+sampled, T 1, min-p 0.005          128 tokens (length), prompt 57 from 55 in 12 ms, reply 316.3 t/s, drafts 77/110
+  ok   two seeds, two replies
+sampled with penalties             128 tokens (length), prompt 57 from 55 in 21 ms, reply 269.2 t/s, drafts 73/106
+banned token                       4 tokens (length), prompt 41 from 0 in 59 ms, reply 77.7 t/s, drafts 0/3
+  ok   the banned first token did not come
+4K prompt                          64 tokens (length), prompt 4003 from 0 in 750 ms, reply 387.9 t/s, drafts 53/54
+4K prompt, another question        64 tokens (length), prompt 4035 from 4001 in 53 ms, reply 244.9 t/s, drafts 37/59
+  ok   read from the first question on
+stopped after 20                   22 tokens (cancel), prompt 303 from 0 in 303 ms, reply 100.7 t/s, drafts 8/11
+  ok   stopped early
+too long ERR context: the prompt has 32773 tokens, the context holds 32768
+after the refusal                  16 tokens (length), prompt 41 from 0 in 73 ms, reply 219.9 t/s, drafts 10/13
+  ok   refused, the engine lives
+  ok   clean end
+all good
+### bg_check 04:50:56
+  ok   adopted = fresh within the noise
+the same, alone                              400 tokens, prompt 4012 from 4010 in 50 ms, reply 219.1 t/s, drafts 178/277, longest gap 40 ms
+beside a job that reads                      400 tokens, prompt 4012 from 4010 in 14 ms, reply 183.8 t/s, drafts 180/273, longest gap 41 ms
+        JS mode=FULL_SPEED fg=4411 pool=3:3002 jobs=0 share=0.25 chunk=512 free=9297,9297 slices=118 adopted=1 failed=0 joint=0
+job beside                                   0 3002 2214 length; 70 pieces, 2.21 s
+beside a job that writes                     400 tokens, prompt 4012 from 4010 in 14 ms, reply 146.5 t/s, drafts 179/285, longest gap 85 ms
+job beside2                                  200 240 2110 length; 1 pieces, 2.13 s
+  ok   a reply's windows take at most twice as long beside a job (9.9, 12.4 ms against 8.2)
+beside a job that reads, then writes         400 tokens, prompt 4012 from 4010 in 14 ms, reply 313.0 t/s, drafts 287/328, longest gap 30 ms
+job both                                     200 3202 2344 length; 52 pieces, 2.39 s
+        JS mode=FULL_SPEED fg=4411 pool=5:3202 jobs=0 share=0.25 chunk=512 free=9749,9749 slices=279 adopted=1 failed=0 joint=109
+  ok   they shared windows
+the reply's conversation goes on             24 tokens, prompt 4421 from 4411 in 46 ms, reply 42.7 t/s, drafts 11/14, longest gap 99 ms
+on what the job wrote: adopted               24 tokens, prompt 3212 from 3202 in 300 ms, reply 60.6 t/s, drafts 13/16, longest gap 69 ms
+  ok   nothing was read again (4411 of 4421, 3202 of 3212)
+the first, read afresh                       24 tokens, prompt 4421 from 0 in 851 ms, reply 55.8 t/s, drafts 10/14, longest gap 81 ms
+the second, read afresh                      24 tokens, prompt 3212 from 0 in 614 ms, reply 63.7 t/s, drafts 13/15, longest gap 56 ms
+the first, read afresh again                 24 tokens, prompt 4421 from 0 in 848 ms, reply 53.3 t/s, drafts 10/13, longest gap 87 ms
+        places compared, by place: after / fresh 24: 0.006 0.006 0.025 0.002 0.007 0.000 0.012 0.004 0.000 0.000 0.010 0.000 0.004 0.000 0.000 0.000 0.000 0.000 0.002 0.004 0.007 0.002 0.004 0.000; after / again 24: 0.003 0.007 0.
+        probabilities apart: 0.0039 and 0.0013; the first again 0.0041, its fresh ones 0.0041
+  ok   both as if read afresh
+10K conversation                             32 tokens, prompt 10003 from 0 in 1478 ms, reply 153.9 t/s, drafts 8/12, longest gap 21 ms
+an unrelated one: the first is parked        64 tokens, prompt 41 from 0 in 275 ms, reply 218.1 t/s, drafts 34/49, longest gap 23 ms
+        JS mode=FULL_SPEED fg=104 pool=11:8410,12:10034 jobs=0 share=0.25 chunk=512 free=9749,9749 slices=279 adopted=4 failed=0 joint=109
+back to the first                            32 tokens, prompt 10057 from 10034 in 192 ms, reply 233.8 t/s, drafts 22/26, longest gap 24 ms
+  ok   it came back from RAM (10034 of 10003)
+        JS mode=FULL_SPEED fg=10088 pool=11:8410 jobs=0 share=0.25 chunk=512 free=9749,9749 slices=279 adopted=5 failed=0 joint=109
+asked while a job reads a long piece         16 tokens, prompt 41 from 0 in 166 ms, reply 121.9 t/s, drafts 9/12, longest gap 64 ms
+  ok   the request waited for no whole piece (0.40 s in all)
+job long                                     0 26002 4087 length; 3 pieces, 4.09 s
+on what the job read: adopted                24 tokens, prompt 26012 from 26002 in 91 ms, reply 64.5 t/s, drafts 14/16, longest gap 69 ms
+  ok   all of it was read (26002 of 26012)
+the same, read afresh                        24 tokens, prompt 26012 from 0 in 3897 ms, reply 66.2 t/s, drafts 14/16, longest gap 65 ms
+  ok   it was read afresh
+        probabilities apart: 0.0023
+  ok   a job that was interrupted read the same
+alone again                                  400 tokens, prompt 4012 from 0 in 1032 ms, reply 185.8 t/s, drafts 186/261, longest gap 98 ms
+  ok   back to full speed (windows of 10.1 ms against 8.2, 186 t/s against 219)
+  ok   clean end
+all good
+### given-up pieces 04:52:29
+ 116.5   200 tokens (201 read): 0.0000 apart with an interruption, 0.0000 without
+ 116.5  1300 tokens (1301 read): 0.0077 apart with an interruption, 0.0020 without
+ 116.5   148 tokens (149 read): 0.0050 apart with an interruption, 0.0000 without
+ 116.5   400 tokens (401 read): 0.0050 apart with an interruption, 0.0050 without
+ 116.5    70 tokens (71 read): 0.0000 apart with an interruption, 0.0050 without
+ 116.5 mean 0.0045 with, 0.0032 without
+ 121.0 its last words: [serve] GEN prompt 37517 max_new 3 greedy resident 37446 common 37446 -> resume (/tmp/tmplrpt69qj.err)
+CLEAN
+### reference 04:54:30
+16:0 worst per block: 7.5e-3 7.5e-3 7.5e-3 7.5e-3 1.7e-2 1.4e-2 1.4e-2 1.4e-2 2.7e-2 5.1e-2 4.9e-2 4.9e-2 4.9e-2 4.8e-2 5.1e-2 7.0e-2 6.5e-2 8.5e-2 8.1e-2 1.1e-1 9.9e-2 9.7e-2 9.4e-2 1.2e-1 1.4e-1 2.3e-1 2.7e-1 2.8e-1 2.7e-1 2.6e-1 1.9e-1 1.8e-1 1.9e-1 1.8e-1 1.8e-1 1.9e-1 1.8e-1 2.7e-1 2.0e-1 2.2e-
+16:0 30 of 30 tokens as the reference; logits off by 1.98e-2 (geometric mean), 1.78e-2 (median), 4.14e-2 (nine in ten)
+### END 04:56:40
