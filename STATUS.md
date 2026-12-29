@@ -4,6 +4,8 @@
 
 - Engine `adcc103d1251` (this branch at 1fab660, sm_61), server as before, 192K context, profile `nemo`. What it does and what limits it: [docs/NEMO_ON_P5000.md](docs/NEMO_ON_P5000.md).
 - **Prompts are read with inputs of 8 bits (`WM_NEMO_BYTES=3`, the owner's choice of 2026-12-29);** the engine's own default stays exact. In service: 55,253 tokens at 1,949 t/s, the reply at 105 t/s, one request.
+- First two hours in service (09:25 to 11:26 UTC, `/metrics` and the server's log, not an A/B test): 613 engine requests, no error, restart or Xid. Replies of 100 tokens and more: median 98 t/s, beside compactions 64 (slowest tenth 28);
+  2,000 to 8,000 new tokens at a median of 1,533 t/s. 15 compactions of 112 to 210 s, a third of the time. One switched early at 182K (the conversation grew by 50K meanwhile): 63,120 tokens read in front, first word after 35 s.
 - Beside a compaction of 45,000 tokens (`live_job.py`, 100K deep, exact mode) replies lose 17 s; 112 s with the engine of the night before.
 - Checked: 21 kernel tests on drivers 575 and 580, unit tests, `nemo_kl` to 114K tokens, given-up pieces CLEAN, job beside replies; no AVX. **Not run with this engine:** `bg_check`, `serve_check`, and none of the safety tests
   with inputs of 8 bits (the owner chose to test in service). `run-nemo.sh` counts a compaction's reading at 1,500 t/s (900 before).
