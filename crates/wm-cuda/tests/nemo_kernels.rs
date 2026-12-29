@@ -464,6 +464,20 @@ fn attention_of_a_run() {
         }
         near(&format!("attention of rows {pos}.. {n}, queries times {size}"), &plain(&o, As::Rows(&ex), K, t), &want, 2e-3);
         assert!(ex[t..].iter().all(|&e| e == 0) && plain(&o, As::Bf, K, up)[t * K..].iter().all(|v| *v == 0.0), "rows behind the last");
+        if k::soft() {
+            // all heads of a row at once
+            let want: Vec<Vec<f32>> = (0..t).map(|r| r::attend(&q[r * 4096..][..4096], &keys[..(pos + r + 1) * 256], &vals[..(pos + r + 1) * 256], &seen[r])).collect();
+            let (all, mut o, mut ex) = (dev(&q), dev(&vec![0x7fc0_7fc0u32; up * 2 * K / 2]), dev(&vec![99i32; 2 * up]));
+            unsafe { k::attn_rows(all.as_ptr(), dk.as_ptr(), dv.as_ptr(), ds.as_ptr(), o.as_mut_ptr(), ex.as_mut_ptr(), pos as i32, t as i32).unwrap() };
+            synchronize().unwrap();
+            let (o, ex) = (o.to_vec().unwrap(), ex.to_vec().unwrap());
+            for h in 0..2 {
+                let (o, ex) = (&o[h * up * K / 2..][..up * K / 2], &ex[h * up..][..up]);
+                let want: Vec<f32> = want.iter().flat_map(|w| w[h * K..][..K].to_vec()).collect();
+                near(&format!("half {h} of all heads"), &plain(o, As::Rows(ex), K, t), &want, 2e-3);
+                assert!(ex[t..].iter().all(|&e| e == 0) && plain(o, As::Bf, K, up)[t * K..].iter().all(|v| *v == 0.0), "rows behind the last");
+            }
+        }
     }
 }
 
@@ -509,11 +523,23 @@ fn keys_from_lists() {
     }
 }
 fn picks(q: &DeviceBuffer<f32>, w: &DeviceBuffer<f32>, keys: &DeviceBuffer<u16>, pos: &DeviceBuffer<i32>, n: usize, t: usize, most: i32) -> Vec<i32> {
-    // what lies in the working memory before must not matter
-    let (mut sel, mut tmp) = (dev(&vec![-1i32; t * 2048]), dev(&vec![0x7fc1_2345u32; k::pick_words(n, t)]));
-    unsafe { k::pick(q.as_ptr(), w.as_ptr(), keys.as_ptr(), sel.as_mut_ptr(), pos.as_ptr(), n as i32, t as i32, most, tmp.as_mut_ptr()).unwrap() };
-    synchronize().unwrap();
-    sel.to_vec().unwrap()
+    let got = [true, false].map(|quick| {
+        let words = k::pick_words(n, t, quick);
+        // what lies in the working memory before must not matter
+        (words < usize::MAX).then(|| {
+            let (mut sel, mut tmp) = (dev(&vec![-1i32; t * 2048]), dev(&vec![0x7fc1_2345u32; words]));
+            unsafe { k::pick(q.as_ptr(), w.as_ptr(), keys.as_ptr(), sel.as_mut_ptr(), pos.as_ptr(), n as i32, t as i32, most, tmp.as_mut_ptr(), words).unwrap() };
+            synchronize().unwrap();
+            sel.to_vec().unwrap()
+        })
+    });
+    let [quick, plain] = got;
+    let plain = plain.unwrap();
+    if let Some(quick) = &quick {
+        let other = quick.chunks(2048).zip(plain.chunks(2048)).filter(|(a, b)| a != b).count();
+        assert!(other <= t / 100, "{other} of {t} rows choose otherwise in little memory");
+    }
+    quick.unwrap_or(plain)
 }
 // the choice for many rows at once: what 32 at a time choose, also where the first ones see no more than 2,048 positions
 #[test]

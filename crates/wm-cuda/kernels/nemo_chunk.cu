@@ -1868,7 +1868,7 @@ int nemo_narrow(int set) {
     return !soft() ? 0 : t & 8 ? t & 3 : v;
 }
 // tests: the number in the file WM_TRIAL names, read anew every time, chooses between two ways within one load; 0 is what runs in service. 1: the kernels from before UR5K-59
-// to 63; 16: `nemo_pick` from before UR5K-66; 8: `nemo_narrow`; the last two can be added. Unset: nothing is read
+// to 63; 16: `nemo_pick` from before UR5K-66; 32: attention by heads, as before UR5K-68; 8: `nemo_narrow`; the last three can be added. Unset: nothing is read
 int nemo_trial() {
     static const char* const f = getenv("WM_TRIAL");
     int v = 0;

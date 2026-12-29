@@ -20,6 +20,8 @@ fn run_of(n: usize) -> usize {
 }
 /// Rows of attention at a time; uses of experts whose inner values are held at a time; staging batches and their size.
 const ROWS: usize = 32;
+/// Runs of fewer rows are not divided between the cards.
+const SPLIT: usize = 4 * ROWS;
 /// Runs that can be on their way between the cards.
 const PLACES: usize = 4;
 const ACT: usize = 4096;
@@ -134,6 +136,11 @@ impl Desk {
     fn held(&self) -> Rows {
         Rows { x: self.xh, ex: self.ex }
     }
+    /// `pick_room` words that a layer's experts use after its mixer.
+    fn spare(&self) -> *mut u32 {
+        // `inner` lies behind `out`
+        if k::soft() { self.out.cast() } else { self.inner }
+    }
     fn own(&self, p: usize) -> *mut u32 {
         self.far[p]
     }
@@ -150,14 +157,22 @@ fn split(n: usize) -> usize {
 fn inner_words(n: usize) -> usize {
     ACT.max(n) * k::inner_words()
 }
+/// Words for the choice of keys in chunks of `n` tokens: where a layer's experts leave their outputs and inner values, before they do.
+fn pick_room(n: usize) -> usize {
+    if k::soft() { n * TOP * LATENT + inner_words(n) } else { inner_words(n) }
+}
 /// How many of `t` rows with up to `bound` positions `k::pick` takes at once in `words` words.
 fn picked(bound: usize, t: usize, words: usize) -> usize {
-    if k::pick_words(bound, t) <= words {
+    let need = |t: usize, quick: bool| k::pick_words(bound, t, quick);
+    if need(t, true) <= words {
         return t;
     }
-    // part of it goes by the positions, not by the rows
-    let (first, each) = (k::pick_words(bound, 32), k::pick_words(bound, 64) - k::pick_words(bound, 32));
-    if k::soft() && first <= words { 32 * (1 + (words - first) / each) } else { (words / k::pick_words(bound, ROWS)).max(1) * ROWS }
+    if need(ROWS, true) <= words {
+        // part of it goes by the positions, not by the rows
+        let most = 1 + (words - need(ROWS, true)) / (need(2 * ROWS, true) - need(ROWS, true));
+        return (1..=most).rev().map(|n| n * ROWS).find(|&t| need(t, true) <= words).unwrap();
+    }
+    if need(t, false) <= words { t } else { (words / need(ROWS, false)).max(1) * ROWS }
 }
 /// Words of a row on its way: at most DIM values of 16 bits and its exponent.
 const WIDE: usize = DIM / 2 + 1;
@@ -253,6 +268,14 @@ struct Flight {
     p: usize,
     s: usize,
     t: usize,
+    /// not 0: card 0 has done the first `cut` rows, card 1 the others
+    cut: usize,
+}
+/// Both halves of an attention's `q` and `out` on one card, card 0's first.
+#[derive(Clone, Copy)]
+struct Wide {
+    q: [Dense; 2],
+    out: [Dense; 2],
 }
 /// A layer's experts: calls in their order (a missing expert has the slot of its staging batch), and the copies that have still to be asked for, from batch `next` on. `first`: the first
 /// batch of this layer, which may have been sent ahead.
@@ -459,6 +482,8 @@ struct Reader<'a> {
     fly: std::collections::VecDeque<Flight>,
     /// by phase (`What::Mix`, `What::Ffn`), what is exchanged: addends (none), or inputs. Then each card has both halves of the last matrix: [card][whose half]
     both: [Option<[[Dense; 2]; 2]>; 2],
+    /// by card, while a block's attention goes by rows, not by heads (UR5K-68)
+    wide: Option<[Wide; 2]>,
     /// gate and way down of the next block with experts; the way up of the last one
     gates: Vec<[Dense; 2]>,
     /// this block's mixer
@@ -476,7 +501,7 @@ struct Reader<'a> {
     /// the copies for the next MoE layer start with the next block; the layer they are for
     later: bool,
     due: Option<usize>,
-    /// the choice of keys goes many rows at a time (`k::pick`; WM_NEMO_PICK=0: `k::select_tc`), in that many words of `inner`
+    /// the choice of keys goes many rows at a time (`k::pick`; WM_NEMO_PICK=0: `k::select_tc`), in that many words from `Desk::spare` on
     picks: bool,
     words: usize,
     /// an expert is copied ahead if that many uses are to be expected
@@ -520,7 +545,7 @@ impl<'a> Nemo<'a> {
             for b in &c.blocks {
                 match &b.mix {
                     Mix::Gdp { inp, out, .. } => { most(0, &[inp, out], &[]); most(1, &[], &[out]) }
-                    Mix::Dsa { q, kv, out, iq, iw, .. } => { most(0, &[q, kv, out, iq, iw], &[]); most(1, &[], &[out]) }
+                    Mix::Dsa { q, kv, out, iq, iw, .. } => { most(0, &[q, kv, out, iq, iw], &[]); most(1, &[], &[out, q][..1 + k::soft() as usize]) }
                 }
                 let Some(f) = &b.ffn else { continue };
                 most(2, &[&f.up, &f.down], &[]);
@@ -546,7 +571,7 @@ impl<'a> Nemo<'a> {
     fn plan_desk(&self, st: &State, n: usize, base: usize) -> (Desk, usize, bool) {
         let dsa = |f: fn(&Mix) -> bool| self.cards.iter().flat_map(|c| &c.blocks).any(|b| f(&b.mix));
         let alone = dsa(|m| matches!(m, Mix::Dsa { fit: None, .. }));
-        let picks = k::chunks() && st.cap <= k::PICK_BOUND && k::pick_words(st.cap, ROWS) <= inner_words(n) && std::env::var("WM_NEMO_PICK").as_deref() != Ok("0");
+        let picks = k::chunks() && st.cap <= k::PICK_BOUND && k::pick_words(st.cap, ROWS, false) <= pick_room(n) && std::env::var("WM_NEMO_PICK").as_deref() != Ok("0");
         let scored = !picks || (dsa(|m| matches!(m, Mix::Dsa { tc: false, .. })) && !k::soft());
         let (d, bytes) = Desk::new(base, n, run_of(n), st.cap, self.rooms(run_of(n)), alone, scored);
         (d, bytes, picks)
@@ -703,7 +728,7 @@ impl<'a> Nemo<'a> {
             cu::aux_stream(k).map_err(e)
         };
         let solve = k::has_tc() && std::env::var("WM_NEMO_GDP").as_deref() != Ok("0");
-        let rd = Reader { solve, fly: Default::default(), both: [None; 2], gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", if k::soft() { usize::MAX } else { 768 }), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self.forever(), desk, kit, stage: first, place: 0, ahead: vec![], picks, words: inner_words(n), later: false, due: None, guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), mine: (0, 0), down: [side(0, 2)?, side(1, 2)?], split: split(n) > 0, stat: Read::default() };
+        let rd = Reader { solve, fly: Default::default(), both: [None; 2], wide: None, gates: vec![], mats: vec![], ups: vec![], run, len: 0, cost, long: var("WM_NEMO_HALVES", if k::soft() { usize::MAX } else { 768 }), share: false, twice: twice(), side: [side(0, 1)?, side(1, 1)?], side_in: [side(0, 0)?, side(1, 0)?], en: self.forever(), desk, kit, stage: first, place: 0, ahead: vec![], picks, words: pick_room(n), later: false, due: None, guess: std::env::var("WM_NEMO_AHEAD").as_deref() != Ok("0"), least: var("WM_NEMO_LEAST", 48) as f32, few: var("WM_NEMO_FEW", 8).min(bulk::USERS), mine: (0, 0), down: [side(0, 2)?, side(1, 2)?], split: split(n) > 0, stat: Read::default() };
             atom(&rd.kit.host.late, 0).store(0, Relaxed);
             Ok(rd)
         })();
@@ -841,14 +866,14 @@ impl Reader<'_> {
         Ok(())
     }
     /// Sends a run to the other card beside the computing: that takes milliseconds through the host, in which the cards can do the next runs (NM39).
-    unsafe fn send(&mut self, what: What, b: usize, s: usize, t: usize) -> R<()> {
+    unsafe fn send(&mut self, what: What, b: usize, s: usize, t: usize, cut: usize) -> R<()> {
         // words of a row, by the card that sends it; the squares of a feed-forward layer need no exponent
         let row = match (what, self.both.get(what as usize).copied().flatten()) {
             (What::Sums, _) => [LATENT / 2 + 1; 2],
             (_, None) => [WIDE; 2],
             (_, Some([h, _])) => h.map(|m| m.k / 2 + (what == What::Mix) as usize),
         };
-        let words = |c: usize| t.next_multiple_of(8) * row[c];
+        let words = |c: usize| if cut > 0 { [cut, t - cut][c].next_multiple_of(8) * DIM / 2 } else { t.next_multiple_of(8) * row[c] };
         let p = self.place;
         self.place = (p + 1) % PLACES;
         for c in 0..2 {
@@ -869,7 +894,7 @@ impl Reader<'_> {
             own.free[p].record_on(side).map_err(e)?;
             own.got[p].record_on(side).map_err(e)?;
         }
-        self.fly.push_back(Flight { what, b, p, s, t });
+        self.fly.push_back(Flight { what, b, p, s, t, cut });
         Ok(())
     }
     /// The oldest run on its way arrives. False: there was none.
@@ -885,7 +910,7 @@ impl Reader<'_> {
         Ok(true)
     }
     /// Both cards' parts of a run go into the streams, and the next phase's rows leave them.
-    unsafe fn arrive(&mut self, Flight { what, b, p, s, t }: Flight) -> R<()> {
+    unsafe fn arrive(&mut self, Flight { what, b, p, s, t, cut }: Flight) -> R<()> {
         let en = self.en;
         // block b's last word on these rows: the next one can begin, and choose their experts
         let f = en.cards[0].blocks[b].ffn.as_ref();
@@ -916,6 +941,10 @@ impl Reader<'_> {
                     (m[c][i], if what == What::Ffn { Rows { ex: null_mut(), ..x } } else { x })
                 };
                 k::mul16(&[of(0), of(1)], now.x, t, false).map_err(e)?;
+            } else if cut > 0 {
+                for (x, first, n) in [(from[0], 0, cut), (from[1], cut, t - cut)] {
+                    copy(now.x.add(first * DIM / 2), x.cast_const(), n.next_multiple_of(8) * DIM / 2)?;
+                }
             } else {
                 k::add_rows(behind(from[0], DIM, t), behind(from[1], DIM, t), now.x, t).map_err(e)?;
             }
@@ -1109,7 +1138,7 @@ impl Reader<'_> {
                     k::mul16(&[(m[c][0], d.rows(s))], d.own(p), t, true).map_err(e)?;
                     k::mul16(&[(other[c], d.rows(s))], d.theirs(p, self.run), t, true).map_err(e)?;
                 }
-                self.arrive(Flight { what: What::Ffn, b, p, s, t })?;
+                self.arrive(Flight { what: What::Ffn, b, p, s, t, cut: 0 })?;
                 if let Some(p) = &mut plan {
                     let ahead = p.next;
                     self.call(p, ahead)?;
@@ -1125,7 +1154,7 @@ impl Reader<'_> {
                     self.addends(c, m[c][1], Rows { x: to, ex: null_mut() }, t)?;
                 }
             }
-            self.send(What::Ffn, b, s, t)?;
+            self.send(What::Ffn, b, s, t, 0)?;
             if let Some(p) = &mut plan {
                 let ahead = p.next;
                 self.call(p, ahead)?;
@@ -1155,7 +1184,7 @@ impl Reader<'_> {
                 }
                 self.last(c, self.mats[c][1], d.o, t)?;
             }
-            self.send(What::Mix, b, s, t)?;
+            self.send(What::Mix, b, s, t, 0)?;
         }
         Ok(())
     }
@@ -1174,7 +1203,28 @@ impl Reader<'_> {
             outs.push(out);
         }
         let own = [0, 1].map(|c| self.mats[c][if matches!(bl[c].mix, Mix::Gdp { .. }) { 1 } else { 2 }]);
+        self.wide = self.by_rows(bl)?;
         self.halves(What::Mix, [outs[0], outs[1]], own)
+    }
+    /// For an attention that goes by rows, the other card's halves of `q` and `out` too: without tensor cores a card then chooses keys for half of the rows, and reads the keys and values
+    /// they choose once, not half of them for all rows (UR5K-68). As many bytes travel: rows of what goes into the streams.
+    unsafe fn by_rows(&self, bl: [&Block; 2]) -> R<Option<[Wide; 2]>> {
+        let (Mix::Dsa { q: q0, out: o0, fit: Some(_), .. }, Mix::Dsa { q: q1, out: o1, fit: Some(_), .. }) = (&bl[0].mix, &bl[1].mix) else { return Ok(None) };
+        if !k::soft() || !self.picks || self.share || self.kit.host.part.is_none() || self.len < SPLIT || k::trial() == 1 || k::trial() & 32 != 0 || !cu::on("WM_NEMO_WIDE") {
+            return Ok(None);
+        }
+        let mut o = vec![];
+        for c in 0..2 {
+            self.en.on(c)?;
+            let (room, own) = (self.desk[c].room[1], &self.mats[c]);
+            let (q, out) = ([q0, q1][1 - c], [o0, o1][1 - c]);
+            let at = room.add(front(self.run));
+            let mut w = Wide { q: [own[0]; 2], out: [own[2]; 2] };
+            w.out[1 - c] = out.unpack_shared(at, room).map_err(e)?;
+            w.q[1 - c] = q.unpack_shared(at.add(out.shared_words()), room.add(front(self.run) / 2)).map_err(e)?;
+            o.push(w);
+        }
+        Ok(o.try_into().ok())
     }
     /// Keys, values and indexer keys of the rows in `x` into the caches of block `b`.
     unsafe fn caches(&self, st: &mut State, c: usize, b: usize, kv: Dense, kn: &[Fb; 2], x: Rows, step: *const i32, t: usize) -> R<()> {
@@ -1194,6 +1244,15 @@ impl Reader<'_> {
             self.before(What::Mix, b, s)?;
             if i == 0 {
                 self.mixer(bl)?;
+            }
+            if let (Some(wide), true) = (self.wide, t >= SPLIT) {
+                let cut = (t / 2).next_multiple_of(ROWS);
+                for c in 0..2 {
+                    let part = [(0, cut), (cut, t - cut)][c];
+                    self.attend(st, c, b, &bl[c].mix, wide[c], (s, t), part, pos, by_sub + i, by_rows)?;
+                }
+                self.send(What::Mix, b, s, t, cut)?;
+                continue;
             }
             for c in 0..2 {
                 self.en.on(c)?;
@@ -1219,7 +1278,7 @@ impl Reader<'_> {
                         let n = most.min(t - a);
                         let bound = pos + s + a + n;
                         if bound > top {
-                            k::pick(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), chosen.add(a * top), at(a), bound as i32, n as i32, 0, d.inner).map_err(e)?;
+                            k::pick(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), chosen.add(a * top), at(a), bound as i32, n as i32, 0, d.spare(), self.words).map_err(e)?;
                         }
                     }
                 }
@@ -1249,9 +1308,42 @@ impl Reader<'_> {
                     self.addends(c, out, to, t)?;
                 }
             }
-            self.send(What::Mix, b, s, t)?;
+            self.send(What::Mix, b, s, t, 0)?;
         }
         Ok(())
+    }
+    /// All heads of the rows `first .. first + n` of a run on card `c`: what they add to the streams, for `send`. The caches get all rows of the run.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn attend(&self, st: &mut State, c: usize, b: usize, mix: &Mix, wide: Wide, (s, t): (usize, usize), (first, n): (usize, usize), pos: usize, sub: usize, by_rows: usize) -> R<()> {
+        let (top, all) = (DSA_TOPK, 2 * NA * AD);
+        self.en.on(c)?;
+        let &[_, kv, _, iq, iw] = &self.mats[c][..] else { unreachable!() };
+        let Mix::Dsa { kn, qn, .. } = mix else { unreachable!() };
+        let d = &self.desk[c];
+        self.caches(st, c, b, kv, kn, d.rows(s), d.step.add(3 * sub), t)?;
+        let (x, y, at) = (d.rows(s + first), d.held(), pos + s + first);
+        for (h, q) in wide.q.into_iter().enumerate() {
+            k::mul(q, x.x, x.ex, d.u.add(h * NA * AD), all, n, true).map_err(e)?;
+        }
+        let (keys, vals, ik) = st.side[c].dsa[b].as_ref().unwrap();
+        let chosen = d.r.cast::<i32>();
+        if at + n > top {
+            k::ln_rows(x, qn[0].as_ptr(), qn[1].as_ptr(), y, n, LN_EPS).map_err(e)?;
+            k::mul(iq, y.x, y.ex, d.iq, IHEADS * ID, n, true).map_err(e)?;
+            k::mul(iw, x.x, x.ex, d.iw, IHEADS, n, true).map_err(e)?;
+            let most = picked(at + n, n, self.words);
+            for a in (0..n).step_by(most) {
+                let m = most.min(n - a);
+                if at + a + m > top {
+                    let step = d.step.add(3 * (by_rows + (s + first + a) / ROWS));
+                    k::pick(d.iq.add(a * IHEADS * ID), d.iw.add(a * IHEADS), ik.as_ptr(), chosen.add(a * top), step, (at + a + m) as i32, m as i32, 0, d.spare(), self.words).map_err(e)?;
+                }
+            }
+        }
+        let up = n.next_multiple_of(8);
+        let of = |h: usize| (wide.out[h], Rows { x: d.o.cast::<u32>().add(h * up * NA * AD / 2), ex: d.iw.cast::<i32>().add(h * up) });
+        k::attn_rows(d.u, keys.as_ptr(), vals.as_ptr(), chosen, of(0).1.x, of(0).1.ex, at as i32, n as i32).map_err(e)?;
+        k::mul16(&[of(0), of(1)], d.own(self.place), n, false).map_err(e)
     }
     /// Starts copying what layer `layer` will probably miss: at most a ring full, so nothing waits for a routing that is not known yet.
     unsafe fn prefetch(&mut self, tier: &tier::Tier, layer: usize, len: usize) -> R<()> {
@@ -1475,7 +1567,7 @@ impl Reader<'_> {
                 let h = d.own(self.place);
                 k::mix(d.out.add(s * TOP * LATENT), d.w.add(s * TOP), h, h.add(t.next_multiple_of(8) * LATENT / 2).cast(), t as i32).map_err(e)?;
             }
-            self.send(What::Sums, b, s, t)?;
+            self.send(What::Sums, b, s, t, 0)?;
         }
         Ok(())
     }

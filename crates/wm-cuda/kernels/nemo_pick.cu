@@ -598,14 +598,14 @@ static size_t byte_way(uint32_t* tmp, int bound, int t, Way* v, Bytes* y, int* s
     y->one = (float*) take(bound), v->cnt = (int*) take(t), v->ok = (int*) take(t), y->most = (int*) take(1), v->panels = blocks(bound, 16), v->bits = nullptr;
     return at;
 }
-// words of scratch that `nemo_pick` wants
-size_t nemo_pick_words(int bound, int t) {
+// words of scratch that `nemo_pick` needs; quick: for the way of `soft_pick.cuh`, of which it takes what `words` allows
+size_t nemo_pick_words(int bound, int t, int quick) {
     int p, sets, S, cap;
     pick_sizes(bound, t, &p, &sets, &S, &cap);
     Way v;
     Bytes y;
     const size_t w = (size_t) sets * p * 2048 + (size_t) t * (IH + 4 + 2) + 32 + (size_t) sets * p * (blocks(bound, 16) + (nemo_soft() ? 8 : 0)) * 4 + (size_t) t * max(S, 2 * cap);
-    return nemo_soft() && bound <= DEEPEST ? max(w, byte_way(nullptr, bound, t, &v, &y, &sets)) : w;
+    return !quick ? w : nemo_soft() && bound <= DEEPEST ? max(w, byte_way(nullptr, bound, t, &v, &y, &sets)) : ~(size_t) 0;
 }
 static Way pick_way(uint32_t* tmp, int bound, int t, int most, int* p, int* sets, int** ex) {
     Way v;
@@ -618,9 +618,9 @@ static Way pick_way(uint32_t* tmp, int bound, int t, int most, int* p, int* sets
 }
 // sel [t][K]: the choice of rows pos[0] .. in the order of positions, only the first ones of a row that sees no more than K. q [t][IH][ID], w [t][IH], keys [bound][ID] BF16, bound: rows seen by the last
 // row. `most`: 0, or a limit for the lists (tests).
-int nemo_pick(const float* q, const float* w, const uint16_t* keys, int* sel, const int* pos, int bound, int t, int most, uint32_t* tmp, void* s) {
-    if (bound <= K || t < 1 || bound > 262144) return (int) cudaErrorInvalidValue;
-    if (nemo_soft() && bound <= DEEPEST && nemo_trial() != 1 && !(nemo_trial() & 16)) {
+int nemo_pick(const float* q, const float* w, const uint16_t* keys, int* sel, const int* pos, int bound, int t, int most, uint32_t* tmp, size_t words, void* s) {
+    if (bound <= K || t < 1 || bound > 262144 || nemo_pick_words(bound, t, 0) > words) return (int) cudaErrorInvalidValue;
+    if (nemo_pick_words(bound, t, 1) <= words && nemo_trial() != 1 && !(nemo_trial() & 16)) {
         Way v;
         Bytes y;
         int sets;

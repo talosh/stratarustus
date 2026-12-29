@@ -1,5 +1,5 @@
 //! What a lossy setting does to NemoChonk's answers: next-token distributions over some texts, under the default and under each setting.
-//! nemo_kl --texts FILE [--sets 'A=1 B=2;C=3'] [--dump FILE] SHARDS.. DRAFTER.gguf
+//! nemo_kl --texts FILE [--sets 'A=1 B=2;C=3'] [--ctx 8192] [--chunk 4096] [--dump FILE] SHARDS.. DRAFTER.gguf
 //!   FILE: a text a line, "name from id id ..": the tokens before `from` are read in chunks, every position after is scored. An empty setting is the default
 //!   again: the noise of the engine itself (an expert rounds differently on the CPU and on the cards). `--dump`: KL and both log-likelihoods of every position (f32).
 //!   Two settings of its own, which load nothing again: `TRIAL=1` writes the number into the file WM_TRIAL names (two ways within one load), `WINDOWS=1` reads the tokens before `from` in windows.
@@ -51,6 +51,7 @@ fn row(name: &str, v: &[Pos]) -> String {
 }
 fn main() -> Result<(), String> {
     let (mut texts, mut sets, mut make, mut gen, mut temp, mut seed, mut prompts, mut dump, mut files) = (None, String::new(), None, 256usize, 1f32, 1u64, None, None, vec![]);
+    let (mut ctx, mut chunk) = (8192usize, 4096usize);
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         let mut v = || a.next().ok_or(x.clone());
@@ -62,6 +63,8 @@ fn main() -> Result<(), String> {
             "--dump" => dump = Some(v()?),
             "--gen" => gen = v()?.parse().map_err(|e| format!("{e}"))?,
             "--temp" => temp = v()?.parse().map_err(|e| format!("{e}"))?,
+            "--ctx" => ctx = v()?.parse().map_err(|e| format!("{e}"))?,
+            "--chunk" => chunk = v()?.parse().map_err(|e| format!("{e}"))?,
             "--seed" => seed = v()?.parse().map_err(|e| format!("{e}"))?,
             _ => files.push(GgufFile::open(&x).map_err(|e| e.to_string())?),
         }
@@ -70,12 +73,12 @@ fn main() -> Result<(), String> {
         let s = std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
         Ok(s.lines().filter_map(|l| l.split_once(' ')).map(|(n, v)| (n.to_string(), v.split_whitespace().filter_map(|v| v.parse().ok()).collect())).collect())
     };
-    let mut en = Nemo::load(&files, [0, 1], 8192, &[])?;
+    let mut en = Nemo::load(&files, [0, 1], ctx, &[])?;
     println!("{}", en.describe());
     if let Some(out) = make {
         let mut o = String::new();
         for (name, ids) in lines(&prompts.ok_or("--prompts")?)? {
-            let (mut st, mut all, t) = (en.new_state(8192)?, ids.clone(), Instant::now());
+            let (mut st, mut all, t) = (en.new_state(ctx)?, ids.clone(), Instant::now());
             let mut last = vec![];
             for w in ids.chunks(WIN) {
                 let g = en.window(&mut st, w, Ask { best: true, logits: true, ..Ask::default() })?;
@@ -107,13 +110,13 @@ fn main() -> Result<(), String> {
         let mut all = vec![];
         for (_, t) in &texts {
             let (from, ids) = (t[0] as usize, &t[1..]);
-            let mut st = en.new_state(8192)?;
+            let mut st = en.new_state(ctx)?;
             if windows {
                 for w in ids[..from].chunks(WIN) {
                     en.window(&mut st, w, Ask::default())?;
                     st.keep(w.len());
                 }
-            } else if from > 0 { en.read(&mut st, &ids[..from], 4096)?; }
+            } else if from > 0 { en.read(&mut st, &ids[..from], chunk)?; }
             // the last token has no successor to score
             for w in ids[from..ids.len() - 1].chunks(WIN) {
                 let g = en.window(&mut st, w, Ask { best: true, logits: true, ..Ask::default() })?;

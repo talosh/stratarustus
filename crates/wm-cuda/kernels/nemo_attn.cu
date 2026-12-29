@@ -278,25 +278,28 @@ __global__ void __launch_bounds__(128) attn_run_k(const float* __restrict__ q, c
 }
 // `attn_run_k` in f32 for cards without tensor cores (UR5K-52): a block has two of the four rows of a list, 16 queries, and takes 256 of its keys at a time. A warp has the 8 queries of one row, for
 // the scores 64 keys, for the sums half of the keys and half of the columns; queries and weights are read by all its lanes at one address, 8 or 16 multiply-adds a load.
+// WHOLE (UR5K-68): the two are the halves of one row's 16 heads, q [t][16][256], the list its own choice `sel`: nothing is read or multiplied for another row. o, oex: first all rows' lower halves.
 constexpr int SK = 256, SR = 2;   // keys at a time, rows
 __device__ __forceinline__ float upper(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
 __device__ __forceinline__ float lower(uint32_t w) { return __uint_as_float(w << 16); }
 __device__ __forceinline__ float4 four(uint32_t a, uint32_t b) { return make_float4(lower(a), upper(a), lower(b), upper(b)); }
+template <bool WHOLE>
 __global__ void __launch_bounds__(256, 2) attn_soft_k(const float* __restrict__ q, const uint16_t* __restrict__ keys, const uint16_t* __restrict__ vals, const uint32_t* __restrict__ list,
-                                                      const int* __restrict__ nu, uint32_t* __restrict__ o, int* __restrict__ oex, int t) {
+                                                      const int* __restrict__ nu, uint32_t* __restrict__ o, int* __restrict__ oex, int pos, int t) {
     __shared__ float4 qs[SR * NH][AD / 4], ws[SR * NH][SK / 4];   // queries; weights
     __shared__ uint32_t at[SK];
     __shared__ float mx[4][SR * NH];
     __shared__ uint32_t top[8][SR];
-    const int id = threadIdx.x, wid = id >> 5, lane = id & 31, qh = wid & 1, row0 = blockIdx.x * SR, bit = 24 + (row0 & (ROWS - 1)) + qh;
-    const uint32_t* own = list + (size_t) (row0 / ROWS) * ROWS * K;
-    const int n = nu[row0 / ROWS];
+    const int id = threadIdx.x, wid = id >> 5, lane = id & 31, qh = wid & 1, row0 = blockIdx.x * SR, bit = 24 + (WHOLE ? 0 : row0 & (ROWS - 1)) + qh;
+    const int whole = blockIdx.x, seen = whole < t ? pos + whole + 1 : 0, n = WHOLE ? min(seen, K) : nu[row0 / ROWS];
+    const uint32_t* own = list + (size_t) (WHOLE ? whole : row0 / ROWS * ROWS) * K;
+    auto entry = [&](int i) { return i >= n ? 0u : WHOLE ? (seen <= K ? (uint32_t) i : own[i]) | 3u << 24 : own[i]; };
 #pragma unroll
     for (int i = 0; i < SR * NH * AD / 4 / 256; ++i) {
         const int j = 256 * i + id, r = row0 + j / (ROW / 4);
-        ((float4*) qs)[j] = r < t ? ((const float4*) q)[(size_t) row0 * (ROW / 4) + j] : make_float4(0.f, 0.f, 0.f, 0.f);
+        ((float4*) qs)[j] = r < (WHOLE ? 2 * t : t) ? ((const float4*) q)[(size_t) row0 * (ROW / 4) + j] : make_float4(0.f, 0.f, 0.f, 0.f);
     }
-    at[id] = id < n ? own[id] : 0u;
+    at[id] = entry(id);
     __syncthreads();
     float d[NH][4] = {}, ref[NH], sum[NH] = {};   // sums of columns 128 (wid / 2 % 2) + 4 lane ..
 #pragma unroll
@@ -368,7 +371,7 @@ __global__ void __launch_bounds__(256, 2) attn_soft_k(const float* __restrict__ 
             }
         }
         __syncthreads();
-        at[id] = b + SK + id < n ? own[b + SK + id] : 0u;
+        at[id] = entry(b + SK + id);
         __syncthreads();
     }
     // both halves of the keys together, and the weights' sums over all of them
@@ -397,8 +400,9 @@ __global__ void __launch_bounds__(256, 2) attn_soft_k(const float* __restrict__ 
     __syncthreads();
     if (wid >= 4) return;
     m = max(top[0][qh], top[1][qh]);
-    const int e = m ? (int) (m >> 23) - 127 : 14, row = row0 + qh;
+    const int e = m ? (int) (m >> 23) - 127 : 14, row = WHOLE ? whole : row0 + qh;
     const float f = pow2(14 - e);
+    if (WHOLE && qh) o += (size_t) (t + 7) / 8 * 8 * (ROW / 2), oex += (t + 7) / 8 * 8;
 #pragma unroll
     for (int i = 0; i < NH; ++i)
 #pragma unroll
@@ -416,8 +420,14 @@ int nemo_attn_run(const float* q, const uint16_t* keys, const uint16_t* vals, co
     auto both = [](int e) { return (uint32_t) (127 - 15 - e) << 7 | (uint32_t) (127 - 15 - e) << 23; };
     const int n = blocks(t, 8) * 8 / ROWS;
     attn_list_k<<<n, 256, 0, AT(s)>>>(sel, list, nu, pos, t);
-    if (nemo_soft()) attn_soft_k<<<n * (ROWS / SR), 256, 0, AT(s)>>>(q, keys, vals, list, nu, o, oex, t);
+    if (nemo_soft()) attn_soft_k<false><<<n * (ROWS / SR), 256, 0, AT(s)>>>(q, keys, vals, list, nu, o, oex, pos, t);
     else attn_run_k<<<n, 128, 0, AT(s)>>>(q, keys, vals, list, nu, o, oex, t, both(ke), both(ve), ldexpf(0.0625f, -ke));
+    return (int) cudaGetLastError();
+}
+// all 16 heads of rows at positions pos ..; only without tensor cores
+int nemo_attn_rows(const float* q, const uint16_t* keys, const uint16_t* vals, const int* sel, uint32_t* o, int* oex, int pos, int t, void* s) {
+    if (t < 1 || pos < 0 || pos + t > 1 << 24) return (int) cudaErrorInvalidValue;
+    attn_soft_k<true><<<blocks(t, 8) * 8, 256, 0, AT(s)>>>(q, keys, vals, (const uint32_t*) sel, nullptr, o, oex, pos, t);
     return (int) cudaGetLastError();
 }
 }

@@ -418,7 +418,7 @@ impl Card {
         }))
     }
     /// Prompt chunks let each card multiply both halves of the drafter's first matrix (NM88) and, without a link, of what follows heads and inner rows (NM41): those matrices
-    /// go to page-locked memory too, and with them the way up to those inner rows (NM91).
+    /// go to page-locked memory too, and with them the way up to those inner rows (NM91). Without tensor cores each card attends for half of the rows with all heads (UR5K-68).
     fn share(cards: &[Card; 2], devs: [i32; 2], peer: bool) -> R<()> {
         if !k::chunks() {
             return Ok(());
@@ -429,6 +429,9 @@ impl Card {
             for b in card.blocks.iter().filter(|_| !peer) {
                 let (Mix::Gdp { out, .. } | Mix::Dsa { out, .. }) = &b.mix;
                 out.share().map_err(e)?;
+                if let (Mix::Dsa { q, .. }, true) = (&b.mix, k::soft()) {
+                    q.share().map_err(e)?;
+                }
                 if let Some(f) = b.ffn.as_ref().filter(|f| chunk::narrow(&f.down)) {
                     f.down.share().map_err(e)?;
                     if chunk::twice() {
