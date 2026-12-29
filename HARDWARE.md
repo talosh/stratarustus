@@ -14,6 +14,7 @@ Snapshot taken 2026-12-09 with the commands shown; this is not yet a `bench/runs
 | RAM | 125 GiB total (`free -g`); 128800 MB node 0 | `free`, `numactl --hardware` |
 | NUMA | **one node seen: "No NUMA configuration found"** (no SRAT table from Apple firmware). All 24 CPUs and all memory report as node 0 | `dmesg`, `numactl --hardware` |
 | GPUs | 2x Quadro P5000, 16384 MiB each, max SM 1733 MHz, mem 4513 MHz, power limit 180 W, VBIOS 86.04.69.00.01 / .3F | `nvidia-smi` |
+| P5000 clocks | since 2026-12-28 persistence mode and application clocks 4513 / 1733 MHz (default 1607), set at boot by `gpu-clocks-max.service` for P5000s only; locked clocks are not supported. A card drops to 139 / 405 MHz about 15 s after its last work, also with a CUDA context open; waking it costs 4 ms once | `nvidia-smi -ac`, `-lgc`; UR5K-55 bench |
 | GPU PCI | GPU0 05:00.0, GPU1 06:00.0; `topo -m`: GPU0–GPU1 **PHB** (same host bridge); NUMA affinity none (`numa_node` = -1) | `nvidia-smi topo -m`, sysfs |
 | PCIe link | max Gen2 x16; at idle **Gen1** x16 (power saving). Under load: *unmeasured* | `nvidia-smi --query-gpu=pcie.*` |
 | Driver / CUDA | 580.178.04; nvcc 12.9.86 at `/usr/local/cuda-12.9` | `nvidia-smi`, `nvcc --version` |

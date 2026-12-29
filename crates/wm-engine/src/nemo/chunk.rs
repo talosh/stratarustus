@@ -488,11 +488,15 @@ unsafe fn copy<T>(dst: *mut T, src: *const T, n: usize) -> R<()> {
     cu::copy_raw(dst.cast(), src.cast(), n * std::mem::size_of::<T>()).map_err(e)
 }
 
-/// Unpacks `m` one behind the other from `at` on.
-unsafe fn unpack<const N: usize>(mut at: *mut u32, m: [&Mat; N]) -> R<[Dense; N]> {
-    let mut o = vec![];
+/// Words at the front of a room for the inputs of its products, one after the other, or of two of up to 3072 columns (`k::fixed_words`); none with tensor cores.
+fn front(run: usize) -> usize {
+    if k::soft() { k::fixed_words(2 * DIM, run) } else { 0 }
+}
+/// Unpacks `m` one behind the other into a room for runs of `run` rows.
+unsafe fn unpack<const N: usize>(room: *mut u32, run: usize, m: [&Mat; N]) -> R<[Dense; N]> {
+    let (mut at, mut o) = (room.add(front(run)), vec![]);
     for m in m {
-        o.push(m.unpack(at).map_err(e)?);
+        o.push(m.unpack(at, room).map_err(e)?);
         at = at.add(m.dense_words());
     }
     o.try_into().map_err(|_| "matrices".into())
@@ -501,7 +505,7 @@ unsafe fn unpack<const N: usize>(mut at: *mut u32, m: [&Mat; N]) -> R<[Dense; N]
 impl<'a> Nemo<'a> {
     /// Words that unpacked matrices take at most: a mixer's, the other card's half of its last one, a feed-forward layer's (with the way up from the experts), the same, a router's.
     /// Each phase has its own, because the next one begins while runs of it are on their way.
-    fn rooms(&self) -> [usize; 5] {
+    fn rooms(&self, run: usize) -> [usize; 5] {
         let mut r = [0; 5];
         // the card's own matrices, and the other card's
         let mut most = |i: usize, m: &[&Mat], far: &[&Mat]| r[i] = r[i].max(m.iter().map(|m| m.dense_words()).chain(far.iter().map(|m| m.shared_words())).sum());
@@ -525,7 +529,7 @@ impl<'a> Nemo<'a> {
                 most(0, &[eh, kv], &[eh]);
             }
         }
-        r
+        r.map(|w| w + front(run))
     }
     /// Whether `read` can run here.
     pub fn reads_chunks(&self) -> bool {
@@ -537,7 +541,7 @@ impl<'a> Nemo<'a> {
         let alone = dsa(|m| matches!(m, Mix::Dsa { fit: None, .. }));
         let picks = k::chunks() && st.cap <= k::PICK_BOUND && k::pick_words(st.cap, ROWS) <= inner_words(n) && std::env::var("WM_NEMO_PICK").as_deref() != Ok("0");
         let scored = !picks || (dsa(|m| matches!(m, Mix::Dsa { tc: false, .. })) && !k::soft());
-        let (d, bytes) = Desk::new(base, n, run_of(n), st.cap, self.rooms(), alone, scored);
+        let (d, bytes) = Desk::new(base, n, run_of(n), st.cap, self.rooms(run_of(n)), alone, scored);
         (d, bytes, picks)
     }
     /// Slots that chunks of `n` tokens borrow, on each card.
@@ -810,7 +814,7 @@ impl Reader<'_> {
         for c in (0..2).filter(|_| self.share && self.kit.host.part.is_some() && narrow(m[0])) {
             self.en.on(c)?;
             let mut h = own;
-            h[1 - c] = m[1 - c].unpack_shared(self.desk[c].room[2 * what as usize + 1]).map_err(e)?;
+            h[1 - c] = { let room = self.desk[c].room[2 * what as usize + 1]; m[1 - c].unpack_shared(room.add(front(self.run)), room.add(front(self.run) / 2)) }.map_err(e)?;
             o.push(h);
         }
         self.both[what as usize] = o.try_into().ok();
@@ -937,7 +941,7 @@ impl Reader<'_> {
             self.en.on(c)?;
             let (d, q) = (&self.desk[c], self.en.cards[c].blocks[b].ffn.as_ref().and_then(|f| f.moe.as_ref()).unwrap());
             if s == 0 {
-                self.gates.push(unpack(d.room[4], [&q.gate, &q.down])?);
+                self.gates.push(unpack(d.room[4], self.run, [&q.gate, &q.down])?);
             }
             let [gate, down] = self.gates[c];
             k::mul(gate, d.xh, d.ex, d.logit, EXPERTS, t, false).map_err(e)?;
@@ -1073,9 +1077,9 @@ impl Reader<'_> {
         for c in 0..2 {
             self.en.on(c)?;
             let room = self.desk[c].room[2];
-            m.push(unpack(room, [&f[c].up, &f[c].down])?);
+            m.push(unpack(room, self.run, [&f[c].up, &f[c].down])?);
             if let Some(q) = &f[c].moe {
-                self.ups.push(q.up.unpack(room.add(f[c].up.dense_words() + f[c].down.dense_words())).map_err(e)?);
+                self.ups.push(q.up.unpack(room.add(front(self.run) + f[c].up.dense_words() + f[c].down.dense_words()), room).map_err(e)?);
             }
         }
         self.halves(What::Ffn, [&f[0].down, &f[1].down], [m[0][1], m[1][1]])?;
@@ -1085,7 +1089,8 @@ impl Reader<'_> {
         for c in (0..2).filter(|_| self.twice && !wide) {
             self.en.on(c)?;
             let behind = f[c].up.dense_words() + f[c].down.dense_words() + f[c].moe.as_ref().map_or(0, |q| q.up.dense_words());
-            other.push(f[1 - c].up.unpack_shared(self.desk[c].room[2].add(behind)).map_err(e)?);
+            let room = self.desk[c].room[2];
+            other.push(f[1 - c].up.unpack_shared(room.add(front(self.run) + behind), room).map_err(e)?);
         }
         for &(s, t) in subs {
             self.before(What::Ffn, b, s)?;
@@ -1155,8 +1160,8 @@ impl Reader<'_> {
             self.en.on(c)?;
             let room = self.desk[c].room[0];
             let (m, out) = match &bl[c].mix {
-                Mix::Gdp { inp, out, .. } => (unpack(room, [inp, out])?.to_vec(), out),
-                Mix::Dsa { q, kv, out, iq, iw, .. } => (unpack(room, [q, kv, out, iq, iw])?.to_vec(), out),
+                Mix::Gdp { inp, out, .. } => (unpack(room, self.run, [inp, out])?.to_vec(), out),
+                Mix::Dsa { q, kv, out, iq, iw, .. } => (unpack(room, self.run, [q, kv, out, iq, iw])?.to_vec(), out),
             };
             self.mats.push(m);
             outs.push(out);
@@ -1480,8 +1485,9 @@ impl Reader<'_> {
             let Mix::Dsa { kv, .. } = &own.mix else { unreachable!() };
             let room = self.desk[c].room[0];
             let kv_words = kv.dense_words();
-            let [eh, kv] = unpack(room, [&own.eh, kv])?;
-            let far = other.eh.unpack_shared(room.add(own.eh.dense_words() + kv_words)).map_err(e)?;
+            let [eh, kv] = unpack(room, self.run, [&own.eh, kv])?;
+            let front = front(self.run);
+            let far = other.eh.unpack_shared(room.add(front + own.eh.dense_words() + kv_words), room.add(front / 2)).map_err(e)?;
             m.push((if c == 0 { [eh, far] } else { [far, eh] }, kv));
         }
         // rows of hidden states, where their tokens and steps are; first those the last window left

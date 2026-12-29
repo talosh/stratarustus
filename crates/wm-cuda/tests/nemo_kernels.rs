@@ -1089,6 +1089,7 @@ fn eight_bits() {
         let kept = k::unpack8(&a, &sc, base, rows, kk);
         near(&format!("{rows} x {kk}: weights kept in 8 bits"), &kept, &w, 5e-3);
         let m = k::Mat::new8(&u16s(&w), kk).unwrap();
+        let mut fix = dev(&vec![0u32; k::fixed_words(kk, t)]);
         let (dx, mut y, mut dn, mut xh, mut ex, mut z) = (dev(&x), zeros(t * rows), dev(&vec![0u32; m.dense_words().max(1)]), dev(&vec![0u32; t.next_multiple_of(8) * kk / 2]), dev(&vec![0i32; t.next_multiple_of(8)]), zeros(t * rows));
         unsafe {
             let mut tmp = dev(&vec![0u32; k::wide_words(t)]);
@@ -1108,7 +1109,7 @@ fn eight_bits() {
                 assert!(y[r * rows..][..n] == a[r * n..][..n], "{rows} x {kk}, row {r}: the first of two matrices");
                 near(&format!("  second of two, row {r}"), &b[r * (rows - n)..][..rows - n], &y[r * rows + n..][..rows - n], 1e-5);
             }
-            let d = m.unpack(dn.as_mut_ptr()).unwrap();
+            let d = m.unpack(dn.as_mut_ptr(), fix.as_mut_ptr()).unwrap();
             k::mm(d, dx.as_ptr(), kk, xh.as_mut_ptr(), ex.as_mut_ptr(), z.as_mut_ptr(), rows, t, false).unwrap();
         }
         let (y, z) = (y.to_vec().unwrap(), z.to_vec().unwrap());
@@ -1137,9 +1138,10 @@ fn chunk_products() {
         let w: Vec<f32> = (0..rows).flat_map(|_| { let a = 0.02 * g.f(6.0).exp2(); g.b(kk, a) }).collect();
         let x: Vec<f32> = (0..t).flat_map(|_| { let a = g.f(9.0).exp2(); g.b(kk, a) }).collect();
         let m = k::Mat::new(&u16s(&w), kk).unwrap();
+        let mut fix = dev(&vec![0u32; k::fixed_words(kk, t)]);
         let (dx, mut y, mut dn, mut xh, mut ex) = (dev(&x), zeros(t * rows), dev(&vec![0u32; m.dense_words()]), dev(&vec![0u32; t.next_multiple_of(8) * kk / 2]), dev(&vec![0i32; t.next_multiple_of(8)]));
         unsafe {
-            let d = m.unpack(dn.as_mut_ptr()).unwrap();
+            let d = m.unpack(dn.as_mut_ptr(), fix.as_mut_ptr()).unwrap();
             for _ in 0..3 { k::mm(d, dx.as_ptr(), kk, xh.as_mut_ptr(), ex.as_mut_ptr(), y.as_mut_ptr(), rows, t, false).unwrap() }
             synchronize().unwrap();
             let q = std::time::Instant::now();
@@ -1152,7 +1154,7 @@ fn chunk_products() {
             let m8 = k::Mat::new8(&u16s(&w), kk).unwrap();
             let mut dn = dev(&vec![0u32; m8.dense_words().max(1)]);
             unsafe {
-                let d = m8.unpack(dn.as_mut_ptr()).unwrap();
+                let d = m8.unpack(dn.as_mut_ptr(), fix.as_mut_ptr()).unwrap();
                 let mut z = zeros(t * rows);
                 for _ in 0..3 { k::mul(d, xh.as_ptr(), ex.as_ptr(), z.as_mut_ptr(), rows, t, false).unwrap() }
                 synchronize().unwrap();
@@ -1344,7 +1346,8 @@ fn between_two_phases() {
             let m = k::Mat::new(&u16s(&w), kk).unwrap();
             let (mut dn, mut xh, mut ex) = (dev(&vec![0u32; m.dense_words()]), words(kk, t), exps(t));
             unsafe { k::rows(dev(&x).as_ptr(), kk, xh.as_mut_ptr(), ex.as_mut_ptr(), kk, t).unwrap() };
-            let d = unsafe { m.unpack(dn.as_mut_ptr()).unwrap() };
+            let mut fix = dev(&vec![0u32; 1]);
+            let d = unsafe { m.unpack(dn.as_mut_ptr(), fix.as_mut_ptr()).unwrap() };
             synchronize().unwrap();
             let y: Vec<f64> = x.chunks(kk).flat_map(|x| w.chunks(kk).map(|w| w.iter().zip(x).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>()).collect::<Vec<_>>()).collect();
             (d, xh, ex, y, dn)

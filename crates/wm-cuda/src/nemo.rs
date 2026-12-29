@@ -30,7 +30,7 @@ mod sys {
         pub fn nemo_unpack8(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, base: u32, wex: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_unpack(w: *const u32, sc: *const u8, o: *mut u32, rows: c_int, k: c_int, top: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_rows(x: *const f32, ld: c_int, xh: *mut u32, ex: *mut i32, k: c_int, t: c_int, s: *mut c_void) -> c_int;
-        pub fn nemo_mm(w: *const u32, sc: *const u8, base: u32, xh: *const u32, ex: *const i32, y: *mut f32, ldy: c_int, rows: c_int, k: c_int, t: c_int, wex: c_int, round: c_int, s: *mut c_void) -> c_int;
+        pub fn nemo_mm(fix: *mut u32, w: *const u32, sc: *const u8, base: u32, xh: *const u32, ex: *const i32, y: *mut f32, ldy: c_int, rows: c_int, k: c_int, t: c_int, wex: c_int, round: c_int, s: *mut c_void) -> c_int;
         pub fn nemo_pick_words(bound: c_int, t: c_int) -> usize;
         pub fn nemo_pick(q: *const f32, w: *const f32, keys: *const u16, sel: *mut i32, pos: *const i32, bound: c_int, t: c_int, most: c_int, tmp: *mut u32, s: *mut c_void) -> c_int;
         pub fn nemo_lat(x: *const f32, h: *mut u32, ex: *mut i32, t: c_int, s: *mut c_void) -> c_int;
@@ -58,7 +58,7 @@ mod sys {
             norm: *const f32, tmp: *mut f32, o: *mut f32, nh: c_int, t: c_int, eps: f32, s: *mut c_void,
         ) -> c_int;
         pub fn nemo_mul16(
-            sc0: *const u8, base0: u32, sc1: *const u8, base1: u32,
+            fix0: *mut u32, fix1: *mut u32, sc0: *const u8, base0: u32, sc1: *const u8, base1: u32,
             w0: *const u32, x0: *const u32, ex0: *const i32, sx0: c_int, wex0: c_int, w1: *const u32, x1: *const u32, ex1: *const i32, sx1: c_int, wex1: c_int, y: *mut u32, sy: c_int, rows: c_int, k: c_int, t: c_int,
             square: c_int, s: *mut c_void,
         ) -> c_int;
@@ -134,7 +134,11 @@ impl Mat {
     }
     /// The same in 8 bits a weight, which is lossy and needs tensor cores; `k` a multiple of 256.
     pub fn new8(w: &[u16], k: usize) -> Result<Mat> {
-        let (a, sc, base) = pack8(w, k);
+        let (mut a, sc, base) = pack8(w, k);
+        if soft() {
+            // signed, and a row's two bytes side by side (kernels/soft8.cuh)
+            a.iter_mut().for_each(|w| { let v = *w ^ 0x8080_8080; *w = v & 0xff00_00ff | v >> 8 & 0xff00 | (v & 0xff00) << 8 });
+        }
         Ok(Mat { w: super::DeviceBuffer::from_slice(&a)?, sc: super::DeviceBuffer::from_slice(&sc)?, rows: w.len() / k, k, form: Form::Eight(base), host: Default::default() })
     }
 }
@@ -490,9 +494,15 @@ pub struct Dense {
     /// of an 8-bit matrix that stays as it is, with the scales' base; else null
     sc: *const u8,
     base: u32,
+    /// then where its products put their inputs (`fixed_words`)
+    fix: *mut u32,
     rows: usize,
     pub k: usize,
     wex: i32,
+}
+/// Scratch for the inputs of a product of `t` rows of `k` with an 8-bit matrix on a card without tensor cores.
+pub const fn fixed_words(k: usize, t: usize) -> usize {
+    t.next_multiple_of(8) * (k / 2 + k / 32)
 }
 impl Mat {
     /// Words `unpack` needs.
@@ -508,9 +518,10 @@ impl Mat {
         matches!(self.form, Form::Eight(_))
     }
     /// # Safety
-    /// `to`: `dense_words()` words of this card, left alone while the result is in use.
-    pub unsafe fn unpack(&self, to: *mut u32) -> Result<Dense> {
-        self.unpack_from(self.w.as_ptr(), self.sc.as_ptr(), to)
+    /// `to`: `dense_words()` words of this card, left alone while the result is in use. `fix`: null, or for 8-bit matrices without tensor cores `fixed_words` of the largest product, which
+    /// matrices whose products follow each other on one stream may share, but not the two of one `mul16`.
+    pub unsafe fn unpack(&self, to: *mut u32, fix: *mut u32) -> Result<Dense> {
+        self.unpack_from(self.w.as_ptr(), self.sc.as_ptr(), to, fix)
     }
     /// Keeps a copy in page-locked memory, from where the other card can unpack it too. The matrix's card is the current one.
     pub fn share(&self) -> Result<()> {
@@ -527,25 +538,25 @@ impl Mat {
     ///
     /// # Safety
     /// As for `unpack`.
-    pub unsafe fn unpack_shared(&self, to: *mut u32) -> Result<Dense> {
+    pub unsafe fn unpack_shared(&self, to: *mut u32, fix: *mut u32) -> Result<Dense> {
         let (w, sc) = self.host.get().expect("a shared matrix");
         if let (Form::Eight(base), true) = (self.form, soft()) {
             let (n, behind) = (self.w.len(), to.add(self.w.len()));
             assert!(n % 4 == 0 && sc.as_slice().len() % 16 == 0);
             fetch(to.cast(), w.as_slice().as_ptr().cast(), n, cur_stream())?;
             fetch(behind.cast(), sc.as_slice().as_ptr().cast(), sc.as_slice().len() / 4, cur_stream())?;
-            return Ok(Dense { w: to, sc: behind.cast(), base, rows: self.rows, k: self.k, wex: 0 });
+            return Ok(Dense { w: to, sc: behind.cast(), base, fix, rows: self.rows, k: self.k, wex: 0 });
         }
-        self.unpack_from(w.as_slice().as_ptr(), sc.as_slice().as_ptr(), to)
+        self.unpack_from(w.as_slice().as_ptr(), sc.as_slice().as_ptr(), to, fix)
     }
-    unsafe fn unpack_from(&self, w: *const u32, sc: *const u8, to: *mut u32) -> Result<Dense> {
+    unsafe fn unpack_from(&self, w: *const u32, sc: *const u8, to: *mut u32, fix: *mut u32) -> Result<Dense> {
         let (rows, k) = (self.rows as c_int, self.k as c_int);
         let wex = match self.form {
             Form::Twelve(top) => {
                 ck(sys::nemo_unpack(w, sc, to, rows, k, top as c_int, cur_stream()))?;
                 top as i32 - 127 - 14
             }
-            Form::Eight(base) if soft() => return Ok(Dense { w, sc, base, rows: self.rows, k: self.k, wex: 0 }),
+            Form::Eight(base) if soft() => return Ok(Dense { w, sc, base, fix, rows: self.rows, k: self.k, wex: 0 }),
             Form::Eight(base) => {
                 // the scales end at 2^(e + 1), 127 of the largest at 2^(e + 8), which becomes 2^15
                 let wex = (base >> 23) as i32 + 31 - 127 - 7;
@@ -553,7 +564,7 @@ impl Mat {
                 wex
             }
         };
-        Ok(Dense { w: to, sc: std::ptr::null(), base: 0, rows: self.rows, k: self.k, wex })
+        Ok(Dense { w: to, sc: std::ptr::null(), base: 0, fix: std::ptr::null_mut(), rows: self.rows, k: self.k, wex })
     }
 }
 /// `t` rows of `x`, `ld` apart, through a dense matrix: y [t][ldy]. `xh`: t (to the next 8) x k / 2 words, `ex`: as many ints of scratch.
@@ -586,7 +597,7 @@ pub unsafe fn rows(x: *const f32, ld: usize, xh: *mut u32, ex: *mut i32, k: usiz
 /// # Safety
 /// As for `matvec`.
 pub unsafe fn mul(m: Dense, xh: *const u32, ex: *const i32, y: *mut f32, ldy: usize, t: usize, round: bool) -> Result<()> {
-    ck(sys::nemo_mm(m.w, m.sc, m.base, xh, ex, y, ldy as c_int, m.rows as c_int, m.k as c_int, t as c_int, m.wex, round as c_int, cur_stream()))
+    ck(sys::nemo_mm(m.fix, m.w, m.sc, m.base, xh, ex, y, ldy as c_int, m.rows as c_int, m.k as c_int, t as c_int, m.wex, round as c_int, cur_stream()))
 }
 /// Rows of 16-bit values in the order `mul` takes them, f16 with an exponent each (null: all times 64); made by `rows`, `turn` and `mul16`.
 #[derive(Clone, Copy)]
@@ -603,7 +614,7 @@ pub unsafe fn mul16(m: &[(Dense, Rows)], y: *mut u32, t: usize, square: bool) ->
     let (b, z) = m.get(1).map_or((None, Rows { x: std::ptr::null_mut(), ex: std::ptr::null_mut() }), |m| (Some(m.0), m.1));
     debug_assert!(b.is_none_or(|b| (b.rows, b.k) == (a.rows, a.k)));
     let step = (a.k / 32) as c_int;
-    ck(sys::nemo_mul16(a.sc, a.base, b.map_or(std::ptr::null(), |b| b.sc), b.map_or(0, |b| b.base), a.w, x.x, x.ex, step, a.wex, b.map_or(std::ptr::null(), |b| b.w), z.x, z.ex, step, b.map_or(0, |b| b.wex), y, (a.rows / 32) as c_int, a.rows as c_int, a.k as c_int, t as c_int, square as c_int, cur_stream()))
+    ck(sys::nemo_mul16(a.fix, b.map_or(std::ptr::null_mut(), |b| b.fix), a.sc, a.base, b.map_or(std::ptr::null(), |b| b.sc), b.map_or(0, |b| b.base), a.w, x.x, x.ex, step, a.wex, b.map_or(std::ptr::null(), |b| b.w), z.x, z.ex, step, b.map_or(0, |b| b.wex), y, (a.rows / 32) as c_int, a.rows as c_int, a.k as c_int, t as c_int, square as c_int, cur_stream()))
 }
 /// What reads the streams next: its weights, its norm's, where its rows go.
 #[derive(Clone, Copy)]

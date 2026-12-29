@@ -964,6 +964,7 @@ __global__ void __launch_bounds__(S * 32) mul8_k(By8 a, By8 second, const uint4*
     }
 }
 #include "soft8.cuh"
+#include "soft4.cuh"
 // The product that ends a mixer or a feed-forward, with the exchange of its addend and all that follows it (NM106): blocks 0 .. t - 1 have a row each (`xwrite_row`), the others
 // multiply. Those pack their results for the other card (xpack.cuh) and put them to `own` in this card's memory; a row's block sends on what has come. So most of the way through PCIe
 // is over when the last rows are done, and no kernel has to start in between. A row's block writes the next products' inputs over this one's only when it has all of its row: by
@@ -1948,10 +1949,12 @@ int nemo_rows(const float* x, int ld, uint32_t* xh, int* ex, int k, int t, void*
     rows_k<<<blocks(t, 8) * 8, 256, 0, AT(s)>>>(x, ld, xh, ex, k, t);
     return (int) cudaGetLastError();
 }
-// sc: scales of an 8-bit matrix (`pack8`) that is read as it is; null: w is f16 from `nemo_unpack`
-int nemo_mm(const uint32_t* w, const uint8_t* sc, uint32_t base, const uint32_t* xh, const int* ex, float* y, int ldy, int rows, int k, int t, int wex, int round, void* s) {
-    if (sc) mm8_k<<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>(Mat8{(const uint4*) w, (const uint16_t*) sc, base}, (const uint4*) xh, ex, y, ldy, rows, k, t, round);
-    else if (soft()) mm_soft_k<<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>((const uint4*) w, (const uint4*) xh, ex, y, ldy, rows, k, t, wex, round);
+// sc: scales of an 8-bit matrix that is read as it is, fix: `nemo_fixed_words` of scratch; null: w is f16 from `nemo_unpack`
+int nemo_mm(uint32_t* fix, const uint32_t* w, const uint8_t* sc, uint32_t base, const uint32_t* xh, const int* ex, float* y, int ldy, int rows, int k, int t, int wex, int round, void* s) {
+    if (sc) {
+        fixed_k<<<blocks(t, 8), 256, 0, AT(s)>>>((const uint4*) xh, k / 32, (uint4*) fix, k, t);
+        mm8_k<<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>(Mat8{(const uint4*) w, (const uint16_t*) sc, base}, (const uint4*) fix, ex, y, ldy, rows, k, t, round);
+    } else if (soft()) mm_soft_k<<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>((const uint4*) w, (const uint4*) xh, ex, y, ldy, rows, k, t, wex, round);
     else mm_k<4, 1><<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>((const uint4*) w, (const uint4*) xh, ex, y, ldy, rows, k, t, wex, round);
     return (int) cudaGetLastError();
 }
@@ -1965,8 +1968,9 @@ int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, 
     if (ff != 2048) return (int) cudaErrorInvalidValue;
     const Item* it = (const Item*) items;
     if (soft()) {
-        inner_soft_k<<<dim3(NT / US, ff / 1024, n), 256, 0, AT(s)>>>(pool, it, uses, base, lat, ex, a);
-        outer_soft_k<<<dim3(NT / US, n), 192, 0, AT(s)>>>(pool, it, uses, base, a, out, ff, late);
+        inner4_k<<<dim3(ff / 512, n), 256, 0, AT(s)>>>(pool, it, uses, base, lat, ex, a);
+        outer4_k<<<dim3(NT / US4, n), 192, 0, AT(s)>>>(pool, it, uses, base, a, out, ff, late);
+        far4_k<<<n, 256, 0, AT(s)>>>(pool, it, uses, base, a, out, ff, late);
         return (int) cudaGetLastError();
     }
     inner_k<<<dim3(ff / 256, n), 256, 0, AT(s)>>>(pool, it, uses, base, lat, ex, a);
@@ -1976,7 +1980,7 @@ int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, 
 }
 // only a, for uses whose W2 the host multiplies
 int nemo_chunk_inner(const uint8_t* pool, const void* items, const int* uses, int base, const uint32_t* lat, const int* ex, uint32_t* a, int n, void* s) {
-    if (soft()) inner_soft_k<<<dim3(NT / US, 2, n), 256, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a);
+    if (soft()) inner4_k<<<dim3(4, n), 256, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a);
     else inner_k<<<dim3(8, n), 256, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a);
     return (int) cudaGetLastError();
 }
@@ -1993,12 +1997,14 @@ int nemo_mix(const float* out, const float* w, uint32_t* h, int* ex, int t, void
     return (int) cudaGetLastError();
 }
 // halves of a matrix [rows][k]: w0 by rows x0, and by w1's x1 (null: only one); wex: their scales; sx: steps of 32 columns between panels of x, sy of y; ex null: f16 times 64
-int nemo_mul16(const uint8_t* sc0, uint32_t base0, const uint8_t* sc1, uint32_t base1, const uint32_t* w0, const uint32_t* x0, const int* ex0, int sx0, int wex0, const uint32_t* w1, const uint32_t* x1, const int* ex1, int sx1, int wex1, uint32_t* y, int sy, int rows, int k, int t,
+int nemo_mul16(uint32_t* fix0, uint32_t* fix1, const uint8_t* sc0, uint32_t base0, const uint8_t* sc1, uint32_t base1, const uint32_t* w0, const uint32_t* x0, const int* ex0, int sx0, int wex0, const uint32_t* w1, const uint32_t* x1, const int* ex1, int sx1, int wex1, uint32_t* y, int sy, int rows, int k, int t,
                int square, void* s) {
     if (rows % 32 || k % 32) return (int) cudaErrorInvalidValue;
     const Half a = {(const uint4*) w0, (const uint4*) x0, ex0, sx0, wex0}, b = {(const uint4*) w1, (const uint4*) x1, ex1, sx1, wex1};
     if (sc0) {
-        const Half8 u = {{a.w, (const uint16_t*) sc0, base0}, a.x, ex0, sx0}, v = {{b.w, (const uint16_t*) sc1, base1}, b.x, ex1, sx1};
+        const Half8 u = {{a.w, (const uint16_t*) sc0, base0}, (const uint4*) fix0, ex0}, v = {{b.w, (const uint16_t*) sc1, base1}, b.x ? (const uint4*) fix1 : nullptr, ex1};
+        fixed_k<<<blocks(t, 8), 256, 0, AT(s)>>>(a.x, sx0, (uint4*) fix0, k, t);
+        if (b.x) fixed_k<<<blocks(t, 8), 256, 0, AT(s)>>>(b.x, sx1, (uint4*) fix1, k, t);
         mul16_8_k<<<dim3(blocks(t, 64), blocks(rows, 128)), 128, 0, AT(s)>>>(u, v, (uint4*) y, sy, rows, k, t, square);
         return (int) cudaGetLastError();
     }

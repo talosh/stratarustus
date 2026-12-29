@@ -3,9 +3,7 @@
 // Sums over 32 columns are exact integers, then f32. Included in nemo_chunk.cu's namespace, behind soft.cuh.
 __device__ __forceinline__ int dp2lo(uint32_t x, uint32_t w, int c) { int o; asm("dp2a.lo.s32.s32 %0, %1, %2, %3;" : "=r"(o) : "r"(x), "r"(w), "r"(c)); return o; }
 __device__ __forceinline__ int dp2hi(uint32_t x, uint32_t w, int c) { int o; asm("dp2a.hi.s32.s32 %0, %1, %2, %3;" : "=r"(o) : "r"(x), "r"(w), "r"(c)); return o; }
-// a word of the matrix, signed: rows g (low half) and g + 8 of two neighbouring columns
-__device__ __forceinline__ uint32_t pairs(uint32_t w) { return __byte_perm(w ^ 0x80808080u, 0, 0x3120); }
-__device__ __forceinline__ uint4 pairs(const uint4& w) { return make_uint4(pairs(w.x), pairs(w.y), pairs(w.z), pairs(w.w)); }
+// The words of the matrix are `pack8`'s, each made ready when it is loaded (`Mat::new8`): signed bytes, row g's (low half) and row g + 8's for two neighbouring columns.
 // both f16 of a word times d 2^-112, as rounded 16-bit integers
 __device__ __forceinline__ uint32_t fixed(uint32_t v, float d) {
     const float a = __uint_as_float((uint32_t) ((int32_t) (v << 16) >> 3) & 0x8fffe000u), b = __uint_as_float((uint32_t) ((int32_t) v >> 3) & 0x8fffe000u);
@@ -13,41 +11,50 @@ __device__ __forceinline__ uint32_t fixed(uint32_t v, float d) {
 }
 __device__ __forceinline__ uint4 fixed(const uint4& v, float d) { return make_uint4(fixed(v.x, d), fixed(v.y, d), fixed(v.z, d), fixed(v.w, d)); }
 struct Mat8 { const uint4* w; const uint16_t* s; uint32_t base; };
+// Rows of f16 in the order of `xat` for these products, once instead of in every block: o the same words as 16-bit integers, behind them (`fixed_by`) [panel][32 columns][8 rows] what one is worth.
+// sx: steps from one panel of x to the next; those of o are k / 32.
+__device__ __forceinline__ size_t fixed_by(int k, int t) { return (size_t) ((t + 7) / 8) * k * 4; }   // words
+__global__ void __launch_bounds__(256) fixed_k(const uint4* __restrict__ x, int sx, uint4* __restrict__ o, int k, int t) {
+    const int p = blockIdx.x, lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3, steps = k / 32;
+    float* f = (float*) ((uint32_t*) o + fixed_by(k, t)) + (size_t) p * steps * 8;
+    for (int s = threadIdx.x >> 5; s < steps; s += 8) {
+        const uint4 v = x[((size_t) p * sx + s) * 32 + lane];
+        // the largest of the row's 32 columns to 2^14 .. 2^15, but no more than 2^15 times itself
+        uint32_t h = max(max(max(v.x & 0x7c00u, v.x >> 16 & 0x7c00u), max(v.y & 0x7c00u, v.y >> 16 & 0x7c00u)), max(max(v.z & 0x7c00u, v.z >> 16 & 0x7c00u), max(v.w & 0x7c00u, v.w >> 16 & 0x7c00u)));
+        h = max(h, __shfl_xor_sync(0xffffffffu, h, 1));
+        h = max(h, __shfl_xor_sync(0xffffffffu, h, 2));
+        const int up = min(29 - (int) (h >> 10), 15);   // f16 exponent 29: 2^14
+        o[((size_t) p * steps + s) * 32 + lane] = fixed(v, __int_as_float((up + 112 + 127) << 23));
+        if (q == 0) f[s * 8 + g] = __int_as_float((127 - up) << 23);
+    }
+}
 // c [row][activation row] += W x for a block's 128 rows of W and 64 of x; a thread has rows 16 (lane / 4) + g, g + 8, g + 1, g + 9 with g = 2 (lane % 4), and 16 activation rows by warp.
-// Two buffers in turn, one meeting of the threads a step.
+// Two buffers in turn, one meeting of the threads a step. x: from `fixed_k`, f: its scales, both at the block's first panel.
 struct Tile8 {
-    uint4 w[2][8][32], x[2][64][4];   // [turn][2 q + g % 2][lane]; [turn][activation row][q]
+    uint4 w[2][8][32], x[2][64][4];   // [turn][e = 2 q + g % 2][lane, or lane ^ (q | 4 for an odd e): so the lanes that write do not meet in a bank]; [turn][activation row][q]
     float4 sw[2][32], sx[2][16];      // scales: a thread's rows; four activation rows
 };
-__device__ __forceinline__ void tile8(float (&c)[4][16], Tile8& sh, const Mat8& m, int band0, const uint4* __restrict__ x, int sx, int k, int nb, int nx) {
+__device__ __forceinline__ void tile8(float (&c)[4][16], Tile8& sh, const Mat8& m, int band0, const uint4* __restrict__ x, const float* __restrict__ f, int k, int nb, int nx) {
     const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3, steps = k / 32;
     const uint4* __restrict__ w = m.w + (size_t) band0 * steps * 32 + lane;
     const uint16_t* __restrict__ sc = m.s + (size_t) (band0 + (id >> 3)) * 8 * steps + (id & 7) * steps;
-    const bool scales = id < 64 && (id >> 3) < nb;
+    const bool scales = id < 64 && (id >> 3) < nb, rows4 = id < 16 && (id >> 1) < nx;
     uint4 wv[2], xv[2];
+    float4 fv = make_float4(0.f, 0.f, 0.f, 0.f);
     uint32_t sv = 0;
     auto ask = [&](int s) {
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            wv[i] = 2 * wid + i < nb ? w[((size_t) (2 * wid + i) * steps + s) * 32] : make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
-            xv[i] = 2 * wid + i < nx ? x[((size_t) (2 * wid + i) * sx + s) * 32 + lane] : make_uint4(0, 0, 0, 0);
+            wv[i] = 2 * wid + i < nb ? w[((size_t) (2 * wid + i) * steps + s) * 32] : make_uint4(0, 0, 0, 0);
+            xv[i] = 2 * wid + i < nx ? x[((size_t) (2 * wid + i) * steps + s) * 32 + lane] : make_uint4(0, 0, 0, 0);
         }
+        if (rows4) fv = ((const float4*) f)[((size_t) (id >> 1) * steps + s) * 2 + (id & 1)];
         if (scales) sv = sc[s];
     };
     auto give = [&](int n) {
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            sh.w[n][2 * q + (g & 1)][(2 * wid + i) * 4 + (g >> 1)] = pairs(wv[i]);
-            const uint4 v = xv[i];
-            // the largest of the row's 32 columns to 2^14 .. 2^15, but no more than 2^15 times itself
-            uint32_t h = max(max(max(v.x & 0x7c00u, v.x >> 16 & 0x7c00u), max(v.y & 0x7c00u, v.y >> 16 & 0x7c00u)), max(max(v.z & 0x7c00u, v.z >> 16 & 0x7c00u), max(v.w & 0x7c00u, v.w >> 16 & 0x7c00u)));
-            h = max(h, __shfl_xor_sync(0xffffffffu, h, 1));
-            h = max(h, __shfl_xor_sync(0xffffffffu, h, 2));
-            const int up = min(29 - (int) (h >> 10), 15);   // f16 exponent 29: 2^14
-            const int r = (2 * wid + i) * 8 + g;
-            sh.x[n][r][q] = fixed(v, __int_as_float((up + 112 + 127) << 23));
-            if (q == 0) ((float*) sh.sx[n])[r] = __int_as_float((127 - up) << 23);
-        }
+        for (int i = 0; i < 2; ++i) sh.w[n][2 * q + (g & 1)][((2 * wid + i) * 4 + (g >> 1)) ^ (q | (g & 1) << 2)] = wv[i], sh.x[n][(2 * wid + i) * 8 + g][q] = xv[i];
+        if (id < 16) sh.sx[n][id] = fv;
         if (id < 64) ((float2*) sh.sw[n])[id] = scales ? make_float2(scale8(sv, m.base), scale8(sv >> 8, m.base)) : make_float2(0.f, 0.f);
     };
     ask(0), give(0);
@@ -57,37 +64,48 @@ __device__ __forceinline__ void tile8(float (&c)[4][16], Tile8& sh, const Mat8& 
         if (s + 1 < steps) ask(s + 1);
         uint4 v[4][2];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) v[i >> 1][i & 1] = sh.w[n][i][lane];
+        for (int i = 0; i < 8; ++i) v[i >> 1][i & 1] = sh.w[n][i][lane ^ (i >> 1 | (i & 1) << 2)];
         const float4 d = sh.sw[n][lane];
 #pragma unroll
         for (int u4 = 0; u4 < 4; ++u4) {
             const float4 f4 = sh.sx[n][4 * wid + u4];
             const float f[4] = {f4.x, f4.y, f4.z, f4.w};
 #pragma unroll
-            for (int u1 = 0; u1 < 4; ++u1) {
+            for (int u1 = 0; u1 < 4; u1 += 2) {
+                constexpr int H = 2;
                 const int u = 4 * u4 + u1;
-                int a[4] = {};
+                int a[H][4] = {};
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const uint4 b = sh.x[n][16 * wid + u][j];
-                    const uint32_t z[4] = {b.x, b.y, b.z, b.w}, p[2][4] = {{v[j][0].x, v[j][0].y, v[j][0].z, v[j][0].w}, {v[j][1].x, v[j][1].y, v[j][1].z, v[j][1].w}};
+                    const uint32_t p[2][4] = {{v[j][0].x, v[j][0].y, v[j][0].z, v[j][0].w}, {v[j][1].x, v[j][1].y, v[j][1].z, v[j][1].w}};
+                    uint4 z[H];
 #pragma unroll
-                    for (int l = 0; l < 4; ++l) a[0] = dp2lo(z[l], p[0][l], a[0]), a[1] = dp2hi(z[l], p[0][l], a[1]), a[2] = dp2lo(z[l], p[1][l], a[2]), a[3] = dp2hi(z[l], p[1][l], a[3]);
+                    for (int h = 0; h < H; ++h) z[h] = sh.x[n][16 * wid + u + h][j];
+#pragma unroll
+                    for (int l = 0; l < 4; ++l)
+#pragma unroll
+                        for (int h = 0; h < H; ++h) {
+                            const uint32_t y = l == 0 ? z[h].x : l == 1 ? z[h].y : l == 2 ? z[h].z : z[h].w;
+                            a[h][0] = dp2lo(y, p[0][l], a[h][0]), a[h][1] = dp2hi(y, p[0][l], a[h][1]), a[h][2] = dp2lo(y, p[1][l], a[h][2]), a[h][3] = dp2hi(y, p[1][l], a[h][3]);
+                        }
                 }
-                c[0][u] = fmaf((float) a[0] * f[u1], d.x, c[0][u]), c[1][u] = fmaf((float) a[1] * f[u1], d.y, c[1][u]);
-                c[2][u] = fmaf((float) a[2] * f[u1], d.z, c[2][u]), c[3][u] = fmaf((float) a[3] * f[u1], d.w, c[3][u]);
+#pragma unroll
+                for (int h = 0; h < H; ++h) {
+                    c[0][u + h] = fmaf((float) a[h][0] * f[u1 + h], d.x, c[0][u + h]), c[1][u + h] = fmaf((float) a[h][1] * f[u1 + h], d.y, c[1][u + h]);
+                    c[2][u + h] = fmaf((float) a[h][2] * f[u1 + h], d.z, c[2][u + h]), c[3][u + h] = fmaf((float) a[h][3] * f[u1 + h], d.w, c[3][u + h]);
+                }
             }
         }
         if (s + 1 < steps) give(n ^ 1);
         __syncthreads();
     }
 }
-// `mm_k`
+// `mm_k`; x: from `fixed_k`
 __global__ void __launch_bounds__(128, 3) mm8_k(const Mat8 m, const uint4* __restrict__ x, const int* __restrict__ ex, float* __restrict__ y, int ldy, int rows, int k, int t, int round) {
     __shared__ Tile8 sh;
     const int b0 = blockIdx.y * 8, n0 = blockIdx.x * 8, lane = threadIdx.x & 31, r0 = (b0 + (lane >> 2)) * 16 + 2 * (lane & 3), u0 = n0 * 8 + (threadIdx.x >> 5) * 16;
     float c[4][16] = {};
-    tile8(c, sh, m, b0, x + (size_t) n0 * (k / 32) * 32, k / 32, k, (rows + 15) / 16 - b0, (t + 7) / 8 - n0);
+    tile8(c, sh, m, b0, x + (size_t) n0 * k, (const float*) ((const uint32_t*) x + fixed_by(k, t)) + (size_t) n0 * k / 4, k, (rows + 15) / 16 - b0, (t + 7) / 8 - n0);
 #pragma unroll
     for (int u = 0; u < 16; ++u) {
         if (u0 + u >= t) continue;
@@ -99,13 +117,13 @@ __global__ void __launch_bounds__(128, 3) mm8_k(const Mat8 m, const uint4* __res
         }
     }
 }
-struct Half8 { Mat8 m; const uint4* x; const int* ex; int sx; };
+struct Half8 { Mat8 m; const uint4* x; const int* ex; };
 // `mul16_k`
 __global__ void __launch_bounds__(128, 3) mul16_8_k(const Half8 h0, const Half8 h1, uint4* __restrict__ y, int sy, int rows, int k, int t, int square) {
     __shared__ Tile8 sh;
     const int b0 = blockIdx.y * 8, n0 = blockIdx.x * 8, lane = threadIdx.x & 31, r0 = (b0 + (lane >> 2)) * 16 + 2 * (lane & 3), u0 = n0 * 8 + (threadIdx.x >> 5) * 16;
     float c[4][16] = {};
-    auto pass = [&](const Half8& h) { tile8(c, sh, h.m, b0, h.x + (size_t) n0 * h.sx * 32, h.sx, k, (rows + 15) / 16 - b0, (t + 7) / 8 - n0); };
+    auto pass = [&](const Half8& h) { tile8(c, sh, h.m, b0, h.x + (size_t) n0 * k, (const float*) ((const uint32_t*) h.x + fixed_by(k, t)) + (size_t) n0 * k / 4, k, (rows + 15) / 16 - b0, (t + 7) / 8 - n0); };
     auto scale = [&](const int* ex, int u) { return ex ? (u < t ? ex[u] : 0) : -6; };
     const bool both = h1.x != nullptr;
     pass(h0);
@@ -171,7 +189,7 @@ __global__ void __launch_bounds__(512) mul8_soft_k(By8 a, By8 second, const uint
             const uint32_t h = *(const uint32_t*) (s + c);
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                const uint4 u = pairs(v[i]);
+                const uint4 u = v[i];
                 const float s0 = scale8(h >> 16 * i, a.base), s1 = scale8(h >> (16 * i + 8), a.base);
 #pragma unroll
                 for (int r = 0; r < T; ++r) {
