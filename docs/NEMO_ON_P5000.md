@@ -1,6 +1,7 @@
 # NemoChonk on two Quadro P5000 (since 2026-12-28)
 
 For whoever works on the engine next. The machine in service lost its two RTX 5000s to power cuts; two P5000s (GP104, sm_61, 16 GB, no tensor cores) are back in it. Ledger: UR5K-48 to UR5K-70.
+Branch `nemo-p5000` (on top of `nemo-engine` ad96faf). It was not built or run for RTX cards after UR5K-68: build and test there before merging.
 Build for these cards alone: `WM_CUDA_ARCH=sm_61`, CUDA 12.9. Tools: `bench/nemochonk/p5000/`.
 
 ## Where it stands
@@ -29,7 +30,7 @@ All of it is the default there and off on RTX cards; `WM_NEMO_SOFT=1` takes the 
 
 ## Switches
 
-- `WM_NEMO_BYTES=1|2|3`: prompts with inputs of 8 bits (main matrices, experts, both; UR5K-64). A little less exact, so off: KL to the default 3.6e-3 to 3.9e-3 where the default differs from itself by 2.5e-3
+- `WM_NEMO_BYTES=1|2|3`: prompts with inputs of 8 bits (main matrices, experts, both; UR5K-64). A little less exact, so off by default (**on in the service**, the owner's choice of 2026-12-29): KL to the default 3.6e-3 to 3.9e-3 where the default differs from itself by 2.5e-3
   (114K and 65K deep 2.2e-3 against 1.4e-3); perplexity the same.
 - `WM_TRIAL=FILE`: tests read a number from that file at every launch, so two ways can be compared within one load: 1: kernels from before UR5K-59, 16: choice of positions from before UR5K-66, 32: attention by heads,
   8 + n: `WM_NEMO_BYTES=n`; the last three add up.

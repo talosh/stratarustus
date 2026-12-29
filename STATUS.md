@@ -1,5 +1,14 @@
 # STATUS — 2026-12-24 (rc2-144k: unified engine + Rust server, seamless at 147,456, exact MTP depth 3, thinking T 1.0)
 
+## Two Quadro P5000s: NemoChonk in service since 2026-12-29, the present engine since 09:10 UTC (UR5K-48 to 70)
+
+- Engine `adcc103d1251` (this branch at 1fab660, sm_61), server as before, 192K context, profile `nemo`. What it does and what limits it: [docs/NEMO_ON_P5000.md](docs/NEMO_ON_P5000.md).
+- **Prompts are read with inputs of 8 bits (`WM_NEMO_BYTES=3`, the owner's choice of 2026-12-29);** the engine's own default stays exact. In service: 55,253 tokens at 1,949 t/s, the reply at 105 t/s, one request.
+- Beside a compaction of 45,000 tokens (`live_job.py`, 100K deep, exact mode) replies lose 17 s; 112 s with the engine of the night before.
+- Checked: 21 kernel tests on drivers 575 and 580, unit tests, `nemo_kl` to 114K tokens, given-up pieces CLEAN, job beside replies; no AVX. **Not run with this engine:** `bg_check`, `serve_check`, and none of the safety tests
+  with inputs of 8 bits (the owner chose to test in service). `run-nemo.sh` counts a compaction's reading at 1,500 t/s (900 before).
+- Back to the engine before it: `bin/strata-wm.bak-14` with `run-nemo.sh.bak-14`.
+
 ## RTX 6000 machine: NemoChonk in production since 2026-12-29 04:57 UTC (owner: "get the best Nemo we have in production for now")
 
 - `llama-ctl use nemo` (= `use 192k nemo`; unit `stratarustus@192k`), :8080 as `mistral_nemo`, embeddings :8095 on the CPU, 192K context, NVLink on, both cards whole. Engine and server: c7a5212, whose code is `seamless` 146e885. Install `/nvme/stratarustus-prod/nemo` (launcher in Git: `tools/serve/nemo/run-nemo-rtx6000.sh`), called by the production `run.sh`; compaction settings as on the RTX 5000 machine.

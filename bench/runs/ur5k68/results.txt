@@ -1,0 +1,56 @@
+# engine wm-t8..t10 (branch ur5k41 at 1fab660), two P5000s, driver 575.64.05, trial.py within one load, UD-Q8_K_XL, 192K context, WM_NEMO_SLOTS unset
+UR5K-68, 16,384 tokens (18,662 / 18,913 with the tail behind the last checkpoint), WM_TRIAL 32 by heads, 0 by rows, 43 and 11 the same with inputs of 8 bits, t/s
+behind   8,000: 32: 1358 1369 | 0: 1431 1425 | 43: 1824 1829 | 11: 1949 1956
+behind 100,000: 32: 1226 1234 | 0: 1353 1348 | 43: 1582 1590 | 11: 1804 1802
+500 tokens (3,029 with the tail) behind 100,000: 0: 1158 1155 | 16 (old choice of positions): 1070 1073 | 11: 1495 1536
+UR5K-70, 500 tokens behind 89,368, experts in VRAM 7,112 / 6,898 / 6,685: 0: 675 685 727 / 663 665 696 / 651 645 669 | 11: 736 824 888 / 699 774 832 / 696 760 768
+
+# nemo_kl, answers behind 3.5K to 7K tokens (kl-own-t8.log)
+NemoChonk on cards [0, 1], exchange through the host; 8470 of 14848 experts in VRAM
+default: 4579 positions in 123 s
+TRIAL=32                             4579  KL mean 2.69e-3 [2.33e-3, 3.10e-3] median 8.3e-4 p99 2.5e-2 max 3.8e-1; top-1 98.01 %, top-5 96.52 %; perplexity 5.2592 / 5.2601 = 0.9998   (118 s)
+TRIAL=11                             4579  KL mean 3.88e-3 [3.40e-3, 4.42e-3] median 1.2e-3 p99 3.5e-2 max 1.6e-1; top-1 97.40 %, top-5 95.66 %; perplexity 5.2638 / 5.2601 = 1.0007   (105 s)
+TRIAL=32                             4579  KL mean 2.82e-3 [2.35e-3, 3.39e-3] median 8.5e-4 p99 2.1e-2 max 7.6e-1; top-1 97.79 %, top-5 96.48 %; perplexity 5.2582 / 5.2601 = 0.9996   (122 s)
+
+# the model's own turns behind 64,576 and 114,045 tokens (kl-deep-t9.log)
+NemoChonk on cards [0, 1], exchange through the host; 7585 of 14848 experts in VRAM
+default: 2400 positions in 158 s
+TRIAL=48                             2400  KL mean 1.27e-3 [1.02e-3, 1.53e-3] median 8.3e-6 p99 1.5e-2 max 4.7e-2; top-1 98.83 %, top-5 96.78 %; perplexity 1.4469 / 1.4458 = 1.0008   (169 s)
+    C                                    1200  KL mean 9.56e-4 [7.07e-4, 1.23e-3] median 3.1e-6 p99 1.4e-2 max 4.7e-2; top-1 99.08 %, top-5 97.17 %; perplexity 1.2657 / 1.2662 = 0.9996
+    A                                    1200  KL mean 1.59e-3 [1.19e-3, 2.07e-3] median 2.8e-5 p99 1.7e-2 max 3.6e-2; top-1 98.58 %, top-5 96.38 %; perplexity 1.6540 / 1.6508 = 1.0019
+the default again                    2400  KL mean 1.37e-3 [1.08e-3, 1.65e-3] median 9.2e-6 p99 1.6e-2 max 8.8e-2; top-1 98.88 %, top-5 97.05 %; perplexity 1.4462 / 1.4458 = 1.0003   (148 s)
+    C                                    1200  KL mean 1.06e-3 [7.49e-4, 1.41e-3] median 3.4e-6 p99 1.5e-2 max 8.8e-2; top-1 99.08 %, top-5 97.50 %; perplexity 1.2678 / 1.2662 = 1.0013
+    A                                    1200  KL mean 1.68e-3 [1.23e-3, 2.17e-3] median 3.5e-5 p99 1.7e-2 max 3.8e-2; top-1 98.67 %, top-5 96.60 %; perplexity 1.6496 / 1.6508 = 0.9993
+TRIAL=11                             2400  KL mean 2.18e-3 [1.66e-3, 2.75e-3] median 1.4e-5 p99 2.7e-2 max 1.8e-1; top-1 98.75 %, top-5 96.38 %; perplexity 1.4457 / 1.4458 = 1.0000   (115 s)
+    C                                    1200  KL mean 1.55e-3 [1.11e-3, 2.10e-3] median 5.4e-6 p99 2.4e-2 max 1.1e-1; top-1 99.25 %, top-5 96.58 %; perplexity 1.2682 / 1.2662 = 1.0015
+    A                                    1200  KL mean 2.81e-3 [1.96e-3, 3.78e-3] median 3.3e-5 p99 3.1e-2 max 1.8e-1; top-1 98.25 %, top-5 96.18 %; perplexity 1.6482 / 1.6508 = 0.9984
+
+# safety.sh wm-t10, exact mode, driver 580.178.04; the last two tests were stopped for going live
+== giveup 09:02:09
+  52.6 conversation read
+  94.8 16 additions read behind interrupted pieces, no crash
+ 129.9   157 tokens (158 read): 0.0022 apart with an interruption, 0.0032 without
+ 129.9    90 tokens (91 read): 0.0018 apart with an interruption, 0.0028 without
+ 129.9   300 tokens (301 read): 0.0000 apart with an interruption, 0.0000 without
+ 129.9   150 tokens (151 read): 0.0050 apart with an interruption, 0.0050 without
+ 129.9   700 tokens (701 read): 0.0000 apart with an interruption, 0.0000 without
+ 129.9    80 tokens (81 read): 0.0000 apart with an interruption, 0.0000 without
+ 129.9   128 tokens (129 read): 0.0058 apart with an interruption, 0.0076 without
+ 129.9   200 tokens (201 read): 0.0158 apart with an interruption, 0.0172 without
+ 129.9  1300 tokens (1301 read): 0.0631 apart with an interruption, 0.0217 without
+ 129.9   148 tokens (149 read): 0.0158 apart with an interruption, 0.0044 without
+ 129.9   400 tokens (401 read): 0.0069 apart with an interruption, 0.0068 without
+ 129.9    70 tokens (71 read): 0.0081 apart with an interruption, 0.0035 without
+ 129.9   157 tokens (158 read): 0.0128 apart with an interruption, 0.0189 without
+ 129.9    90 tokens (91 read): 0.0800 apart with an interruption, 0.1112 without
+ 129.9   300 tokens (301 read): 0.0170 apart with an interruption, 0.0078 without
+ 129.9   150 tokens (151 read): 0.0469 apart with an interruption, 0.0740 without
+ 129.9 mean 0.0176 with, 0.0178 without
+CLEAN
+== job beside replies 09:04:24
+conversation of 100000 tokens there after 71.5 s
+n: 2245 tokens in 24.9 s, 11.09 ms a token with all waits, 96 t/s while writing
+r: 1841 tokens in 37.8 s, 20.52 ms a token with all waits, 53 t/s while writing; job: 0 of 45000 tokens held, first word after 59.7 s, done after 64.2 s, 280 written
+== n: 11.09 ms a token; a job costs the replies -0.0 s
+== r: 20.52 ms a token; a job costs the replies 17.3 s
+== background sessions 09:08:58
