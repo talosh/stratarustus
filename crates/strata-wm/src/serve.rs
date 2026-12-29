@@ -1617,6 +1617,33 @@ fn start_embed(cfg_path: Option<&str>, args: &[String], gpu: i32) -> Result<(), 
     Ok(())
 }
 
+/// UR5K-60: a window waits for this thread alone, and beside programs that fill the processors it lost its core for a time slice (2.8 ms) more than once a window. As a deadline thread
+/// it gets the core back at once. Threads it starts are ordinary ones. Needs CAP_SYS_NICE; without it all stays as it is. `WM_FRONT=0`: not tried.
+fn front() {
+    #[repr(C)]
+    struct Attr {
+        size: u32,
+        policy: u32,
+        flags: u64,
+        nice: i32,
+        priority: u32,
+        runtime: u64,
+        deadline: u64,
+        period: u64,
+    }
+    extern "C" {
+        fn syscall(n: i64, ...) -> i64;
+    }
+    const SCHED_SETATTR: i64 = 314;
+    let a = Attr { size: std::mem::size_of::<Attr>() as u32, policy: 6, flags: 1, nice: 0, priority: 0, runtime: 970_000, deadline: 1_000_000, period: 1_000_000 };
+    // SAFETY: the kernel reads `size` bytes of `a` and nothing else; thread 0 is the caller
+    let r = unsafe { syscall(SCHED_SETATTR, 0i64, &a as *const Attr, 0i64) };
+    match r {
+        0 => eprintln!("[serve] the window thread runs ahead of other programs"),
+        _ => eprintln!("[serve] the window thread runs like any other program's: {}", std::io::Error::last_os_error()),
+    }
+}
+
 pub fn serve(args: &[String]) -> Result<(), String> {
     let mut gpus = vec![0i32, 1];
     let mut files = vec![];
@@ -1809,6 +1836,9 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         vision as u8,
         s.bg.cfg.sessions
     ));
+    if nemo && std::env::var("WM_FRONT").as_deref() != Ok("0") {
+        front();
+    }
     s.out.line(&format!("READY {max_ctx} stop"));
     let mut saved = Instant::now();
     while !s.quit {
