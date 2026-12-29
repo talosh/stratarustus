@@ -23,74 +23,182 @@ __device__ __forceinline__ void eight4(int (&c)[4][US4], const uint32_t (&b)[4][
             }
     }
 }
-// `inner_k`: a block has 512 rows and all 32 uses, a thread four rows and 16 uses; a step has 64 columns, so that no half of what the L2 cache hands over (32 bytes) is left unused
-__global__ void __launch_bounds__(256, 2) inner4_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ lat, const int* __restrict__ ex,
-                                                   uint32_t* __restrict__ a) {
-    constexpr int ff = 2048, R = 512, steps = LAT / 64;
-    __shared__ uint4 ws[2][2][4][128];   // [turn][32 columns][row % 4][row / 4, or that ^ 4 (row % 4 + 4 [32 columns])]: so the lanes that write do not meet in a bank
-    __shared__ uint4 xs[2][32][2][4];    // [turn][use][32 columns][q]: pairs of columns 4 q + i, 4 q + 16 + i, as a byte of codes has them
+// Inner values of a use as lists of those that are not zero, for soft_few.cuh: [use][ROOM4 words]. Each 128 columns have 64 words, either up to 64 entries (column in this tile << 24 | f16),
+// or, if more are not zero, all 128 values as f16 as `inner_k` leaves them. Behind the 16 tiles a word for each: how many are not zero | the largest, as f16, << 16.
+constexpr int TILE4 = 128, HEAD4 = 1024, ROOM4 = HEAD4 + 16;
+// `inner_k`: a block has ROWS rows and 16 PARTS uses, a thread four rows and 16 uses. Codes are fetched for 64 columns at a time, whole 32 bytes of the L2 cache, and unpacked by the threads that
+// fetch them, once for all uses of the block, to unsigned bytes: the weight + 128. What the 128 add is the same for all rows, 128 times the sum of a use's activations: taken off at the end.
+__device__ __forceinline__ int du2lo(uint32_t x, uint32_t w, int c) { int o; asm("dp2a.lo.s32.u32 %0, %1, %2, %3;" : "=r"(o) : "r"(x), "r"(w), "r"(c)); return o; }
+__device__ __forceinline__ int du2hi(uint32_t x, uint32_t w, int c) { int o; asm("dp2a.hi.s32.u32 %0, %1, %2, %3;" : "=r"(o) : "r"(x), "r"(w), "r"(c)); return o; }
+__device__ __forceinline__ uint32_t over4(const Tab4& t, uint32_t v) { return prmt(t.lo, t.hi, v) - prmt(t.lo, t.hi, v ^ 0x8888u) + 0x80808080u; }   // `bytes4` + 128
+// up ? a : b, up being all ones or zero. In assembly: written as a choice, nvcc put the array that a and b come from into the card's memory
+__device__ __forceinline__ uint32_t either(uint32_t up, uint32_t a, uint32_t b) { uint32_t o; asm("lop3.b32 %0, %1, %2, %3, 0xca;" : "=r"(o) : "r"(up), "r"(a), "r"(b)); return o; }
+template <int ROWS, int PARTS> struct Inner4 {
+    uint4 w[2][2][4][ROWS / 4];     // [turn][16 columns][row % 4][row / 4]
+    uint4 x[2][16 * PARTS][2][4];   // [turn][use][32 columns][q]: pairs of columns 4 q + i, 4 q + 16 + i, as a byte of codes has them
+};
+// the four values that a lane has of a tile (columns 4 lane + i), as pairs of f16: the list through `mine`, 128 words of the warp's own in shared memory, so that it leaves in one piece.
+// Gives back the head: how many are not zero, and above that the largest of this lane's
+__device__ __forceinline__ uint32_t list4(uint32_t* to, uint32_t* mine, uint32_t lo, uint32_t hi) {
+    const uint32_t lane = threadIdx.x & 31u, below = (1u << lane) - 1u;
+    const uint32_t v[4] = {lo & 0xffffu, lo >> 16, hi & 0xffffu, hi >> 16};
+    uint32_t at = 0u, n = 0u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t m = __ballot_sync(0xffffffffu, v[i] != 0u);
+        at += __popc(m & below), n += __popc(m);
+    }
+#pragma unroll
+    for (uint32_t i = 0; i < 4; ++i)
+        if (v[i]) mine[at++] = (4u * lane + i) << 24 | v[i];
+    __syncwarp();
+    uint2 o = ((const uint2*) mine)[lane];
+    __syncwarp();
+    if (n > 64u) o = make_uint2(lo, hi);
+    if (n > 64u || 2u * lane < n) ((uint2*) to)[lane] = o;
+    return n | max(max(v[0], v[1]), max(v[2], v[3])) << 16;
+}
+template <bool LISTS, int ROWS, int PARTS>
+__global__ void __launch_bounds__(ROWS / 4 * PARTS, 512 / (ROWS / 4 * PARTS)) inner4_k(const uint8_t* __restrict__ pool, const Item* __restrict__ items, const int* __restrict__ uses, int base, const uint32_t* __restrict__ lat,
+                                                                                    const int* __restrict__ ex, uint32_t* __restrict__ a) {
+    constexpr int ff = 2048, steps = LAT / 32, L = ROWS / 4, THREADS = L * PARTS, OWN = 4 / PARTS, XS = 512 / ROWS;   // XS: eights of columns that a thread fetches of the activations
+    __shared__ Inner4<ROWS, PARTS> sh;
     const Item it = items[blockIdx.y];
-    const int id = threadIdx.x, part = id >> 7, pos = id & 127, r0 = blockIdx.x * R + 4 * pos, half = id & 1;
+    const int id = threadIdx.x, part = id / L, pos = id % L, r0 = blockIdx.x * ROWS + 4 * pos;
     const uint8_t* e = pool + half_bytes(ff) * it.up;
-    uint2 mine[4];
+    const uint2* tops = (const uint2*) (e + (size_t) ff * (LAT / 2));
+    uint2 own[OWN];   // of the rows that this thread fetches
 #pragma unroll
-    for (int i = 0; i < 4; ++i) mine[i] = ((const uint2*) (e + (size_t) ff * (LAT / 2)))[r0 + i];
-    const int use = (id >> 3) < it.n ? uses[it.first + (id >> 3)] : -1;   // whose activations this thread fetches
-    const uint2* xp = (const uint2*) (lat + (size_t) (max(use, 0) / TOP) * (LAT / 2)) + 8 * (id >> 2 & 1) + (id & 3);
-    const uint4* wp = (const uint4*) (e + (size_t) (blockIdx.x * R + (id >> 1)) * (LAT / 2)) + half;
-    uint4 wv[4];
-    uint2 xv[2] = {make_uint2(0, 0), make_uint2(0, 0)};
-    auto slot = [](int h, int i, int p) { return p ^ (i | h << 2) << 2; };
-    auto ask = [&](int s) {
+    for (int m = 0; m < OWN; ++m) own[m] = tops[blockIdx.x * ROWS + id + THREADS * m];
+    constexpr int EACH = 8 / XS;   // threads that fetch one use
+    const int mine = id / EACH, use = mine < it.n ? uses[it.first + mine] : -1, first = id >> 2 & 1;
+    const uint2* xp = (const uint2*) (lat + (size_t) (max(use, 0) / TOP) * (LAT / 2)) + (XS == 1 ? 8 * first : 0) + (id & 3);
+    const uint4* wp = (const uint4*) (e + (size_t) (blockIdx.x * ROWS + id) * (LAT / 2));
+    char* const all = (char*) &sh;
+    constexpr uint32_t X = sizeof(sh.w), WT = sizeof(sh.w[0]), XT = sizeof(sh.x[0]), WH = WT / 2, WR = WH / 4;
+    uint4 wv[OWN][2];
+    uint2 xv[XS][2] = {};
+    int sum = 0;
+    auto ask = [&]() {   // 64 columns
 #pragma unroll
-        for (int m = 0; m < 4; ++m) wv[m] = wp[128 * m * (LAT / 32) + 2 * s];
-        if (use >= 0) xv[0] = xp[16 * s], xv[1] = xp[16 * s + 4];
+        for (int m = 0; m < OWN; ++m)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) wv[m][h] = wp[THREADS * m * (LAT / 32) + h];
+#pragma unroll
+        for (int h = 0; h < XS; ++h)
+            if (use >= 0) xv[h][0] = xp[8 * h], xv[h][1] = xp[8 * h + 4];
+        wp += 2, xp += 16;
     };
-    auto give = [&](int n) {
+    auto codes = [&](int s, uint32_t turn) {   // 32 columns
+        const int h = s & 1;
 #pragma unroll
-        for (int m = 0; m < 4; ++m) {
-            const int r = (id >> 1) + 128 * m;
-            ws[n][half][r & 3][slot(half, r & 3, r >> 2)] = wv[m];
+        for (int m = 0; m < OWN; ++m) {
+            const Tab4 t = tab4((s < 12 ? own[m].x >> (8 + 2 * s) : own[m].y >> (2 * s - 24)) & 3u);
+            const uint4 v = h ? wv[m][1] : wv[m][0];
+            char* to = all + turn + WR * (id & 3) + 16 * ((id >> 2) + THREADS / 4 * m);
+            *(uint4*) to = make_uint4(over4(t, v.x), over4(t, v.x >> 16), over4(t, v.y), over4(t, v.y >> 16));
+            *(uint4*) (to + WH) = make_uint4(over4(t, v.z), over4(t, v.z >> 16), over4(t, v.w), over4(t, v.w >> 16));
         }
-        const uint32_t p = ints(xv[0].x, .5f), q = ints(xv[1].x, .5f), v = ints(xv[0].y, .5f), w = ints(xv[1].y, .5f);
-        xs[n][id >> 3][id >> 2 & 1][id & 3] = make_uint4(__byte_perm(p, q, 0x5410), __byte_perm(p, q, 0x7632), __byte_perm(v, w, 0x5410), __byte_perm(v, w, 0x7632));
+    };
+    auto given = [&](uint32_t turn) {
+        uint4 y[XS];
+#pragma unroll
+        for (int h = 0; h < XS; ++h) {
+            const uint32_t p = ints(xv[h][0].x, .5f), q = ints(xv[h][1].x, .5f), v = ints(xv[h][0].y, .5f), w = ints(xv[h][1].y, .5f);
+            y[h] = make_uint4(__byte_perm(p, q, 0x5410), __byte_perm(p, q, 0x7632), __byte_perm(v, w, 0x5410), __byte_perm(v, w, 0x7632));
+            sum = dp2lo(p, 0x0101u, dp2lo(q, 0x0101u, dp2lo(v, 0x0101u, dp2lo(w, 0x0101u, sum))));
+        }
+        if (XS == 1) *(uint4*) (all + X + turn + 16 * id) = y[0];
+        else {
+            char* to = all + X + turn + 128 * mine + 16 * (id & 3);   // in this order the lanes that write do not meet in a bank
+            *(uint4*) (to + 64 * first) = first ? y[XS - 1] : y[0];
+            *(uint4*) (to + 64 * (first ^ 1)) = first ? y[0] : y[XS - 1];
+        }
     };
     int c[4][US4] = {};
-    ask(0), give(0);
+    ask(), codes(0, 0), given(0);
     __syncthreads();
+    const bool on = US4 * part < it.n;   // an item may have fewer uses
+    const uint32_t rl = 16 * pos, rx = X + 128 * US4 * part;
     for (int s = 0; s < steps; ++s) {
-        const int n = s & 1;
-        if (s + 1 < steps) ask(s + 1);
+        const uint32_t wt = rl + (s & 1 ? WT : 0), xt = rx + (s >> 1 & 1 ? XT : 0) + (s & 1 ? 64 : 0);
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            uint4 w[4];
-            Tab4 t[4];
+        for (int g = 0; g < 4; ++g) {   // eight columns
+            if (g == 1) {
+                if (s + 1 < steps) codes(s + 1, s & 1 ? 0 : WT);
+                if ((s & 1) && s + 1 < steps) given(s >> 1 & 1 ? 0 : XT);
+            }
+            if (g == 2 && !(s & 1) && s + 2 < steps) ask();
+            if (!on) continue;
+            uint2 b[4];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) w[i] = ws[n][h][i][slot(h, i, pos)], t[i] = tab4((s < 6 ? mine[i].x >> (8 + 4 * s + 2 * h) : mine[i].y >> (4 * (s - 6) + 2 * h)) & 3u);
+            for (int i = 0; i < 4; ++i) b[i] = *(const uint2*) (all + wt + WH * (g >> 1) + WR * i + 8 * (g & 1));
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                uint32_t b[4][2];
+            for (int u = 0; u < US4; u += 2) {   // two uses at a time: sums that do not wait for each other
+                const uint4 z[2] = {*(const uint4*) (all + xt + 128 * u + 16 * g), *(const uint4*) (all + xt + 128 * (u + 1) + 16 * g)};
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const uint32_t v = j == 0 ? w[i].x : j == 1 ? w[i].y : j == 2 ? w[i].z : w[i].w;
-                    b[i][0] = bytes4(t[i], v), b[i][1] = bytes4(t[i], v >> 16);
-                }
-                eight4(c, b, &xs[n][US4 * part][h][j], 8);
+                for (int l = 0; l < 4; ++l)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const uint32_t y = l == 0 ? z[h].x : l == 1 ? z[h].y : l == 2 ? z[h].z : z[h].w;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const uint32_t w = l < 2 ? b[i].x : b[i].y;
+                            c[i][u + h] = l & 1 ? du2hi(y, w, c[i][u + h]) : du2lo(y, w, c[i][u + h]);
+                        }
+                    }
             }
         }
-        if (s + 1 < steps) give(n ^ 1);
         __syncthreads();
     }
+    // What each use needs, by the threads that fetched it: what the 128 have added, and its scale. Looked up by every thread for every use it took longer than a fifth of the products (UR5K-62).
     float pr[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) pr[i] = pow2((int) (mine[i].x & 255u) - 130);
-    uint32_t* to = a + ((size_t) (it.first - base + US4 * part) * ff + r0) / 2;
-    auto two_bits = [](uint32_t a, uint32_t b) { return __byte_perm(a, b, 0x7632) << 3; };
+    for (int i = 0; i < 4; ++i) pr[i] = pow2((int) (tops[r0 + i].x & 255u) - 130);
+    const float scale = use >= 0 ? pow2(ex[use / TOP]) * (1.f / 72.f) : 0.f;
 #pragma unroll
-    for (int u = 0; u < US4; ++u) {
-        if (US4 * part + u >= it.n) continue;
-        const float p = pow2(ex[uses[it.first + US4 * part + u] / TOP]) * (1.f / 72.f);
-        *(uint2*) (to + (size_t) u * (ff / 2)) = make_uint2(two_bits(relu2_bits((float) c[0][u], pr[0], p), relu2_bits((float) c[1][u], pr[1], p)), two_bits(relu2_bits((float) c[2][u], pr[2], p), relu2_bits((float) c[3][u], pr[3], p)));
+    for (int l = 1; l < EACH; l *= 2) sum += __shfl_xor_sync(0xffffffffu, sum, l);
+    if (id % EACH == 0) ((uint2*) sh.x)[mine] = make_uint2((uint32_t) sum << 7, __float_as_uint(scale));
+    __syncthreads();
+    auto two_bits = [](uint32_t a, uint32_t b) { return __byte_perm(a, b, 0x7632) << 3; };
+    uint32_t heads[US4] = {};
+    const int lane = id & 31, tile = ROWS / TILE4 * blockIdx.x + (pos >> 5);
+    uint32_t* const mylist = (uint32_t*) sh.w + 128 * (id >> 5);
+    // Two uses a turn, the sums moved up behind them. Written out for all 16 it was 28 KB of code that every block ran once, and its warps waited for instructions half of the time
+    constexpr int TAIL = 2;
+#pragma unroll 1
+    for (int u0 = 0; u0 < US4; u0 += TAIL) {
+        uint32_t h[TAIL] = {};
+#pragma unroll
+        for (int j = 0; j < TAIL; ++j) {
+            const int u = US4 * part + u0 + j;
+            if (u >= it.n) continue;
+            const uint2 f = ((const uint2*) sh.x)[u];
+            const int off = (int) f.x;
+            const float p = __uint_as_float(f.y);
+            const uint2 v = make_uint2(two_bits(relu2_bits((float) (c[0][j] - off), pr[0], p), relu2_bits((float) (c[1][j] - off), pr[1], p)), two_bits(relu2_bits((float) (c[2][j] - off), pr[2], p), relu2_bits((float) (c[3][j] - off), pr[3], p)));
+            if (LISTS) h[j] = list4(a + (size_t) (it.first - base + u) * ROOM4 + 64 * tile, mylist, v.x, v.y);
+            else *(uint2*) (a + ((size_t) (it.first - base + u) * ff + r0) / 2) = v;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < US4 - TAIL; ++j) c[i][j] = c[i][j + TAIL];
+#pragma unroll
+        for (int j = 0; j < US4; ++j) heads[j] = j < US4 - TAIL ? heads[j + TAIL] : h[j - (US4 - TAIL)];
+    }
+    if (LISTS) {   // the largest of each use's: half of them to each half of the lanes, and so on; at the end two lanes have one use
+#pragma unroll
+        for (int l = 16, k = US4 / 2; k > 0; l /= 2, k /= 2)
+#pragma unroll
+            for (int u = 0; u < k; ++u) {
+                const uint32_t up = lane & l ? ~0u : 0u;
+                const uint32_t p = heads[u], q = heads[k + u];
+                heads[u] = max(either(up, q, p), (uint32_t) __shfl_xor_sync(0xffffffffu, either(up, p, q), l));
+            }
+        const uint32_t h = max(heads[0], (uint32_t) __shfl_xor_sync(0xffffffffu, heads[0], 1));
+        const int u = US4 * part + (lane >> 1);
+        if (!(lane & 1) && u < it.n) a[(size_t) (it.first - base + u) * ROOM4 + HEAD4 + tile] = h;
     }
 }
 // `outer_k`: a block has all 768 rows and 16 uses. A thread's rows are r0, r0 + 1, r0 + 16, r0 + 17: half a word of each column.

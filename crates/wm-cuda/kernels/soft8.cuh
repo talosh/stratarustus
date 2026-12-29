@@ -23,51 +23,71 @@ __global__ void __launch_bounds__(256) fixed_k(const uint4* __restrict__ x, int 
         h = max(h, __shfl_xor_sync(0xffffffffu, h, 1));
         h = max(h, __shfl_xor_sync(0xffffffffu, h, 2));
         const int up = min(29 - (int) (h >> 10), 15);   // f16 exponent 29: 2^14
-        o[((size_t) p * steps + s) * 32 + lane] = fixed(v, __int_as_float((up + 112 + 127) << 23));
+        const uint4 z = fixed(v, __int_as_float((up + 112 + 127) << 23));
+        o[((size_t) p * steps + s) * 32 + lane] = make_uint4(z.z, z.w, z.x, z.y);   // two places on: `tile8`
         if (q == 0) f[s * 8 + g] = __int_as_float((127 - up) << 23);
     }
 }
 // c [row][activation row] += W x for a block's 128 rows of W and 64 of x; a thread has rows 16 (lane / 4) + g, g + 8, g + 1, g + 9 with g = 2 (lane % 4), and 16 activation rows by warp.
-// Two buffers in turn, one meeting of the threads a step. x: from `fixed_k`, f: its scales, both at the block's first panel.
-struct Tile8 {
-    uint4 w[2][8][32], x[2][64][4];   // [turn][e = 2 q + g % 2][lane, or lane ^ (q | 4 for an odd e): so the lanes that write do not meet in a bank]; [turn][activation row][q]
-    float4 sw[2][32], sx[2][16];      // scales: a thread's rows; four activation rows
+// Two buffers in turn, one meeting of the threads a step. x: from `fixed_k`, f: its scales, both at the block's first panel. What the next step needs is asked for in the last quarter of a
+// step and handed over in the middle of the next: at its end it kept 16 registers from the compiler all the time, and the threads waited at the meeting for each other's stores (UR5K-62).
+// Every address is a register that moves on by a step, or to the other buffer and back: worked out anew they were a tenth of all instructions.
+struct Turn8 {
+    uint4 w[8][32], x[64][4];     // [e = 2 q + g % 2][lane, or lane ^ (q | 4 for an odd e): so the lanes that write do not meet in a bank]; [activation row][q]
+    float4 sw[32], sx[32];        // scales: a thread's rows; four activation rows (16)
 };
+static_assert(sizeof(Turn8) % 512 == 0, "tile8 counts on it");
+struct Tile8 { Turn8 t[2]; };
 __device__ __forceinline__ void tile8(float (&c)[4][16], Tile8& sh, const Mat8& m, int band0, const uint4* __restrict__ x, const float* __restrict__ f, int k, int nb, int nx) {
     const int id = threadIdx.x, lane = id & 31, wid = id >> 5, g = lane >> 2, q = lane & 3, steps = k / 32;
-    const uint4* __restrict__ w = m.w + (size_t) band0 * steps * 32 + lane;
-    const uint16_t* __restrict__ sc = m.s + (size_t) (band0 + (id >> 3)) * 8 * steps + (id & 7) * steps;
+    char* const all = (char*) &sh;
+    constexpr uint32_t X = offsetof(Turn8, x), SW = offsetof(Turn8, sw), SX = offsetof(Turn8, sx);
     const bool scales = id < 64 && (id >> 3) < nb, rows4 = id < 16 && (id >> 1) < nx;
-    uint4 wv[2], xv[2];
+    const bool hw[2] = {2 * wid < nb, 2 * wid + 1 < nb}, hx[2] = {2 * wid < nx, 2 * wid + 1 < nx};
+    const uint4* __restrict__ wp[2] = {m.w + (size_t) (band0 + 2 * wid) * steps * 32 + lane, m.w + (size_t) (band0 + 2 * wid + 1) * steps * 32 + lane};
+    const uint4* __restrict__ xp[2] = {x + (size_t) (2 * wid) * steps * 32 + lane, x + (size_t) (2 * wid + 1) * steps * 32 + lane};
+    const uint16_t* __restrict__ sp = m.s + (size_t) (band0 + (id >> 3)) * 8 * steps + (id & 7) * steps;
+    const float4* __restrict__ fp = (const float4*) f + (size_t) (id >> 1) * steps * 2 + (id & 1);
+    uint4 wv[2] = {}, xv[2] = {};
     float4 fv = make_float4(0.f, 0.f, 0.f, 0.f);
     uint32_t sv = 0;
-    auto ask = [&](int s) {
+    auto ask = [&]() {
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            wv[i] = 2 * wid + i < nb ? w[((size_t) (2 * wid + i) * steps + s) * 32] : make_uint4(0, 0, 0, 0);
-            xv[i] = 2 * wid + i < nx ? x[((size_t) (2 * wid + i) * steps + s) * 32 + lane] : make_uint4(0, 0, 0, 0);
+            if (hw[i]) wv[i] = *wp[i];
+            if (hx[i]) xv[i] = *xp[i];
+            wp[i] += 32, xp[i] += 32;
         }
-        if (rows4) fv = ((const float4*) f)[((size_t) (id >> 1) * steps + s) * 2 + (id & 1)];
-        if (scales) sv = sc[s];
+        if (rows4) fv = *fp;
+        if (scales) sv = *sp;
+        fp += 2, ++sp;
     };
-    auto give = [&](int n) {
+    // where this thread writes and reads
+    uint32_t tw = (2 * q + (g & 1)) * 512 + (8 * wid + ((g >> 1) ^ (q | (g & 1) << 2))) * 16, tx = 1024 * wid + 16 * lane, ts = 8 * id, tf = 16 * id, rl = 16 * lane, rx = 1024 * wid, rs = 64 * wid;
+    auto give = [&]() {
 #pragma unroll
-        for (int i = 0; i < 2; ++i) sh.w[n][2 * q + (g & 1)][((2 * wid + i) * 4 + (g >> 1)) ^ (q | (g & 1) << 2)] = wv[i], sh.x[n][(2 * wid + i) * 8 + g][q] = xv[i];
-        if (id < 16) sh.sx[n][id] = fv;
-        if (id < 64) ((float2*) sh.sw[n])[id] = scales ? make_float2(scale8(sv, m.base), scale8(sv >> 8, m.base)) : make_float2(0.f, 0.f);
+        for (int i = 0; i < 2; ++i) *(uint4*) (all + (tw ^ 64 * i)) = wv[i], *(uint4*) (all + tx + X + 512 * i) = xv[i];
+        if (id < 16) *(float4*) (all + tf + SX) = fv;
+        if (id < 64) *(float2*) (all + ts + SW) = scales ? make_float2(scale8(sv, m.base), scale8(sv >> 8, m.base)) : make_float2(0.f, 0.f);
     };
-    ask(0), give(0);
+    uint32_t to = sizeof(Turn8);
+    ask(), give();
+    tw += to, tx += to, ts += to, tf += to;
+    ask();
     __syncthreads();
-    for (int s = 0; s < steps; ++s) {
-        const int n = s & 1;
-        if (s + 1 < steps) ask(s + 1);
+    for (int s = steps; s > 0; --s) {
         uint4 v[4][2];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) v[i >> 1][i & 1] = sh.w[n][i][lane ^ (i >> 1 | (i & 1) << 2)];
-        const float4 d = sh.sw[n][lane];
+        for (int i = 0; i < 8; ++i) v[i >> 1][i & 1] = *(const uint4*) (all + (rl ^ 16 * (i >> 1 | (i & 1) << 2)) + 512 * i);
+        const float4 d = *(const float4*) (all + rl + SW);
 #pragma unroll
         for (int u4 = 0; u4 < 4; ++u4) {
-            const float4 f4 = sh.sx[n][4 * wid + u4];
+            if (u4 == 2) {
+                if (s > 1) give();
+                tw -= to, tx -= to, ts -= to, tf -= to;
+            }
+            if (u4 == 3 && s > 2) ask();
+            const float4 f4 = *(const float4*) (all + rs + SX + 16 * u4);
             const float f[4] = {f4.x, f4.y, f4.z, f4.w};
 #pragma unroll
             for (int u1 = 0; u1 < 4; u1 += 2) {
@@ -79,12 +99,12 @@ __device__ __forceinline__ void tile8(float (&c)[4][16], Tile8& sh, const Mat8& 
                     const uint32_t p[2][4] = {{v[j][0].x, v[j][0].y, v[j][0].z, v[j][0].w}, {v[j][1].x, v[j][1].y, v[j][1].z, v[j][1].w}};
                     uint4 z[H];
 #pragma unroll
-                    for (int h = 0; h < H; ++h) z[h] = sh.x[n][16 * wid + u + h][j];
+                    for (int h = 0; h < H; ++h) z[h] = *(const uint4*) (all + rx + X + 64 * (u + h) + 16 * j);
 #pragma unroll
                     for (int l = 0; l < 4; ++l)
 #pragma unroll
                         for (int h = 0; h < H; ++h) {
-                            const uint32_t y = l == 0 ? z[h].x : l == 1 ? z[h].y : l == 2 ? z[h].z : z[h].w;
+                            const uint32_t y = l == 0 ? z[h].z : l == 1 ? z[h].w : l == 2 ? z[h].x : z[h].y;   // two places on: never in the register bank of the weights' word
                             a[h][0] = dp2lo(y, p[0][l], a[h][0]), a[h][1] = dp2hi(y, p[0][l], a[h][1]), a[h][2] = dp2lo(y, p[1][l], a[h][2]), a[h][3] = dp2hi(y, p[1][l], a[h][3]);
                         }
                 }
@@ -95,7 +115,7 @@ __device__ __forceinline__ void tile8(float (&c)[4][16], Tile8& sh, const Mat8& 
                 }
             }
         }
-        if (s + 1 < steps) give(n ^ 1);
+        rl += to, rx += to, rs += to, to = 0u - to;
         __syncthreads();
     }
 }

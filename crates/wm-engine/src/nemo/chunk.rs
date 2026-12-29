@@ -146,7 +146,7 @@ fn split(n: usize) -> usize {
 }
 /// Room for the experts' inner values of a chunk of `n` tokens; before a layer's experts the choice of keys works there.
 fn inner_words(n: usize) -> usize {
-    ACT.max(n) * FF / 2
+    ACT.max(n) * k::inner_words()
 }
 /// How many of `t` rows with up to `bound` positions `k::pick` takes at once in `words` words.
 fn picked(bound: usize, t: usize, words: usize) -> usize {
@@ -1388,9 +1388,9 @@ impl Reader<'_> {
                 ni
             };
             let end = put(32);
-            // the outputs go by 64 uses if such items are full enough (NM92)
+            // the outputs go by 64 uses if such items are full enough (NM92), without tensor cores always (UR5K-61)
             let n64 = r.clone().map(|i| uses_of(i).div_ceil(64)).sum::<usize>();
-            let n64 = if 5 * held >= 3 * 64 * n64 { put(64) - end } else { 0 };
+            let n64 = if k::soft() || 5 * held >= 3 * 64 * n64 { put(64) - end } else { 0 };
             calls.push(Call { items: start..end, n64, base: first[order[r.start].0], batch: order[r.start].2 });
         }
         let inner = ni;

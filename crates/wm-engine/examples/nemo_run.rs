@@ -100,7 +100,9 @@ fn main() -> Result<(), String> {
         let ways = std::env::var("WM_CHECK").unwrap_or(format!("{WIN}:0"));
         for (win, first) in ways.split(',').map(|v| { let (a, b) = v.split_once(':').unwrap(); (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()) }) {
             let mut st = en.new_state(ctx)?;
-            let (mut worst, mut all, mut right) = (vec![0f64; 40], vec![], 0);
+            let (mut worst, mut all, mut right, mut nll) = (vec![0f64; 40], vec![], 0, [0f64; 3]);
+            // how unlikely the text's next token is
+            let off = |x: &[f32], next: usize| { let m = x.iter().fold(f32::MIN, |m, &v| m.max(v)); x.iter().map(|&v| (v - m).exp() as f64).sum::<f64>().ln() - (x[next] - m) as f64 };
             st.taps = Some(vec![]);
             let (mut i, mut n) = (0, first);
             while i < ids.len() {
@@ -121,6 +123,11 @@ fn main() -> Result<(), String> {
                     }
                     all.push(rel(logits, want));
                     right += (argmax(logits) == argmax(want)) as usize;
+                    if let Some(&next) = ids.get(i + r + 1) {
+                        let v = [off(logits, next as usize), off(want, next as usize)];
+                        (nll[0], nll[1], nll[2]) = (nll[0] + v[0], nll[1] + v[1], nll[2] + 1.0);
+                        if std::env::var("WM_NLL").is_ok() { println!("nll {} {next} {:.3} {:.3}", i + r + 1, v[0], v[1]) }
+                    }
                     println!("{win}:{first} token {:2} (row {r} of {n} kept): block 0 {:.1e}, 1 {:.1e}, 5 {:.1e}, 20 {:.1e}, 39 {:.1e}; logits {:.1e}, top {} = {} / {}; cards {}", i + r, e[0], e[1], e[5], e[20], e[39], rel(logits, want), argmax(logits), w.best[r], argmax(want), if same { "equal" } else { "DIFFER" });
                 }
                 st.keep(n);
@@ -129,6 +136,7 @@ fn main() -> Result<(), String> {
             println!("{win}:{first} worst per block: {}", worst.iter().map(|v| format!("{v:.1e}")).collect::<Vec<_>>().join(" "));
             let mean = (all.iter().map(|v: &f64| v.ln()).sum::<f64>() / all.len() as f64).exp();
             all.sort_by(f64::total_cmp);
+            println!("{win}:{first} perplexity {:.3}, the reference's {:.3}", (nll[0] / nll[2]).exp(), (nll[1] / nll[2]).exp());
             println!("{win}:{first} {right} of {} tokens as the reference; logits off by {mean:.2e} (geometric mean), {:.2e} (median), {:.2e} (nine in ten)", all.len(), all[all.len() / 2], all[all.len() * 9 / 10]);
         }
     }
@@ -217,7 +225,7 @@ fn main() -> Result<(), String> {
                 // the drafts show the state of the drafter's cache
                 let w = en.window(&mut st, &[next], Ask { drafts: 1, best: true, logits: true, ..Ask::default() })?;
                 logits.push(w.logits[..rf::VOCAB].to_vec());
-                drafts.push(w.tokens[1]);
+                drafts.push(w.tokens.get(1).copied().unwrap_or(0));   // 0: none seemed likely enough
                 next = w.best[0];
                 out.push(next);
                 st.keep(1);

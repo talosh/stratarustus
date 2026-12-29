@@ -967,6 +967,7 @@ __global__ void __launch_bounds__(S * 32) mul8_k(By8 a, By8 second, const uint4*
 }
 #include "soft8.cuh"
 #include "soft4.cuh"
+#include "soft_few.cuh"
 // The product that ends a mixer or a feed-forward, with the exchange of its addend and all that follows it (NM106): blocks 0 .. t - 1 have a row each (`xwrite_row`), the others
 // multiply. Those pack their results for the other card (xpack.cuh) and put them to `own` in this card's memory; a row's block sends on what has come. So most of the way through PCIe
 // is over when the last rows are done, and no kernel has to start in between. A row's block writes the next products' inputs over this one's only when it has all of its row: by
@@ -1981,7 +1982,13 @@ int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, 
     if (ff != 2048) return (int) cudaErrorInvalidValue;
     const Item* it = (const Item*) items;
     if (soft()) {
-        inner4_k<<<dim3(ff / 512, n), 256, 0, AT(s)>>>(pool, it, uses, base, lat, ex, a);
+        if (n64 && nemo_trial() != 1) {   // by lists of what is not zero (UR5K-61)
+            inner4_k<true, 256, 4><<<dim3(ff / 256, n64), 256, 0, AT(s)>>>(pool, it + n, uses, base, lat, ex, a);
+            few4_k<<<dim3(LAT / 256, n64), 256, 0, AT(s)>>>(pool, it + n, uses, base, a, out, ff, late);
+            far_few4_k<<<n, 256, 0, AT(s)>>>(pool, it, uses, base, a, out, ff, late);
+            return (int) cudaGetLastError();
+        }
+        inner4_k<false, 512, 2><<<dim3(ff / 512, n), 256, 0, AT(s)>>>(pool, it, uses, base, lat, ex, a);
         outer4_k<<<dim3(NT / US4, n), 192, 0, AT(s)>>>(pool, it, uses, base, a, out, ff, late);
         far4_k<<<n, 256, 0, AT(s)>>>(pool, it, uses, base, a, out, ff, late);
         return (int) cudaGetLastError();
@@ -1993,7 +2000,7 @@ int nemo_chunk_experts(const uint8_t* pool, const void* items, const int* uses, 
 }
 // only a, for uses whose W2 the host multiplies
 int nemo_chunk_inner(const uint8_t* pool, const void* items, const int* uses, int base, const uint32_t* lat, const int* ex, uint32_t* a, int n, void* s) {
-    if (soft()) inner4_k<<<dim3(4, n), 256, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a);
+    if (soft()) inner4_k<false, 512, 2><<<dim3(4, n), 256, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a);
     else inner_k<<<dim3(8, n), 256, 0, AT(s)>>>(pool, (const Item*) items, uses, base, lat, ex, a);
     return (int) cudaGetLastError();
 }

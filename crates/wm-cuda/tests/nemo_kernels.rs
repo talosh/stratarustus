@@ -1235,16 +1235,32 @@ fn chunk_experts() {
         let mut pool = vec![0u8; n * k::slot_bytes(ff)];
         pool.chunks_exact_mut(k::slot_bytes(ff)).zip(&ex).for_each(|(p, e)| k::pack_expert(&e.0, &e.1, half * ff, ff, p));
         let (dp, dx, du, di, dw) = (dev(&pool), dev(&x), dev(&uses), dev(&items), dev(&w));
-        let (mut lh, mut e, mut a, mut out, mut y, mut ye) = (dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]), dev(&vec![0u32; t * 10 * ff / 2]), zeros(t * 10 * 768), dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]));
+        let (mut lh, mut e, mut a, mut out, mut y, mut ye) = (dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]), dev(&vec![0u32; t * 10 * k::inner_words()]), zeros(t * 10 * 768), dev(&vec![0u32; t * 384]), dev(&vec![0i32; t]));
         unsafe {
             k::lat(dx.as_ptr(), lh.as_mut_ptr(), e.as_mut_ptr(), t as i32).unwrap();
             for _ in 0..2 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, 0, word).unwrap() }
             synchronize().unwrap();
-            let by32 = out.to_vec().unwrap();
+            let (by32, plain) = (out.to_vec().unwrap(), a.to_vec().unwrap());
             let q = std::time::Instant::now();
             for _ in 0..10 { k::chunk_experts(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), a.as_mut_ptr(), out.as_mut_ptr(), ff as i32, ni, n64, word).unwrap() }
             synchronize().unwrap();
-            assert!(by32 == out.to_vec().unwrap(), "outputs by 32 and by 64 uses");
+            if k::soft() {   // the second time by lists of the inner values that are not zero (UR5K-61)
+                near("outputs by lists", &out.to_vec().unwrap(), &by32, 1e-4);
+                let (l, mut forms) = (a.to_vec().unwrap(), [0, 0]);
+                for u in 0..uses.len() {
+                    let (l, v) = (&l[u * k::inner_words()..][..k::inner_words()], &plain[u * ff / 2..][..ff / 2]);
+                    for t in 0..ff / 128 {
+                        let v: Vec<u32> = v[64 * t..][..64].iter().flat_map(|w| [w & 0xffff, w >> 16]).collect();
+                        let some: Vec<u32> = (0..128).filter(|&c| v[c as usize] != 0).map(|c| c << 24 | v[c as usize]).collect();
+                        assert_eq!(l[ff / 2 + t], some.len() as u32 | v.iter().max().unwrap() << 16, "head of use {u}, tile {t}");
+                        assert!(if some.len() > 64 { l[64 * t..][..64] == plain[u * ff / 2 + 64 * t..][..64] } else { l[64 * t..][..some.len()] == some[..] }, "list of use {u}, tile {t}");
+                        forms[(some.len() > 64) as usize] += 1;
+                    }
+                }
+                println!("{} lists, {} tiles as they were", forms[0], forms[1]);
+            } else {
+                assert!(by32 == out.to_vec().unwrap(), "outputs by 32 and by 64 uses");
+            }
             assert_eq!(late.as_slice()[0], 0);
             // a slot without an expert is reported, not followed (UR5K-40)
             for (big, room) in [(0, 1021), (n64, u32::MAX)] {
@@ -1259,7 +1275,7 @@ fn chunk_experts() {
             let mut alone = dev(&vec![7u32; t * 10 * ff / 2]);
             k::chunk_inner(dp.as_ptr(), di.as_ptr(), du.as_ptr(), 0, lh.as_ptr(), e.as_ptr(), alone.as_mut_ptr(), ni).unwrap();
             synchronize().unwrap();
-            assert!(alone.to_vec().unwrap() == a.to_vec().unwrap(), "inner values alone");
+            assert!(alone.to_vec().unwrap() == plain[..t * 10 * ff / 2], "inner values alone");
             println!("{} uses in {ni} items: {:.1} us an item", uses.len(), q.elapsed().as_secs_f64() * 1e5 / ni as f64);
             k::mix(out.as_ptr(), dw.as_ptr(), y.as_mut_ptr(), ye.as_mut_ptr(), t as i32).unwrap();
             synchronize().unwrap();

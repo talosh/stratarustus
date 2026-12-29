@@ -488,6 +488,10 @@ pub fn chunks() -> bool {
 pub fn soft() -> bool {
     unsafe { sys::nemo_soft() != 0 }
 }
+/// Words of a use's inner values in what `chunk_experts` works in: without tensor cores there is a head behind them (kernels/soft4.cuh).
+pub fn inner_words() -> usize {
+    if soft() { 1040 } else { 1024 }
+}
 /// Tests: which of two ways to take now (`WM_TRIAL=FILE`, nemo_chunk.cu); 0 in service.
 pub fn trial() -> i32 {
     unsafe { sys::nemo_trial() }

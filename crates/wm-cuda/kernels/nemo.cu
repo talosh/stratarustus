@@ -448,6 +448,7 @@ __global__ void __launch_bounds__(32) gdp_seq_k(const float* __restrict__ u, int
     float4* p = (float4*) (bank + at0);
     p[0] = make_float4(m[0], m[1], m[2], m[3]), p[1] = make_float4(m[4], m[5], m[6], m[7]);
 }
+#include "soft_gdp.cuh"
 // o = o silu(gate), normalised per head
 __global__ void __launch_bounds__(64) gdp_norm_k(float* __restrict__ o, const float* __restrict__ z, int ld, const float* __restrict__ w, int nh, int t, float eps) {
     __shared__ float sh[8];
@@ -1228,7 +1229,8 @@ int nemo_gdp_chunk(float* u, int ld, const float* conv, float* cbank, const floa
     const int c = nh * (DK + HH * DK + HH * DV);
     conv_k<<<blocks(c, 256), 256, 0, AT(s)>>>(u, ld, conv, cbank, step, c, t);
     gdp_prep_k<<<dim3(nh, t), DK, 0, AT(s)>>>(u, ld, alpha, beta, a, dt, aux, nh);
-    gdp_seq_k<<<dim3(nh, DV / 2), 32, 0, AT(s)>>>(u, ld, aux, sbank, step, o, nh, t);
+    if (nemo_soft() && nemo_trial() != 1) gdp_seq4_k<<<dim3(nh, DV / 8), 128, 0, AT(s)>>>(u, ld, aux, sbank, step, o, nh, t);
+    else gdp_seq_k<<<dim3(nh, DV / 2), 32, 0, AT(s)>>>(u, ld, aux, sbank, step, o, nh, t);
     return nemo_gdp_norm(o, gate, ld, norm, nh, t, eps, s);
 }
 // `n` words from page-locked host memory, read by the shader: a DMA copy would queue behind every expert copy already issued

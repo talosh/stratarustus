@@ -2,6 +2,7 @@
 //! nemo_kl --texts FILE [--sets 'A=1 B=2;C=3'] [--dump FILE] SHARDS.. DRAFTER.gguf
 //!   FILE: a text a line, "name from id id ..": the tokens before `from` are read in chunks, every position after is scored. An empty setting is the default
 //!   again: the noise of the engine itself (an expert rounds differently on the CPU and on the cards). `--dump`: KL and both log-likelihoods of every position (f32).
+//!   Two settings of its own, which load nothing again: `TRIAL=1` writes the number into the file WM_TRIAL names (two ways within one load), `WINDOWS=1` reads the tokens before `from` in windows.
 //! nemo_kl --make FILE --gen N [--temp T] [--seed N] --prompts FILE SHARDS.. DRAFTER.gguf
 //!   writes replies of the default model to "name id id .." lines as such a file, sampled at temperature T.
 //! The matrices are loaded again for every setting, so WM_NEMO_SLOTS must leave room for a second copy (~3.3 GB a card). VRAM settings do not matter here.
@@ -102,12 +103,17 @@ fn main() -> Result<(), String> {
         return std::fs::write(&out, o).map_err(|e| format!("{out}: {e}"));
     }
     let texts = lines(&texts.ok_or("--texts")?)?;
-    let score = |en: &Nemo| -> Result<Vec<Vec<f32>>, String> {
+    let score = |en: &Nemo, windows: bool| -> Result<Vec<Vec<f32>>, String> {
         let mut all = vec![];
         for (_, t) in &texts {
             let (from, ids) = (t[0] as usize, &t[1..]);
             let mut st = en.new_state(8192)?;
-            if from > 0 { en.read(&mut st, &ids[..from], 4096)?; }
+            if windows {
+                for w in ids[..from].chunks(WIN) {
+                    en.window(&mut st, w, Ask::default())?;
+                    st.keep(w.len());
+                }
+            } else if from > 0 { en.read(&mut st, &ids[..from], 4096)?; }
             // the last token has no successor to score
             for w in ids[from..ids.len() - 1].chunks(WIN) {
                 let g = en.window(&mut st, w, Ask { best: true, logits: true, ..Ask::default() })?;
@@ -120,16 +126,20 @@ fn main() -> Result<(), String> {
         Ok(all)
     };
     let t = Instant::now();
-    let base = score(&en)?;
+    let trial = |n: &str| std::env::var("WM_TRIAL").map_or(Ok(()), |f| std::fs::write(&f, n).map_err(|e| format!("{f}: {e}")));
+    trial("0")?;
+    let base = score(&en, false)?;
     let next: Vec<Vec<usize>> = texts.iter().flat_map(|(_, t)| { let (from, ids) = (t[0] as usize, &t[1..]); (from..ids.len() - 1).collect::<Vec<_>>().chunks(WIN).map(|w| w.iter().map(|i| ids[i + 1] as usize).collect()).collect::<Vec<_>>() }).collect();
     println!("default: {} positions in {:.0} s", next.iter().map(|w| w.len()).sum::<usize>(), t.elapsed().as_secs_f64());
     let mut out: Vec<f32> = vec![];
     for set in sets.split(';') {
         let t = Instant::now();
-        let vars: Vec<(&str, &str)> = set.split_whitespace().filter_map(|v| v.split_once('=')).collect();
+        let (own, vars): (Vec<_>, Vec<_>) = set.split_whitespace().filter_map(|v| v.split_once('=')).partition(|v| v.0 == "TRIAL" || v.0 == "WINDOWS");
+        let of = |k: &str| own.iter().find(|v| v.0 == k).map_or("0", |v| v.1);
+        trial(of("TRIAL"))?;
         vars.iter().for_each(|(k, v)| std::env::set_var(k, v));
         if !vars.is_empty() { en.reload()? }
-        let got = score(&en)?;
+        let got = score(&en, of("WINDOWS") != "0")?;
         let mut pos: Vec<Vec<Pos>> = vec![vec![]; got.len()];
         let n = got.len().div_ceil(20).max(1);
         std::thread::scope(|t| for (((o, g), b), x) in pos.chunks_mut(n).zip(got.chunks(n)).zip(base.chunks(n)).zip(next.chunks(n)) {
