@@ -979,7 +979,7 @@ impl Reader<'_> {
         }
         v[3 * old..][..3].copy_from_slice(&[(pos - pairs) as i32, 0, 0]);
         let at = 3 * steps(n, run);
-        v[at..].iter_mut().zip(toks).for_each(|(o, &t)| *o = t as i32);
+        v[at..].iter_mut().zip(toks).enumerate().for_each(|(i, (o, &t))| *o = vid(&st.pics, pos + i, t));
         for (r, o) in v[at + n..][..pairs].iter_mut().enumerate() {
             *o = *st.last.get(r + 1).filter(|_| r + 1 < pairs).unwrap_or(&toks[0]) as i32;
         }

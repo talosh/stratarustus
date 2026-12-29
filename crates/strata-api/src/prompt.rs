@@ -250,7 +250,7 @@ pub fn order_messages(messages: &[Message]) -> Vec<&Message> {
 
 /// A message's content as text, with a picture (`{"type":"image","source":S}`) as the template's marker: the text, where the markers are in it,
 /// and the pictures' sources.
-fn content_text(value: &Value) -> Result<(String, Vec<Range<usize>>, Vec<String>), &'static str> {
+pub(crate) fn content_text(value: &Value) -> Result<(String, Vec<Range<usize>>, Vec<String>), &'static str> {
     if let Value::Array(parts) = value {
         if parts.iter().any(|p| p["type"] == "image") {
             let (mut out, mut spans, mut sources) = (String::new(), Vec::new(), Vec::new());

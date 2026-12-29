@@ -237,12 +237,14 @@ impl Drop for TpCheckpoint {
 pub struct ImgRows {
     /// absolute cell -> row index into `rows`
     pub cells: std::collections::HashMap<usize, usize>,
-    /// [rows][D]
+    /// [rows][d]
     pub rows: Vec<f32>,
+    /// values in a row: the text model's width
+    pub d: usize,
 }
 impl ImgRows {
     pub fn row(&self, cell: usize) -> Option<&[f32]> {
-        self.cells.get(&cell).map(|&r| &self.rows[r * D..(r + 1) * D])
+        self.cells.get(&cell).map(|&r| &self.rows[r * self.d..(r + 1) * self.d])
     }
 }
 

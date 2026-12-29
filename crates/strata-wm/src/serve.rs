@@ -1059,7 +1059,7 @@ struct Server<'a> {
     spans: Vec<crate::vision::Span>,
     /// V1: --vision given and the engine takes pictures
     vision: bool,
-    pad: u32,
+    layout: crate::vision::Layout,
     /// Q6F-I1: checkpoints of `st` (oldest first, at most `ckpt_keep()`), each valid while `resident` keeps its prefix
     ckpts: Vec<wm_engine::TpCheckpoint>,
     max_ctx: usize,
@@ -1142,7 +1142,7 @@ impl Server<'_> {
             }
             Some(f) => {
                 let cells = self.max_ctx.div_ceil(4) * 4;
-                match crate::vision::read_sve(f).and_then(|p| crate::vision::place(&q.ids, self.pad, p, &q.img_keys, cells)) {
+                match crate::vision::read_sve(f, self.layout.width).and_then(|p| crate::vision::place(&q.ids, self.layout, p, &q.img_keys, cells)) {
                     Ok(p) => Some(p),
                     Err(e) => {
                         self.out.line(&format!("ERR {e}"));
@@ -1226,7 +1226,7 @@ impl Server<'_> {
         let req_spans = req_spans.clone();
         match placed {
             Some(p) => {
-                eprintln!("[serve] GENI: {} picture(s), {} picture rows", p.spans.len(), p.rows.rows.len() / crate::vision::D);
+                eprintln!("[serve] GENI: {} picture(s), {} picture rows", p.spans.len(), p.rows.rows.len() / p.rows.d);
                 self.en.set_mrope(self.st.as_mut().unwrap(), Some(&p.table))?;
                 self.en.set_images(self.st.as_mut().unwrap(), Some(p.rows))?;
             }
@@ -1251,7 +1251,7 @@ impl Server<'_> {
             pieces.push((a, n - 1, false));
         }
         // T028: no picture cell among a..b (windows read token embeddings only)
-        let pad = self.pad;
+        let pad = self.layout.pad;
         let text_only = |a: usize, b: usize| !has_img || !q.ids[a..b].contains(&pad);
         // T028c: tokens held back for the window that also gives the first answer token
         let mut tail = 0usize;
@@ -1775,9 +1775,9 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         let _ = tx.send(Ctl::Eof);
     });
     let vision = vision && en.images_ok();
-    let pad = crate::vision::image_pad(&ggufs);
+    let layout = if matches!(en, AnyEngine::Nemo(_)) { crate::vision::Layout::NEMO } else { crate::vision::Layout::qwen(&ggufs) };
     if vision {
-        eprintln!("[strata-wm] pictures on: GENI embeddings (strata-vision SVE1), image pad {pad}, M-RoPE");
+        eprintln!("[strata-wm] pictures on: GENI embeddings (strata-vision SVE1), image pad {}, rows of {} values", layout.pad, layout.width);
     }
     let mut s = Server {
         en,
@@ -1785,7 +1785,7 @@ pub fn serve(args: &[String]) -> Result<(), String> {
         resident: vec![],
         spans: vec![],
         vision,
-        pad,
+        layout,
         ckpts: vec![],
         max_ctx,
         mtp,

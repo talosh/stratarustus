@@ -6,7 +6,7 @@
 //
 // The tags are control tokens. In a reply the tokenizer hands them over as single private-use characters (`piece`), so the same words written as ordinary text (a
 // file about this very format) stay text; in a prompt they are plain wherever they come from a message.
-use crate::prompt::{json_text, order_messages, text, Message, Prompt, Role, ToolCall};
+use crate::prompt::{content_text, json_text, order_messages, text, Message, Prompt, Role, ToolCall};
 use crate::tokenizer::Tokenizer;
 use crate::toolparse::{new_call_id, Call, Ev, Parser};
 use serde_json::{json, Map, Value};
@@ -68,13 +68,32 @@ fn arguments(v: &Value) -> String {
     }
 }
 
+/// A user's message or a tool's result, its pictures as `[IMG]` (the one special token the content may stand for; typed out by someone it stays text). `after_text`: a blank line before it.
+/// Returns whether anything was said.
+fn say(tokenizer: &Tokenizer, p: &mut Prompt, content: &Value, after_text: bool) -> Result<bool, &'static str> {
+    let (raw, marks, sources) = content_text(content)?;
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    let (mut out, mut pictures, mut done) = (String::from(if after_text { "\n\n" } else { "" }), Vec::new(), 0);
+    for m in marks {
+        out.push_str(&raw[done..m.start]);
+        pictures.push(out.len()..out.len() + IMG.len());
+        out.push_str(IMG);
+        done = m.end;
+    }
+    out.push_str(&raw[done..]);
+    p.literal(tokenizer, &out, |_, span| pictures.iter().any(|m| m.start <= span.start && span.end <= m.end));
+    p.images.extend(sources);
+    Ok(true)
+}
+
+/// where a picture stands in a prompt; `chat::expand_pictures` makes it the picture's grid
+pub const IMG: &str = "[IMG]";
+
 pub fn render(tokenizer: &Tokenizer, messages: &[Message], tools: &[Value], effort: &str, preserve: bool) -> Result<Prompt, &'static str> {
     let mut p = Prompt { text: "<s>".into(), plain: Vec::new(), images: Vec::new() };
     let put = |p: &mut Prompt, s: &str| p.literal(tokenizer, s, |_, _| false);
-    let has_picture = |m: &Message| m.content.as_array().is_some_and(|a| a.iter().any(|x| x["type"] == "image"));
-    if messages.iter().any(has_picture) {
-        return Err("this model reads no pictures on this server");
-    }
     let messages = order_messages(messages);
     // a system message that is not the first is the user's, as for the other models: the conversation's beginning stays what it was
     let role = |i: usize| match messages[i].role {
@@ -126,17 +145,14 @@ pub fn render(tokenizer: &Tokenizer, messages: &[Message], tools: &[Value], effo
             Role::User => {
                 p.text.push_str("[INST]");
                 for m in &messages[at..end] {
-                    let s = text(&m.content, false)?;
-                    if !s.is_empty() {
-                        put(&mut p, &if after_text { format!("\n\n{s}") } else { s });
-                        after_text = true;
-                    }
+                    after_text |= say(tokenizer, &mut p, &m.content, after_text)?;
                 }
                 p.text.push_str("[/INST]");
             }
             Role::Tool => {
                 p.text.push_str("[TOOL_RESULTS]");
-                put(&mut p, &text(&messages[at].content, false)?);
+                // the model's template has no pictures in results: they stand where a user's would
+                say(tokenizer, &mut p, &messages[at].content, false)?;
                 p.text.push_str("[/TOOL_RESULTS]");
             }
             _ => {

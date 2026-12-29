@@ -57,6 +57,16 @@ const XBEST: usize = 4 * WIN;
 const XCHG: usize = XSUMS * XSUM + 2 * XLAT + XBEST;
 /// Which of the drafter's catch-up rows is the last real one.
 const PICK: usize = TOKENS + WIN;
+/// rows of pictures the embedding table has room for behind the vocabulary (`set_images`): 16,384 are 98 MB of page-locked memory
+const PICTURE_ROWS: usize = 16384;
+
+/// what `embed` reads for the token of a cell: its picture's row, else the token's
+fn vid(pics: &std::collections::HashMap<usize, u32>, cell: usize, tok: u32) -> i32 {
+    if pics.is_empty() {
+        return tok as i32;
+    }
+    pics.get(&cell).copied().unwrap_or(tok) as i32
+}
 /// `Ask::within`, an f32.
 const WITHIN: usize = PICK + 1;
 /// (position, 0, bank to start from) of the second conversation in a window.
@@ -170,6 +180,8 @@ pub struct Nemo<'a> {
     /// what reading prompts keeps; the first field, since its threads use the tier's memory
     kit: Mutex<Vec<chunk::Kit>>,
     _files: &'a [GgufFile],
+    /// the next free slot behind the vocabulary of `emb` (a ring)
+    picture_next: Mutex<usize>,
     /// the token embeddings, read by the cards
     emb: PinnedHost<u16>,
     devs: [i32; 2],
@@ -671,6 +683,8 @@ pub struct State {
     /// views into the loan
     side: [Side; 2],
     loan: Option<tier::Loan>,
+    /// pictures of the prompt being read: cell -> the id under which `embed` finds its row
+    pics: std::collections::HashMap<usize, u32>,
     /// parked: what each card held; there is no loan then
     aside: Option<[Vec<u8>; 2]>,
     ints: PinnedHost<i32>,
@@ -930,7 +944,8 @@ impl<'a> Nemo<'a> {
         if ty != BF16 {
             return Err("token_embd.weight: not BF16".into());
         }
-        let mut emb = PinnedHost::new(VOCAB * DIM).map_err(e)?;
+        // behind the vocabulary: the rows of pictures (`set_images`)
+        let mut emb = PinnedHost::new((VOCAB + PICTURE_ROWS) * DIM).map_err(e)?;
         emb.as_mut_slice().iter_mut().zip(raw.chunks_exact(2)).for_each(|(o, b)| *o = u16::from_le_bytes([b[0], b[1]]));
         Card::share(&cards, devs, peer)?;
         let names = Mutex::new(names::Names::new(cards[0].head.extra())?);
@@ -941,7 +956,7 @@ impl<'a> Nemo<'a> {
         }
         let ballast = |c: usize| { cu::set_device(devs[c]).map_err(e)?; k::Ballast::wanted().map_err(e) };
         let ballast = [ballast(0)?, ballast(1)?];
-        Ok(Nemo { _files: files, ferry: talk::Ferry::new()?, ballast, kit: Mutex::new(vec![]), names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, quiet, slots, fork: cu::turing("WM_NEMO_FORK") })
+        Ok(Nemo { picture_next: Mutex::new(0), _files: files, ferry: talk::Ferry::new()?, ballast, kit: Mutex::new(vec![]), names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, quiet, slots, fork: cu::turing("WM_NEMO_FORK") })
     }
     /// Loads everything but the experts again, after a setting that changes the matrices. Needs room for a second copy; conversations from before must be gone.
     pub fn reload(&mut self) -> R<()> {
@@ -974,6 +989,29 @@ impl<'a> Nemo<'a> {
         Ok((two, loan))
     }
     /// An empty conversation of up to `most` tokens. It takes room for few and grows (`grow`): what it does not need holds experts.
+    /// Pictures of the prompt about to be read (None: none). Their rows go behind the vocabulary of the embedding table, and a picture cell's token is read from there; everything else, the
+    /// ids the engine and the server keep included, stays as with text. The table's picture part is a ring: a conversation needs its rows only while its prompt is read.
+    pub fn set_images(&self, st: &mut State, img: Option<crate::tp::ImgRows>) -> R<()> {
+        st.pics.clear();
+        let Some(img) = img else { return Ok(()) };
+        if img.d != DIM {
+            return Err(format!("pictures of width {}, the model's is {DIM}", img.d));
+        }
+        let rows = img.rows.len() / DIM;
+        if rows > PICTURE_ROWS {
+            return Err(format!("the prompt's pictures have {rows} rows, at most {PICTURE_ROWS} are taken"));
+        }
+        let mut next = self.picture_next.lock().unwrap();
+        if *next + rows > PICTURE_ROWS {
+            *next = 0;
+        }
+        // SAFETY: `emb` holds PICTURE_ROWS rows behind the vocabulary; only this function writes there, one caller at a time (the lock), and no card reads a slot that no prompt names
+        let at = unsafe { std::slice::from_raw_parts_mut((self.emb.as_slice().as_ptr() as *mut u16).add((VOCAB + *next) * DIM), rows * DIM) };
+        at.iter_mut().zip(&img.rows).for_each(|(o, &v)| *o = (rf::bf(v).to_bits() >> 16) as u16);
+        st.pics = img.cells.iter().map(|(&cell, &row)| (cell, (VOCAB + *next + row) as u32)).collect();
+        *next += rows;
+        Ok(())
+    }
     pub fn new_state(&self, most: usize) -> R<State> {
         let cap = roomy(0, most);
         let (side, loan) = self.sides(cap)?;
@@ -984,7 +1022,7 @@ impl<'a> Nemo<'a> {
         };
         let m = self.moe.len() + DRAFTS;
         let host = |n: usize| PinnedHost::new(n).map_err(e);
-        Ok(State {
+        Ok(State { pics: Default::default(), 
             piece: None,
             graphs: vec![],
             side,
@@ -1333,7 +1371,7 @@ impl<'a> Nemo<'a> {
         v[PAIRS + pairs..TOKENS].fill(0);
         v[PICK] = pairs.max(1) as i32 - 1;
         v[WITHIN] = if t.ask.within > 0.0 { t.ask.within } else { f32::INFINITY }.to_bits() as i32;
-        v[TOKENS..].iter_mut().zip(given).for_each(|(o, &t)| *o = t as i32);
+        v[TOKENS..].iter_mut().zip(given).enumerate().for_each(|(i, (o, &t))| *o = vid(&st.pics, st.pos + i, t));
         if let Some(t) = &mut st.trace {
             t.push(vec![]);
         }
@@ -1397,7 +1435,7 @@ impl<'a> Nemo<'a> {
                 let start = [at[0], 0, at[2]];
                 let v = a.st.ints.as_mut_slice();
                 v[GUEST..][..3].copy_from_slice(&start);
-                v[TOKENS + rows..].iter_mut().zip(&y.tokens).for_each(|(o, &t)| *o = t as i32);
+                v[TOKENS + rows..].iter_mut().zip(&y.tokens).enumerate().for_each(|(i, (o, &t))| *o = vid(&b.st.pics, b.st.pos + i, t));
                 (ask.best, ask.logits) = (ask.best || b.ask.best, ask.logits || b.ask.logits);
                 // lists as deep as either wants them
                 let within = if a.ask.top == 0 { b.ask.within } else if b.ask.top == 0 { a.ask.within } else if a.ask.within > 0.0 && b.ask.within > 0.0 { a.ask.within.max(b.ask.within) } else { 0.0 };
@@ -1415,7 +1453,8 @@ impl<'a> Nemo<'a> {
                 w.insert(0, rows as u16);
             }
             // the model's graph copies these once more; the drafter's have had what they need of them
-            st.ints.as_mut_slice()[TOKENS..].iter_mut().zip(&x.tokens).for_each(|(o, &t)| *o = t as i32);
+            let (pics, pos) = (&st.pics, st.pos);
+            st.ints.as_mut_slice()[TOKENS..].iter_mut().zip(&x.tokens).enumerate().for_each(|(i, (o, &t))| *o = vid(pics, pos + i, t));
             if st.taps.is_some() {
                 for s in st.side.iter_mut().filter(|s| s.taps_h.as_slice().len() == 1) {
                     s.taps_h = PinnedHost::new(BLOCKS * WIN * STREAMS * DIM).map_err(e)?;

@@ -1189,23 +1189,30 @@ impl<'a> AnyEngine<'a> {
     /// V1: whether this engine can take pictures (the H2 engine with chunked prefill: the prompt rows are staged on
     /// the host, where picture rows replace token embeddings)
     pub fn images_ok(&self) -> bool {
-        matches!(self, AnyEngine::Tp(en) if en.chunked_prefill_on())
+        match self {
+            AnyEngine::Tp(en) => en.chunked_prefill_on(),
+            AnyEngine::Nemo(_) => true,
+            _ => false,
+        }
     }
     /// V1: picture rows for the next prompt pass (None: text only)
     pub fn set_images(&self, st: &mut AnyState, img: Option<ImgRows>) -> R<()> {
-        match st {
-            AnyState::Tp(s) => {
+        match (self, st) {
+            (_, AnyState::Tp(s)) => {
                 s.img = img.map(std::sync::Arc::new);
                 Ok(())
             }
+            (AnyEngine::Nemo(en), AnyState::Nemo(s)) => en.set_images(s, img),
             _ if img.is_none() => Ok(()),
-            _ => Err("pictures need the H2 engine".into()),
+            _ => Err("this engine takes no pictures".into()),
         }
     }
     /// V1: the M-RoPE (t, h, w) table of cells 0.. (None: the identity, text)
     pub fn set_mrope(&self, st: &mut AnyState, tab: Option<&[i32]>) -> R<()> {
         match (self, st) {
             (AnyEngine::Tp(en), AnyState::Tp(s)) => en.set_mrope(s, tab),
+            // NemoChonk's positions are the cells themselves, pictures or not
+            (AnyEngine::Nemo(_), _) => Ok(()),
             _ if tab.is_none() => Ok(()),
             _ => Err("pictures need the H2 engine".into()),
         }

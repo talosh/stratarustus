@@ -320,7 +320,13 @@ pub fn start(text: &str, path: &Path, launch_dir: &Path, host: Option<&str>, por
     }
     let vision = cfg.get("vision").filter(|v| v.is_object());
     // the engine's `--vision` is added when the reader has started (main), as in the plain form
-    if vision.is_some_and(|v| v["gpu"] == true) && !engine.iter().any(|a| a == "--vram-reserve-mib") {
+    // (a reader on a card of its own takes nothing from the engine's)
+    let apart = vision.and_then(|v| v["cuda_device"].as_i64()).is_some_and(|d| match cfg.get("gpu") {
+        Some(Value::Array(a)) => !a.is_empty() && a.iter().all(|g| g.as_i64().is_some_and(|g| g != d)),
+        Some(g) => g.as_i64().is_some_and(|g| g != d),
+        None => false,
+    });
+    if vision.is_some_and(|v| v["gpu"] == true) && !apart && !engine.iter().any(|a| a == "--vram-reserve-mib") {
         engine.extend(["--vram-reserve-mib".into(), "700".into()]);
     }
     let gpus: Vec<String> = match cfg.get("gpu") {

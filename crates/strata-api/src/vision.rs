@@ -97,7 +97,7 @@ struct Inner {
     reader: Option<Reader>,
     on_cpu: bool,
     /// oldest first: (key, embeddings file, image tokens)
-    cache: Vec<(String, PathBuf, usize)>,
+    cache: Vec<(String, PathBuf, usize, usize)>,
 }
 
 pub struct Vision {
@@ -115,6 +115,8 @@ pub struct Encoded {
     pub key: String,
     pub path: PathBuf,
     pub tokens: usize,
+    /// picture rows are a grid this wide
+    pub nx: usize,
 }
 
 /// A request's combined embeddings file and the key of each picture in it (the engine's `GENI` line); the file goes with the last holder.
@@ -310,15 +312,15 @@ impl Vision {
         if let Some(i) = g.cache.iter().position(|c| c.0 == key) {
             let hit = g.cache.remove(i); // most recently used last
             g.cache.push(hit.clone());
-            return Ok(Encoded { key, path: hit.1, tokens: hit.2 });
+            return Ok(Encoded { key, path: hit.1, tokens: hit.2, nx: hit.3 });
         }
         self.ensure_started(&mut g).await?;
         let (img, out) = (self.dir.join(format!("{key}.img")), self.dir.join(format!("{key}.sve")));
         std::fs::write(&img, &data).map_err(|e| format!("the image could not be read ({e})"))?;
         let result = self.ask(&mut g, &key, data).await;
         let _ = std::fs::remove_file(&img); // #352: also when the encoder's pipe is gone
-        let tokens = result?;
-        g.cache.push((key.clone(), out.clone(), tokens));
+        let (tokens, nx) = result?;
+        g.cache.push((key.clone(), out.clone(), tokens, nx));
         let limit = self.cfg.max_tokens as usize;
         if limit != 0 && tokens > 4 * limit {
             eprintln!(
@@ -336,11 +338,11 @@ impl Vision {
                 None => break,
             }
         }
-        Ok(Encoded { key, path: out, tokens })
+        Ok(Encoded { key, path: out, tokens, nx })
     }
 
     /// `ENC <image> <out>`; the files are named relative to the reader's directory (#480). An image the reader cannot read is converted to PNG once.
-    async fn ask(&self, g: &mut Inner, key: &str, data: Vec<u8>) -> Result<usize, String> {
+    async fn ask(&self, g: &mut Inner, key: &str, data: Vec<u8>) -> Result<(usize, usize), String> {
         let what = "the image could not be read";
         let line_for = format!("ENC {key}.img {key}.sve\n");
         let mut line = self.exchange(g, &line_for, what).await?;
@@ -357,7 +359,9 @@ impl Vision {
                 if line.starts_with("ERR") { line[4.min(line.len())..].to_string() } else { "the vision encoder stopped".to_string() }
             ));
         }
-        line.split_whitespace().nth(1).and_then(|n| n.parse().ok()).ok_or_else(|| "the image could not be read: the vision encoder stopped".to_string())
+        // "OK <rows> <nx> <ny> <ms>"
+        let number = |i: usize| line.split_whitespace().nth(i).and_then(|n| n.parse::<usize>().ok());
+        number(1).zip(number(2)).ok_or_else(|| "the image could not be read: the vision encoder stopped".to_string())
     }
 
     async fn exchange(&self, g: &mut Inner, line: &str, what: &str) -> Result<String, String> {

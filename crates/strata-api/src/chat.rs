@@ -320,13 +320,25 @@ async fn expand_pictures(api: &Api, tokenizer: &Tokenizer, ids: Vec<u32>, images
         return Ok((ids, None));
     }
     let encoded = read_pictures(api, images).await?;
-    let pad = tokenizer.token_id("<|image_pad|>").ok_or_else(|| bad("the tokenizer has no <|image_pad|>"))?;
+    let id = |t: &str| tokenizer.token_id(t).ok_or_else(|| bad(format!("the tokenizer has no {t}")));
+    let pad = id(if tokenizer.nemo { crate::nemo::IMG } else { "<|image_pad|>" })?;
+    // NemoChonk: the picture's grid row by row, [IMG_BREAK] behind each row and [IMG_END] behind the last
+    let grid = if tokenizer.nemo { Some((id("[IMG_BREAK]")?, id("[IMG_END]")?)) } else { None };
     let mut out = Vec::with_capacity(ids.len() + encoded.iter().map(|e| e.tokens).sum::<usize>());
     let mut k = 0;
     for id in ids {
         if id == pad {
             let Some(e) = encoded.get(k) else { return Err(bad("the prompt and its images do not match")) };
-            out.extend(std::iter::repeat_n(pad, e.tokens));
+            match grid {
+                Some((brk, end)) => {
+                    for _ in 0..e.tokens / e.nx.max(1) {
+                        out.extend(std::iter::repeat_n(pad, e.nx));
+                        out.push(brk);
+                    }
+                    *out.last_mut().expect("rows") = end;
+                }
+                None => out.extend(std::iter::repeat_n(pad, e.tokens)),
+            }
             k += 1;
         } else {
             out.push(id);

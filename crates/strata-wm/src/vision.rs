@@ -39,7 +39,7 @@ pub struct Picture {
 }
 
 /// The pictures of one embeddings file, in prompt order (upstream's checks and messages).
-pub fn read_sve(path: &str) -> Result<Vec<Picture>, String> {
+pub fn read_sve(path: &str, width: usize) -> Result<Vec<Picture>, String> {
     let mut f = std::fs::File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
     let mut out = vec![];
     loop {
@@ -56,11 +56,11 @@ pub fn read_sve(path: &str) -> Result<Vec<Picture>, String> {
             break;
         }
         let h: Vec<i32> = hb.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        if got != 20 || h[0] != SVE1 || h[1] < 1 || h[2] < 1 || h[3] < 1 || h[2] as i64 * h[3] as i64 != h[1] as i64 || h[4] != D as i32 {
-            return Err(format!("bad embeddings file (expected strata-vision records of width {D})"));
+        if got != 20 || h[0] != SVE1 || h[1] < 1 || h[2] < 1 || h[3] < 1 || h[2] as i64 * h[3] as i64 != h[1] as i64 || h[4] != width as i32 {
+            return Err(format!("bad embeddings file (expected strata-vision records of width {width})"));
         }
         let n = h[1] as usize;
-        let mut b = vec![0u8; n * D * 4];
+        let mut b = vec![0u8; n * width * 4];
         f.read_exact(&mut b).map_err(|_| "short embeddings file".to_string())?;
         let rows = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         out.push(Picture { n, nx: h[2] as usize, ny: h[3] as usize, rows });
@@ -76,6 +76,23 @@ fn fnv1a(bytes: &[u8], mut h: u64) -> u64 {
     h
 }
 const FNV0: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// How a model's prompt holds a picture: `pad` marks the places that take a row of `width` values; `rows_end`: (the token behind each grid row, the one behind the last).
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub pad: u32,
+    pub width: usize,
+    pub rows_end: Option<(u32, u32)>,
+}
+
+impl Layout {
+    /// NemoChonk: [IMG] places, [IMG_BREAK] behind each row, [IMG_END] behind the last (mistral_common), 3072 values.
+    pub const NEMO: Layout = Layout { pad: 10, width: 3072, rows_end: Some((12, 13)) };
+
+    pub fn qwen(files: &[GgufFile]) -> Layout {
+        Layout { pad: image_pad(files), width: D, rows_end: None }
+    }
+}
 
 /// A picture's span in a prompt: cells [start, start + len) and its key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +112,8 @@ pub struct Placed {
 
 /// Places `pics` on the pad runs of `ids` (upstream generate.cpp, GENI): rows, spans and the position table of
 /// `cells` cells (the state's capacity: decode reads it past the prompt).
-pub fn place(ids: &[u32], pad: u32, pics: Vec<Picture>, keys: &[u64], cells: usize) -> Result<Placed, String> {
+pub fn place(ids: &[u32], layout: Layout, pics: Vec<Picture>, keys: &[u64], cells: usize) -> Result<Placed, String> {
+    let Layout { pad, width, rows_end } = layout;
     let n = ids.len();
     if n > cells {
         return Err(format!("prompt ({n} tokens) exceeds position table ({cells})"));
@@ -106,7 +124,7 @@ pub fn place(ids: &[u32], pad: u32, pics: Vec<Picture>, keys: &[u64], cells: usi
         table[c * 3 + 1] = h as i32;
         table[c * 3 + 2] = w as i32;
     };
-    let mut rows = ImgRows::default();
+    let mut rows = ImgRows { d: width, ..ImgRows::default() };
     let mut spans = vec![];
     let npics = pics.len();
     let (mut p, mut i, mut k) = (0usize, 0usize, 0usize);
@@ -119,7 +137,14 @@ pub fn place(ids: &[u32], pad: u32, pics: Vec<Picture>, keys: &[u64], cells: usi
         }
         let Some(im) = pics.get(k) else { return Err("the prompt has more images than the embeddings file".into()) };
         k += 1;
-        if i + im.n > n || ids[i..i + im.n].iter().any(|&t| t != pad) {
+        // NemoChonk's grid rows are each followed by a token of their own (kept as text); elsewhere the pads are one run
+        let len = if rows_end.is_some() { im.n + im.ny } else { im.n };
+        let fits = i + len <= n
+            && (0..len).all(|j| match rows_end {
+                Some((brk, end)) if j % (im.nx + 1) == im.nx => ids[i + j] == if j + 1 == len { end } else { brk },
+                _ => ids[i + j] == pad,
+            });
+        if !fits {
             return Err(format!("image {k} has {} rows but fewer <|image_pad|> tokens", im.n));
         }
         // what the prefix reuse compares: the grid and the server's key (else the rows)
@@ -130,16 +155,27 @@ pub fn place(ids: &[u32], pad: u32, pics: Vec<Picture>, keys: &[u64], cells: usi
         } else {
             fnv1a(&im.rows.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), h)
         };
-        spans.push(Span { start: i, len: im.n, key: h });
-        let base = rows.rows.len() / D;
+        spans.push(Span { start: i, len, key: h });
+        let base = rows.rows.len() / width;
         rows.rows.extend_from_slice(&im.rows);
-        for j in 0..im.n {
-            let (y, x) = (j / im.nx, j % im.nx);
-            put(i + j, p, p + y, p + x);
-            rows.cells.insert(i + j, base + j);
+        if rows_end.is_some() {
+            // positions are the cells themselves
+            for j in 0..len {
+                put(i + j, p + j, p + j, p + j);
+                if j % (im.nx + 1) != im.nx {
+                    rows.cells.insert(i + j, base + j - j / (im.nx + 1));
+                }
+            }
+            p += len;
+        } else {
+            for j in 0..im.n {
+                let (y, x) = (j / im.nx, j % im.nx);
+                put(i + j, p, p + y, p + x);
+                rows.cells.insert(i + j, base + j);
+            }
+            p += im.nx.max(im.ny);
         }
-        i += im.n;
-        p += im.nx.max(im.ny);
+        i += len;
     }
     if k != npics {
         return Err("the embeddings file has more images than the prompt".into());
@@ -183,12 +219,33 @@ mod tests {
         Picture { n: nx * ny, nx, ny, rows: vec![v; nx * ny * D] }
     }
 
+    fn lay(pad: u32) -> Layout {
+        Layout { pad, width: D, rows_end: None }
+    }
+
+    #[test]
+    fn nemo_rows_end_in_tokens_of_their_own() {
+        let l = Layout::NEMO;
+        // text, a picture of 3 x 2, text
+        let ids = [5, 10, 10, 10, 12, 10, 10, 10, 13, 6];
+        let pic = Picture { n: 6, nx: 3, ny: 2, rows: (0..6).flat_map(|r| vec![r as f32; l.width]).collect() };
+        let pl = place(&ids, l, vec![pic], &[3], 16).unwrap();
+        assert_eq!(pl.spans, vec![Span { start: 1, len: 8, key: pl.spans[0].key }]);
+        let row = |c: usize| pl.rows.row(c).map(|r| r[0]);
+        assert_eq!((0..10).map(row).collect::<Vec<_>>(), [None, Some(0.), Some(1.), Some(2.), None, Some(3.), Some(4.), Some(5.), None, None]);
+        assert_eq!(pl.table[9 * 3], 9);
+        for bad in [[5, 10, 10, 10, 13, 10, 10, 10, 13, 6], [5, 10, 10, 10, 12, 10, 10, 10, 12, 6], [5, 10, 10, 10, 10, 10, 10, 12, 13, 6]] {
+            let pic = Picture { n: 6, nx: 3, ny: 2, rows: vec![0.; 6 * l.width] };
+            assert!(place(&bad, l, vec![pic], &[3], 16).is_err());
+        }
+    }
+
     #[test]
     fn positions_follow_mtmd() {
         const P: u32 = 9;
         // text a b, picture 3x2, text c d
         let ids = [1, 2, P, P, P, P, P, P, 3, 4];
-        let pl = place(&ids, P, vec![pic(3, 2, 0.5)], &[], 16).unwrap();
+        let pl = place(&ids, lay(P), vec![pic(3, 2, 0.5)], &[], 16).unwrap();
         let at = |c: usize| (pl.table[c * 3], pl.table[c * 3 + 1], pl.table[c * 3 + 2]);
         assert_eq!(at(0), (0, 0, 0));
         assert_eq!(at(1), (1, 1, 1));
@@ -206,19 +263,19 @@ mod tests {
     #[test]
     fn errors_match_upstream() {
         const P: u32 = 9;
-        assert!(place(&[1, P, P, 2], P, vec![pic(3, 1, 0.)], &[], 8).err().unwrap().contains("fewer <|image_pad|>"));
-        assert!(place(&[1, P, 2], P, vec![], &[], 8).err().unwrap().contains("more images than the embeddings"));
-        assert!(place(&[1, 2], P, vec![pic(1, 1, 0.)], &[], 8).err().unwrap().contains("more images than the prompt"));
-        assert!(place(&[1, P], P, vec![pic(1, 1, 0.)], &[], 8).err().unwrap().contains("cannot end in an image"));
+        assert!(place(&[1, P, P, 2], lay(P), vec![pic(3, 1, 0.)], &[], 8).err().unwrap().contains("fewer <|image_pad|>"));
+        assert!(place(&[1, P, 2], lay(P), vec![], &[], 8).err().unwrap().contains("more images than the embeddings"));
+        assert!(place(&[1, 2], lay(P), vec![pic(1, 1, 0.)], &[], 8).err().unwrap().contains("more images than the prompt"));
+        assert!(place(&[1, P], lay(P), vec![pic(1, 1, 0.)], &[], 8).err().unwrap().contains("cannot end in an image"));
     }
 
     #[test]
     fn keys_decide_reuse() {
         const P: u32 = 9;
         let ids = [1, P, P, 2, 3];
-        let a = place(&ids, P, vec![pic(2, 1, 0.5)], &[7], 8).unwrap().spans;
-        let b = place(&ids, P, vec![pic(2, 1, 0.9)], &[7], 8).unwrap().spans; // same key, other bits: same picture
-        let c = place(&ids, P, vec![pic(2, 1, 0.5)], &[8], 8).unwrap().spans; // another picture
+        let a = place(&ids, lay(P), vec![pic(2, 1, 0.5)], &[7], 8).unwrap().spans;
+        let b = place(&ids, lay(P), vec![pic(2, 1, 0.9)], &[7], 8).unwrap().spans; // same key, other bits: same picture
+        let c = place(&ids, lay(P), vec![pic(2, 1, 0.5)], &[8], 8).unwrap().spans; // another picture
         assert_eq!(common_cells(5, &a, &b), 5);
         assert_eq!(common_cells(5, &a, &c), 1);
         assert_eq!(common_cells(5, &a, &[]), 1); // text-only request against a state that read a picture
@@ -226,8 +283,8 @@ mod tests {
         truncate(&mut t, 2);
         assert_eq!(common_cells(5, &t, &a), 1);
         // without keys the rows decide
-        let d = place(&ids, P, vec![pic(2, 1, 0.5)], &[], 8).unwrap().spans;
-        let e = place(&ids, P, vec![pic(2, 1, 0.6)], &[], 8).unwrap().spans;
+        let d = place(&ids, lay(P), vec![pic(2, 1, 0.5)], &[], 8).unwrap().spans;
+        let e = place(&ids, lay(P), vec![pic(2, 1, 0.6)], &[], 8).unwrap().spans;
         assert_eq!(common_cells(5, &d, &e), 1);
     }
 
@@ -244,10 +301,10 @@ mod tests {
             }
         }
         std::fs::write(&dir, &b).unwrap();
-        let p = read_sve(dir.to_str().unwrap()).unwrap();
+        let p = read_sve(dir.to_str().unwrap(), D).unwrap();
         assert_eq!((p.len(), p[0].n, p[0].nx, p[1].rows[0]), (2, 2, 2, 2.0));
         std::fs::write(&dir, &b[..b.len() - 4]).unwrap();
-        assert!(read_sve(dir.to_str().unwrap()).err().unwrap().contains("short"));
+        assert!(read_sve(dir.to_str().unwrap(), D).err().unwrap().contains("short"));
         let _ = std::fs::remove_file(&dir);
     }
 }
