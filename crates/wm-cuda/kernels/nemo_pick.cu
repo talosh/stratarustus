@@ -340,6 +340,34 @@ __global__ void __launch_bounds__(512, 1) bound_k(Way v, const int* __restrict__
         v.lim[t] = make_float4(x, y, from, to > from ? 1022.f / (to - from) : 0.f), v.cnt[t] = 0, v.ok[t] = 0;
     }
 }
+// The positions whose bits are set, in order, by a block of 256 threads
+__device__ __forceinline__ void in_order(const uint32_t* has, int* cnt, int words, int* __restrict__ out) {
+    const int id = threadIdx.x, lane = id & 31, wid = id >> 5;
+    // a run of positions a warp
+    const int run = (words + 255) / 256 * 32, a = min(words, wid * run), z = min(words, a + run);
+    int mine = 0;
+    for (int i = a + lane; i < z; i += 32) mine += __popc(has[i]);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mine += __shfl_xor_sync(0xffffffffu, mine, o);
+    __syncthreads();
+    if (lane == 0) cnt[wid] = mine;
+    __syncthreads();
+    int o = 0;
+#pragma unroll
+    for (int i = 0; i < 7; ++i) o += i < wid ? cnt[i] : 0;
+    for (int i = a; i < z; i += 32) {
+        uint32_t w = i + lane < z ? has[i + lane] : 0u;
+        const int p = __popc(w);
+        int q = p;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int u = __shfl_up_sync(0xffffffffu, q, d);
+            if (lane >= d) q += u;
+        }
+        for (int j = o + q - p; w; w &= w - 1) out[j++] = (i + lane) * 32 + __ffs(w) - 1;
+        o += __shfl_sync(0xffffffffu, q, 31);
+    }
+}
 // Row blockIdx.x's choice from its bits and its list. WORDS * 32: more positions than it sees
 template <int WORDS>
 __global__ void __launch_bounds__(256) pick_k(Way v, int P, int* __restrict__ sel, const int* __restrict__ at) {
@@ -415,30 +443,7 @@ __global__ void __launch_bounds__(256) pick_k(Way v, int P, int* __restrict__ se
         __syncthreads();
     }
     if (id == 0) v.ok[t] = 1;
-    // a run of positions a warp
-    const int run = (words + 255) / 256 * 32, a = min(words, wid * run), z = min(words, a + run);
-    int mine = 0;
-    for (int i = a + lane; i < z; i += 32) mine += __popc(has[i]);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) mine += __shfl_xor_sync(0xffffffffu, mine, o);
-    __syncthreads();
-    if (lane == 0) cnt[wid] = mine;
-    __syncthreads();
-    int o = 0;
-#pragma unroll
-    for (int i = 0; i < 7; ++i) o += i < wid ? cnt[i] : 0;
-    for (int i = a; i < z; i += 32) {
-        uint32_t w = i + lane < z ? has[i + lane] : 0u;
-        const int p = __popc(w);
-        int q = p;
-#pragma unroll
-        for (int d = 1; d < 32; d <<= 1) {
-            const int u = __shfl_up_sync(0xffffffffu, q, d);
-            if (lane >= d) q += u;
-        }
-        for (int j = o + q - p; w; w &= w - 1) out[j++] = (i + lane) * 32 + __ffs(w) - 1;
-        o += __shfl_sync(0xffffffffu, q, 31);
-    }
+    in_order(has, cnt, words, out);
 }
 // Rows that `pick_k` gave up: the K-th best score digit by digit, all scores anew for each; then those above it and the first of those equal to it
 template <bool SOFT>
@@ -568,9 +573,11 @@ __global__ void __launch_bounds__(512, 1) redo_k(const uint4* __restrict__ q, co
         }
     }
 }
+#include "soft_pick.cuh"
 }   // namespace
 extern "C" {
 int nemo_soft();
+int nemo_trial();
 // Sizes for t rows of at most `bound` keys: eights of rows a set, sets, the sample, the lists' length by how many scores lie between the bounds
 static void pick_sizes(int bound, int t, int* p, int* sets, int* sample, int* cap) {
     *p = t <= 8 && !nemo_soft() ? 1 : t <= 16 && !nemo_soft() ? 2 : 4, *sets = blocks(t, 8 * *p);
@@ -578,11 +585,27 @@ static void pick_sizes(int bound, int t, int* p, int* sets, int* sample, int* ca
     const float share = min(1.f, (float) K / bound), e = *sample * share, d = 10.f * sqrtf(e * (1.f - share)) + 8.f;
     *cap = min(max((int) (1.5f * d / *sample * bound) + 255, 1024) / 256 * 256, 8192);
 }
+// `soft_pick.cuh`: where everything lies in the scratch, and how many words that takes
+constexpr int DEEPEST = 196608;
+static size_t byte_way(uint32_t* tmp, int bound, int t, Way* v, Bytes* y, int* sets) {
+    int p;
+    pick_sizes(bound, t, &p, sets, &v->sample, &v->cap);
+    v->cap = min(v->cap + bound / 16384 * 256 + 256, 8192);   // those next to the bounds too
+    size_t at = 0;
+    auto take = [&](size_t words) { const size_t o = at; at += (words + 3) / 4 * 4; return tmp + o; };
+    y->keys = (uint4*) take((size_t) bound * 32), y->q = (uint4*) take((size_t) t * 128), y->rows = (Row4*) take((size_t) t * 8), v->lim = (float4*) take((size_t) t * 4);
+    v->flat = take((size_t) t * blocks(bound, 128) * 4), y->tally = (unsigned long long*) take((size_t) t * 2), v->list = (uint2*) take((size_t) t * max(v->sample, 2 * v->cap)), v->samp = (float*) v->list;
+    y->one = (float*) take(bound), v->cnt = (int*) take(t), v->ok = (int*) take(t), y->most = (int*) take(1), v->panels = blocks(bound, 16), v->bits = nullptr;
+    return at;
+}
 // words of scratch that `nemo_pick` wants
 size_t nemo_pick_words(int bound, int t) {
     int p, sets, S, cap;
     pick_sizes(bound, t, &p, &sets, &S, &cap);
-    return (size_t) sets * p * 2048 + (size_t) t * (IH + 4 + 2) + 32 + (size_t) sets * p * (blocks(bound, 16) + (nemo_soft() ? 8 : 0)) * 4 + (size_t) t * max(S, 2 * cap);
+    Way v;
+    Bytes y;
+    const size_t w = (size_t) sets * p * 2048 + (size_t) t * (IH + 4 + 2) + 32 + (size_t) sets * p * (blocks(bound, 16) + (nemo_soft() ? 8 : 0)) * 4 + (size_t) t * max(S, 2 * cap);
+    return nemo_soft() && bound <= DEEPEST ? max(w, byte_way(nullptr, bound, t, &v, &y, &sets)) : w;
 }
 static Way pick_way(uint32_t* tmp, int bound, int t, int most, int* p, int* sets, int** ex) {
     Way v;
@@ -597,6 +620,26 @@ static Way pick_way(uint32_t* tmp, int bound, int t, int most, int* p, int* sets
 // row. `most`: 0, or a limit for the lists (tests).
 int nemo_pick(const float* q, const float* w, const uint16_t* keys, int* sel, const int* pos, int bound, int t, int most, uint32_t* tmp, void* s) {
     if (bound <= K || t < 1 || bound > 262144) return (int) cudaErrorInvalidValue;
+    if (nemo_soft() && bound <= DEEPEST && nemo_trial() != 1 && !(nemo_trial() & 16)) {
+        Way v;
+        Bytes y;
+        int sets;
+        byte_way(tmp, bound, t, &v, &y, &sets);
+        if (most) v.cap = min(most, v.cap);
+        constexpr int TURNS = 8, FEW = 4;   // times 128 keys that a block takes
+        cudaMemsetAsync(y.most, 0, 4, (cudaStream_t) s);
+        key_bytes_k<<<blocks(bound, 16), 256, 0, AT(s)>>>((const uint4*) keys, y, bound);
+        query_bytes_k<<<t, 64, 0, AT(s)>>>(q, w, y);
+        seen4_k<true><<<dim3(blocks(v.sample, 128 * FEW), sets), 256, 0, AT(s)>>>(y, v, pos, t, FEW);
+        bound_k<<<t, 512, 0, AT(s)>>>(v, pos);
+        seen4_k<false><<<dim3(blocks(bound, 128 * TURNS), sets), 256, 0, AT(s)>>>(y, v, pos, t, TURNS);
+        if (bound <= 32768) choose_k<1024><<<t, 256, 0, AT(s)>>>(q, w, keys, y, v, sel, pos);
+        else if (bound <= 65536) choose_k<2048><<<t, 256, 0, AT(s)>>>(q, w, keys, y, v, sel, pos);
+        else if (bound <= 131072) choose_k<4096><<<t, 256, 0, AT(s)>>>(q, w, keys, y, v, sel, pos);
+        else choose_k<DEEPEST / 32><<<t, 256, 0, AT(s)>>>(q, w, keys, y, v, sel, pos);
+        redo_k<true><<<t, 512, 0, AT(s)>>>(nullptr, nullptr, w, keys, v, sel, pos, q);
+        return (int) cudaGetLastError();
+    }
     int p, sets, *ex;
     const Way v = pick_way(tmp, bound, t, most, &p, &sets, &ex);
     const uint4* qh = (const uint4*) tmp;

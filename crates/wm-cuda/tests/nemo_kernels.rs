@@ -522,11 +522,11 @@ fn keys_of_many_rows() {
     if !k::chunks() {
         return;
     }
-    const DEEP: usize = 70000;
+    const DEEP: usize = 150000;
     let ik = g.b((DEEP + 1024) * 128, 1.0);
     let di = dev(&u16s(&ik));
     let mut score = zeros(32 * (DEEP + 1024 + 3));
-    for (first, t) in [(0usize, 1024usize), (1500, 1024), (2030, 40), (2047, 1), (2048, 9), (4000, 17), (6100, 256), (12200, 255), (20001, 1000), (65500, 100), (DEEP, 33)] {
+    for (first, t) in [(0usize, 1024usize), (1500, 1024), (2030, 40), (2047, 1), (2048, 9), (4000, 17), (6100, 256), (12200, 255), (20001, 1000), (65500, 100), (70000, 33), (131000, 100), (DEEP, 70)] {
         let (iq, iw): (Vec<f32>, Vec<f32>) = (g.b(t * 512, 1.0), g.b(t * 4, 1.0).iter().map(|x| x.abs()).collect());
         let (dq, dw, n) = (dev(&iq), dev(&iw), first + t);
         if n <= 2048 {

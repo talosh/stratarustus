@@ -152,7 +152,12 @@ fn inner_words(n: usize) -> usize {
 }
 /// How many of `t` rows with up to `bound` positions `k::pick` takes at once in `words` words.
 fn picked(bound: usize, t: usize, words: usize) -> usize {
-    if k::pick_words(bound, t) <= words { t } else { (words / k::pick_words(bound, ROWS)).max(1) * ROWS }
+    if k::pick_words(bound, t) <= words {
+        return t;
+    }
+    // part of it goes by the positions, not by the rows
+    let (first, each) = (k::pick_words(bound, 32), k::pick_words(bound, 64) - k::pick_words(bound, 32));
+    if k::soft() && first <= words { 32 * (1 + (words - first) / each) } else { (words / k::pick_words(bound, ROWS)).max(1) * ROWS }
 }
 /// Words of a row on its way: at most DIM values of 16 bits and its exponent.
 const WIDE: usize = DIM / 2 + 1;

@@ -1865,9 +1865,10 @@ int nemo_narrow(int set) {
     static int v = [] { const char* e = getenv("WM_NEMO_BYTES"); return e ? atoi(e) & 3 : 0; }();
     if (set >= 0) v = set & 3;
     const int t = nemo_trial();
-    return !soft() ? 0 : t >= 8 && t < 12 ? t - 8 : v;
+    return !soft() ? 0 : t & 8 ? t & 3 : v;
 }
-// tests: the number in the file WM_TRIAL names, read anew every time, chooses between two ways within one load; 0 is what runs in service. Unset: nothing is read
+// tests: the number in the file WM_TRIAL names, read anew every time, chooses between two ways within one load; 0 is what runs in service. 1: the kernels from before UR5K-59
+// to 63; 16: `nemo_pick` from before UR5K-66; 8: `nemo_narrow`; the last two can be added. Unset: nothing is read
 int nemo_trial() {
     static const char* const f = getenv("WM_TRIAL");
     int v = 0;
