@@ -913,6 +913,7 @@ __global__ void __launch_bounds__(256) w1_k(bool ahead, const uint8_t* __restric
         xstore4((float*) (o + p), *(const float4*) &rec[l][p]);
     }
 }
+#include "soft1.cuh"
 // part [jobs][W2P][768] = one of W2P runs of columns times the inner values. Four in five of those are zero, their columns are not read. A thread has 8 rows, a word a column. It asks for
 // Q columns at once (NM105): a run's ~45 active ones then take four times the memory's latency; four of one group of 32 at a time took 16 times.
 constexpr int W2P = 8;
@@ -1161,6 +1162,7 @@ inline int blocks(int n, int b) { return (n + b - 1) / b; }
 }  // namespace
 
 extern "C" {
+int nemo_soft();   // nemo_chunk.cu
 int nemo_read(const float* h, const float* w, const float* norm, float* y, uint32_t* p, int t, float eps, void* s) {
     read_k<<<t, 256, 0, AT(s)>>>(h, w, norm, y, p, t, eps);
     return (int) cudaGetLastError();
@@ -1296,7 +1298,8 @@ int nemo_patch(int* table, const int* at, const int* v, int n, void* s) {
 int nemo_experts(const uint8_t* pool, const int* slot, const float* x, float* a, float* part, int ff, int t, const int* step, void* host, int card, int call, int* late, void* s) {
     const size_t half = half_bytes(ff);
     if (ff % 1024 || ff > 2048 || t * TOP > 256) return (int) cudaErrorInvalidValue;
-    w1_k<<<dim3(ff / 32, TOP * t), 256, 0, AT(s)>>>(false, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
+    if (nemo_soft()) w1_soft_k<<<dim3(ff / (32 * CH), TOP * t), 256, 0, AT(s)>>>(false, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
+    else w1_k<<<dim3(ff / 32, TOP * t), 256, 0, AT(s)>>>(false, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
     w2_k<<<dim3(W2P, TOP * t), 96, 0, AT(s)>>>(pool, half, slot, a, part, ff, late);
     return (int) cudaGetLastError();
 }
@@ -1309,7 +1312,8 @@ int nemo_weigh(const float* part, const int* slot, const float* w, float* y, int
 int nemo_ahead(const uint8_t* pool, const int* slot, const float* x, float* a, int ff, int t, const int* step, void* host, int card, int call, void* s) {
     const size_t half = half_bytes(ff);
     if (ff % 1024 || ff > 4096 || t * TOP > 256) return (int) cudaErrorInvalidValue;
-    w1_k<<<dim3(ff / 32, AHEAD), 256, 0, AT(s)>>>(true, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
+    if (nemo_soft()) w1_soft_k<<<dim3(ff / (32 * CH), AHEAD), 256, 0, AT(s)>>>(true, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
+    else w1_k<<<dim3(ff / 32, AHEAD), 256, 0, AT(s)>>>(true, pool, half, slot, x, a, ff, TOP * t, step, (uint4*) host, card, call);
     return (int) cudaGetLastError();
 }
 int nemo_gather(const float* ye, float* tx, const float* rx, int* late, int mark, const int* marks, const int* slot, const int* step, const int* ready, const float* miss, const float* norm, float* y, uint32_t* p, int t, float eps, void* s) {

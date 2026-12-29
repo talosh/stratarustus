@@ -1872,11 +1872,12 @@ int nemo_mul8(const uint32_t* w, const uint8_t* sc, float* y, int rows, uint32_t
     const By8 a = {(const uint4*) w, (const uint16_t*) sc, y, rows, base, round}, b = {(const uint4*) w2, (const uint16_t*) sc2, y2, rows2, base2, round2};
     const float4* e = (const float4*) in8_sums(p, k, t);
     if (soft()) {
-        const int g = blocks(rows, 32) + blocks(rows2, 32);
+        const int many = rows + rows2 >= 8192 ? 4 : 1, g = blocks(rows, 32 * many) + blocks(rows2, 32 * many);
         for (int r = 0; r < t;) {
             const int c = min(4, t - r);
-#define M8(T, K) mul8_soft_k<T, K><<<g, 512, 0, AT(s)>>>(a, b, (const uint4*) p, (const float*) e, k, r)
-            if (k > 3072) c == 1 ? M8(1, 6144) : c == 2 ? M8(2, 6144) : c == 3 ? M8(3, 6144) : M8(4, 6144);
+#define M8(T, K) mul8_soft_k<T, K><<<g, 512, 0, AT(s)>>>(a, b, (const uint4*) p, (const float*) e, k, r, many)
+            if (k > 3072 && c == 4) mul8_wide_k<<<blocks(rows, 32) + blocks(rows2, 32), 512, 0, AT(s)>>>(a, b, (const uint4*) p, (const float*) e, k, r);
+            else if (k > 3072) c == 1 ? M8(1, 6144) : c == 2 ? M8(2, 6144) : M8(3, 6144);
             else c == 1 ? M8(1, 3072) : c == 2 ? M8(2, 3072) : c == 3 ? M8(3, 3072) : M8(4, 3072);
 #undef M8
             r += c;

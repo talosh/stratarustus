@@ -941,7 +941,7 @@ impl<'a> Nemo<'a> {
         }
         let ballast = |c: usize| { cu::set_device(devs[c]).map_err(e)?; k::Ballast::wanted().map_err(e) };
         let ballast = [ballast(0)?, ballast(1)?];
-        Ok(Nemo { _files: files, ferry: talk::Ferry::new()?, ballast, kit: Mutex::new(vec![]), names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, quiet, slots, fork: cu::turing("WM_NEMO_FORK") })
+        Ok(Nemo { _files: files, ferry: talk::Ferry::new()?, ballast, kit: Mutex::new(vec![]), names, emb, devs, cap, peer, cards, moe, tables, tier: Mutex::new(tier), second: Launcher::new(devs[1]), pool, quiet, slots, fork: cu::on("WM_NEMO_FORK") })
     }
     /// Loads everything but the experts again, after a setting that changes the matrices. Needs room for a second copy; conversations from before must be gone.
     pub fn reload(&mut self) -> R<()> {

@@ -2,15 +2,7 @@
 // A code becomes a signed byte by a table in two registers (PRMT), already times 2^(3 - d) for its step's distance d: at most 12 * 8 = 96. DP2A adds two products of such bytes and
 // activations of 16 bits. The sums stay integers to the end: no activation loses more than half of 2^-14 of its row's largest, the row 1.1e-3 of its norm at the very worst.
 #pragma once
-__device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t c) {   // unlike `__byte_perm`, sure to give a byte's sign eight times where a nibble of c has its high bit
-    uint32_t r;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
-    return r;
-}
-struct Tab4 { uint32_t lo, hi; };
-__device__ __forceinline__ Tab4 tab4(uint32_t d) { return {0x03020100u << (3u - d), 0x0c080604u << (3u - d)}; }   // d <= 3
-// the values of the four codes in v's low half. All bytes of the table are positive: the first look-up gives 0 for negative codes, the second for the others
-__device__ __forceinline__ uint32_t bytes4(const Tab4& t, uint32_t v) { return (prmt(t.lo, t.hi, v) - prmt(t.lo, t.hi, v ^ 0x8888u) + 0x80808080u) ^ 0x80808080u; }
+#include "codes4.cuh"
 __device__ __forceinline__ uint32_t ints(uint32_t v, float f) {   // two f16 times f as integers
     const float2 h = floats(v);
     return ((uint32_t) __float2int_rn(h.x * f) & 0xffffu) | (uint32_t) __float2int_rn(h.y * f) << 16;

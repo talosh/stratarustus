@@ -1,8 +1,7 @@
 // UR5K-50: products with 8-bit matrices (`pack8` in src/nemo.rs) on cards without tensor cores, by DP2A: two products of 16 by 8 bits and their sum in one instruction, as fast as one
 // multiply-add of f32 (P5000: 3.55 a cycle and SM of both). The weights are those the tensor cores get; the activations have 15 bits below the largest of their 32 columns instead of f16's 11.
 // Sums over 32 columns are exact integers, then f32. Included in nemo_chunk.cu's namespace, behind soft.cuh.
-__device__ __forceinline__ int dp2lo(uint32_t x, uint32_t w, int c) { int o; asm("dp2a.lo.s32.s32 %0, %1, %2, %3;" : "=r"(o) : "r"(x), "r"(w), "r"(c)); return o; }
-__device__ __forceinline__ int dp2hi(uint32_t x, uint32_t w, int c) { int o; asm("dp2a.hi.s32.s32 %0, %1, %2, %3;" : "=r"(o) : "r"(x), "r"(w), "r"(c)); return o; }
+#include "codes4.cuh"
 // The words of the matrix are `pack8`'s, each made ready when it is loaded (`Mat::new8`): signed bytes, row g's (low half) and row g + 8's for two neighbouring columns.
 // both f16 of a word times d 2^-112, as rounded 16-bit integers
 __device__ __forceinline__ uint32_t fixed(uint32_t v, float d) {
@@ -158,13 +157,82 @@ __global__ void __launch_bounds__(128, 3) mul16_8_k(const Half8 h0, const Half8 
     }
 }
 // `mul8_k`: rows from .. from + T - 1 of the inputs (in8.cuh) through one or two matrices. A block has 32 rows of a matrix, a warp an eighth of the columns of 16 of them. Reading the
-// matrix is all that counts here.
+// matrix is all that counts here. A thread asks for its next weights before it multiplies those it has, and a block goes on with the next rows of a large matrix (`many` times 32): its
+// inputs are there already (UR5K-57).
 template <int T, int K>
-__global__ void __launch_bounds__(512) mul8_soft_k(By8 a, By8 second, const uint4* __restrict__ x, const float* __restrict__ e, int k, int from) {
+__global__ void __launch_bounds__(512, 2) mul8_soft_k(By8 a, By8 second, const uint4* __restrict__ x, const float* __restrict__ e, int k, int from, int many) {
     constexpr int S = 8;
-    constexpr bool FULL = T * K > 3 * 6144;   // four rows of 6144 take all of a block's shared memory: their scales stay in VRAM
     __shared__ uint4 xs[T][K / 8];
-    __shared__ float sx[FULL ? 1 : T][FULL ? 1 : K / 32];
+    __shared__ float sx[T][K / 32], red[S][32][T];   // [warp of a band][row]
+    const int id = threadIdx.x, lane = id & 31, part = id >> 5 & 7, G = k / 32, q = lane & 3, g = lane >> 2;
+    int b = blockIdx.x * many;
+    if (b * 32 >= a.rows) b -= (a.rows + 32 * many - 1) / (32 * many) * many, a = second;
+    // whole pairs of groups: their scales are one word
+    const int c0 = G / 2 * part / S * 2, c1 = G / 2 * (part + 1) / S * 2, first = 2 * b + (id >> 8);
+    uint4 v[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
+    uint32_t h = 0;
+    auto ask = [&](int band, int c) {
+        if (band * 16 >= a.rows) return;
+        const uint4* __restrict__ w = a.w + ((size_t) band * G + c) * 32 + lane;
+        v[0] = w[0], v[1] = w[32], h = *(const uint32_t*) (a.s + (size_t) band * 8 * G + g * G + c);
+    };
+    ask(first, c0);
+#pragma unroll
+    for (int r = 0; r < T; ++r) {
+        const int row = from + r, p = row / 8, i = row % 8;
+        for (int j = id; j < 4 * G; j += 512) xs[r][j] = fixed(x[((size_t) (p * G + j / 4) * 8 + i) * 4 + j % 4], __uint_as_float((111 + 127) << 23));   // half of it: 2^15 does not fit
+        for (int j = id; j < G; j += 512) sx[r][j] = e[((size_t) (p * G + j) * 4 + i / 2) * 4 + i % 2];
+    }
+    __syncthreads();
+    for (int n = 0; n < many; ++n) {
+        const int band = first + 2 * n, y0 = (b + n) * 32 + lane;
+        if ((b + n) * 32 >= a.rows) return;
+        const bool here = band * 16 < a.rows;
+        float o[T][2] = {};
+        for (int c = c0; c < c1; c += 2) {
+            const uint4 now[2] = {v[0], v[1]};
+            const uint32_t s = h;
+            const bool last = c + 2 >= c1;
+            if (!last || n + 1 < many) ask(last ? band + 2 : band, last ? c0 : c + 2);
+            if (!here) continue;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const uint4 u = now[i];
+                const float s0 = scale8(s >> 16 * i, a.base), s1 = scale8(s >> (16 * i + 8), a.base);
+#pragma unroll
+                for (int r = 0; r < T; ++r) {
+                    const uint4 z = xs[r][(c + i) * 4 + q];
+                    const float f = sx[r][c + i];
+                    const int l = dp2lo(z.w, u.w, dp2lo(z.z, u.z, dp2lo(z.y, u.y, dp2lo(z.x, u.x, 0)))), m = dp2hi(z.w, u.w, dp2hi(z.z, u.z, dp2hi(z.y, u.y, dp2hi(z.x, u.x, 0))));
+                    o[r][0] = fmaf((float) l * f, s0, o[r][0]), o[r][1] = fmaf((float) m * f, s1, o[r][1]);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 2 * T; ++i) {
+            float& w = o[i >> 1][i & 1];
+            w += __shfl_xor_sync(0xffffffffu, w, 1);
+            w += __shfl_xor_sync(0xffffffffu, w, 2);
+        }
+        if (n) __syncthreads();   // the last band's sums are read
+        if (q < 2)
+#pragma unroll
+            for (int r = 0; r < T; ++r) red[part][(id >> 8) * 16 + 8 * q + g][r] = o[r][q];
+        __syncthreads();
+        const int r = id >> 5;
+        if (r < T && y0 < a.rows) {
+            float w = 0.f;
+#pragma unroll
+            for (int p = 0; p < S; ++p) w += red[p][lane][r];
+            w *= 2.f;
+            a.y[(size_t) (from + r) * a.rows + y0] = a.round ? bf(w) : w;
+        }
+    }
+}
+// four rows of 6144 columns: they take all of a block's shared memory
+__global__ void __launch_bounds__(512) mul8_wide_k(By8 a, By8 second, const uint4* __restrict__ x, const float* __restrict__ e, int k, int from) {
+    constexpr int S = 8, T = 4, K = 6144;
+    __shared__ uint4 xs[T][K / 8];
     float(*red)[32][T] = (float(*)[32][T]) xs;   // [warp of a band][row]: when all have read their inputs
     const int id = threadIdx.x, lane = id & 31, part = id >> 5 & 7, G = k / 32, q = lane & 3, g = lane >> 2;
     int b = blockIdx.x;
@@ -174,7 +242,6 @@ __global__ void __launch_bounds__(512) mul8_soft_k(By8 a, By8 second, const uint
     for (int r = 0; r < T; ++r) {
         const int row = from + r, p = row / 8, i = row % 8;
         for (int j = id; j < 4 * G; j += 512) xs[r][j] = fixed(x[((size_t) (p * G + j / 4) * 8 + i) * 4 + j % 4], __uint_as_float((111 + 127) << 23));   // half of it: 2^15 does not fit
-        for (int j = id; j < G && !FULL; j += 512) sx[r][j] = e[((size_t) (p * G + j) * 4 + i / 2) * 4 + i % 2];
     }
     __syncthreads();
     const bool here = band * 16 < a.rows;
@@ -195,7 +262,7 @@ __global__ void __launch_bounds__(512) mul8_soft_k(By8 a, By8 second, const uint
                 for (int r = 0; r < T; ++r) {
                     const uint4 z = xs[r][(c + i) * 4 + q];
                     const int row = from + r;
-                    const float f = FULL ? e[((size_t) (row / 8 * G + c + i) * 4 + row % 8 / 2) * 4 + row % 2] : sx[r][c + i];
+                    const float f = e[((size_t) (row / 8 * G + c + i) * 4 + row % 8 / 2) * 4 + row % 2];
                     const int l = dp2lo(z.w, u.w, dp2lo(z.z, u.z, dp2lo(z.y, u.y, dp2lo(z.x, u.x, 0)))), m = dp2hi(z.w, u.w, dp2hi(z.z, u.z, dp2hi(z.y, u.y, dp2hi(z.x, u.x, 0))));
                     o[r][0] = fmaf((float) l * f, s0, o[r][0]), o[r][1] = fmaf((float) m * f, s1, o[r][1]);
                 }
