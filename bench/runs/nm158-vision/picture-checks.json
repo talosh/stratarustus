@@ -1,0 +1,162 @@
+{
+ "quadrants": {
+  "ok": true,
+  "seconds": 1.9,
+  "usage": {
+   "prompt_tokens": 413,
+   "completion_tokens": 20,
+   "total_tokens": 433,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "top-left: red\ntop-right: green\nbottom-left: blue\nbottom-right: yellow"
+ },
+ "ocr": {
+  "ok": true,
+  "seconds": 1.59,
+  "usage": {
+   "prompt_tokens": 344,
+   "completion_tokens": 27,
+   "total_tokens": 371,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "INVOICE 4471-B\nTotal due: 318.25 EUR\nPay by 2026-12-31"
+ },
+ "photo": {
+  "ok": true,
+  "seconds": 5.25,
+  "usage": {
+   "prompt_tokens": 1055,
+   "completion_tokens": 16,
+   "total_tokens": 1071,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "Two men in suits are standing on the sidelines of a football match."
+ },
+ "webcam": {
+  "ok": false,
+  "seconds": 5.13,
+  "usage": {
+   "prompt_tokens": 1021,
+   "completion_tokens": 48,
+   "total_tokens": 1069,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "A blue and white electric bus with \"cero emisiones\" branding is parked on a city street in Madrid. Several pedestrians walk past the bus in the foreground, with a beige building and balconies visible in the background."
+ },
+ "multi": {
+  "ok": true,
+  "seconds": 0.36,
+  "usage": {
+   "prompt_tokens": 741,
+   "completion_tokens": 36,
+   "total_tokens": 777,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "Picture A: A 2x2 grid of solid color blocks (red, green, blue, yellow).\nPicture B: The total amount is 318.25 EUR."
+ },
+ "turn1": {
+  "ok": true,
+  "seconds": 0.16,
+  "usage": {
+   "prompt_tokens": 347,
+   "completion_tokens": 4,
+   "total_tokens": 351,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "4471-B"
+ },
+ "multiturn": {
+  "ok": true,
+  "seconds": 0.08,
+  "usage": {
+   "prompt_tokens": 364,
+   "completion_tokens": 5,
+   "total_tokens": 369,
+   "prompt_tokens_details": {
+    "cached_tokens": 343
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "318.25 EUR"
+ },
+ "sameswap": {
+  "ok": true,
+  "seconds": 1.45,
+  "usage": {
+   "prompt_tokens": 364,
+   "completion_tokens": 5,
+   "total_tokens": 369,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "742.60 EUR"
+ },
+ "changed": {
+  "ok": true,
+  "seconds": 0.18,
+  "usage": {
+   "prompt_tokens": 414,
+   "completion_tokens": 2,
+   "total_tokens": 416,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "Red"
+ },
+ "text": {
+  "ok": true,
+  "seconds": 0.04,
+  "usage": {
+   "prompt_tokens": 19,
+   "completion_tokens": 2,
+   "total_tokens": 21,
+   "prompt_tokens_details": {
+    "cached_tokens": 0
+   },
+   "completion_tokens_details": {
+    "reasoning_tokens": 0
+   }
+  },
+  "answer": "391"
+ }
+}
