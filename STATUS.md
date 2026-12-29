@@ -1,5 +1,13 @@
 # STATUS — 2026-12-24 (rc2-144k: unified engine + Rust server, seamless at 147,456, exact MTP depth 3, thinking T 1.0)
 
+## RTX 6000 machine: NemoChonk in production since 2026-12-29 04:57 UTC (owner: "get the best Nemo we have in production for now")
+
+- `llama-ctl use nemo` (= `use 192k nemo`; unit `stratarustus@192k`), :8080 as `mistral_nemo`, embeddings :8095 on the CPU, 192K context, NVLink on, both cards whole. Engine and server: c7a5212, whose code is `seamless` 146e885. Install `/nvme/stratarustus-prod/nemo` (launcher in Git: `tools/serve/nemo/run-nemo-rtx6000.sh`), called by the production `run.sh`; compaction settings as on the RTX 5000 machine.
+- **Back to Qwen4: `sudo llama-ctl use 144k q6`** (its engine and settings are untouched; it also deletes Nemo's 46 GiB in `/dev/shm`). Files before the change: `/usr/local/bin/llama-ctl.bak-20261229-nemo`, `bin/run.sh.bak-pre-nemo`, `/etc/agentctl/model-map.bak-20261229`.
+- Replies, 4 short prompts, greedy, two drafts, there and back: with NVLink 270 and 275 t/s (last rounds), without 264 (the first run without it hit its time limit: one run only). `bench/runs/rtx6000-prod/speed-nvlink.log`.
+- Checked with exactly these settings (`checks.log`): `serve_check`, `bg_check`, given-up pieces CLEAN, 30 of 30 tokens as the CPU reference, chunks as windows with NVLink. In the live service: `api_check` all good; new text of 44K / 63K / 186K tokens: first token after 6.5 / 9.6 / 30.9 s, the next turn after 0.12 / 0.16 / 0.33 s; one real compaction (started at 128K, done in 59 s; the request at the switch had its first token after 3.6 s; facts kept; single run).
+- Open: beside a compaction replies fall to 46-70 t/s, as the share (0.65 to 0.75) is the RTX 5000s' setting; a smaller one should do here (untested). `llama-guard` and `trainctl` do not list the size 192k: no backstop restart by the guard (systemd restarts the unit itself). No pictures.
+
 ## NemoChonk (in `seamless` since 2026-12-26; in service on the RTX 5000 machine)
 
 **2026-12-28, `nemo-engine` merged into `seamless` (NM116 to NM155):** the engine in service on the RTX 5000s (6e6fe84, NM151 confirmed on both cards) plus log lines for a prepared conversation that is passed over (NM152).
