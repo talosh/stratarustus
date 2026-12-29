@@ -239,6 +239,8 @@ See docs/VISION.md: reader build, the run config's `vision` section, the project
 
 ## NemoChonk (docs/NEMOCHONK.md)
 
+- **On two P5000s (in service since 2026-12-29): [docs/NEMO_ON_P5000.md](docs/NEMO_ON_P5000.md)**: speeds, what differs without tensor cores, switches, tools (`bench/nemochonk/p5000/`).
+
 - Build: `CARGO_TARGET_DIR=/nvme/strata-nemochonk/target WM_CUDA_ARCH=sm_75 cargo build --release --offline -p wm-engine --example nemo_run`. Kernel tests: `WM_GPU_TESTS=1 WM_GPU=0`, `--test nemo_kernels`.
 - Runs need production off. `bench/nemochonk/run.sh ARGS` = `nemo_run` with chonk.py's four prompts and the drafter; `bench/nemochonk/stub16.sh LOG ARGS` = the same on true 16 GB cards.
 - Speed comparisons: `bench/nemochonk/abba.sh 'ENV;ENV' ARGS`, summed up by `abba_sum.py LOG`; leave the machine alone meanwhile (a replay on 14 threads spoiled a run). `read16.sh 4096 --read 4096` = prompt speed, `readprof.sh NAME` = its profile (kernels, copies, idle gaps), `chain.py` = what each exchange waited for. `winprof.sh NAME` + `moe.py` = kernels and the CPU's time per MoE call; `sim_halves.py` = the replay behind NM34; `kl.sh` = quality.
