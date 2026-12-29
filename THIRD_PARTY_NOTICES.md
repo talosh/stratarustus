@@ -27,3 +27,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## NemoChonk picture reader (`crates/nemo-vision`)
+
+- The method (image preparation, tower, merger) is ported from upstream Niko1221/Strata `engine/src/nemochonk/nc_mmproj.hpp`, commit 915679620f48 (MIT, as upstream).
+- `third_party/stb_image.h` is Sean Barrett's `stb_image` 2.30, unchanged, taken from upstream's copy (MIT or public domain, at choice; the text is at the end of the file).
